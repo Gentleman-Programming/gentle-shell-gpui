@@ -24,11 +24,12 @@ pub(super) enum SettingsPage {
     Notifications,
     Extensions,
     Updates,
+    Machines,
     About,
 }
 
 impl SettingsPage {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::General,
         Self::Appearance,
         Self::Keyboard,
@@ -39,6 +40,7 @@ impl SettingsPage {
         Self::Notifications,
         Self::Extensions,
         Self::Updates,
+        Self::Machines,
         Self::About,
     ];
 
@@ -54,6 +56,7 @@ impl SettingsPage {
             Self::Notifications => "settings-nav-notifications",
             Self::Updates => "settings-nav-updates",
             Self::Extensions => "settings-nav-extensions",
+            Self::Machines => "settings-nav-machines",
             Self::About => "settings-nav-about",
         }
     }
@@ -70,6 +73,7 @@ impl SettingsPage {
             Self::Notifications => "Notifications",
             Self::Updates => "Updates",
             Self::Extensions => "Extensions",
+            Self::Machines => "Machines",
             Self::About => "About",
         }
     }
@@ -86,6 +90,7 @@ impl SettingsPage {
             Self::Notifications => "Alerts and notification preferences",
             Self::Updates => "Application and tool updates",
             Self::Extensions => "Packages and extension management",
+            Self::Machines => "Local and remote agents, SSH connections and session bridge",
             Self::About => "Version, license and credits",
         }
     }
@@ -102,6 +107,7 @@ impl SettingsPage {
             Self::Notifications => IconName::Bell,
             Self::Updates => IconName::RefreshCw,
             Self::Extensions => IconName::Layers,
+            Self::Machines => IconName::Globe,
             Self::About => IconName::Info,
         }
     }
@@ -140,6 +146,7 @@ impl SettingsPage {
             Self::Extensions => {
                 "package packages extension extensions install remove npm git local updates version management advanced"
             }
+            Self::Machines => "ssh alias import remote machine session bridge password known hosts connection install external discovery workspaces",
             Self::About => {
                 "about credits authors contributors thanks people license licenses mit third-party third party open source repository repo github issues bug feedback"
             }
@@ -340,11 +347,12 @@ mod tests {
                 "settings page without description"
             );
         }
-        assert_eq!(ids.len(), 11);
+        assert_eq!(ids.len(), 12);
         assert_eq!(SettingsPage::ALL[2], SettingsPage::Keyboard);
         assert_eq!(SettingsPage::ALL[8], SettingsPage::Extensions);
         assert_eq!(SettingsPage::ALL[9], SettingsPage::Updates);
-        assert_eq!(SettingsPage::ALL[10], SettingsPage::About);
+        assert_eq!(SettingsPage::ALL[10], SettingsPage::Machines);
+        assert_eq!(SettingsPage::ALL[11], SettingsPage::About);
         assert!(SettingsPage::Keyboard.matches_query("hotkeys"));
     }
 
@@ -412,6 +420,8 @@ mod tests {
             ("vim keys", SettingsPage::Keyboard),
             ("keymap", SettingsPage::Keyboard),
             ("leader", SettingsPage::Keyboard),
+            ("ssh alias", SettingsPage::Machines),
+            ("session bridge", SettingsPage::Machines),
         ];
         for (query, owner) in locations {
             assert!(
