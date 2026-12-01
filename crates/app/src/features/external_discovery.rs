@@ -16,7 +16,7 @@ mod view;
 mod workspaces;
 use config::Config;
 pub use view::{Close, ExternalSessionsView};
-pub use workspaces::WorkspaceKey;
+pub use workspaces::{WorkspaceKey, WorkspaceSummary};
 
 const INTERVAL: Duration = Duration::from_secs(10);
 const OUTPUT_LIMIT: u64 = 8 * 1024 * 1024;
@@ -266,6 +266,12 @@ pub struct ExternalDiscovery {
 }
 
 impl Global for ExternalDiscovery {}
+
+impl ExternalDiscovery {
+    pub fn enabled(&self) -> bool {
+        self.config.enabled
+    }
+}
 
 /// A saved configuration is an explicit opt-in; no helper runs by default.
 pub fn init(cx: &mut App) {
