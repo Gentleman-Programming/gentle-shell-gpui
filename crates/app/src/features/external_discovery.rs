@@ -219,6 +219,14 @@ struct Snapshot {
 }
 
 impl Snapshot {
+    /// An unchanged poll must not wake the workspace navigator.
+    fn matches_result(&self, result: &Result<Vec<Session>, String>) -> bool {
+        match result {
+            Ok(rows) => self.state == State::Ready && self.sessions == *rows,
+            Err(error) => matches!(&self.state, State::Unavailable(current) if current == error),
+        }
+    }
+
     fn finish(&mut self, result: Result<Vec<Session>, String>) -> bool {
         match result {
             Ok(rows) => {
@@ -327,6 +335,16 @@ fn start_sources(sources: Vec<Source>, cx: &mut App) {
                     .spawn(async move { worker_source.list().await })
                     .await;
                 let source_exists = cx.update(|cx| {
+                    let catalog = cx.global::<ExternalDiscovery>();
+                    if catalog.generation != generation {
+                        return false;
+                    }
+                    let Some(snapshot) = catalog.sources.get(&id) else {
+                        return false;
+                    };
+                    if snapshot.matches_result(&result) {
+                        return true;
+                    }
                     cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
                         if catalog.generation != generation {
                             return false;
@@ -386,7 +404,9 @@ mod tests {
         assert!(snapshot.finish(decode(&envelope(1, vec![row(ID2), row(ID)]))));
         assert_eq!(snapshot.sessions[0].instance_id, ID);
         assert_eq!(snapshot.counts(), (2, 1, 0));
+        assert!(snapshot.matches_result(&decode(&envelope(1, vec![row(ID), row(ID2)]))));
         assert!(snapshot.finish(Err("offline".into())));
+        assert!(snapshot.matches_result(&Err("offline".into())));
         assert!(matches!(snapshot.state, State::Unavailable(_)));
         assert_eq!(snapshot.sessions.len(), 2);
         assert!(snapshot.finish(Ok(vec![])));
