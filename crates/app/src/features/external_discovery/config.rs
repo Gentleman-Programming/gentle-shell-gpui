@@ -1,0 +1,113 @@
+//! Persistent opt-in discovery settings. No passwords, tokens or SSH keys.
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use super::{Remote, Source, configured_sources};
+
+const KEY: &str = "discovery";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub(super) struct Config {
+    pub enabled: bool,
+    pub bin: PathBuf,
+    pub cli: PathBuf,
+    pub node: Option<PathBuf>,
+    pub remotes: Vec<Remote>,
+}
+
+impl Config {
+    pub fn sources(&self) -> Result<Vec<Source>, String> {
+        if !self.enabled {
+            return Ok(Vec::new());
+        }
+        if self.remotes.len() > 32 {
+            return Err("At most 32 remote machines are supported".into());
+        }
+        let mut sources = configured_sources(self.bin.clone(), self.cli.clone(), &self.remotes)?;
+        for source in &mut sources {
+            source.node = self.node.clone();
+        }
+        Ok(sources)
+    }
+}
+
+fn path() -> Result<PathBuf, String> {
+    crate::shared::data_dir::app()
+        .map(|dir| dir.join("external-discovery.json"))
+        .ok_or_else(|| "No app data directory available".into())
+}
+
+fn read(path: &Path) -> Result<Option<Config>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let value = value.get(KEY).ok_or("Missing discovery configuration")?;
+    serde_json::from_value(value.clone()).map(Some).map_err(|e| e.to_string())
+}
+
+fn write(path: &Path, config: &Config) -> Result<(), String> {
+    config.sources()?;
+    let value = serde_json::to_value(config).map_err(|e| e.to_string())?;
+    crate::shared::themes::write_key(path, KEY, value).map_err(|e| e.to_string())
+}
+
+pub(super) fn save(config: &Config) -> Result<(), String> {
+    write(&path()?, config)
+}
+
+/// The explicitly saved settings win. Environment variables only seed an
+/// unsaved installation; opening the view alone does not persist or enable it.
+pub(super) fn load() -> Result<Config, String> {
+    if let Some(saved) = path().and_then(|path| read(&path))? {
+        return Ok(saved);
+    }
+    let bin = std::env::var_os("GENTLE_BRIDGE_DISCOVERY_BIN");
+    let enabled = bin.as_ref().is_some_and(|v| !v.is_empty());
+    let cli = std::env::var_os("GENTLE_BRIDGE_CLI");
+    let remotes = match std::env::var("GENTLE_BRIDGE_DISCOVERY_REMOTES") {
+        Ok(value) => serde_json::from_str(&value).map_err(|_| "Invalid remote machines JSON")?,
+        Err(std::env::VarError::NotPresent) => Vec::new(),
+        Err(_) => return Err("Invalid remote machines environment".into()),
+    };
+    Ok(Config {
+        enabled,
+        bin: bin.unwrap_or_default().into(),
+        cli: cli.unwrap_or_default().into(),
+        node: std::env::var_os("GENTLE_BRIDGE_NODE").map(Into::into),
+        remotes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabled_configuration_round_trips_without_starting_sources() {
+        let dir = std::env::temp_dir().join(format!(
+            "gentle-discovery-config-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let path = dir.join("external-discovery.json");
+        let config = Config { remotes: vec![Remote {
+            id: "linux".into(), host: "ssh-alias".into(), cli: "/bridge/src/cli.ts".into(), node: None,
+        }], ..Config::default() };
+        assert!(read(&path).unwrap().is_none());
+        write(&path, &config).unwrap();
+        assert_eq!(read(&path).unwrap(), Some(config.clone()));
+        assert!(config.sources().unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn enabled_configuration_requires_absolute_local_paths() {
+        let config = Config { enabled: true, bin: "relative".into(), ..Config::default() };
+        assert!(config.sources().is_err());
+    }
+}
