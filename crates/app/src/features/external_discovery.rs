@@ -13,8 +13,10 @@ use smol::{future, io::AsyncReadExt as _, process::Command, Timer};
 
 mod config;
 mod view;
+mod workspaces;
 use config::Config;
 pub use view::{Close, ExternalSessionsView};
+pub use workspaces::WorkspaceKey;
 
 const INTERVAL: Duration = Duration::from_secs(10);
 const OUTPUT_LIMIT: u64 = 8 * 1024 * 1024;
