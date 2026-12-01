@@ -322,6 +322,7 @@ impl Workspace {
                 d.child(self.sidebar_compact_button(true, cx))
             })
             .child(list)
+            .children(self.external_workspace_sidebar(true, cx))
             .child(Self::new_workspace_button(
                 "compact-new-workspace",
                 IconName::FolderPlus,
