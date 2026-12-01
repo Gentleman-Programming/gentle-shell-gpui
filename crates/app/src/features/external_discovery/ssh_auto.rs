@@ -162,15 +162,35 @@ fn parse(bytes: &[u8]) -> Result<Locator, String> {
     Ok(locator)
 }
 
-async fn resolve(host: &str, password: Option<&Arc<Secret>>) -> Result<Locator, String> {
-    // Probe with a fixed, simple command first: Windows OpenSSH may use cmd.exe,
-    // where a multiline POSIX command is not safe to assume.
+async fn unix_host(host: &str, password: Option<&Arc<Secret>>) -> Result<bool, String> {
     let (code, platform) = probe(host, "uname -s", password).await?;
     if code == Some(255) {
         return Err("SSH connection failed. Verify the alias, authentication and host key.".into());
     }
-    let unix = code == Some(0)
-        && matches!(std::str::from_utf8(&platform).unwrap_or_default().trim(), "Linux" | "Darwin");
+    Ok(code == Some(0)
+        && matches!(std::str::from_utf8(&platform).unwrap_or_default().trim(), "Linux" | "Darwin"))
+}
+
+pub(super) async fn install_command(
+    host: &str, source: &str, password: Option<&Arc<Secret>>,
+) -> Result<PreparedCommand, String> {
+    if !super::installer::valid_source(source) {
+        return Err("Invalid pinned bridge package source".into());
+    }
+    let command = if unix_host(host, password).await? {
+        format!("cd \"$HOME\" && GIT_TERMINAL_PROMPT=0 npm_config_include=dev gentle-shell install {}", quote(source))
+    } else {
+        powershell(&format!(
+            "$ErrorActionPreference='Stop'; Set-Location -LiteralPath $HOME; $env:GIT_TERMINAL_PROMPT='0'; $env:npm_config_include='dev'; & gentle-shell install {}; exit $LASTEXITCODE",
+            ps_quote(source)
+        ))
+    };
+    ssh(host, &command, password)
+}
+
+async fn resolve(host: &str, password: Option<&Arc<Secret>>) -> Result<Locator, String> {
+    // Probe with a fixed, simple command first.
+    let unix = unix_host(host, password).await?;
     let (code, bytes) = if unix {
         probe(host, &format!("sh -c {}", quote(UNIX_PROBE)), password).await?
     } else {
