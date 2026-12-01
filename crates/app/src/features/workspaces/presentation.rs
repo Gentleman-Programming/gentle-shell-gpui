@@ -80,7 +80,12 @@ impl LayoutTool {
     pub fn docked(self) -> bool {
         matches!(
             self,
-            Self::Files | Self::Git | Self::History | Self::Engram | Self::Agents | Self::ExternalWorkspaces
+            Self::Files
+                | Self::Git
+                | Self::History
+                | Self::Engram
+                | Self::Agents
+                | Self::ExternalWorkspaces
         )
     }
 
@@ -223,7 +228,10 @@ impl LayoutProfile {
     }
 
     pub fn placement(&self, tool: LayoutTool) -> ToolPlacement {
-        self.shortcuts.iter().find(|s| s.tool == tool).map_or(ToolPlacement::Hidden, |s| s.placement)
+        self.shortcuts
+            .iter()
+            .find(|s| s.tool == tool)
+            .map_or(ToolPlacement::Hidden, |s| s.placement)
     }
 
     pub fn place(&mut self, tool: LayoutTool, placement: ToolPlacement) {
@@ -273,7 +281,10 @@ impl LayoutProfile {
         if preset == LayoutPreset::Expanded {
             self.place(LayoutTool::History, ToolPlacement::Hidden);
         }
-        if !self.dock.docked() {
+        if !self.dock.docked()
+            || (self.dock == LayoutTool::ExternalWorkspaces
+                && self.placement(LayoutTool::ExternalWorkspaces) == ToolPlacement::Hidden)
+        {
             self.dock = LayoutTool::Files;
         }
         self.tabs_width = gentle_core::workspaces::saved_sidebar_width(self.tabs_width);
@@ -571,6 +582,9 @@ mod tests {
         let mut restored: LayoutProfiles = serde_json::from_str(&json).unwrap();
         restored.normalize();
         assert_eq!(restored, profiles);
+        restored.expanded.place(LayoutTool::ExternalWorkspaces, ToolPlacement::Hidden);
+        restored.normalize();
+        assert_eq!(restored.expanded.dock, LayoutTool::Files);
     }
 
     #[test]
