@@ -14,6 +14,7 @@ use smol::{future, io::AsyncReadExt as _, process::Command, Timer};
 
 pub(crate) mod askpass;
 mod attachment;
+mod chat_stream;
 mod config;
 mod installation;
 mod ssh_auto;
@@ -362,6 +363,8 @@ pub struct ExternalDiscovery {
     generation: u64,
     attachments: BTreeMap<attachment::Key, attachment::Entry>,
     attachment_token: u64,
+    chats: BTreeMap<attachment::Key, chat_stream::Entry>,
+    chat_token: u64,
     passwords: BTreeMap<String, Arc<askpass::Secret>>,
     installing: bool,
     saving_settings: bool,
@@ -417,6 +420,7 @@ fn start_sources(sources: Vec<Source>, cx: &mut App) {
         catalog.generation = catalog.generation.checked_add(1).expect("discovery generation exhausted");
         catalog._tasks.clear();
         catalog.attachments.clear();
+        catalog.chats.clear();
         catalog.sources.clear();
         catalog.configuration_error = None;
         catalog.generation
