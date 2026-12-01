@@ -355,15 +355,12 @@ fn start_sources(sources: Vec<Source>, cx: &mut App) {
                         if catalog.generation != generation {
                             return false;
                         }
+                        if let Ok(rows) = &result {
+                            catalog.retain_discovered(&id, rows);
+                        }
                         let Some(snapshot) = catalog.sources.get_mut(&id) else {
                             return false;
                         };
-                        // A successful catalog refresh proves which IDs still exist.
-                        if let Ok(rows) = &result {
-                            catalog.attachments.retain(|key, _| {
-                                key.source != id || rows.iter().any(|row| row.instance_id == key.instance)
-                            });
-                        }
                         if snapshot.finish(result) && log {
                             let (sessions, workspaces, working) = snapshot.counts();
                             eprintln!(
