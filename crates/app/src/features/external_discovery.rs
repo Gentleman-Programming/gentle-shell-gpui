@@ -17,6 +17,8 @@ mod attachment;
 mod config;
 mod installation;
 mod ssh_auto;
+mod ssh_config;
+mod installer;
 mod view;
 mod workspaces;
 use config::Config;
