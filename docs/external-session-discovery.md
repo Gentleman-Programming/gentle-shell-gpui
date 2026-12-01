@@ -285,3 +285,100 @@ Manual validation on a trusted password-enabled test server:
 The automated broker tests use fake credentials only. Live Windows,
 Linux and macOS password authentication and vault persistence must each be
 verified; no extension update is required relative to 8G.2.
+
+## Stage 8G.5 — Import SSH config
+
+Open Configuration → Machines (or External → Configure) and click Import
+from SSH config. Select literal aliases and click Import selected, then Save
+and apply. The user config and nested Include files are read only; no SSH
+command, Match exec, agent process or network connection is launched during
+import. OpenSSH interprets the actual user, hostname, port, identity and jump
+host on connection. Wildcard and negated Host tokens are not offered as machines.
+Existing entries, including password authentication, are never overwritten.
+Import follows absolute, ~/.ssh-relative and ~/ Include paths and bounded *
+and ? filename matching. Character classes, environment/percent expansion,
+and system-wide SSH config enumeration are not supported; such cases can still
+be added manually. The scanner caps files, recursion, file sizes and aliases.
+
+## Stage 8G.6 — Explicit package installation / update
+
+Choose a saved machine in Install / update session bridge. Use installed
+local bridge source suggests the registered standalone Git checkout's exact
+HEAD if its tracked files are clean and origin is a supported, credential-free
+GitHub URL. A source can instead be entered explicitly using the format
+git:github.com/OWNER/gentle-session-bridge@FULL_COMMIT_SHA or
+git:git@github.com:OWNER/gentle-session-bridge@FULL_COMMIT_SHA.
+The SHA must be 40 hexadecimal characters; a floating branch, arbitrary shell
+command or inline access token is rejected. Review the target and source,
+authorize the operation, and click Install / update bridge. Only the chosen
+machine is affected. Installation is never a side effect of discovery/import.
+
+The installer calls Gentle Shell's own per-user package installer
+(`gentle-shell install <source>`), with Git terminal prompting disabled and
+npm dev dependencies included for the bridge build. Local and remote targets
+require Gentle Shell, Git and a working Node/npm environment on PATH.
+A private source additionally requires Git access on the target account.
+The desktop does not transfer GitHub credentials, publish a package, run sudo,
+or update all extensions. It requests a new pinned source for updates instead
+of following an unreviewed latest branch. Package-manager update/reconciliation
+behavior and the installation from a private repository must be tested on
+the target; installer exit success is not proof that an extension is loaded.
+A new UI-enabled agent (or an appropriate reload) must register the new
+installation. Existing running agents are not terminated or restarted by GPUI.
+Do not load the same extension both manually and as an installed package in
+the test session. After an explicit install, use Save and apply to retry if
+a password-authenticated discovery poll paused.
+
+## Stage 8G.7 — Machine Manager
+
+Configuration → Machines exposes the same machine configuration controls,
+live source status, SSH import and authorized installer as External →
+Configure. It has no nested modal or scroll area. Settings remains on the
+Machines page after Save and apply. The two entry points share one persistent
+catalog, and a stale draft must reload saved settings rather than overwriting
+another view's configuration. Credentials are still handled separately by the
+OS vault or the in-memory password session. Existing configuration stays valid.
+
+## Stage 8G.8 — cumulative validation gate
+
+This is a test plan, not a record of completed cross-platform testing.
+Use feat/08g5-8g8-machines in GPUI and the existing
+feat/08g2-local-auto-discovery in the bridge. No extension protocol changes.
+
+GPUI:
+```
+cargo test -p gentle-shell-gpui --locked external_discovery
+cargo test -p gentle-shell-gpui --locked features::settings::navigation
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo fmt --all -- --check
+```
+
+Bridge, if testing a fresh package revision:
+```
+npm run validate -- --install
+npm run build
+cargo test --manifest-path rust-client/Cargo.toml --locked
+```
+
+Real-host matrix (record each direction independently):
+- Windows desktop → Linux host, alias with known host and password.
+- Linux desktop → Windows host (default OpenSSH shell).
+- Linux desktop → Linux host, macOS desktop and host when available.
+- Local automatic discovery on each available OS; no path environment
+  variables, multiple project directories, attach/detach and app restart.
+- SSH alias import with nested Include, wildcard Host ignored, duplicate
+  alias ignored, persistence after restart; config file unchanged.
+- Password session-only, remembered credential, remove machine, invalid
+  password on a disposable host only; no automatic retries after failure.
+- Installer on a disposable trusted target, first install then a different
+  pinned revision of the same package; verify `gentle-shell list`, new agent
+  registration, discovery, attach/detach, and existing runtime survival.
+- Installer wrong/unavailable source, missing Git access, missing CLI,
+  unknown SSH host key and timeout; report failure without changing other
+  machines. Verify no install occurs merely by saving/importing.
+- Configuration → Machines on narrow/wide windows, switch pages, reopen
+  settings, edit from External, reject stale draft and reload.
+
+Do not mark 8G.8 validated until the automated suite and applicable live
+checks pass. A platform unavailable to the maintainer remains unvalidated.
