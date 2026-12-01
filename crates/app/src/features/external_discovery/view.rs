@@ -314,6 +314,12 @@ impl ExternalSessionsView {
             })
         }).map(|r| r.host.clone()).collect();
 
+        if cx.global::<ExternalDiscovery>().saving_settings {
+            self.notice = Some("Machine settings are already being applied in another view.".into());
+            cx.notify();
+            return;
+        }
+        cx.global_mut::<ExternalDiscovery>().saving_settings = true;
         self.saving = true;
         self.notice = Some("Applying machine settings…".into());
         cx.notify();
@@ -322,6 +328,7 @@ impl ExternalSessionsView {
                 let key = super::askpass::credential_key(&host);
                 let result = cx.update(|cx| cx.write_credentials(&key, &host, secret.bytes())).await;
                 if result.is_err() {
+                    cx.update(|cx| cx.global_mut::<ExternalDiscovery>().saving_settings = false);
                     let _ = this.update(cx, |this, cx| {
                         this.saving = false;
                         this.notice = Some("Could not save password in the system credential store. Uncheck Remember password or unlock the store.".into());
@@ -333,6 +340,7 @@ impl ExternalSessionsView {
             for host in deletes {
                 let key = super::askpass::credential_key(&host);
                 if cx.update(|cx| cx.delete_credentials(&key)).await.is_err() {
+                    cx.update(|cx| cx.global_mut::<ExternalDiscovery>().saving_settings = false);
                     let _ = this.update(cx, |this, cx| {
                         this.saving = false;
                         this.notice = Some("Could not remove a remembered password from the system credential store.".into());
@@ -341,9 +349,14 @@ impl ExternalSessionsView {
                     return;
                 }
             }
+            let result = cx.update(|cx| {
+                let result = super::save_config(config.clone(), pending, cx);
+                cx.global_mut::<ExternalDiscovery>().saving_settings = false;
+                result
+            });
             let _ = this.update(cx, |this, cx| {
                 this.saving = false;
-                match super::save_config(config.clone(), pending, cx) {
+                match result {
                     Ok(()) => {
                         this.pending_passwords.clear();
                         this.base_config = config;
@@ -436,6 +449,11 @@ impl ExternalSessionsView {
         }
         let catalog = cx.global::<ExternalDiscovery>();
         if catalog.installing { return; }
+        if catalog.config != self.base_config {
+            self.notice = Some("Reload saved machine settings before installing.".into());
+            cx.notify();
+            return;
+        }
         let remote = if self.install_target == "local" {
             None
         } else {
@@ -526,21 +544,14 @@ impl ExternalSessionsView {
                         }
                     })))
         }).collect();
-        let catalog = cx.global::<ExternalDiscovery>();
+        let Some(catalog) = cx.try_global::<ExternalDiscovery>() else {
+            return v_flex().child("Machine discovery is not initialized.");
+        };
         let changed = catalog.config != self.base_config;
         let installing = catalog.installing;
         let install_notice = catalog.install_notice.clone();
         let mut targets = vec![("local".to_owned(), "Local machine".to_owned())];
         targets.extend(catalog.config.remotes.iter().map(|r| (r.id.clone(), r.host.clone())));
-        let target_rows: Vec<_> = targets.into_iter().enumerate().map(|(ix, (id, name))| {
-            Button::new(("bridge-install-target", ix)).small().ghost()
-                .selected(self.install_target == id).label(name)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.install_target = id.clone();
-                    this.install_confirm = false;
-                    cx.notify();
-                }))
-        }).collect();
         let machine_status: Vec<_> = catalog.sources.values().map(|snapshot| {
             let status = match &snapshot.state {
                 State::Loading => "Discovering…".to_owned(),
@@ -550,6 +561,15 @@ impl ExternalSessionsView {
             v_flex().gap_1()
                 .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(snapshot.label.clone()))
                 .child(div().text_xs().text_color(ui::muted()).child(status))
+        }).collect();
+        let target_rows: Vec<_> = targets.into_iter().enumerate().map(|(ix, (id, name))| {
+            Button::new(("bridge-install-target", ix)).small().ghost()
+                .selected(self.install_target == id).label(name)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.install_target = id.clone();
+                    this.install_confirm = false;
+                    cx.notify();
+                }))
         }).collect();
         v_flex()
             .gap_3()
