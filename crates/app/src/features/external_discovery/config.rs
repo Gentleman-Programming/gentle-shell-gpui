@@ -26,15 +26,14 @@ impl Config {
         if !self.enabled {
             return Ok(Vec::new());
         }
-        if self.automatic_local && self.remotes.is_empty() {
-            return Ok(vec![Source::automatic_local()]);
-        }
-        let mut sources = configured_sources(self.bin.clone(), self.cli.clone(), &self.remotes)?;
+        let mut sources = configured_sources(
+            self.bin.clone(),
+            self.cli.clone(),
+            &self.remotes,
+            self.automatic_local,
+        )?;
         for source in &mut sources {
             source.node = self.node.clone();
-        }
-        if self.automatic_local {
-            sources[0] = Source::automatic_local();
         }
         Ok(sources)
     }
