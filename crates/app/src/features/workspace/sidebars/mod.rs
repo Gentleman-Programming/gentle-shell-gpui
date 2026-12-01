@@ -163,7 +163,8 @@ impl Workspace {
         use crate::features::external_discovery::{ExternalDiscovery, WorkspaceSummary};
         let catalog = cx.try_global::<ExternalDiscovery>()?;
         if !catalog.enabled()
-            || self.layout_profiles.current().placement(LayoutTool::ExternalWorkspaces) != ToolPlacement::Left
+            || self.layout_profiles.current().placement(LayoutTool::ExternalWorkspaces)
+                != ToolPlacement::Left
         {
             return None;
         }
@@ -176,16 +177,8 @@ impl Workspace {
             });
         }
         if compact {
-            return Some(
-                div().child(
-                    Button::new("compact-external-workspaces")
-                        .small()
-                        .ghost()
-                        .icon(Icon::new(IconName::Globe))
-                        .tooltip("External workspaces")
-                        .on_click(cx.listener(|this, _, window, cx| this.open_external_sessions(window, cx))),
-                ),
-            );
+            // The configured left activity rail already supplies its globe.
+            return None;
         }
         let count = groups.len();
         let mut section = v_flex()
