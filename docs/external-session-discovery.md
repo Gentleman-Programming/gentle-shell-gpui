@@ -382,3 +382,47 @@ Real-host matrix (record each direction independently):
 
 Do not mark 8G.8 validated until the automated suite and applicable live
 checks pass. A platform unavailable to the maintainer remains unvalidated.
+
+## Stage 9A — external chat transport
+
+Use feat/09a-external-chat-stream in both repositories. Build the bridge's
+JavaScript distribution on each target and start an agent with the updated
+extension. Existing 8G.5–8G.8 code is inherited; its compilation, installer
+and cross-platform validation still need to be completed.
+
+External sessions → Read chat starts a read-only subscription to the same
+runtime (source ID + instance UUID) independently of Attach. The temporary
+inline preview shows the last 30 rows and at most 4000 characters per text
+row; the underlying transcript is bounded to 4096 rows and 32 MiB. It
+applies complete snapshots atomically, replaces streaming messages by ID,
+removes transient tools, detects sequence gaps and refreshes on history.reset.
+The read-only preview is plain text, not the final native chat UI.
+At most four readers are open, including failed entries. Close chat frees
+a reader. Readers remain open when the external panel is hidden; close them
+explicitly, disable/reapply discovery or close GPUI. A successful poll
+removing a runtime or a config change stops the relevant reader.
+Disconnect retains the last valid transcript as non-live; Reconnect starts a
+new read-only watch with a fresh snapshot for that runtime. No native agent
+tab, prompt, abort, model change or runtime termination is performed.
+Automatic local and SSH alias/password sources use desktop-watch. Legacy
+manual Rust discovery-helper sources still support Attach but not this preview.
+
+Manual gate:
+- Open a local agent containing prior history, click Read chat, verify existing
+  messages, then send a prompt in the original terminal and watch updates.
+- Repeat for a remote Linux agent; open local and remote readers simultaneously.
+- Switch the TUI history branch or compact it; verify a fresh snapshot replaces
+  the prior one, rather than appending duplicates.
+- Close chat, verify the original agent keeps working and Attach remains usable.
+- Drop SSH, confirm preview becomes disconnected, restore the network and
+  Reconnect after discovery recovers. Verify no duplicate agent is started.
+- Verify old bridge CLI fails visibly and new CLI succeeds after rebuild.
+
+Automated:
+```
+cargo test -p gentle-shell-gpui --locked external_discovery
+cargo clippy --workspace --all-targets --locked -- -D warnings
+```
+Native agent tabs belong to 9B, native rich rendering to 9C, and external
+control remains a later stage (9D/9E). Do not claim platform validation
+until real host tests and the inherited 8G gate pass.
