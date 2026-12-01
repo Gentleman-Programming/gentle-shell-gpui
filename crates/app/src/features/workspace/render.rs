@@ -862,6 +862,7 @@ impl Render for Workspace {
                 let (view, full_window) = match overlay {
                     Overlay::Providers(view) => (view.clone().into_any_element(), false),
                     Overlay::Sessions(view) => (view.clone().into_any_element(), false),
+                    Overlay::ExternalSessions(view) => (view.clone().into_any_element(), false),
                     Overlay::Fork(view) => (view.clone().into_any_element(), false),
                     Overlay::Palette(view) => (view.clone().into_any_element(), false),
                     Overlay::Explorer(view) => (view.clone().into_any_element(), false),
