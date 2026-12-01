@@ -160,3 +160,29 @@ This stage does not yet display conversation history or provide a chat
 composer; those belong to stage 9. Manual validation: attach local and SSH
 sessions, cancel/detach, reopen the panel, stop an attached session, lose
 SSH, recover and retry, then close GPUI while the external agents run.
+
+## Stage 8F — integrated validation gate
+
+Use the matching feat/08f-integral-validation branch in both repositories.
+Run the bridge Rust tests including the desktop_attachment integration
+suite, then rebuild the helper. The synthetic relay requires Node.js 24+ and
+does not start an agent or send prompts. GPUI tests cover catalog generation,
+workspace grouping, attachment eligibility, stale attempt tokens and
+source-scoped removal. Run the entire desktop workspace test and Clippy suites
+before merging.
+
+Manual release gate (real agents, no model prompts required):
+- [ ] Local and SSH discovery return independent groups.
+- [ ] Expanded sidebar opens and closes, and Minimal is unchanged.
+- [ ] Local and remote attachments can coexist and detach independently.
+- [ ] Cancelling or retrying affects only that connection.
+- [ ] Loss of SSH preserves last-known metadata, local discovery remains usable,
+      and explicit retry works after reconnect.
+- [ ] Closing GPUI leaves both original TUI agents running; reopening does not
+      automatically attach them.
+- [ ] Saved machine settings survive a fresh terminal without environment overrides.
+
+Record the OS and result when testing. Windows-to-Linux is the initial manual
+target; Linux desktop, reverse SSH and macOS should be reported separately
+rather than inferred from the automated relay. Chat, history and prompt
+control from GPUI remain outside this stage.
