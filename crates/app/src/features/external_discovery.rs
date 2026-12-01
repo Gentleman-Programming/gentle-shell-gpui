@@ -1,8 +1,13 @@
 //! Opt-in discovery of already-running external agents. No RPC, pane, or
 //! conversation lifecycle is owned here.
-use std::{collections::{BTreeMap, HashSet}, path::PathBuf, process::Stdio, time::Duration};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::PathBuf,
+    process::Stdio,
+    time::Duration,
+};
 
-use gpui_kit::{App, Global, Task};
+use gpui_kit::{App, BorrowAppContext as _, Global, Task};
 use serde::Deserialize;
 use smol::{future, io::AsyncReadExt as _, process::Command, Timer};
 
@@ -44,19 +49,30 @@ struct Envelope {
 }
 
 fn decode(bytes: &[u8]) -> Result<Vec<Session>, String> {
-    let mut envelope: Envelope = serde_json::from_slice(bytes).map_err(|_| "Invalid discovery JSON".to_string())?;
+    let mut envelope: Envelope =
+        serde_json::from_slice(bytes).map_err(|_| "Invalid discovery JSON".to_string())?;
     if envelope.version != 1 {
         return Err("Unsupported discovery version".into());
     }
     let mut seen = HashSet::new();
     for row in &envelope.sessions {
         let id = row.instance_id.as_bytes();
-        let uuid = id.len() == 36 && id.iter().enumerate().all(|(i, c)| {
-            if matches!(i, 8 | 13 | 18 | 23) { *c == b'-' } else { c.is_ascii_hexdigit() }
-        });
-        if row.schema_version != 1 || row.protocol_version != 1 || !uuid
-            || row.pid == 0 || row.session_id.is_empty() || row.cwd.is_empty()
-            || !seen.insert(row.instance_id.to_ascii_lowercase()) {
+        let uuid = id.len() == 36
+            && id.iter().enumerate().all(|(i, c)| {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    *c == b'-'
+                } else {
+                    c.is_ascii_hexdigit()
+                }
+            });
+        if row.schema_version != 1
+            || row.protocol_version != 1
+            || !uuid
+            || row.pid == 0
+            || row.session_id.is_empty()
+            || row.cwd.is_empty()
+            || !seen.insert(row.instance_id.to_ascii_lowercase())
+        {
             return Err("Invalid or duplicate discovery row".into());
         }
     }
@@ -81,7 +97,9 @@ struct Source {
 
 impl Source {
     fn id(&self) -> &str {
-        self.remote.as_ref().map_or("local", |remote| remote.id.as_str())
+        self.remote
+            .as_ref()
+            .map_or("local", |remote| remote.id.as_str())
     }
 
     async fn list(&self) -> Result<Vec<Session>, String> {
@@ -97,25 +115,39 @@ impl Source {
         } else {
             command.arg("list");
         }
-        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
         let deadline = Duration::from_secs(if self.remote.is_some() { 100 } else { 40 });
-        future::race(async {
-            let mut child = command.spawn().map_err(|e| format!("Discovery helper could not start: {e}"))?;
-            let stdout = child.stdout.take().ok_or("Missing discovery stdout")?;
-            let mut bytes = Vec::new();
-            stdout.take(OUTPUT_LIMIT + 1).read_to_end(&mut bytes).await.map_err(|e| e.to_string())?;
-            if bytes.len() as u64 > OUTPUT_LIMIT {
-                return Err("Discovery response exceeds limit".into());
-            }
-            let status = child.status().await.map_err(|e| e.to_string())?;
-            if !status.success() {
-                return Err(format!("Discovery helper exited: {status}"));
-            }
-            decode(&bytes)
-        }, async {
-            Timer::after(deadline).await;
-            Err("Discovery helper timed out".into())
-        }).await
+        future::race(
+            async {
+                let mut child = command
+                    .spawn()
+                    .map_err(|e| format!("Discovery helper could not start: {e}"))?;
+                let stdout = child.stdout.take().ok_or("Missing discovery stdout")?;
+                let mut bytes = Vec::new();
+                stdout
+                    .take(OUTPUT_LIMIT + 1)
+                    .read_to_end(&mut bytes)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if bytes.len() as u64 > OUTPUT_LIMIT {
+                    return Err("Discovery response exceeds limit".into());
+                }
+                let status = child.status().await.map_err(|e| e.to_string())?;
+                if !status.success() {
+                    return Err(format!("Discovery helper exited: {status}"));
+                }
+                decode(&bytes)
+            },
+            async {
+                Timer::after(deadline).await;
+                Err("Discovery helper timed out".into())
+            },
+        )
+        .await
     }
 }
 
@@ -124,13 +156,28 @@ fn configured_sources(bin: PathBuf, cli: PathBuf, remotes: &[Remote]) -> Result<
         return Err("GENTLE_BRIDGE_DISCOVERY_BIN and GENTLE_BRIDGE_CLI must be absolute paths".into());
     }
     let mut ids = HashSet::from(["local"]);
-    let mut sources = vec![Source { bin: bin.clone(), cli: cli.clone(), remote: None }];
+    let mut sources = vec![Source {
+        bin: bin.clone(),
+        cli: cli.clone(),
+        remote: None,
+    }];
     for remote in remotes {
-        if remote.id.is_empty() || !remote.id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
-            || !ids.insert(remote.id.as_str()) || remote.host.trim().is_empty() || remote.cli.trim().is_empty() {
+        if remote.id.is_empty()
+            || !remote
+                .id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+            || !ids.insert(remote.id.as_str())
+            || remote.host.trim().is_empty()
+            || remote.cli.trim().is_empty()
+        {
             return Err("Invalid or duplicate external discovery source".into());
         }
-        sources.push(Source { bin: bin.clone(), cli: cli.clone(), remote: Some(remote.clone()) });
+        sources.push(Source {
+            bin: bin.clone(),
+            cli: cli.clone(),
+            remote: Some(remote.clone()),
+        });
     }
     Ok(sources)
 }
@@ -168,8 +215,19 @@ impl Snapshot {
     }
 
     fn counts(&self) -> (usize, usize, usize) {
-        let workspaces = self.sessions.iter().map(|row| &row.cwd).collect::<HashSet<_>>().len();
-        let working = self.sessions.iter().filter(|row| row.status == AgentStatus::Working && row.process_state == ProcessState::Running).count();
+        let workspaces = self
+            .sessions
+            .iter()
+            .map(|row| &row.cwd)
+            .collect::<HashSet<_>>()
+            .len();
+        let working = self
+            .sessions
+            .iter()
+            .filter(|row| {
+                row.status == AgentStatus::Working && row.process_state == ProcessState::Running
+            })
+            .count();
         (self.sessions.len(), workspaces, working)
     }
 }
@@ -214,17 +272,27 @@ pub fn init(cx: &mut App) {
     let log = std::env::var_os("GENTLE_BRIDGE_DISCOVERY_LOG").is_some_and(|v| v == "1");
     for source in sources {
         let id = source.id().to_owned();
-        cx.global_mut::<ExternalDiscovery>().sources.insert(id.clone(), Snapshot::default());
+        cx.global_mut::<ExternalDiscovery>()
+            .sources
+            .insert(id.clone(), Snapshot::default());
         let task = cx.spawn(async move |cx| {
             loop {
                 let worker_source = source.clone();
-                let result = cx.background_executor().spawn(async move { worker_source.list().await }).await;
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { worker_source.list().await })
+                    .await;
                 let updated = cx.update(|cx| {
                     cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
-                        let Some(snapshot) = catalog.sources.get_mut(&id) else { return; };
+                        let Some(snapshot) = catalog.sources.get_mut(&id) else {
+                            return;
+                        };
                         if snapshot.finish(result) && log {
                             let (sessions, workspaces, working) = snapshot.counts();
-                            eprintln!("external discovery [{id}]: {:?}; {sessions} sessions, {workspaces} workspaces, {working} working", snapshot.state);
+                            eprintln!(
+                                "external discovery [{id}]: {:?}; {sessions} sessions, {workspaces} workspaces, {working} working",
+                                snapshot.state
+                            );
                         }
                     });
                 });
@@ -280,7 +348,12 @@ mod tests {
 
     #[test]
     fn source_ids_cannot_collide() {
-        let remote = Remote { id: "local".into(), host: "host".into(), cli: "/bridge/cli.ts".into(), node: None };
+        let remote = Remote {
+            id: "local".into(),
+            host: "host".into(),
+            cli: "/bridge/cli.ts".into(),
+            node: None,
+        };
         let root = std::env::current_dir().unwrap();
         assert!(configured_sources(root.join("helper"), root.join("cli.ts"), &[remote]).is_err());
         assert!(configured_sources("relative".into(), root.join("cli.ts"), &[]).is_err());
