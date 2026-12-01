@@ -1194,6 +1194,7 @@ mod tests {
                     sidebar_agents: None,
                     sidebar_history_active: false,
                     sidebar_history: None,
+                    sidebar_external: None,
                     sidebar_visible: false,
                     layout_profiles: crate::features::workspaces::LayoutProfiles::from_saved(
                         &crate::features::workspaces::SavedState {
