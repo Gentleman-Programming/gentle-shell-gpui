@@ -113,7 +113,11 @@ impl ExternalDiscovery {
         {
             return None;
         }
-        self.config.sources().ok()?.into_iter().find(|s| s.id() == key.source)
+        let mut source = self.config.sources().ok()?.into_iter().find(|s| s.id() == key.source)?;
+        if let Some(remote) = &source.remote {
+            source.password = self.passwords.get(&remote.host).cloned();
+        }
+        Some(source)
     }
 
     /// A successful discovery is authoritative for that source only.
