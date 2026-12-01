@@ -51,8 +51,14 @@ pub(super) fn credential_key(host: &str) -> String {
     // One distinct, valid URL per exact destination; no username/password
     // interpretation by a platform's URL parser.
     use sha2::{Digest as _, Sha256};
-    let digest = format!("{:x}", Sha256::digest(host.as_bytes()));
-    format!("https://{}.{}.gentle-ssh.invalid", &digest[..32], &digest[32..])
+    let digest = Sha256::digest(host.as_bytes());
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(64);
+    for &byte in digest.iter() {
+        encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+        encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    format!("https://{}.{}.gentle-ssh.invalid", &encoded[..32], &encoded[32..])
 }
 
 #[cfg(unix)]
@@ -192,6 +198,15 @@ pub(crate) fn maybe_run() -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_key_uses_stable_lowercase_sha256() {
+        assert_eq!(
+            credential_key("abc"),
+            "https://ba7816bf8f01cfea414140de5dae2223.b00361a396177a9cb410ff61f20015ad.gentle-ssh.invalid"
+        );
+        assert_ne!(credential_key("user@host"), credential_key("other@host"));
+    }
 
     #[test]
     fn accepts_password_prompt_only() {
