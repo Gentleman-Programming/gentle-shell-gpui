@@ -1,8 +1,8 @@
 //! Resolve a user-owned installation locator without depending on Node on PATH.
-use std::{
-    io::Read as _,
-    path::{Path, PathBuf},
-};
+use std::path::PathBuf;
+
+#[cfg(unix)]
+use std::{io::Read as _, path::Path};
 
 use serde::Deserialize;
 
@@ -48,6 +48,7 @@ fn parse(bytes: &[u8]) -> Result<Installation, String> {
     Ok(locator)
 }
 
+#[cfg(unix)]
 fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)
@@ -59,7 +60,7 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(unix)]
-fn read_locator() -> Result<Vec<u8>, String> {
+async fn read_locator() -> Result<Vec<u8>, String> {
     use std::os::unix::fs::MetadataExt as _;
     let uid = std::process::Command::new("/usr/bin/id")
         .arg("-u")
@@ -69,7 +70,20 @@ fn read_locator() -> Result<Vec<u8>, String> {
         .and_then(|output| String::from_utf8(output.stdout).ok())
         .and_then(|value| value.trim().parse::<u32>().ok())
         .ok_or("Could not verify the local account")?;
-    let home = dirs::home_dir().ok_or("Could not resolve the local home directory")?;
+    // Linux's passwd lookup matches Node's userInfo even when HOME is redirected.
+    #[cfg(target_os = "linux")]
+    let account_home = std::process::Command::new("/usr/bin/getent")
+        .args(["passwd", &uid.to_string()])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .and_then(|value| value.trim_end().split(':').nth(5).map(PathBuf::from))
+        .filter(|path| path.is_absolute());
+    #[cfg(not(target_os = "linux"))]
+    let account_home: Option<PathBuf> = None;
+    let home = account_home.or_else(dirs::home_dir)
+        .ok_or("Could not resolve the local home directory")?;
     let root = home.join(".local/state/gentle-session-bridge");
     let path = root.join("installation.json");
     let check = |path: &Path, directory: bool| -> Result<(), String> {
@@ -90,7 +104,7 @@ fn read_locator() -> Result<Vec<u8>, String> {
 }
 
 #[cfg(windows)]
-fn read_locator() -> Result<Vec<u8>, String> {
+async fn read_locator() -> Result<Vec<u8>, String> {
     use std::os::windows::process::CommandExt as _;
     // Resolve the registered profile by SID, matching the extension, and
     // reject reparse points or ACLs permitting unrelated accounts.
@@ -102,7 +116,12 @@ $root=$env:GENTLE_BRIDGE_WINDOWS_STATE_ROOT
 if (-not $root) {
   $key=[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\'+$sid.Value)
   if ($null -eq $key) { throw 'Missing account profile' }
-  try { $profile=$key.GetValue('ProfileImagePath') } finally { $key.Dispose() }
+  try { $profile=$key.GetValue('ProfileImagePath',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) } finally { $key.Dispose() }
+  if ([string]::IsNullOrWhiteSpace($profile)) { throw 'Missing profile path' }
+  $drive=[IO.Path]::GetPathRoot([Environment]::SystemDirectory).TrimEnd([char]92)
+  $system=[IO.Path]::GetDirectoryName([Environment]::SystemDirectory)
+  $profile=$profile -replace '%SystemDrive%',$drive -replace '%SystemRoot%',$system
+  if ($profile.Contains('%')) { throw 'Unsupported profile environment references' }
   $root=[IO.Path]::Combine($profile,'AppData','Local','gentle-session-bridge')
 }
 if ($root -notmatch '^[A-Za-z]:[\\/]') { throw 'Invalid bridge state root' }
@@ -120,31 +139,52 @@ foreach ($p in @($root,$file)) {
     if ($rule.AccessControlType -eq 'Allow' -and $allowed -notcontains $rule.IdentityReference.Value) { throw 'Unsafe locator ACL' }
   }
 }
-[Console]::OutputEncoding=[System.Text.Encoding]::UTF8
-[Console]::WriteLine($file)
+$stream=[IO.File]::Open($file,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+try {
+  $buffer=New-Object byte[] 16385
+  $count=0
+  while ($count -lt $buffer.Length) {
+    $n=$stream.Read($buffer,$count,$buffer.Length-$count)
+    if ($n -eq 0) { break }
+    $count+=$n
+  }
+  $output=[Console]::OpenStandardOutput()
+  $output.Write($buffer,0,$count)
+  $output.Flush()
+} finally { $stream.Dispose() }
 "#;
     let system = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let output = std::process::Command::new(
+    let mut native = std::process::Command::new(
         system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+    );
+    native.creation_flags(0x08000000);
+    let mut command = smol::process::Command::from(native);
+    command
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script])
+        .kill_on_drop(true);
+    let output = smol::future::race(
+        async {
+            command.output().await.map_err(|e| format!("Could not verify bridge installation: {e}"))
+        },
+        async {
+            smol::Timer::after(std::time::Duration::from_secs(20)).await;
+            Err("Bridge installation check timed out".into())
+        },
     )
-    .creation_flags(0x08000000)
-    .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script])
-    .output()
-    .map_err(|e| format!("Could not verify bridge installation: {e}"))?;
+    .await?;
     if output.status.code() == Some(3) {
         return Err("Bridge not registered yet. Start Gentle Shell with the updated extension.".into());
     }
     if !output.status.success() {
         return Err("Could not verify bridge installation locator permissions".into());
     }
-    let path = String::from_utf8(output.stdout).map_err(|_| "Invalid locator path")?;
-    read_bounded(Path::new(path.trim().trim_start_matches('\u{feff}')))
+    Ok(output.stdout)
 }
 
-pub(super) fn resolve() -> Result<Installation, String> {
-    let locator = parse(&read_locator()?)?;
+pub(super) async fn resolve() -> Result<Installation, String> {
+    let locator = parse(&read_locator().await?)?;
     if !locator.node.is_file() || !locator.cli.is_file() {
         return Err("Bridge installation moved or was removed. Restart Gentle Shell to register it.".into());
     }
