@@ -11,6 +11,9 @@ use features::setup;
 use platform::instance;
 
 fn main() {
+    if let Some(code) = features::external_discovery::askpass::maybe_run() {
+        std::process::exit(code);
+    }
     // What the diagnostics' startup steps count from.
     shared::diagnostics::mark_launch();
     // `gentle-device …`, `gentle-browser …` and `gentle-screen …` (the
