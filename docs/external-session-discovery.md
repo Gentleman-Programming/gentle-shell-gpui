@@ -60,3 +60,18 @@ Stage 8C adds visual discovery controls. 8D/8E add workspace mapping and actual
 attach/detach; stage 9 adds chat integration. No UI or automatic install is
 claimed here. Platform compilation and the real smoke test must pass locally
 before closing stage 8B.
+
+## Stage 8C — discovery screen (first increment)
+
+Open the title-bar Configuration menu and choose **External sessions**. The
+read-only screen follows the global catalog and provides an All machines filter
+and a filter per configured source. Each source shows its connection state and
+the last known sessions (model, directory, PID, instance ID and agent state).
+Unavailable sources show their previous rows as Last seen, never as live agents.
+
+Use the same environment variables as stage 8B for this increment. Persistent
+machine configuration is still pending. No attach button or workspace mutation
+is provided yet. The list is capped at 200 visible rows.
+
+Run `cargo test -p gentle-shell-gpui --locked external_discovery` and smoke-test
+the menu, the machine filters, changing agent activity and loss/recovery of SSH.
