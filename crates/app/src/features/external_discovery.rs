@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     path::PathBuf,
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 
@@ -11,6 +12,7 @@ use gpui_kit::{App, BorrowAppContext as _, Global, Task};
 use serde::{Deserialize, Serialize};
 use smol::{future, io::AsyncReadExt as _, process::Command, Timer};
 
+pub(crate) mod askpass;
 mod attachment;
 mod config;
 mod installation;
@@ -98,6 +100,10 @@ struct Remote {
     cli: String,
     #[serde(default)]
     node: Option<String>,
+    #[serde(default)]
+    password_auth: bool,
+    #[serde(default)]
+    remember_password: bool,
 }
 
 #[derive(Clone)]
@@ -107,6 +113,7 @@ struct Source {
     cli: PathBuf,
     node: Option<PathBuf>,
     remote: Option<Remote>,
+    password: Option<Arc<askpass::Secret>>,
 }
 
 impl Source {
@@ -123,6 +130,7 @@ impl Source {
             cli: PathBuf::new(),
             node: None,
             remote: None,
+            password: None,
         }
     }
 
@@ -131,9 +139,12 @@ impl Source {
         local: &str,
         remote_operation: &str,
         instance: Option<&str>,
-    ) -> Result<Command, String> {
+    ) -> Result<askpass::PreparedCommand, String> {
         if self.automatic && let Some(remote) = &self.remote {
-            return ssh_auto::command(&remote.host, local, instance).await;
+            let password = if remote.password_auth {
+                Some(self.password.as_ref().ok_or("Password required. Edit this machine and enter its password.")?)
+            } else { None };
+            return ssh_auto::command(&remote.host, local, instance, password).await;
         }
         let installation = if self.automatic {
             Some(installation::resolve().await?)
@@ -159,7 +170,7 @@ impl Source {
             if let Some(instance) = instance {
                 command.arg(instance);
             }
-            return Ok(command);
+            return Ok(command.into());
         }
         command.env("GENTLE_BRIDGE_CLI", &self.cli);
         if let Some(node) = &self.node {
@@ -181,7 +192,11 @@ impl Source {
             command.arg(instance);
         }
         command.stderr(Stdio::null()).kill_on_drop(true);
-        Ok(command)
+        Ok(command.into())
+    }
+
+    fn password_mode(&self) -> bool {
+        self.remote.as_ref().is_some_and(|remote| remote.password_auth)
     }
 
     async fn list(&self) -> Result<Vec<Session>, String> {
@@ -205,6 +220,9 @@ impl Source {
                 }
                 let status = child.status().await.map_err(|e| e.to_string())?;
                 if !status.success() {
+                    if self.password_mode() && status.code() == Some(255) {
+                        return Err("SSH connection failed. Verify password, host key and network; save settings to retry.".into());
+                    }
                     return Err(format!("Discovery helper exited: {status}"));
                 }
                 decode(&bytes)
@@ -238,6 +256,7 @@ fn configured_sources(
             cli: cli.clone(),
             node: None,
             remote: None,
+            password: None,
         }
     }];
     for remote in remotes {
@@ -249,6 +268,8 @@ fn configured_sources(
             || !ids.insert(remote.id.as_str())
             || !ssh_auto::valid_host(&remote.host)
             || (remote.cli.is_empty() && remote.node.is_some())
+            || (remote.password_auth && (!remote.cli.is_empty() || !remote.host.contains('@')))
+            || (remote.remember_password && !remote.password_auth)
         {
             return Err("Invalid or duplicate external discovery source".into());
         }
@@ -258,6 +279,7 @@ fn configured_sources(
             cli: cli.clone(),
             node: None,
             remote: Some(remote.clone()),
+            password: None,
         });
     }
     Ok(sources)
@@ -332,6 +354,7 @@ pub struct ExternalDiscovery {
     generation: u64,
     attachments: BTreeMap<attachment::Key, attachment::Entry>,
     attachment_token: u64,
+    passwords: BTreeMap<String, Arc<askpass::Secret>>,
     _tasks: Vec<Task<()>>,
 }
 
@@ -359,10 +382,21 @@ pub fn init(cx: &mut App) {
     }
 }
 
-fn save_config(config: Config, cx: &mut App) -> Result<(), String> {
+fn save_config(
+    config: Config,
+    pending: BTreeMap<String, Arc<askpass::Secret>>,
+    cx: &mut App,
+) -> Result<(), String> {
     let sources = config.sources()?;
     config::save(&config)?;
-    cx.global_mut::<ExternalDiscovery>().config = config;
+    let catalog = cx.global_mut::<ExternalDiscovery>();
+    catalog.passwords.retain(|host, _| {
+        config.remotes.iter().any(|r| r.password_auth && &r.host == host)
+    });
+    catalog.passwords.extend(pending.into_iter().filter(|(host, _)| {
+        config.remotes.iter().any(|r| r.password_auth && &r.host == host)
+    }));
+    catalog.config = config;
     start_sources(sources, cx);
     Ok(())
 }
@@ -377,7 +411,10 @@ fn start_sources(sources: Vec<Source>, cx: &mut App) {
         catalog.generation
     });
     let log = std::env::var_os("GENTLE_BRIDGE_DISCOVERY_LOG").is_some_and(|v| v == "1");
-    for source in sources {
+    for mut source in sources {
+        if let Some(remote) = &source.remote {
+            source.password = cx.global::<ExternalDiscovery>().passwords.get(&remote.host).cloned();
+        }
         let id = source.id().to_owned();
         let label = source.remote.as_ref().map_or_else(
             || "Local machine".to_string(),
@@ -391,12 +428,36 @@ fn start_sources(sources: Vec<Source>, cx: &mut App) {
             },
         );
         let task = cx.spawn(async move |cx| {
+            if let Some(remote) = &source.remote
+                && remote.password_auth && remote.remember_password && source.password.is_none()
+            {
+                let host = remote.host.clone();
+                let key = askpass::credential_key(&host);
+                if let Ok(Some((account, bytes))) = cx.update(|cx| cx.read_credentials(&key)).await
+                    && account == host
+                    && let Ok(secret) = askpass::Secret::new(bytes)
+                {
+                    let secret = Arc::new(secret);
+                    let current = cx.update(|cx| {
+                        let catalog = cx.global_mut::<ExternalDiscovery>();
+                        if catalog.generation != generation { return false; }
+                        catalog.passwords.insert(host, secret.clone());
+                        true
+                    });
+                    if !current { return; }
+                    source.password = Some(secret);
+                }
+            }
             loop {
                 let worker_source = source.clone();
                 let result = cx
                     .background_executor()
                     .spawn(async move { worker_source.list().await })
                     .await;
+                let stop_password_retry = source.password_mode()
+                    && result.as_ref().is_err_and(|error| {
+                        error.starts_with("SSH connection failed") || error.starts_with("Password required")
+                    });
                 let source_exists = cx.update(|cx| {
                     let catalog = cx.global::<ExternalDiscovery>();
                     if catalog.generation != generation {
@@ -428,7 +489,7 @@ fn start_sources(sources: Vec<Source>, cx: &mut App) {
                         true
                     })
                 });
-                if !source_exists {
+                if !source_exists || stop_password_retry {
                     break;
                 }
                 cx.background_executor().timer(INTERVAL).await;
@@ -487,6 +548,8 @@ mod tests {
             host: "host".into(),
             cli: "/bridge/cli.ts".into(),
             node: None,
+            password_auth: false,
+            remember_password: false,
         };
         let root = std::env::current_dir().unwrap();
         assert!(configured_sources(root.join("helper"), root.join("cli.ts"), &[remote], false).is_err());
