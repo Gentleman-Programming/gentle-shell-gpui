@@ -28,20 +28,39 @@ impl ExternalSessionsView {
     }
 }
 
-fn row_status(row: &Session, state: &State) -> (&'static str, Hsla) {
-    if matches!(state, State::Unavailable(_)) {
-        ("Last seen", ui::muted())
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowStatus {
+    Stale,
+    Suspended,
+    Working,
+    Idle,
+}
+
+fn row_status(row: &Session, state: &State) -> RowStatus {
+    if !matches!(state, State::Ready) {
+        RowStatus::Stale
     } else if row.process_state == ProcessState::Suspended {
-        ("Suspended", ui::warning())
+        RowStatus::Suspended
     } else if row.status == AgentStatus::Working {
-        ("Working", ui::accent())
+        RowStatus::Working
     } else {
-        ("Idle", ui::muted())
+        RowStatus::Idle
     }
 }
 
-fn session_row(row: &Session, state: &State) -> impl IntoElement {
-    let (label, color) = row_status(row, state);
+impl RowStatus {
+    fn display(self) -> (&'static str, Hsla) {
+        match self {
+            Self::Stale => ("Last seen", ui::muted()),
+            Self::Suspended => ("Suspended", ui::warning()),
+            Self::Working => ("Working", ui::accent()),
+            Self::Idle => ("Idle", ui::muted()),
+        }
+    }
+}
+
+fn session_row(row: &Session, state: &State) -> Div {
+    let (label, color) = row_status(row, state).display();
     h_flex()
         .gap_3()
         .px_3()
@@ -258,5 +277,31 @@ impl Render for ExternalSessionsView {
                         .child("Read-only discovery · refreshes automatically · closing this view does not stop agents."),
                 ),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_rows_never_show_live_working_status() {
+        let mut row: Session = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "protocolVersion": 1,
+            "instanceId": "00000000-0000-4000-8000-000000000001",
+            "pid": 42, "sessionId": "session", "cwd": "/project",
+            "model": null, "status": "working", "processState": "running"
+        }))
+        .unwrap();
+        assert_eq!(row_status(&row, &State::Ready), RowStatus::Working);
+        assert_eq!(
+            row_status(&row, &State::Unavailable("offline".into())),
+            RowStatus::Stale
+        );
+        row.process_state = ProcessState::Suspended;
+        assert_eq!(row_status(&row, &State::Ready), RowStatus::Suspended);
+        row.process_state = ProcessState::Running;
+        row.status = AgentStatus::Idle;
+        assert_eq!(row_status(&row, &State::Ready), RowStatus::Idle);
     }
 }
