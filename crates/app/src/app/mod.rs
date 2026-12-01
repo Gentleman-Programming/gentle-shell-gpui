@@ -135,6 +135,7 @@ pub fn run(
         crate::features::session::input_style::init(cx);
         crate::shared::vim_keys::init(cx);
         crate::features::backend::init(cx);
+        crate::features::external_discovery::init(cx);
         workspace::last_tab::init(cx);
         crate::features::diagnostics::start(cx);
 
