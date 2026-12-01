@@ -8,7 +8,7 @@ use gpui_kit::*;
 
 use super::{
     AgentStatus, Config, ExternalDiscovery, ProcessState, Remote, Session, Snapshot, State,
-    WorkspaceKey, workspaces::groups,
+    WorkspaceKey, attachment::{self, Key, Phase}, workspaces::groups,
 };
 use crate::shared::ui;
 
@@ -281,14 +281,28 @@ impl RowStatus {
     }
 }
 
-fn session_row(row: &Session, state: &State) -> Div {
+fn session_row(source: &str, row: &Session, state: &State, catalog: &ExternalDiscovery) -> Div {
     let (label, color) = row_status(row, state).display();
-    h_flex()
+    let key = Key { source: source.into(), instance: row.instance_id.clone() };
+    let phase = catalog.attachments.get(&key).map(|entry| entry.phase.clone());
+    let can_attach = matches!(state, State::Ready) && row.process_state == ProcessState::Running;
+    let active = matches!(phase, Some(Phase::Connecting | Phase::Attached));
+    let action_label = match &phase {
+        Some(Phase::Connecting) => "Cancel",
+        Some(Phase::Attached) => "Detach",
+        Some(Phase::Failed(_)) => "Retry",
+        None => "Attach",
+    };
+    let attachment_label = match &phase {
+        Some(Phase::Connecting) => Some(("Connecting…", ui::muted())),
+        Some(Phase::Attached) => Some(("Attached", ui::accent())),
+        Some(Phase::Failed(_)) => Some(("Connection failed", ui::warning())),
+        None => None,
+    };
+    let error = match phase { Some(Phase::Failed(error)) => Some(error), _ => None };
+    let button_id = SharedString::from(format!("external-attach-{}-{}", key.source, key.instance));
+    v_flex().gap_1().p_2().rounded_md().bg(ui::well()).child(h_flex()
         .gap_3()
-        .px_3()
-        .py_2()
-        .rounded_md()
-        .bg(ui::well())
         .child(Icon::new(IconName::Bot).small().text_color(ui::muted()))
         .child(
             v_flex()
@@ -317,7 +331,22 @@ fn session_row(row: &Session, state: &State) -> Div {
                         .child(format!("PID {} · {}", row.pid, row.instance_id)),
                 ),
         )
-        .child(ui::chip(label, color).flex_shrink_0())
+        .child(ui::chip(label, color).flex_shrink_0()))
+        .child(
+            h_flex().gap_2()
+                .when_some(attachment_label, |d, (label, color)| d.child(ui::chip(label, color)))
+                .child(div().flex_1())
+                .when(active || can_attach, |d| {
+                    d.child(Button::new(button_id).small().ghost().label(action_label)
+                        .on_click(move |_, _, cx| {
+                            if active { attachment::detach(&key, cx); }
+                            else { attachment::attach(key.clone(), cx); }
+                        }))
+                }),
+        )
+        .when_some(error, |d, error| {
+            d.child(div().text_xs().text_color(ui::warning()).child(error))
+        })
 }
 
 fn source_section(
@@ -326,6 +355,7 @@ fn source_section(
     selected: Option<&str>,
     query: &str,
     remaining: &mut usize,
+    catalog: &ExternalDiscovery,
 ) -> Div {
     let (label, color) = match &snapshot.state {
         State::Loading => ("Connecting", ui::muted()),
@@ -371,7 +401,7 @@ fn source_section(
                         )
                         .child(ui::chip(format!("{} agents", rows.len()), ui::muted())),
                 )
-                .children(rows.into_iter().take(count).map(|row| session_row(row, &snapshot.state))),
+                .children(rows.into_iter().take(count).map(|row| session_row(id, row, &snapshot.state, catalog))),
         );
     }
     v_flex()
@@ -458,19 +488,20 @@ impl Render for ExternalSessionsView {
         let mut remaining = MAX_ROWS;
         let sections: Vec<_> = catalog
             .into_iter()
-            .flat_map(|c| c.sources.iter())
-            .filter(|(id, _)| {
+            .flat_map(|c| c.sources.iter().map(move |(id, snapshot)| (c, id, snapshot)))
+            .filter(|(_, id, _)| {
                 self.source
                     .as_ref()
                     .is_none_or(|selected| selected == *id)
             })
-            .map(|(id, snapshot)| {
+            .map(|(catalog, id, snapshot)| {
                 source_section(
                     id,
                     snapshot,
                     self.workspace.as_ref().map(|key| key.cwd.as_str()),
                     &query,
                     &mut remaining,
+                    catalog,
                 )
             })
             .collect();
@@ -603,7 +634,7 @@ impl Render for ExternalSessionsView {
                         .border_color(ui::border())
                         .text_xs()
                         .text_color(ui::muted())
-                        .child("Read-only discovery · refreshes automatically · closing this view does not stop agents."),
+                        .child("Attach / Detach affects only the connection. Closing this view does not stop agents."),
                 );
         if self.docked {
             panel.into_any_element()
