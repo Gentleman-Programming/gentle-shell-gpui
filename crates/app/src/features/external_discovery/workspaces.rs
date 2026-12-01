@@ -31,15 +31,17 @@ impl ExternalDiscovery {
         self.sources
             .iter()
             .flat_map(|(source, snapshot)| {
-                groups(snapshot).into_iter().map(move |(cwd, sessions)| WorkspaceSummary {
-                    key: WorkspaceKey {
-                        source: source.clone(),
-                        cwd: cwd.to_owned(),
-                    },
-                    machine: snapshot.label.clone(),
-                    sessions: sessions.len(),
-                    live: snapshot.state == State::Ready,
-                })
+                groups(snapshot)
+                    .into_iter()
+                    .map(move |(cwd, sessions)| WorkspaceSummary {
+                        key: WorkspaceKey {
+                            source: source.clone(),
+                            cwd: cwd.to_owned(),
+                        },
+                        machine: snapshot.label.clone(),
+                        sessions: sessions.len(),
+                        live: snapshot.state == State::Ready,
+                    })
             })
             .collect()
     }
@@ -61,17 +63,27 @@ mod tests {
     #[test]
     fn group_identity_includes_the_machine_and_exact_remote_path() {
         let mut catalog = ExternalDiscovery::default();
-        let rows = vec![session("a", "/same"), session("b", "/same"), session("c", "/other")];
+        let rows = vec![
+            session("a", "/same"),
+            session("b", "/same"),
+            session("c", "/other"),
+        ];
         for source in ["local", "remote"] {
-            catalog.sources.insert(source.into(), Snapshot {
-                label: source.into(),
-                state: State::Ready,
-                sessions: rows.clone(),
-            });
+            catalog.sources.insert(
+                source.into(),
+                Snapshot {
+                    label: source.into(),
+                    state: State::Ready,
+                    sessions: rows.clone(),
+                },
+            );
         }
         let groups = catalog.workspaces();
         assert_eq!(groups.len(), 4);
-        let same: Vec<_> = groups.iter().filter(|group| group.key.cwd == "/same").collect();
+        let same: Vec<_> = groups
+            .iter()
+            .filter(|group| group.key.cwd == "/same")
+            .collect();
         assert_eq!(same.len(), 2);
         assert_ne!(same[0].key, same[1].key);
         assert!(same.iter().all(|group| group.sessions == 2 && group.live));
@@ -93,7 +105,11 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].key.cwd, "/new");
         assert!(groups[0].live);
-        catalog.sources.get_mut("remote").unwrap().finish(Ok(vec![]));
+        catalog
+            .sources
+            .get_mut("remote")
+            .unwrap()
+            .finish(Ok(vec![]));
         assert!(catalog.workspaces().is_empty());
     }
 }
