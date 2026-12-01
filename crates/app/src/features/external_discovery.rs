@@ -364,6 +364,7 @@ pub struct ExternalDiscovery {
     attachment_token: u64,
     passwords: BTreeMap<String, Arc<askpass::Secret>>,
     installing: bool,
+    saving_settings: bool,
     install_notice: Option<String>,
     _tasks: Vec<Task<()>>,
 }
