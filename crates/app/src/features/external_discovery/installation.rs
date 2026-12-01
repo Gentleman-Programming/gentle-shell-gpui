@@ -8,6 +8,52 @@ use serde::Deserialize;
 
 const MAX_BYTES: u64 = 16 * 1024;
 
+pub(super) const WINDOWS_LOCATOR_SCRIPT: &str = r#"
+$ErrorActionPreference='Stop'
+$sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User
+$allowed=@($sid.Value,'S-1-5-18','S-1-5-32-544')
+$root=$env:GENTLE_BRIDGE_WINDOWS_STATE_ROOT
+if (-not $root) {
+  $key=[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\'+$sid.Value)
+  if ($null -eq $key) { throw 'Missing account profile' }
+  try { $profile=$key.GetValue('ProfileImagePath',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) } finally { $key.Dispose() }
+  if ([string]::IsNullOrWhiteSpace($profile)) { throw 'Missing profile path' }
+  $drive=[IO.Path]::GetPathRoot([Environment]::SystemDirectory).TrimEnd([char]92)
+  $system=[IO.Path]::GetDirectoryName([Environment]::SystemDirectory)
+  $profile=$profile -replace '%SystemDrive%',$drive -replace '%SystemRoot%',$system
+  if ($profile.Contains('%')) { throw 'Unsupported profile environment references' }
+  $root=[IO.Path]::Combine($profile,'AppData','Local','gentle-session-bridge')
+}
+if ($root -notmatch '^[A-Za-z]:[\\/]') { throw 'Invalid bridge state root' }
+$file=[IO.Path]::Combine($root,'installation.json')
+if (-not [IO.File]::Exists($file)) { exit 3 }
+foreach ($p in @($root,$file)) {
+  $attr=[IO.File]::GetAttributes($p)
+  if ($attr -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsafe locator reparse point' }
+  if ($p -eq $root) {
+    $acl=[IO.Directory]::GetAccessControl($p)
+    if (-not $acl.AreAccessRulesProtected) { throw 'Unsafe locator directory ACL' }
+  } else { $acl=[IO.File]::GetAccessControl($p) }
+  if ($acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $sid.Value) { throw 'Unsafe locator owner' }
+  foreach ($rule in $acl.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier])) {
+    if ($rule.AccessControlType -eq 'Allow' -and $allowed -notcontains $rule.IdentityReference.Value) { throw 'Unsafe locator ACL' }
+  }
+}
+$stream=[IO.File]::Open($file,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+try {
+  $buffer=New-Object byte[] 16385
+  $count=0
+  while ($count -lt $buffer.Length) {
+    $n=$stream.Read($buffer,$count,$buffer.Length-$count)
+    if ($n -eq 0) { break }
+    $count+=$n
+  }
+  $output=[Console]::OpenStandardOutput()
+  $output.Write($buffer,0,$count)
+  $output.Flush()
+} finally { $stream.Dispose() }
+"#;
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Installation {
@@ -108,51 +154,7 @@ async fn read_locator() -> Result<Vec<u8>, String> {
     use std::os::windows::process::CommandExt as _;
     // Resolve the registered profile by SID, matching the extension, and
     // reject reparse points or ACLs permitting unrelated accounts.
-    let script = r#"
-$ErrorActionPreference='Stop'
-$sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User
-$allowed=@($sid.Value,'S-1-5-18','S-1-5-32-544')
-$root=$env:GENTLE_BRIDGE_WINDOWS_STATE_ROOT
-if (-not $root) {
-  $key=[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\'+$sid.Value)
-  if ($null -eq $key) { throw 'Missing account profile' }
-  try { $profile=$key.GetValue('ProfileImagePath',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) } finally { $key.Dispose() }
-  if ([string]::IsNullOrWhiteSpace($profile)) { throw 'Missing profile path' }
-  $drive=[IO.Path]::GetPathRoot([Environment]::SystemDirectory).TrimEnd([char]92)
-  $system=[IO.Path]::GetDirectoryName([Environment]::SystemDirectory)
-  $profile=$profile -replace '%SystemDrive%',$drive -replace '%SystemRoot%',$system
-  if ($profile.Contains('%')) { throw 'Unsupported profile environment references' }
-  $root=[IO.Path]::Combine($profile,'AppData','Local','gentle-session-bridge')
-}
-if ($root -notmatch '^[A-Za-z]:[\\/]') { throw 'Invalid bridge state root' }
-$file=[IO.Path]::Combine($root,'installation.json')
-if (-not [IO.File]::Exists($file)) { exit 3 }
-foreach ($p in @($root,$file)) {
-  $attr=[IO.File]::GetAttributes($p)
-  if ($attr -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsafe locator reparse point' }
-  if ($p -eq $root) {
-    $acl=[IO.Directory]::GetAccessControl($p)
-    if (-not $acl.AreAccessRulesProtected) { throw 'Unsafe locator directory ACL' }
-  } else { $acl=[IO.File]::GetAccessControl($p) }
-  if ($acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $sid.Value) { throw 'Unsafe locator owner' }
-  foreach ($rule in $acl.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier])) {
-    if ($rule.AccessControlType -eq 'Allow' -and $allowed -notcontains $rule.IdentityReference.Value) { throw 'Unsafe locator ACL' }
-  }
-}
-$stream=[IO.File]::Open($file,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
-try {
-  $buffer=New-Object byte[] 16385
-  $count=0
-  while ($count -lt $buffer.Length) {
-    $n=$stream.Read($buffer,$count,$buffer.Length-$count)
-    if ($n -eq 0) { break }
-    $count+=$n
-  }
-  $output=[Console]::OpenStandardOutput()
-  $output.Write($buffer,0,$count)
-  $output.Flush()
-} finally { $stream.Dispose() }
-"#;
+    let script = WINDOWS_LOCATOR_SCRIPT;
     let system = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
