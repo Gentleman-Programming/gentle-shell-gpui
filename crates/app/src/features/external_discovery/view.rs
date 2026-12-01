@@ -6,7 +6,10 @@ use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{AgentStatus, Config, ExternalDiscovery, ProcessState, Remote, Session, Snapshot, State};
+use super::{
+    AgentStatus, Config, ExternalDiscovery, ProcessState, Remote, Session, Snapshot, State,
+    WorkspaceKey, workspaces::groups,
+};
 use crate::shared::ui;
 
 const MAX_ROWS: usize = 200;
@@ -15,6 +18,7 @@ pub struct Close;
 
 pub struct ExternalSessionsView {
     source: Option<String>,
+    workspace: Option<WorkspaceKey>,
     editing: bool,
     enabled: bool,
     bin: Entity<InputState>,
@@ -49,6 +53,7 @@ impl ExternalSessionsView {
         };
         Self {
             source: None,
+            workspace: None,
             editing: !config.enabled || notice.is_some(),
             enabled: config.enabled,
             bin: input(
@@ -74,6 +79,13 @@ impl ExternalSessionsView {
             notice,
             _subscription: cx.observe_global::<ExternalDiscovery>(|_, cx| cx.notify()),
         }
+    }
+
+    /// Open an external workspace without touching the native pane tree.
+    pub fn show_workspace(&mut self, key: WorkspaceKey) {
+        self.source = Some(key.source.clone());
+        self.workspace = Some(key);
+        self.editing = false;
     }
 
     fn value(input: &Entity<InputState>, cx: &App) -> String {
@@ -150,6 +162,7 @@ impl ExternalSessionsView {
                 self.notice = None;
                 self.editing = false;
                 self.source = None;
+                self.workspace = None;
             }
             Err(error) => self.notice = Some(error),
         }
@@ -282,14 +295,53 @@ fn session_row(row: &Session, state: &State) -> Div {
         .child(ui::chip(label, color).flex_shrink_0())
 }
 
-fn source_section(id: &str, snapshot: &Snapshot, remaining: &mut usize) -> Div {
+fn source_section(
+    id: &str,
+    snapshot: &Snapshot,
+    selected: Option<&str>,
+    remaining: &mut usize,
+) -> Div {
     let (label, color) = match &snapshot.state {
         State::Loading => ("Connecting", ui::muted()),
         State::Ready => ("Ready", ui::accent()),
         State::Unavailable(_) => ("Unavailable", ui::warning()),
     };
-    let count = snapshot.sessions.len().min(*remaining);
-    *remaining -= count;
+    let groups = groups(snapshot);
+    let workspace_count = groups.len();
+    let total = groups
+        .iter()
+        .filter(|(cwd, _)| selected.is_none_or(|key| key == **cwd))
+        .map(|(_, rows)| rows.len())
+        .sum::<usize>();
+    let mut shown = 0;
+    let mut sections = Vec::new();
+    for (cwd, rows) in groups {
+        if selected.is_some_and(|key| key != cwd) || *remaining == 0 {
+            continue;
+        }
+        let count = rows.len().min(*remaining);
+        *remaining -= count;
+        shown += count;
+        sections.push(
+            v_flex()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(Icon::new(IconName::Folder).small().text_color(ui::muted()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(cwd.to_owned()),
+                        )
+                        .child(ui::chip(format!("{} agents", rows.len()), ui::muted())),
+                )
+                .children(rows.into_iter().take(count).map(|row| session_row(row, &snapshot.state))),
+        );
+    }
     v_flex()
         .gap_2()
         .p_3()
@@ -321,7 +373,7 @@ fn source_section(id: &str, snapshot: &Snapshot, remaining: &mut usize) -> Div {
                     div()
                         .text_xs()
                         .text_color(ui::muted())
-                        .child(format!("{} sessions", snapshot.sessions.len())),
+                        .child(format!("{workspace_count} workspaces · {} sessions", snapshot.sessions.len())),
                 )
                 .child(ui::chip(label, color)),
         )
@@ -332,7 +384,7 @@ fn source_section(id: &str, snapshot: &Snapshot, remaining: &mut usize) -> Div {
             },
             |d, error| d.child(div().text_xs().text_color(ui::warning()).child(error)),
         )
-        .when(snapshot.sessions.is_empty(), |d| {
+        .when(total == 0, |d| {
             d.child(
                 div()
                     .py_2()
@@ -340,19 +392,14 @@ fn source_section(id: &str, snapshot: &Snapshot, remaining: &mut usize) -> Div {
                     .text_color(ui::muted())
                     .child(match &snapshot.state {
                         State::Loading => "Looking for sessions…",
+                        State::Ready if selected.is_some() => "No running sessions remain in this workspace.",
                         State::Ready => "No running sessions found.",
                         State::Unavailable(_) => "No last-known sessions.",
                     }),
             )
         })
-        .children(
-            snapshot
-                .sessions
-                .iter()
-                .take(count)
-                .map(|row| session_row(row, &snapshot.state)),
-        )
-        .when(count < snapshot.sessions.len(), |d| {
+        .children(sections)
+        .when(shown < total, |d| {
             d.child(
                 div()
                     .text_xs()
@@ -370,6 +417,7 @@ impl Render for ExternalSessionsView {
             .unwrap_or_default();
         if self.source.as_ref().is_some_and(|source| !ids.contains(source)) {
             self.source = None;
+            self.workspace = None;
         }
         let mut remaining = MAX_ROWS;
         let sections: Vec<_> = catalog
@@ -380,7 +428,14 @@ impl Render for ExternalSessionsView {
                     .as_ref()
                     .is_none_or(|selected| selected == *id)
             })
-            .map(|(id, snapshot)| source_section(id, snapshot, &mut remaining))
+            .map(|(id, snapshot)| {
+                source_section(
+                    id,
+                    snapshot,
+                    self.workspace.as_ref().map(|key| key.cwd.as_str()),
+                    &mut remaining,
+                )
+            })
             .collect();
         let error = catalog.and_then(|c| c.configuration_error.clone());
         let mut filters = vec![None];
@@ -398,10 +453,12 @@ impl Render for ExternalSessionsView {
                     .selected(active)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.source = id.clone();
+                        this.workspace = None;
                         cx.notify();
                     }))
             })
             .collect();
+        let workspace_path = self.workspace.as_ref().map(|key| key.cwd.clone());
         let settings = self.editing.then(|| self.settings(cx));
         let (backdrop, panel) = ui::workspace_screen(Some(760.));
         backdrop.occlude().child(ui::pop_in(
@@ -443,6 +500,25 @@ impl Render for ExternalSessionsView {
                         .id("external-filters")
                         .child(h_flex().flex_wrap().gap_1().px_4().py_3().children(filters)),
                 ))
+                .when_some(workspace_path.filter(|_| !self.editing), |panel, cwd| {
+                    panel.child(
+                        h_flex()
+                            .px_4()
+                            .gap_2()
+                            .child(Icon::new(IconName::Folder).small().text_color(ui::muted()))
+                            .child(div().flex_1().min_w_0().text_sm().child(cwd))
+                            .child(
+                                Button::new("external-clear-workspace")
+                                    .small()
+                                    .ghost()
+                                    .label("All workspaces")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.workspace = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                })
                 .child(
                     div()
                         .id("external-sessions-body")
