@@ -186,3 +186,33 @@ Record the OS and result when testing. Windows-to-Linux is the initial manual
 target; Linux desktop, reverse SSH and macOS should be reported separately
 rather than inferred from the automated relay. Chat, history and prompt
 control from GPUI remain outside this stage.
+
+## Stage 8G.2 — automatic local discovery
+
+Use feat/08g2-local-auto-discovery in both repositories. Build the extension
+JavaScript distribution with npm run build and start a UI-enabled session with
+the updated extension. In External sessions → Configure, choose Automatic
+under Local discovery, enable discovery and Save and apply. No local paths,
+PATH lookup for Node, or Rust discovery helper are required for the local
+source. GPUI reads the account-private installation locator, checks the schema,
+protocol and platform, and uses the registered absolute Node, CLI and registry
+paths. It resolves again on the next poll so a session started later appears
+without restarting GPUI. Attach/Detach uses the same existing desktop contract.
+
+Fresh settings with no legacy environment helper use automatic local discovery.
+Existing saved settings and explicit disabled settings are preserved; choose
+Automatic to migrate a previously manual local setup. If legacy SSH machines
+exist, retain their previous helper executable and local CLI values in
+Advanced paths (legacy SSH). They are not used for the automatic local source.
+Automatic remote alias discovery and password authentication are later stages.
+
+If the locator is missing or the installation moved, the local source shows an
+actionable error and retries. Start the updated extension again to register
+its paths. The Windows state-root override must match between the TUI and GPUI.
+No network connection, installation, or external agent starts automatically.
+
+Manual checks: choose Automatic, clear the local paths when no legacy SSH
+machines are configured, restart GPUI in a fresh terminal, start two local
+sessions in different folders, attach/detach and close one session. Also check
+that a missing locator recovers when the extension registers, and that an
+explicitly disabled configuration survives restart.
