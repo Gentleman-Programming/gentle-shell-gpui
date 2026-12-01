@@ -32,6 +32,8 @@ pub struct ExternalSessionsView {
     ssh_scanning: bool,
     ssh_notice: Option<String>,
     install_source: Entity<InputState>,
+    suggested_source: Option<String>,
+    suggesting_source: bool,
     install_target: String,
     install_confirm: bool,
     enabled: bool,
@@ -98,6 +100,8 @@ impl ExternalSessionsView {
             ssh_scanning: false,
             ssh_notice: None,
             install_source: input("git:github.com/owner/gentle-session-bridge@commit", String::new()),
+            suggested_source: None,
+            suggesting_source: false,
             install_target: "local".into(),
             install_confirm: false,
             enabled: config.enabled,
@@ -439,9 +443,30 @@ impl ExternalSessionsView {
         cx.notify();
     }
 
+    fn suggest_install_source(&mut self, cx: &mut Context<Self>) {
+        if self.suggesting_source || self.saving { return; }
+        self.suggesting_source = true;
+        self.install_confirm = false;
+        self.suggested_source = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(super::installer::suggested_source()).await;
+            let _ = this.update(cx, |this, cx| {
+                this.suggesting_source = false;
+                this.install_confirm = false;
+                match result {
+                    Ok(source) => { this.suggested_source = Some(source); this.notice = None; }
+                    Err(error) => { this.notice = Some(error); }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
     fn start_install(&mut self, cx: &mut Context<Self>) {
         if self.saving || !self.install_confirm { return; }
-        let source = Self::value(&self.install_source, cx);
+        let mut source = Self::value(&self.install_source, cx);
+        if source.is_empty() { source = self.suggested_source.clone().unwrap_or_default(); }
         if !super::installer::valid_source(&source) {
             self.notice = Some("Enter a pinned Git source for gentle-session-bridge (40-character commit SHA).".into());
             cx.notify();
@@ -679,7 +704,11 @@ impl ExternalSessionsView {
             .child(div().pt_3().font_weight(FontWeight::SEMIBOLD).child("Install / update session bridge"))
             .child(div().text_xs().text_color(ui::muted()).child("Select a saved machine and a trusted, commit-pinned Git package source. Runs Gentle Shell's package installer on that machine, without stopping agents."))
             .child(h_flex().gap_1().flex_wrap().children(target_rows))
-            .child(Self::field("Pinned bridge Git source", &self.install_source))
+            .child(Button::new("bridge-install-suggest").small().ghost()
+                .label(if self.suggesting_source { "Reading local checkout…" } else { "Use installed local bridge source" })
+                .on_click(cx.listener(|this, _, _, cx| this.suggest_install_source(cx))))
+            .when_some(self.suggested_source.clone(), |d, source| d.child(div().text_xs().text_color(ui::muted()).child(format!("Suggested source: {source}"))))
+            .child(Self::field("Pinned bridge Git source (optional override)", &self.install_source))
             .child(Button::new("bridge-install-confirm").small().ghost().selected(self.install_confirm)
                 .label(if self.install_confirm { "Authorized for this operation" } else { "Authorize package installation on selected machine" })
                 .on_click(cx.listener(|this, _, _, cx| {
