@@ -24,6 +24,8 @@ pub struct ExternalSessionsView {
     editing: bool,
     docked: bool,
     enabled: bool,
+    automatic_local: bool,
+    advanced_local: bool,
     bin: Entity<InputState>,
     cli: Entity<InputState>,
     node: Entity<InputState>,
@@ -70,6 +72,8 @@ impl ExternalSessionsView {
             editing: !config.enabled || notice.is_some(),
             docked: false,
             enabled: config.enabled,
+            automatic_local: config.automatic_local,
+            advanced_local: !config.automatic_local || !config.remotes.is_empty(),
             bin: input(
                 "Absolute path to gentle-bridge-discovery",
                 config.bin.to_string_lossy().into_owned(),
@@ -177,6 +181,7 @@ impl ExternalSessionsView {
         let node = Self::value(&self.node, cx);
         let config = Config {
             enabled: self.enabled,
+            automatic_local: self.automatic_local,
             bin: Self::value(&self.bin, cx).into(),
             cli: Self::value(&self.cli, cx).into(),
             node: (!node.is_empty()).then(|| node.into()),
@@ -226,15 +231,39 @@ impl ExternalSessionsView {
         }).collect();
         v_flex()
             .gap_3()
-            .child(div().text_sm().text_color(ui::muted()).child("Choose a trusted local bridge executable. SSH uses the existing verified host keys and authentication."))
+            .child(div().text_sm().text_color(ui::muted()).child("Local sessions can be discovered automatically from the installed extension. Existing SSH machines still use their manual helper settings."))
             .child(h_flex().gap_2()
                 .child(div().flex_1().text_sm().child("External discovery"))
                 .child(Button::new("external-enable").small().ghost().selected(self.enabled)
                     .label(if self.enabled { "Enabled" } else { "Disabled" })
                     .on_click(cx.listener(|this, _, _, cx| { this.enabled = !this.enabled; cx.notify(); }))))
-            .child(Self::field("Discovery executable", &self.bin))
-            .child(Self::field("Local CLI", &self.cli))
-            .child(Self::field("Local Node (optional)", &self.node))
+            .child(h_flex().gap_2()
+                .child(div().flex_1().text_sm().child("Local discovery"))
+                .child(ui::segmented(
+                    "external-local-mode",
+                    &["Automatic", "Manual"],
+                    Some(usize::from(!self.automatic_local)),
+                    cx.listener(|this, index: &usize, _, cx| {
+                        this.automatic_local = *index == 0;
+                        if !this.automatic_local { this.advanced_local = true; }
+                        cx.notify();
+                    }),
+                )))
+            .when(self.automatic_local, |d| d.child(
+                div().text_xs().text_color(ui::muted()).child("Start Gentle Shell with the updated bridge extension once. The local machine will be discovered without paths.")
+            ))
+            .when(self.automatic_local, |d| d.child(
+                Button::new("external-advanced-local").small().ghost()
+                    .label(if self.advanced_local { "Hide advanced paths" } else { "Advanced paths (legacy SSH)" })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.advanced_local = !this.advanced_local;
+                        cx.notify();
+                    }))
+            ))
+            .when(!self.automatic_local || self.advanced_local, |d| d
+                .child(Self::field("Discovery executable", &self.bin))
+                .child(Self::field("Local CLI", &self.cli))
+                .child(Self::field("Local Node (optional)", &self.node)))
             .child(div().pt_2().font_weight(FontWeight::SEMIBOLD).child("Remote machines"))
             .child(div().text_xs().text_color(ui::muted()).child("The machine ID identifies a saved entry. Keep it unchanged when editing an existing machine."))
             .children(rows)
