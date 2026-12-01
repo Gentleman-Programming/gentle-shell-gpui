@@ -69,9 +69,34 @@ and a filter per configured source. Each source shows its connection state and
 the last known sessions (model, directory, PID, instance ID and agent state).
 Unavailable sources show their previous rows as Last seen, never as live agents.
 
-Use the same environment variables as stage 8B for this increment. Persistent
-machine configuration is still pending. No attach button or workspace mutation
-is provided yet. The list is capped at 200 visible rows.
+No attach button or workspace mutation is provided yet. The list is capped at
+200 visible rows. Configure discovery as described below.
 
 Run `cargo test -p gentle-shell-gpui --locked external_discovery` and smoke-test
 the menu, the machine filters, changing agent activity and loss/recovery of SSH.
+
+## Stage 8C.2 — persistent machine settings
+
+Open **External sessions → Configure**. Enable external discovery, enter the
+absolute local discovery executable and local CLI paths, and optionally a Node
+executable. Add a remote by machine ID, SSH host, remote CLI path and optional
+remote Node executable. The ID is the stable key: Edit then Add / update machine
+replaces the entry with that ID. Remove deletes it from the draft. Save and apply
+persists all changes and restarts the source tasks without restarting GPUI.
+Disable and save to stop discovery while retaining the machine settings.
+
+Settings are stored under the app data directory in `external-discovery.json`,
+not in the agent session registry. The file is written through the existing
+atomic settings writer. It stores paths and SSH aliases only; no authentication
+secrets are requested. Saved settings take precedence over environment
+configuration, including an explicit disabled setting. Environment variables
+seed the form only when no settings file exists. Opening or editing the form
+does not apply changes until Save and apply.
+
+A catalog generation prevents late results from obsolete tasks from replacing
+rows in a newly applied configuration. Agents themselves are not stopped.
+Installation and attach remain separate stages.
+
+Manual checks: save local and remote settings, restart the app from a fresh
+terminal without bridge environment variables, edit and remove a remote, and
+disable/re-enable discovery. Check that agents survive all changes.
