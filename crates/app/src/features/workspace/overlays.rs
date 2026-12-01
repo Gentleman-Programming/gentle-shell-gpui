@@ -714,6 +714,15 @@ impl Workspace {
         self.show_overlay(Overlay::Sessions(view), subscription, window, cx);
     }
 
+    pub(super) fn open_external_sessions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::features::external_discovery::{Close, ExternalSessionsView};
+        let view = cx.new(ExternalSessionsView::new);
+        let subscription = cx.subscribe_in(&view, window, |this, _, _: &Close, window, cx| {
+            this.close_overlay(window, cx);
+        });
+        self.show_overlay(Overlay::ExternalSessions(view), subscription, window, cx);
+    }
+
     fn open_fork(
         &mut self,
         session: Entity<SessionView>,
