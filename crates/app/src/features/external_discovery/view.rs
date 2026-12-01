@@ -1,4 +1,6 @@
 //! Read-only discovery screen. Opening it does not create or attach an agent.
+use std::{collections::BTreeMap, sync::Arc};
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -27,6 +29,11 @@ pub struct ExternalSessionsView {
     automatic_local: bool,
     advanced_local: bool,
     advanced_remote: bool,
+    password_auth: bool,
+    remember_password: bool,
+    password: Entity<InputState>,
+    pending_passwords: BTreeMap<String, Arc<super::askpass::Secret>>,
+    saving: bool,
     bin: Entity<InputState>,
     cli: Entity<InputState>,
     node: Entity<InputState>,
@@ -58,6 +65,9 @@ impl ExternalSessionsView {
             window,
             |_, _, _: &InputEvent, _, cx| cx.notify(),
         );
+        let password = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("SSH password").masked(true)
+        });
         let mut input = |placeholder: &'static str, value: String| {
             cx.new(|cx| {
                 InputState::new(window, cx)
@@ -76,6 +86,11 @@ impl ExternalSessionsView {
             automatic_local: config.automatic_local,
             advanced_local: !config.automatic_local || config.remotes.iter().any(|r| !r.cli.is_empty()),
             advanced_remote: false,
+            password_auth: false,
+            remember_password: false,
+            password,
+            pending_passwords: BTreeMap::new(),
+            saving: false,
             bin: input(
                 "Absolute path to gentle-bridge-discovery",
                 config.bin.to_string_lossy().into_owned(),
@@ -124,6 +139,7 @@ impl ExternalSessionsView {
     }
 
     fn add_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving { return; }
         let host = Self::value(&self.remote_host, cx);
         if !super::ssh_auto::valid_host(&host) {
             self.notice = Some("Enter a valid SSH alias or user@host.".into());
@@ -161,11 +177,51 @@ impl ExternalSessionsView {
             cx.notify();
             return;
         }
+        if self.password_auth && (!host.contains('@') || !cli.is_empty()) {
+            self.notice = Some("Password authentication requires direct username@host and automatic discovery.".into());
+            cx.notify();
+            return;
+        }
+        if self.remotes.len() >= 32 && !self.remotes.iter().any(|r| r.id == id) {
+            self.notice = Some("At most 32 remote machines are supported.".into());
+            cx.notify();
+            return;
+        }
+        if self.password_auth {
+            let password = self.password.read(cx).value().to_string();
+            let unchanged = self.remotes.iter().any(|r| {
+                r.host == host && r.id == id && r.password_auth
+                    && r.remember_password == self.remember_password
+            });
+            if password.is_empty() {
+                let available = self.pending_passwords.contains_key(&host)
+                    || cx.global::<ExternalDiscovery>().passwords.contains_key(&host)
+                    || (unchanged && self.remember_password);
+                if !unchanged || !available {
+                    self.notice = Some("Enter the SSH password for this machine.".into());
+                    cx.notify();
+                    return;
+                }
+            } else {
+                match super::askpass::Secret::new(password.into_bytes()) {
+                    Ok(secret) => { self.pending_passwords.insert(host.clone(), Arc::new(secret)); }
+                    Err(error) => {
+                        self.notice = Some(error);
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+        } else {
+            self.pending_passwords.remove(&host);
+        }
         let remote = Remote {
             id,
             host,
             cli,
             node: (!node.is_empty()).then_some(node),
+            password_auth: self.password_auth,
+            remember_password: self.password_auth && self.remember_password,
         };
         if let Some(existing) = self.remotes.iter_mut().find(|r| r.id == remote.id) {
             *existing = remote;
@@ -181,15 +237,19 @@ impl ExternalSessionsView {
             &self.remote_host,
             &self.remote_cli,
             &self.remote_node,
+            &self.password,
         ] {
             field.update(cx, |state, cx| state.set_value("", window, cx));
         }
         self.notice = None;
         self.advanced_remote = false;
+        self.password_auth = false;
+        self.remember_password = false;
         cx.notify();
     }
 
     fn apply(&mut self, cx: &mut Context<Self>) {
+        if self.saving { return; }
         if [
             &self.remote_id,
             &self.remote_host,
@@ -198,6 +258,7 @@ impl ExternalSessionsView {
         ]
         .iter()
         .any(|field| !Self::value(field, cx).is_empty())
+            || !self.password.read(cx).value().is_empty()
         {
             self.notice = Some("Add or update the pending machine before saving.".into());
             cx.notify();
@@ -212,16 +273,66 @@ impl ExternalSessionsView {
             node: (!node.is_empty()).then(|| node.into()),
             remotes: self.remotes.clone(),
         };
-        match super::save_config(config, cx) {
-            Ok(()) => {
-                self.notice = None;
-                self.editing = false;
-                self.source = None;
-                self.workspace = None;
-            }
-            Err(error) => self.notice = Some(error),
+        if let Err(error) = config.sources() {
+            self.notice = Some(error);
+            cx.notify();
+            return;
         }
+        let pending = self.pending_passwords.clone();
+        let previous = cx.global::<ExternalDiscovery>().config.clone();
+        let writes: Vec<_> = config.remotes.iter().filter_map(|remote| {
+            if remote.password_auth && remote.remember_password {
+                pending.get(&remote.host).map(|secret| (remote.host.clone(), secret.clone()))
+            } else { None }
+        }).collect();
+        let deletes: Vec<_> = previous.remotes.iter().filter(|old| {
+            old.password_auth && old.remember_password && !config.remotes.iter().any(|new| {
+                new.host == old.host && new.password_auth && new.remember_password
+            })
+        }).map(|r| r.host.clone()).collect();
+
+        self.saving = true;
+        self.notice = Some("Applying machine settings…".into());
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            for (host, secret) in writes {
+                let key = super::askpass::credential_key(&host);
+                let result = cx.update(|cx| cx.write_credentials(&key, &host, secret.bytes())).await;
+                if result.is_err() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.saving = false;
+                        this.notice = Some("Could not save password in the system credential store. Uncheck Remember password or unlock the store.".into());
+                        cx.notify();
+                    });
+                    return;
+                }
+            }
+            for host in deletes {
+                let key = super::askpass::credential_key(&host);
+                if cx.update(|cx| cx.delete_credentials(&key)).await.is_err() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.saving = false;
+                        this.notice = Some("Could not remove a remembered password from the system credential store.".into());
+                        cx.notify();
+                    });
+                    return;
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.saving = false;
+                match super::save_config(config, pending, cx) {
+                    Ok(()) => {
+                        this.pending_passwords.clear();
+                        this.notice = None;
+                        this.editing = false;
+                        this.source = None;
+                        this.workspace = None;
+                    }
+                    Err(error) => this.notice = Some(error),
+                }
+                cx.notify();
+            });
+        }).detach();
     }
 
     fn field(label: &'static str, input: &Entity<InputState>) -> Div {
@@ -240,11 +351,17 @@ impl ExternalSessionsView {
                 .child(v_flex().flex_1().min_w_0()
                     .child(div().truncate().text_sm().child(format!("{} · {}", remote.id, remote.host)))
                     .child(div().truncate().text_xs().text_color(ui::muted()).child(
-                        if remote.cli.is_empty() { "Automatic discovery".into() } else { remote.cli }
+                        if remote.password_auth {
+                            if remote.remember_password { "Password · remembered".into() } else { "Password · this app session".into() }
+                        } else if remote.cli.is_empty() { "Automatic discovery · SSH keys".into() } else { remote.cli }
                     )))
                 .child(Button::new(("external-edit-machine", ix)).small().ghost().label("Edit")
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.saving { return; }
                         this.advanced_remote = !edit.cli.is_empty();
+                        this.password_auth = edit.password_auth;
+                        this.remember_password = edit.remember_password;
+                        this.password.update(cx, |s, cx| s.set_value("", window, cx));
                         this.remote_id.update(cx, |s, cx| s.set_value(edit.id.clone(), window, cx));
                         this.remote_host.update(cx, |s, cx| s.set_value(edit.host.clone(), window, cx));
                         this.remote_cli.update(cx, |s, cx| s.set_value(edit.cli.clone(), window, cx));
@@ -253,13 +370,17 @@ impl ExternalSessionsView {
                     })))
                 .child(Button::new(("external-remove-machine", ix)).small().ghost().label("Remove")
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.saving { return; }
+                        if let Some(remote) = this.remotes.iter().find(|r| r.id == id) {
+                            this.pending_passwords.remove(&remote.host);
+                        }
                         this.remotes.retain(|r| r.id != id);
                         cx.notify();
                     })))
         }).collect();
         v_flex()
             .gap_3()
-            .child(div().text_sm().text_color(ui::muted()).child("Discover local and remote sessions automatically. SSH uses verified host keys and your existing authentication."))
+            .child(div().text_sm().text_color(ui::muted()).child("Discover local and remote sessions automatically. SSH always verifies the remote host key."))
             .child(h_flex().gap_2()
                 .child(div().flex_1().text_sm().child("External discovery"))
                 .child(Button::new("external-enable").small().ghost().selected(self.enabled)
@@ -295,25 +416,59 @@ impl ExternalSessionsView {
             .child(div().pt_2().font_weight(FontWeight::SEMIBOLD).child("Remote machines"))
             .child(div().text_xs().text_color(ui::muted()).child("Enter an SSH alias or user@host. The bridge and active sessions are discovered automatically."))
             .children(rows)
-            .child(Self::field("SSH alias / host", &self.remote_host))
-            .child(Button::new("external-advanced-remote").small().ghost()
+            .child(h_flex().gap_2()
+                .child(div().flex_1().text_sm().child("Authentication"))
+                .child(ui::segmented(
+                    "external-remote-auth",
+                    &["SSH keys / alias", "Password"],
+                    Some(usize::from(self.password_auth)),
+                    cx.listener(|this, index: &usize, window, cx| {
+                        if this.saving { return; }
+                        this.password_auth = *index == 1;
+                        this.remember_password = false;
+                        this.password.update(cx, |s, cx| s.set_value("", window, cx));
+                        if this.password_auth {
+                            this.advanced_remote = false;
+                            this.remote_cli.update(cx, |s, cx| s.set_value("", window, cx));
+                            this.remote_node.update(cx, |s, cx| s.set_value("", window, cx));
+                        }
+                        cx.notify();
+                    }),
+                )))
+            .child(Self::field(if self.password_auth { "Username@host (direct SSH)" } else { "SSH alias / host" }, &self.remote_host))
+            .when(self.password_auth, |d| d
+                .child(Self::field("Password", &self.password))
+                .child(h_flex().gap_2()
+                    .child(div().flex_1().text_sm().child("Remember password"))
+                    .child(Button::new("external-remember-password").small().ghost()
+                        .selected(self.remember_password)
+                        .label(if self.remember_password { "On" } else { "Off" })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.saving {
+                                this.remember_password = !this.remember_password;
+                                cx.notify();
+                            }
+                        }))))
+                .child(div().text_xs().text_color(ui::muted()).child("Direct SSH requires a trusted host. Without Remember, the password stays in memory until GPUI exits.")))
+            .when(!self.password_auth, |d| d.child(Button::new("external-advanced-remote").small().ghost()
                 .label(if self.advanced_remote { "Use automatic discovery" } else { "Advanced remote settings" })
                 .on_click(cx.listener(|this, _, window, cx| {
+                    if this.saving { return; }
                     this.advanced_remote = !this.advanced_remote;
                     if !this.advanced_remote {
                         this.remote_cli.update(cx, |s, cx| s.set_value("", window, cx));
                         this.remote_node.update(cx, |s, cx| s.set_value("", window, cx));
                     }
                     cx.notify();
-                })))
-            .when(self.advanced_remote, |d| d
+                }))))
+            .when(!self.password_auth && self.advanced_remote, |d| d
                 .child(Self::field("Machine ID (optional)", &self.remote_id))
                 .child(Self::field("Remote CLI (manual)", &self.remote_cli))
                 .child(Self::field("Remote Node (optional)", &self.remote_node)))
             .child(Button::new("external-add-machine").small().ghost().label("Add / update machine")
                 .on_click(cx.listener(|this, _, window, cx| this.add_remote(window, cx))))
             .when_some(self.notice.clone(), |d, note| d.child(div().text_xs().text_color(ui::warning()).child(note)))
-            .child(Button::new("external-save-config").primary().label("Save and apply")
+            .child(Button::new("external-save-config").primary().label(if self.saving { "Applying…" } else { "Save and apply" })
                 .on_click(cx.listener(|this, _, _, cx| this.apply(cx))))
     }
 }
