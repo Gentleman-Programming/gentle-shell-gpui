@@ -14,6 +14,7 @@ use smol::{future, io::AsyncReadExt as _, process::Command, Timer};
 mod attachment;
 mod config;
 mod installation;
+mod ssh_auto;
 mod view;
 mod workspaces;
 use config::Config;
@@ -93,7 +94,9 @@ fn decode(bytes: &[u8]) -> Result<Vec<Session>, String> {
 struct Remote {
     id: String,
     host: String,
+    #[serde(default)]
     cli: String,
+    #[serde(default)]
     node: Option<String>,
 }
 
@@ -123,7 +126,15 @@ impl Source {
         }
     }
 
-    async fn command(&self, local: &str, remote_operation: &str) -> Result<Command, String> {
+    async fn command(
+        &self,
+        local: &str,
+        remote_operation: &str,
+        instance: Option<&str>,
+    ) -> Result<Command, String> {
+        if self.automatic && let Some(remote) = &self.remote {
+            return ssh_auto::command(&remote.host, local, instance).await;
+        }
         let installation = if self.automatic {
             Some(installation::resolve().await?)
         } else {
@@ -145,6 +156,9 @@ impl Source {
                 .env("GENTLE_BRIDGE_DESKTOP_REGISTRY", locator.registry)
                 .stderr(Stdio::null())
                 .kill_on_drop(true);
+            if let Some(instance) = instance {
+                command.arg(instance);
+            }
             return Ok(command);
         }
         command.env("GENTLE_BRIDGE_CLI", &self.cli);
@@ -163,12 +177,15 @@ impl Source {
         } else {
             command.arg(local);
         }
+        if let Some(instance) = instance {
+            command.arg(instance);
+        }
         command.stderr(Stdio::null()).kill_on_drop(true);
         Ok(command)
     }
 
     async fn list(&self) -> Result<Vec<Session>, String> {
-        let mut command = self.command("list", "remote-list").await?;
+        let mut command = self.command("list", "remote-list", None).await?;
         command.stdin(Stdio::null()).stdout(Stdio::piped());
         let deadline = Duration::from_secs(if self.remote.is_some() { 100 } else { 40 });
         future::race(
@@ -201,17 +218,27 @@ impl Source {
     }
 }
 
-fn configured_sources(bin: PathBuf, cli: PathBuf, remotes: &[Remote]) -> Result<Vec<Source>, String> {
-    if !bin.is_absolute() || !cli.is_absolute() {
+fn configured_sources(
+    bin: PathBuf,
+    cli: PathBuf,
+    remotes: &[Remote],
+    automatic_local: bool,
+) -> Result<Vec<Source>, String> {
+    let needs_legacy = !automatic_local || remotes.iter().any(|r| !r.cli.is_empty());
+    if needs_legacy && (!bin.is_absolute() || !cli.is_absolute()) {
         return Err("GENTLE_BRIDGE_DISCOVERY_BIN and GENTLE_BRIDGE_CLI must be absolute paths".into());
     }
     let mut ids = HashSet::from(["local"]);
-    let mut sources = vec![Source {
-        automatic: false,
-        bin: bin.clone(),
-        cli: cli.clone(),
-        node: None,
-        remote: None,
+    let mut sources = vec![if automatic_local {
+        Source::automatic_local()
+    } else {
+        Source {
+            automatic: false,
+            bin: bin.clone(),
+            cli: cli.clone(),
+            node: None,
+            remote: None,
+        }
     }];
     for remote in remotes {
         if remote.id.is_empty()
@@ -220,13 +247,13 @@ fn configured_sources(bin: PathBuf, cli: PathBuf, remotes: &[Remote]) -> Result<
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
             || !ids.insert(remote.id.as_str())
-            || remote.host.trim().is_empty()
-            || remote.cli.trim().is_empty()
+            || !ssh_auto::valid_host(&remote.host)
+            || (remote.cli.is_empty() && remote.node.is_some())
         {
             return Err("Invalid or duplicate external discovery source".into());
         }
         sources.push(Source {
-            automatic: false,
+            automatic: remote.cli.is_empty(),
             bin: bin.clone(),
             cli: cli.clone(),
             node: None,
@@ -462,7 +489,7 @@ mod tests {
             node: None,
         };
         let root = std::env::current_dir().unwrap();
-        assert!(configured_sources(root.join("helper"), root.join("cli.ts"), &[remote]).is_err());
-        assert!(configured_sources("relative".into(), root.join("cli.ts"), &[]).is_err());
+        assert!(configured_sources(root.join("helper"), root.join("cli.ts"), &[remote], false).is_err());
+        assert!(configured_sources("relative".into(), root.join("cli.ts"), &[], false).is_err());
     }
 }
