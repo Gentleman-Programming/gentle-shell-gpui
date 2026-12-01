@@ -1,7 +1,7 @@
 //! Read-only discovery screen. Opening it does not create or attach an agent.
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -80,7 +80,7 @@ fn session_row(row: &Session, state: &State) -> impl IntoElement {
 }
 
 fn source_section(id: &str, snapshot: &Snapshot, remaining: &mut usize) -> Div {
-    let (label, color) = match snapshot.state {
+    let (label, color) = match &snapshot.state {
         State::Loading => ("Connecting", ui::muted()),
         State::Ready => ("Ready", ui::accent()),
         State::Unavailable(_) => ("Unavailable", ui::warning()),
@@ -96,7 +96,15 @@ fn source_section(id: &str, snapshot: &Snapshot, remaining: &mut usize) -> Div {
         .child(
             h_flex()
                 .gap_2()
-                .child(Icon::new(if id == "local" { IconName::Monitor } else { IconName::Globe }).small().text_color(ui::muted()))
+                .child(
+                    Icon::new(if id == "local" {
+                        IconName::SquareTerminal
+                    } else {
+                        IconName::Globe
+                    })
+                    .small()
+                    .text_color(ui::muted()),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -127,28 +135,45 @@ fn source_section(id: &str, snapshot: &Snapshot, remaining: &mut usize) -> Div {
                     .py_2()
                     .text_xs()
                     .text_color(ui::muted())
-                    .child(match snapshot.state {
+                    .child(match &snapshot.state {
                         State::Loading => "Looking for sessions…",
                         State::Ready => "No running sessions found.",
                         State::Unavailable(_) => "No last-known sessions.",
                     }),
             )
         })
-        .children(snapshot.sessions.iter().take(count).map(|row| session_row(row, &snapshot.state)))
+        .children(
+            snapshot
+                .sessions
+                .iter()
+                .take(count)
+                .map(|row| session_row(row, &snapshot.state)),
+        )
         .when(count < snapshot.sessions.len(), |d| {
-            d.child(div().text_xs().text_color(ui::muted()).child("More sessions — select a machine to narrow the list."))
+            d.child(
+                div()
+                    .text_xs()
+                    .text_color(ui::muted())
+                    .child("More sessions — select a machine to narrow the list."),
+            )
         })
 }
 
 impl Render for ExternalSessionsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let catalog = cx.try_global::<ExternalDiscovery>();
-        let ids = catalog.map(|c| c.sources.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
+        let ids = catalog
+            .map(|c| c.sources.keys().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
         let mut remaining = MAX_ROWS;
         let sections: Vec<_> = catalog
             .into_iter()
             .flat_map(|c| c.sources.iter())
-            .filter(|(id, _)| self.source.as_ref().is_none_or(|selected| selected == *id))
+            .filter(|(id, _)| {
+                self.source
+                    .as_ref()
+                    .is_none_or(|selected| selected == *id)
+            })
             .map(|(id, snapshot)| source_section(id, snapshot, &mut remaining))
             .collect();
         let error = catalog.and_then(|c| c.configuration_error.clone());
@@ -180,7 +205,13 @@ impl Render for ExternalSessionsView {
                 .child(
                     ui::screen_header()
                         .child(Icon::new(IconName::Globe).small().text_color(ui::muted()))
-                        .child(div().flex_1().text_base().font_weight(FontWeight::SEMIBOLD).child("External sessions"))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("External sessions"),
+                        )
                         .child(
                             Button::new("external-sessions-close")
                                 .ghost()
@@ -192,8 +223,7 @@ impl Render for ExternalSessionsView {
                 .child(
                     div()
                         .id("external-filters")
-                        .overflow_x_scroll()
-                        .child(h_flex().gap_1().px_4().py_3().children(filters)),
+                        .child(h_flex().flex_wrap().gap_1().px_4().py_3().children(filters)),
                 )
                 .child(
                     div()
