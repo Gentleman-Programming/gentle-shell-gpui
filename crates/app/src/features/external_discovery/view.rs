@@ -1,7 +1,7 @@
 //! Read-only discovery screen. Opening it does not create or attach an agent.
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -19,6 +19,8 @@ pub struct Close;
 pub struct ExternalSessionsView {
     source: Option<String>,
     workspace: Option<WorkspaceKey>,
+    workspace_search: Entity<InputState>,
+    _search_subscription: Subscription,
     editing: bool,
     enabled: bool,
     bin: Entity<InputState>,
@@ -44,6 +46,14 @@ impl ExternalSessionsView {
         let notice = cx
             .try_global::<ExternalDiscovery>()
             .and_then(|c| c.configuration_error.clone());
+        let workspace_search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search external workspaces by path or machine")
+        });
+        let search_subscription = cx.subscribe_in(
+            &workspace_search,
+            window,
+            |_, _, _: &InputEvent, _, cx| cx.notify(),
+        );
         let mut input = |placeholder: &'static str, value: String| {
             cx.new(|cx| {
                 InputState::new(window, cx)
@@ -54,6 +64,8 @@ impl ExternalSessionsView {
         Self {
             source: None,
             workspace: None,
+            workspace_search,
+            _search_subscription: search_subscription,
             editing: !config.enabled || notice.is_some(),
             enabled: config.enabled,
             bin: input(
@@ -299,6 +311,7 @@ fn source_section(
     id: &str,
     snapshot: &Snapshot,
     selected: Option<&str>,
+    query: &str,
     remaining: &mut usize,
 ) -> Div {
     let (label, color) = match &snapshot.state {
@@ -308,14 +321,21 @@ fn source_section(
     };
     let groups = groups(snapshot);
     let workspace_count = groups.len();
-    let total = match selected {
-        Some(key) => groups.get(key).map_or(0, Vec::len),
-        None => snapshot.sessions.len(),
+    let machine_matches = query.is_empty()
+        || id.to_lowercase().contains(query)
+        || snapshot.label.to_lowercase().contains(query);
+    let matches = |cwd: &str| {
+        selected.is_none_or(|key| key == cwd)
+            && (selected.is_some() || machine_matches || cwd.to_lowercase().contains(query))
     };
+    let total = groups
+        .iter()
+        .filter_map(|(cwd, rows)| matches(cwd).then_some(rows.len()))
+        .sum::<usize>();
     let mut shown = 0;
     let mut sections = Vec::new();
     for (cwd, rows) in groups {
-        if selected.is_some_and(|key| key != cwd) || *remaining == 0 {
+        if !matches(cwd) || *remaining == 0 {
             continue;
         }
         let count = rows.len().min(*remaining);
@@ -391,7 +411,10 @@ fn source_section(
                     .text_color(ui::muted())
                     .child(match &snapshot.state {
                         State::Loading => "Looking for sessions…",
-                        State::Ready if selected.is_some() => "No running sessions remain in this workspace.",
+                        State::Ready if selected.is_some() => {
+                            "No running sessions remain in this workspace."
+                        }
+                        State::Ready if !query.is_empty() => "No matching external workspaces.",
                         State::Ready => "No running sessions found.",
                         State::Unavailable(_) => "No last-known sessions.",
                     }),
@@ -403,7 +426,7 @@ fn source_section(
                 div()
                     .text_xs()
                     .text_color(ui::muted())
-                    .child("More sessions — select a machine to narrow the list."),
+                    .child("More sessions — narrow the search or choose a machine."),
             )
         })
 }
@@ -418,6 +441,7 @@ impl Render for ExternalSessionsView {
             self.source = None;
             self.workspace = None;
         }
+        let query = Self::value(&self.workspace_search, cx).to_lowercase();
         let mut remaining = MAX_ROWS;
         let sections: Vec<_> = catalog
             .into_iter()
@@ -432,6 +456,7 @@ impl Render for ExternalSessionsView {
                     id,
                     snapshot,
                     self.workspace.as_ref().map(|key| key.cwd.as_str()),
+                    &query,
                     &mut remaining,
                 )
             })
@@ -499,6 +524,14 @@ impl Render for ExternalSessionsView {
                         .id("external-filters")
                         .child(h_flex().flex_wrap().gap_1().px_4().py_3().children(filters)),
                 ))
+                .when(!self.editing && self.workspace.is_none(), |panel| {
+                    panel.child(
+                        div()
+                            .px_4()
+                            .pb_2()
+                            .child(Input::new(&self.workspace_search).small()),
+                    )
+                })
                 .when_some(workspace_path.filter(|_| !self.editing), |panel, cwd| {
                     panel.child(
                         h_flex()
