@@ -157,6 +157,83 @@ impl Workspace {
         }
     }
 
+    /// A separate, read-only section: external workspaces never become native
+    /// tab indices or saved workspace folders.
+    fn external_workspace_sidebar(&self, compact: bool, cx: &mut Context<Self>) -> Option<Div> {
+        use crate::features::external_discovery::ExternalDiscovery;
+        let catalog = cx.try_global::<ExternalDiscovery>()?;
+        if !catalog.enabled() {
+            return None;
+        }
+        let mut groups = catalog.workspaces();
+        let query = self.tab_search.read(cx).value().trim().to_lowercase();
+        if !compact && !query.is_empty() {
+            groups.retain(|group| {
+                group.key.cwd.to_lowercase().contains(&query)
+                    || group.machine.to_lowercase().contains(&query)
+            });
+        }
+        if compact {
+            return Some(
+                div().child(
+                    Button::new("compact-external-workspaces")
+                        .small()
+                        .ghost()
+                        .icon(Icon::new(IconName::Globe))
+                        .tooltip("External workspaces")
+                        .on_click(cx.listener(|this, _, window, cx| this.open_external_sessions(window, cx))),
+                ),
+            );
+        }
+        let count = groups.len();
+        let mut section = v_flex()
+            .gap_1()
+            .pt_2()
+            .border_t_1()
+            .border_color(ui::border())
+            .child(
+                Button::new("sidebar-external-workspaces")
+                    .small()
+                    .ghost()
+                    .icon(Icon::new(IconName::Globe))
+                    .label(format!("External workspaces ({count})"))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_external_sessions(window, cx))),
+            );
+        for (ix, group) in groups.into_iter().take(12).enumerate() {
+            let key = group.key;
+            let tooltip = format!("{} · {}", group.machine, key.cwd);
+            let color = if group.live { ui::fg() } else { ui::muted() };
+            let folder = key.cwd.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or(&key.cwd).to_string();
+            section = section.child(
+                h_flex()
+                    .id(("sidebar-external-group", ix))
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|d| d.bg(ui::surface_hover()))
+                    .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_external_workspace(Some(key.clone()), window, cx);
+                    }))
+                    .child(Icon::new(IconName::Folder).xsmall().text_color(color))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().text_sm().text_color(color).child(folder))
+                            .child(div().truncate().text_xs().text_color(ui::muted()).child(group.machine)),
+                    )
+                    .child(ui::chip(group.sessions.to_string(), color)),
+            );
+        }
+        if count > 12 {
+            section = section.child(div().px_2().text_xs().text_color(ui::muted()).child(format!("{} more in External sessions", count - 12)));
+        }
+        Some(section)
+    }
+
     pub(super) fn sidebar_spaces(&self) -> Vec<SpaceEntry> {
         self.spaces
             .iter()
