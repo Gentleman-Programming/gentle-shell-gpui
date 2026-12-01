@@ -160,12 +160,12 @@ impl Workspace {
     /// A separate, read-only section: external workspaces never become native
     /// tab indices or saved workspace folders.
     fn external_workspace_sidebar(&self, compact: bool, cx: &mut Context<Self>) -> Option<Div> {
-        use crate::features::external_discovery::ExternalDiscovery;
+        use crate::features::external_discovery::{ExternalDiscovery, WorkspaceSummary};
         let catalog = cx.try_global::<ExternalDiscovery>()?;
         if !catalog.enabled() {
             return None;
         }
-        let mut groups = catalog.workspaces();
+        let mut groups: Vec<WorkspaceSummary> = catalog.workspaces();
         let query = self.tab_search.read(cx).value().trim().to_lowercase();
         if !compact && !query.is_empty() {
             groups.retain(|group| {
@@ -203,7 +203,17 @@ impl Workspace {
             let key = group.key;
             let tooltip = format!("{} · {}", group.machine, key.cwd);
             let color = if group.live { ui::fg() } else { ui::muted() };
-            let folder = key.cwd.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or(&key.cwd).to_string();
+            let machine = if group.live {
+                group.machine
+            } else {
+                format!("{} · Last seen", group.machine)
+            };
+            let folder = key
+                .cwd
+                .rsplit(['/', '\\'])
+                .find(|part| !part.is_empty())
+                .unwrap_or(&key.cwd)
+                .to_string();
             section = section.child(
                 h_flex()
                     .id(("sidebar-external-group", ix))
@@ -223,7 +233,7 @@ impl Workspace {
                             .flex_1()
                             .min_w_0()
                             .child(div().truncate().text_sm().text_color(color).child(folder))
-                            .child(div().truncate().text_xs().text_color(ui::muted()).child(group.machine)),
+                            .child(div().truncate().text_xs().text_color(ui::muted()).child(machine)),
                     )
                     .child(ui::chip(group.sessions.to_string(), color)),
             );
