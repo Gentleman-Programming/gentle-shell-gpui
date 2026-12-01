@@ -249,3 +249,39 @@ disconnect and restore SSH; restart GPUI and confirm the alias persists; remove
 the machine and confirm local discovery remains available. Test remote Windows
 and macOS separately before claiming support is validated. Password auth,
 importing SSH config and automatic install/update remain later stages.
+
+## Stage 8G.4 — SSH password authentication
+
+In External sessions → Configure → Remote machines, select Password and
+enter the direct destination as username@host and the password. Add / update
+machine, then Save and apply. This mode uses the default SSH port and does
+not read ssh_config, use proxy/jump hosts, keyboard-interactive auth or SSH
+keys. For those, keep SSH keys / alias mode. The direct host key must already
+be verified in OpenSSH known_hosts; no unknown key is automatically accepted.
+
+Remember password is off by default. With it off the credential is kept in
+memory until GPUI exits. With it on, GPUI requests the operating-system
+credential store. The JSON contains authentication-mode and remember flags
+only, not the password. Removing a remembered machine requests deletion
+from the credential store. The askpass helper uses a one-use loopback
+capability; no password is passed in command arguments or environment.
+OpenSSH must support SSH_ASKPASS_REQUIRE=force. One password attempt is
+allowed per SSH invocation, and any failed discovery poll pauses that
+password-authenticated source until Save and apply is used explicitly.
+
+Manual validation on a trusted password-enabled test server:
+1. Confirm direct SSH password authentication outside GPUI, without placing
+   the password on the command line.
+2. Add username@host in Password mode without Remember; verify discovery and
+   Attach/Detach, then restart GPUI and check that the password is required.
+3. Edit the machine, enter the password and enable Remember. Restart GPUI;
+   verify discovery and attachment work without reentering the password.
+4. Remove the machine and save; inspect the OS credential store and ensure
+   its entry is removed. Inspect external-discovery.json for flags only.
+5. If the test server's lockout policy permits it, try a wrong password once
+   and verify that polling pauses. Restore the correct password explicitly.
+6. Confirm existing SSH key aliases and local discovery are unaffected.
+
+The automated broker tests use fake credentials only. Live Windows,
+Linux and macOS password authentication and vault persistence must each be
+verified; no extension update is required relative to 8G.2.
