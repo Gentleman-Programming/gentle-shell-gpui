@@ -140,6 +140,33 @@ mod tests {
     }
 
     #[test]
+    fn automatic_remote_requires_only_alias_and_keeps_legacy_validation() {
+        let mut config = Config {
+            enabled: true,
+            automatic_local: true,
+            remotes: vec![Remote {
+                id: "remote-linux".into(),
+                host: "javiomarchi".into(),
+                cli: String::new(),
+                node: None,
+            }],
+            ..Config::default()
+        };
+        let sources = config.sources().unwrap();
+        assert_eq!(sources.len(), 2);
+        assert!(sources.iter().all(|source| source.automatic));
+        assert_eq!(sources[1].id(), "remote-linux");
+        config.remotes[0].cli = "/legacy/src/cli.ts".into();
+        assert!(config.sources().is_err());
+        let root = std::env::current_dir().unwrap();
+        config.bin = root.join("helper");
+        config.cli = root.join("cli.ts");
+        let sources = config.sources().unwrap();
+        assert!(sources[0].automatic);
+        assert!(!sources[1].automatic);
+    }
+
+    #[test]
     fn enabled_configuration_requires_absolute_local_paths() {
         let config = Config {
             enabled: true,
