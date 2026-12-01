@@ -436,6 +436,9 @@ impl Workspace {
         let old_dock = self.active_right_tool(cx);
         self.cancel_workspace_rename_state(cx);
         self.layout_profiles = profiles;
+        if p.placement(LayoutTool::ExternalWorkspaces) == ToolPlacement::Hidden {
+            self.sidebar_external = None;
+        }
         let integrated = self.layout_profiles.active == LayoutPreset::Expanded;
         if let Some(tree) = self.sidebar.clone() {
             tree.update(cx, |tree, cx| {
