@@ -42,6 +42,28 @@ impl ImageKind {
 pub const MIN_ZOOM: f32 = 0.10;
 pub const MAX_ZOOM: f32 = 8.0;
 const ZOOM_STEP: f32 = 1.25;
+pub const MAX_DECODED_DIMENSION: u32 = 16_384;
+pub const MAX_DECODED_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Verify that decoded dimensions fit within dimension and RGBA allocation limits.
+pub fn check_decoded_limits(dims: (u32, u32)) -> Result<(), String> {
+    let (w, h) = dims;
+    if w > MAX_DECODED_DIMENSION || h > MAX_DECODED_DIMENSION {
+        return Err(format!(
+            "{w} × {h} exceeds the {MAX_DECODED_DIMENSION} px dimension limit"
+        ));
+    }
+    let bytes = u64::from(w)
+        .checked_mul(u64::from(h))
+        .and_then(|px| px.checked_mul(4));
+    match bytes {
+        Some(b) if b <= MAX_DECODED_BYTES => Ok(()),
+        _ => Err(format!(
+            "{w} × {h} exceeds the {} decoded memory limit",
+            crate::attachments::human_size(MAX_DECODED_BYTES)
+        )),
+    }
+}
 
 /// Zoom state for the image canvas.
 #[derive(Debug, Clone, Copy, PartialEq)]

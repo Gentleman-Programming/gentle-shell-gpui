@@ -78,28 +78,68 @@ struct ImageState {
     pan_anchor: Option<(Point<Pixels>, Point<Pixels>)>,
 }
 
-impl ImageState {
-    fn from_bytes(kind: ImageKind, bytes: Vec<u8>) -> Self {
+/// Pure decoded/validated image payload produced off the UI thread.
+struct PreparedImage {
+    kind: ImageKind,
+    format: ImageFormat,
+    bytes: Vec<u8>,
+    dims: Option<(u32, u32)>,
+    size: u64,
+}
+
+impl PreparedImage {
+    fn from_bytes(kind: ImageKind, bytes: Vec<u8>) -> Result<Self, Notice> {
+        let size = bytes.len() as u64;
         let dims = image_viewer::dimensions(kind, &bytes);
-        let (format, rendered_bytes) = if kind == ImageKind::Ico {
-            match decode_ico_to_png(&bytes) {
-                Some(png) => (ImageFormat::Png, png),
-                None => (ImageFormat::Png, bytes),
+        if let Some(d) = dims {
+            image_viewer::check_decoded_limits(d).map_err(|msg| {
+                Notice::new(IconName::CircleAlert, "Image too large to preview", msg)
+            })?;
+        } else if !kind.is_svg()
+            && let Ok(sz) = imagesize::blob_size(&bytes)
+        {
+            let (w, h) = (sz.width as u32, sz.height as u32);
+            if w > 0 && h > 0 {
+                image_viewer::check_decoded_limits((w, h)).map_err(|msg| {
+                    Notice::new(IconName::CircleAlert, "Image too large to preview", msg)
+                })?;
             }
+        }
+        let (format, rendered_bytes) = if kind == ImageKind::Ico {
+            let png = decode_ico_to_png(&bytes).map_err(|msg| {
+                Notice::new(IconName::CircleAlert, "Can't preview this image", msg)
+            })?;
+            (ImageFormat::Png, png)
         } else {
             (gpui_image_format(kind), bytes)
         };
-        let image = Arc::new(Image::from_bytes(format, rendered_bytes));
-        Self {
+        Ok(Self {
             kind,
-            image,
+            format,
+            bytes: rendered_bytes,
             dims,
+            size,
+        })
+    }
+}
+
+impl ImageState {
+    fn from_prepared(prepared: PreparedImage) -> Self {
+        let image = Arc::new(Image::from_bytes(prepared.format, prepared.bytes));
+        Self {
+            kind: prepared.kind,
+            image,
+            dims: prepared.dims,
             zoom: ImageZoom::Fit,
             viewport: Rc::default(),
             scroll: ScrollHandle::new(),
             space_pan: false,
             pan_anchor: None,
         }
+    }
+
+    fn try_from_bytes(kind: ImageKind, bytes: Vec<u8>) -> Result<Self, Notice> {
+        PreparedImage::from_bytes(kind, bytes).map(Self::from_prepared)
     }
 }
 
@@ -125,6 +165,7 @@ impl SvgMode {
 struct SvgPreview {
     mode: SvgMode,
     state: ImageState,
+    _debounce: Task<()>,
 }
 
 /// Header facts, filled as the content loads.
@@ -297,13 +338,7 @@ impl FileView {
         };
         if let Some(kind) = image_kind(&this.path).filter(|k| !k.is_svg()) {
             this.meta.language = kind.label();
-            match read_image_bytes(&this.path, false) {
-                Ok(bytes) => {
-                    let size = bytes.len() as u64;
-                    this.show_image(ImageState::from_bytes(kind, bytes), size);
-                }
-                Err(notice) => this.show_notice(notice),
-            }
+            this.load_image(kind, false, window, cx);
             return this;
         }
         // Stat before reading: a write in between shows up as a change.
@@ -315,30 +350,42 @@ impl FileView {
         this
     }
 
+    fn load_image(
+        &mut self,
+        kind: ImageKind,
+        asked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.body = Body::Loading;
+        let path = self.path.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { load_image_from_disk(&path, kind, asked) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let focused = this.focus.contains_focused(window, cx);
+                match loaded {
+                    Ok(prepared) => {
+                        let size = prepared.size;
+                        this.show_image(ImageState::from_prepared(prepared), size);
+                    }
+                    Err(notice) => this.show_notice(notice),
+                }
+                this.refocus(focused, window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// The file past its soft size limit: read off the UI thread, then shown.
     fn load_file_anyway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.body = Body::Loading;
         let path = self.path.clone();
         if let Some(kind) = image_kind(&path).filter(|k| !k.is_svg()) {
-            cx.spawn_in(window, async move |this, cx| {
-                let read = cx
-                    .background_executor()
-                    .spawn(async move { read_image_bytes(&path, true) })
-                    .await;
-                let _ = this.update_in(cx, |this, window, cx| {
-                    let focused = this.focus.contains_focused(window, cx);
-                    match read {
-                        Ok(bytes) => {
-                            let size = bytes.len() as u64;
-                            this.show_image(ImageState::from_bytes(kind, bytes), size);
-                        }
-                        Err(notice) => this.show_notice(notice),
-                    }
-                    this.refocus(focused, window, cx);
-                    cx.notify();
-                });
-            })
-            .detach();
+            self.load_image(kind, true, window, cx);
             return;
         }
         cx.spawn_in(window, async move |this, cx| {
@@ -435,14 +482,15 @@ impl FileView {
             _poll: Self::watch(path.clone(), asked, window, cx),
             _flash: Task::ready(()),
         });
-        self.svg = svg_bytes.map(|bytes| {
-            let state = ImageState::from_bytes(ImageKind::Svg, bytes);
+        self.svg = svg_bytes.and_then(|bytes| {
+            let state = ImageState::try_from_bytes(ImageKind::Svg, bytes).ok()?;
             self.meta.dimensions = state.dims;
             self.meta.language = ImageKind::Svg.label();
-            SvgPreview {
+            Some(SvgPreview {
                 mode: SvgMode::Preview,
                 state,
-            }
+                _debounce: Task::ready(()),
+            })
         });
         self.markdown = preview.map(|preview| Markdown {
             mode: MdMode::last(),
@@ -766,6 +814,13 @@ impl FileView {
             }
         }
         self.refresh_dirty(cx);
+        if self
+            .svg
+            .as_ref()
+            .is_some_and(|s| s.mode == SvgMode::Preview)
+        {
+            self.sync_svg_preview(cx);
+        }
         self.schedule_preview(cx);
     }
 
@@ -850,6 +905,13 @@ impl FileView {
         replace_buffer(editor, text, window, cx);
         edit.saved = editor.read(cx).text().clone();
         self.refresh_dirty(cx);
+        if self
+            .svg
+            .as_ref()
+            .is_some_and(|s| s.mode == SvgMode::Preview)
+        {
+            self.sync_svg_preview(cx);
+        }
         self.schedule_preview(cx);
     }
 
@@ -874,13 +936,22 @@ impl FileView {
 
     /// Re-render the preview once typing pauses; nothing while it is hidden.
     fn schedule_preview(&mut self, cx: &mut Context<Self>) {
-        let Some(md) = self.markdown.as_mut().filter(|m| m.mode != MdMode::Edit) else {
+        if let Some(md) = self.markdown.as_mut().filter(|m| m.mode != MdMode::Edit) {
+            md._debounce = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(PREVIEW_DEBOUNCE).await;
+                let _ = this.update(cx, |this, cx| this.sync_preview(cx));
+            });
             return;
-        };
-        md._debounce = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(PREVIEW_DEBOUNCE).await;
-            let _ = this.update(cx, |this, cx| this.sync_preview(cx));
-        });
+        }
+        if let Some(svg) = self.svg.as_mut().filter(|s| s.mode == SvgMode::Preview) {
+            svg._debounce = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(PREVIEW_DEBOUNCE).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.sync_svg_preview(cx);
+                    cx.notify();
+                });
+            });
+        }
     }
 
     /// Hand the buffer, unsaved edits included, to the preview.
@@ -962,11 +1033,12 @@ impl FileView {
         let bytes = editor.read(cx).text().to_string().into_bytes();
         let zoom = svg.state.zoom;
         let viewport = svg.state.viewport.clone();
-        let mut next = ImageState::from_bytes(ImageKind::Svg, bytes);
-        next.zoom = zoom;
-        next.viewport = viewport;
-        self.meta.dimensions = next.dims;
-        svg.state = next;
+        if let Ok(mut next) = ImageState::try_from_bytes(ImageKind::Svg, bytes) {
+            next.zoom = zoom;
+            next.viewport = viewport;
+            self.meta.dimensions = next.dims;
+            svg.state = next;
+        }
     }
 
     fn set_svg_mode(&mut self, mode: SvgMode, window: &mut Window, cx: &mut Context<Self>) {
@@ -1920,12 +1992,28 @@ fn gpui_image_format(kind: ImageKind) -> ImageFormat {
     }
 }
 
-fn decode_ico_to_png(bytes: &[u8]) -> Option<Vec<u8>> {
-    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Ico).ok()?;
+fn decode_ico_to_png(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut reader =
+        image::ImageReader::with_format(io::Cursor::new(bytes), image::ImageFormat::Ico);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(image_viewer::MAX_DECODED_DIMENSION);
+    limits.max_image_height = Some(image_viewer::MAX_DECODED_DIMENSION);
+    limits.max_alloc = Some(image_viewer::MAX_DECODED_BYTES);
+    reader.limits(limits);
+    let img = reader.decode().map_err(|err| err.to_string())?;
     let mut out = Vec::new();
     img.write_to(&mut io::Cursor::new(&mut out), image::ImageFormat::Png)
-        .ok()?;
-    Some(out)
+        .map_err(|err| err.to_string())?;
+    Ok(out)
+}
+
+fn load_image_from_disk(
+    path: &Path,
+    kind: ImageKind,
+    asked: bool,
+) -> Result<PreparedImage, Notice> {
+    let bytes = read_image_bytes(path, asked)?;
+    PreparedImage::from_bytes(kind, bytes)
 }
 
 fn read_image_bytes(path: &Path, asked: bool) -> Result<Vec<u8>, Notice> {
@@ -2811,7 +2899,7 @@ Binary files a/logo.png and b/logo.png differ
         fs::write(&png_path, &png).unwrap();
 
         let bytes = read_image_bytes(&png_path, false).expect("reads png");
-        let state = ImageState::from_bytes(ImageKind::Png, bytes);
+        let state = ImageState::try_from_bytes(ImageKind::Png, bytes).expect("valid png");
         assert_eq!(state.dims, Some((64, 32)));
         assert_eq!(state.zoom, ImageZoom::Fit);
 
@@ -2821,11 +2909,41 @@ Binary files a/logo.png and b/logo.png differ
     }
 
     #[test]
+    fn invalid_ico_returns_error_notice_instead_of_png_fallback() {
+        let err = match ImageState::try_from_bytes(ImageKind::Ico, b"not-an-ico".to_vec()) {
+            Ok(_) => panic!("invalid ico should fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.title, "Can't preview this image");
+    }
+
+    #[test]
+    fn oversized_decoded_image_is_rejected() {
+        let mut png = vec![0u8; 24];
+        png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        png[12..16].copy_from_slice(b"IHDR");
+        png[16..20].copy_from_slice(&20_000u32.to_be_bytes());
+        png[20..24].copy_from_slice(&20_000u32.to_be_bytes());
+        let err = match ImageState::try_from_bytes(ImageKind::Png, png) {
+            Ok(_) => panic!("oversized image should fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.title, "Image too large to preview");
+    }
+
+    #[test]
     fn svg_preview_state_parses_dimensions_and_modes() {
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 64"></svg>"#;
-        let state = ImageState::from_bytes(ImageKind::Svg, svg.to_vec());
+        let state = ImageState::try_from_bytes(ImageKind::Svg, svg.to_vec()).expect("valid svg");
         assert_eq!(state.dims, Some((128, 64)));
         assert_eq!(SvgMode::Source.index(), 0);
         assert_eq!(SvgMode::Preview.index(), 1);
+
+        // Updated SVG bytes (simulating external write) produce updated dimensions.
+        let updated_svg =
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="256" height="128"></svg>"#;
+        let next =
+            ImageState::try_from_bytes(ImageKind::Svg, updated_svg.to_vec()).expect("updated svg");
+        assert_eq!(next.dims, Some((256, 128)));
     }
 }
