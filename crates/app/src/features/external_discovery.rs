@@ -13,6 +13,7 @@ use smol::{future, io::AsyncReadExt as _, process::Command, Timer};
 
 mod attachment;
 mod config;
+mod installation;
 mod view;
 mod workspaces;
 use config::Config;
@@ -98,6 +99,7 @@ struct Remote {
 
 #[derive(Clone)]
 struct Source {
+    automatic: bool,
     bin: PathBuf,
     cli: PathBuf,
     node: Option<PathBuf>,
@@ -111,14 +113,40 @@ impl Source {
             .map_or("local", |remote| remote.id.as_str())
     }
 
-    fn command(&self, local: &str, remote_operation: &str) -> Command {
-        let mut native = std::process::Command::new(&self.bin);
+    fn automatic_local() -> Self {
+        Self {
+            automatic: true,
+            bin: PathBuf::new(),
+            cli: PathBuf::new(),
+            node: None,
+            remote: None,
+        }
+    }
+
+    fn command(&self, local: &str, remote_operation: &str) -> Result<Command, String> {
+        let installation = if self.automatic {
+            Some(installation::resolve()?)
+        } else {
+            None
+        };
+        let bin = installation.as_ref().map_or(&self.bin, |locator| &locator.node);
+        let mut native = std::process::Command::new(bin);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt as _;
             native.creation_flags(0x08000000); // CREATE_NO_WINDOW
         }
         let mut command = Command::from(native);
+        if let Some(locator) = installation {
+            command
+                .arg("--experimental-strip-types")
+                .arg(locator.cli)
+                .arg(format!("desktop-{local}"))
+                .env("GENTLE_BRIDGE_DESKTOP_REGISTRY", locator.registry)
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            return Ok(command);
+        }
         command.env("GENTLE_BRIDGE_CLI", &self.cli);
         if let Some(node) = &self.node {
             command.env("GENTLE_BRIDGE_NODE", node);
@@ -136,11 +164,11 @@ impl Source {
             command.arg(local);
         }
         command.stderr(Stdio::null()).kill_on_drop(true);
-        command
+        Ok(command)
     }
 
     async fn list(&self) -> Result<Vec<Session>, String> {
-        let mut command = self.command("list", "remote-list");
+        let mut command = self.command("list", "remote-list")?;
         command.stdin(Stdio::null()).stdout(Stdio::piped());
         let deadline = Duration::from_secs(if self.remote.is_some() { 100 } else { 40 });
         future::race(
@@ -179,6 +207,7 @@ fn configured_sources(bin: PathBuf, cli: PathBuf, remotes: &[Remote]) -> Result<
     }
     let mut ids = HashSet::from(["local"]);
     let mut sources = vec![Source {
+        automatic: false,
         bin: bin.clone(),
         cli: cli.clone(),
         node: None,
@@ -197,6 +226,7 @@ fn configured_sources(bin: PathBuf, cli: PathBuf, remotes: &[Remote]) -> Result<
             return Err("Invalid or duplicate external discovery source".into());
         }
         sources.push(Source {
+            automatic: false,
             bin: bin.clone(),
             cli: cli.clone(),
             node: None,
