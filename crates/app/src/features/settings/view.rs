@@ -21,6 +21,7 @@ impl Render for SettingsView {
         let page = self.page;
         let body: AnyElement = match (page, &self.snapshot) {
             (navigation::SettingsPage::Keyboard, _) => self.render_keyboard(cx),
+            (navigation::SettingsPage::Machines, _) => self.machines.clone().into_any_element(),
             (_, Some(snapshot)) => self.render_page(page, snapshot, cx),
             (navigation::SettingsPage::Updates, None) => v_flex()
                 .p_4()
