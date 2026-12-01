@@ -245,6 +245,11 @@ pub(super) struct Entry {
 
 impl Entry {
     fn accept(&mut self, update: Update) {
+        // A failed reducer closes the worker. Already queued frames must not
+        // move this entry back to Live; only a new token can reconnect.
+        if matches!(self.phase, Phase::Failed(_)) {
+            return;
+        }
         match update {
             Update::Refreshing => self.phase = Phase::Refreshing,
             Update::Snapshot(transcript) => {
@@ -377,6 +382,35 @@ mod tests {
         assert_eq!(transcript.rows.len(), 1);
         assert!(matches!(&transcript.rows[0], Row::Message { message, phase: RowPhase::Complete, .. } if message["content"] == "answer"));
         assert!(decoder.read(&frame(serde_json::json!({"type":"event","seq":7,"kind":"agent.end","data":{"status":"idle"}})), "agent").is_err());
+    }
+
+    #[test]
+    fn tool_updates_are_transient_and_complete_messages_survive_idle() {
+        let mut transcript = Transcript { seq: 0, status: Status::Working, rows: Vec::new(), bytes: 0 };
+        let message = serde_json::from_value(message("hello", "complete")).unwrap();
+        transcript.apply(1, Event::Upsert(message)).unwrap();
+        let tool = |phase| Row::Tool {
+            id: "tool-1".into(), phase, event: serde_json::json!({"toolName":"read"})
+        };
+        transcript.apply(2, Event::Upsert(tool(RowPhase::Streaming))).unwrap();
+        transcript.apply(3, Event::Upsert(tool(RowPhase::Streaming))).unwrap();
+        assert_eq!(transcript.rows.len(), 2);
+        transcript.apply(4, Event::ToolEnd("tool-1".into())).unwrap();
+        assert_eq!(transcript.rows.len(), 1);
+        transcript.apply(5, Event::Status(Status::Idle)).unwrap();
+        assert_eq!(transcript.status, Status::Idle);
+        assert_eq!(transcript.rows.len(), 1);
+        assert!(transcript.bytes > 0);
+    }
+
+    #[test]
+    fn duplicate_rows_and_excessive_snapshot_count_are_rejected() {
+        let mut decoder = Decoder::default();
+        let too_many = frame(serde_json::json!({"type":"snapshot_begin","seq":0,"status":"idle","count":MAX_ROWS+1}));
+        assert!(decoder.read(&too_many, "agent").is_err());
+        decoder.read(&frame(serde_json::json!({"type":"snapshot_begin","seq":0,"status":"idle","count":2})), "agent").unwrap();
+        decoder.read(&frame(serde_json::json!({"type":"snapshot_row","index":0,"row":message("a","complete")})), "agent").unwrap();
+        assert!(decoder.read(&frame(serde_json::json!({"type":"snapshot_row","index":1,"row":message("b","complete")})), "agent").is_err());
     }
 
     #[test]
