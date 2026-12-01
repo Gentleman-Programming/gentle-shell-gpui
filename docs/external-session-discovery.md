@@ -136,3 +136,27 @@ in expanded, compact and horizontal modes. Stop a session, disconnect and
 reconnect SSH, and confirm no native workspace or agent is created.
 
 Verify that changing the Expanded placement does not change Minimal, the globe opens and closes the right panel, Files/Git can replace it, and moving the shortcut to Commands only leaves the command palette entry available and restores the Files dock.
+
+## Stage 8E — explicit attachment (connection lifecycle)
+
+Build the bridge helper from its feat/08e-session-attachment branch before
+running the desktop branch of the same name. Existing saved paths still work.
+The helper adds attach INSTANCE_ID and remote-attach HOST REMOTE_CLI INSTANCE_ID.
+It verifies the protocol handshake and instance identity, pings every five
+seconds, and reports a single versioned attached acknowledgement. EOF on
+its stdin requests detach; no prompt, abort, or agent-process command is sent.
+
+In External workspaces, Attach starts the client, Cancel cancels a pending
+handshake, Detach closes the client, and Retry is available after a failure.
+Agent activity and connection state are separate. Offline or suspended
+sessions cannot start a new attachment. Multiple sessions may be attached.
+Attachment identity is machine ID plus instance ID. Closing the panel does
+not detach; saving discovery configuration clears attachments and requires
+explicit reattachment. Attachments are never persisted across app restarts.
+A successful catalog refresh removes connections to instances no longer
+registered. SSH failure never triggers a prompt retry or starts another agent.
+
+This stage does not yet display conversation history or provide a chat
+composer; those belong to stage 9. Manual validation: attach local and SSH
+sessions, cancel/detach, reopen the panel, stop an attached session, lose
+SSH, recover and retry, then close GPUI while the external agents run.
