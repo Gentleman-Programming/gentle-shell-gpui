@@ -104,7 +104,7 @@ async fn run(
 }
 
 impl ExternalDiscovery {
-    fn target(&self, key: &Key) -> Option<Source> {
+    pub(super) fn target(&self, key: &Key) -> Option<Source> {
         let snapshot = self.sources.get(&key.source)?;
         if snapshot.state != State::Ready
             || !snapshot.sessions.iter().any(|row| {
@@ -123,6 +123,9 @@ impl ExternalDiscovery {
     /// A successful discovery is authoritative for that source only.
     pub(super) fn retain_discovered(&mut self, source: &str, rows: &[super::Session]) {
         self.attachments.retain(|key, _| {
+            key.source != source || rows.iter().any(|row| row.instance_id == key.instance)
+        });
+        self.chats.retain(|key, _| {
             key.source != source || rows.iter().any(|row| row.instance_id == key.instance)
         });
     }
