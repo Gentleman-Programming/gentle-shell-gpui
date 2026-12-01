@@ -48,6 +48,7 @@ impl SettingsView {
             SettingsPage::Notifications => notifications::render(self, cx),
             SettingsPage::Updates => updates::render(self, snapshot, cx),
             SettingsPage::Extensions => extensions::render(self, snapshot, cx),
+            SettingsPage::Machines => div().child(self.machines.clone()),
             SettingsPage::About => about::render(),
         };
         ui::appear("settings-content", sections.p_4()).into_any_element()
