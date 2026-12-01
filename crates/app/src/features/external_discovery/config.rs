@@ -111,6 +111,8 @@ mod tests {
                 host: "ssh-alias".into(),
                 cli: "/bridge/src/cli.ts".into(),
                 node: None,
+                password_auth: false,
+                remember_password: false,
             }],
             ..Config::default()
         };
@@ -149,6 +151,8 @@ mod tests {
                 host: "javiomarchi".into(),
                 cli: String::new(),
                 node: None,
+                password_auth: false,
+                remember_password: false,
             }],
             ..Config::default()
         };
