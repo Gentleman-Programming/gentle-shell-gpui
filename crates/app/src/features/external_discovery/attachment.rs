@@ -53,8 +53,12 @@ async fn run(
     stop: async_channel::Receiver<()>,
     events: &async_channel::Sender<Phase>,
 ) -> Result<(), String> {
-    let mut command = source.command("attach", "remote-attach").await?;
-    command.arg(&id).stdin(Stdio::piped()).stdout(Stdio::piped());
+    let command = future::race(
+        async { source.command("attach", "remote-attach", Some(&id)).await.map(Some) },
+        async { let _ = stop.recv().await; Ok(None) },
+    ).await?;
+    let Some(mut command) = command else { return Ok(()); };
+    command.stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut child = command.spawn().map_err(|e| e.to_string())?;
     let stdin = child.stdin.take().ok_or("Missing attachment stdin")?;
     let stdout = child.stdout.take().ok_or("Missing attachment stdout")?;
