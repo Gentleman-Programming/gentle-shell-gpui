@@ -103,7 +103,13 @@ impl Source {
     }
 
     async fn list(&self) -> Result<Vec<Session>, String> {
-        let mut command = Command::new(&self.bin);
+        let mut native = std::process::Command::new(&self.bin);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            native.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        let mut command = Command::from(native);
         command.env("GENTLE_BRIDGE_CLI", &self.cli);
         if let Some(remote) = &self.remote {
             command.args(["remote-list", &remote.host, &remote.cli]);
