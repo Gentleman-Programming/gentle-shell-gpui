@@ -100,3 +100,30 @@ Installation and attach remain separate stages.
 Manual checks: save local and remote settings, restart the app from a fresh
 terminal without bridge environment variables, edit and remove a remote, and
 disable/re-enable discovery. Check that agents survive all changes.
+
+## Stage 8D — external workspace navigation
+
+An external workspace is a derived group keyed by the exact pair
+`(source ID, remote cwd)`. Two machines with the same path remain separate.
+No local filesystem lookup or path canonicalization occurs, even for Windows
+paths reported by another host. The current snapshot supplies the members;
+an unavailable source preserves groups as last seen, while a successful
+empty refresh removes them. No external group is written as a native workspace.
+
+The expanded vertical navigator shows an External workspaces section with a
+shortcut and up to 12 groups (the existing sidebar search narrows them).
+The compact navigator has a globe shortcut. The workspace chip menu in either
+tab placement has an External workspaces shortcut and up to eight direct
+groups. Selecting one opens a filtered discovery screen, never starts a
+backend, changes the native selection, or creates a local folder. The full
+screen groups rows by machine and directory and has path/machine search.
+
+The catalog avoids waking the workspace navigator on unchanged polls.
+Tests verify isolation of identical directories across machines, grouping
+multiple agents, stale groups on disconnect, and removal or replacement on a
+successful refresh. Attachment and chat are still out of scope.
+
+Manual validation: start two sessions in one directory and a third in a
+different directory; repeat a directory on another machine; check navigation
+in expanded, compact and horizontal modes. Stop a session, disconnect and
+reconnect SSH, and confirm no native workspace or agent is created.
