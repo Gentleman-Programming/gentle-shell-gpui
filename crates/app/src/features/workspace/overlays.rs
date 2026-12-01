@@ -229,6 +229,7 @@ impl Workspace {
         match action {
             PaletteAction::Providers => self.open_providers(window, cx),
             PaletteAction::Sessions => self.open_sessions(window, cx),
+            PaletteAction::ExternalWorkspaces => self.open_external_sessions(window, cx),
             PaletteAction::Profiles => self.open_profiles(window, cx),
             PaletteAction::Usage => self.open_usage(window, cx),
             PaletteAction::Memory => {
