@@ -1,5 +1,5 @@
 //! Read-only discovery screen. Opening it does not create or attach an agent.
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -25,6 +25,15 @@ pub struct ExternalSessionsView {
     _search_subscription: Subscription,
     editing: bool,
     docked: bool,
+    settings_only: bool,
+    base_config: Config,
+    ssh_aliases: Vec<String>,
+    ssh_selected: BTreeSet<String>,
+    ssh_scanning: bool,
+    ssh_notice: Option<String>,
+    install_source: Entity<InputState>,
+    install_target: String,
+    install_confirm: bool,
     enabled: bool,
     automatic_local: bool,
     advanced_local: bool,
@@ -82,6 +91,15 @@ impl ExternalSessionsView {
             _search_subscription: search_subscription,
             editing: !config.enabled || notice.is_some(),
             docked: false,
+            settings_only: false,
+            base_config: config.clone(),
+            ssh_aliases: Vec::new(),
+            ssh_selected: BTreeSet::new(),
+            ssh_scanning: false,
+            ssh_notice: None,
+            install_source: input("git:github.com/owner/gentle-session-bridge@commit", String::new()),
+            install_target: "local".into(),
+            install_confirm: false,
             enabled: config.enabled,
             automatic_local: config.automatic_local,
             advanced_local: !config.automatic_local || config.remotes.iter().any(|r| !r.cli.is_empty()),
@@ -114,6 +132,14 @@ impl ExternalSessionsView {
             notice,
             _subscription: cx.observe_global::<ExternalDiscovery>(|_, cx| cx.notify()),
         }
+    }
+
+    /// Embedded in Configuration → Machines; no nested modal or scroll view.
+    pub fn machine_settings(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::new(window, cx);
+        view.settings_only = true;
+        view.editing = true;
+        view
     }
 
     pub fn new_docked(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -153,15 +179,7 @@ impl ExternalSessionsView {
             if let Some(existing) = self.remotes.iter().find(|r| r.host == host) {
                 id = existing.id.clone();
             } else {
-                let base: String = host.chars().map(|c| {
-                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }
-                }).collect();
-                id = if base == "local" { "remote-local".into() } else { base.clone() };
-                let mut suffix = 2;
-                while self.remotes.iter().any(|r| r.id == id) {
-                    id = format!("{base}-{suffix}");
-                    suffix += 1;
-                }
+                id = super::ssh_config::machine_id(&host, &self.remotes);
             }
         }
         if id == "local"
@@ -280,6 +298,11 @@ impl ExternalSessionsView {
         }
         let pending = self.pending_passwords.clone();
         let previous = cx.global::<ExternalDiscovery>().config.clone();
+        if previous != self.base_config {
+            self.notice = Some("Machine settings changed in another view. Reload saved settings before editing.".into());
+            cx.notify();
+            return;
+        }
         let writes: Vec<_> = config.remotes.iter().filter_map(|remote| {
             if remote.password_auth && remote.remember_password {
                 pending.get(&remote.host).map(|secret| (remote.host.clone(), secret.clone()))
@@ -320,11 +343,12 @@ impl ExternalSessionsView {
             }
             let _ = this.update(cx, |this, cx| {
                 this.saving = false;
-                match super::save_config(config, pending, cx) {
+                match super::save_config(config.clone(), pending, cx) {
                     Ok(()) => {
                         this.pending_passwords.clear();
+                        this.base_config = config;
                         this.notice = None;
-                        this.editing = false;
+                        this.editing = this.settings_only;
                         this.source = None;
                         this.workspace = None;
                     }
@@ -332,6 +356,116 @@ impl ExternalSessionsView {
                 }
                 cx.notify();
             });
+        }).detach();
+    }
+
+    fn reload_machine_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving { return; }
+        let config = cx.global::<ExternalDiscovery>().config.clone();
+        self.enabled = config.enabled;
+        self.automatic_local = config.automatic_local;
+        self.advanced_local = !config.automatic_local || config.remotes.iter().any(|r| !r.cli.is_empty());
+        self.advanced_remote = false;
+        self.password_auth = false;
+        self.remember_password = false;
+        self.remotes = config.remotes.clone();
+        self.base_config = config.clone();
+        self.pending_passwords.clear();
+        self.ssh_selected.clear();
+        self.install_confirm = false;
+        for (field, value) in [
+            (&self.bin, config.bin.to_string_lossy().into_owned()),
+            (&self.cli, config.cli.to_string_lossy().into_owned()),
+            (&self.node, config.node.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()),
+            (&self.remote_id, String::new()), (&self.remote_host, String::new()),
+            (&self.remote_cli, String::new()), (&self.remote_node, String::new()),
+            (&self.password, String::new()),
+        ] {
+            field.update(cx, |s, cx| s.set_value(value, window, cx));
+        }
+        self.notice = None;
+        cx.notify();
+    }
+
+    fn scan_ssh(&mut self, cx: &mut Context<Self>) {
+        if self.saving || self.ssh_scanning { return; }
+        self.ssh_scanning = true;
+        self.ssh_notice = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async { super::ssh_config::discover() }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.ssh_scanning = false;
+                this.ssh_selected.clear();
+                match result {
+                    Ok(import) => {
+                        this.ssh_aliases = import.aliases;
+                        this.ssh_notice = Some(if import.partial {
+                            "Some Include files were skipped or exceeded import limits.".into()
+                        } else if this.ssh_aliases.is_empty() {
+                            "No literal SSH aliases found in your SSH config.".into()
+                        } else {
+                            "Select aliases to add. Nothing connects until Save and apply.".into()
+                        });
+                    }
+                    Err(error) => {
+                        this.ssh_aliases.clear();
+                        this.ssh_notice = Some(error);
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn import_ssh(&mut self, cx: &mut Context<Self>) {
+        if self.saving { return; }
+        let selected = std::mem::take(&mut self.ssh_selected);
+        let count = selected.iter().filter(|host| super::ssh_config::add_alias(&mut self.remotes, host)).count();
+        self.ssh_notice = Some(format!("Added {count} machine(s). Save and apply to connect (maximum 32)."));
+        cx.notify();
+    }
+
+    fn start_install(&mut self, cx: &mut Context<Self>) {
+        if self.saving || !self.install_confirm { return; }
+        let source = Self::value(&self.install_source, cx);
+        if !super::installer::valid_source(&source) {
+            self.notice = Some("Enter a pinned Git source for gentle-session-bridge (40-character commit SHA).".into());
+            cx.notify();
+            return;
+        }
+        let catalog = cx.global::<ExternalDiscovery>();
+        if catalog.installing { return; }
+        let remote = if self.install_target == "local" {
+            None
+        } else {
+            let Some(remote) = catalog.config.remotes.iter().find(|r| r.id == self.install_target) else {
+                self.notice = Some("Save the selected machine before installing.".into());
+                cx.notify();
+                return;
+            };
+            Some(remote.clone())
+        };
+        let password = remote.as_ref().and_then(|r| catalog.passwords.get(&r.host).cloned());
+        self.install_confirm = false;
+        self.notice = None;
+        let label = remote.as_ref().map_or_else(|| "Local machine".to_owned(), |r| r.host.clone());
+        cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
+            catalog.installing = true;
+            catalog.install_notice = Some(format!("Installing bridge on {label}…"));
+        });
+        cx.notify();
+        cx.spawn(async move |_, cx| {
+            let result = cx.background_executor().spawn(async move {
+                super::installer::install(remote, password, source).await
+            }).await;
+            cx.update(|cx| cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
+                catalog.installing = false;
+                catalog.install_notice = Some(match result {
+                    Ok(()) => format!("Package installed on {label}. Start a new Gentle Shell session with the extension; existing agents are untouched. Save and apply to retry discovery."),
+                    Err(error) => error,
+                });
+            }));
         }).detach();
     }
 
@@ -378,9 +512,53 @@ impl ExternalSessionsView {
                         cx.notify();
                     })))
         }).collect();
+        let import_rows: Vec<_> = self.ssh_aliases.iter().cloned().enumerate().map(|(ix, host)| {
+            let added = self.remotes.iter().any(|r| r.host.eq_ignore_ascii_case(&host));
+            let selected = self.ssh_selected.contains(&host);
+            h_flex().gap_2()
+                .child(div().flex_1().min_w_0().truncate().text_sm().child(host.clone()))
+                .child(Button::new(("ssh-import-alias", ix)).small().ghost().selected(selected || added)
+                    .label(if added { "Added" } else if selected { "Selected" } else { "Select" })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !added && !this.saving {
+                            if !this.ssh_selected.remove(&host) { this.ssh_selected.insert(host.clone()); }
+                            cx.notify();
+                        }
+                    })))
+        }).collect();
+        let catalog = cx.global::<ExternalDiscovery>();
+        let changed = catalog.config != self.base_config;
+        let installing = catalog.installing;
+        let install_notice = catalog.install_notice.clone();
+        let mut targets = vec![("local".to_owned(), "Local machine".to_owned())];
+        targets.extend(catalog.config.remotes.iter().map(|r| (r.id.clone(), r.host.clone())));
+        let target_rows: Vec<_> = targets.into_iter().enumerate().map(|(ix, (id, name))| {
+            Button::new(("bridge-install-target", ix)).small().ghost()
+                .selected(self.install_target == id).label(name)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.install_target = id.clone();
+                    this.install_confirm = false;
+                    cx.notify();
+                }))
+        }).collect();
+        let machine_status: Vec<_> = catalog.sources.values().map(|snapshot| {
+            let status = match &snapshot.state {
+                State::Loading => "Discovering…".to_owned(),
+                State::Ready => format!("{} active session(s)", snapshot.sessions.len()),
+                State::Unavailable(error) => format!("Unavailable · {error}"),
+            };
+            v_flex().gap_1()
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(snapshot.label.clone()))
+                .child(div().text_xs().text_color(ui::muted()).child(status))
+        }).collect();
         v_flex()
             .gap_3()
             .child(div().text_sm().text_color(ui::muted()).child("Discover local and remote sessions automatically. SSH always verifies the remote host key."))
+            .when(changed, |d| d.child(div().text_xs().text_color(ui::warning()).child("Saved settings changed in another view. Reload before applying.")))
+            .child(Button::new("external-reload-settings").small().ghost().label("Reload saved settings")
+                .on_click(cx.listener(|this, _, window, cx| this.reload_machine_settings(window, cx))))
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Machine status"))
+            .children(machine_status)
             .child(h_flex().gap_2()
                 .child(div().flex_1().text_sm().child("External discovery"))
                 .child(Button::new("external-enable").small().ghost().selected(self.enabled)
@@ -416,6 +594,14 @@ impl ExternalSessionsView {
             .child(div().pt_2().font_weight(FontWeight::SEMIBOLD).child("Remote machines"))
             .child(div().text_xs().text_color(ui::muted()).child("Enter an SSH alias or user@host. The bridge and active sessions are discovered automatically."))
             .children(rows)
+            .child(Button::new("ssh-import-scan").small().ghost().label(if self.ssh_scanning { "Reading SSH config…" } else { "Import from SSH config" })
+                .on_click(cx.listener(|this, _, _, cx| this.scan_ssh(cx))))
+            .when_some(self.ssh_notice.clone(), |d, note| d.child(div().text_xs().text_color(ui::muted()).child(note)))
+            .when(!import_rows.is_empty(), |d| d.child(
+                v_flex().gap_1().children(import_rows)
+                    .child(Button::new("ssh-import-selected").small().ghost().label(format!("Import selected ({})", self.ssh_selected.len()))
+                        .on_click(cx.listener(|this, _, _, cx| this.import_ssh(cx))))
+            ))
             .child(h_flex().gap_2()
                 .child(div().flex_1().text_sm().child("Authentication"))
                 .child(ui::segmented(
@@ -470,6 +656,20 @@ impl ExternalSessionsView {
             .when_some(self.notice.clone(), |d, note| d.child(div().text_xs().text_color(ui::warning()).child(note)))
             .child(Button::new("external-save-config").primary().label(if self.saving { "Applying…" } else { "Save and apply" })
                 .on_click(cx.listener(|this, _, _, cx| this.apply(cx))))
+            .child(div().pt_3().font_weight(FontWeight::SEMIBOLD).child("Install / update session bridge"))
+            .child(div().text_xs().text_color(ui::muted()).child("Select a saved machine and a trusted, commit-pinned Git package source. Runs Gentle Shell's package installer on that machine, without stopping agents."))
+            .child(h_flex().gap_1().flex_wrap().children(target_rows))
+            .child(Self::field("Pinned bridge Git source", &self.install_source))
+            .child(Button::new("bridge-install-confirm").small().ghost().selected(self.install_confirm)
+                .label(if self.install_confirm { "Authorized for this operation" } else { "Authorize package installation on selected machine" })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.install_confirm = !this.install_confirm;
+                    cx.notify();
+                })))
+            .child(Button::new("bridge-install-run").small().ghost()
+                .label(if installing { "Installing…" } else { "Install / update bridge" })
+                .on_click(cx.listener(|this, _, _, cx| this.start_install(cx))))
+            .when_some(install_notice, |d, note| d.child(div().text_xs().text_color(ui::muted()).child(note)))
     }
 }
 
@@ -699,6 +899,9 @@ fn source_section(
 
 impl Render for ExternalSessionsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.settings_only {
+            return self.settings(cx).p_4().into_any_element();
+        }
         let catalog = cx.try_global::<ExternalDiscovery>();
         let ids = catalog
             .map(|c| c.sources.keys().cloned().collect::<Vec<_>>())
