@@ -1,0 +1,288 @@
+//! Opt-in discovery of already-running external agents. No RPC, pane, or
+//! conversation lifecycle is owned here.
+use std::{collections::{BTreeMap, HashSet}, path::PathBuf, process::Stdio, time::Duration};
+
+use gpui_kit::{App, Global, Task};
+use serde::Deserialize;
+use smol::{future, io::AsyncReadExt as _, process::Command, Timer};
+
+const INTERVAL: Duration = Duration::from_secs(10);
+const OUTPUT_LIMIT: u64 = 8 * 1024 * 1024;
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct Session {
+    schema_version: u32,
+    protocol_version: u32,
+    instance_id: String,
+    pid: u32,
+    session_id: String,
+    cwd: String,
+    model: Option<String>,
+    status: AgentStatus,
+    process_state: ProcessState,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum AgentStatus {
+    Idle,
+    Working,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ProcessState {
+    Running,
+    Suspended,
+}
+
+#[derive(Deserialize)]
+struct Envelope {
+    version: u32,
+    sessions: Vec<Session>,
+}
+
+fn decode(bytes: &[u8]) -> Result<Vec<Session>, String> {
+    let mut envelope: Envelope = serde_json::from_slice(bytes).map_err(|_| "Invalid discovery JSON".to_string())?;
+    if envelope.version != 1 {
+        return Err("Unsupported discovery version".into());
+    }
+    let mut seen = HashSet::new();
+    for row in &envelope.sessions {
+        let id = row.instance_id.as_bytes();
+        let uuid = id.len() == 36 && id.iter().enumerate().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) { *c == b'-' } else { c.is_ascii_hexdigit() }
+        });
+        if row.schema_version != 1 || row.protocol_version != 1 || !uuid
+            || row.pid == 0 || row.session_id.is_empty() || row.cwd.is_empty()
+            || !seen.insert(row.instance_id.to_ascii_lowercase()) {
+            return Err("Invalid or duplicate discovery row".into());
+        }
+    }
+    envelope.sessions.sort_by(|a, b| a.instance_id.cmp(&b.instance_id));
+    Ok(envelope.sessions)
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct Remote {
+    id: String,
+    host: String,
+    cli: String,
+    node: Option<String>,
+}
+
+#[derive(Clone)]
+struct Source {
+    bin: PathBuf,
+    cli: PathBuf,
+    remote: Option<Remote>,
+}
+
+impl Source {
+    fn id(&self) -> &str {
+        self.remote.as_ref().map_or("local", |remote| remote.id.as_str())
+    }
+
+    async fn list(&self) -> Result<Vec<Session>, String> {
+        let mut command = Command::new(&self.bin);
+        command.env("GENTLE_BRIDGE_CLI", &self.cli);
+        if let Some(remote) = &self.remote {
+            command.args(["remote-list", &remote.host, &remote.cli]);
+            if let Some(node) = &remote.node {
+                command.env("GENTLE_BRIDGE_REMOTE_NODE", node);
+            } else {
+                command.env_remove("GENTLE_BRIDGE_REMOTE_NODE");
+            }
+        } else {
+            command.arg("list");
+        }
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+        let deadline = Duration::from_secs(if self.remote.is_some() { 100 } else { 40 });
+        future::race(async {
+            let mut child = command.spawn().map_err(|e| format!("Discovery helper could not start: {e}"))?;
+            let stdout = child.stdout.take().ok_or("Missing discovery stdout")?;
+            let mut bytes = Vec::new();
+            stdout.take(OUTPUT_LIMIT + 1).read_to_end(&mut bytes).await.map_err(|e| e.to_string())?;
+            if bytes.len() as u64 > OUTPUT_LIMIT {
+                return Err("Discovery response exceeds limit".into());
+            }
+            let status = child.status().await.map_err(|e| e.to_string())?;
+            if !status.success() {
+                return Err(format!("Discovery helper exited: {status}"));
+            }
+            decode(&bytes)
+        }, async {
+            Timer::after(deadline).await;
+            Err("Discovery helper timed out".into())
+        }).await
+    }
+}
+
+fn configured_sources(bin: PathBuf, cli: PathBuf, remotes: &[Remote]) -> Result<Vec<Source>, String> {
+    if !bin.is_absolute() || !cli.is_absolute() {
+        return Err("GENTLE_BRIDGE_DISCOVERY_BIN and GENTLE_BRIDGE_CLI must be absolute paths".into());
+    }
+    let mut ids = HashSet::from(["local"]);
+    let mut sources = vec![Source { bin: bin.clone(), cli: cli.clone(), remote: None }];
+    for remote in remotes {
+        if remote.id.is_empty() || !remote.id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+            || !ids.insert(remote.id.as_str()) || remote.host.trim().is_empty() || remote.cli.trim().is_empty() {
+            return Err("Invalid or duplicate external discovery source".into());
+        }
+        sources.push(Source { bin: bin.clone(), cli: cli.clone(), remote: Some(remote.clone()) });
+    }
+    Ok(sources)
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+enum State {
+    #[default]
+    Loading,
+    Ready,
+    Unavailable(String),
+}
+
+#[derive(Default)]
+struct Snapshot {
+    state: State,
+    sessions: Vec<Session>,
+}
+
+impl Snapshot {
+    fn finish(&mut self, result: Result<Vec<Session>, String>) -> bool {
+        match result {
+            Ok(rows) => {
+                let changed = self.state != State::Ready || self.sessions != rows;
+                self.state = State::Ready;
+                self.sessions = rows;
+                changed
+            }
+            Err(error) => {
+                let next = State::Unavailable(error);
+                let changed = self.state != next;
+                self.state = next;
+                changed
+            }
+        }
+    }
+
+    fn counts(&self) -> (usize, usize, usize) {
+        let workspaces = self.sessions.iter().map(|row| &row.cwd).collect::<HashSet<_>>().len();
+        let working = self.sessions.iter().filter(|row| row.status == AgentStatus::Working && row.process_state == ProcessState::Running).count();
+        (self.sessions.len(), workspaces, working)
+    }
+}
+
+/// Global app state. Source identity is independent of remote cwd and agent
+/// session ID. Unavailable rows are retained for display only, not attachment.
+#[derive(Default)]
+pub struct ExternalDiscovery {
+    sources: BTreeMap<String, Snapshot>,
+    _tasks: Vec<Task<()>>,
+}
+
+impl Global for ExternalDiscovery {}
+
+/// No executable is launched unless the user explicitly sets an absolute path.
+pub fn init(cx: &mut App) {
+    cx.set_global(ExternalDiscovery::default());
+    let Some(bin) = std::env::var_os("GENTLE_BRIDGE_DISCOVERY_BIN") else {
+        return;
+    };
+    let Some(cli) = std::env::var_os("GENTLE_BRIDGE_CLI") else {
+        eprintln!("external discovery: GENTLE_BRIDGE_CLI is required");
+        return;
+    };
+    let remotes = match std::env::var("GENTLE_BRIDGE_DISCOVERY_REMOTES") {
+        Ok(value) => match serde_json::from_str::<Vec<Remote>>(&value) {
+            Ok(remotes) => remotes,
+            Err(_) => {
+                eprintln!("external discovery: invalid remotes JSON");
+                return;
+            }
+        },
+        Err(_) => Vec::new(),
+    };
+    let sources = match configured_sources(bin.into(), cli.into(), &remotes) {
+        Ok(sources) => sources,
+        Err(error) => {
+            eprintln!("external discovery: {error}");
+            return;
+        }
+    };
+    let log = std::env::var_os("GENTLE_BRIDGE_DISCOVERY_LOG").is_some_and(|v| v == "1");
+    for source in sources {
+        let id = source.id().to_owned();
+        cx.global_mut::<ExternalDiscovery>().sources.insert(id.clone(), Snapshot::default());
+        let task = cx.spawn(async move |cx| {
+            loop {
+                let worker_source = source.clone();
+                let result = cx.background_executor().spawn(async move { worker_source.list().await }).await;
+                let updated = cx.update(|cx| {
+                    cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
+                        let Some(snapshot) = catalog.sources.get_mut(&id) else { return; };
+                        if snapshot.finish(result) && log {
+                            let (sessions, workspaces, working) = snapshot.counts();
+                            eprintln!("external discovery [{id}]: {:?}; {sessions} sessions, {workspaces} workspaces, {working} working", snapshot.state);
+                        }
+                    });
+                });
+                if updated.is_none() {
+                    break;
+                }
+                cx.background_executor().timer(INTERVAL).await;
+            }
+        });
+        cx.global_mut::<ExternalDiscovery>()._tasks.push(task);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn row(id: &str) -> serde_json::Value {
+        json!({"schemaVersion":1,"protocolVersion":1,"instanceId":id,"pid":42,
+            "sessionId":"persisted","cwd":"/same/path","model":null,
+            "status":"idle","processState":"running"})
+    }
+
+    const ID: &str = "00000000-0000-4000-8000-000000000001";
+    const ID2: &str = "00000000-0000-4000-8000-000000000002";
+
+    fn envelope(version: u32, rows: Vec<serde_json::Value>) -> Vec<u8> {
+        serde_json::to_vec(&json!({"version":version,"sessions":rows})).unwrap()
+    }
+
+    #[test]
+    fn rejects_bad_versions_duplicate_and_invalid_instances() {
+        assert!(decode(&envelope(2, vec![])).is_err());
+        assert!(decode(&envelope(1, vec![row(ID), row(ID)])).is_err());
+        assert!(decode(&envelope(1, vec![row("not-an-id")])).is_err());
+        assert!(decode(&envelope(1, vec![row(ID)])).is_ok());
+    }
+
+    #[test]
+    fn failure_retains_last_rows_and_empty_success_clears_them() {
+        let mut snapshot = Snapshot::default();
+        assert!(snapshot.finish(decode(&envelope(1, vec![row(ID2), row(ID)]))));
+        assert_eq!(snapshot.sessions[0].instance_id, ID);
+        assert_eq!(snapshot.counts(), (2, 1, 0));
+        assert!(snapshot.finish(Err("offline".into())));
+        assert!(matches!(snapshot.state, State::Unavailable(_)));
+        assert_eq!(snapshot.sessions.len(), 2);
+        assert!(snapshot.finish(Ok(vec![])));
+        assert_eq!(snapshot.state, State::Ready);
+        assert!(snapshot.sessions.is_empty());
+    }
+
+    #[test]
+    fn source_ids_cannot_collide() {
+        let remote = Remote { id: "local".into(), host: "host".into(), cli: "/bridge/cli.ts".into(), node: None };
+        let root = std::env::current_dir().unwrap();
+        assert!(configured_sources(root.join("helper"), root.join("cli.ts"), &[remote]).is_err());
+        assert!(configured_sources("relative".into(), root.join("cli.ts"), &[]).is_err());
+    }
+}
