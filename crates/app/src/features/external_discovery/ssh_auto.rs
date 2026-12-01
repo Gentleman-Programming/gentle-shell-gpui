@@ -198,7 +198,7 @@ fn invocation(locator: &Locator, operation: &str, id: Option<&str>) -> Result<St
     if let Some(id) = id
         && (id.len() != 36
             || !id.bytes().enumerate().all(|(i, b)| {
-                if matches!(i, 8, 13, 18, 23) {
+                if matches!(i, 8 | 13 | 18 | 23) {
                     b == b'-'
                 } else {
                     b.is_ascii_hexdigit()
