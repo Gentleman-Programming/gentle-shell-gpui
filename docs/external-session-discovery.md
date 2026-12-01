@@ -1,0 +1,62 @@
+# External session discovery — stage 8B
+
+The desktop can poll metadata of sessions already running in a separate terminal.
+It does not start, stop, attach to, prompt, or abort an agent. Native Pi RPC and
+workspace persistence remain unchanged. No new Cargo dependency is required.
+
+## Process boundary
+
+Build the independent Rust bridge client's `gentle-bridge-discovery` binary with
+`cargo build --manifest-path rust-client/Cargo.toml --locked --bin gentle-bridge-discovery`
+in its own checkout. It uses the bridge's authenticated discovery and verified SSH
+transport. GPUI does not fetch the private bridge repository or run Cargo at runtime.
+
+The opt-in binary accepts `list` or `remote-list HOST REMOTE_CLI` and prints a single
+JSON object with `version: 1` and `sessions`. GPUI validates schema/protocol versions,
+instance IDs and duplicate IDs per source. Output is bounded to 8 MiB. Timeout is
+40 s locally and 100 s remotely; the bridge itself has shorter request deadlines.
+Each configured source has its own background task; it waits 10 s after each
+completed attempt. A failed refresh keeps its last known metadata with an unavailable
+state; a successful empty refresh clears it. Source IDs distinguish hosts even when
+their working directories or instance IDs coincide. Only helper processes are
+started; the desktop never sends mutation requests in this stage.
+
+## Configuration (development only)
+
+Set these environment variables before starting a fresh desktop process:
+
+- `GENTLE_BRIDGE_DISCOVERY_BIN`: absolute path to the compiled helper executable.
+  Without it, discovery is disabled and no helper is launched.
+- `GENTLE_BRIDGE_CLI`: absolute path to the extension's local `src/cli.ts`.
+- `GENTLE_BRIDGE_NODE`: optional Node executable; defaults to `node`.
+- `GENTLE_BRIDGE_DISCOVERY_REMOTES`: optional JSON array of remote sources, e.g.
+  `[{"id":"linux","host":"user@host","cli":"/home/user/bridge/src/cli.ts"}]`.
+  An optional `node` sets the remote Node executable. Use unique IDs other than
+  `local`. SSH must already work noninteractively with verified host keys.
+- `GENTLE_BRIDGE_DISCOVERY_LOG=1`: prints source status and counts to stderr
+  when the discovered result changes. No prompt or transcript is logged.
+
+Only point these variables at your trusted local bridge binary and CLI. Stop a
+previous desktop process before launching from a configured terminal, since a
+second launch otherwise forwards to the existing instance.
+
+## Validation
+
+```sh
+cargo test -p gentle-shell-gpui --locked external_discovery::tests
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo run -p gentle-shell-gpui --locked
+```
+
+Start and stop two disposable Gentle Shell/Pi terminal sessions with the extension
+while the desktop runs. Confirm the configured source's reported session count
+changes and that the desktop stays responsive. Configure an SSH source, confirm
+both sources are reported independently, and simulate an unreachable remote.
+Local polling must continue. Exit the desktop and confirm the original terminal
+agent stays running. Without environment variables, no discovery helper should
+start.
+
+Stage 8C adds visual discovery controls. 8D/8E add workspace mapping and actual
+attach/detach; stage 9 adds chat integration. No UI or automatic install is
+claimed here. Platform compilation and the real smoke test must pass locally
+before closing stage 8B.
