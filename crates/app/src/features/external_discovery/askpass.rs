@@ -51,7 +51,8 @@ pub(super) fn credential_key(host: &str) -> String {
     // One distinct, valid URL per exact destination; no username/password
     // interpretation by a platform's URL parser.
     use sha2::{Digest as _, Sha256};
-    format!("https://{:x}.gentle-ssh.invalid", Sha256::digest(host.as_bytes()))
+    let digest = format!("{:x}", Sha256::digest(host.as_bytes()));
+    format!("https://{}.{}.gentle-ssh.invalid", &digest[..32], &digest[32..])
 }
 
 #[cfg(unix)]
