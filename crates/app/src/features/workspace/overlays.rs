@@ -715,8 +715,23 @@ impl Workspace {
     }
 
     pub(super) fn open_external_sessions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_external_workspace(None, window, cx);
+    }
+
+    pub(super) fn open_external_workspace(
+        &mut self,
+        key: Option<crate::features::external_discovery::WorkspaceKey>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use crate::features::external_discovery::{Close, ExternalSessionsView};
-        let view = cx.new(|cx| ExternalSessionsView::new(window, cx));
+        let view = cx.new(|cx| {
+            let mut view = ExternalSessionsView::new(window, cx);
+            if let Some(key) = key {
+                view.show_workspace(key);
+            }
+            view
+        });
         let subscription = cx.subscribe_in(&view, window, |this, _, _: &Close, window, cx| {
             this.close_overlay(window, cx);
         });
