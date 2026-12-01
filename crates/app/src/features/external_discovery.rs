@@ -288,10 +288,10 @@ pub fn init(cx: &mut App) {
                     .background_executor()
                     .spawn(async move { worker_source.list().await })
                     .await;
-                let updated = cx.update(|cx| {
+                let source_exists = cx.update(|cx| {
                     cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
                         let Some(snapshot) = catalog.sources.get_mut(&id) else {
-                            return;
+                            return false;
                         };
                         if snapshot.finish(result) && log {
                             let (sessions, workspaces, working) = snapshot.counts();
@@ -300,9 +300,10 @@ pub fn init(cx: &mut App) {
                                 snapshot.state
                             );
                         }
-                    });
+                        true
+                    })
                 });
-                if updated.is_none() {
+                if !source_exists {
                     break;
                 }
                 cx.background_executor().timer(INTERVAL).await;
