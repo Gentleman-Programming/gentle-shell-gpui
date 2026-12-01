@@ -483,9 +483,11 @@ impl Render for ExternalSessionsView {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    // Do not import GPUI's glob re-exports: this is a plain Rust unit test,
+    // not a GPUI application test.
+    use super::{AgentStatus, ProcessState, RowStatus, Session, State, row_status};
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn unavailable_rows_never_show_live_working_status() {
         let mut row: Session = serde_json::from_value(serde_json::json!({
             "schemaVersion": 1, "protocolVersion": 1,
