@@ -19,12 +19,13 @@ pub enum LayoutTool {
     Tower,
     Profiles,
     Sessions,
+    ExternalWorkspaces,
     Providers,
     Configuration,
 }
 
 impl LayoutTool {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Files,
         Self::Git,
         Self::History,
@@ -36,6 +37,7 @@ impl LayoutTool {
         Self::Tower,
         Self::Profiles,
         Self::Sessions,
+        Self::ExternalWorkspaces,
         Self::Providers,
         Self::Configuration,
     ];
@@ -52,6 +54,7 @@ impl LayoutTool {
             Self::Tower => "Gentle Tower",
             Self::Profiles => "Profiles",
             Self::Sessions => "Sessions",
+            Self::ExternalWorkspaces => "External workspaces",
             Self::Providers => "Providers",
             Self::Configuration => "Configuration",
         }
@@ -69,6 +72,7 @@ impl LayoutTool {
             Self::Tower => IconName::Building2,
             Self::Profiles => IconName::Route,
             Self::Sessions => IconName::RotateCcwClock,
+            Self::ExternalWorkspaces => IconName::Globe,
             Self::Providers => IconName::KeyRound,
             Self::Configuration => IconName::Settings,
         }
@@ -76,7 +80,7 @@ impl LayoutTool {
     pub fn docked(self) -> bool {
         matches!(
             self,
-            Self::Files | Self::Git | Self::History | Self::Engram | Self::Agents
+            Self::Files | Self::Git | Self::History | Self::Engram | Self::Agents | Self::ExternalWorkspaces
         )
     }
 
@@ -161,7 +165,9 @@ impl LayoutProfile {
                 .into_iter()
                 .map(|tool| ToolShortcut {
                     tool,
-                    placement: if expanded && tool != LayoutTool::History {
+                    placement: if tool == LayoutTool::ExternalWorkspaces {
+                        ToolPlacement::Hidden
+                    } else if expanded && tool != LayoutTool::History {
                         ToolPlacement::Right
                     } else {
                         ToolPlacement::Hidden
@@ -214,6 +220,10 @@ impl LayoutProfile {
             .iter()
             .filter(move |s| s.placement == placement && s.tool.rail_footer() == footer)
             .map(|s| s.tool)
+    }
+
+    pub fn placement(&self, tool: LayoutTool) -> ToolPlacement {
+        self.shortcuts.iter().find(|s| s.tool == tool).map_or(ToolPlacement::Hidden, |s| s.placement)
     }
 
     pub fn place(&mut self, tool: LayoutTool, placement: ToolPlacement) {
@@ -532,6 +542,7 @@ mod tests {
                 LayoutTool::History,
                 LayoutTool::Engram,
                 LayoutTool::Agents,
+                LayoutTool::ExternalWorkspaces,
             ]
         );
         let mut profiles = LayoutProfiles::default();
@@ -544,6 +555,21 @@ mod tests {
         let restored = LayoutProfiles::from_saved(&saved);
         assert_eq!(restored.minimal.dock, LayoutTool::Agents);
         assert_eq!(restored.expanded.dock, LayoutTool::Agents);
+        assert_eq!(restored, profiles);
+    }
+
+    #[test]
+    fn external_workspaces_placement_is_independent_and_persistent() {
+        let mut profiles = LayoutProfiles::default();
+        assert_eq!(profiles.expanded.placement(LayoutTool::ExternalWorkspaces), ToolPlacement::Hidden);
+        profiles.expanded.place(LayoutTool::ExternalWorkspaces, ToolPlacement::Right);
+        profiles.expanded.dock = LayoutTool::ExternalWorkspaces;
+        profiles.normalize();
+        assert_eq!(profiles.minimal.placement(LayoutTool::ExternalWorkspaces), ToolPlacement::Hidden);
+        assert_eq!(profiles.expanded.dock, LayoutTool::ExternalWorkspaces);
+        let json = serde_json::to_string(&profiles).unwrap();
+        let mut restored: LayoutProfiles = serde_json::from_str(&json).unwrap();
+        restored.normalize();
         assert_eq!(restored, profiles);
     }
 
