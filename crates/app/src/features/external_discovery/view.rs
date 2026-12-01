@@ -1,11 +1,12 @@
 //! Read-only discovery screen. Opening it does not create or attach an agent.
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{AgentStatus, ExternalDiscovery, ProcessState, Session, Snapshot, State};
+use super::{AgentStatus, Config, ExternalDiscovery, ProcessState, Remote, Session, Snapshot, State};
 use crate::shared::ui;
 
 const MAX_ROWS: usize = 200;
@@ -14,17 +15,161 @@ pub struct Close;
 
 pub struct ExternalSessionsView {
     source: Option<String>,
+    editing: bool,
+    enabled: bool,
+    bin: Entity<InputState>,
+    cli: Entity<InputState>,
+    node: Entity<InputState>,
+    remote_id: Entity<InputState>,
+    remote_host: Entity<InputState>,
+    remote_cli: Entity<InputState>,
+    remote_node: Entity<InputState>,
+    remotes: Vec<Remote>,
+    notice: Option<String>,
     _subscription: Subscription,
 }
 
 impl EventEmitter<Close> for ExternalSessionsView {}
 
 impl ExternalSessionsView {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let config = cx.try_global::<ExternalDiscovery>().map(|c| c.config.clone()).unwrap_or_default();
+        let mut input = |placeholder: &'static str, value: String| {
+            cx.new(|cx| {
+                let mut state = InputState::new(window, cx).placeholder(placeholder);
+                state.set_value(value, window, cx);
+                state
+            })
+        };
         Self {
             source: None,
+            editing: !config.enabled,
+            enabled: config.enabled,
+            bin: input("Absolute path to gentle-bridge-discovery", config.bin.to_string_lossy().into_owned()),
+            cli: input("Absolute path to src/cli.ts", config.cli.to_string_lossy().into_owned()),
+            node: input("Optional Node executable", config.node.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()),
+            remote_id: input("Machine ID (e.g. linux)", String::new()),
+            remote_host: input("SSH alias or user@host", String::new()),
+            remote_cli: input("Absolute remote path to src/cli.ts", String::new()),
+            remote_node: input("Optional remote Node executable", String::new()),
+            remotes: config.remotes,
+            notice: None,
             _subscription: cx.observe_global::<ExternalDiscovery>(|_, cx| cx.notify()),
         }
+    }
+
+    fn value(input: &Entity<InputState>, cx: &App) -> String {
+        input.read(cx).value().trim().to_string()
+    }
+
+    fn add_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = Self::value(&self.remote_id, cx);
+        let host = Self::value(&self.remote_host, cx);
+        let cli = Self::value(&self.remote_cli, cx);
+        let node = Self::value(&self.remote_node, cx);
+        if id.is_empty() || id == "local" || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || host.is_empty() || host.starts_with('-') || cli.is_empty()
+        {
+            self.notice = Some("Enter a valid machine ID, SSH host and remote CLI path.".into());
+            cx.notify();
+            return;
+        }
+        let remote = Remote { id, host, cli, node: (!node.is_empty()).then_some(node) };
+        if let Some(existing) = self.remotes.iter_mut().find(|r| r.id == remote.id) {
+            *existing = remote;
+        } else if self.remotes.len() < 32 {
+            self.remotes.push(remote);
+        } else {
+            self.notice = Some("At most 32 remote machines are supported.".into());
+            cx.notify();
+            return;
+        }
+        for field in [&self.remote_id, &self.remote_host, &self.remote_cli, &self.remote_node] {
+            field.update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        self.notice = None;
+        cx.notify();
+    }
+
+    fn apply(&mut self, cx: &mut Context<Self>) {
+        if [&self.remote_id, &self.remote_host, &self.remote_cli, &self.remote_node]
+            .iter().any(|field| !Self::value(field, cx).is_empty())
+        {
+            self.notice = Some("Add or update the pending machine before saving.".into());
+            cx.notify();
+            return;
+        }
+        let node = Self::value(&self.node, cx);
+        let config = Config {
+            enabled: self.enabled,
+            bin: Self::value(&self.bin, cx).into(),
+            cli: Self::value(&self.cli, cx).into(),
+            node: (!node.is_empty()).then(|| node.into()),
+            remotes: self.remotes.clone(),
+        };
+        match super::save_config(config, cx) {
+            Ok(()) => {
+                self.notice = None;
+                self.editing = false;
+                self.source = None;
+            }
+            Err(error) => self.notice = Some(error),
+        }
+        cx.notify();
+    }
+
+    fn field(label: &'static str, input: &Entity<InputState>) -> Div {
+        v_flex()
+            .gap_1()
+            .child(div().text_xs().text_color(ui::muted()).child(label))
+            .child(Input::new(input).small())
+    }
+
+    fn settings(&self, cx: &mut Context<Self>) -> Div {
+        let rows: Vec<_> = self.remotes.iter().cloned().enumerate().map(|(ix, remote)| {
+            let edit = remote.clone();
+            let id = remote.id.clone();
+            h_flex()
+                .gap_2()
+                .child(v_flex().flex_1().min_w_0()
+                    .child(div().truncate().text_sm().child(format!("{} · {}", remote.id, remote.host)))
+                    .child(div().truncate().text_xs().text_color(ui::muted()).child(remote.cli)))
+                .child(Button::new(("external-edit-machine", ix)).small().ghost().label("Edit")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.remote_id.update(cx, |s, cx| s.set_value(edit.id.clone(), window, cx));
+                        this.remote_host.update(cx, |s, cx| s.set_value(edit.host.clone(), window, cx));
+                        this.remote_cli.update(cx, |s, cx| s.set_value(edit.cli.clone(), window, cx));
+                        this.remote_node.update(cx, |s, cx| s.set_value(edit.node.clone().unwrap_or_default(), window, cx));
+                        cx.notify();
+                    })))
+                .child(Button::new(("external-remove-machine", ix)).small().ghost().label("Remove")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.remotes.retain(|r| r.id != id);
+                        cx.notify();
+                    })))
+        }).collect();
+        v_flex()
+            .gap_3()
+            .child(div().text_sm().text_color(ui::muted()).child("Choose a trusted local bridge executable. SSH uses the existing verified host keys and authentication."))
+            .child(h_flex().gap_2()
+                .child(div().flex_1().text_sm().child("External discovery"))
+                .child(Button::new("external-enable").small().ghost().selected(self.enabled)
+                    .label(if self.enabled { "Enabled" } else { "Disabled" })
+                    .on_click(cx.listener(|this, _, _, cx| { this.enabled = !this.enabled; cx.notify(); }))))
+            .child(Self::field("Discovery executable", &self.bin))
+            .child(Self::field("Local CLI", &self.cli))
+            .child(Self::field("Local Node (optional)", &self.node))
+            .child(div().pt_2().font_weight(FontWeight::SEMIBOLD).child("Remote machines"))
+            .children(rows)
+            .child(Self::field("Machine ID", &self.remote_id))
+            .child(Self::field("SSH host", &self.remote_host))
+            .child(Self::field("Remote CLI", &self.remote_cli))
+            .child(Self::field("Remote Node (optional)", &self.remote_node))
+            .child(Button::new("external-add-machine").small().ghost().label("Add / update machine")
+                .on_click(cx.listener(|this, _, window, cx| this.add_remote(window, cx))))
+            .when_some(self.notice.clone(), |d, note| d.child(div().text_xs().text_color(ui::warning()).child(note)))
+            .child(Button::new("external-save-config").primary().label("Save and apply")
+                .on_click(cx.listener(|this, _, _, cx| this.apply(cx))))
     }
 }
 
@@ -184,6 +329,9 @@ impl Render for ExternalSessionsView {
         let ids = catalog
             .map(|c| c.sources.keys().cloned().collect::<Vec<_>>())
             .unwrap_or_default();
+        if self.source.as_ref().is_some_and(|source| !ids.contains(source)) {
+            self.source = None;
+        }
         let mut remaining = MAX_ROWS;
         let sections: Vec<_> = catalog
             .into_iter()
@@ -215,6 +363,7 @@ impl Render for ExternalSessionsView {
                     }))
             })
             .collect();
+        let settings = self.editing.then(|| self.settings(cx));
         let (backdrop, panel) = ui::workspace_screen(Some(760.));
         backdrop.occlude().child(ui::pop_in(
             "external-sessions-screen",
@@ -232,6 +381,17 @@ impl Render for ExternalSessionsView {
                                 .child("External sessions"),
                         )
                         .child(
+                            Button::new("external-settings")
+                                .small()
+                                .ghost()
+                                .selected(self.editing)
+                                .label(if self.editing { "Sessions" } else { "Configure" })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.editing = !this.editing;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
                             Button::new("external-sessions-close")
                                 .ghost()
                                 .xsmall()
@@ -239,11 +399,11 @@ impl Render for ExternalSessionsView {
                                 .on_click(cx.listener(|_, _, _, cx| cx.emit(Close))),
                         ),
                 )
-                .child(
+                .when(!self.editing, |panel| panel.child(
                     div()
                         .id("external-filters")
                         .child(h_flex().flex_wrap().gap_1().px_4().py_3().children(filters)),
-                )
+                ))
                 .child(
                     div()
                         .id("external-sessions-body")
@@ -252,7 +412,8 @@ impl Render for ExternalSessionsView {
                         .overflow_y_scroll()
                         .px_4()
                         .pb_4()
-                        .child(
+                        .children(settings)
+                        .when(!self.editing, |body| body.child(
                             v_flex()
                                 .gap_3()
                                 .when_some(error, |d, error| {
@@ -260,11 +421,11 @@ impl Render for ExternalSessionsView {
                                 })
                                 .when(sections.is_empty(), |d| {
                                     d.child(div().py_4().text_sm().text_color(ui::muted()).child(
-                                        "No discovery sources configured. Set GENTLE_BRIDGE_DISCOVERY_BIN and GENTLE_BRIDGE_CLI before launching the desktop.",
+                                        "Discovery is disabled or no sources are configured. Open Configure to get started.",
                                     ))
                                 })
                                 .children(sections),
-                        ),
+                        )),
                 )
                 .child(
                     div()
