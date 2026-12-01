@@ -22,6 +22,7 @@ pub struct ExternalSessionsView {
     workspace_search: Entity<InputState>,
     _search_subscription: Subscription,
     editing: bool,
+    docked: bool,
     enabled: bool,
     bin: Entity<InputState>,
     cli: Entity<InputState>,
@@ -67,6 +68,7 @@ impl ExternalSessionsView {
             workspace_search,
             _search_subscription: search_subscription,
             editing: !config.enabled || notice.is_some(),
+            docked: false,
             enabled: config.enabled,
             bin: input(
                 "Absolute path to gentle-bridge-discovery",
@@ -91,6 +93,12 @@ impl ExternalSessionsView {
             notice,
             _subscription: cx.observe_global::<ExternalDiscovery>(|_, cx| cx.notify()),
         }
+    }
+
+    pub fn new_docked(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::new(window, cx);
+        view.docked = true;
+        view
     }
 
     /// Open an external workspace without touching the native pane tree.
@@ -485,20 +493,25 @@ impl Render for ExternalSessionsView {
         let workspace_path = self.workspace.as_ref().map(|key| key.cwd.clone());
         let settings = self.editing.then(|| self.settings(cx));
         let (backdrop, panel) = ui::workspace_screen(Some(760.));
-        backdrop.occlude().child(ui::pop_in(
-            "external-sessions-screen",
-            panel
-                .w_full()
-                .max_w(rems(760. / 16.))
+        let panel = if self.docked {
+            v_flex().size_full().min_w_0().min_h_0().overflow_hidden()
+        } else {
+            panel.w_full().max_w(rems(760. / 16.))
+        };
+        let panel = panel
                 .child(
                     ui::screen_header()
+                        .when(self.docked, |header| header.px_2().gap_1())
                         .child(Icon::new(IconName::Globe).small().text_color(ui::muted()))
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .text_base()
+                                .when(self.docked, |d| d.text_sm())
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child("External sessions"),
+                                .child(if self.docked { "External" } else { "External sessions" }),
                         )
                         .child(
                             Button::new("external-settings")
@@ -522,12 +535,13 @@ impl Render for ExternalSessionsView {
                 .when(!self.editing, |panel| panel.child(
                     div()
                         .id("external-filters")
-                        .child(h_flex().flex_wrap().gap_1().px_4().py_3().children(filters)),
+                        .child(h_flex().flex_wrap().gap_1().px_4().when(self.docked, |d| d.px_2()).py_3().children(filters)),
                 ))
                 .when(!self.editing && self.workspace.is_none(), |panel| {
                     panel.child(
                         div()
                             .px_4()
+                            .when(self.docked, |d| d.px_2())
                             .pb_2()
                             .child(Input::new(&self.workspace_search).small()),
                     )
@@ -558,6 +572,7 @@ impl Render for ExternalSessionsView {
                         .min_h_0()
                         .overflow_y_scroll()
                         .px_4()
+                        .when(self.docked, |d| d.px_2())
                         .pt_2()
                         .pb_4()
                         .children(settings)
@@ -584,8 +599,15 @@ impl Render for ExternalSessionsView {
                         .text_xs()
                         .text_color(ui::muted())
                         .child("Read-only discovery · refreshes automatically · closing this view does not stop agents."),
-                ),
-        ))
+                );
+        if self.docked {
+            panel.into_any_element()
+        } else {
+            backdrop
+                .occlude()
+                .child(ui::pop_in("external-sessions-screen", panel))
+                .into_any_element()
+        }
     }
 }
 
