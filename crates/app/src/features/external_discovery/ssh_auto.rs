@@ -180,12 +180,17 @@ fn invocation(locator: &Locator, operation: &str, id: Option<&str>) -> Result<St
     if !matches!((operation, id), ("list", None) | ("attach", Some(_))) {
         return Err("Invalid remote desktop operation".into());
     }
-    if let Some(id) = id {
-        if id.len() != 36 || !id.bytes().enumerate().all(|(i, b)| {
-            if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() }
-        }) {
-            return Err("Invalid remote session ID".into());
-        }
+    if let Some(id) = id
+        && (id.len() != 36
+            || !id.bytes().enumerate().all(|(i, b)| {
+                if matches!(i, 8, 13, 18, 23) {
+                    b == b'-'
+                } else {
+                    b.is_ascii_hexdigit()
+                }
+            }))
+    {
+        return Err("Invalid remote session ID".into());
     }
     let op = format!("desktop-{operation}");
     if locator.platform == "win32" {
