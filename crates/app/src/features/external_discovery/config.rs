@@ -19,11 +19,11 @@ pub(super) struct Config {
 
 impl Config {
     pub fn sources(&self) -> Result<Vec<Source>, String> {
-        if !self.enabled {
-            return Ok(Vec::new());
-        }
         if self.remotes.len() > 32 {
             return Err("At most 32 remote machines are supported".into());
+        }
+        if !self.enabled {
+            return Ok(Vec::new());
         }
         let mut sources = configured_sources(self.bin.clone(), self.cli.clone(), &self.remotes)?;
         for source in &mut sources {
@@ -92,22 +92,38 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "gentle-discovery-config-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         let path = dir.join("external-discovery.json");
-        let config = Config { remotes: vec![Remote {
-            id: "linux".into(), host: "ssh-alias".into(), cli: "/bridge/src/cli.ts".into(), node: None,
-        }], ..Config::default() };
+        let config = Config {
+            remotes: vec![Remote {
+                id: "linux".into(),
+                host: "ssh-alias".into(),
+                cli: "/bridge/src/cli.ts".into(),
+                node: None,
+            }],
+            ..Config::default()
+        };
         assert!(read(&path).unwrap().is_none());
         write(&path, &config).unwrap();
         assert_eq!(read(&path).unwrap(), Some(config.clone()));
         assert!(config.sources().unwrap().is_empty());
+        let changed = Config { remotes: Vec::new(), ..config };
+        write(&path, &changed).unwrap();
+        assert_eq!(read(&path).unwrap(), Some(changed));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn enabled_configuration_requires_absolute_local_paths() {
-        let config = Config { enabled: true, bin: "relative".into(), ..Config::default() };
+        let config = Config {
+            enabled: true,
+            bin: "relative".into(),
+            ..Config::default()
+        };
         assert!(config.sources().is_err());
     }
 }
