@@ -308,11 +308,10 @@ fn source_section(
     };
     let groups = groups(snapshot);
     let workspace_count = groups.len();
-    let total = groups
-        .iter()
-        .filter(|(cwd, _)| selected.is_none_or(|key| key == **cwd))
-        .map(|(_, rows)| rows.len())
-        .sum::<usize>();
+    let total = match selected {
+        Some(key) => groups.get(key).map_or(0, Vec::len),
+        None => snapshot.sessions.len(),
+    };
     let mut shown = 0;
     let mut sections = Vec::new();
     for (cwd, rows) in groups {
