@@ -247,6 +247,12 @@ fn configured_sources(
         return Err("GENTLE_BRIDGE_DISCOVERY_BIN and GENTLE_BRIDGE_CLI must be absolute paths".into());
     }
     let mut ids = HashSet::from(["local"]);
+    let mut password_hosts = HashSet::new();
+    for remote in remotes.iter().filter(|remote| remote.password_auth) {
+        if !password_hosts.insert(remote.host.as_str()) {
+            return Err("Duplicate password-authenticated SSH destination".into());
+        }
+    }
     let mut sources = vec![if automatic_local {
         Source::automatic_local()
     } else {
@@ -454,10 +460,9 @@ fn start_sources(sources: Vec<Source>, cx: &mut App) {
                     .background_executor()
                     .spawn(async move { worker_source.list().await })
                     .await;
-                let stop_password_retry = source.password_mode()
-                    && result.as_ref().is_err_and(|error| {
-                        error.starts_with("SSH connection failed") || error.starts_with("Password required")
-                    });
+                // Password auth can cause account lockout. Any failed poll
+                // stops this source until the user explicitly saves again.
+                let stop_password_retry = source.password_mode() && result.is_err();
                 let source_exists = cx.update(|cx| {
                     let catalog = cx.global::<ExternalDiscovery>();
                     if catalog.generation != generation {
@@ -478,6 +483,11 @@ fn start_sources(sources: Vec<Source>, cx: &mut App) {
                         }
                         let Some(snapshot) = catalog.sources.get_mut(&id) else {
                             return false;
+                        };
+                        let result = if stop_password_retry {
+                            result.map_err(|error| format!("{error} · Save settings to retry."))
+                        } else {
+                            result
                         };
                         if snapshot.finish(result) && log {
                             let (sessions, workspaces, working) = snapshot.counts();
