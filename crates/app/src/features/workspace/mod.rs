@@ -690,6 +690,9 @@ impl Workspace {
             }),
         );
         lifecycle.push(leader::watch_leader_keys(cx.weak_entity(), cx));
+        if cx.try_global::<crate::features::external_discovery::ExternalDiscovery>().is_some() {
+            lifecycle.push(cx.observe_global::<crate::features::external_discovery::ExternalDiscovery>(|_, cx| cx.notify()));
+        }
         let mut this = Self {
             current: saved.current.min(spaces.len().saturating_sub(1)),
             spaces,
