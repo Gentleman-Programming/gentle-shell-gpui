@@ -123,9 +123,9 @@ impl Source {
         }
     }
 
-    fn command(&self, local: &str, remote_operation: &str) -> Result<Command, String> {
+    async fn command(&self, local: &str, remote_operation: &str) -> Result<Command, String> {
         let installation = if self.automatic {
-            Some(installation::resolve()?)
+            Some(installation::resolve().await?)
         } else {
             None
         };
@@ -168,7 +168,7 @@ impl Source {
     }
 
     async fn list(&self) -> Result<Vec<Session>, String> {
-        let mut command = self.command("list", "remote-list")?;
+        let mut command = self.command("list", "remote-list").await?;
         command.stdin(Stdio::null()).stdout(Stdio::piped());
         let deadline = Duration::from_secs(if self.remote.is_some() { 100 } else { 40 });
         future::race(
