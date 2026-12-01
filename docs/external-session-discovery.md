@@ -216,3 +216,36 @@ machines are configured, restart GPUI in a fresh terminal, start two local
 sessions in different folders, attach/detach and close one session. Also check
 that a missing locator recovers when the extension registers, and that an
 explicitly disabled configuration survives restart.
+
+## Stage 8G.3 — automatic SSH remote discovery
+
+Use feat/08g3-remote-auto-discovery in GPUI. The bridge needs only the existing
+feat/08g2-local-auto-discovery branch on each machine: build the JavaScript
+distribution and start an agent with the updated extension so it registers the
+installation. No additional Rust bridge binary or source path is required.
+
+In External sessions → Configure, enter an SSH alias (or user@host) under
+Remote machines, choose Add / update machine, then Save and apply. The
+machine ID is generated from the alias, and adding the same alias updates
+its saved entry. Existing manual machines can be edited and switched to
+automatic mode; the manual fields are under Advanced remote settings.
+An empty remote CLI represents automatic discovery in persisted settings.
+
+GPUI uses the system OpenSSH client and existing ssh_config/known_hosts.
+It probes the remote platform, verifies the per-account installation
+locator's ownership and access permissions, validates the manifest and then
+launches the registered Node and CLI with the advertised registry. Both list
+and attach use the same desktop contract as automatic local discovery.
+No password, remote executable path, project directory, installation, or
+agent process is created automatically. Unknown host keys are rejected;
+verify the host fingerprint independently and establish SSH trust before use.
+On Windows the remote locator is verified using PowerShell; Linux and macOS
+use POSIX commands. Each probe is time- and size-bounded. Errors are shown
+per source and discovery retries periodically.
+
+Manual checks: connect from Windows to the Linux SSH alias; check discovery
+of sessions in multiple directories; attach/detach without stopping the TUI;
+disconnect and restore SSH; restart GPUI and confirm the alias persists; remove
+the machine and confirm local discovery remains available. Test remote Windows
+and macOS separately before claiming support is validated. Password auth,
+importing SSH config and automatic install/update remain later stages.
