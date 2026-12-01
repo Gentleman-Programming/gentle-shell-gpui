@@ -73,6 +73,7 @@ pub struct SettingsView {
     /// The two independently editable presentation presets.
     layout_profiles: LayoutProfiles,
     page: SettingsPage,
+    machines: Entity<crate::features::external_discovery::ExternalSessionsView>,
     body_scroll: ScrollHandle,
     settings_search: Entity<InputState>,
     _settings_search: Subscription,
@@ -157,6 +158,7 @@ impl SettingsView {
         );
         let layout_profiles = initial.presentation_snapshot(cx);
         let package = packages::PackageUiState::new(window, cx);
+        let machines = cx.new(|cx| crate::features::external_discovery::ExternalSessionsView::machine_settings(window, cx));
         let settings_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Find a setting…"));
         let settings_search_subscription = cx.subscribe(
@@ -198,6 +200,7 @@ impl SettingsView {
             files_sidebar,
             layout_profiles,
             page: SettingsPage::default(),
+            machines,
             body_scroll: ScrollHandle::new(),
             settings_search,
             _settings_search: settings_search_subscription,
