@@ -11,6 +11,7 @@ use gpui_kit::{App, BorrowAppContext as _, Global, Task};
 use serde::{Deserialize, Serialize};
 use smol::{future, io::AsyncReadExt as _, process::Command, Timer};
 
+mod attachment;
 mod config;
 mod view;
 mod workspaces;
@@ -110,7 +111,7 @@ impl Source {
             .map_or("local", |remote| remote.id.as_str())
     }
 
-    async fn list(&self) -> Result<Vec<Session>, String> {
+    fn command(&self, local: &str, remote_operation: &str) -> Command {
         let mut native = std::process::Command::new(&self.bin);
         #[cfg(windows)]
         {
@@ -125,20 +126,22 @@ impl Source {
             command.env_remove("GENTLE_BRIDGE_NODE");
         }
         if let Some(remote) = &self.remote {
-            command.args(["remote-list", &remote.host, &remote.cli]);
+            command.args([remote_operation, &remote.host, &remote.cli]);
             if let Some(node) = &remote.node {
                 command.env("GENTLE_BRIDGE_REMOTE_NODE", node);
             } else {
                 command.env_remove("GENTLE_BRIDGE_REMOTE_NODE");
             }
         } else {
-            command.arg("list");
+            command.arg(local);
         }
+        command.stderr(Stdio::null()).kill_on_drop(true);
         command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
+    }
+
+    async fn list(&self) -> Result<Vec<Session>, String> {
+        let mut command = self.command("list", "remote-list");
+        command.stdin(Stdio::null()).stdout(Stdio::piped());
         let deadline = Duration::from_secs(if self.remote.is_some() { 100 } else { 40 });
         future::race(
             async {
@@ -270,6 +273,8 @@ pub struct ExternalDiscovery {
     configuration_error: Option<String>,
     config: Config,
     generation: u64,
+    attachments: BTreeMap<attachment::Key, attachment::Entry>,
+    attachment_token: u64,
     _tasks: Vec<Task<()>>,
 }
 
@@ -309,6 +314,7 @@ fn start_sources(sources: Vec<Source>, cx: &mut App) {
     let generation = cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
         catalog.generation = catalog.generation.checked_add(1).expect("discovery generation exhausted");
         catalog._tasks.clear();
+        catalog.attachments.clear();
         catalog.sources.clear();
         catalog.configuration_error = None;
         catalog.generation
@@ -352,6 +358,12 @@ fn start_sources(sources: Vec<Source>, cx: &mut App) {
                         let Some(snapshot) = catalog.sources.get_mut(&id) else {
                             return false;
                         };
+                        // A successful catalog refresh proves which IDs still exist.
+                        if let Ok(rows) = &result {
+                            catalog.attachments.retain(|key, _| {
+                                key.source != id || rows.iter().any(|row| row.instance_id == key.instance)
+                            });
+                        }
                         if snapshot.finish(result) && log {
                             let (sessions, workspaces, working) = snapshot.counts();
                             eprintln!(
