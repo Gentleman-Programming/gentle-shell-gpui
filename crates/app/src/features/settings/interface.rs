@@ -527,7 +527,7 @@ impl SettingsView {
             .child(visibility_row(
                 "layout-right-panel",
                 "Right panel",
-                "Show the active Files, Git, History or Engram view.",
+                "Show the active Files, Git, History, Engram, Agents or External workspaces view.",
                 profile.sidebar_visible,
                 |p, visible| p.sidebar_visible = visible,
                 cx,
@@ -550,7 +550,7 @@ impl SettingsView {
             ))
             .child(div().pt_2().child(ui::section_label("Tool placement")))
             .child(div().text_xs().text_color(ui::muted()).child(
-                "Choose a location for each shortcut or drag it onto a location below. Drag rows to reorder. Profiles, Providers and Configuration stay at the bottom of vertical rails. Hidden tools remain available in Commands.",
+                "Choose a location for each shortcut or drag it onto a location below. Drag rows to reorder. Profiles, Providers and Configuration stay at the bottom of vertical rails. Hidden tools remain available in Commands. External workspaces opens in the right panel; Left rail also shows the external groups in the vertical navigator.",
             ));
 
         // The four destinations are also drop targets. This makes it possible
