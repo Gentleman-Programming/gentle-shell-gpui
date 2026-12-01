@@ -33,27 +33,45 @@ impl EventEmitter<Close> for ExternalSessionsView {}
 
 impl ExternalSessionsView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let config = cx.try_global::<ExternalDiscovery>().map(|c| c.config.clone()).unwrap_or_default();
+        let config = cx
+            .try_global::<ExternalDiscovery>()
+            .map(|c| c.config.clone())
+            .unwrap_or_default();
+        let notice = cx
+            .try_global::<ExternalDiscovery>()
+            .and_then(|c| c.configuration_error.clone());
         let mut input = |placeholder: &'static str, value: String| {
             cx.new(|cx| {
-                let mut state = InputState::new(window, cx).placeholder(placeholder);
-                state.set_value(value, window, cx);
-                state
+                InputState::new(window, cx)
+                    .placeholder(placeholder)
+                    .default_value(value)
             })
         };
         Self {
             source: None,
-            editing: !config.enabled,
+            editing: !config.enabled || notice.is_some(),
             enabled: config.enabled,
-            bin: input("Absolute path to gentle-bridge-discovery", config.bin.to_string_lossy().into_owned()),
-            cli: input("Absolute path to src/cli.ts", config.cli.to_string_lossy().into_owned()),
-            node: input("Optional Node executable", config.node.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()),
+            bin: input(
+                "Absolute path to gentle-bridge-discovery",
+                config.bin.to_string_lossy().into_owned(),
+            ),
+            cli: input(
+                "Absolute path to src/cli.ts",
+                config.cli.to_string_lossy().into_owned(),
+            ),
+            node: input(
+                "Optional Node executable",
+                config
+                    .node
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            ),
             remote_id: input("Machine ID (e.g. linux)", String::new()),
             remote_host: input("SSH alias or user@host", String::new()),
             remote_cli: input("Absolute remote path to src/cli.ts", String::new()),
             remote_node: input("Optional remote Node executable", String::new()),
             remotes: config.remotes,
-            notice: None,
+            notice,
             _subscription: cx.observe_global::<ExternalDiscovery>(|_, cx| cx.notify()),
         }
     }
@@ -67,14 +85,23 @@ impl ExternalSessionsView {
         let host = Self::value(&self.remote_host, cx);
         let cli = Self::value(&self.remote_cli, cx);
         let node = Self::value(&self.remote_node, cx);
-        if id.is_empty() || id == "local" || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            || host.is_empty() || host.starts_with('-') || cli.is_empty()
+        if id.is_empty()
+            || id == "local"
+            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || host.is_empty()
+            || host.starts_with('-')
+            || cli.is_empty()
         {
             self.notice = Some("Enter a valid machine ID, SSH host and remote CLI path.".into());
             cx.notify();
             return;
         }
-        let remote = Remote { id, host, cli, node: (!node.is_empty()).then_some(node) };
+        let remote = Remote {
+            id,
+            host,
+            cli,
+            node: (!node.is_empty()).then_some(node),
+        };
         if let Some(existing) = self.remotes.iter_mut().find(|r| r.id == remote.id) {
             *existing = remote;
         } else if self.remotes.len() < 32 {
@@ -84,7 +111,12 @@ impl ExternalSessionsView {
             cx.notify();
             return;
         }
-        for field in [&self.remote_id, &self.remote_host, &self.remote_cli, &self.remote_node] {
+        for field in [
+            &self.remote_id,
+            &self.remote_host,
+            &self.remote_cli,
+            &self.remote_node,
+        ] {
             field.update(cx, |state, cx| state.set_value("", window, cx));
         }
         self.notice = None;
@@ -92,8 +124,14 @@ impl ExternalSessionsView {
     }
 
     fn apply(&mut self, cx: &mut Context<Self>) {
-        if [&self.remote_id, &self.remote_host, &self.remote_cli, &self.remote_node]
-            .iter().any(|field| !Self::value(field, cx).is_empty())
+        if [
+            &self.remote_id,
+            &self.remote_host,
+            &self.remote_cli,
+            &self.remote_node,
+        ]
+        .iter()
+        .any(|field| !Self::value(field, cx).is_empty())
         {
             self.notice = Some("Add or update the pending machine before saving.".into());
             cx.notify();
@@ -160,6 +198,7 @@ impl ExternalSessionsView {
             .child(Self::field("Local CLI", &self.cli))
             .child(Self::field("Local Node (optional)", &self.node))
             .child(div().pt_2().font_weight(FontWeight::SEMIBOLD).child("Remote machines"))
+            .child(div().text_xs().text_color(ui::muted()).child("The machine ID identifies a saved entry. Keep it unchanged when editing an existing machine."))
             .children(rows)
             .child(Self::field("Machine ID", &self.remote_id))
             .child(Self::field("SSH host", &self.remote_host))
@@ -411,6 +450,7 @@ impl Render for ExternalSessionsView {
                         .min_h_0()
                         .overflow_y_scroll()
                         .px_4()
+                        .pt_2()
                         .pb_4()
                         .children(settings)
                         .when(!self.editing, |body| body.child(
