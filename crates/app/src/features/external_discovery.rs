@@ -11,6 +11,9 @@ use gpui_kit::{App, BorrowAppContext as _, Global, Task};
 use serde::Deserialize;
 use smol::{future, io::AsyncReadExt as _, process::Command, Timer};
 
+mod view;
+pub use view::{Close, ExternalSessionsView};
+
 const INTERVAL: Duration = Duration::from_secs(10);
 const OUTPUT_LIMIT: u64 = 8 * 1024 * 1024;
 
@@ -198,6 +201,7 @@ enum State {
 
 #[derive(Default)]
 struct Snapshot {
+    label: String,
     state: State,
     sessions: Vec<Session>,
 }
@@ -243,6 +247,7 @@ impl Snapshot {
 #[derive(Default)]
 pub struct ExternalDiscovery {
     sources: BTreeMap<String, Snapshot>,
+    configuration_error: Option<String>,
     _tasks: Vec<Task<()>>,
 }
 
@@ -255,6 +260,8 @@ pub fn init(cx: &mut App) {
         return;
     };
     let Some(cli) = std::env::var_os("GENTLE_BRIDGE_CLI") else {
+        cx.global_mut::<ExternalDiscovery>().configuration_error =
+            Some("GENTLE_BRIDGE_CLI is required".into());
         eprintln!("external discovery: GENTLE_BRIDGE_CLI is required");
         return;
     };
@@ -262,6 +269,8 @@ pub fn init(cx: &mut App) {
         Ok(value) => match serde_json::from_str::<Vec<Remote>>(&value) {
             Ok(remotes) => remotes,
             Err(_) => {
+                cx.global_mut::<ExternalDiscovery>().configuration_error =
+                    Some("Invalid remote machines JSON".into());
                 eprintln!("external discovery: invalid remotes JSON");
                 return;
             }
@@ -272,15 +281,21 @@ pub fn init(cx: &mut App) {
         Ok(sources) => sources,
         Err(error) => {
             eprintln!("external discovery: {error}");
+            cx.global_mut::<ExternalDiscovery>().configuration_error = Some(error);
             return;
         }
     };
     let log = std::env::var_os("GENTLE_BRIDGE_DISCOVERY_LOG").is_some_and(|v| v == "1");
     for source in sources {
         let id = source.id().to_owned();
-        cx.global_mut::<ExternalDiscovery>()
-            .sources
-            .insert(id.clone(), Snapshot::default());
+        let label = source.remote.as_ref().map_or_else(
+            || "Local machine".to_string(),
+            |remote| format!("{} · {}", remote.id, remote.host),
+        );
+        cx.global_mut::<ExternalDiscovery>().sources.insert(
+            id.clone(),
+            Snapshot { label, ..Snapshot::default() },
+        );
         let task = cx.spawn(async move |cx| {
             loop {
                 let worker_source = source.clone();
