@@ -108,6 +108,11 @@ impl ExternalSessionsView {
         self.editing = false;
     }
 
+    pub fn show_all_workspaces(&mut self) {
+        self.source = None;
+        self.workspace = None;
+    }
+
     fn value(input: &Entity<InputState>, cx: &App) -> String {
         input.read(cx).value().trim().to_string()
     }
