@@ -1,12 +1,12 @@
 //! Automatic SSH discovery using the remote account's installation locator.
 //! No local bridge or remote PATH dependency; never accepts an unknown host key.
-use std::{process::Stdio, time::Duration};
+use std::{process::Stdio, sync::Arc, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use smol::{Timer, future, io::AsyncReadExt as _, process::Command};
 
-use super::installation::WINDOWS_LOCATOR_SCRIPT;
+use super::{askpass::{self, PreparedCommand, Secret}, installation::WINDOWS_LOCATOR_SCRIPT};
 
 const LIMIT: u64 = 16 * 1024;
 const UNIX_PROBE: &str = r#"
@@ -73,7 +73,7 @@ fn powershell(script: &str) -> String {
     )
 }
 
-fn ssh(host: &str, script: &str) -> Result<Command, String> {
+fn ssh(host: &str, script: &str, password: Option<&Arc<Secret>>) -> Result<PreparedCommand, String> {
     if !valid_host(host) {
         return Err("Invalid SSH alias or user@host".into());
     }
@@ -83,8 +83,20 @@ fn ssh(host: &str, script: &str) -> Result<Command, String> {
         use std::os::windows::process::CommandExt as _;
         native.creation_flags(0x08000000);
     }
+    if password.is_some() {
+        // Password mode is direct user@host only. Do not let a proxy,
+        // jump host, or a multiplexed connection consume this credential.
+        native.args([
+            "-F", "none", "-o", "BatchMode=no", "-o", "PreferredAuthentications=password",
+            "-o", "PasswordAuthentication=yes", "-o", "PubkeyAuthentication=no",
+            "-o", "KbdInteractiveAuthentication=no", "-o", "NumberOfPasswordPrompts=1",
+            "-o", "ControlMaster=no", "-o", "ControlPath=none",
+        ]);
+    } else {
+        native.args(["-o", "BatchMode=yes"]);
+    }
     native.args([
-        "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+        "-T", "-o", "StrictHostKeyChecking=yes",
         "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=5",
         "-o", "ServerAliveCountMax=3", "-o", "ClearAllForwardings=yes",
         "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "PermitLocalCommand=no",
@@ -92,11 +104,14 @@ fn ssh(host: &str, script: &str) -> Result<Command, String> {
     ]);
     let mut command = Command::from(native);
     command.stderr(Stdio::null()).kill_on_drop(true);
-    Ok(command)
+    match password {
+        Some(password) => askpass::prepare(command, password.clone()),
+        None => Ok(command.into()),
+    }
 }
 
-async fn probe(host: &str, script: &str) -> Result<(Option<i32>, Vec<u8>), String> {
-    let mut command = ssh(host, script)?;
+async fn probe(host: &str, script: &str, password: Option<&Arc<Secret>>) -> Result<(Option<i32>, Vec<u8>), String> {
+    let mut command = ssh(host, script, password)?;
     command.stdin(Stdio::null()).stdout(Stdio::piped());
     future::race(
         async {
@@ -147,19 +162,19 @@ fn parse(bytes: &[u8]) -> Result<Locator, String> {
     Ok(locator)
 }
 
-async fn resolve(host: &str) -> Result<Locator, String> {
+async fn resolve(host: &str, password: Option<&Arc<Secret>>) -> Result<Locator, String> {
     // Probe with a fixed, simple command first: Windows OpenSSH may use cmd.exe,
     // where a multiline POSIX command is not safe to assume.
-    let (code, platform) = probe(host, "uname -s").await?;
+    let (code, platform) = probe(host, "uname -s", password).await?;
     if code == Some(255) {
         return Err("SSH connection failed. Verify the alias, authentication and host key.".into());
     }
     let unix = code == Some(0)
         && matches!(std::str::from_utf8(&platform).unwrap_or_default().trim(), "Linux" | "Darwin");
     let (code, bytes) = if unix {
-        probe(host, &format!("sh -c {}", quote(UNIX_PROBE))).await?
+        probe(host, &format!("sh -c {}", quote(UNIX_PROBE)), password).await?
     } else {
-        probe(host, &powershell(WINDOWS_LOCATOR_SCRIPT)).await?
+        probe(host, &powershell(WINDOWS_LOCATOR_SCRIPT), password).await?
     };
     match code {
         Some(0) => {
@@ -217,9 +232,14 @@ fn invocation(locator: &Locator, operation: &str, id: Option<&str>) -> Result<St
     }
 }
 
-pub(super) async fn command(host: &str, operation: &str, id: Option<&str>) -> Result<Command, String> {
-    let locator = resolve(host).await?;
-    ssh(host, &invocation(&locator, operation, id)?)
+pub(super) async fn command(
+    host: &str,
+    operation: &str,
+    id: Option<&str>,
+    password: Option<&Arc<Secret>>,
+) -> Result<PreparedCommand, String> {
+    let locator = resolve(host, password).await?;
+    ssh(host, &invocation(&locator, operation, id)?, password)
 }
 
 #[cfg(test)]
