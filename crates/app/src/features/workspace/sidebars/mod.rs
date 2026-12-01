@@ -162,7 +162,9 @@ impl Workspace {
     fn external_workspace_sidebar(&self, compact: bool, cx: &mut Context<Self>) -> Option<Div> {
         use crate::features::external_discovery::{ExternalDiscovery, WorkspaceSummary};
         let catalog = cx.try_global::<ExternalDiscovery>()?;
-        if !catalog.enabled() {
+        if !catalog.enabled()
+            || self.layout_profiles.current().placement(LayoutTool::ExternalWorkspaces) != ToolPlacement::Left
+        {
             return None;
         }
         let mut groups: Vec<WorkspaceSummary> = catalog.workspaces();
