@@ -11,6 +11,7 @@ const KEY: &str = "discovery";
 #[serde(default)]
 pub(super) struct Config {
     pub enabled: bool,
+    pub automatic_local: bool,
     pub bin: PathBuf,
     pub cli: PathBuf,
     pub node: Option<PathBuf>,
@@ -25,9 +26,15 @@ impl Config {
         if !self.enabled {
             return Ok(Vec::new());
         }
+        if self.automatic_local && self.remotes.is_empty() {
+            return Ok(vec![Source::automatic_local()]);
+        }
         let mut sources = configured_sources(self.bin.clone(), self.cli.clone(), &self.remotes)?;
         for source in &mut sources {
             source.node = self.node.clone();
+        }
+        if self.automatic_local {
+            sources[0] = Source::automatic_local();
         }
         Ok(sources)
     }
@@ -67,7 +74,7 @@ pub(super) fn load() -> Result<Config, String> {
         return Ok(saved);
     }
     let bin = std::env::var_os("GENTLE_BRIDGE_DISCOVERY_BIN");
-    let enabled = bin.as_ref().is_some_and(|v| !v.is_empty());
+    let automatic_local = bin.as_ref().is_none_or(|v| v.is_empty());
     let cli = std::env::var_os("GENTLE_BRIDGE_CLI");
     let remotes = match std::env::var("GENTLE_BRIDGE_DISCOVERY_REMOTES") {
         Ok(value) => serde_json::from_str(&value).map_err(|_| "Invalid remote machines JSON")?,
@@ -75,7 +82,8 @@ pub(super) fn load() -> Result<Config, String> {
         Err(_) => return Err("Invalid remote machines environment".into()),
     };
     Ok(Config {
-        enabled,
+        enabled: true,
+        automatic_local,
         bin: bin.unwrap_or_default().into(),
         cli: cli.unwrap_or_default().into(),
         node: std::env::var_os("GENTLE_BRIDGE_NODE").map(Into::into),
@@ -115,6 +123,21 @@ mod tests {
         write(&path, &changed).unwrap();
         assert_eq!(read(&path).unwrap(), Some(changed));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn automatic_local_needs_no_paths_and_disabled_config_stays_off() {
+        let config = Config {
+            enabled: true,
+            automatic_local: true,
+            ..Config::default()
+        };
+        let sources = config.sources().unwrap();
+        assert_eq!(sources.len(), 1);
+        assert!(sources[0].automatic);
+        assert_eq!(sources[0].id(), "local");
+        let disabled = Config { enabled: false, ..config };
+        assert!(disabled.sources().unwrap().is_empty());
     }
 
     #[test]
