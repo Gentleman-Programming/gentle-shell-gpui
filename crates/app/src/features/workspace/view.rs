@@ -524,6 +524,7 @@ impl Workspace {
                     | Overlay::Profiles(_)
                     | Overlay::Memory(_)
                     | Overlay::Sessions(_)
+                    | Overlay::ExternalSessions(_)
                     | Overlay::Providers(_),
                 _
             ))
@@ -534,7 +535,7 @@ impl Workspace {
                 title_button("title-screens", IconName::Settings)
                     .selected(open_screen)
                     .tooltip(format!(
-                        "Configuration, profiles, memory, sessions, providers ({})",
+                        "Configuration, profiles, memory, sessions, external sessions, providers ({})",
                         ui::platform_shortcut("⌘,", "Ctrl+,")
                     ))
                     .dropdown_menu(move |menu, window, _| {
@@ -581,6 +582,13 @@ impl Workspace {
                                 "Resume a past session",
                                 ui::platform_shortcut("⌘⇧O", "Ctrl+Shift+O"),
                                 |this, window, cx| this.open_sessions(window, cx),
+                            ))
+                            .item(entry(
+                                IconName::Globe,
+                                "External sessions",
+                                "Discover running agents on local and remote machines",
+                                "",
+                                |this, window, cx| this.open_external_sessions(window, cx),
                             ))
                             .item(entry(
                                 IconName::KeyRound,
