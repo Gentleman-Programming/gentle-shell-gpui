@@ -8,10 +8,12 @@ use std::{
 };
 
 use gpui_kit::{App, BorrowAppContext as _, Global, Task};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use smol::{future, io::AsyncReadExt as _, process::Command, Timer};
 
+mod config;
 mod view;
+use config::Config;
 pub use view::{Close, ExternalSessionsView};
 
 const INTERVAL: Duration = Duration::from_secs(10);
@@ -83,7 +85,7 @@ fn decode(bytes: &[u8]) -> Result<Vec<Session>, String> {
     Ok(envelope.sessions)
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 struct Remote {
     id: String,
     host: String,
@@ -95,6 +97,7 @@ struct Remote {
 struct Source {
     bin: PathBuf,
     cli: PathBuf,
+    node: Option<PathBuf>,
     remote: Option<Remote>,
 }
 
@@ -114,6 +117,11 @@ impl Source {
         }
         let mut command = Command::from(native);
         command.env("GENTLE_BRIDGE_CLI", &self.cli);
+        if let Some(node) = &self.node {
+            command.env("GENTLE_BRIDGE_NODE", node);
+        } else {
+            command.env_remove("GENTLE_BRIDGE_NODE");
+        }
         if let Some(remote) = &self.remote {
             command.args(["remote-list", &remote.host, &remote.cli]);
             if let Some(node) = &remote.node {
@@ -168,6 +176,7 @@ fn configured_sources(bin: PathBuf, cli: PathBuf, remotes: &[Remote]) -> Result<
     let mut sources = vec![Source {
         bin: bin.clone(),
         cli: cli.clone(),
+        node: None,
         remote: None,
     }];
     for remote in remotes {
@@ -185,6 +194,7 @@ fn configured_sources(bin: PathBuf, cli: PathBuf, remotes: &[Remote]) -> Result<
         sources.push(Source {
             bin: bin.clone(),
             cli: cli.clone(),
+            node: None,
             remote: Some(remote.clone()),
         });
     }
@@ -248,43 +258,45 @@ impl Snapshot {
 pub struct ExternalDiscovery {
     sources: BTreeMap<String, Snapshot>,
     configuration_error: Option<String>,
+    config: Config,
+    generation: u64,
     _tasks: Vec<Task<()>>,
 }
 
 impl Global for ExternalDiscovery {}
 
-/// No executable is launched unless the user explicitly sets an absolute path.
+/// A saved configuration is an explicit opt-in; no helper runs by default.
 pub fn init(cx: &mut App) {
     cx.set_global(ExternalDiscovery::default());
-    let Some(bin) = std::env::var_os("GENTLE_BRIDGE_DISCOVERY_BIN") else {
-        return;
-    };
-    let Some(cli) = std::env::var_os("GENTLE_BRIDGE_CLI") else {
-        cx.global_mut::<ExternalDiscovery>().configuration_error =
-            Some("GENTLE_BRIDGE_CLI is required".into());
-        eprintln!("external discovery: GENTLE_BRIDGE_CLI is required");
-        return;
-    };
-    let remotes = match std::env::var("GENTLE_BRIDGE_DISCOVERY_REMOTES") {
-        Ok(value) => match serde_json::from_str::<Vec<Remote>>(&value) {
-            Ok(remotes) => remotes,
-            Err(_) => {
-                cx.global_mut::<ExternalDiscovery>().configuration_error =
-                    Some("Invalid remote machines JSON".into());
-                eprintln!("external discovery: invalid remotes JSON");
-                return;
+    match config::load() {
+        Ok(config) => {
+            let sources = config.sources();
+            cx.global_mut::<ExternalDiscovery>().config = config;
+            match sources {
+                Ok(sources) => start_sources(sources, cx),
+                Err(error) => cx.global_mut::<ExternalDiscovery>().configuration_error = Some(error),
             }
-        },
-        Err(_) => Vec::new(),
-    };
-    let sources = match configured_sources(bin.into(), cli.into(), &remotes) {
-        Ok(sources) => sources,
-        Err(error) => {
-            eprintln!("external discovery: {error}");
-            cx.global_mut::<ExternalDiscovery>().configuration_error = Some(error);
-            return;
         }
-    };
+        Err(error) => cx.global_mut::<ExternalDiscovery>().configuration_error = Some(error),
+    }
+}
+
+fn save_config(config: Config, cx: &mut App) -> Result<(), String> {
+    let sources = config.sources()?;
+    config::save(&config)?;
+    cx.global_mut::<ExternalDiscovery>().config = config;
+    start_sources(sources, cx);
+    Ok(())
+}
+
+fn start_sources(sources: Vec<Source>, cx: &mut App) {
+    let generation = cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
+        catalog.generation = catalog.generation.checked_add(1).expect("discovery generation exhausted");
+        catalog._tasks.clear();
+        catalog.sources.clear();
+        catalog.configuration_error = None;
+        catalog.generation
+    });
     let log = std::env::var_os("GENTLE_BRIDGE_DISCOVERY_LOG").is_some_and(|v| v == "1");
     for source in sources {
         let id = source.id().to_owned();
@@ -294,7 +306,10 @@ pub fn init(cx: &mut App) {
         );
         cx.global_mut::<ExternalDiscovery>().sources.insert(
             id.clone(),
-            Snapshot { label, ..Snapshot::default() },
+            Snapshot {
+                label,
+                ..Snapshot::default()
+            },
         );
         let task = cx.spawn(async move |cx| {
             loop {
@@ -305,6 +320,9 @@ pub fn init(cx: &mut App) {
                     .await;
                 let source_exists = cx.update(|cx| {
                     cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
+                        if catalog.generation != generation {
+                            return false;
+                        }
                         let Some(snapshot) = catalog.sources.get_mut(&id) else {
                             return false;
                         };
