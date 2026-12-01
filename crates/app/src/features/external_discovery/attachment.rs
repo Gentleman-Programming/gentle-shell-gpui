@@ -112,6 +112,13 @@ impl ExternalDiscovery {
         self.config.sources().ok()?.into_iter().find(|s| s.id() == key.source)
     }
 
+    /// A successful discovery is authoritative for that source only.
+    pub(super) fn retain_discovered(&mut self, source: &str, rows: &[super::Session]) {
+        self.attachments.retain(|key, _| {
+            key.source != source || rows.iter().any(|row| row.instance_id == key.instance)
+        });
+    }
+
     fn accept_phase(&mut self, key: &Key, token: u64, phase: Phase) {
         if let Some(entry) = self.attachments.get_mut(key)
             && entry.token == token
@@ -172,7 +179,10 @@ pub(super) fn detach(key: &Key, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::{Entry, Key, Phase, validate_hello};
-    use crate::features::external_discovery::ExternalDiscovery;
+    use crate::features::external_discovery::{
+        ExternalDiscovery, ProcessState, Session, Snapshot, State,
+        config::Config,
+    };
 
     #[test]
     fn rejects_wrong_handshake_identity_or_version() {
@@ -199,4 +209,61 @@ mod tests {
         catalog.accept_phase(&key, 2, Phase::Attached);
         assert!(catalog.attachments.is_empty());
     }
+    fn row(id: &str, process_state: &str) -> Session {
+        serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "protocolVersion": 1, "instanceId": id,
+            "pid": 42, "sessionId": "session", "cwd": "/project", "model": null,
+            "status": "idle", "processState": process_state
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn attachment_target_requires_ready_running_session_and_exact_source() {
+        let root = std::env::current_dir().unwrap();
+        let mut catalog = ExternalDiscovery {
+            config: Config {
+                enabled: true,
+                bin: root.join("helper"),
+                cli: root.join("cli.ts"),
+                ..Config::default()
+            },
+            ..ExternalDiscovery::default()
+        };
+        let key = Key { source: "local".into(), instance: "one".into() };
+        catalog.sources.insert("local".into(), Snapshot {
+            label: "Local".into(),
+            state: State::Ready,
+            sessions: vec![row("one", "running")],
+        });
+        assert!(catalog.target(&key).is_some());
+        assert!(catalog.target(&Key { source: "other".into(), ..key.clone() }).is_none());
+        catalog.sources.get_mut("local").unwrap().state = State::Unavailable("offline".into());
+        assert!(catalog.target(&key).is_none());
+        let snapshot = catalog.sources.get_mut("local").unwrap();
+        snapshot.state = State::Ready;
+        snapshot.sessions[0].process_state = ProcessState::Suspended;
+        assert!(catalog.target(&key).is_none());
+    }
+
+    #[test]
+    fn successful_discovery_removes_only_missing_attachments_on_its_source() {
+        let mut catalog = ExternalDiscovery::default();
+        let mut receivers = Vec::new();
+        for (source, instance) in [("local", "one"), ("local", "two"), ("remote", "one")] {
+            let (stop, receiver) = async_channel::bounded(1);
+            receivers.push(receiver);
+            catalog.attachments.insert(
+                Key { source: source.into(), instance: instance.into() },
+                Entry { token: 1, phase: Phase::Attached, _stop: stop },
+            );
+        }
+        catalog.retain_discovered("local", &[row("two", "running")]);
+        assert!(receivers[0].is_closed());
+        assert!(!receivers[1].is_closed());
+        assert!(!receivers[2].is_closed());
+        catalog.attachments.clear();
+        assert!(receivers.iter().all(async_channel::Receiver::is_closed));
+    }
+
 }
