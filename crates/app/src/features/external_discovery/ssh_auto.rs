@@ -212,7 +212,7 @@ async fn resolve(host: &str, password: Option<&Arc<Secret>>) -> Result<Locator, 
 }
 
 fn invocation(locator: &Locator, operation: &str, id: Option<&str>) -> Result<String, String> {
-    if !matches!((operation, id), ("list", None) | ("attach", Some(_))) {
+    if !matches!((operation, id), ("list", None) | ("attach" | "watch", Some(_))) {
         return Err("Invalid remote desktop operation".into());
     }
     if let Some(id) = id
@@ -287,6 +287,7 @@ mod tests {
         let command = invocation(&locator, "list", None).unwrap();
         assert!(command.contains("user'\\''s bridge"));
         assert!(invocation(&locator, "attach", Some("bad;id")).is_err());
+        assert!(invocation(&locator, "watch", Some("01234567-89ab-4def-8123-0123456789ab")).unwrap().contains("desktop-watch"));
         let mut windows = raw;
         windows["platform"] = "win32".into();
         windows["node"] = r"C:\Program Files\nodejs\node.exe".into();
