@@ -26,6 +26,7 @@ pub struct ExternalSessionsView {
     enabled: bool,
     automatic_local: bool,
     advanced_local: bool,
+    advanced_remote: bool,
     bin: Entity<InputState>,
     cli: Entity<InputState>,
     node: Entity<InputState>,
@@ -73,7 +74,8 @@ impl ExternalSessionsView {
             docked: false,
             enabled: config.enabled,
             automatic_local: config.automatic_local,
-            advanced_local: !config.automatic_local || !config.remotes.is_empty(),
+            advanced_local: !config.automatic_local || config.remotes.iter().any(|r| !r.cli.is_empty()),
+            advanced_remote: false,
             bin: input(
                 "Absolute path to gentle-bridge-discovery",
                 config.bin.to_string_lossy().into_owned(),
@@ -122,18 +124,40 @@ impl ExternalSessionsView {
     }
 
     fn add_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let id = Self::value(&self.remote_id, cx);
         let host = Self::value(&self.remote_host, cx);
-        let cli = Self::value(&self.remote_cli, cx);
-        let node = Self::value(&self.remote_node, cx);
-        if id.is_empty()
-            || id == "local"
+        if !super::ssh_auto::valid_host(&host) {
+            self.notice = Some("Enter a valid SSH alias or user@host.".into());
+            cx.notify();
+            return;
+        }
+        let mut id = Self::value(&self.remote_id, cx);
+        let cli = if self.advanced_remote { Self::value(&self.remote_cli, cx) } else { String::new() };
+        let node = if self.advanced_remote { Self::value(&self.remote_node, cx) } else { String::new() };
+        if id.is_empty() {
+            if let Some(existing) = self.remotes.iter().find(|r| r.host == host) {
+                id = existing.id.clone();
+            } else {
+                let base: String = host.chars().map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }
+                }).collect();
+                id = if base == "local" { "remote-local".into() } else { base.clone() };
+                let mut suffix = 2;
+                while self.remotes.iter().any(|r| r.id == id) {
+                    id = format!("{base}-{suffix}");
+                    suffix += 1;
+                }
+            }
+        }
+        if id == "local"
             || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            || host.is_empty()
-            || host.starts_with('-')
-            || cli.is_empty()
+            || (cli.is_empty() && !node.is_empty())
         {
-            self.notice = Some("Enter a valid machine ID, SSH host and remote CLI path.".into());
+            self.notice = Some("Invalid machine ID or manual CLI settings.".into());
+            cx.notify();
+            return;
+        }
+        if self.remotes.iter().any(|r| r.host == host && r.id != id) {
+            self.notice = Some("This SSH alias is already configured.".into());
             cx.notify();
             return;
         }
@@ -161,6 +185,7 @@ impl ExternalSessionsView {
             field.update(cx, |state, cx| state.set_value("", window, cx));
         }
         self.notice = None;
+        self.advanced_remote = false;
         cx.notify();
     }
 
@@ -214,9 +239,12 @@ impl ExternalSessionsView {
                 .gap_2()
                 .child(v_flex().flex_1().min_w_0()
                     .child(div().truncate().text_sm().child(format!("{} · {}", remote.id, remote.host)))
-                    .child(div().truncate().text_xs().text_color(ui::muted()).child(remote.cli)))
+                    .child(div().truncate().text_xs().text_color(ui::muted()).child(
+                        if remote.cli.is_empty() { "Automatic discovery".into() } else { remote.cli }
+                    )))
                 .child(Button::new(("external-edit-machine", ix)).small().ghost().label("Edit")
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        this.advanced_remote = !edit.cli.is_empty();
                         this.remote_id.update(cx, |s, cx| s.set_value(edit.id.clone(), window, cx));
                         this.remote_host.update(cx, |s, cx| s.set_value(edit.host.clone(), window, cx));
                         this.remote_cli.update(cx, |s, cx| s.set_value(edit.cli.clone(), window, cx));
@@ -231,7 +259,7 @@ impl ExternalSessionsView {
         }).collect();
         v_flex()
             .gap_3()
-            .child(div().text_sm().text_color(ui::muted()).child("Local sessions can be discovered automatically from the installed extension. Existing SSH machines still use their manual helper settings."))
+            .child(div().text_sm().text_color(ui::muted()).child("Discover local and remote sessions automatically. SSH uses verified host keys and your existing authentication."))
             .child(h_flex().gap_2()
                 .child(div().flex_1().text_sm().child("External discovery"))
                 .child(Button::new("external-enable").small().ghost().selected(self.enabled)
@@ -265,12 +293,23 @@ impl ExternalSessionsView {
                 .child(Self::field("Local CLI", &self.cli))
                 .child(Self::field("Local Node (optional)", &self.node)))
             .child(div().pt_2().font_weight(FontWeight::SEMIBOLD).child("Remote machines"))
-            .child(div().text_xs().text_color(ui::muted()).child("The machine ID identifies a saved entry. Keep it unchanged when editing an existing machine."))
+            .child(div().text_xs().text_color(ui::muted()).child("Enter an SSH alias or user@host. The bridge and active sessions are discovered automatically."))
             .children(rows)
-            .child(Self::field("Machine ID", &self.remote_id))
-            .child(Self::field("SSH host", &self.remote_host))
-            .child(Self::field("Remote CLI", &self.remote_cli))
-            .child(Self::field("Remote Node (optional)", &self.remote_node))
+            .child(Self::field("SSH alias / host", &self.remote_host))
+            .child(Button::new("external-advanced-remote").small().ghost()
+                .label(if self.advanced_remote { "Use automatic discovery" } else { "Advanced remote settings" })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.advanced_remote = !this.advanced_remote;
+                    if !this.advanced_remote {
+                        this.remote_cli.update(cx, |s, cx| s.set_value("", window, cx));
+                        this.remote_node.update(cx, |s, cx| s.set_value("", window, cx));
+                    }
+                    cx.notify();
+                })))
+            .when(self.advanced_remote, |d| d
+                .child(Self::field("Machine ID (optional)", &self.remote_id))
+                .child(Self::field("Remote CLI (manual)", &self.remote_cli))
+                .child(Self::field("Remote Node (optional)", &self.remote_node)))
             .child(Button::new("external-add-machine").small().ghost().label("Add / update machine")
                 .on_click(cx.listener(|this, _, window, cx| this.add_remote(window, cx))))
             .when_some(self.notice.clone(), |d, note| d.child(div().text_xs().text_color(ui::warning()).child(note)))
