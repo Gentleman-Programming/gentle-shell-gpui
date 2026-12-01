@@ -93,6 +93,7 @@ fn includes(pattern: &str, base: &Path, home: &Path) -> Vec<PathBuf> {
         }
         let mut next = Vec::new();
         for candidate in candidates {
+            if next.len() >= MAX_FILES { break; }
             if let Ok(entries) = std::fs::read_dir(candidate) {
                 for entry in entries {
                     scanned += 1;
@@ -220,6 +221,23 @@ mod tests {
         assert!(wildcard("*.conf", "team.conf"));
         assert!(!wildcard("*.conf", "team.txt"));
         assert!(wildcard("a?c", "abc"));
+    }
+
+    #[test]
+    fn import_preserves_existing_password_machine_and_respects_limit() {
+        let mut remotes = Vec::new();
+        assert!(add_alias(&mut remotes, "first"));
+        remotes[0].password_auth = true;
+        remotes[0].remember_password = true;
+        let saved = remotes[0].clone();
+        assert!(!add_alias(&mut remotes, "FIRST"));
+        assert_eq!(remotes[0], saved);
+        for i in 1..32 {
+            assert!(add_alias(&mut remotes, &format!("machine-{i}")));
+        }
+        assert_eq!(remotes.len(), 32);
+        assert!(!add_alias(&mut remotes, "overflow"));
+        assert_eq!(remotes.len(), 32);
     }
 
     #[test]
