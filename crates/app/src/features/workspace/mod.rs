@@ -172,6 +172,7 @@ pub enum SidebarFocus {
 enum Overlay {
     Providers(Entity<ProvidersView>),
     Sessions(Entity<SessionsView>),
+    ExternalSessions(Entity<crate::features::external_discovery::ExternalSessionsView>),
     Fork(Entity<ForkView>),
     Palette(Entity<PaletteView>),
     Explorer(Entity<ExplorerView>),
