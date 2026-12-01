@@ -148,34 +148,31 @@ fn parse(bytes: &[u8]) -> Result<Locator, String> {
 }
 
 async fn resolve(host: &str) -> Result<Locator, String> {
-    let (code, bytes) = probe(host, &format!("sh -c {}", quote(UNIX_PROBE))).await?;
+    // Probe with a fixed, simple command first: Windows OpenSSH may use cmd.exe,
+    // where a multiline POSIX command is not safe to assume.
+    let (code, platform) = probe(host, "uname -s").await?;
+    if code == Some(255) {
+        return Err("SSH connection failed. Verify the alias, authentication and host key.".into());
+    }
+    let unix = code == Some(0)
+        && matches!(std::str::from_utf8(&platform).unwrap_or_default().trim(), "Linux" | "Darwin");
+    let (code, bytes) = if unix {
+        probe(host, &format!("sh -c {}", quote(UNIX_PROBE))).await?
+    } else {
+        probe(host, &powershell(WINDOWS_LOCATOR_SCRIPT)).await?
+    };
     match code {
         Some(0) => {
             let locator = parse(&bytes)?;
-            if locator.platform == "win32" {
+            if (locator.platform == "win32") == unix {
                 return Err("Remote platform mismatch".into());
             }
             Ok(locator)
         }
-        Some(43) => Err("Remote bridge not registered. Start Gentle Shell with the updated extension.".into()),
+        Some(3 | 43) => Err("Remote bridge not registered. Start Gentle Shell with the updated extension.".into()),
         Some(44) => Err("Unsafe remote bridge installation locator".into()),
         Some(255) => Err("SSH connection failed. Verify the alias, authentication and host key.".into()),
-        Some(1 | 126 | 127 | 9009) => {
-            let (code, bytes) = probe(host, &powershell(WINDOWS_LOCATOR_SCRIPT)).await?;
-            match code {
-                Some(0) => {
-                    let locator = parse(&bytes)?;
-                    if locator.platform != "win32" {
-                        return Err("Remote platform mismatch".into());
-                    }
-                    Ok(locator)
-                }
-                Some(3) => Err("Remote bridge not registered. Start Gentle Shell with the updated extension.".into()),
-                Some(255) => Err("SSH connection failed. Verify the alias, authentication and host key.".into()),
-                _ => Err("Remote bridge locator unavailable or unsafe".into()),
-            }
-        }
-        _ => Err("Could not probe remote bridge installation".into()),
+        _ => Err("Remote bridge locator unavailable or unsafe".into()),
     }
 }
 
