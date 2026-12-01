@@ -110,13 +110,20 @@ paths reported by another host. The current snapshot supplies the members;
 an unavailable source preserves groups as last seen, while a successful
 empty refresh removes them. No external group is written as a native workspace.
 
-The expanded vertical navigator shows an External workspaces section with a
-shortcut and up to 12 groups (the existing sidebar search narrows them).
-The compact navigator has a globe shortcut. The workspace chip menu in either
-tab placement has an External workspaces shortcut and up to eight direct
-groups. Selecting one opens a filtered discovery screen, never starts a
-backend, changes the native selection, or creates a local folder. The full
-screen groups rows by machine and directory and has path/machine search.
+In Configuration → Appearance → Tool placement, External workspaces is an
+independent shortcut for Minimal and Expanded. Choose Right rail for a globe
+button in the right activity bar, Left rail for a left activity button plus
+external groups in the expanded vertical navigator, Title bar for a top
+shortcut, or Commands only to keep the previous modal entry. It defaults to
+Commands only in both presets so existing layouts do not change automatically.
+
+Visible shortcuts open the shared resizable right sidebar, without covering
+the active conversation. The navigator section lists up to 12 groups and the
+existing sidebar search narrows them. The workspace chip menu in either tab
+placement has an External workspaces shortcut and up to eight direct groups.
+Selecting a group filters the discovery view. No entry starts a backend,
+changes the native selection, or creates a local folder. The discovery view
+groups rows by machine and directory and has path/machine search.
 
 The catalog avoids waking the workspace navigator on unchanged polls.
 Tests verify isolation of identical directories across machines, grouping
@@ -127,3 +134,5 @@ Manual validation: start two sessions in one directory and a third in a
 different directory; repeat a directory on another machine; check navigation
 in expanded, compact and horizontal modes. Stop a session, disconnect and
 reconnect SSH, and confirm no native workspace or agent is created.
+
+Verify that changing the Expanded placement does not change Minimal, the globe opens and closes the right panel, Files/Git can replace it, and moving the shortcut to Commands only leaves the command palette entry available and restores the Files dock.
