@@ -1,0 +1,258 @@
+//! Automatic SSH discovery using the remote account's installation locator.
+//! No local bridge or remote PATH dependency; never accepts an unknown host key.
+use std::{process::Stdio, time::Duration};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde::Deserialize;
+use smol::{Timer, future, io::AsyncReadExt as _, process::Command};
+
+use super::installation::WINDOWS_LOCATOR_SCRIPT;
+
+const LIMIT: u64 = 16 * 1024;
+const UNIX_PROBE: &str = r#"
+set -eu
+uid=$(id -u) || exit 44
+home=$HOME
+if command -v getent >/dev/null 2>&1; then
+  account=$(getent passwd "$uid" | cut -d: -f6)
+  if [ -n "$account" ]; then home=$account; fi
+fi
+root=$home/.local/state/gentle-session-bridge
+file=$root/installation.json
+[ -e "$file" ] || exit 43
+[ -d "$root" ] && [ ! -L "$root" ] && [ -f "$file" ] && [ ! -L "$file" ] || exit 44
+for p in "$root" "$file"; do
+  owner=$(stat -c %u "$p" 2>/dev/null || stat -f %u "$p") || exit 44
+  mode=$(stat -c %a "$p" 2>/dev/null || stat -f %Lp "$p") || exit 44
+  [ "$owner" = "$uid" ] || exit 44
+  case "$mode" in *00) ;; *) exit 44 ;; esac
+done
+head -c 16385 "$file"
+"#;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Locator {
+    schema_version: u32,
+    protocol_version: u32,
+    package_version: String,
+    platform: String,
+    node: String,
+    cli: String,
+    registry: String,
+}
+
+pub(super) fn valid_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 255 || host.starts_with('-') {
+        return false;
+    }
+    let mut parts = host.split('@');
+    let first = parts.next().unwrap_or_default();
+    let second = parts.next();
+    let valid = |s: &str| {
+        !s.is_empty()
+            && s.as_bytes()[0].is_ascii_alphanumeric()
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-:".contains(&b))
+    };
+    valid(first) && second.is_none_or(valid) && parts.next().is_none()
+}
+
+fn quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn ps_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn powershell(script: &str) -> String {
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    format!(
+        "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {}",
+        STANDARD.encode(bytes)
+    )
+}
+
+fn ssh(host: &str, script: &str) -> Result<Command, String> {
+    if !valid_host(host) {
+        return Err("Invalid SSH alias or user@host".into());
+    }
+    let mut native = std::process::Command::new("ssh");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        native.creation_flags(0x08000000);
+    }
+    native.args([
+        "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+        "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=5",
+        "-o", "ServerAliveCountMax=3", "-o", "ClearAllForwardings=yes",
+        "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "PermitLocalCommand=no",
+        "--", host, script,
+    ]);
+    let mut command = Command::from(native);
+    command.stderr(Stdio::null()).kill_on_drop(true);
+    Ok(command)
+}
+
+async fn probe(host: &str, script: &str) -> Result<(Option<i32>, Vec<u8>), String> {
+    let mut command = ssh(host, script)?;
+    command.stdin(Stdio::null()).stdout(Stdio::piped());
+    future::race(
+        async {
+            let mut child = command.spawn().map_err(|e| format!("Could not start OpenSSH: {e}"))?;
+            let mut bytes = Vec::new();
+            child.stdout.take().ok_or("Missing SSH stdout")?.take(LIMIT + 1)
+                .read_to_end(&mut bytes).await.map_err(|e| e.to_string())?;
+            if bytes.len() as u64 > LIMIT {
+                return Err("Remote installation locator exceeds size limit".into());
+            }
+            let status = child.status().await.map_err(|e| e.to_string())?;
+            Ok((status.code(), bytes))
+        },
+        async {
+            Timer::after(Duration::from_secs(25)).await;
+            Err("SSH installation probe timed out".into())
+        },
+    ).await
+}
+
+fn parse(bytes: &[u8]) -> Result<Locator, String> {
+    if bytes.len() as u64 > LIMIT {
+        return Err("Remote installation locator exceeds size limit".into());
+    }
+    let locator: Locator = serde_json::from_slice(bytes)
+        .map_err(|_| "Invalid remote installation locator; check SSH stdout")?;
+    let windows = locator.platform == "win32";
+    let absolute = |p: &str| {
+        let b = p.as_bytes();
+        if p.len() > 4096 || p.chars().any(char::is_control) {
+            return false;
+        }
+        if windows {
+            b.len() > 3 && b[0].is_ascii_alphabetic() && b[1] == b':'
+                && matches!(b[2], b'\\' | b'/') && !p.contains('"')
+        } else {
+            p.starts_with('/')
+        }
+    };
+    if locator.schema_version != 1 || locator.protocol_version != 1
+        || locator.package_version.is_empty()
+        || !matches!(locator.platform.as_str(), "linux" | "darwin" | "win32")
+        || ![&locator.node, &locator.cli, &locator.registry].iter().all(|p| absolute(p))
+        || ![".js", ".mjs", ".ts"].iter().any(|ext| locator.cli.ends_with(ext))
+    {
+        return Err("Incompatible remote bridge installation".into());
+    }
+    Ok(locator)
+}
+
+async fn resolve(host: &str) -> Result<Locator, String> {
+    let (code, bytes) = probe(host, &format!("sh -c {}", quote(UNIX_PROBE))).await?;
+    match code {
+        Some(0) => {
+            let locator = parse(&bytes)?;
+            if locator.platform == "win32" {
+                return Err("Remote platform mismatch".into());
+            }
+            Ok(locator)
+        }
+        Some(43) => Err("Remote bridge not registered. Start Gentle Shell with the updated extension.".into()),
+        Some(44) => Err("Unsafe remote bridge installation locator".into()),
+        Some(255) => Err("SSH connection failed. Verify the alias, authentication and host key.".into()),
+        Some(1 | 126 | 127 | 9009) => {
+            let (code, bytes) = probe(host, &powershell(WINDOWS_LOCATOR_SCRIPT)).await?;
+            match code {
+                Some(0) => {
+                    let locator = parse(&bytes)?;
+                    if locator.platform != "win32" {
+                        return Err("Remote platform mismatch".into());
+                    }
+                    Ok(locator)
+                }
+                Some(3) => Err("Remote bridge not registered. Start Gentle Shell with the updated extension.".into()),
+                Some(255) => Err("SSH connection failed. Verify the alias, authentication and host key.".into()),
+                _ => Err("Remote bridge locator unavailable or unsafe".into()),
+            }
+        }
+        _ => Err("Could not probe remote bridge installation".into()),
+    }
+}
+
+fn invocation(locator: &Locator, operation: &str, id: Option<&str>) -> Result<String, String> {
+    if !matches!((operation, id), ("list", None) | ("attach", Some(_))) {
+        return Err("Invalid remote desktop operation".into());
+    }
+    if let Some(id) = id {
+        if id.len() != 36 || !id.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() }
+        }) {
+            return Err("Invalid remote session ID".into());
+        }
+    }
+    let op = format!("desktop-{operation}");
+    if locator.platform == "win32" {
+        // Process.Start inherits binary stdio; PowerShell must not pipe it.
+        let args = format!("--experimental-strip-types \"{}\" {}{}", locator.cli, op,
+            id.map_or_else(String::new, |id| format!(" {id}")));
+        Ok(powershell(&format!(
+            "$ErrorActionPreference='Stop'; $env:GENTLE_BRIDGE_DESKTOP_REGISTRY={}; \
+             $i=New-Object System.Diagnostics.ProcessStartInfo; \
+             $i.FileName={}; $i.Arguments={}; $i.UseShellExecute=$false; \
+             $p=[System.Diagnostics.Process]::Start($i); $p.WaitForExit(); exit $p.ExitCode",
+            ps_quote(&locator.registry), ps_quote(&locator.node), ps_quote(&args)
+        )))
+    } else {
+        let mut command = format!(
+            "GENTLE_BRIDGE_DESKTOP_REGISTRY={} {} --experimental-strip-types {} {}",
+            quote(&locator.registry), quote(&locator.node), quote(&locator.cli), quote(&op)
+        );
+        if let Some(id) = id {
+            command.push(' ');
+            command.push_str(&quote(id));
+        }
+        Ok(command)
+    }
+}
+
+pub(super) async fn command(host: &str, operation: &str, id: Option<&str>) -> Result<Command, String> {
+    let locator = resolve(host).await?;
+    ssh(host, &invocation(&locator, operation, id)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alias_and_user_host_are_valid_but_options_and_shell_syntax_are_not() {
+        for host in ["javiomarchi", "user@192.168.0.1", "host.example"] {
+            assert!(valid_host(host));
+        }
+        for host in ["-oProxyCommand=x", "host;whoami", "host other", "user@@host", ""] {
+            assert!(!valid_host(host));
+        }
+    }
+
+    #[test]
+    fn remote_paths_are_validated_on_the_remote_platform_and_quoted() {
+        let raw = serde_json::json!({
+            "schemaVersion": 1, "protocolVersion": 1, "packageVersion": "0.1.0",
+            "platform": "linux", "node": "/usr/bin/node",
+            "cli": "/home/user's bridge/dist/cli.js", "registry": "/home/user/.local/state/sessions"
+        });
+        let locator = parse(&serde_json::to_vec(&raw).unwrap()).unwrap();
+        let command = invocation(&locator, "list", None).unwrap();
+        assert!(command.contains("user'\\''s bridge"));
+        assert!(invocation(&locator, "attach", Some("bad;id")).is_err());
+        let mut windows = raw;
+        windows["platform"] = "win32".into();
+        windows["node"] = r"C:\Program Files\nodejs\node.exe".into();
+        windows["cli"] = r"C:\Users\user\bridge\dist\cli.js".into();
+        windows["registry"] = r"C:\Users\user\AppData\Local\bridge\sessions".into();
+        let locator = parse(&serde_json::to_vec(&windows).unwrap()).unwrap();
+        assert!(invocation(&locator, "list", None).unwrap().starts_with("powershell.exe "));
+        windows["cli"] = "relative.js".into();
+        assert!(parse(&serde_json::to_vec(&windows).unwrap()).is_err());
+    }
+}
