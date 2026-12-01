@@ -171,6 +171,39 @@ mod tests {
     }
 
     #[test]
+    fn password_mode_requires_direct_destination_and_never_serializes_secret() {
+        let mut config = Config {
+            enabled: true,
+            automatic_local: true,
+            remotes: vec![Remote {
+                id: "remote".into(),
+                host: "user@host".into(),
+                cli: String::new(),
+                node: None,
+                password_auth: true,
+                remember_password: true,
+            }],
+            ..Config::default()
+        };
+        let sources = config.sources().unwrap();
+        assert!(sources[1].password_mode());
+        assert!(sources[1].password.is_none());
+        let encoded = serde_json::to_value(&config).unwrap();
+        let remote = encoded["remotes"][0].as_object().unwrap();
+        assert_eq!(remote["password_auth"], true);
+        assert_eq!(remote["remember_password"], true);
+        assert!(!remote.contains_key("password"));
+
+        let mut duplicate = config.remotes[0].clone();
+        duplicate.id = "duplicate".into();
+        config.remotes.push(duplicate);
+        assert!(config.sources().is_err());
+        config.remotes.pop();
+        config.remotes[0].host = "alias".into();
+        assert!(config.sources().is_err());
+    }
+
+    #[test]
     fn enabled_configuration_requires_absolute_local_paths() {
         let config = Config {
             enabled: true,
