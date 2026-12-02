@@ -506,7 +506,7 @@ This cumulative branch preserves the 9A machine configuration and incorporates n
 
 The conversation uses the native GPUI Markdown renderer and prose styles, with user/assistant messages, tool calls/results, thinking and selectable text. The view pages through 40 transcript rows at a time. Follow live scrolls toward the newest output; pause it or navigate older pages to inspect history. Images from external content are placeholders, not loaded from the desktop filesystem or network. Full parity with local chat's specialized cards, attachment previews and path integrations is not part of this pass.
 
-Enable sending in the external pane and explicitly enable control on the original terminal with /gentle-session-bridge enable. Sending stays disabled until a live idle transcript is available. The runtime independently enforces opt-in, idempotency and its actual busy state. Plain-text prompts are sent as one bounded JSON frame over stdin; no prompt is interpolated into SSH arguments. Accepted prompts clear the draft and appear only via the authoritative transcript. Definite refusals keep the draft. Ambiguous transport/host errors block further sends until the operator checks the original conversation and acknowledges the uncertainty. No retries, automatic control enablement, abort or agent restart are performed. Pending/uncertain state is in memory across tab closure; it is not persisted across GPUI restarts. Closing a viewer does not retract a prompt already submitted.
+Sending defaults to enabled in the external pane and in the updated bridge. Sending stays disabled until a live idle transcript is available. The runtime independently enforces its control state, idempotency and its actual busy state. Either the Desktop read-only toggle or /gentle-session-bridge disable on the original terminal can revoke control. Plain-text prompts are sent as one bounded JSON frame over stdin; no prompt is interpolated into SSH arguments. Accepted prompts clear the draft and appear only via the authoritative transcript. Definite refusals keep the draft. Ambiguous transport/host errors block further sends until the operator checks the original conversation and acknowledges the uncertainty. No automatic prompt dispatch, retries, abort or agent restart are performed. Pending/uncertain state is in memory across tab closure; it is not persisted across GPUI restarts. Closing a viewer does not retract a prompt already submitted.
 
 Build the bridge on every agent host from feat/09d-external-prompt; use GPUI feat/09b-09d-external-chat. Run cargo test -p gentle-shell-gpui --locked external_discovery, cargo test -p gentle-shell-gpui --locked external_tabs, cargo clippy --workspace --all-targets --locked -- -D warnings and cargo run -p gentle-shell-gpui --locked. Bridge: npm run validate; npm run build.
 
@@ -514,7 +514,7 @@ Manual gate: open two agents on one host/project and one on a different host; sw
 
 ## Stages 9E–9F — Stop and recovery
 
-The external pane must have sending enabled, a live transcript, a running source and a known positive turn identifier before Stop becomes available. The original agent must also have explicitly enabled control. Stop submits a single guarded abort_turn request over stdin, bound to the exact turn rendered in the pane. The server rejects stale turns and deduplicates both identical request IDs and multiple clients stopping the same turn. A receipt indicates the request, not completion; the composer remains blocked until an authoritative idle status or a subsequent turn arrives. An ambiguous receipt is never retried automatically. If the selected turn is still active, inspect the original terminal before acknowledging the uncertainty.
+The external pane must have sending enabled, a live transcript, a running source and a known positive turn identifier before Stop becomes available. The original agent must have control enabled (the default for the updated bridge). Stop submits a single guarded abort_turn request over stdin, bound to the exact turn rendered in the pane. The server rejects stale turns and deduplicates both identical request IDs and multiple clients stopping the same turn. A receipt indicates the request, not completion; the composer remains blocked until an authoritative idle status or a subsequent turn arrives. An ambiguous receipt is never retried automatically. If the selected turn is still active, inspect the original terminal before acknowledging the uncertainty.
 
 Updated GPUI uses desktop-watch-live. The helper pings the original IPC runtime every five seconds once subscribed and emits a non-sequenced heartbeat; a live stream with no frames for 25 seconds is considered offline. Snapshot frames use a separate 120-second per-frame timeout. Old desktop-watch remains available for old desktop clients. Discovery may retry a failed reader at most twice for automatic local/key-authenticated sources, always for the same runtime UUID and with a fresh atomic snapshot. Password authentication requires explicit reconnect. A disappeared runtime retains its last known transcript marked offline. Reapplying machine configuration clears reader entries; reopen/reconnect manually. No prompt, abort or agent creation is retried. Existing four-viewer cap remains.
 
@@ -780,7 +780,7 @@ bounds remain unchanged.
 The five native Appearance composer layouts (Card, Bar, Prompt, Pill,
 Soft) and the send/stop action styles are shared. The native owner still
 supplies RPC-specific model, attachment, usage and modal controls. The
-external owner retains its explicit send opt-in, draft, pending/uncertain
+external owner retains its read-only override, draft, pending/uncertain
 submission state and turn-checked Stop. It uses the same Appearance setting
 and does not spawn or terminate a local backend.
 
@@ -815,7 +815,7 @@ live layer drawn outside the cached workspace pane.
 
 Native local-only file/URL loading, diagram execution, GenUI, permissions,
 attachments, model/effort selection and slash actions are not inherited by
-the external owner. The explicit remote-send opt-in and original agent
+the external owner. The remote-send toggle and original agent
 ownership remain unchanged. No bridge protocol changes or reinstall are
 required for these presentation changes.
 
@@ -838,12 +838,29 @@ parity or a closed validation gate.
 Native and external chats now use the same composer layout and bottom dock
 for Card, Bar, Prompt, Pill and Soft. External chat always shows the composer,
 even in read-only mode; the text field and send action respect connection and
-explicit local authorization. Model and effort selectors, attachments, context
+the local read-only override. Model and effort selectors, attachments, context
 and compaction, usage/cost and plan limits occupy native control positions
 but are grey, disabled and have no local picker/action handlers. Unknown
 metrics are not displayed as zero or substituted from the local machine.
 Responsive layout retains the native narrow-pane rules. Remote identity,
 reconnect, search and send authorization remain compact additional chrome.
-The bridge authorization in the original terminal is still required.
+The updated bridge enables control by default; the original terminal can revoke it.
 The view owners and remaining specialized native surfaces are not merged
 by this change. Compile, clippy and actual GPUI visual testing are pending.
+
+
+### Default external communication
+
+Desktop's newly opened external chats now start with sending enabled. The
+recommended bridge revision is `64af0b1cd29330d5ecb548c1be535937ebedda85`,
+which enables control for each newly created UI-enabled runtime. Existing
+machines need the updated extension and a fresh runtime to load the code.
+The Desktop read-only switch and the original TUI's disable/enable commands
+remain available. Both overrides are scoped to their current view/runtime;
+new views and new runtimes default to enabled. Saved discovery settings and
+SSH authentication are unchanged. This authorizes clients already able to
+access the private same-user socket or authenticated Windows pipe; there is
+no separate per-client grant. No prompt or Stop is dispatched just by opening
+a chat. Host busy/turn guards, request deduplication, local permissions and
+uncertain-outcome handling remain in force. Verification requires Desktop
+build/tests and updated real-host smoke tests.
