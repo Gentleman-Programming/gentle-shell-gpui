@@ -437,6 +437,18 @@ mod tests {
     }
 
     #[test]
+    fn heartbeat_does_not_advance_sequence_or_replace_history() {
+        let mut decoder = Decoder::default();
+        let heartbeat = frame(serde_json::json!({"type":"heartbeat"}));
+        assert!(decoder.read(&heartbeat, "other").is_err());
+        decoder.read(&frame(serde_json::json!({"type":"snapshot_begin","seq":3,"status":"idle","count":0})), "agent").unwrap();
+        assert!(decoder.read(&heartbeat, "agent").unwrap().is_none());
+        decoder.read(&frame(serde_json::json!({"type":"snapshot_end","seq":3})), "agent").unwrap();
+        assert!(decoder.read(&heartbeat, "agent").unwrap().is_none());
+        assert!(matches!(decoder.read(&frame(serde_json::json!({"type":"event","seq":4,"kind":"agent.start","data":{"status":"working","turn":1}})), "agent").unwrap(), Some(Update::Event(4, Event::Status(Status::Working, Some(1))))));
+    }
+
+    #[test]
     fn turn_identity_is_authoritative_and_cleared_at_end() {
         let mut decoder = Decoder::default();
         decoder.read(&frame(serde_json::json!({"type":"snapshot_begin","seq":4,"status":"working","count":0,"turn":2})), "agent").unwrap();
