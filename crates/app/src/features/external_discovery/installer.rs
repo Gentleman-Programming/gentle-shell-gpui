@@ -156,6 +156,7 @@ mod tests {
 
     #[test]
     fn accepts_only_pinned_bridge_git_sources() {
+        assert!(valid_source(DEFAULT_SOURCE));
         assert!(valid_source(&format!("git:github.com/owner/gentle-session-bridge@{SHA}")));
         assert!(valid_source(&format!("git:git@github.com:owner/gentle-session-bridge@{SHA}")));
         for bad in ["git:github.com/owner/gentle-session-bridge@main", "https://token@github.com/repo",
