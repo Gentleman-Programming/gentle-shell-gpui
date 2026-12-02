@@ -43,6 +43,22 @@ impl Workspace {
         }
     }
 
+    /// Geometry only needs to know whether a panel exists, without reading
+    /// its entity. External agent panes initialize their dock when created.
+    pub(super) fn has_right_sidebar(&self) -> bool {
+        if self.external_space().is_some() {
+            self.active_external_agent().is_some()
+        } else if self.sidebar_history_active {
+            self.sidebar_history.is_some()
+        } else if self.sidebar_memory_active {
+            self.sidebar_memory.is_some()
+        } else if self.sidebar_agents_active {
+            self.sidebar_agents.is_some()
+        } else {
+            self.sidebar.is_some()
+        }
+    }
+
     pub(super) fn right_sidebar_view(&self, cx: &App) -> Option<AnyView> {
         if self.external_space().is_some() { return self.active_external_agent().and_then(|agent| agent.read(cx).project_dock()); }
         if self.sidebar_history_active {
