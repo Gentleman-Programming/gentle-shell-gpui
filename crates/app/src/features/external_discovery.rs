@@ -19,6 +19,7 @@ mod transcript_view;
 mod attachment;
 mod chat_stream;
 mod config;
+mod diagnostics;
 mod installation;
 mod ssh_auto;
 mod ssh_config;
@@ -373,6 +374,10 @@ pub struct ExternalDiscovery {
     stop_requests: BTreeMap<attachment::Key, prompt::StopState>,
     passwords: BTreeMap<String, Arc<askpass::Secret>>,
     installing: bool,
+    bridge_status: BTreeMap<String, diagnostics::BridgeStatus>,
+    bridge_checks: BTreeMap<String, Task<()>>,
+    bridge_check_epoch: u64,
+    bridge_check_tokens: BTreeMap<String, u64>,
     saving_settings: bool,
     install_notice: Option<String>,
     _tasks: BTreeMap<String, Task<()>>,
@@ -432,6 +437,9 @@ fn start_sources(sources: Vec<Source>, cx: &mut App) {
     let generation = cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
         catalog.generation = catalog.generation.checked_add(1).expect("discovery generation exhausted");
         catalog._tasks.clear();
+        catalog.bridge_checks.clear();
+        catalog.bridge_status.clear();
+        catalog.bridge_check_tokens.clear();
         catalog.source_epochs.clear();
         catalog.attachments.clear();
         catalog.chats.clear();
@@ -451,6 +459,40 @@ fn reconnect_source(id: &str, cx: &mut App) -> Result<(), String> {
     let source = catalog.config.sources()?.into_iter().find(|source| source.id() == id)
         .ok_or_else(|| "Machine discovery is disabled or the connection no longer exists.".to_owned())?;
     start_source(source, generation, cx);
+    Ok(())
+}
+
+/// Explicit and automatic first checks share one in-flight probe per machine.
+fn check_bridge(id: &str, cx: &mut App) -> Result<(), String> {
+    let catalog = cx.global::<ExternalDiscovery>();
+    if catalog.installing { return Err("Installation is in progress.".into()); }
+    if catalog.bridge_checks.contains_key(id) { return Ok(()); }
+    let mut source = catalog.config.sources()?.into_iter().find(|source| source.id() == id)
+        .ok_or("Enable discovery and save the machine before checking.")?;
+    if let Some(remote) = &source.remote {
+        source.password = catalog.passwords.get(&remote.host).cloned();
+        if remote.password_auth && source.password.is_none() { return Err("Enter the SSH password before checking.".into()); }
+    }
+    let id = id.to_owned();
+    let token = cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
+        catalog.bridge_check_epoch = catalog.bridge_check_epoch.checked_add(1).expect("bridge check token exhausted");
+        let token = catalog.bridge_check_epoch;
+        catalog.bridge_check_tokens.insert(id.clone(), token);
+        catalog.bridge_status.insert(id.clone(), diagnostics::BridgeStatus::Checking);
+        token
+    });
+    let task_id = id.clone();
+    let task = cx.spawn(async move |cx| {
+        let status = cx.background_executor().spawn(async move { diagnostics::inspect(&source).await }).await;
+        cx.update(|cx| cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
+            if catalog.bridge_check_tokens.get(&id) == Some(&token) {
+                catalog.bridge_status.insert(id.clone(), status);
+                catalog.bridge_check_tokens.remove(&id);
+                catalog.bridge_checks.remove(&id);
+            }
+        }));
+    });
+    cx.global_mut::<ExternalDiscovery>().bridge_checks.insert(task_id, task);
     Ok(())
 }
 
@@ -496,6 +538,7 @@ fn start_source(mut source: Source, generation: u64, cx: &mut App) {
                 source.password = Some(secret);
             }
         }
+        let mut checked_bridge = false;
         loop {
             let worker_source = source.clone();
             let result = cx
@@ -505,14 +548,20 @@ fn start_source(mut source: Source, generation: u64, cx: &mut App) {
             // Password auth can cause account lockout. Any failed poll
             // stops this source until the user explicitly reconnects or saves again.
             let stop_password_retry = source.password_mode() && result.is_err();
+            // A first successful list, or a missing locator after successful
+            // authentication, can be diagnosed without needing an active agent.
+            let inspect = !checked_bridge && (result.is_ok() || result.as_ref().err().is_some_and(|error| diagnostics::missing_locator(error)));
             let source_exists = cx.update(|cx| {
                 let catalog = cx.global::<ExternalDiscovery>();
                 if !catalog.is_current_source(&id, generation, epoch) {
                     return false;
                 }
-                let Some(snapshot) = catalog.sources.get(&id) else {
-                    return false;
-                };
+                if !catalog.sources.contains_key(&id) { return false; }
+                if inspect {
+                    let _ = check_bridge(&id, cx);
+                }
+                // Reborrow after a diagnostic may have updated global state.
+                let snapshot = &cx.global::<ExternalDiscovery>().sources[&id];
                 if snapshot.matches_result(&result) {
                     if result.is_ok() { chat_stream::recover_source(&id, cx); }
                     return true;
@@ -545,6 +594,7 @@ fn start_source(mut source: Source, generation: u64, cx: &mut App) {
                 if current && ready { chat_stream::recover_source(&id, cx); }
                 current
             });
+            checked_bridge |= inspect;
             if !source_exists || stop_password_retry {
                 break;
             }
