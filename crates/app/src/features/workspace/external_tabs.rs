@@ -68,6 +68,12 @@ impl Workspace {
                 index
             });
         let view = cx.new(|cx| ExternalAgentView::new(descriptor, window, cx));
+        view.update(cx, |view, cx| view.init_project_dock(cx));
+        let project_subscription = cx.subscribe_in(&view, window, |this, agent, event: &crate::features::external_discovery::OpenRemoteProject, _, cx| {
+            if this.active_external_agent().as_ref() == Some(&agent) {
+                this.reveal_external_project(event.0, cx);
+            }
+        });
         let focus = view.read(cx).focus_handle();
         let title = view.read(cx).title();
         let pane_id = self.alloc_id();
@@ -90,7 +96,7 @@ impl Workspace {
             title,
             running: false,
             needs_you: false,
-            _subscriptions: Vec::new(),
+            _subscriptions: vec![project_subscription],
         });
         // Build directly in the destination group. Unlike a native agent
         // pane it has no local backend to start on activation.
