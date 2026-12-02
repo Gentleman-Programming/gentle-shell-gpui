@@ -194,8 +194,15 @@ impl Workspace {
                     .label(format!("Machines ({count} workspaces)"))
                     .on_click(cx.listener(|this, _, window, cx| this.open_external_sessions(window, cx))),
             );
+        let mut previous_machine = None;
         for (ix, group) in groups.into_iter().take(12).enumerate() {
             let key = group.key;
+            let sessions = catalog.workspace_sessions(&key);
+            let session_workspace = key.clone();
+            if previous_machine.as_ref() != Some(&key.source) {
+                previous_machine = Some(key.source.clone());
+                section = section.child(div().px_2().pt_2().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(ui::muted()).child(group.machine.clone()));
+            }
             let color = if group.live { ui::fg() } else { ui::muted() };
             let machine = if group.live {
                 group.machine
@@ -230,6 +237,23 @@ impl Workspace {
                     )
                     .child(ui::chip(group.sessions.to_string(), color)),
             );
+            for (session_ix, session) in sessions.into_iter().take(8).enumerate() {
+                let workspace = session_workspace.clone();
+                let instance = session.instance;
+                let available = session.available;
+                let tone = if session.working { ui::accent() } else if available { ui::fg() } else { ui::muted() };
+                section = section.child(h_flex().id(("machine-session", ix * 8 + session_ix))
+                    .pl_6().pr_2().py_1().gap_2().rounded_md().cursor_pointer()
+                    .hover(|d| d.bg(ui::surface_hover()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if available {
+                            crate::features::external_discovery::open_workspace_session(&workspace, &instance, cx);
+                        }
+                        this.open_external_workspace(Some(workspace.clone()), window, cx);
+                    }))
+                    .child(Icon::new(IconName::Bot).xsmall().text_color(tone))
+                    .child(div().flex_1().min_w_0().truncate().text_sm().text_color(tone).child(session.title)));
+            }
         }
         if count > 12 {
             section = section.child(div().px_2().text_xs().text_color(ui::muted()).child(format!("{} more in Machines", count - 12)));
