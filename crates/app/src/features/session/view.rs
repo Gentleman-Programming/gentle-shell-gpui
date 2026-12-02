@@ -275,7 +275,10 @@ impl SessionView {
                 self.list.remeasure_items(changed);
             }
             self.request_images(from, dirty.reset, cx);
-            self.genui.set_root(&self.cwd, cx);
+            // A remote transcript's paths do not belong to this workspace.
+            if !self.is_remote() {
+                self.genui.set_root(&self.cwd, cx);
+            }
             self.genui
                 .sync(&self.transcript.items, from, dirty.reset, cx);
             let session = self.session_file();
@@ -288,6 +291,7 @@ impl SessionView {
             hero: self.hero_shown(),
             backend: match self.backend.status {
                 BackendStatus::Starting => 0,
+                BackendStatus::Ready(_) if self.reconnecting => 5,
                 BackendStatus::Ready(_) => 1,
                 BackendStatus::Failed(_) => 2,
                 BackendStatus::FolderMissing => 4,
@@ -429,6 +433,13 @@ impl SessionView {
             }
             entry.1.clone()
         };
+        // A remote answer names the host's paths, never this computer's.
+        let local_paths = |view: TextView| {
+            view.plugin(paths::AnswerPaths {
+                lookup: self.paths.clone(),
+                view: cx.entity().downgrade(),
+            })
+        };
         let mut column = v_flex().gap_2();
         match plan {
             gentle_core::markdown::MarkdownPlan::Segmented(segments)
@@ -476,10 +487,7 @@ impl SessionView {
                     .image_source(move |uri| {
                         diagrams.image(uri).unwrap_or_else(|| uri.clone().into())
                     })
-                    .plugin(paths::AnswerPaths {
-                        lookup: self.paths.clone(),
-                        view: cx.entity().downgrade(),
-                    });
+                    .when(!self.is_remote(), local_paths);
                     column = if code {
                         if let Some(block) = block {
                             column.child(
@@ -626,10 +634,7 @@ impl SessionView {
                         .image_source(move |uri| {
                             diagrams.image(uri).unwrap_or_else(|| uri.clone().into())
                         })
-                        .plugin(paths::AnswerPaths {
-                            lookup: self.paths.clone(),
-                            view: cx.entity().downgrade(),
-                        }),
+                        .when(!self.is_remote(), local_paths),
                 );
             }
         }
@@ -1009,11 +1014,14 @@ impl SessionView {
             "Try again"
         };
         let (title, body): (&str, String) = match &self.backend.status {
-            BackendStatus::Starting => {
-                let label = if self.backend.after_setup {
-                    "Waiting for setup to finish…"
-                } else {
-                    "Starting gentle-shell…"
+            BackendStatus::Starting | BackendStatus::Ready(_) => {
+                let label: SharedString = match (&self.remote, &self.backend.status) {
+                    (Some(at), BackendStatus::Ready(_)) if self.reconnecting => {
+                        format!("Reconnecting to {}…", at.machine_name).into()
+                    }
+                    (_, BackendStatus::Ready(_)) => return None,
+                    _ if self.backend.after_setup => "Waiting for setup to finish…".into(),
+                    _ => "Starting gentle-shell…".into(),
                 };
                 return Some(
                     h_flex()
@@ -1025,13 +1033,12 @@ impl SessionView {
                                 .text_size(rems(13. / 16.))
                                 .text_color(ui::muted())
                                 .child(ui::spinner(Size::Small, ui::accent()))
-                                .child(ui::shimmer(label, ui::muted(), ui::fg()))
+                                .child(ui::shimmer(label.clone(), ui::muted(), ui::fg()))
                                 .into_any_element()
                         }))
                         .into_any_element(),
                 );
             }
-            BackendStatus::Ready(_) => return None,
             BackendStatus::FolderMissing => return Some(self.render_folder_missing(cx)),
             BackendStatus::Failed(error) => ("Could not start gentle-shell", error.clone()),
             BackendStatus::Exited(code) => (

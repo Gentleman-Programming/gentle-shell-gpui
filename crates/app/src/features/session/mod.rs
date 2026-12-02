@@ -184,6 +184,11 @@ pub struct SessionView {
     /// This conversation is on screen with nothing over the window (the
     /// workspace says so): its web views may show.
     web_shown: bool,
+    /// Another machine's session this tab follows instead of a backend of
+    /// its own: conversation-only, never saved.
+    remote: Option<crate::features::remote::SessionRef>,
+    /// The connection to that machine was lost and the tab waits for it.
+    reconnecting: bool,
     composer: Entity<TextareaState>,
     /// The composer has the keyboard: its border takes the accent.
     composer_focused: bool,
@@ -452,6 +457,8 @@ impl SessionView {
             canvas: None,
             runs_on: None,
             web_shown: false,
+            remote: None,
+            reconnecting: false,
             composer,
             composer_focused: false,
             composer_pulse: None,
@@ -531,8 +538,41 @@ impl SessionView {
         self.live_layer.clone()
     }
 
-    /// What the tab is called: [`Self::named_title`], else the folder.
+    /// A tab following another machine's session `at`; `cwd` is the
+    /// workspace's folder. It attaches when first shown.
+    pub fn new_remote(
+        cwd: PathBuf,
+        at: crate::features::remote::SessionRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::new(cwd, None, window, cx, false);
+        this.remote = Some(at);
+        this
+    }
+
+    /// Whether the tab follows another machine's session.
+    pub fn is_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    /// The machine a remote tab's session runs on.
+    pub fn remote_machine(&self) -> Option<&str> {
+        self.remote.as_ref().map(|at| at.machine_name.as_str())
+    }
+
+    /// Whether a remote tab waits for its machine to be reachable again.
+    #[cfg(test)]
+    pub(crate) fn reconnecting(&self) -> bool {
+        self.reconnecting
+    }
+
+    /// What the tab is called: "<session> · <machine>" for another
+    /// machine's session, else [`Self::named_title`], else the folder.
     pub fn title(&self) -> String {
+        if let Some(at) = &self.remote {
+            return format!("{} · {}", at.title, at.machine_name);
+        }
         self.named_title()
             .unwrap_or_else(|| ui::split_path(&self.cwd).1)
     }

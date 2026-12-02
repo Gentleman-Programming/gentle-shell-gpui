@@ -2,7 +2,7 @@
 //! state it reads back, and the commands the UI and window run.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -20,7 +20,7 @@ use super::state::desktop::review::Applied as ReviewApplied;
 use super::state::desktop::subscription::Applied as SubscriptionApplied;
 use super::state::desktop::supervision::Applied as SupervisionApplied;
 use super::state::desktop::{self, Applied as DesktopApplied, Send as DesktopSend};
-use super::state::{BackendStatus, ModelInfo, Preload};
+use super::state::{BackendStatus, Link, ModelInfo, Preload};
 use super::{SessionEvent, SessionView, attachments, builtins};
 use crate::features::profiles::{
     ConfigChange, ConfigFailure, ConfigOutcome, ConfigSupport, ConfigTicket, ProfileApply,
@@ -77,9 +77,15 @@ fn parse_commands(data: &Value) -> Vec<(String, String)> {
 }
 
 impl SessionView {
-    pub(super) fn process(&self) -> Option<Arc<PiProcess>> {
+    /// The backend's process, when the tab's backend is up on this computer.
+    pub(crate) fn process(&self) -> Option<Arc<PiProcess>> {
+        self.link()?.process().cloned()
+    }
+
+    /// What the tab talks to, once its backend is up.
+    pub(super) fn link(&self) -> Option<Link> {
         match &self.backend.status {
-            BackendStatus::Ready(process) => Some(process.clone()),
+            BackendStatus::Ready(link) => Some(link.clone()),
             _ => None,
         }
     }
@@ -94,19 +100,19 @@ impl SessionView {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, Result<Value>, &mut Context<Self>) + 'static,
     ) {
-        let Some(process) = self.process() else {
+        let Some(link) = self.link() else {
             return;
         };
         // The task holds the response and a weak handle, not the process:
         // closing the tab still stops the backend with a quiet request (`!`
         // command, compaction) in flight.
-        let response = process.request(command);
-        let sent_to = Arc::downgrade(&process);
+        let response = link.request(command);
+        let sent_to = link.downgrade();
         cx.spawn(async move |this, cx| {
             let result = response.await.map(|r| r.data);
             let _ = this.update(cx, |this, cx| {
                 let current = matches!(&this.backend.status,
-                    BackendStatus::Ready(p) if Weak::as_ptr(&sent_to) == Arc::as_ptr(p));
+                    BackendStatus::Ready(link) if sent_to.is(link));
                 if !current {
                     return;
                 }
@@ -560,7 +566,7 @@ impl SessionView {
     fn send_one_desktop(&mut self, send: DesktopSend, cx: &mut Context<Self>) {
         let generation = send.generation;
         let method = send.request.method();
-        if self.process().is_none() {
+        if self.link().is_none() {
             // No backend to answer: drop it like a timeout, silently, in the
             // slice that owns the request.
             self.expire_desktop(generation, method, cx);
@@ -762,6 +768,11 @@ impl SessionView {
                     .collect();
                 // The window shows which skills an agent has (Architecture docs).
                 this.sync_chrome(cx);
+                // The Desktop channel answers the window of the agent's own
+                // machine: a host doesn't relay it.
+                if this.remote.is_some() {
+                    return;
+                }
                 let applied = this.desktop.ready(registered);
                 if matches!(applied.report, Some(desktop::Report::MissingExtension)) {
                     // A Shell without Desktop RPC: the picker keeps the
@@ -815,11 +826,8 @@ impl SessionView {
             if let Some(state) = this.report(result) {
                 let first_record = this.process().and_then(|p| p.first_record());
                 this.backend.startup.state_answered(first_record);
-                this.models.current = ModelInfo::parse(&state["model"]);
-                this.models.thinking = state["thinkingLevel"].as_str().unwrap_or("off").to_string();
-                this.session_name = state["sessionName"].as_str().map(str::to_string);
+                this.apply_state(&state);
                 this.session_file = state["sessionFile"].as_str().map(PathBuf::from);
-                this.usage.auto_compaction = state["autoCompactionEnabled"].as_bool();
             }
         });
         self.refresh_models(cx);
@@ -838,6 +846,32 @@ impl SessionView {
         });
         self.refresh_stats(cx);
         self.refresh_model_default(cx);
+    }
+
+    /// What `get_state` says of the model, thinking, name and compaction.
+    fn apply_state(&mut self, state: &Value) {
+        self.models.current = ModelInfo::parse(&state["model"]);
+        self.models.thinking = state["thinkingLevel"].as_str().unwrap_or("off").to_string();
+        self.session_name = state["sessionName"].as_str().map(str::to_string);
+        self.usage.auto_compaction = state["autoCompactionEnabled"].as_bool();
+    }
+
+    /// A remote session's snapshot, on attaching or attaching again: its
+    /// conversation and state replace the tab's (its open questions follow
+    /// as UI requests), and the rest is asked through the session. Its
+    /// session file is its host's, so the tab keeps none.
+    pub(super) fn apply_snapshot(&mut self, snapshot: &Value, cx: &mut Context<Self>) {
+        self.reconnecting = false;
+        self.reset_conversation();
+        self.extension.dialogs.clear();
+        self.apply_state(&snapshot["state"]);
+        if let Some(messages) = snapshot["messages"].as_array() {
+            self.apply_messages(messages);
+        }
+        self.refresh_models(cx);
+        self.refresh_thinking_levels(cx);
+        self.refresh_commands(cx);
+        self.refresh_stats(cx);
     }
 
     /// The backend answered `get_messages` with `messages`, while `shown`
@@ -1153,6 +1187,7 @@ impl SessionView {
             || text.starts_with('!')
             || !first
             || self.session_name.is_some()
+            || self.remote.is_some()
             || self.title_asked == Some(self.conversation)
         {
             return;
@@ -1185,7 +1220,7 @@ impl SessionView {
     /// `/compact [instructions]`: RPC `compact`. Pi reports progress and the
     /// result (or failure) as compaction events, shown in the conversation.
     pub(super) fn compact(&mut self, instructions: Option<String>, cx: &mut Context<Self>) {
-        if self.usage.compacting || self.process().is_none() {
+        if self.usage.compacting || self.link().is_none() {
             return;
         }
         self.usage.compacting = true;
@@ -1234,6 +1269,10 @@ impl SessionView {
     /// `/export [path]`: RPC `export_html` to `path`, or where the save
     /// dialog says (`~/Downloads/<session>.html` suggested), then reveal it.
     pub(super) fn export_html(&mut self, path: Option<String>, cx: &mut Context<Self>) {
+        if let Some(machine) = self.remote_machine() {
+            self.note(crate::features::remote::conversation_only(machine), cx);
+            return;
+        }
         if let Some(path) = path {
             self.export_to(expand_home(&path), cx);
             return;
@@ -1364,7 +1403,7 @@ impl SessionView {
         cx: &mut Context<Self>,
         done: impl FnOnce(Result<(), String>, &mut App) + 'static,
     ) {
-        if self.process().is_none() {
+        if self.link().is_none() {
             done(
                 Err("Gentle Shell is still starting in this tab; try again in a moment.".into()),
                 cx,
@@ -1390,7 +1429,8 @@ impl SessionView {
     /// yet starts in it.
     pub(super) fn sync_genui_mode(&mut self, cx: &mut Context<Self>) {
         let mode = crate::features::genui::mode::mode(cx);
-        if mode == self.genui_mode || self.process().is_none() {
+        // A remote session keeps its host's mode.
+        if mode == self.genui_mode || self.link().is_none() || self.remote.is_some() {
             return;
         }
         self.genui_mode = mode;

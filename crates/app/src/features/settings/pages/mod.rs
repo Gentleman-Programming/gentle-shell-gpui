@@ -15,6 +15,7 @@ mod integrations;
 mod keyboard;
 mod models;
 mod notifications;
+mod remote_access;
 mod updates;
 
 use super::{SettingsView, navigation::SettingsPage, snapshot::Snapshot};
@@ -26,6 +27,11 @@ impl SettingsView {
     /// shows it while the rest of Configuration is still being read.
     pub(super) fn render_keyboard(&self, cx: &mut Context<Self>) -> AnyElement {
         ui::appear("settings-content", keyboard::render(self, cx).p_4()).into_any_element()
+    }
+
+    /// Remote access needs no configuration snapshot either.
+    pub(super) fn render_remote_access(&self, cx: &mut Context<Self>) -> AnyElement {
+        ui::appear("settings-content", remote_access::render(self, cx).p_4()).into_any_element()
     }
 
     pub(super) fn render_page(
@@ -45,6 +51,7 @@ impl SettingsView {
             SettingsPage::Models => models::render(self, snapshot, cx),
             SettingsPage::Devices => devices::render(self, cx),
             SettingsPage::Integrations => integrations::render(self, snapshot, cx),
+            SettingsPage::RemoteAccess => remote_access::render(self, cx),
             SettingsPage::Notifications => notifications::render(self, cx),
             SettingsPage::Updates => updates::render(self, snapshot, cx),
             SettingsPage::Extensions => extensions::render(self, snapshot, cx),

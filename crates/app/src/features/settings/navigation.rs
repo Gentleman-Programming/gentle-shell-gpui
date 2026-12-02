@@ -21,6 +21,7 @@ pub(super) enum SettingsPage {
     Models,
     Devices,
     Integrations,
+    RemoteAccess,
     Notifications,
     Extensions,
     Updates,
@@ -28,7 +29,7 @@ pub(super) enum SettingsPage {
 }
 
 impl SettingsPage {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::General,
         Self::Appearance,
         Self::Keyboard,
@@ -36,6 +37,7 @@ impl SettingsPage {
         Self::Models,
         Self::Devices,
         Self::Integrations,
+        Self::RemoteAccess,
         Self::Notifications,
         Self::Extensions,
         Self::Updates,
@@ -51,6 +53,7 @@ impl SettingsPage {
             Self::Models => "settings-nav-models",
             Self::Devices => "settings-nav-devices",
             Self::Integrations => "settings-nav-integrations",
+            Self::RemoteAccess => "settings-nav-remote-access",
             Self::Notifications => "settings-nav-notifications",
             Self::Updates => "settings-nav-updates",
             Self::Extensions => "settings-nav-extensions",
@@ -67,6 +70,7 @@ impl SettingsPage {
             Self::Models => "Models",
             Self::Devices => "Devices",
             Self::Integrations => "Integrations",
+            Self::RemoteAccess => "Remote access",
             Self::Notifications => "Notifications",
             Self::Updates => "Updates",
             Self::Extensions => "Extensions",
@@ -83,6 +87,7 @@ impl SettingsPage {
             Self::Models => "Model and profile defaults",
             Self::Devices => "Development devices and the browser",
             Self::Integrations => "Companions and external tools",
+            Self::RemoteAccess => "This machine as a host other machines reach",
             Self::Notifications => "Alerts and notification preferences",
             Self::Updates => "Application and tool updates",
             Self::Extensions => "Packages and extension management",
@@ -99,6 +104,7 @@ impl SettingsPage {
             Self::Models => IconName::Cpu,
             Self::Devices => IconName::Smartphone,
             Self::Integrations => IconName::Bot,
+            Self::RemoteAccess => IconName::Globe,
             Self::Notifications => IconName::Bell,
             Self::Updates => IconName::RefreshCw,
             Self::Extensions => IconName::Layers,
@@ -130,6 +136,9 @@ impl SettingsPage {
             }
             Self::Integrations => {
                 "mcp servers maestro ui testing music gentle stream player instruments soundfont external tools integrations"
+            }
+            Self::RemoteAccess => {
+                "remote access host hosting listen listening address port reach reachable pair pairing code qr link phone paired devices revoke connections network lan vpn tailscale"
             }
             Self::Notifications => {
                 "notification notifications sounds alert alerts toggle status turn ended needs you context threshold water hydration reminder frequency preview"
@@ -340,11 +349,12 @@ mod tests {
                 "settings page without description"
             );
         }
-        assert_eq!(ids.len(), 11);
+        assert_eq!(ids.len(), 12);
         assert_eq!(SettingsPage::ALL[2], SettingsPage::Keyboard);
-        assert_eq!(SettingsPage::ALL[8], SettingsPage::Extensions);
-        assert_eq!(SettingsPage::ALL[9], SettingsPage::Updates);
-        assert_eq!(SettingsPage::ALL[10], SettingsPage::About);
+        assert_eq!(SettingsPage::ALL[7], SettingsPage::RemoteAccess);
+        assert_eq!(SettingsPage::ALL[9], SettingsPage::Extensions);
+        assert_eq!(SettingsPage::ALL[10], SettingsPage::Updates);
+        assert_eq!(SettingsPage::ALL[11], SettingsPage::About);
         assert!(SettingsPage::Keyboard.matches_query("hotkeys"));
     }
 
@@ -448,6 +458,42 @@ mod tests {
                 .iter()
                 .all(|page| page.matches_query("  "))
         );
+    }
+
+    #[test]
+    fn searching_for_remote_access_lands_on_its_page() {
+        for query in [
+            "remote access",
+            "host",
+            "pairing",
+            "qr code",
+            "paired devices",
+            "revoke",
+            "listen port",
+        ] {
+            let first = SettingsPage::ALL
+                .into_iter()
+                .find(|page| page.matches_query(query));
+            assert_eq!(first, Some(SettingsPage::RemoteAccess), "{query:?}");
+        }
+    }
+
+    #[test]
+    fn where_agents_run_and_devices_keep_their_first_matches() {
+        for (query, owner) in [
+            ("remote vm", SettingsPage::General),
+            ("wsl", SettingsPage::General),
+            ("where agents run", SettingsPage::General),
+            ("devices", SettingsPage::Devices),
+            ("phone", SettingsPage::Devices),
+            ("mcp servers", SettingsPage::Integrations),
+            ("notifications", SettingsPage::Notifications),
+        ] {
+            let first = SettingsPage::ALL
+                .into_iter()
+                .find(|page| page.matches_query(query));
+            assert_eq!(first, Some(owner), "{query:?}");
+        }
     }
 
     #[test]

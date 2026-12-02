@@ -1,0 +1,297 @@
+//! The device side of the session relay: one of a host's sessions followed
+//! through this computer's [`Connection`] to it, as a tab follows its own
+//! backend. What the host sends for the session comes out as the
+//! [`Incoming`] items a [`crate::PiProcess`] gives, plus three events of
+//! the relay's own ([`SNAPSHOT`], [`RESOLVED`], [`RECONNECTING`]); requests
+//! go out as `request` messages and come back by id, answers as `answer`.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Result, anyhow};
+use serde_json::{Value, json};
+
+use super::Connection;
+use super::relay as wire;
+use crate::{Incoming, Record, Response, UiAnswer, parse_record};
+
+/// The host's snapshot of the session: `messages` and `state` as
+/// `get_messages` and `get_state` give them. Its open questions follow as
+/// UI requests.
+pub const SNAPSHOT: &str = "remote_snapshot";
+/// The question `id` was answered, from anywhere, or ended unanswered.
+pub const RESOLVED: &str = "remote_resolved";
+/// The connection to the host was lost; a [`SNAPSHOT`] comes once it is back.
+pub const RECONNECTING: &str = "remote_reconnecting";
+
+/// Keep room beyond the normal backlog for a diagnostic and an exit, so
+/// a slow tab always learns where its transcript stopped.
+const TAB_BACKLOG: usize = super::connection::INCOMING_MESSAGES;
+
+/// A host's session followed from this computer.
+pub struct RemoteSession {
+    session: String,
+    state: Mutex<Link>,
+    next_id: AtomicU64,
+    incoming: async_channel::Sender<Incoming>,
+}
+
+#[derive(Default)]
+struct Link {
+    /// Set while attached through a live connection.
+    connection: Option<Arc<Connection>>,
+    /// Whether the tab still follows the session: the host has not
+    /// detached it, nor has the tab.
+    following: bool,
+    /// Only forward session records once this attachment has its snapshot.
+    snapshot: bool,
+    pending: HashMap<String, async_channel::Sender<Response>>,
+}
+
+impl Link {
+    /// No request survives the attachment that sent it, even when the next
+    /// attachment uses the same machine connection.
+    fn disconnect(&mut self) -> Option<Arc<Connection>> {
+        self.snapshot = false;
+        self.pending.clear();
+        self.connection.take()
+    }
+}
+
+impl RemoteSession {
+    /// Follow the host's session `session`; the receiver gets what it sends.
+    pub fn new(session: &str) -> (Arc<Self>, async_channel::Receiver<Incoming>) {
+        let (incoming, rx) = async_channel::bounded(TAB_BACKLOG + 2);
+        let follower = Arc::new(Self {
+            session: session.to_string(),
+            state: Mutex::new(Link {
+                following: true,
+                ..Link::default()
+            }),
+            next_id: AtomicU64::new(1),
+            incoming,
+        });
+        (follower, rx)
+    }
+
+    /// The host's id of the session.
+    pub fn session(&self) -> &str {
+        &self.session
+    }
+
+    /// Whether the tab still follows the session.
+    pub fn following(&self) -> bool {
+        self.state.lock().unwrap().following
+    }
+
+    /// Attach through `connection`: the host answers with a fresh snapshot.
+    pub fn attach(&self, connection: Arc<Connection>) {
+        self.attach_locked(&mut self.state.lock().unwrap(), connection);
+    }
+
+    fn attach_locked(&self, link: &mut Link, connection: Arc<Connection>) {
+        let previous = link.disconnect();
+        let switching_connections = previous
+            .as_ref()
+            .is_some_and(|old| !Arc::ptr_eq(old, &connection));
+        if previous.is_some() {
+            self.emit(link, Incoming::Event(json!({"type": RECONNECTING})));
+        }
+        if link.following {
+            match connection.send(&wire::attach(&self.session)) {
+                Ok(()) => link.connection = Some(connection),
+                Err(error) if switching_connections => {
+                    self.end_locked(link, format!("Could not reattach this session: {error}."));
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// The connection to the host is gone: requests in flight fail, and
+    /// the tab hears it is reconnecting.
+    pub fn lost(&self) {
+        let mut link = self.state.lock().unwrap();
+        link.disconnect();
+        if link.following {
+            self.emit(&mut link, Incoming::Event(json!({"type": RECONNECTING})));
+        }
+    }
+
+    /// Act on `message`, one the host sent for this session.
+    pub fn deliver(&self, message: &Value) {
+        let kind = message["type"].as_str();
+        let mut link = self.state.lock().unwrap();
+        let Some(connection) = link.connection.as_ref() else {
+            return;
+        };
+        match kind {
+            Some("snapshot") => {
+                link.snapshot = true;
+                self.emit(
+                    &mut link,
+                    Incoming::Event(json!({"type": SNAPSHOT,
+                        "messages": message["messages"], "state": message["state"]})),
+                );
+                for question in message["questions"].as_array().into_iter().flatten() {
+                    if !link.following {
+                        break;
+                    }
+                    self.record(&mut link, question);
+                }
+            }
+            Some("error") => self.refused(&mut link, message),
+            // A detach names the session, not the attachment. Before the new
+            // snapshot it may still belong to the previous attachment.
+            _ if !link.snapshot => {}
+            Some("detached") => {
+                let connection = connection.clone();
+                self.attach_locked(&mut link, connection);
+            }
+            Some("event") => self.record(&mut link, &message["record"]),
+            Some("response") => {
+                let id = message["id"].as_str().unwrap_or_default();
+                let waiting = link.pending.remove(id);
+                if let (Some(waiting), Ok(response)) =
+                    (waiting, serde_json::from_value(message["record"].clone()))
+                {
+                    let _ = waiting.try_send(response);
+                }
+            }
+            Some("resolved") => {
+                self.emit(
+                    &mut link,
+                    Incoming::Event(json!({"type": RESOLVED, "id": message["id"]})),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// The host refused a message: a request's caller gets the reason; a
+    /// refused attach ends the session here.
+    fn refused(&self, link: &mut Link, message: &Value) {
+        let reason = message["message"].as_str().unwrap_or("refused").to_string();
+        let Some(id) = message["id"].as_str() else {
+            self.end_locked(
+                link,
+                format!("The other machine refused this session: {reason}."),
+            );
+            return;
+        };
+        if let Some(waiting) = link.pending.remove(id) {
+            let _ = waiting.try_send(Response {
+                id: Some(id.to_string()),
+                command: String::new(),
+                success: false,
+                data: Value::Null,
+                error: Some(reason),
+            });
+        }
+    }
+
+    /// The session is no longer followed: the tab shows it stopped, with why.
+    pub fn end(&self, why: String) {
+        self.end_locked(&mut self.state.lock().unwrap(), why);
+    }
+
+    fn end_locked(&self, link: &mut Link, why: String) {
+        if !link.following {
+            return;
+        }
+        link.following = false;
+        link.disconnect();
+        // Every producer holds the link lock. Only these terminal items
+        // use the two reserved slots; neither can encounter a full queue.
+        let _ = self.incoming.try_send(Incoming::Stderr(why));
+        let _ = self.incoming.try_send(Incoming::Exited(None));
+        self.incoming.close();
+    }
+
+    /// One of the session's own records, as its backend wrote it.
+    fn record(&self, link: &mut Link, record: &Value) {
+        let Ok(line) = serde_json::to_vec(record) else {
+            return;
+        };
+        match parse_record(&line) {
+            Ok(Record::Ui(request)) => self.emit(link, Incoming::Ui(request)),
+            Ok(Record::Event(event)) => self.emit(link, Incoming::Event(event)),
+            _ => {}
+        }
+    }
+
+    fn emit(&self, link: &mut Link, item: Incoming) {
+        if self.incoming.len() < TAB_BACKLOG && self.incoming.try_send(item).is_ok() {
+            return;
+        }
+        self.notify_detach(link);
+        self.end_locked(
+            link,
+            "This tab fell behind. Reopen the session to load its current transcript.".into(),
+        );
+    }
+
+    fn notify_detach(&self, link: &Link) {
+        if let Some(connection) = &link.connection {
+            let _ = connection.send(&wire::detach(&self.session));
+        }
+    }
+
+    /// Send `command` to the session; the future resolves to its response.
+    pub fn request(&self, command: Value) -> impl Future<Output = Result<Response>> + use<> {
+        let sent = self.send_request(command);
+        async move {
+            let response = sent?
+                .recv()
+                .await
+                .map_err(|_| anyhow!("the connection to the other machine was lost"))?;
+            if response.success {
+                Ok(response)
+            } else {
+                Err(anyhow!(
+                    "{}",
+                    response.error.unwrap_or_else(|| "command failed".into())
+                ))
+            }
+        }
+    }
+
+    fn send_request(&self, command: Value) -> Result<async_channel::Receiver<Response>> {
+        let id = format!("d-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        let mut link = self.state.lock().unwrap();
+        let connection = link
+            .connection
+            .clone()
+            .ok_or_else(|| anyhow!("not connected to the other machine"))?;
+        let (tx, rx) = async_channel::bounded(1);
+        link.pending.insert(id.clone(), tx);
+        if let Err(error) = connection.send(&wire::request(&self.session, &id, command)) {
+            link.pending.remove(&id);
+            return Err(error);
+        }
+        Ok(rx)
+    }
+
+    /// Answer the question `id`; the host resolves it for everyone.
+    pub fn respond_ui(&self, id: &str, answer: UiAnswer) -> Result<()> {
+        let connection = self.state.lock().unwrap().connection.clone();
+        connection
+            .ok_or_else(|| anyhow!("not connected to the other machine"))?
+            .send(&wire::answer_to(&self.session, id, &answer))
+    }
+
+    /// Stop following the session: the host is told, and nothing more comes.
+    pub fn detach(&self) {
+        let mut link = self.state.lock().unwrap();
+        link.following = false;
+        self.notify_detach(&link);
+        link.disconnect();
+    }
+}
+
+impl Drop for RemoteSession {
+    fn drop(&mut self) {
+        self.detach();
+    }
+}

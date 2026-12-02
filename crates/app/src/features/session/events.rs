@@ -111,6 +111,17 @@ impl SessionView {
                 }
                 self.refresh_stats(cx);
             }
+            Some(pi_rpc::remote::SNAPSHOT) => self.apply_snapshot(event, cx),
+            Some(pi_rpc::remote::RESOLVED) => {
+                let id = event["id"].as_str().unwrap_or_default();
+                if let Some(index) = self.extension.dialogs.iter().position(|d| d.id == id) {
+                    self.extension.dialogs.remove(index);
+                    if index == 0 {
+                        self.prepare_dialog(window, cx);
+                    }
+                }
+            }
+            Some(pi_rpc::remote::RECONNECTING) => self.reconnecting = true,
             Some("session_info_changed") => {
                 self.session_name = event["name"].as_str().map(str::to_string);
             }
@@ -206,7 +217,14 @@ impl SessionView {
                         .timer(Duration::from_millis(timeout))
                         .await;
                     let _ = this.update(cx, |this, cx| {
+                        let open = this.extension.dialogs.len();
                         this.extension.dialogs.retain(|d| d.id != id);
+                        // Unanswered: Pi resolved it, and the devices hear so.
+                        if this.extension.dialogs.len() < open
+                            && let Some(link) = this.link()
+                        {
+                            link.expire_ui(&id);
+                        }
                         this.sync_chrome(cx);
                         cx.notify();
                     });
@@ -367,7 +385,9 @@ impl SessionView {
                         self.send_desktop(sends, cx);
                     }
                     Some(desktop::permission::Report::UnsupportedMethod) => {
-                        if let Some(mode) = requested_mode {
+                        if !self.is_remote()
+                            && let Some(mode) = requested_mode
+                        {
                             self.legacy_choose_mode_deferred(mode, cx);
                             legacy_fallback = true;
                         } else {
@@ -608,21 +628,67 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(dialog) = self.extension.dialogs.pop_front() else {
+        self.answer_dialog_at(0, answer, window, cx);
+    }
+
+    /// Answer the dialog `id` for a paired device, as the window would: the
+    /// first answer wins, so one already answered (or expired) is refused,
+    /// and so is an answer that doesn't fit the question.
+    pub(crate) fn answer_remote(
+        &mut self,
+        id: &str,
+        answer: UiAnswer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        let index = self
+            .extension
+            .dialogs
+            .iter()
+            .position(|dialog| dialog.id == id)
+            .ok_or("that question was already answered, or it expired")?;
+        let fits = match (&self.extension.dialogs[index].method, &answer) {
+            (_, UiAnswer::Cancelled) => true,
+            (UiMethod::Confirm { .. }, UiAnswer::Confirmed(_)) => true,
+            (UiMethod::Select { options, .. }, UiAnswer::Value(value)) => options.contains(value),
+            (UiMethod::Input { .. } | UiMethod::Editor { .. }, UiAnswer::Value(_)) => true,
+            _ => false,
+        };
+        if !fits {
+            return Err("that answer does not fit the question");
+        }
+        self.answer_dialog_at(index, answer, window, cx);
+        Ok(())
+    }
+
+    fn answer_dialog_at(
+        &mut self,
+        index: usize,
+        answer: UiAnswer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dialog) = self.extension.dialogs.remove(index) else {
             return;
         };
-        if let Some(process) = self.process()
-            && let Err(error) = process.respond_ui(&dialog.id, answer)
+        if let Some(link) = self.link()
+            && let Err(error) = link.respond_ui(&dialog.id, answer)
         {
             self.transcript
                 .notice(NoticeLevel::Error, format!("{error:#}"));
         }
-        self.prepare_dialog(window, cx);
+        if index == 0 {
+            self.prepare_dialog(window, cx);
+        }
         self.sync_chrome(cx);
         cx.notify();
     }
 
     pub(super) fn refresh_git(&mut self, cx: &mut Context<Self>) {
+        // This computer's folder isn't the remote agent's.
+        if self.remote.is_some() {
+            return;
+        }
         self.git.seq += 1;
         self.git.at = Some(Instant::now());
         let cwd = self.cwd.clone();
@@ -741,22 +807,32 @@ impl SessionView {
                     let _ = this.update(cx, |this, cx| this.toast(note, cx));
                 });
             }
-            DiagramEvent::OpenRef(code_ref) => match code_ref.resolve(&self.cwd) {
-                Some(path) if path.is_file() => cx.emit(SessionEvent::OpenFile {
-                    path,
-                    line: code_ref.line,
-                }),
-                Some(_) => self.warn(
-                    format!("{} isn't in the workspace.", code_ref.path),
-                    window,
-                    cx,
-                ),
-                None => self.warn(
-                    format!("{} is outside the workspace.", code_ref.path),
-                    window,
-                    cx,
-                ),
-            },
+            DiagramEvent::OpenRef(code_ref) => {
+                if let Some(machine) = self.remote_machine() {
+                    self.warn(
+                        crate::features::remote::conversation_only(machine),
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+                match code_ref.resolve(&self.cwd) {
+                    Some(path) if path.is_file() => cx.emit(SessionEvent::OpenFile {
+                        path,
+                        line: code_ref.line,
+                    }),
+                    Some(_) => self.warn(
+                        format!("{} isn't in the workspace.", code_ref.path),
+                        window,
+                        cx,
+                    ),
+                    None => self.warn(
+                        format!("{} is outside the workspace.", code_ref.path),
+                        window,
+                        cx,
+                    ),
+                }
+            }
             DiagramEvent::Notice(Ok(text)) => {
                 window.push_notification(Notification::success(text.clone()), cx)
             }

@@ -155,6 +155,18 @@ impl Workspace {
         if let Some(path) = resume.clone() {
             session.update(cx, |s, cx| s.resume_when_ready(path, cx));
         }
+        self.agent_pane(session, cwd, resume, window, cx)
+    }
+
+    /// A pane for the agent `session`, in `cwd`.
+    pub(super) fn agent_pane(
+        &mut self,
+        session: Entity<SessionView>,
+        cwd: PathBuf,
+        resume: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PaneId {
         let id = self.alloc_id();
         let focus = session.read(cx).composer().read(cx).focus_handle(cx);
         let title = {
@@ -244,6 +256,20 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Another machine's agent: its files, pages and devices are there.
+        if session.read(cx).is_remote() {
+            match event {
+                SessionEvent::OpenFile { .. } | SessionEvent::OpenWeb(_) => {
+                    self.refuse_for_remote(Some(session), window, cx);
+                    return;
+                }
+                SessionEvent::AgentWeb(_)
+                | SessionEvent::DesignCanvas(_)
+                | SessionEvent::Device(_)
+                | SessionEvent::DeviceCommand(_) => return,
+                _ => {}
+            }
+        }
         match event {
             // Tab titles, running dots and the saved conversation follow
             // each session; its other changes don't touch the chrome.
@@ -308,8 +334,7 @@ impl Workspace {
                 self.finish_fork(id, session, original.clone(), window, cx);
             }
             SessionEvent::OpenMemory(target) => {
-                let cwd = session.read(cx).cwd().clone();
-                self.open_memory(cwd, target.clone(), window, cx)
+                self.open_memory(Some(session), target.clone(), window, cx)
             }
             SessionEvent::Effort(level) => {
                 if let Some(level) = crate::shared::surge::Level::of(level) {
@@ -952,8 +977,29 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if kind == PaneKind::Terminal && self.refuse_for_remote(None, window, cx) {
+            return;
+        }
         let cwd = self.active_cwd(cx);
         self.tile(Some((kind, cwd)), window, cx);
+    }
+
+    /// An agent action belongs to its issuer even when another pane now has
+    /// focus. Window actions without an issuer belong to the focused pane.
+    pub(super) fn refuse_for_remote(
+        &self,
+        source: Option<&Entity<SessionView>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let machine = match source {
+            Some(session) => session.read(cx).remote_machine().map(str::to_owned),
+            None => self.focused_remote(cx),
+        };
+        let Some(machine) = machine else { return false };
+        let reason = crate::features::remote::conversation_only(&machine);
+        window.push_notification(Notification::info(reason), cx);
+        true
     }
 
     /// Drop `moving` on `target` at `zone`: beside it on that side, or swap

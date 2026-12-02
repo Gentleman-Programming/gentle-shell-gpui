@@ -39,6 +39,8 @@ pub mod preview;
 pub mod profiles;
 pub mod prompt_history;
 pub mod quit;
+pub mod remote_host;
+pub mod remote_machines;
 pub mod screen;
 pub mod scroll;
 pub mod session_stats;

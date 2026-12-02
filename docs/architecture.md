@@ -51,6 +51,7 @@ flowchart TD
 | `usage`: subscription window models and parsers (Codex, NaN), grouping, account claim; session records, statistics aggregation, ISO dates and civil days | `usage/`: reading `auth.json`, resolving keys (`$VAR`, `!command`), HTTP requests, walking and caching session files, clock and local time offset. |
 | `profiles`: routing model, `profiles.json` format, pins, agent frontmatter, notes | `profiles/`: homes and agent discovery, atomic writes, saved and materialized routing, Pi settings, pin and worktree files, Make default. |
 | `hydration`: the water reminder's settings (`hydration` in the app's `settings.json`) and when the next one is due | `hydration/`: the clock from launch, the timer, saving the setting, the drops animation. |
+| `remote_host`: Remote access's setting (`remoteHost` in the app's `settings.json`: on or off, the listen address and port, the address others reach the machine by), its defaults and what a typed address or port may be; `remote_machines`: the machines this computer reaches (`machines.json`'s format, pairing a host again, a name) | `remote/`: listening with `pi_rpc::remote::Host` while it is on, keeping admitted connections, the pairing code and paired devices, the title bar's Host chip (`workspace/render.rs`); `remote/machines.rs`: pairing with a machine, reading and saving `machines.json`, keeping each machine connected; `settings/remote.rs`: the Remote access page; `shared/qr.rs`: drawing the pairing QR. |
 | `diagnostics`: a recording's lines (header, sample per tab and process tree, each tab's backend startup steps and the login `PATH` read), grouping a process table into the trees under the app, rates, file names and retention, and the report that ranks a recording | `diagnostics/`: the sampler (`sysinfo`, the tabs, writing the file), each tab's `StartupClock`, `--diagnostics-report`; `shared/diagnostics.rs`: the frame, render and poll counters every view calls, and the launch the startup steps count from. |
 | `markdown`: where the Mermaid blocks are in a document; a sent message as the Markdown its bubble renders (`sent_message`: HTML fragments literal, line breaks kept; `trim_folded`) | `files/mermaid.rs`: drawing them with merman's CLI (installed on demand by `setup`), measured with the system sans font, light or dark theme, and swapping them for images in the file preview and the conversation (`session/view.rs`: `shown_markdown`, `markdown_view`), with the install banner where they can't be drawn yet; `session/view.rs`: the bubble (`BubbleText`, `user_bubble`), its images only from `data:` URLs and local files (`files::offline_image`). |
 | `preview`: the file pane's size limits: what loads at once, what waits for Load anyway, what never loads, what shows without syntax colors | `files/viewer.rs`: reading files and running git off the UI thread, the notice and its Load anyway button, the *Plain text* chip. |
@@ -84,11 +85,11 @@ crates/
 │       ├── cli.rs               # arguments (`[FOLDER] [--cwd] [-p TEXT]`) and initial folder
 │       ├── features/            # one folder per feature; its entry point is mod.rs
 │       │   ├── session/  workspace/  workspaces/  sessions/  palette/  profiles/  settings/  usage/  setup/
-│       │   ├── browser/  devices/  music/  files/  terminal/  git/  history/  providers/  memory/  onboarding/  notices/  alerts/  hydration/  docs/
+│       │   ├── browser/  devices/  music/  files/  terminal/  git/  history/  providers/  memory/  onboarding/  notices/  alerts/  hydration/  docs/  remote/
 │       │   └── app_update/  updates/  welcome/  genui/  diagnostics/  canvas/  tower/  review/  agents_dock/
 │       ├── platform/            # OS integration: single instance, agent command shims, Dock and window icons, installed editors, power state, whether a terminal's shell is idle
 │       └── shared/              # pieces used by several features, with no logic of their own:
-│                                # ui, overlay (live indicators' layer), floating, themes, backdrop (theme scenes), assets, banner, surge, pane, gentle_state
+│                                # ui, overlay (live indicators' layer), floating, themes, backdrop (theme scenes), assets, banner, surge, pane, gentle_state, qr
 ├── core/                        # shared pure logic (gentle-core)
 └── pi-rpc/
 ```
@@ -114,7 +115,7 @@ This shape is a guideline, not a mandatory template. A small feature should stay
 
 ### Current session boundary
 
-`SessionView` is a tab: one `gentle-shell --mode rpc` backend and its conversation. Its logic is split by responsibility into `impl SessionView` blocks in sibling modules; `session/mod.rs` keeps the struct, the constructor, the public API used by the window (`workspace/mod.rs`), notifications to the window (`SessionEvent`, `sync_chrome`), actions and module wiring:
+`SessionView` is a tab: one `gentle-shell --mode rpc` backend and its conversation. It talks to that backend through a `Link` (`state.rs`): its own process, or another machine's session followed through that machine's connection (a remote tab, see `docs/integrations.md`). Its logic is split by responsibility into `impl SessionView` blocks in sibling modules; `session/mod.rs` keeps the struct, the constructor, the public API used by the window (`workspace/mod.rs`), notifications to the window (`SessionEvent`, `sync_chrome`), actions and module wiring:
 
 ```text
 session/
@@ -202,7 +203,7 @@ settings/mod.rs      # SettingsView: state, loading, page navigation
 settings/
 ├── events.rs       # SettingsEvent, what the workspace handles
 ├── view.rs         # Render: header, category rail, page body
-├── navigation.rs   # SettingsPage (the ten categories), search, rail and compact picker
+├── navigation.rs   # SettingsPage (the twelve categories), search, rail and compact picker
 ├── pages/          # one file per category, composing the sections below
 ├── services/       # blocking work off the UI thread: snapshot load, upgrades
 ├── layout.rs       # row, section, or_dash
@@ -211,7 +212,7 @@ settings/
 ├── background.rs   # background subagents policy and Gentle AI section
 ├── upgrade.rs      # gentle-shell upgrade, its result and the card
 ├── packages.rs     # install and remove packages
-└── notifications.rs, theme.rs, app.rs, models.rs, devices.rs, maestro.rs, music.rs, hydration.rs, agent_ui.rs  # one section each
+└── notifications.rs, theme.rs, app.rs, models.rs, devices.rs, maestro.rs, music.rs, hydration.rs, agent_ui.rs, remote.rs  # one section each
 
 palette/mod.rs       # PaletteView, actions, events, categories
 palette/

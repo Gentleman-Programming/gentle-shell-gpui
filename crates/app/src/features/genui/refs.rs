@@ -11,6 +11,7 @@ use gentle_core::genui::refs::CodeRef;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::diagram::DiagramEvent;
@@ -45,7 +46,8 @@ pub fn chip<V: EventEmitter<DiagramEvent>>(
 ) -> AnyElement {
     let state = env.ref_state(code_ref);
     let (icon, color, tip) = match &state {
-        RefState::Found(_) | RefState::Unknown => (
+        RefState::Unknown => (IconName::FileCode, ui::muted(), code_ref.text()),
+        RefState::Found(_) => (
             IconName::FileCode,
             ui::accent(),
             format!("Open {}", code_ref.text()),
@@ -79,21 +81,23 @@ pub fn chip<V: EventEmitter<DiagramEvent>>(
         .max_w(rems(200. / 16.))
         .px_1()
         .rounded_md()
-        .cursor_pointer()
         .font_family(ui::mono())
         .text_size(ui::code_rems(11.))
         .text_color(color)
-        .hover(|d| d.bg(ui::surface_hover()))
         .child(Icon::new(icon).xsmall())
         .child(div().min_w_0().truncate().child(code_ref.label()))
         .tooltip(move |window, cx| {
             gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
         })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(cx.listener(move |_, _, _, cx| {
-            cx.stop_propagation();
-            cx.emit(DiagramEvent::OpenRef(open.clone()));
-        }))
+        .when(!matches!(state, RefState::Unknown), |chip| {
+            chip.cursor_pointer()
+                .hover(|d| d.bg(ui::surface_hover()))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(DiagramEvent::OpenRef(open.clone()));
+                }))
+        })
         .context_menu(move |menu, _, _| {
             let code_ref = menu_ref.clone();
             let mut menu = menu.item(
@@ -108,8 +112,8 @@ pub fn chip<V: EventEmitter<DiagramEvent>>(
                         }
                     }),
             );
-            match (editors(), &file) {
-                (Some(found), Some(file)) => {
+            if let Some(file) = &file {
+                if let Some(found) = editors() {
                     for ide in found {
                         let (ide, file, line) = (ide.clone(), file.clone(), code_ref.line);
                         menu = menu.item(
@@ -120,11 +124,9 @@ pub fn chip<V: EventEmitter<DiagramEvent>>(
                                 }),
                         );
                     }
+                } else {
+                    menu = menu.item(PopupMenuItem::new("Looking for editors…").disabled(true));
                 }
-                (None, Some(_)) => {
-                    menu = menu.item(PopupMenuItem::new("Looking for editors…").disabled(true))
-                }
-                _ => {}
             }
             let path = code_ref.text();
             menu.separator().item(

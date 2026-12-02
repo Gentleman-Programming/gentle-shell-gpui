@@ -58,11 +58,30 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.ask_for_workspace(window, cx) {
+        if self.ask_for_workspace(window, cx) || self.refuse_for_remote(None, window, cx) {
             return;
         }
         let cwd = self.active_cwd(cx);
         self.open_tab(PaneKind::Terminal, cwd, None, None, window, cx);
+    }
+
+    /// Remote access opened one of another machine's sessions: a tab of the
+    /// shown workspace follows it, until it is closed. It is never saved.
+    pub(super) fn on_open_remote_session(
+        &mut self,
+        action: &crate::features::remote::OpenSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ask_for_workspace(window, cx) {
+            return;
+        }
+        let root = self.root();
+        let at = action.0.clone();
+        let session = cx.new(|cx| SessionView::new_remote(root.clone(), at, window, cx));
+        let pane = self.agent_pane(session, root, None, window, cx);
+        self.close_overlay(window, cx);
+        self.push_pane_tab(pane, window, cx);
     }
 
     pub(super) fn on_new_canvas_tab(

@@ -46,6 +46,9 @@ rquickjs = "0.14.0"
 resvg = { version = "0.46", default-features = false, features = ["text", "raster-images"] }
 # A theme image's size without decoding it, for the camera over it.
 imagesize = "0.15"
+# Remote access: the pairing link as a QR code. Only its module matrix; the
+# app draws the modules itself, so none of its image, SVG or text renderers.
+qrcode = { version = "0.14", default-features = false }
 # Resource diagnostics (GENTLE_SHELL_GPUI_DIAGNOSTICS): CPU and memory of
 # the app and every process under it. The version another dependency
 # already locks; only process data, read on one thread.
