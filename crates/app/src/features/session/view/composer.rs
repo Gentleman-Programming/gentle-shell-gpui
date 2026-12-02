@@ -29,6 +29,42 @@ use crate::shared::ui;
 use gentle_core::input_style::InputStyle;
 use gentle_core::transcript::format_tokens;
 
+/// Shared native Card composer frame. Controls are supplied by the owner,
+/// so the view never assumes a local RPC process or available capabilities.
+pub(crate) fn shared_composer_card(
+    shell: Div,
+    attachments: Option<Div>,
+    text: Div,
+    controls: Div,
+    narrow: bool,
+) -> Div {
+    v_flex().w_full().min_w_0().gap_1p5().child(
+        div().relative().w_full().min_w_0().child(shell).child(
+            v_flex().map(|d| if narrow { d.px_3() } else { d.px_4() })
+                .relative().w_full().min_w_0().overflow_hidden().gap_2().pt_4().pb_2p5()
+                .children(attachments).child(text).child(controls),
+        ),
+    )
+}
+
+pub(crate) fn shared_composer_shell(focused: bool, out: Pixels) -> Div {
+    div().absolute().top(out).bottom(out).left(out).right(out)
+        .rounded_2xl().border_1()
+        .border_color(if focused { ui::petal().opacity(0.45) } else { ui::border() })
+        .bg(ui::surface()).shadow_lg()
+}
+
+pub(crate) fn shared_send_button(id: impl Into<ElementId>, blocked: bool, tip: &'static str) -> Button {
+    Button::new(id).small().primary().rounded(px(999.))
+        .icon(Icon::new(IconName::ArrowUp)).tooltip(tip).disabled(blocked)
+}
+
+pub(crate) fn shared_stop_button(id: impl Into<ElementId>, blocked: bool) -> Button {
+    Button::new(id).small().danger().rounded(px(999.))
+        .child(div().size(rems(9. / 16.)).rounded_sm().bg(ui::well()))
+        .tooltip(format!("Stop ({})", ui::shortcut("."))).disabled(blocked)
+}
+
 impl SessionView {
     /// While the agent works a light runs round the composer's action
     /// button (stop, or send while you steer), just outside it, on the live
@@ -534,21 +570,7 @@ impl SessionView {
             .map(|at| (at.elapsed().as_secs_f32() / PULSE.as_secs_f32()).min(1.))
             .unwrap_or(1.);
         let out = px(-REACH * (std::f32::consts::PI * ease_in_out(t)).sin());
-        div()
-            .absolute()
-            .top(out)
-            .bottom(out)
-            .left(out)
-            .right(out)
-            .rounded_2xl()
-            .border_1()
-            .border_color(if self.composer_focused {
-                ui::petal().opacity(0.45)
-            } else {
-                ui::border()
-            })
-            .bg(ui::surface())
-            .shadow_lg()
+        shared_composer_shell(self.composer_focused, out)
     }
 
     /// The composer in the chosen input style, and for Prompt the status
@@ -575,21 +597,10 @@ impl SessionView {
             InputStyle::Bar => self.bar_action(stop_now, empty || !ready, send_tip, cx),
             InputStyle::Prompt => self.console_action(stop_now, empty || !ready, send_tip, cx),
             InputStyle::Soft => self.soft_action(stop_now, empty || !ready, send_tip, cx),
-            _ if stop_now => Button::new("stop")
-                .small()
-                .danger()
-                .rounded(px(999.))
-                .child(div().size(rems(9. / 16.)).rounded_sm().bg(ui::well()))
-                .tooltip(format!("Stop ({})", ui::shortcut(".")))
+            _ if stop_now => shared_stop_button("stop", false)
                 .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
                 .into_any_element(),
-            _ => Button::new("send")
-                .small()
-                .primary()
-                .rounded(px(999.))
-                .icon(Icon::new(IconName::ArrowUp))
-                .tooltip(send_tip)
-                .disabled(empty || !ready)
+            _ => shared_send_button("send", empty || !ready, send_tip)
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
                 .into_any_element(),
         };
@@ -691,38 +702,22 @@ impl SessionView {
         };
         let attachments = self.render_attachments(cx);
         let text = self.render_text_field(ready, cx);
-        let pad = |d: Div| if narrow { d.px_3() } else { d.px_4() };
 
         let mut strip = None;
         let composer = match style {
             // A floating card, its controls inside.
-            InputStyle::Card => v_flex().w_full().min_w_0().gap_1p5().child(
-                div()
-                    .relative()
-                    .w_full()
-                    .min_w_0()
-                    .child(self.composer_shell())
-                    .child(
-                        pad(v_flex())
-                            .relative()
-                            .w_full()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .gap_2()
-                            .pt_4()
-                            .pb_2p5()
-                            .children(attachments)
-                            .child(text)
-                            .child(
-                                row()
-                                    .child(attach)
-                                    .child(controls)
-                                    .child(spacer())
-                                    .children(ring)
-                                    .children(usage)
-                                    .child(action),
-                            ),
-                    ),
+            InputStyle::Card => shared_composer_card(
+                self.composer_shell(),
+                attachments,
+                text,
+                row()
+                    .child(attach)
+                    .child(controls)
+                    .child(spacer())
+                    .children(ring)
+                    .children(usage)
+                    .child(action),
+                narrow,
             ),
             // Spine: the pane's dock draws the strip and its hairline (see
             // `Render for SessionView`); here the plain text, then one row:
