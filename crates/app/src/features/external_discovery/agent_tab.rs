@@ -78,6 +78,15 @@ impl ExternalDiscovery {
             })
     }
 
+    /// Display label for grouping workspaces. The stable source ID is
+    /// intentionally separate from the human-readable SSH host.
+    pub fn machine_label(&self, source: &str) -> Option<&str> {
+        if source == "local" { return Some("This computer"); }
+        self.config.remotes.iter().find(|remote| remote.id == source)
+            .map(|remote| remote.host.as_str())
+            .or_else(|| self.sources.get(source).map(|snapshot| snapshot.label.as_str()))
+    }
+
     pub fn supports_agent_tabs(&self, source: &str) -> bool {
         self.enabled() && (source == "local"
             || self.config.remotes.iter().any(|remote| remote.id == source))
