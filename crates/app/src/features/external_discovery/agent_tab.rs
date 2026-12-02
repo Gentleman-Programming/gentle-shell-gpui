@@ -690,6 +690,10 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("external-history-row-1").is_some());
         assert!(cx.debug_bounds("external-history-row-2").is_some());
+        // Read-only external chat must still reserve the native composer
+        // control slots; opening a reader is not authorization to send.
+        assert!(cx.debug_bounds("external-disabled-controls").is_some());
+        assert!(cx.debug_bounds("composer-attach").is_some());
     }
 
 
