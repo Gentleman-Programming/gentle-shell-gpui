@@ -11,7 +11,7 @@ use gpui_kit::*;
 
 use super::{ExternalDiscovery, WorkspaceKey, attachment::Key, advanced::{self, Action}, chat_stream, prompt, transcript_view};
 use crate::shared::{overlay::{LiveLayer, LiveSlots}, ui};
-use crate::features::session::{ChatFoldAction, ComposerLayout, RemoteChatList, chat_is_narrow, chat_is_tiny, external_composer_controls, external_effort_button, external_model_button, input_style, shared_action_ring, shared_attach_button, shared_composer_dock, shared_composer_layout, shared_composer_shell, shared_jump_down, shared_run_line, shared_style_action};
+use crate::features::session::{ChatFoldAction, ComposerLayout, RemoteChatList, chat_is_narrow, chat_is_tiny, external_composer_controls, external_effort_button, external_model_button, external_stat_chip, input_style, shared_action_ring, shared_attach_button, shared_composer_dock, shared_composer_layout, shared_composer_shell, shared_jump_down, shared_run_line, shared_style_action};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExternalAgentRequest {
@@ -138,6 +138,10 @@ pub struct ExternalAgentView {
     project_text: Option<String>,
     confirm_launch: bool,
     confirm_compact: bool,
+    slash_inflight: Option<String>,
+    dialog_input: Entity<InputState>,
+    _dialog_input_subscription: Subscription,
+    dialog_responding: bool,
 }
 
 impl ExternalAgentView {
@@ -161,6 +165,8 @@ impl ExternalAgentView {
         let advanced_name_subscription = cx.subscribe_in(&advanced_name, window, |_, _, _: &InputEvent, _, cx| cx.notify());
         let project_editor = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 10).placeholder("File contents"));
         let project_editor_subscription = cx.subscribe_in(&project_editor, window, |_, _, _: &InputEvent, _, cx| cx.notify());
+        let dialog_input = cx.new(|cx| InputState::new(window, cx).placeholder("Response"));
+        let dialog_input_subscription = cx.subscribe_in(&dialog_input, window, |_, _, _: &InputEvent, _, cx| cx.notify());
         let live_slots = LiveSlots::default();
         let live_layer = cx.new(|_| LiveLayer::new(live_slots.clone()));
         Self {
@@ -205,6 +211,10 @@ impl ExternalAgentView {
             project_text: None,
             confirm_launch: false,
             confirm_compact: false,
+            slash_inflight: None,
+            dialog_input,
+            _dialog_input_subscription: dialog_input_subscription,
+            dialog_responding: false,
         }
     }
 
@@ -283,6 +293,25 @@ impl ExternalAgentView {
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_send(cx) { return; }
         let text = self.composer.read(cx).value().to_string();
+        if let Some(command) = advanced::slash(&text) {
+            match command {
+                Ok((Action::State, _)) => {
+                    self.advanced_panel = true;
+                    self.refresh_advanced(true, cx);
+                    self.composer.update(cx, |editor, cx| editor.set_value("", window, cx));
+                    self.advanced_notice = Some("Remote commands: /model provider/model · /thinking level · /name title · /compact · /files [folder] · /git · /git-history · /git-diff · /session".into());
+                }
+                Ok((action, value)) if self.advanced_allowed(action, cx) => {
+                    self.slash_inflight = Some(text);
+                    self.advanced_panel = matches!(action, Action::Files | Action::GitStatus | Action::GitLog | Action::GitDiff);
+                    self.run_advanced(action, value, window, cx);
+                }
+                Ok(_) => self.advanced_notice = Some("Command unavailable for this agent right now".into()),
+                Err(error) => self.advanced_notice = Some(error.into()),
+            }
+            cx.notify();
+            return;
+        }
         if !prompt::valid_prompt(&text) { return; }
         let key = self.descriptor.request.key();
         let Some(source) = cx.global::<ExternalDiscovery>().target(&key) else { return; };
@@ -445,7 +474,8 @@ impl ExternalAgentView {
 
     /// Refresh only selected readers during the existing discovery poll.
     fn refresh_advanced(&mut self, force: bool, cx: &mut Context<Self>) {
-        if !self.selected || self.advanced_busy || self.advanced_loading || (!force && self.advanced_checked.is_some_and(|at| at.elapsed() < Duration::from_secs(15))) {
+        let interval = if self.working(cx) || self.advanced_busy || self.advanced.as_ref().is_some_and(|s| s.dialog.is_some() || s.host_prompt.is_some()) { 3 } else { 15 };
+        if !self.selected || self.advanced_loading || (!force && self.advanced_checked.is_some_and(|at| at.elapsed() < Duration::from_secs(interval))) {
             return;
         }
         let key = self.descriptor.request.key();
@@ -489,8 +519,12 @@ impl ExternalAgentView {
                     this.advanced = state;
                     this.advanced_checked = Some(Instant::now());
                 }
+                let slash = this.slash_inflight.take();
                 match result {
                     Ok(data) => {
+                        if slash.as_ref().is_some_and(|sent| AsRef::<str>::as_ref(&this.composer.read(cx).value()) == sent.as_str()) {
+                            this.composer.update(cx, |editor, cx| editor.set_value("", window, cx));
+                        }
                         this.advanced_notice = Some(match action {
                             Action::Launch => format!("Persistent agent requested. It will appear when its bridge registers. Terminal: tmux attach -t {}", data.get("session").and_then(serde_json::Value::as_str).unwrap_or("unknown")),
                             Action::Compact => "Compaction completed on the original agent.".into(),
@@ -525,6 +559,90 @@ impl ExternalAgentView {
                 cx.notify();
             });
         }).detach();
+    }
+
+    fn reply_dialog(&mut self, id: String, value: Option<serde_json::Value>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_responding || !self.sending_enabled || !self.advanced.as_ref().is_some_and(|state|
+            state.enabled && state.dialog.as_ref().is_some_and(|dialog| dialog.id == id)) { return; }
+        let key = self.descriptor.request.key();
+        let Some(catalog) = cx.try_global::<ExternalDiscovery>() else { return; };
+        if !catalog.chats.get(&key).is_some_and(|entry| entry.phase == chat_stream::Phase::Live) { return; }
+        let Some(source) = catalog.target(&key) else { return; };
+        let payload = match value {
+            Some(value) => serde_json::json!({"id":id,"value":value}),
+            None => serde_json::json!({"id":id,"cancel":true}),
+        }.to_string();
+        self.dialog_responding = true;
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            advanced::request(source, key.instance, Action::DialogAnswer, Some(payload)).await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.dialog_responding = false;
+                match result {
+                    Ok(_) => {
+                        if let Some(state) = &mut this.advanced { state.dialog = None; }
+                        this.dialog_input.update(cx, |input, cx| input.set_value("", window, cx));
+                        this.advanced_notice = Some("Response accepted by the requesting extension".into());
+                    }
+                    Err(error) => this.advanced_notice = Some(error),
+                }
+                this.refresh_advanced(true, cx);
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn dialog_panel(&self, live: bool, cx: &Context<Self>) -> Option<Div> {
+        let state = self.advanced.as_ref()?;
+        let mut panel = v_flex().gap_1().mx_3().p_3().rounded_lg().border_1().border_color(ui::border()).bg(ui::surface());
+        if let Some(dialog) = &state.dialog {
+            let enabled = live && self.sending_enabled && state.enabled && !self.dialog_responding;
+            panel = panel.child(div().font_weight(FontWeight::MEDIUM).child(dialog.title.clone()))
+                .child(div().text_sm().child(dialog.message.clone()))
+                .child(div().text_xs().text_color(ui::muted()).child("Remote extension request · review before responding"));
+            let id = dialog.id.clone();
+            let mut buttons = h_flex().gap_1().flex_wrap();
+            match dialog.kind.as_str() {
+                "confirm" => {
+                    for (label, answer) in [("Allow", true), ("Deny", false)] {
+                        let id = id.clone();
+                        buttons = buttons.child(Button::new(SharedString::from(format!("dialog-{label}"))).small().ghost()
+                            .label(label).disabled(!enabled).on_click(cx.listener(move |this, _, window, cx| {
+                                this.reply_dialog(id.clone(), Some(answer.into()), window, cx);
+                            })));
+                    }
+                }
+                "select" => {
+                    for (index, option) in dialog.options.iter().enumerate() {
+                        let id = id.clone();
+                        let option = option.clone();
+                        buttons = buttons.child(Button::new(SharedString::from(format!("dialog-option-{index}"))).small().ghost()
+                            .label(option.clone()).disabled(!enabled).on_click(cx.listener(move |this, _, window, cx| {
+                                this.reply_dialog(id.clone(), Some(option.clone().into()), window, cx);
+                            })));
+                    }
+                }
+                "input" => {
+                    panel = panel.child(Input::new(&self.dialog_input).small());
+                    let id = id.clone();
+                    buttons = buttons.child(Button::new("dialog-respond").small().ghost().label("Respond").disabled(!enabled)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let value = this.dialog_input.read(cx).value().to_string();
+                            this.reply_dialog(id.clone(), Some(value.into()), window, cx);
+                        })));
+                }
+                _ => {}
+            }
+            panel = panel.child(buttons.child(Button::new("dialog-cancel").small().ghost().label("Cancel").disabled(!enabled)
+                .on_click(cx.listener(move |this, _, window, cx| this.reply_dialog(id.clone(), None, window, cx)))));
+        } else if let Some(prompt) = &state.host_prompt {
+            panel = panel.child(div().text_sm().text_color(ui::warning()).child(format!("Original terminal is awaiting {}: {}", prompt.kind, prompt.title.as_deref().unwrap_or("User input"))))
+                .child(div().text_xs().text_color(ui::muted()).child("Respond in the original terminal. This host dialog does not expose remote replies."));
+        } else { return None; }
+        Some(div().child(panel))
     }
 
     fn model_control(&self, narrow: bool, cx: &Context<Self>) -> AnyElement {
@@ -844,7 +962,8 @@ impl Render for ExternalAgentView {
         let can_stop = stop_turn.is_some();
         let working = self.working(cx);
         let ready = self.can_send(cx);
-        let valid = prompt::valid_prompt(&self.composer.read(cx).value());
+        let draft = self.composer.read(cx).value();
+        let valid = prompt::valid_prompt(&draft) || advanced::slash(draft.as_ref()).is_some();
         let status = if self.working(cx) { "Working" } else if entry.is_none() && can_retry { "Available" } else if disconnected { "Offline" } else { "External" };
         let style = input_style::style(cx);
         let stop = working || stopping;
@@ -877,7 +996,28 @@ impl Render for ExternalAgentView {
         let model_control = self.model_control(narrow, cx);
         let effort_control = self.effort_control(tiny, cx);
         let context = self.advanced.as_ref().and_then(|s| s.context.as_ref()).and_then(|c| c.percent).filter(|p| p.is_finite());
-        let (controls, ring, usage) = external_composer_controls(model_control, effort_control, narrow, context);
+        let statistics = self.advanced.as_ref().and_then(|s| s.usage.as_ref()).map(|usage| {
+            let mut rows = vec![
+                ("Input".into(), gentle_core::transcript::format_tokens(usage.input)),
+                ("Output".into(), gentle_core::transcript::format_tokens(usage.output)),
+                ("Cache read".into(), gentle_core::transcript::format_tokens(usage.cache_read)),
+                ("Cache write".into(), gentle_core::transcript::format_tokens(usage.cache_write)),
+                ("Reported session cost".into(), usage.cost.map_or_else(|| "Unknown".into(), |cost| format!("${cost:.3}"))),
+            ];
+            if let Some(metrics) = self.advanced.as_ref().and_then(|s| s.context.as_ref()) {
+                if let Some(tokens) = metrics.tokens { rows.push(("Context tokens".into(), gentle_core::transcript::format_tokens(tokens))); }
+                if let Some(window) = metrics.context_window { rows.push(("Context window".into(), gentle_core::transcript::format_tokens(window))); }
+            }
+            external_stat_chip("remote-usage", IconName::ChartPie, "Session usage",
+                usage.cost.map_or_else(|| format!("out {}", gentle_core::transcript::format_tokens(usage.output)), |cost| format!("${cost:.2}")), rows)
+        });
+        let plan = self.advanced.as_ref().filter(|s| !s.plan_limits.is_empty()).map(|s| {
+            let rows = s.plan_limits.iter().map(|limit| (format!("{} · {}", limit.provider, limit.label),
+                limit.reset_at.map_or_else(|| format!("{:.0}%", limit.percent), |at| format!("{:.0}% · reset epoch ms {at}", limit.percent)))).collect();
+            let percent = s.plan_limits.iter().map(|limit| limit.percent).fold(0_f32, f32::max);
+            external_stat_chip("remote-plan", IconName::Gauge, "Reported plan limits", format!("{percent:.0}%"), rows)
+        });
+        let (controls, ring, usage) = external_composer_controls(model_control, effort_control, narrow, context, plan, statistics);
         let (composer, prompt_strip) = shared_composer_layout(ComposerLayout {
             style, shell: shared_composer_shell(self.composer_focused, px(0.)),
             attachments: None, text, attach: shared_attach_button(style, false),
@@ -932,6 +1072,7 @@ impl Render for ExternalAgentView {
                 .when(uncertain, |d| d.child(Button::new("external-acknowledge").small().ghost()
                     .label("I checked the original conversation")
                     .on_click(cx.listener(|this, _, _, cx| this.acknowledge(cx))))))
+            .children(self.dialog_panel(live, cx))
             .when(self.advanced_panel, |d| d.child(self.advanced_panel(cx)))
             .when_some(self.advanced_notice.clone(), |d, notice| d.child(div().px_3().text_xs().text_color(ui::muted()).child(notice)))
             .child(shared_composer_dock(style, narrow, composer))
