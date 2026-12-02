@@ -18,28 +18,6 @@ pub struct WorkspaceSummary {
     pub live: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SessionSummary {
-    pub instance: String,
-    pub title: String,
-    pub working: bool,
-    pub available: bool,
-}
-
-pub fn open_workspace_session(workspace: &WorkspaceKey, instance: &str, cx: &mut gpui_kit::App) {
-    let key = super::attachment::Key { source: workspace.source.clone(), instance: instance.to_owned() };
-    let Some(catalog) = cx.try_global::<ExternalDiscovery>() else { return; };
-    let Some(snapshot) = catalog.sources.get(&workspace.source) else { return; };
-    if snapshot.state != State::Ready || !snapshot.sessions.iter().any(|row|
-        row.cwd == workspace.cwd && row.instance_id == instance && row.process_state == super::ProcessState::Running
-    ) { return; }
-    let automatic = if workspace.source == "local" { catalog.config.automatic_local } else {
-        catalog.config.remotes.iter().any(|remote| remote.id == workspace.source && remote.cli.is_empty())
-    };
-    if automatic { super::chat_stream::open(key, cx); }
-    else { super::attachment::attach(key, cx); }
-}
-
 pub(super) fn groups(snapshot: &Snapshot) -> BTreeMap<&str, Vec<&Session>> {
     let mut groups = BTreeMap::<&str, Vec<&Session>>::new();
     for row in &snapshot.sessions {
@@ -49,19 +27,6 @@ pub(super) fn groups(snapshot: &Snapshot) -> BTreeMap<&str, Vec<&Session>> {
 }
 
 impl ExternalDiscovery {
-    pub fn workspace_sessions(&self, key: &WorkspaceKey) -> Vec<SessionSummary> {
-        let Some(snapshot) = self.sources.get(&key.source) else { return Vec::new(); };
-        snapshot.sessions.iter().filter(|row| row.cwd == key.cwd).map(|row| {
-            let available = snapshot.state == State::Ready && row.process_state == super::ProcessState::Running;
-            SessionSummary {
-                instance: row.instance_id.clone(),
-                title: row.model.clone().unwrap_or_else(|| "Agent".into()),
-                working: available && row.status == super::AgentStatus::Working,
-                available,
-            }
-        }).collect()
-    }
-
     pub fn workspaces(&self) -> Vec<WorkspaceSummary> {
         self.sources
             .iter()
