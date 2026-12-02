@@ -1,9 +1,9 @@
 //! Adapter from validated bridge rows into the native transcript model.
 //! Remote content is display-only and does not resolve host files or images.
-use std::collections::HashSet;
+use std::{collections::{HashMap, HashSet}, ops::Range, time::Duration};
 use gpui_kit::component::v_flex;
 use gpui_kit::*;
-use gentle_core::transcript::{Block as NativeBlock, Item, NoticeLevel, ToolStatus};
+use gentle_core::transcript::{Block as NativeBlock, Item, NoticeLevel, ToolStatus, steps::{self, StepKind}};
 use serde_json::Value;
 
 use super::chat_stream::{Row, RowPhase};
@@ -167,9 +167,153 @@ fn native_items(row: &Row) -> Vec<Item> {
     }
 }
 
+/// Pair calls with results by their protocol identity, never by tool name
+/// alone. The index stores offsets, not another copy of the transcript.
+#[derive(Default)]
+pub(super) struct ToolIndex {
+    calls: HashMap<String, Option<(usize, usize)>>,
+    results: HashMap<String, Option<usize>>,
+}
+
+impl ToolIndex {
+    pub(super) fn new(rows: &[Row]) -> Self {
+        let mut index = Self::default();
+        for (ix, row) in rows.iter().enumerate() {
+            if let Row::Message { message, .. } = row {
+                match message["role"].as_str() {
+                    Some("assistant") => {
+                        if let Some(parts) = message["content"].as_array() {
+                            for (part_ix, part) in parts.iter().enumerate() {
+                                if part["type"] != "toolCall" { continue; }
+                                if let Some(id) = part["id"].as_str().filter(|id| !id.is_empty()) {
+                                    index.calls.entry(id.to_owned()).and_modify(|entry| *entry = None)
+                                        .or_insert(Some((ix, part_ix)));
+                                }
+                            }
+                        }
+                    }
+                    Some("toolResult") if message["isError"].is_boolean() => {
+                        if let Some(id) = message["toolCallId"].as_str().filter(|id| !id.is_empty()) {
+                            index.results.entry(id.to_owned()).and_modify(|entry| *entry = None).or_insert(Some(ix));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        index
+    }
+
+    fn matched_result(&self, rows: &[Row], id: &str, name: &str) -> Option<usize> {
+        let result_ix = self.results.get(id).copied().flatten()?;
+        let Row::Message { message, .. } = rows.get(result_ix)? else { return None; };
+        (message["toolName"].as_str() == Some(name)).then_some(result_ix)
+    }
+
+    fn call_args<'a>(&self, rows: &'a [Row], result_ix: usize, id: &str, name: &str) -> Option<&'a Value> {
+        let (call_ix, part_ix) = self.calls.get(id).copied().flatten()?;
+        if call_ix >= result_ix { return None; }
+        let Row::Message { message, .. } = rows.get(call_ix)? else { return None; };
+        let part = message["content"].as_array()?.get(part_ix)?;
+        (part["name"].as_str() == Some(name)).then(|| &part["arguments"])
+    }
+}
+
+/// A completed tool result has one card, with the original call arguments
+/// restored when the bridge supplied them. Unmatched calls remain notices.
+fn projected_items(rows: &[Row], ix: usize, index: &ToolIndex) -> Vec<Item> {
+    let row = &rows[ix];
+    if let Row::Message { message, phase, .. } = row {
+        if message["role"] == "assistant" {
+            // Suppress only tool calls that have an unambiguous persisted
+            // result after this row; other call metadata remains visible.
+            if let Some(parts) = message["content"].as_array() {
+                let matched = |part: &Value| {
+                    let Some(id) = part["id"].as_str() else { return false; };
+                    let Some(name) = part["name"].as_str() else { return false; };
+                    part["type"] == "toolCall"
+                        && index.calls.get(id).copied().flatten().is_some_and(|(call_ix, _)| call_ix == ix)
+                        && index.matched_result(rows, id, name).is_some_and(|result_ix| result_ix > ix)
+                };
+                if parts.iter().any(matched) {
+                    let mut message = message.clone();
+                    message["content"] = Value::Array(parts.iter().filter(|part| !matched(part)).cloned().collect());
+                    let projected = Row::Message { id: row.key().1.to_owned(), phase: *phase, message };
+                    return native_items(&projected);
+                }
+            }
+        }
+    } else if let Row::Tool { id, event, .. } = row {
+        if event["toolName"].as_str().is_some_and(|name| index.matched_result(rows, id, name).is_some()) {
+            return Vec::new();
+        }
+    }
+    let mut items = native_items(row);
+    if let Row::Message { message, .. } = row {
+        for item in &mut items {
+            if let Item::Tool { call_id, name, args, details, .. } = item {
+                if let Some(original) = index.call_args(rows, ix, call_id, name) {
+                    *args = original.clone();
+                }
+                if let Some(result_details) = message.get("details") { *details = result_details.clone(); }
+            }
+        }
+    }
+    items
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ToolRun {
+    pub range: Range<usize>,
+    pub key: String,
+    pub summary: Vec<(StepKind, usize)>,
+    pub took: Duration,
+}
+
+/// Group completed, display-only tools. Unknown status, images, truncated
+/// data and visible messages break runs. A matched call-only row may be
+/// transparent just as in the native transcript.
+pub(super) fn tool_runs(rows: &[Row], index: &ToolIndex) -> Vec<ToolRun> {
+    let mut runs = Vec::new();
+    let mut start = None;
+    let mut end = 0;
+    let mut count = 0;
+    let mut summary = Vec::<(StepKind, usize)>::new();
+    let mut took = Duration::ZERO;
+    let flush = |runs: &mut Vec<ToolRun>, start: &mut Option<usize>, end: usize, count: &mut usize,
+                 summary: &mut Vec<(StepKind, usize)>, took: &mut Duration| {
+        if let Some(first) = start.take() && *count >= 2 {
+            let (tool, id) = rows[first].key();
+            runs.push(ToolRun { range: first..end, key: format!("external-run-{tool}-{id}"),
+                summary: std::mem::take(summary), took: *took });
+        }
+        *count = 0; summary.clear(); *took = Duration::ZERO;
+    };
+    for (ix, row) in rows.iter().enumerate() {
+        let possible_tool = matches!(row, Row::Message { message, .. } if message["role"] == "toolResult");
+        let items = projected_items(rows, ix, index);
+        if possible_tool && let [item @ Item::Tool { name, duration_ms, output, .. }] = items.as_slice()
+            && steps::groupable(item) && !output.contains("[Image on agent host") && !output.contains("[Unsupported tool content]")
+            && !matches!(row, Row::Message { message, .. } if message["truncated"] == true)
+        {
+            start.get_or_insert(ix);
+            end = ix + 1;
+            count += 1;
+            let kind = StepKind::of(name);
+            if let Some((_, n)) = summary.iter_mut().find(|(k, _)| *k == kind) { *n += 1; }
+            else { summary.push((kind, 1)); }
+            took = took.saturating_add(Duration::from_millis(duration_ms.unwrap_or(0)));
+        } else if items.iter().any(gentle_core::transcript::assistant_visible) {
+            flush(&mut runs, &mut start, end, &mut count, &mut summary, &mut took);
+        }
+    }
+    flush(&mut runs, &mut start, end, &mut count, &mut summary, &mut took);
+    runs
+}
+
 /// Native estimates for one transport row, with a user-only mark.
-pub(super) fn navigation_row(row: &Row) -> (f32, Option<SharedString>) {
-    let items = native_items(row);
+pub(super) fn navigation_row(rows: &[Row], ix: usize, index: &ToolIndex) -> (f32, Option<SharedString>) {
+    let items = projected_items(rows, ix, index);
     let weight = items.iter().map(gentle_core::scroll::item_weight).sum::<f32>();
     let mark = items.iter().find_map(|item| match item {
         Item::User { text, .. } if !text.trim().is_empty() => Some(SharedString::from(text.clone())),
@@ -179,9 +323,9 @@ pub(super) fn navigation_row(row: &Row) -> (f32, Option<SharedString>) {
 }
 
 /// Search only displayable content, not hidden image payloads or raw JSON.
-pub(super) fn matches_query(row: &Row, query: &str) -> bool {
+pub(super) fn matches_query(rows: &[Row], ix: usize, index: &ToolIndex, query: &str) -> bool {
     let contains = |text: &str| text.to_lowercase().contains(query);
-    native_items(row).iter().any(|item| match item {
+    projected_items(rows, ix, index).iter().any(|item| match item {
         Item::User { text, .. } | Item::Notice { text, .. } => contains(text),
         Item::Assistant { blocks, error, .. } => blocks.iter().any(|block| match block {
             NativeBlock::Text(text) | NativeBlock::Thinking(text) => contains(text),
@@ -192,12 +336,14 @@ pub(super) fn matches_query(row: &Row, query: &str) -> bool {
     })
 }
 
-pub(super) fn render_row(row: &Row, live: bool, narrow: bool, toggled: &HashSet<String>, on_toggle: &ChatFoldAction, cx: &App) -> Div {
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_row(rows: &[Row], ix: usize, index: &ToolIndex, live: bool, narrow: bool, toggled: &HashSet<String>, on_toggle: &ChatFoldAction, cx: &App) -> Div {
+    let row = &rows[ix];
     let (kind, id) = match row {
         Row::Message { id, .. } => ("message", id),
         Row::Tool { id, .. } => ("tool", id),
     };
-    let mut items = native_items(row);
+    let mut items = projected_items(rows, ix, index);
     if !live {
         let mut partial = false;
         for item in &mut items {
