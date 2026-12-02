@@ -67,6 +67,8 @@ pub struct ExternalAgentView {
     composer: Entity<TextareaState>,
     sending_enabled: bool,
     history_offset: usize,
+    follow_live: bool,
+    last_rendered_seq: Option<u64>,
     scroll: ScrollHandle,
 }
 
@@ -89,6 +91,8 @@ impl ExternalAgentView {
             composer,
             sending_enabled: false,
             history_offset: 0,
+            follow_live: true,
+            last_rendered_seq: None,
             scroll: ScrollHandle::new(),
         }
     }
@@ -136,7 +140,7 @@ impl ExternalAgentView {
                 }
             }));
             let _ = this.update_in(cx, |this, window, cx| {
-                if dispatched && this.composer.read(cx).value().as_str() == sent.as_str() {
+                if dispatched && AsRef::<str>::as_ref(&this.composer.read(cx).value()) == sent.as_str() {
                     this.composer.update(cx, |state, cx| state.set_value("", window, cx));
                 }
                 cx.notify();
@@ -210,6 +214,11 @@ impl Render for ExternalAgentView {
         let offset = self.history_offset.min(total.saturating_sub(1) / 40 * 40);
         let end = total.saturating_sub(offset);
         let start = end.saturating_sub(40);
+        let seq = transcript.map(|t| t.seq);
+        if self.follow_live && offset == 0 && self.last_rendered_seq != seq {
+            self.scroll.scroll_to_bottom();
+        }
+        self.last_rendered_seq = seq;
         let rows = transcript.map(|t| t.rows[start..end].iter().map(transcript_view::render_row).collect::<Vec<_>>()).unwrap_or_default();
         let submission = catalog.and_then(|catalog| catalog.prompt_requests.get(&key)).cloned();
         let uncertain = matches!(submission, Some(prompt::Submission::Uncertain(_)));
@@ -230,11 +239,16 @@ impl Render for ExternalAgentView {
             .child(h_flex().flex_shrink_0().gap_2().p_2()
                 .child(div().flex_1().text_xs().text_color(ui::muted()).child(if total == 0 { "No messages yet".into() } else { format!("Rows {}–{} of {total}", start+1, end) }))
                 .when(start > 0, |d| d.child(Button::new("external-history-older").small().ghost().label("Older")
-                    .on_click(cx.listener(move |this, _, _, cx| { this.history_offset = offset + 40; this.scroll.scroll_to_item(0); cx.notify(); }))))
+                    .on_click(cx.listener(move |this, _, _, cx| { this.follow_live = false; this.history_offset = offset + 40; this.scroll.scroll_to_item(0); cx.notify(); }))))
                 .when(offset > 0, |d| d.child(Button::new("external-history-newer").small().ghost().label("Newer")
-                    .on_click(cx.listener(move |this, _, _, cx| { this.history_offset = offset.saturating_sub(40); this.scroll.scroll_to_item(0); cx.notify(); }))))
-                .child(Button::new("external-history-latest").small().ghost().label("Latest")
-                    .on_click(cx.listener(move |this, _, _, cx| { this.history_offset = 0; this.scroll.scroll_to_item(total.min(40).saturating_sub(1)); cx.notify(); }))))
+                    .on_click(cx.listener(move |this, _, _, cx| { this.follow_live = false; this.history_offset = offset.saturating_sub(40); this.scroll.scroll_to_item(0); cx.notify(); }))))
+                .child(Button::new("external-history-latest").small().ghost()
+                    .label(if self.follow_live && offset == 0 { "Pause follow" } else { "Follow live" })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.follow_live = !this.follow_live || offset > 0;
+                        if this.follow_live { this.history_offset = 0; this.scroll.scroll_to_bottom(); }
+                        cx.notify();
+                    }))))
             .child(div().id("external-agent-transcript").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).p_4()
                 .children(rows))
             .child(v_flex().flex_shrink_0().gap_2().p_3().border_t_1().border_color(ui::border())
