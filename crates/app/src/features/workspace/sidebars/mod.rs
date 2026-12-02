@@ -220,7 +220,8 @@ impl Workspace {
                     let generated = format!("{folder} · {label} · External");
                     // Preserve user-chosen names. Remove only the redundant
                     // generated machine suffix; the heading now supplies it.
-                    if entry.name.as_ref() == generated.as_str() {
+                    let name: &str = entry.name.as_ref();
+                    if name == generated.as_str() {
                         entry.name = folder.to_owned().into();
                     }
                 }
