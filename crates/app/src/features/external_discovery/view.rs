@@ -1,4 +1,4 @@
-//! Read-only discovery screen. Opening it does not create or attach an agent.
+//! Embedded Machines configuration and on-demand session discovery.
 use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
 
 use gpui_kit::assets::IconName;
@@ -10,22 +10,17 @@ use gpui_kit::*;
 
 use super::{
     AgentStatus, Config, ExternalDiscovery, ProcessState, Remote, Session, Snapshot, State,
-    WorkspaceKey, attachment::{self, Key, Phase}, workspaces::groups,
+    attachment::{self, Key, Phase}, workspaces::groups,
 };
 use crate::shared::ui;
 
 const MAX_ROWS: usize = 200;
 
-pub struct Close;
-
 pub struct ExternalSessionsView {
     source: Option<String>,
-    workspace: Option<WorkspaceKey>,
     workspace_search: Entity<InputState>,
     _search_subscription: Subscription,
     editing: bool,
-    docked: bool,
-    settings_only: bool,
     base_config: Config,
     ssh_aliases: Vec<String>,
     ssh_selected: BTreeSet<String>,
@@ -59,10 +54,9 @@ pub struct ExternalSessionsView {
     _subscription: Subscription,
 }
 
-impl EventEmitter<Close> for ExternalSessionsView {}
-
 impl ExternalSessionsView {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// Embedded in Configuration → Machines, with no independent overlay.
+    pub fn machine_settings(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config = cx
             .try_global::<ExternalDiscovery>()
             .map(|c| c.config.clone())
@@ -90,12 +84,9 @@ impl ExternalSessionsView {
         };
         Self {
             source: None,
-            workspace: None,
             workspace_search,
             _search_subscription: search_subscription,
-            editing: !config.enabled || notice.is_some(),
-            docked: false,
-            settings_only: false,
+            editing: true,
             base_config: config.clone(),
             ssh_aliases: Vec::new(),
             ssh_selected: BTreeSet::new(),
@@ -140,32 +131,6 @@ impl ExternalSessionsView {
             notice,
             _subscription: cx.observe_global::<ExternalDiscovery>(|_, cx| cx.notify()),
         }
-    }
-
-    /// Embedded in Configuration → Machines; no nested modal or scroll view.
-    pub fn machine_settings(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut view = Self::new(window, cx);
-        view.settings_only = true;
-        view.editing = true;
-        view
-    }
-
-    pub fn new_docked(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut view = Self::new(window, cx);
-        view.docked = true;
-        view
-    }
-
-    /// Open an external workspace without touching the native pane tree.
-    pub fn show_workspace(&mut self, key: WorkspaceKey) {
-        self.source = Some(key.source.clone());
-        self.workspace = Some(key);
-        self.editing = false;
-    }
-
-    pub fn show_all_workspaces(&mut self) {
-        self.source = None;
-        self.workspace = None;
     }
 
     fn value(input: &Entity<InputState>, cx: &App) -> String {
@@ -378,9 +343,8 @@ impl ExternalSessionsView {
                         this.show_add_machine = false;
                         this.base_config = config;
                         this.notice = None;
-                        this.editing = this.settings_only;
+                        this.editing = true;
                         this.source = None;
-                        this.workspace = None;
                     }
                     Err(error) => this.notice = Some(error),
                 }
@@ -1067,8 +1031,11 @@ fn source_section(
 
 impl Render for ExternalSessionsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.settings_only {
-            return self.settings(cx).p_4().into_any_element();
+        if self.editing {
+            return v_flex().p_4().gap_3()
+                .child(h_flex().justify_end().child(Button::new("machines-show-sessions").small().ghost().label("View sessions")
+                    .on_click(cx.listener(|this, _, _, cx| { this.editing = false; cx.notify(); }))))
+                .child(self.settings(cx)).into_any_element();
         }
         let catalog = cx.try_global::<ExternalDiscovery>();
         let ids = catalog
@@ -1076,7 +1043,6 @@ impl Render for ExternalSessionsView {
             .unwrap_or_default();
         if self.source.as_ref().is_some_and(|source| !ids.contains(source)) {
             self.source = None;
-            self.workspace = None;
         }
         let query = Self::value(&self.workspace_search, cx).to_lowercase();
         let mut remaining = MAX_ROWS;
@@ -1092,7 +1058,7 @@ impl Render for ExternalSessionsView {
                 source_section(
                     id,
                     snapshot,
-                    self.workspace.as_ref().map(|key| key.cwd.as_str()),
+                    None,
                     &query,
                     &mut remaining,
                     catalog,
@@ -1115,12 +1081,10 @@ impl Render for ExternalSessionsView {
                     .selected(active)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.source = id.clone();
-                        this.workspace = None;
                         cx.notify();
                     }))
             })
             .collect();
-        let workspace_path = self.workspace.as_ref().map(|key| key.cwd.clone());
         let missing_bridges: Vec<_> = catalog.into_iter().flat_map(|c| c.sources.iter())
             .filter(|(id, snapshot)| {
                 self.source.as_ref().is_none_or(|selected| selected == *id)
@@ -1145,125 +1109,20 @@ impl Render for ExternalSessionsView {
                         }
                     })))
         }).collect();
-        let settings = self.editing.then(|| self.settings(cx));
-        let (backdrop, panel) = ui::workspace_screen(Some(760.));
-        let panel = if self.docked {
-            v_flex().size_full().min_w_0().min_h_0().overflow_hidden()
-        } else {
-            panel.w_full().max_w(rems(760. / 16.))
-        };
-        let panel = panel
-                .child(
-                    ui::screen_header()
-                        .when(self.docked, |header| header.px_2().gap_1())
-                        .child(Icon::new(IconName::Globe).small().text_color(ui::muted()))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_base()
-                                .when(self.docked, |d| d.text_sm())
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Machines"),
-                        )
-                        .child(
-                            Button::new("external-settings")
-                                .small()
-                                .ghost()
-                                .selected(self.editing)
-                                .label(if self.editing { "Sessions" } else { "Manage" })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.editing = !this.editing;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("external-sessions-close")
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::new(IconName::X))
-                                .on_click(cx.listener(|_, _, _, cx| cx.emit(Close))),
-                        ),
-                )
-                .when(!self.editing, |panel| panel.child(
-                    div()
-                        .id("external-filters")
-                        .child(h_flex().flex_wrap().gap_1().px_4().when(self.docked, |d| d.px_2()).py_3().children(filters)),
-                ))
-                .when(!self.editing && self.workspace.is_none(), |panel| {
-                    panel.child(
-                        div()
-                            .px_4()
-                            .when(self.docked, |d| d.px_2())
-                            .pb_2()
-                            .child(Input::new(&self.workspace_search).small()),
-                    )
-                })
-                .when_some(workspace_path.filter(|_| !self.editing), |panel, cwd| {
-                    panel.child(
-                        h_flex()
-                            .px_4()
-                            .gap_2()
-                            .child(Icon::new(IconName::Folder).small().text_color(ui::muted()))
-                            .child(div().flex_1().min_w_0().text_sm().child(cwd))
-                            .child(
-                                Button::new("external-clear-workspace")
-                                    .small()
-                                    .ghost()
-                                    .label("All workspaces")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.workspace = None;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                })
-                .child(
-                    div()
-                        .id("external-sessions-body")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .px_4()
-                        .when(self.docked, |d| d.px_2())
-                        .pt_2()
-                        .pb_4()
-                        .children(settings)
-                        .when(!self.editing, |body| body.child(
-                            v_flex()
-                                .gap_3()
-                                .when_some(error, |d, error| {
-                                    d.child(div().text_sm().text_color(ui::warning()).child(error))
-                                })
-                                .when(sections.is_empty(), |d| {
-                                    d.child(div().py_4().text_sm().text_color(ui::muted()).child(
-                                        "No machines connected. Open Manage to get started.",
-                                    ))
-                                })
-                                .children(install_actions)
-                                .when_some(install_notice, |d, note| d.child(div().text_xs().text_color(ui::muted()).child(note)))
-                                .children(sections),
-                        )),
-                )
-                .child(
-                    div()
-                        .px_4()
-                        .py_3()
-                        .border_t_1()
-                        .border_color(ui::border())
-                        .text_xs()
-                        .text_color(ui::muted())
-                        .child("Closing a session view does not stop the original agent."),
-                );
-        if self.docked {
-            panel.into_any_element()
-        } else {
-            backdrop
-                .occlude()
-                .child(ui::pop_in("external-sessions-screen", panel))
-                .into_any_element()
-        }
+        v_flex().p_4().gap_3()
+            .child(h_flex().gap_2()
+                .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child("Sessions"))
+                .child(Button::new("machines-back-settings").small().ghost().label("Back to machines")
+                    .on_click(cx.listener(|this, _, _, cx| { this.editing = true; cx.notify(); }))))
+            .child(h_flex().flex_wrap().gap_1().children(filters))
+            .child(Input::new(&self.workspace_search).small())
+            .when_some(error, |d, error| d.child(div().text_sm().text_color(ui::warning()).child(error)))
+            .when(sections.is_empty(), |d| d.child(div().py_4().text_sm().text_color(ui::muted()).child("No machines connected.")))
+            .children(install_actions)
+            .when_some(install_notice, |d, note| d.child(div().text_xs().text_color(ui::muted()).child(note)))
+            .children(sections)
+            .child(div().text_xs().text_color(ui::muted()).child("Closing a session view does not stop the original agent."))
+            .into_any_element()
     }
 }
 
