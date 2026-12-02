@@ -18,7 +18,7 @@ pub use mermaid::{
     draw as draw_mermaid, install as install_diagram_renderer, ready_cli as diagram_renderer_cli,
     renderer as diagram_renderer,
 };
-pub(crate) use tree::shortcut_catalog as tree_shortcuts;
+pub(crate) use tree::{row_shell as project_row_shell, shortcut_catalog as tree_shortcuts};
 pub use tree::{FileTreeEvent, FileTreeView, REVEAL};
 pub use viewer::{EmbeddedImages, FileView, offline_image};
 
