@@ -370,6 +370,7 @@ pub struct ExternalDiscovery {
     chats: BTreeMap<attachment::Key, chat_stream::Entry>,
     chat_token: u64,
     prompt_requests: BTreeMap<attachment::Key, prompt::Submission>,
+    stop_requests: BTreeMap<attachment::Key, prompt::StopState>,
     passwords: BTreeMap<String, Arc<askpass::Secret>>,
     installing: bool,
     saving_settings: bool,
