@@ -259,6 +259,20 @@ pub(super) struct Entry {
     stop: async_channel::Sender<()>,
 }
 
+#[cfg(test)]
+pub(super) fn test_entry(rows: Vec<Row>) -> Entry {
+    let (stop, _stopped) = async_channel::bounded(1);
+    let mut transcript = Transcript {
+        seq: 0, status: Status::Idle, turn: None, rows: Vec::new(),
+        row_revisions: Vec::new(), bytes: 0,
+    };
+    for row in rows {
+        transcript.apply(transcript.seq + 1, Event::Upsert(row)).unwrap();
+    }
+    Entry { token: 1, snapshot_revision: 1, retries: 0, phase: Phase::Live,
+        transcript: Some(transcript), stop }
+}
+
 impl Entry {
     pub(super) fn presentation_epoch(&self) -> (u64, u64) {
         (self.token, self.snapshot_revision)
