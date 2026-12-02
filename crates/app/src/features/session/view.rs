@@ -1999,27 +1999,8 @@ impl SessionView {
         up: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        h_flex()
-            .id(("fold", key))
-            .gap_1()
-            .px_3()
-            .py_0p5()
-            .font_family(cx.theme().font_family.clone())
-            .text_size(rems(11. / 16.))
-            .text_color(ui::muted())
-            .cursor_pointer()
-            .hover(|s| s.text_color(ui::fg()))
+        shared_fold_toggle(("fold", key), label, up, cx)
             .on_click(cx.listener(move |this, _, _, cx| this.toggle(key, cx)))
-            .debug_selector(|| format!("fold:{label}"))
-            .child(label)
-            .child(
-                Icon::new(if up {
-                    IconName::ChevronUp
-                } else {
-                    IconName::ChevronDown
-                })
-                .xsmall(),
-            )
     }
 }
 
@@ -2652,6 +2633,15 @@ struct SkillText {
     body: SharedString,
 }
 
+fn folded_user_markdown(markdown: &str) -> Option<(SharedString, usize)> {
+    let lines = line_count(markdown);
+    (lines > USER_LINES + USER_SLACK).then(|| {
+        let (head, _) = head_slice(markdown, lines, USER_LINES);
+        let head = gentle_core::markdown::trim_folded(head);
+        (SharedString::from(head.to_string()), lines - line_count(head))
+    })
+}
+
 impl BubbleText {
     fn new(text: &str) -> Self {
         Self::from_prompt(text, "")
@@ -2666,16 +2656,7 @@ impl BubbleText {
         let text = block.map_or(text, |block| block.args.unwrap_or_default());
         let (body, files) = attachments::split_files(text);
         let markdown = gentle_core::markdown::sent_message(&attachments::chip_text(body));
-        let lines = line_count(&markdown);
-        let folded = (lines > USER_LINES + USER_SLACK).then(|| {
-            let (head, _) = head_slice(&markdown, lines, USER_LINES);
-            let head = gentle_core::markdown::trim_folded(head);
-            // The blank lines trimmed off its end are hidden too.
-            (
-                SharedString::from(head.to_string()),
-                lines - line_count(head),
-            )
-        });
+        let folded = folded_user_markdown(&markdown);
         Self {
             markdown: markdown.into(),
             files: files.into_iter().map(SharedString::from).collect(),
@@ -3481,6 +3462,29 @@ fn code_preview(code: &str, language: Option<&str>) -> Option<(String, usize)> {
     ))
 }
 
+fn shared_fold_toggle(id: impl Into<ElementId>, label: String, up: bool, cx: &App) -> Stateful<Div> {
+        h_flex()
+            .id(id)
+            .gap_1()
+            .px_3()
+            .py_0p5()
+            .font_family(cx.theme().font_family.clone())
+            .text_size(rems(11. / 16.))
+            .text_color(ui::muted())
+            .cursor_pointer()
+            .hover(|s| s.text_color(ui::fg()))
+            .debug_selector(|| format!("fold:{label}"))
+            .child(label)
+            .child(
+                Icon::new(if up {
+                    IconName::ChevronUp
+                } else {
+                    IconName::ChevronDown
+                })
+                .xsmall(),
+            )
+}
+
 fn shared_thought_header(id: impl Into<ElementId>, live: bool, open: bool, elapsed: Option<Duration>) -> Stateful<Div> {
     let star = div().text_color(if live { ui::info() } else { ui::faint() }).child("✳");
     h_flex()
@@ -3698,14 +3702,27 @@ pub(crate) type ChatFoldAction = Rc<dyn Fn(String, &mut App)>;
 pub(crate) fn render_remote_chat_item(
     key: SharedString, item: &Item, toggled: &HashSet<String>,
     on_toggle: &ChatFoldAction,
+    cx: &App,
 ) -> Div {
     let subkey = |suffix: &str| SharedString::from(format!("{key}-{suffix}"));
     match item {
         Item::User { text, .. } => {
             let shown = gentle_core::markdown::sent_message(text);
+            let folded = folded_user_markdown(&shown);
+            let fold = format!("{key}-user");
+            let open = toggled.contains(&fold);
+            let visible = folded.as_ref().filter(|_| !open)
+                .map_or_else(|| shown.to_string(), |(head, _)| head.to_string());
+            let mut body = shared_user_bubble_body().child(remote_markdown(subkey("body"), visible));
+            if let Some((_, hidden)) = folded {
+                let label = if open { "Show less".into() } else { format!("{hidden} more lines") };
+                let toggle = on_toggle.clone();
+                body = body.child(div().ml(rems(-12. / 16.)).mt(rems(-4. / 16.)).child(
+                    shared_fold_toggle(SharedString::from(fold.clone()), label, open, cx)
+                        .on_click(move |_, _, cx| toggle(fold.clone(), cx))));
+            }
             v_flex().w_full().group("user")
-                .child(h_flex().w_full().min_w_0().justify_end().child(
-                    shared_user_bubble_body().child(remote_markdown(subkey("body"), shown))))
+                .child(h_flex().w_full().min_w_0().justify_end().child(body))
                 .child(remote_copy(subkey("copy"), text.clone(), true))
         }
         Item::Assistant { blocks, streaming, error } => {
@@ -3791,6 +3808,9 @@ impl RemoteChatList {
     pub(crate) fn state(&self) -> ListState { self.0.state() }
     pub(crate) fn scroll_to_end(&self) { self.0.scroll_to_end(); }
     pub(crate) fn remeasure(&mut self, index: usize) { self.0.remeasure_items(index..index + 1); }
+    pub(crate) fn narrow(&self, rem_size: Pixels) -> bool {
+        self.0.state().viewport_bounds().size.width < rems(NARROW / 16.).to_pixels(rem_size)
+    }
 }
 
 /// Same centering, text column width and padding as the local transcript.
@@ -3803,8 +3823,8 @@ fn shared_chat_row(content: impl IntoElement, narrow: bool, tight: bool, card_ga
             .child(content))
 }
 
-pub(crate) fn remote_chat_row(content: Div) -> Div {
-    shared_chat_row(content, true, false, false)
+pub(crate) fn remote_chat_row(content: Div, narrow: bool) -> Div {
+    shared_chat_row(content, narrow, false, false)
 }
 
 /// The petal-and-shimmer "agent is on it" row, its clock counting up once
