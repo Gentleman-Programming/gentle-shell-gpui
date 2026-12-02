@@ -851,7 +851,7 @@ impl ExternalAgentView {
             .child(h_flex().px_2().gap_1().children([
                 (LayoutTool::Files, IconName::Folder, "Files"),
                 (LayoutTool::Git, IconName::GitBranch, "Changes"),
-                (LayoutTool::History, IconName::History, "History"),
+                (LayoutTool::History, IconName::GitCommitHorizontal, "History"),
             ].into_iter().map(|(section, icon, label)| ui::sidebar_section_tab(icon, label, 0, tool == section)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.select_project_tool(section, window, cx);
