@@ -648,3 +648,50 @@ Verify interleaved local and remote workspaces, identical paths on two hosts,
 search by machine name, compact navigation, and orientation switching with an
 active external chat. Group ordering has a unit regression test; visual
 and platform validation remain manual.
+
+
+## Stage 10B — installed bridge diagnostics
+
+Machines has a per-host read-only **Check bridge** action and a diagnostic
+after the first successful discovery or missing-locator result. Checks use
+the same SSH authentication/host-key policy as discovery and do not start
+an agent. Reconnect refreshes the result; a successful transition from an
+unregistered source to Ready refreshes it as well. The bridge version and
+exact clean Git source are derived from package metadata and Git, not from
+the number of live sessions. The checked source is the installed checkout,
+not evidence that already-running agents loaded that revision.
+
+When a valid private locator exists, inspect its package root. Without a
+locator, inspect only the documented conventional user-owned Gentle Shell
+package paths. No search of arbitrary directories or implicit installation
+occurs. A negative result means not found in supported locations, not proof
+of absence everywhere. Multiple candidates, unsafe locators, incompatible
+protocol metadata, and failed probes are reported as unverified. A package
+can be installed but not registered; starting a new Gentle Shell agent
+registers it. A non-Git or modified checkout has an unknown revision.
+
+## Stage 10C — reviewed, pinned bridge updates
+
+A clean, supported managed checkout of the same repository at a different
+revision offers **Review update**. The target is Desktop's pinned compatible
+commit, not an unverified "latest" release, and can be older than the
+installed checkout. The review displays both current status and exact
+requested source. Custom, dirty, other-origin and ambiguous installations
+are rejected rather than overwritten; manual migration is required for
+unsupported layouts. Windows supports Desktop-owned direct extensions;
+old package-manager registrations are not automatically migrated. Windows
+replacement retains its previous checkout and checks the ownership marker,
+HEAD and dirty files before publishing. Unix retains the existing pinned
+Gentle Shell package-manager installer, which is not a transactional rollback
+implementation. The target is re-inspected before installation and after
+a successful installer exit when discovery is enabled. An exit code alone
+does not establish that the requested revision was installed. Existing
+agent processes are not restarted; new agents must load the new code.
+No background upgrades are performed.
+
+Validation pending: Rust formatting, clippy and tests; Windows local and
+SSH installation/upgrade, Unix local and SSH package-manager update, missing
+locator with installed package, no active sessions, old locator, dirty
+checkout, unsupported legacy layout, changed config during review, failed
+fetch and confirmation cancellation. Test the four-reader limit and verify
+other machines' active chats are not disconnected by diagnostics or updates.
