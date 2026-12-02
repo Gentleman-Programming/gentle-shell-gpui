@@ -29,11 +29,11 @@ fn source_from_origin(origin: &str, revision: &str) -> Option<String> {
     // GitHub origins for this package can be converted to a pinned source.
     let (prefix, repo) = if let Some(repo) = origin.strip_prefix("https://github.com/") {
         ("git:github.com/", repo)
-    } else if let Some(repo) = origin.strip_prefix("git@github.com:")
-        .or_else(|| origin.strip_prefix("ssh://git@github.com/")) {
-        ("git:git@github.com:", repo)
     } else {
-        return None;
+        let repo = origin
+            .strip_prefix("git@github.com:")
+            .or_else(|| origin.strip_prefix("ssh://git@github.com/"))?;
+        ("git:git@github.com:", repo)
     };
     let repo = repo.strip_suffix(".git").unwrap_or(repo);
     let source = format!("{prefix}{repo}@{revision}");
