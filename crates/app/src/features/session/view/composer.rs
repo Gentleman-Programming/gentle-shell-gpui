@@ -86,7 +86,7 @@ pub(crate) fn shared_composer_prompt(attachments: Option<Div>, text: Div, focuse
 /// Edge-to-edge Prompt status line. Missing capabilities do not leave
 /// empty segments or imply local attachment/model actions.
 pub(crate) fn shared_prompt_strip(
-    controls: Div, attach: Option<AnyElement>, ring: Option<Div>,
+    controls: Div, attach: Option<AnyElement>, ring: Option<Stateful<Div>>,
     usage: Option<Div>, action: Div,
 ) -> Div {
     let segment = |d: Div| d.h_full().flex().items_center().flex_none()
