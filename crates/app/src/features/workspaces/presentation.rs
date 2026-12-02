@@ -54,7 +54,7 @@ impl LayoutTool {
             Self::Tower => "Gentle Tower",
             Self::Profiles => "Profiles",
             Self::Sessions => "Sessions",
-            Self::ExternalWorkspaces => "External workspaces",
+            Self::ExternalWorkspaces => "Machines",
             Self::Providers => "Providers",
             Self::Configuration => "Configuration",
         }
