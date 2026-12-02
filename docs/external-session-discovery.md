@@ -864,3 +864,17 @@ no separate per-client grant. No prompt or Stop is dispatched just by opening
 a chat. Host busy/turn guards, request deduplication, local permissions and
 uncertain-outcome handling remain in force. Verification requires Desktop
 build/tests and updated real-host smoke tests.
+
+
+### Stage 10 checkpoint — 2026-12-02
+
+The project operator reports the current implementation working on their
+Windows PC and explicitly chooses to proceed without the separate stage 10D
+multiplatform validation pass. Stage 10E is accepted for continued development
+within its documented implementation scope. Stage 10D is deferred, not
+passed; no additional test execution, Linux/macOS certification, or full
+visual parity is claimed. Existing limitations remain tracked for hardening
+before release. Next development stage: 11A, remote model and reasoning effort
+selection, through the bridge and existing shared composer controls. Keep
+normal regression tests for new changes and the original runtime as the
+authority for capabilities and selected values.
