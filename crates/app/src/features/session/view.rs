@@ -2335,21 +2335,7 @@ impl SessionView {
             }
             _ => false,
         };
-        h_flex()
-            .w_full()
-            .justify_center()
-            .child(
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .max_w(rems(760. / 16.))
-                    .map(|d| if narrow { d.px_3() } else { d.px_6() })
-                    // The column's top padding before each row.
-                    .when(!tight, |d| d.pt(rems(24. / 16.)))
-                    .when(card_gap, |d| d.pt(rems(8. / 16.)))
-                    .child(content),
-            )
-            .into_any_element()
+        shared_chat_row(content, narrow, tight, card_gap).into_any_element()
     }
 }
 
@@ -3764,11 +3750,36 @@ pub(crate) fn render_remote_chat_item(key: SharedString, item: &Item) -> Div {
     }
 }
 
-/// Shared width and centering; external history retains its bounded pages
-/// until the native virtual list is extracted.
-pub(crate) fn remote_chat_row(content: Div) -> Div {
+/// The native transcript's virtual list, with its tail-following and
+/// incremental remeasurement, without native backend-derived rail/actions.
+pub(crate) struct RemoteChatList(TranscriptList);
+
+impl RemoteChatList {
+    pub(crate) fn new() -> Self { Self(TranscriptList::new()) }
+
+    pub(crate) fn sync(&mut self, count: usize, dirty_from: Option<usize>, reset: bool, rem_size: Pixels) {
+        self.0.follow_rem_size(rem_size);
+        let dirty = dirty_from.map(|from| gentle_core::transcript::Dirty { from, reset });
+        self.0.sync(count, Vec::new(), HeaderKey { hero: false, backend: 0 }, dirty);
+    }
+
+    pub(crate) fn state(&self) -> ListState { self.0.state() }
+    pub(crate) fn scroll_to_end(&self) { self.0.scroll_to_end(); }
+    pub(crate) fn at_bottom(&self) -> bool { self.0.at_bottom() }
+}
+
+/// Same centering, text column width and padding as the local transcript.
+fn shared_chat_row(content: impl IntoElement, narrow: bool, tight: bool, card_gap: bool) -> Div {
     h_flex().w_full().justify_center().child(
-        v_flex().w_full().min_w_0().max_w(rems(760. / 16.)).px_6().py_2().child(content))
+        v_flex().w_full().min_w_0().max_w(rems(760. / 16.))
+            .map(|d| if narrow { d.px_3() } else { d.px_6() })
+            .when(!tight, |d| d.pt(rems(24. / 16.)))
+            .when(card_gap, |d| d.pt(rems(8. / 16.)))
+            .child(content))
+}
+
+pub(crate) fn remote_chat_row(content: Div) -> Div {
+    shared_chat_row(content, true, false, false)
 }
 
 /// The petal-and-shimmer "agent is on it" row, its clock counting up once
