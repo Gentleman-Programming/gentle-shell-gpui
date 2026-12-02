@@ -167,6 +167,31 @@ fn native_items(row: &Row) -> Vec<Item> {
     }
 }
 
+/// Native estimates for one transport row, with a user-only mark.
+pub(super) fn navigation_row(row: &Row) -> (f32, Option<SharedString>) {
+    let items = native_items(row);
+    let weight = items.iter().map(gentle_core::scroll::item_weight).sum::<f32>();
+    let mark = items.iter().find_map(|item| match item {
+        Item::User { text, .. } if !text.trim().is_empty() => Some(SharedString::from(text.clone())),
+        _ => None,
+    });
+    (weight, mark)
+}
+
+/// Search only displayable content, not hidden image payloads or raw JSON.
+pub(super) fn matches_query(row: &Row, query: &str) -> bool {
+    let contains = |text: &str| text.to_lowercase().contains(query);
+    native_items(row).iter().any(|item| match item {
+        Item::User { text, .. } | Item::Notice { text, .. } => contains(text),
+        Item::Assistant { blocks, error, .. } => blocks.iter().any(|block| match block {
+            NativeBlock::Text(text) | NativeBlock::Thinking(text) => contains(text),
+            _ => false,
+        }) || error.as_ref().is_some_and(|e| contains(e)),
+        Item::Tool { name, output, args, .. } => contains(name) || contains(output) || contains(&args.to_string()),
+        _ => false,
+    })
+}
+
 pub(super) fn render_row(row: &Row, live: bool, narrow: bool, toggled: &HashSet<String>, on_toggle: &ChatFoldAction, cx: &App) -> Div {
     let (kind, id) = match row {
         Row::Message { id, .. } => ("message", id),
