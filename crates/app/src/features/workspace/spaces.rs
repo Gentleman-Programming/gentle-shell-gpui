@@ -127,6 +127,7 @@ impl Workspace {
         self.current = index;
         if changed && (was_external || self.external_space().is_some()) {
             // Dock state from another machine must not be reused.
+            self.sidebar_remote_changes = None;
             self.sidebar_history = None;
             self.sidebar_memory = None;
             self.sidebar_agents = None;
@@ -152,6 +153,9 @@ impl Workspace {
                 cx.emit(WorkspaceEvent::RootChanged(root));
             } else {
                 cx.emit(WorkspaceEvent::FilesVisibilityChanged(false));
+                if self.sidebar_visible {
+                    let _ = self.ensure_remote_changes(window, cx);
+                }
             }
         }
         self.schedule_save(cx);
