@@ -36,8 +36,9 @@ pub fn open_workspace_session(workspace: &WorkspaceKey, instance: &str, cx: &mut
     let automatic = if workspace.source == "local" { catalog.config.automatic_local } else {
         catalog.config.remotes.iter().any(|remote| remote.id == workspace.source && remote.cli.is_empty())
     };
-    if automatic { super::chat_stream::open(key, cx); }
-    else { super::attachment::attach(key, cx); }
+    // Automatic sources are opened through the native workspace action.
+    // This legacy fallback never creates an unowned transcript reader.
+    if !automatic { super::attachment::attach(key, cx); }
 }
 
 pub(super) fn groups(snapshot: &Snapshot) -> BTreeMap<&str, Vec<&Session>> {

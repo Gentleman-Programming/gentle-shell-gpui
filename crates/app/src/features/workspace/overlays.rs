@@ -364,7 +364,7 @@ impl Workspace {
             self.close_overlay(window, cx);
             return;
         }
-        let dir = self.active_cwd(cx);
+        let dir = if self.external_space().is_some() { crate::cli::default_cwd() } else { self.active_cwd(cx) };
         let recent = self.recent_folders();
         let view = cx.new(|cx| ExplorerView::new(dir, recent, window, cx));
         let subscription = cx.subscribe_in(
@@ -380,7 +380,12 @@ impl Workspace {
                         this.show_folder(folder.clone(), window, cx);
                         this.open_tab(PaneKind::Terminal, folder.clone(), None, None, window, cx);
                     }
-                    ExplorerEvent::OpenFile(path) => this.open_file(path.clone(), window, cx),
+                    ExplorerEvent::OpenFile(path) => {
+                        if this.external_space().is_some() && let Some(parent) = path.parent() {
+                            this.show_folder(parent.to_path_buf(), window, cx);
+                        }
+                        this.open_file(path.clone(), window, cx);
+                    },
                     ExplorerEvent::Close => {}
                 }
             },

@@ -33,6 +33,9 @@ impl Workspace {
             }
             Command::SetRoot { name, root } => {
                 let index = self.workspace_index(&name)?;
+                if self.spaces[index].external.is_some() {
+                    return Err("External workspaces have no local filesystem root".into());
+                }
                 let root = command_root(root)?;
                 if index == self.current {
                     self.set_root(root.clone(), cx);
@@ -70,6 +73,7 @@ impl Workspace {
         self.spaces
             .iter()
             .enumerate()
+            .filter(|(_, space)| space.external.is_none())
             .map(|(index, space)| WorkspaceInfo {
                 name: space.name.clone(),
                 root: space.root.clone(),
@@ -82,7 +86,7 @@ impl Workspace {
     fn workspace_index(&self, name: &str) -> Result<usize, String> {
         self.spaces
             .iter()
-            .position(|space| space.name.eq_ignore_ascii_case(name))
+            .position(|space| space.external.is_none() && space.name.eq_ignore_ascii_case(name))
             .ok_or_else(|| format!("Workspace '{name}' not found"))
     }
 

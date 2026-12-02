@@ -780,6 +780,7 @@ impl Workspace {
     fn tabs_in_folder(&self, folder: &Path, cx: &App) -> Vec<(usize, usize, SharedString)> {
         let mut found = Vec::new();
         for (space, entry) in self.spaces.iter().enumerate() {
+            if entry.external.is_some() { continue; }
             for tab in &entry.tabs {
                 let title = match tab.state.unbuilt() {
                     Some(saved) => saved
@@ -1155,6 +1156,18 @@ pub(super) mod tests {
         space.tabs.remove(0);
         after_removal(&mut space, 0);
         assert_eq!(space.active, 1);
+    }
+
+    #[test]
+    fn external_tabs_cannot_be_transferred_into_local_or_other_machine_spaces() {
+        use crate::features::external_discovery::WorkspaceKey;
+        let mut spaces = vec![space_with("local", &[1]), space_with("remote", &[2]), space_with("other", &[3])];
+        spaces[1].external = Some(WorkspaceKey { source: "remote".into(), cwd: "/same".into() });
+        spaces[2].external = Some(WorkspaceKey { source: "other".into(), cwd: "/same".into() });
+        assert!(transfer_tab(&mut spaces, 1, 0, 2).is_none());
+        assert!(transfer_tab(&mut spaces, 0, 1, 1).is_none());
+        assert!(transfer_tab(&mut spaces, 1, 2, 2).is_none());
+        assert_eq!(spaces.iter().map(|s| s.tabs[0].id).collect::<Vec<_>>(), [1, 2, 3]);
     }
 
     fn space_with(name: &str, ids: &[usize]) -> Space {

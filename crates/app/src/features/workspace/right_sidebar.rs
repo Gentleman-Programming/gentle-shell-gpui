@@ -210,6 +210,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.external_space().is_some() { return; }
         self.ensure_sidebar_history(cwd, window, cx);
         self.files_sidebar_motion.requested_at = Some(std::time::Instant::now());
         self.sidebar_history_active = true;
@@ -275,6 +276,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.external_space().is_some() && tool != LayoutTool::ExternalWorkspaces {
+            window.push_notification(Notification::info("Local project tools are not available in an external workspace."), cx);
+            return;
+        }
         // History is a section of Git in Expanded, including when the dock
         // is closed and reopened with the Git shortcut.
         if tool == LayoutTool::Git

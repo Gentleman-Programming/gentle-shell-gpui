@@ -269,6 +269,10 @@ impl Workspace {
     /// [`Self::choose_root`]'s pick: the sidebar and the focused agent follow
     /// `root`, after a confirmation when the agent would lose a conversation.
     fn move_root(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.external_space().is_some() {
+            self.show_folder(root, window, cx);
+            return;
+        }
         let focused = self.focused_pane();
         // A canvas's agent floats in it instead of being the pane's.
         let canvas = focused.and_then(|id| self.canvas_view(id).map(|view| (id, view)));
@@ -484,6 +488,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.external_space().is_some() { return; }
         let root = self.root();
         let title = format!("Switch to \u{201c}{branch}\u{201d}?");
         let description = format!(

@@ -137,6 +137,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn descriptor_requires_matching_workspace_runtime_and_automatic_source() {
+        use super::super::{Config, Session, Snapshot, State};
+        let row: Session = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "protocolVersion": 1, "instanceId": "id",
+            "pid": 42, "sessionId": "history", "cwd": "/project",
+            "model": "provider/model", "status": "idle", "processState": "running"
+        })).unwrap();
+        let mut catalog = ExternalDiscovery {
+            config: Config { enabled: true, automatic_local: true, ..Config::default() },
+            ..ExternalDiscovery::default()
+        };
+        catalog.sources.insert("local".into(), Snapshot {
+            label: "Local machine".into(), state: State::Ready, sessions: vec![row]
+        });
+        let mut request = ExternalAgentRequest {
+            workspace: WorkspaceKey { source: "local".into(), cwd: "/project".into() },
+            instance: "id".into(),
+        };
+        assert!(catalog.can_open_agent(&request));
+        assert_eq!(catalog.describe_agent(&request).unwrap().title, "provider/model");
+        request.workspace.cwd = "/other".into();
+        assert!(!catalog.can_open_agent(&request));
+        request.workspace.cwd = "/project".into();
+        catalog.sources.get_mut("local").unwrap().state = State::Unavailable("offline".into());
+        assert!(!catalog.can_open_agent(&request));
+        catalog.sources.get_mut("local").unwrap().state = State::Ready;
+        catalog.config.automatic_local = false;
+        assert!(!catalog.can_open_agent(&request));
+    }
+
+    #[test]
     fn instance_identity_is_scoped_to_machine_not_folder_or_model() {
         let request = |source: &str, cwd: &str| ExternalAgentRequest {
             workspace: WorkspaceKey { source: source.into(), cwd: cwd.into() },
