@@ -11,6 +11,7 @@ use gpui_kit::*;
 
 use super::{ExternalDiscovery, WorkspaceKey, attachment::Key, advanced::{self, Action}, chat_stream, prompt, transcript_view};
 use crate::shared::{overlay::{LiveLayer, LiveSlots}, ui};
+use crate::features::workspaces::LayoutTool;
 use crate::features::session::{ChatFoldAction, ComposerLayout, RemoteChatList, chat_is_narrow, chat_is_tiny, external_composer_controls, external_effort_button, external_model_button, external_stat_chip, input_style, shared_action_ring, shared_attach_button, shared_composer_dock, shared_composer_layout, shared_composer_shell, shared_jump_down, shared_run_line, shared_style_action};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,9 +143,62 @@ pub struct ExternalAgentView {
     dialog_input: Entity<InputState>,
     _dialog_input_subscription: Subscription,
     dialog_responding: bool,
+    project_section: LayoutTool,
+    project_dock: Option<Entity<RemoteProjectDock>>,
+    project_query: Entity<InputState>,
+    _project_query_subscription: Subscription,
+}
+
+pub(crate) struct OpenRemoteProject(pub LayoutTool);
+impl EventEmitter<OpenRemoteProject> for ExternalAgentView {}
+
+/// The right workspace dock is a second view over the selected remote agent's
+/// project state. It does not own a local filesystem root or a second reader.
+struct RemoteProjectDock {
+    agent: WeakEntity<ExternalAgentView>,
+    _subscription: Subscription,
+}
+
+impl RemoteProjectDock {
+    fn new(agent: Entity<ExternalAgentView>, cx: &mut Context<Self>) -> Self {
+        let subscription = cx.observe(&agent, |_, _, cx| cx.notify());
+        Self { agent: agent.downgrade(), _subscription: subscription }
+    }
+}
+
+impl Render for RemoteProjectDock {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let panel = self.agent.update(cx, |agent, cx| agent.project_panel(cx)).ok();
+        div().size_full().min_w_0().min_h_0().children(panel)
+    }
 }
 
 impl ExternalAgentView {
+    pub(crate) fn init_project_dock(&mut self, cx: &mut Context<Self>) {
+        if self.project_dock.is_none() {
+            let agent = cx.entity();
+            self.project_dock = Some(cx.new(|cx| RemoteProjectDock::new(agent, cx)));
+        }
+    }
+
+    pub(crate) fn project_dock(&self) -> Option<AnyView> {
+        self.project_dock.clone().map(Into::into)
+    }
+
+    pub(crate) fn project_section(&self) -> LayoutTool { self.project_section }
+
+    pub(crate) fn select_project_tool(&mut self, tool: LayoutTool, window: &mut Window, cx: &mut Context<Self>) {
+        self.project_section = tool;
+        match tool {
+            LayoutTool::Files if self.project_directory.is_none() => self.run_advanced(Action::Files, Some(String::new()), window, cx),
+            LayoutTool::Git => self.run_advanced(Action::GitStatus, None, window, cx),
+            LayoutTool::History => self.run_advanced(Action::GitLog, None, window, cx),
+            _ => {}
+        }
+        self.refresh_advanced(false, cx);
+        cx.notify();
+    }
+
     pub fn new(descriptor: ExternalAgentDescriptor, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let composer = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 10)
             .submit_on_enter(true).placeholder("Message the agent"));
@@ -167,6 +221,8 @@ impl ExternalAgentView {
         let project_editor_subscription = cx.subscribe_in(&project_editor, window, |_, _, _: &InputEvent, _, cx| cx.notify());
         let dialog_input = cx.new(|cx| InputState::new(window, cx).placeholder("Response"));
         let dialog_input_subscription = cx.subscribe_in(&dialog_input, window, |_, _, _: &InputEvent, _, cx| cx.notify());
+        let project_query = cx.new(|cx| InputState::new(window, cx).placeholder("Filter files"));
+        let project_query_subscription = cx.subscribe_in(&project_query, window, |_, _, _: &InputEvent, _, cx| cx.notify());
         let live_slots = LiveSlots::default();
         let live_layer = cx.new(|_| LiveLayer::new(live_slots.clone()));
         Self {
@@ -215,6 +271,10 @@ impl ExternalAgentView {
             dialog_input,
             _dialog_input_subscription: dialog_input_subscription,
             dialog_responding: false,
+            project_section: LayoutTool::Files,
+            project_dock: None,
+            project_query,
+            _project_query_subscription: project_query_subscription,
         }
     }
 
@@ -303,7 +363,16 @@ impl ExternalAgentView {
                 }
                 Ok((action, value)) if self.advanced_allowed(action, cx) => {
                     self.slash_inflight = Some(text);
-                    self.advanced_panel = matches!(action, Action::Files | Action::GitStatus | Action::GitLog | Action::GitDiff);
+                    let project_tool = match action {
+                        Action::Files => Some(LayoutTool::Files),
+                        Action::GitLog => Some(LayoutTool::History),
+                        Action::GitStatus | Action::GitDiff => Some(LayoutTool::Git),
+                        _ => None,
+                    };
+                    if let Some(tool) = project_tool {
+                        self.project_section = tool;
+                        cx.emit(OpenRemoteProject(tool));
+                    }
                     self.run_advanced(action, value, window, cx);
                 }
                 Ok(_) => self.advanced_notice = Some("Command unavailable for this agent right now".into()),
@@ -697,11 +766,8 @@ impl ExternalAgentView {
         let rename = can(Action::Rename);
         let compact = can(Action::Compact);
         let launch = can(Action::Launch);
-        let files = can(Action::Files);
-        let git = can(Action::GitStatus);
         let command_summary = self.advanced.as_ref().map(|s| format!("Host commands: {}", s.commands.join(", "))).unwrap_or_else(|| "Advanced bridge unavailable · update the extension in Machines".into());
-        let dir = self.project_directory.as_ref();
-        let mut panel = v_flex().id("remote-actions-panel").max_h(rems(300. / 16.)).overflow_y_scroll().gap_2().px_3().py_2().border_t_1().border_color(ui::border())
+        let panel = v_flex().id("remote-actions-panel").max_h(rems(300. / 16.)).overflow_y_scroll().gap_2().px_3().py_2().border_t_1().border_color(ui::border())
             .child(h_flex().items_center().gap_2()
                 .child(div().flex_1().text_sm().font_weight(FontWeight::MEDIUM).child("Remote actions"))
                 .child(Button::new("advanced-refresh").ghost().xsmall().label("Refresh capabilities")
@@ -731,26 +797,81 @@ impl ExternalAgentView {
                         if this.confirm_launch { this.run_advanced(Action::Launch, None, window, cx); }
                         else { this.confirm_launch = true; cx.notify(); }
                     })))
-                .child(Button::new("remote-files").ghost().small().label("Files").disabled(!files)
-                    .on_click(cx.listener(|this, _, window, cx| this.run_advanced(Action::Files, Some(String::new()), window, cx))))
+                .child(Button::new("remote-open-files").ghost().small().label("Files")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.select_project_tool(LayoutTool::Files, window, cx);
+                        cx.emit(OpenRemoteProject(LayoutTool::Files));
+                    })))
+                .child(Button::new("remote-open-git").ghost().small().label("Git")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.select_project_tool(LayoutTool::Git, window, cx);
+                        cx.emit(OpenRemoteProject(LayoutTool::Git));
+                    }))))
+            .child(div().text_xs().text_color(ui::muted()).child("Compatible remote dialogs appear in the chat. Other host prompts require the original terminal."))
+            .child(div().text_xs().text_color(ui::faint()).truncate().child(command_summary));
+        div().child(panel)
+    }
+
+    fn project_panel(&self, cx: &Context<Self>) -> Div {
+        let files = self.advanced_allowed(Action::Files, cx);
+        let git = self.advanced_allowed(Action::GitStatus, cx);
+        let tool = self.project_section;
+        let show_files = tool == LayoutTool::Files;
+        let dir = self.project_directory.as_ref();
+        let title = self.descriptor.request.workspace.cwd.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or("Project").to_owned();
+        let mut panel = v_flex().id("remote-project-dock").size_full().min_h_0().min_w_0().gap_2()
+            .child(h_flex().h(rems(40. / 16.)).px_3().gap_1()
+                .child(Icon::new(IconName::Folder).small().text_color(ui::muted()))
+                .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(Button::new("remote-dock-refresh").ghost().xsmall().icon(Icon::new(IconName::RefreshCw))
+                    .tooltip("Refresh remote project")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.project_section == LayoutTool::Files {
+                            let path = this.project_directory.as_ref().map(|dir| dir.path.clone()).unwrap_or_default();
+                            this.run_advanced(Action::Files, Some(path), window, cx);
+                        } else if this.project_section == LayoutTool::History {
+                            this.run_advanced(Action::GitLog, None, window, cx);
+                        } else { this.run_advanced(Action::GitStatus, None, window, cx); }
+                        this.refresh_advanced(true, cx);
+                    }))))
+            .child(h_flex().px_2().gap_1().children([
+                (LayoutTool::Files, IconName::Folder, "Files"),
+                (LayoutTool::Git, IconName::GitBranch, "Changes"),
+                (LayoutTool::History, IconName::History, "History"),
+            ].into_iter().map(|(section, icon, label)| ui::sidebar_section_tab(icon, label, 0, tool == section)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_project_tool(section, window, cx);
+                    cx.emit(OpenRemoteProject(section));
+                })))))
+            .when(show_files, |d| d.child(h_flex().px_2().gap_1()
+                .child(div().flex_1().min_w_0().child(Input::new(&self.project_query).small()))
+                .child(Button::new("remote-new-file").ghost().xsmall().icon(Icon::new(IconName::FilePlus)).disabled(true).tooltip("New file unavailable"))
+                .child(Button::new("remote-new-folder").ghost().xsmall().icon(Icon::new(IconName::FolderPlus)).disabled(true).tooltip("New folder unavailable"))))
+            .when(!show_files, |d| d.child(h_flex().px_2().gap_1().flex_wrap()
                 .children([(Action::GitStatus, "Status"), (Action::GitLog, "History"), (Action::GitDiff, "Diff")].into_iter().map(|(action,label)| {
                     Button::new(SharedString::from(format!("remote-git-{label}"))).ghost().small().label(label).disabled(!git)
                         .on_click(cx.listener(move |this, _, window, cx| this.run_advanced(action, None, window, cx)))
-                })))
-            .child(div().text_xs().text_color(ui::muted()).child("Tool approvals and interactive extension modals remain in the original terminal."))
-            .child(div().text_xs().text_color(ui::faint()).truncate().child(command_summary));
-        if let Some(dir) = dir {
+                }))
+                .child(Button::new("remote-commit").ghost().small().label("Commit").disabled(true))
+                .child(Button::new("remote-branches").ghost().small().label("Branches").disabled(true))))
+            .when(self.advanced.is_none(), |d| d.child(div().px_3().text_xs().text_color(ui::muted()).child("Connect and update the bridge to load remote project data.")));
+        if show_files && let Some(dir) = dir {
             let parent = dir.path.rsplit_once('/').map_or("", |(p, _)| p).to_owned();
             let mut entries = v_flex().id("remote-file-list").max_h(rems(180. / 16.)).overflow_y_scroll().gap_1()
                 .child(div().text_xs().text_color(ui::muted()).child(format!("/{}", dir.path)))
                 .when(!dir.path.is_empty(), |d| d.child(Button::new("remote-parent").ghost().small().label("..").disabled(!files)
                     .on_click(cx.listener(move |this, _, window, cx| this.run_advanced(Action::Files, Some(parent.clone()), window, cx)))));
+            let query = self.project_query.read(cx).value().to_string().to_lowercase();
             for item in &dir.entries {
+                if !item.name.to_lowercase().contains(&query) { continue; }
                 let path = if dir.path.is_empty() { item.name.clone() } else { format!("{}/{}", dir.path, item.name) };
                 let action = if item.directory { Action::Files } else { Action::ReadFile };
-                entries = entries.child(Button::new(SharedString::from(format!("remote-file-{path}"))).ghost().small()
-                    .label(item.name.clone()).icon(Icon::new(if item.directory { IconName::Folder } else { IconName::FileText }))
-                    .disabled(!files).on_click(cx.listener(move |this, _, window, cx| this.run_advanced(action, Some(path.clone()), window, cx))));
+                let (icon, tint) = if item.directory { (IconName::Folder, ui::muted()) } else { crate::features::files::file_icon(&item.name) };
+                let selected = self.project_file.as_ref().is_some_and(|file| file.path == path);
+                entries = entries.child(crate::features::files::project_row_shell(SharedString::from(format!("remote-file-{path}")), 0, selected)
+                    .child(Icon::new(icon).small().text_color(tint))
+                    .child(div().flex_1().min_w_0().truncate().text_xs().text_color(if files { ui::fg() } else { ui::faint() }).child(item.name.clone()))
+                    .when(files, |d| d.cursor_pointer().on_click(cx.listener(move |this, _, window, cx| this.run_advanced(action, Some(path.clone()), window, cx)))));
             }
             panel = panel.child(entries).when(dir.truncated, |d| d.child(div().text_xs().text_color(ui::muted()).child("Directory listing truncated.")));
         }
@@ -789,11 +910,11 @@ impl ExternalAgentView {
                     .child(Button::new("remote-unstage-file").small().ghost().label("Unstage file").disabled(!git_write)
                         .on_click(cx.listener(move |this, _, window, cx| this.run_advanced(Action::GitUnstage, Some(unstage_path.clone()), window, cx))))));
         }
-        if let Some(text) = &self.project_text {
+        if !show_files && let Some(text) = &self.project_text {
             panel = panel.child(div().id("remote-project-output").max_h(rems(220. / 16.)).overflow_y_scroll()
                 .font_family(ui::mono()).text_xs().whitespace_normal().bg(ui::well()).rounded_md().p_2().child(text.clone()));
         }
-        div().child(panel)
+        div().size_full().min_h_0().child(panel.overflow_y_scroll())
     }
 
     fn jump_search(&mut self, forward: bool, cx: &mut Context<Self>) {
