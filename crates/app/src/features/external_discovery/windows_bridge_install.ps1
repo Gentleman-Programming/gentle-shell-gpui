@@ -55,7 +55,8 @@ if (!$url.StartsWith('git@')) { $url='https://'+$url }
 function Invoke-BridgeGit { & $git -C $stage @args; if ($LASTEXITCODE -ne 0) { throw 'Git failed' } }
 New-Item -ItemType Directory -Path $stage | Out-Null
 Invoke-BridgeGit init --template=
-Invoke-BridgeGit fetch --depth=1 $url $sha
+Invoke-BridgeGit remote add origin $url
+Invoke-BridgeGit fetch --depth=1 origin $sha
 Invoke-BridgeGit -c core.hooksPath=NUL checkout --detach FETCH_HEAD
 if ((Invoke-BridgeGit rev-parse HEAD) -ne $sha) { exit 24 }
 $p=Get-Content -LiteralPath (Join-Path $stage 'package.json') -Raw | ConvertFrom-Json
