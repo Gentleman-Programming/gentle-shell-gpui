@@ -1659,6 +1659,7 @@ fn parse_commit_message(reply: &str) -> Option<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    use crate::features::git::RepositoryTarget;
     use super::{
         ChangeGroup, ChangesView, Line, Repo, parse_commit_message, read_group_by_folder,
         write_group_by_folder,
