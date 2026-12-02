@@ -528,3 +528,40 @@ Use the current heads of feat/09b-09d-external-chat (GPUI) and feat/09d-external
 - For password SSH, reconnect explicitly after discovery failure and reopen the reader. For key authentication, verify at most two recovery attempts and manual reconnect thereafter.
 - Test independent local/remote workspaces, both tab layouts, closing a busy external tab, application restart, original agent termination, and session switch to a new runtime UUID. Never silently attach to the replacement.
 - Repeat on Windows desktop, Linux desktop/host, Windows SSH host and macOS where available. Record actual results; mark unavailable platforms untested.
+
+
+## Stage 10A — machine installer review and compatible bridge revision
+
+The cumulative Desktop development branch is `fix/windows-bridge-install`,
+based on stages 9A–9F. No upstream merge is implied. The final stage 9
+validation gate above remains open until real-host checks pass.
+
+The default bridge source is pinned to
+`f67fd1490cbe633a5704052b2e0112a76430ed67`, which includes the stage 9E
+abort and 9F live-watch commands. Windows source deployments use Node's
+TypeScript CLI fallback when no compiled distribution exists. The Git
+checkout retains its approved origin for subsequent source suggestions.
+
+Every install entry point (machine row, action menu, Sessions missing-bridge
+action, and advanced settings) now opens an inline review before starting
+the installer. The review freezes the saved machine ID and exact Git source.
+Cancel performs no installation. Confirm uses the displayed source, not an
+edited input or newly suggested revision. A changed saved configuration or
+target invalidates confirmation. Installation remains single-flight across
+views. The result identifies the selected host and does not claim that an
+agent has started or registered the extension.
+
+Validation:
+- Run the stage 9 automated gate and Windows installation regression checks.
+- Review and cancel each entry point; verify no Git, SSH or npm installation
+  starts. Review a custom pinned source and confirm only the displayed target
+  and revision. Change target or saved configuration before confirming.
+- Install on a disposable local Windows machine and a Windows SSH host,
+  restart a new agent, verify discovery, live watch, prompt and Stop.
+- Repeat on Linux/macOS with their existing package-manager path.
+- Check the advanced source suggestion after a successful Windows install.
+- Verify the success and failure messages identify the selected host.
+
+Remaining stage 10 work: independent bridge installation/version diagnostics,
+explicit upgrade state and cross-platform end-to-end validation. Stage 11
+covers advanced Gentle Shell actions, permissions and modal compatibility.
