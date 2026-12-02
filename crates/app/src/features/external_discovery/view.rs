@@ -617,7 +617,7 @@ impl ExternalSessionsView {
             _ => None,
         });
         let needs_bridge = enabled && matches!(bridge_status.as_ref(), Some(super::diagnostics::BridgeStatus::NotFound));
-        let update_available = enabled && bridge_status.as_ref().is_some_and(super::diagnostics::BridgeStatus::different_revision);
+        let update_available = enabled && bridge_status.as_ref().is_some_and(super::diagnostics::BridgeStatus::can_update);
         let bridge_summary = bridge_status.as_ref().map(super::diagnostics::BridgeStatus::summary);
         let checking = matches!(bridge_status, Some(super::diagnostics::BridgeStatus::Checking));
         let weak = cx.entity().downgrade();
