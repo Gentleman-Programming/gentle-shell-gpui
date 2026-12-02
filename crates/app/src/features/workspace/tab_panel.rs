@@ -912,7 +912,7 @@ pub(super) mod tests {
 
     use super::{
         Space, Tab, TabState, after_removal, move_by, pin_tabs, pruned_selection, record_previous,
-        remap_selection_space, reorder_keeping_active, toggle_pin,
+        remap_selection_space, reorder_keeping_active, toggle_pin, transfer_tab,
     };
     use crate::features::workspaces::{SavedPane, SavedTab};
     use crate::shared::pane::{PaneKind, PaneTree};
