@@ -3,14 +3,14 @@
 use std::{cell::Cell, collections::HashSet, rc::Rc};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{ExternalDiscovery, WorkspaceKey, attachment::Key, chat_stream, prompt, transcript_view};
 use crate::shared::ui;
-use crate::features::session::{ChatFoldAction, RemoteChatList, chat_is_narrow, input_style, shared_composer_bar, shared_composer_card, shared_composer_pill, shared_composer_prompt, shared_composer_shell, shared_composer_soft, shared_prompt_strip, shared_style_action};
+use crate::features::session::{ChatFoldAction, RemoteChatList, chat_is_narrow, input_style, shared_composer_bar, shared_composer_card, shared_composer_pill, shared_composer_prompt, shared_composer_shell, shared_composer_soft, shared_prompt_strip, shared_jump_down, shared_style_action};
 use gentle_core::input_style::InputStyle;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,6 +102,12 @@ pub struct ExternalAgentView {
     _subscription: Subscription,
     _composer_subscription: Subscription,
     _style_subscription: Subscription,
+    _search_subscription: Subscription,
+    search: Entity<InputState>,
+    search_open: bool,
+    search_key: String,
+    search_hits: Vec<usize>,
+    search_cursor: usize,
     composer: Entity<TextareaState>,
     sending_enabled: bool,
     composer_focused: bool,
@@ -130,12 +136,20 @@ impl ExternalAgentView {
                 _ => {}
             }
         });
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search conversation…"));
+        let search_subscription = cx.subscribe_in(&search, window, |_, _, _: &InputEvent, _, cx| cx.notify());
         Self {
             descriptor,
             focus: cx.focus_handle(),
             _subscription: cx.observe_global::<ExternalDiscovery>(|_, cx| cx.notify()),
             _composer_subscription: composer_subscription,
             _style_subscription: input_style::follow(cx),
+            _search_subscription: search_subscription,
+            search,
+            search_open: false,
+            search_key: String::new(),
+            search_hits: Vec::new(),
+            search_cursor: 0,
             composer,
             sending_enabled: false,
             composer_focused: false,
@@ -360,6 +374,14 @@ impl ExternalAgentView {
 }
 
 impl ExternalAgentView {
+    fn jump_search(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let count = self.search_hits.len();
+        if count == 0 { return; }
+        self.search_cursor = if forward { (self.search_cursor + 1) % count } else { (self.search_cursor + count - 1) % count };
+        self.list.scroll_to_row(self.search_hits[self.search_cursor]);
+        cx.notify();
+    }
+
     fn render_history_row(&self, ix: usize, window: &Window, cx: &mut Context<Self>) -> Div {
         if ix == 0 { return div().h(rems(4. / 16.)); }
         let key = self.descriptor.request.key();
@@ -431,7 +453,21 @@ impl Render for ExternalAgentView {
         } else {
             live_changed.then_some(0)
         };
+        if let Some(from) = dirty_from {
+            self.list.prepare_navigation(from, transcript.map(|t| t.rows.as_slice()).unwrap_or_default()
+                .get(from..).unwrap_or_default().iter().map(transcript_view::navigation_row));
+        }
         self.list.sync(total, dirty_from, reset, window.rem_size());
+        let query = if self.search_open { self.search.read(cx).value().trim().to_lowercase() } else { String::new() };
+        if self.search_key != query || dirty_from.is_some() {
+            self.search_hits = if query.is_empty() { Vec::new() } else {
+                transcript.map(|t| t.rows.iter().enumerate().filter_map(|(ix, row)|
+                    transcript_view::matches_query(row, &query).then_some(ix)).collect()).unwrap_or_default()
+            };
+            if self.search_key != query { self.search_cursor = 0; }
+            self.search_cursor = self.search_cursor.min(self.search_hits.len().saturating_sub(1));
+            self.search_key = query;
+        }
         self.list_epoch = epoch;
         self.list_seq = seq;
         self.list_live = live;
@@ -467,6 +503,16 @@ impl Render for ExternalAgentView {
         let narrow = chat_is_narrow(self.pane_width.get(), window.rem_size());
         let width = self.pane_width.clone();
         let view = cx.entity_id();
+        let weak = cx.entity().downgrade();
+        let rail = self.list.navigation(move |ix, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                if ix < this.list_rows.len() { this.list.scroll_to_row(ix); cx.notify(); }
+            });
+        });
+        let jump = self.list.show_jump().then(|| shared_jump_down(cx.listener(|this, _, _, cx| {
+            this.list.scroll_to_end();
+            cx.notify();
+        })));
         let mut prompt_strip = None;
         let composer = match style {
             InputStyle::Card => shared_composer_card(
@@ -505,12 +551,22 @@ impl Render for ExternalAgentView {
                     .on_click(cx.listener(|this, _, _, cx| { this.selected = true; this.connect(cx); })))))
             .child(h_flex().flex_shrink_0().gap_2().p_2()
                 .child(div().flex_1().text_xs().text_color(ui::muted()).child(if total == 0 { "No messages yet".into() } else { format!("{total} transcript rows") }))
-                .child(Button::new("external-history-latest").small().ghost().label("Jump to latest")
-                    .on_click(cx.listener(|this, _, _, cx| { this.list.scroll_to_end(); cx.notify(); }))))
-            .child(div().id("external-agent-transcript").flex_1().min_h_0()
+                .child(Button::new("external-history-search").small().ghost().label(if self.search_open { "Close search" } else { "Search" })
+                    .on_click(cx.listener(|this, _, _, cx| { this.search_open = !this.search_open; cx.notify(); }))))
+            .when(self.search_open, |d| d.child(h_flex().gap_2().px_3().pb_2().items_center()
+                .child(div().flex_1().min_w_0().child(Input::new(&self.search).small()))
+                .child(div().text_xs().text_color(ui::muted()).child(if self.search_hits.is_empty() { "0 matches".into() } else { format!("{} / {}", self.search_cursor + 1, self.search_hits.len()) }))
+                .child(Button::new("external-search-prev").small().ghost().icon(Icon::new(IconName::ChevronUp))
+                    .disabled(self.search_hits.is_empty()).on_click(cx.listener(|this, _, _, cx| this.jump_search(false, cx))))
+                .child(Button::new("external-search-next").small().ghost().icon(Icon::new(IconName::ChevronDown))
+                    .disabled(self.search_hits.is_empty()).on_click(cx.listener(|this, _, _, cx| this.jump_search(true, cx))))))
+            .child(div().id("external-agent-transcript").relative().flex_1().min_h_0()
+                .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
                 .child(list(self.list.state(), cx.processor(|this, ix, window, cx| {
                     this.render_history_row(ix, window, cx).into_any_element()
-                })).size_full()))
+                })).size_full())
+                .children(rail)
+                .children(jump))
             .child(v_flex().flex_shrink_0().gap_2().p_3().border_t_1().border_color(ui::border())
                 .child(h_flex().gap_2()
                     .child(div().flex_1().text_xs().text_color(ui::muted()).child("Closing this chat releases its reader. Running agents remain discoverable."))
