@@ -37,38 +37,7 @@ $git=(Get-Command git.exe -CommandType Application).Source
 if (Test-Path -LiteralPath $target) {
     $m=Join-Path $target $marker
     Assert-NoReparse $m
-    if (!(Test-Path -LiteralPath $m -PathType Leaf) -or (Get-Content -LiteralPath $m -Raw).Trim() -notmatch '^[0-9a-fA-F]{40}
-$s=Join-Path $agent 'settings.json'
-Assert-NoReparse $s
-if (Test-Path -LiteralPath $s) {
-    $j=Get-Content -LiteralPath $s -Raw | ConvertFrom-Json
-    if ((ConvertTo-Json -InputObject @($j.packages,$j.extensions) -Depth 20 -Compress) -match 'gentle-session-bridge') { exit 23 }
-}
-$id=[guid]::NewGuid().ToString('N')
-$stage=Join-Path $agent ('.bridge-stage-'+$id)
-$backup=Join-Path $agent ('.bridge-backup-'+$id)
-$at=$source.LastIndexOf('@')
-$url=$source.Substring(4,$at-4)
-$sha=$source.Substring($at+1)
-if (!$url.StartsWith('git@')) { $url='https://'+$url }
-function Invoke-BridgeGit { & $git -C $stage @args; if ($LASTEXITCODE -ne 0) { throw 'Git failed' } }
-New-Item -ItemType Directory -Path $stage | Out-Null
-Invoke-BridgeGit init --template=
-Invoke-BridgeGit remote add origin $url
-Invoke-BridgeGit fetch --depth=1 origin $sha
-Invoke-BridgeGit -c core.hooksPath=NUL checkout --detach FETCH_HEAD
-if ((Invoke-BridgeGit rev-parse HEAD) -ne $sha) { exit 24 }
-$p=Get-Content -LiteralPath (Join-Path $stage 'package.json') -Raw | ConvertFrom-Json
-if ($p.name -ne 'gentle-session-bridge' -or $p.dependencies -or $p.optionalDependencies -or
-    $p.pi.extensions -notcontains './src/index.ts' -or !(Test-Path -LiteralPath (Join-Path $stage 'src/cli.ts') -PathType Leaf) -or
-    !(Test-Path -LiteralPath (Join-Path $stage 'src/index.ts') -PathType Leaf)) { exit 24 }
-Set-Content -LiteralPath (Join-Path $stage $marker) -Value $sha
-if (!(Test-Path -LiteralPath $ext)) { New-Item -ItemType Directory -Path $ext | Out-Null }
-if (Test-Path -LiteralPath $target) { [IO.Directory]::Move($target,$backup) }
-try { [IO.Directory]::Move($stage,$target) }
-catch { if (Test-Path -LiteralPath $backup) { [IO.Directory]::Move($backup,$target) }; throw }
-exit 0
-) { exit 23 }
+    if (!(Test-Path -LiteralPath $m -PathType Leaf) -or (Get-Content -LiteralPath $m -Raw).Trim() -notmatch '^[0-9a-fA-F]{40}$') { exit 23 }
     $head=(& $git -C $target rev-parse HEAD | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or $head -ne (Get-Content -LiteralPath $m -Raw).Trim()) { exit 23 }
     $dirty=@(& $git -C $target -c core.fsmonitor=false status --porcelain --untracked-files=normal)
@@ -83,7 +52,6 @@ if (Test-Path -LiteralPath $s) {
 $id=[guid]::NewGuid().ToString('N')
 $stage=Join-Path $agent ('.bridge-stage-'+$id)
 $backup=Join-Path $agent ('.bridge-backup-'+$id)
-$git=(Get-Command git.exe -CommandType Application).Source
 $at=$source.LastIndexOf('@')
 $url=$source.Substring(4,$at-4)
 $sha=$source.Substring($at+1)
