@@ -9,7 +9,7 @@ struct ShortcutDrag(LayoutTool);
 
 impl Workspace {
     pub(super) fn active_external_agent(&self) -> Option<Entity<crate::features::external_discovery::ExternalAgentView>> {
-        if self.external_space().is_none() { return None; }
+        self.external_space()?;
         self.focused_pane().and_then(|id| self.panes.get(&id))
             .and_then(|pane| pane.item.view.clone().downcast::<crate::features::external_discovery::ExternalAgentView>().ok())
     }
