@@ -24,6 +24,36 @@ impl Workspace {
         }
     }
 
+    pub(super) fn open_remote_diff(&mut self, event: &crate::features::files::RemoteDiff, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.new(|cx| crate::features::files::FileView::remote_diff(event.target.clone(), event.rel.clone(), window, cx));
+        let focus = view.read(cx).focus_handle(cx);
+        let title = view.read(cx).title();
+        let id = self.alloc_id();
+        self.panes.insert(id, Pane {
+            item: PaneItem {
+                kind: PaneKind::File,
+                view: view.into(),
+                focus,
+                title: Rc::new({
+                    let title = title.clone();
+                    move |_| title.clone()
+                }),
+                unsaved: None,
+            },
+            session: None,
+            cwd: PathBuf::new(),
+            path: None,
+            session_file: None,
+            conversation: 0,
+            title,
+            running: false,
+            needs_you: false,
+            _subscriptions: Vec::new(),
+        });
+        self.place_preview(id, window, cx);
+        cx.notify();
+    }
+
     fn external_pane(&self, request: &ExternalAgentRequest, cx: &App) -> Option<PaneId> {
         self.panes.iter().find_map(|(id, pane)| {
             let view = pane.item.view.clone().downcast::<ExternalAgentView>().ok()?;
