@@ -156,6 +156,97 @@ pub(crate) fn shared_action_ring(slots: &crate::shared::overlay::LiveSlots, styl
         })
 }
 
+/// One composer layout for both transports. Owners supply capability-aware
+/// controls; this function is the only place that decides their positions.
+pub(crate) struct ComposerLayout {
+    pub style: InputStyle,
+    pub shell: Div,
+    pub attachments: Option<Div>,
+    pub text: Div,
+    pub attach: Button,
+    pub controls: Div,
+    pub ring: Option<Stateful<Div>>,
+    pub usage: Option<Div>,
+    pub action: Div,
+    pub narrow: bool,
+    pub focused: bool,
+}
+
+pub(crate) fn shared_composer_layout(parts: ComposerLayout) -> (Div, Option<AnyElement>) {
+    let ComposerLayout { style, shell, attachments, text, attach, controls, ring, usage, action, narrow, focused } = parts;
+    let spacer = || div().flex_1().min_w_0();
+    let row = || h_flex().w_full().min_w_0().gap_1p5().items_center();
+        let mut strip = None;
+        let composer = match style {
+            // A floating card, its controls inside.
+            InputStyle::Card => shared_composer_card(
+                shell,
+                attachments,
+                text,
+                row()
+                    .child(attach)
+                    .child(controls)
+                    .child(spacer())
+                    .children(ring)
+                    .children(usage)
+                    .child(action),
+                narrow,
+            ),
+            // Spine: the pane's dock draws the strip and its hairline (see
+            // `Render for SessionView`); here the plain text, then one row:
+            // flat model and effort chips, a divider, attach, and a
+            // keycap send or a Stop · esc button at the end.
+            InputStyle::Bar => shared_composer_bar(attachments, text,
+                row().gap_1()
+                    .child(controls)
+                    .child(div().flex_none().w(px(1.)).h(rems(14. / 16.)).mx_1().bg(ui::border()))
+                    .child(attach).child(spacer()).children(ring).children(usage).child(action),
+            ),
+            // Console: a framed `❯` line in the code font; the model,
+            // spend and keys move to a status strip along the pane's
+            // bottom edge, as a terminal's status line.
+            InputStyle::Prompt => {
+                strip = Some(shared_prompt_strip(controls, Some(attach.into_any_element()), ring, usage, action).into_any_element());
+                shared_composer_prompt(attachments, text, focused)
+            }
+            // One rounded pill: attach, text and send on a line; the
+            // model and spend in a quiet row below.
+            InputStyle::Pill => shared_composer_pill(
+                attachments, text, Some(on_text_line(attach)), action,
+                row().px_2().child(controls).child(spacer()).children(ring).children(usage),
+                focused,
+            ),
+            // Soft (after Devin's): a rounded box, the text on top and a
+            // row of quiet round controls under it, the spend, the model
+            // and a filled send at its end.
+            InputStyle::Soft => shared_composer_soft(attachments, text,
+                row().px_0p5().child(attach).child(spacer()).children(ring).children(usage).child(controls).child(action),
+                focused,
+            ),
+        };
+
+    (composer, strip)
+}
+
+pub(crate) fn shared_composer_dock(style: InputStyle, narrow: bool, content: impl IntoElement) -> Div {
+    h_flex().w_full().justify_center()
+        .map(|d| if narrow { d.px_3() } else { d.px_6() })
+        .when(style == InputStyle::Bar, |d| d.pt_3().border_t_1()
+            .border_color(ui::border()).bg(ui::surface().opacity(0.35)).rounded_b_xl())
+        .pb_2()
+        .child(v_flex().flex_1().min_w_0().max_w(rems(720. / 16.)).gap_1p5().child(content))
+}
+
+/// A disabled control uses the same component as an enabled control, but
+/// never installs a click handler or exposes a native popover.
+pub(crate) fn shared_attach_button(style: InputStyle, enabled: bool) -> Button {
+    Button::new("attach").ghost().xsmall()
+        .text_color(if enabled { ui::muted() } else { ui::faint() })
+        .icon(Icon::new(if style == InputStyle::Soft { IconName::Plus } else { IconName::Paperclip }))
+        .tooltip(if enabled { "Attach files or images (or paste / drop them)" } else { "Attachments unavailable for this agent" })
+        .disabled(!enabled)
+}
+
 impl SessionView {
     /// While the agent works a light runs round the composer's action
     /// button (stop, or send while you steer), just outside it, on the live
@@ -687,18 +778,7 @@ impl SessionView {
         // When the legacy limit chips are on the activity line, the plan
         // chip has nothing to add: one number, never the same percent twice.
         let legacy_chips_shown = !collapse && !self.extension.rate_limits.is_empty();
-        let attach = Button::new("attach")
-            .ghost()
-            .xsmall()
-            .text_color(ui::muted())
-            // Soft opens with a +, as its round controls do.
-            .icon(Icon::new(if style == InputStyle::Soft {
-                IconName::Plus
-            } else {
-                IconName::Paperclip
-            }))
-            .tooltip("Attach files or images (or paste / drop them)")
-            .disabled(!ready)
+        let attach = shared_attach_button(style, ready)
             .on_click(cx.listener(|this, _, window, cx| this.pick_attachments(window, cx)));
         // The model, effort and plan chips every style keeps together.
         let controls = h_flex()
@@ -764,59 +844,13 @@ impl SessionView {
             .flex_shrink_0()
             .child(action_button)
             .children(self.action_ring(style));
-        let spacer = || div().flex_1().min_w_0();
-        let row = || h_flex().w_full().min_w_0().gap_1p5().items_center();
         let attachments = self.render_attachments(cx);
         let text = self.render_text_field(ready, cx);
 
-        let mut strip = None;
-        let composer = match style {
-            // A floating card, its controls inside.
-            InputStyle::Card => shared_composer_card(
-                self.composer_shell(),
-                attachments,
-                text,
-                row()
-                    .child(attach)
-                    .child(controls)
-                    .child(spacer())
-                    .children(ring)
-                    .children(usage)
-                    .child(action),
-                narrow,
-            ),
-            // Spine: the pane's dock draws the strip and its hairline (see
-            // `Render for SessionView`); here the plain text, then one row:
-            // flat model and effort chips, a divider, attach, and a
-            // keycap send or a Stop · esc button at the end.
-            InputStyle::Bar => shared_composer_bar(attachments, text,
-                row().gap_1()
-                    .child(controls)
-                    .child(div().flex_none().w(px(1.)).h(rems(14. / 16.)).mx_1().bg(ui::border()))
-                    .child(attach).child(spacer()).children(ring).children(usage).child(action),
-            ),
-            // Console: a framed `❯` line in the code font; the model,
-            // spend and keys move to a status strip along the pane's
-            // bottom edge, as a terminal's status line.
-            InputStyle::Prompt => {
-                strip = Some(shared_prompt_strip(controls, Some(attach.into_any_element()), ring, usage, action).into_any_element());
-                shared_composer_prompt(attachments, text, self.composer_focused)
-            }
-            // One rounded pill: attach, text and send on a line; the
-            // model and spend in a quiet row below.
-            InputStyle::Pill => shared_composer_pill(
-                attachments, text, Some(on_text_line(attach)), action,
-                row().px_2().child(controls).child(spacer()).children(ring).children(usage),
-                self.composer_focused,
-            ),
-            // Soft (after Devin's): a rounded box, the text on top and a
-            // row of quiet round controls under it, the spend, the model
-            // and a filled send at its end.
-            InputStyle::Soft => shared_composer_soft(attachments, text,
-                row().px_0p5().child(attach).child(spacer()).children(ring).children(usage).child(controls).child(action),
-                self.composer_focused,
-            ),
-        };
+        let (composer, strip) = shared_composer_layout(ComposerLayout {
+            style, shell: self.composer_shell(), attachments, text, attach,
+            controls, ring, usage, action, narrow, focused: self.composer_focused,
+        });
 
         let main = v_flex()
             .w_full()
