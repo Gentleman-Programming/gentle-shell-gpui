@@ -211,6 +211,30 @@ pub fn staged_diff<T: GitCommandTarget + ?Sized>(toplevel: &T, max: usize) -> Re
 mod tests {
     use super::*;
 
+    #[test]
+    fn explicit_remote_target_never_guesses_a_write_after_failed_head_probe() {
+        use std::cell::RefCell;
+        struct Remote(RefCell<Vec<Vec<String>>>);
+        impl GitCommandTarget for Remote {
+            fn read_git(&self, _: &[&str]) -> Option<String> { None }
+            fn run_git(&self, args: &[&str]) -> Result<String, String> {
+                self.0.borrow_mut().push(args.iter().map(|arg| (*arg).to_owned()).collect());
+                Ok(String::new())
+            }
+            fn has_head(&self) -> Result<bool, String> { Err("SSH disconnected".into()) }
+            fn is_remote(&self) -> bool { true }
+        }
+        let target = Remote(RefCell::new(Vec::new()));
+        assert!(unstage(&target, &["a.txt".into()]).is_err());
+        assert!(unstage_all(&target).is_err());
+        assert!(target.0.borrow().is_empty());
+        stage(&target, &["notes[1].txt".into()]).unwrap();
+        push(&target).unwrap();
+        let commands = target.0.into_inner();
+        assert_eq!(commands[0], ["--literal-pathspecs", "add", "-A", "--", "notes[1].txt"]);
+        assert_eq!(commands[1], ["push"]);
+    }
+
     /// A fresh repository under the temp folder, named after `test`: the
     /// clock alone can repeat across tests running at once (macOS keeps
     /// microseconds), and two `git init`s in one folder collide.
