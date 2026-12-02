@@ -29,7 +29,7 @@ pub(super) enum Row {
 }
 
 impl Row {
-    fn key(&self) -> (bool, &str) {
+    pub(super) fn key(&self) -> (bool, &str) {
         match self {
             Self::Message { id, .. } => (false, id),
             Self::Tool { id, .. } => (true, id),
@@ -52,6 +52,7 @@ pub(super) struct Transcript {
     pub status: Status,
     pub turn: Option<u64>,
     pub rows: Vec<Row>,
+    pub row_revisions: Vec<u64>,
     bytes: usize,
 }
 
@@ -60,10 +61,11 @@ impl Transcript {
         if let Some(index) = self.rows.iter().position(|row| row.key() == key) {
             self.bytes -= self.rows[index].bytes();
             self.rows.remove(index);
+            self.row_revisions.remove(index);
         }
     }
 
-    fn upsert(&mut self, row: Row) -> Result<(), String> {
+    fn upsert(&mut self, row: Row, seq: u64) -> Result<(), String> {
         let index = self.rows.iter().position(|existing| existing.key() == row.key());
         let previous = index.map_or(0, |index| self.rows[index].bytes());
         let bytes = self.bytes - previous + row.bytes();
@@ -73,12 +75,15 @@ impl Transcript {
         self.bytes = bytes;
         if let Some(index) = index {
             self.rows[index] = row;
+            self.row_revisions[index] = seq;
         } else if row.key().0 {
             self.rows.push(row);
+            self.row_revisions.push(seq);
         } else {
             // Snapshot order is persisted messages followed by active tools.
             let index = self.rows.iter().position(|row| row.key().0).unwrap_or(self.rows.len());
             self.rows.insert(index, row);
+            self.row_revisions.insert(index, seq);
         }
         Ok(())
     }
@@ -92,11 +97,14 @@ impl Transcript {
                 self.status = status;
                 self.turn = turn;
                 if status == Status::Idle {
+                    let mut index = 0;
+                    let rows = &self.rows;
+                    self.row_revisions.retain(|_| { let keep = !rows[index].key().0; index += 1; keep });
                     self.rows.retain(|row| !row.key().0);
                     self.bytes = self.rows.iter().map(Row::bytes).sum();
                 }
             }
-            Event::Upsert(row) => self.upsert(row)?,
+            Event::Upsert(row) => self.upsert(row, seq)?,
             Event::ToolEnd(id) => self.remove((true, &id)),
             Event::Reset => {}
         }
@@ -192,7 +200,7 @@ impl Decoder {
                     return Err("Invalid external snapshot header".into());
                 }
                 self.pending = Some(Pending {
-                    transcript: Transcript { seq, status, turn: turn.filter(|turn| *turn > 0 && status == Status::Working), rows: Vec::with_capacity(count), bytes: 0 },
+                    transcript: Transcript { seq, status, turn: turn.filter(|turn| *turn > 0 && status == Status::Working), rows: Vec::with_capacity(count), row_revisions: Vec::with_capacity(count), bytes: 0 },
                     count, keys: HashSet::new(),
                 });
                 Ok(Some(Update::Refreshing))
@@ -209,6 +217,7 @@ impl Decoder {
                     return Err("External snapshot exceeds byte limit".into());
                 }
                 pending.transcript.rows.push(row);
+                pending.transcript.row_revisions.push(pending.transcript.seq);
                 Ok(None)
             }
             Frame::SnapshotEnd { seq } => {
@@ -243,6 +252,7 @@ pub(super) enum Phase {
 
 pub(super) struct Entry {
     token: u64,
+    snapshot_revision: u64,
     retries: u8,
     pub phase: Phase,
     pub transcript: Option<Transcript>,
@@ -250,6 +260,10 @@ pub(super) struct Entry {
 }
 
 impl Entry {
+    pub(super) fn presentation_epoch(&self) -> (u64, u64) {
+        (self.token, self.snapshot_revision)
+    }
+
     fn accept(&mut self, update: Update) {
         // A failed reducer closes the worker. Already queued frames must not
         // move this entry back to Live; only a new token can reconnect.
@@ -259,6 +273,7 @@ impl Entry {
         match update {
             Update::Refreshing => self.phase = Phase::Refreshing,
             Update::Snapshot(transcript) => {
+                self.snapshot_revision = self.snapshot_revision.wrapping_add(1);
                 self.transcript = Some(transcript);
                 self.phase = Phase::Live;
             }
@@ -332,7 +347,7 @@ fn open_attempt(key: Key, retries: u8, cx: &mut App) {
         catalog.chat_token = catalog.chat_token.checked_add(1).expect("chat token exhausted");
         let token = catalog.chat_token;
         let transcript = catalog.chats.remove(&key).and_then(|entry| entry.transcript);
-        catalog.chats.insert(key.clone(), Entry { token, retries, phase: Phase::Connecting, transcript, stop });
+        catalog.chats.insert(key.clone(), Entry { token, snapshot_revision: 0, retries, phase: Phase::Connecting, transcript, stop });
         token
     });
     cx.spawn(async move |cx| {
@@ -419,7 +434,7 @@ mod tests {
 
     #[test]
     fn tool_updates_are_transient_and_complete_messages_survive_idle() {
-        let mut transcript = Transcript { seq: 0, status: Status::Working, turn: Some(1), rows: Vec::new(), bytes: 0 };
+        let mut transcript = Transcript { seq: 0, status: Status::Working, turn: Some(1), rows: Vec::new(), row_revisions: Vec::new(), bytes: 0 };
         let message = serde_json::from_value(message("hello", "complete")).unwrap();
         transcript.apply(1, Event::Upsert(message)).unwrap();
         let tool = |phase| Row::Tool {
