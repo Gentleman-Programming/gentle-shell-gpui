@@ -110,7 +110,7 @@ impl Workspace {
                 self.navigation_visible(),
                 self.tabs_sidebar_motion.revision,
             ),
-            Side::Files if self.right_sidebar_view().is_some() => (
+            Side::Files if self.right_sidebar_view(cx).is_some() => (
                 event.bounds.right() - x,
                 self.sidebar_visible,
                 self.files_sidebar_motion.revision,
@@ -190,7 +190,7 @@ impl Render for Workspace {
             tab.state.set_focused(inside);
         }
         let has_files_sidebar = self.sidebar.is_some();
-        let has_right_panel = self.right_sidebar_view().is_some();
+        let has_right_panel = self.right_sidebar_view(cx).is_some();
         let profile = self.layout_profiles.current();
         let vertical_tabs = profile.vertical_tabs();
         let horizontal_tabs = profile.horizontal_tabs();
@@ -250,8 +250,8 @@ impl Render for Workspace {
         let automatic_compact = geometry.compact && !self.sidebar_compact;
         let tabs_resizing = self.sidebar_drag_active(Side::Tabs, cx);
         let files_resizing = self.sidebar_drag_active(Side::Files, cx);
-        let files_sidebar = self.right_sidebar_view().filter(|_| files_width > 0.);
-        let floating_sidebar = self.right_sidebar_view().filter(|_| right_overlay);
+        let files_sidebar = self.right_sidebar_view(cx).filter(|_| files_width > 0.);
+        let floating_sidebar = self.right_sidebar_view(cx).filter(|_| right_overlay);
         self.sync_agents_dock(
             self.sidebar_agents_active && (files_sidebar.is_some() || floating_sidebar.is_some()),
             cx,
