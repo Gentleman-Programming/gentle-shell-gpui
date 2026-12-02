@@ -7,7 +7,17 @@ use smol::{Timer, future, io::AsyncReadExt as _};
 use super::{Source, installation, installer, ssh_auto};
 
 const LIMIT: u64 = 16 * 1024;
-pub(super) const UNIX_SCRIPT: &str = include_str!("bridge_probe.sh");
+const UNIX_SCRIPT: &str = include_str!("bridge_probe.sh");
+
+/// Git can check shell scripts out with CRLF on a Windows desktop. The
+/// remote POSIX shell must never receive a carriage return in its options.
+fn normalize_unix_script(script: &str) -> String {
+    script.replace("\r\n", "\n")
+}
+
+pub(super) fn unix_probe_script() -> String {
+    normalize_unix_script(UNIX_SCRIPT)
+}
 pub(super) const WINDOWS_SCRIPT: &str = include_str!("bridge_probe.ps1");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -167,13 +177,15 @@ async fn local_probe(root: &str, registered: bool) -> BridgeStatus {
             .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
         let mut command = std::process::Command::new(system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
         command.creation_flags(0x08000000);
-        command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &ps_script(root)]);
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let bytes: Vec<u8> = ps_script(root).encode_utf16().flat_map(u16::to_le_bytes).collect();
+        command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", &STANDARD.encode(bytes)]);
         command
     };
     #[cfg(not(windows))]
     let mut native = {
         let mut command = std::process::Command::new("/bin/sh");
-        command.args(["-c", UNIX_SCRIPT, "bridge-probe", root]);
+        command.args(["-c", &unix_probe_script(), "bridge-probe", root]);
         command
     };
     native.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
@@ -221,6 +233,15 @@ pub(super) async fn inspect(source: &Source) -> BridgeStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unix_probe_normalizes_windows_checkout_line_endings() {
+        let expected = "set -eu\nroot=$1\nprintf '%s\\n' \"$root\"\n";
+        let windows = expected.replace("\n", "\r\n");
+        assert_eq!(normalize_unix_script(&windows), expected);
+        assert_eq!(normalize_unix_script(expected), expected);
+        assert!(!unix_probe_script().contains('\r'));
+    }
 
     #[test]
     fn compares_clean_pinned_revisions_and_distinguishes_registration() {
