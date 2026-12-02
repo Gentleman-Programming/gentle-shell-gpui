@@ -557,14 +557,18 @@ impl ExternalSessionsView {
             return v_flex().child("Machine discovery is not initialized.");
         };
         let changed = catalog.config != self.base_config;
+        let discovery_enabled = catalog.enabled();
         let installing = catalog.installing;
         let install_notice = catalog.install_notice.clone();
         let mut targets = vec![("local".to_owned(), "Local machine".to_owned())];
         targets.extend(catalog.config.remotes.iter().map(|r| (r.id.clone(), r.host.clone())));
-        let machine_status: Vec<_> = catalog.sources.values().map(|snapshot| {
+        let workspaces = catalog.workspaces();
+        let machine_status: Vec<_> = catalog.sources.iter().map(|(id, snapshot)| {
+            let groups = workspaces.iter().filter(|group| group.key.source == *id && group.live);
+            let sessions: usize = groups.map(|group| group.sessions).sum();
             let status = match &snapshot.state {
                 State::Loading => "Discovering…".to_owned(),
-                State::Ready => format!("{} active session(s)", snapshot.sessions.len()),
+                State::Ready => format!("{sessions} active session(s)"),
                 State::Unavailable(error) => format!("Unavailable · {error}"),
             };
             v_flex().gap_1()
@@ -591,7 +595,7 @@ impl ExternalSessionsView {
             .child(h_flex().gap_2()
                 .child(div().flex_1().text_sm().child("External discovery"))
                 .child(Button::new("external-enable").small().ghost().selected(self.enabled)
-                    .label(if self.enabled { "Enabled" } else { "Disabled" })
+                    .label(if discovery_enabled { "Enabled" } else { "Disabled" })
                     .on_click(cx.listener(|this, _, _, cx| { if this.saving { return; } this.enabled = !this.enabled; this.apply(cx); cx.notify(); }))))
             .when(self.show_advanced, |d| d.child(h_flex().gap_2()
                 .child(div().flex_1().text_sm().child("Local discovery"))
