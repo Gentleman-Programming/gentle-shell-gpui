@@ -8,6 +8,22 @@ impl Workspace {
         self.space().and_then(|space| space.external.as_ref())
     }
 
+    /// Project tools use native paths only for the explicitly local source.
+    /// The transient workspace's stored root stays empty, so agent creation
+    /// and persistence cannot accidentally treat an external workspace as native.
+    pub(crate) fn project_tools_root(&self) -> Option<PathBuf> {
+        match self.external_space() {
+            None => Some(self.root()),
+            Some(key) => {
+                let path = key.local_project_path()?;
+                // A local Bridge runtime is not necessarily in the app's
+                // configured WSL/container backend. Do not redirect it there.
+                matches!(crate::features::backend::for_tab(&path), gentle_core::backend::Backend::Local)
+                    .then_some(path)
+            }
+        }
+    }
+
     fn external_pane(&self, request: &ExternalAgentRequest, cx: &App) -> Option<PaneId> {
         self.panes.iter().find_map(|(id, pane)| {
             let view = pane.item.view.clone().downcast::<ExternalAgentView>().ok()?;
@@ -53,6 +69,7 @@ impl Workspace {
         &mut self, descriptor: ExternalAgentDescriptor, window: &mut Window, cx: &mut Context<Self>,
     ) -> Entity<ExternalAgentView> {
         let request = descriptor.request.clone();
+        let first_workspace = self.spaces.is_empty();
         let index = self.spaces.iter().position(|space| space.external.as_ref() == Some(&request.workspace))
             .unwrap_or_else(|| {
                 let folder = request.workspace.cwd.rsplit(['/', '\\']).find(|part| !part.is_empty())
@@ -100,6 +117,13 @@ impl Workspace {
         let tab_index = space.tabs.len() - 1;
         if index == self.current {
             self.activate(tab_index, window, cx);
+            if first_workspace {
+                if let Some(root) = self.project_tools_root() {
+                    cx.emit(WorkspaceEvent::RootChanged(root));
+                } else {
+                    cx.emit(WorkspaceEvent::FilesVisibilityChanged(false));
+                }
+            }
         } else {
             self.spaces[index].active = tab_index;
             self.switch_workspace(index, window, cx);
