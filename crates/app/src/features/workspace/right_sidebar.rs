@@ -9,6 +9,9 @@ struct ShortcutDrag(LayoutTool);
 
 impl Workspace {
     pub(super) fn active_right_tool(&self, cx: &App) -> LayoutTool {
+        if self.external_space().is_some() && self.project_tools_root().is_none() {
+            return LayoutTool::Git;
+        }
         if self.sidebar_history_active {
             LayoutTool::History
         } else if self.sidebar_memory_active {
@@ -29,6 +32,13 @@ impl Workspace {
     }
 
     pub(super) fn right_sidebar_view(&self) -> Option<AnyView> {
+        if let Some(key) = self.external_space()
+            && self.project_tools_root().is_none()
+        {
+            return self.sidebar_remote_changes.as_ref()
+                .filter(|(owner, _)| owner == key)
+                .map(|(_, view)| view.clone().into());
+        }
         self.project_tools_root()?;
         if self.sidebar_history_active {
             self.sidebar_history
@@ -45,6 +55,27 @@ impl Workspace {
         } else {
             self.sidebar.clone().map(Into::into)
         }
+    }
+
+    /// Mount the same ChangesView used by the native Git sidebar.
+    pub(super) fn ensure_remote_changes(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let key = self.external_space().cloned().ok_or("No external workspace")?;
+        if self.sidebar_remote_changes.as_ref().is_some_and(|(owner, _)| owner == &key) {
+            return Ok(());
+        }
+        let target = cx.try_global::<crate::features::external_discovery::ExternalDiscovery>()
+            .ok_or("External discovery unavailable")?
+            .remote_git_target(&key)?;
+        let view = cx.new(|cx| crate::features::files::ChangesView::new_remote(target, window, cx));
+        let visible = self.sidebar_visible;
+        view.update(cx, |view, cx| view.set_visible(visible, cx));
+        self.sidebar_remote_changes = Some((key, view));
+        cx.notify();
+        Ok(())
     }
 
     pub(super) fn ensure_sidebar_memory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -251,6 +282,27 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.external_space().is_some() && self.project_tools_root().is_none() && tool == LayoutTool::Git {
+            if self.sidebar_visible && self.sidebar_remote_changes.is_some() {
+                self.toggle_sidebar(cx);
+                return;
+            }
+            if let Err(error) = self.ensure_remote_changes(window, cx) {
+                window.push_notification(Notification::warning(error), cx);
+                return;
+            }
+            self.sidebar_history_active = false;
+            self.sidebar_memory_active = false;
+            self.sidebar_agents_active = false;
+            self.layout_profiles.current_mut().dock = LayoutTool::Git;
+            if !self.sidebar_visible {
+                self.toggle_sidebar(cx);
+            } else {
+                cx.notify();
+            }
+            self.schedule_save(cx);
+            return;
+        }
         if self.external_space().is_some()
             && (self.project_tools_root().is_none()
                 || !matches!(tool, LayoutTool::Files | LayoutTool::Git | LayoutTool::History))
@@ -439,7 +491,7 @@ impl Workspace {
             // gone, so never animate the new one from zero width.
             self.tabs_sidebar_motion.retarget(old_nav, true);
         }
-        if old_dock != p.dock {
+        if old_dock != p.dock && self.external_space().is_none() {
             self.sidebar_memory_active = p.dock == LayoutTool::Engram;
             self.sidebar_history_active = p.dock == LayoutTool::History;
             self.sidebar_agents_active = p.dock == LayoutTool::Agents;
