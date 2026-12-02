@@ -895,7 +895,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let git = self.sidebar.as_ref().map_or(
+        let git = self.external_space().is_some() || self.sidebar.as_ref().map_or(
             self.layout_profiles.current().dock == LayoutTool::Git,
             |tree| tree.read(cx).is_git_tab(),
         );
@@ -914,7 +914,9 @@ impl Workspace {
         if self.sidebar_memory_active {
             self.ensure_sidebar_memory(window, cx);
         } else if self.sidebar_history_active {
-            self.ensure_sidebar_history(self.root(), window, cx);
+            if let Some(root) = self.project_tools_root() {
+                self.ensure_sidebar_history(root, window, cx);
+            }
         } else if self.sidebar_agents_active {
             self.ensure_sidebar_agents(window, cx);
         }
@@ -968,6 +970,7 @@ impl Workspace {
 
     /// Show `path`'s changes against HEAD, placed like [`Self::open_file`].
     pub fn open_diff(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.project_tools_root().is_none() { return; }
         let (Some(factory), Some(_)) = (PaneFactories::get(cx).diff, self.focused_pane()) else {
             self.open_file(path, window, cx);
             return;
