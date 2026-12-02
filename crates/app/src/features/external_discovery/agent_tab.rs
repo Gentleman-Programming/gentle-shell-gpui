@@ -539,7 +539,7 @@ mod tests {
         assert_eq!(super::first_changed_row(&[1, 2, 3], &[1, 3]), Some(1));
     }
 
-    use gpui_kit::{AppContext as _, TestAppContext};
+    use gpui_kit::TestAppContext;
     use super::{ExternalAgentDescriptor, ExternalAgentRequest, ExternalAgentView, ExternalDiscovery, WorkspaceKey, chat_stream};
 
     /// Render populated rows in a real GPUI list: its layout holds a mutable
