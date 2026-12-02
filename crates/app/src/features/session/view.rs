@@ -3765,7 +3765,6 @@ impl RemoteChatList {
 
     pub(crate) fn state(&self) -> ListState { self.0.state() }
     pub(crate) fn scroll_to_end(&self) { self.0.scroll_to_end(); }
-    pub(crate) fn at_bottom(&self) -> bool { self.0.at_bottom() }
 }
 
 /// Same centering, text column width and padding as the local transcript.
