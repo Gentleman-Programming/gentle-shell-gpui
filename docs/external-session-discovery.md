@@ -604,3 +604,28 @@ view/backend, close and reopen a running agent, disconnect SSH, terminate an
 unselected agent, verify offline selected history and local workspace
 persistence. Check that adding agents does not expand an intentionally
 collapsed group or switch the current workspace.
+
+
+### Automatic discovery only (9G follow-up)
+
+This supersedes earlier manual/legacy discovery instructions in this document.
+All configured local and SSH machines use the installation locator and the
+versioned desktop chat contract. Existing saved configurations and environment-
+seeded remote entries are normalized at load: preserve discovery enabled/disabled,
+machine IDs, host aliases, authentication mode and password-store preferences;
+ignore obsolete helper, CLI and Node paths. The normalized configuration is
+written on the next explicit settings save. No automatic install, agent restart,
+password transfer or host-key trust change occurs during migration.
+
+Machines no longer exposes a manual/automatic selector or executable path
+inputs. SSH key/alias and direct password authentication remain available.
+A previously manual host must have a compatible bridge registered by a running
+Gentle Shell agent; if not, the normal installation/registration diagnostics
+apply. There is no fallback to the legacy helper. The older Rust helper remains
+in the source for compatibility tests, not as a selectable Desktop mode.
+
+Regression checks: load a legacy configuration with a remote CLI path and
+confirm the machine ID and SSH authentication survive, the source becomes
+automatic, and the discovered runtime appears in both workspace layouts.
+Check that disabled discovery remains disabled and that a missing locator
+reports its normal error rather than invoking the manual helper.
