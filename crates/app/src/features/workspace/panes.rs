@@ -733,6 +733,10 @@ impl Workspace {
         for id in tab.leaves() {
             if let Some(session) = self.panes.get(&id).and_then(|p| p.session.as_ref()) {
                 session.update(cx, |s, cx| s.ensure_started(window, cx));
+            } else if let Some(pane) = self.panes.get(&id)
+                && let Ok(view) = pane.item.view.clone().downcast::<crate::features::external_discovery::ExternalAgentView>()
+            {
+                view.update(cx, |view, cx| view.activate(cx));
             }
         }
     }
