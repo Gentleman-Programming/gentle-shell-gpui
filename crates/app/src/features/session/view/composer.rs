@@ -65,6 +65,53 @@ pub(crate) fn shared_stop_button(id: impl Into<ElementId>, blocked: bool) -> But
         .tooltip(format!("Stop ({})", ui::shortcut("."))).disabled(blocked)
 }
 
+/// Other native composer variants share their structural layout too.
+/// The owner provides its own available actions, never local-only controls.
+pub(crate) fn shared_composer_bar(attachments: Option<Div>, text: Div, controls: Div) -> Div {
+    v_flex().w_full().min_w_0().gap_2().children(attachments)
+        .child(div().px_1().min_h(rems(28. / 16.)).child(text))
+        .child(controls)
+}
+
+pub(crate) fn shared_composer_prompt(attachments: Option<Div>, text: Div, focused: bool) -> Div {
+    h_flex().w_full().min_w_0().items_start().pl_3().pr_1()
+        .py(rems(2. / 16.)).relative().rounded_md().border_1()
+        .border_color(if focused { ui::petal().opacity(0.45) } else { ui::border_strong() })
+        .bg(ui::well()).font_family(ui::mono())
+        .child(div().flex_none().pt(TEXT_PAD).text_size(rems(14. / 16.))
+            .line_height(relative(TEXT_LINE)).text_color(ui::accent()).child("❯"))
+        .child(v_flex().flex_1().min_w_0().gap_2().children(attachments).child(text))
+}
+
+pub(crate) fn shared_composer_pill(
+    attachments: Option<Div>, text: Div, leading: Option<Div>,
+    action: Div, controls: Div, focused: bool,
+) -> Div {
+    v_flex().w_full().min_w_0().gap_1p5()
+        .child(h_flex().w_full().min_w_0().items_end().gap_1().px_1p5()
+            .relative().rounded(rems(22. / 16.)).border_1()
+            .border_color(if focused { ui::petal().opacity(0.45) } else { ui::border() })
+            .bg(ui::surface())
+            .children(leading)
+            .child(v_flex().flex_1().min_w_0().gap_2()
+                .children(attachments.map(|a| div().pt_2().child(a))).child(text))
+            .child(on_text_line(action)))
+        .child(controls)
+}
+
+pub(crate) fn shared_composer_soft(
+    attachments: Option<Div>, text: Div, controls: Div, focused: bool,
+) -> Div {
+    v_flex().w_full().min_w_0().gap_1p5()
+        .child(v_flex().w_full().min_w_0().px_2().pt_1p5().pb_2().gap_1()
+            .relative().rounded(rems(20. / 16.)).border_1()
+            .border_color(if focused { ui::petal().opacity(0.45) } else { ui::border() })
+            .bg(ui::surface())
+            .children(attachments.map(|a| div().px_2p5().pt_2().child(a)))
+            .child(div().min_h(rems(56. / 16.)).child(text))
+            .child(controls))
+}
+
 impl SessionView {
     /// While the agent works a light runs round the composer's action
     /// button (stop, or send while you steer), just outside it, on the live
@@ -692,14 +739,6 @@ impl SessionView {
             .children(self.action_ring(style));
         let spacer = || div().flex_1().min_w_0();
         let row = || h_flex().w_full().min_w_0().gap_1p5().items_center();
-        // The line or frame a focused composer lights up.
-        let edge = |rest: Hsla| {
-            if self.composer_focused {
-                ui::petal().opacity(0.45)
-            } else {
-                rest
-            }
-        };
         let attachments = self.render_attachments(cx);
         let text = self.render_text_field(ready, cx);
 
@@ -723,30 +762,12 @@ impl SessionView {
             // `Render for SessionView`); here the plain text, then one row:
             // flat model and effort chips, a divider, attach, and a
             // keycap send or a Stop · esc button at the end.
-            InputStyle::Bar => v_flex()
-                .w_full()
-                .min_w_0()
-                .gap_2()
-                .children(attachments)
-                .child(div().px_1().min_h(rems(28. / 16.)).child(text))
-                .child(
-                    row()
-                        .gap_1()
-                        .child(controls)
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(px(1.))
-                                .h(rems(14. / 16.))
-                                .mx_1()
-                                .bg(ui::border()),
-                        )
-                        .child(attach)
-                        .child(spacer())
-                        .children(ring)
-                        .children(usage)
-                        .child(action),
-                ),
+            InputStyle::Bar => shared_composer_bar(attachments, text,
+                row().gap_1()
+                    .child(controls)
+                    .child(div().flex_none().w(px(1.)).h(rems(14. / 16.)).mx_1().bg(ui::border()))
+                    .child(attach).child(spacer()).children(ring).children(usage).child(action),
+            ),
             // Console: a framed `❯` line in the code font; the model,
             // spend and keys move to a status strip along the pane's
             // bottom edge, as a terminal's status line.
@@ -792,107 +813,21 @@ impl SessionView {
                         .child(segment(div()).border_r_0().border_l_1().child(action))
                         .into_any_element(),
                 );
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .items_start()
-                    .pl_3()
-                    .pr_1()
-                    .py(rems(2. / 16.))
-                    .relative()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(edge(ui::border_strong()))
-                    .bg(ui::well())
-                    .font_family(ui::mono())
-                    // On the text's first line: the text area's own top
-                    // padding, then a line as tall as its lines.
-                    .child(
-                        div()
-                            .flex_none()
-                            .pt(TEXT_PAD)
-                            .text_size(rems(14. / 16.))
-                            .line_height(relative(TEXT_LINE))
-                            .text_color(ui::accent())
-                            .child("❯"),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_2()
-                            .children(attachments)
-                            .child(text),
-                    )
+                shared_composer_prompt(attachments, text, self.composer_focused)
             }
             // One rounded pill: attach, text and send on a line; the
             // model and spend in a quiet row below.
-            InputStyle::Pill => v_flex()
-                .w_full()
-                .min_w_0()
-                .gap_1p5()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .items_end()
-                        .gap_1()
-                        .px_1p5()
-                        .relative()
-                        .rounded(rems(22. / 16.))
-                        .border_1()
-                        .border_color(edge(ui::border()))
-                        .bg(ui::surface())
-                        // Attach and send sit centered on the last line of
-                        // text: each in a box as tall as one line with the
-                        // text area's padding.
-                        .child(on_text_line(attach))
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_2()
-                                .children(attachments.map(|a| div().pt_2().child(a)))
-                                .child(text),
-                        )
-                        .child(on_text_line(action)),
-                )
-                .child(
-                    row()
-                        .px_2()
-                        .child(controls)
-                        .child(spacer())
-                        .children(ring)
-                        .children(usage),
-                ),
+            InputStyle::Pill => shared_composer_pill(
+                attachments, text, Some(on_text_line(attach)), action,
+                row().px_2().child(controls).child(spacer()).children(ring).children(usage),
+                self.composer_focused,
+            ),
             // Soft (after Devin's): a rounded box, the text on top and a
             // row of quiet round controls under it, the spend, the model
             // and a filled send at its end.
-            InputStyle::Soft => v_flex().w_full().min_w_0().gap_1p5().child(
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .px_2()
-                    .pt_1p5()
-                    .pb_2()
-                    .gap_1()
-                    .relative()
-                    .rounded(rems(20. / 16.))
-                    .border_1()
-                    .border_color(edge(ui::border()))
-                    .bg(ui::surface())
-                    .children(attachments.map(|a| div().px_2p5().pt_2().child(a)))
-                    .child(div().min_h(rems(56. / 16.)).child(text))
-                    .child(
-                        row()
-                            .px_0p5()
-                            .child(attach)
-                            .child(spacer())
-                            .children(ring)
-                            .children(usage)
-                            .child(controls)
-                            .child(action),
-                    ),
+            InputStyle::Soft => shared_composer_soft(attachments, text,
+                row().px_0p5().child(attach).child(spacer()).children(ring).children(usage).child(controls).child(action),
+                self.composer_focused,
             ),
         };
 
