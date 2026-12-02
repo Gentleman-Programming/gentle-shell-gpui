@@ -795,3 +795,39 @@ this pass shares substantial presentation primitives, not a fully unified
 SessionView/backend abstraction. Tests added cover adapter semantics,
 remote image placeholders, row revisions and changed-suffix detection.
 No test execution is claimed.
+
+
+### Stage 10E.5 — shared advanced presentation (implementation pass)
+
+The native and external owners share assistant block ordering and visibility,
+answer and bubble layout, code cards and preview folding (copy uses the full
+source), copy controls, tool input/diff and output bodies, tool-run headings,
+the five composer frames and action styles, and Prompt's edge-to-edge status
+strip. External tool calls and persisted results are paired only by unique
+protocol ID and matching name; unmatched calls remain visible. Completed
+text-only tool runs fold across invisible matched call rows. Failed, unknown,
+truncated and unsupported results remain outside runs. Search and navigation
+expand collapsed runs as needed. The external virtual list uses native
+row weight estimates, message marks and the latest-output button; all list
+state access occurs outside virtual row callbacks. The animation overlay uses
+native working indicators, live answer petal and composer orbit, with the
+live layer drawn outside the cached workspace pane.
+
+Native local-only file/URL loading, diagram execution, GenUI, permissions,
+attachments, model/effort selection and slash actions are not inherited by
+the external owner. The explicit remote-send opt-in and original agent
+ownership remain unchanged. No bridge protocol changes or reinstall are
+required for these presentation changes.
+
+Regression tests cover tool pairing/summary grouping, search, and headless
+GPUI expansion of a grouped external run, in addition to populated virtual
+row rendering from the prior fix. Compilation and actual test execution on
+the target remain pending. The remaining parity limitations are the native
+rail's drag thumb/glide behavior, identical post-stream fade/elapsed timing,
+native specialized surfaces, and consolidation of the transport-specific
+view owners. External search is row-based and does not highlight individual
+matches. The native chat still uses its own RPC lifecycle and the external
+chat its own bridge lifecycle. These owners should not be merged by
+constructing a local PiProcess for a remote agent. Treat the presentation
+work as implemented to the scope above, not as proof of complete visual
+parity or a closed validation gate.
