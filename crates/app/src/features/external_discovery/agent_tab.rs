@@ -498,7 +498,7 @@ impl ExternalAgentView {
         }).detach();
     }
 
-    fn model_control(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn model_control(&self, narrow: bool, cx: &Context<Self>) -> AnyElement {
         let state = self.advanced.as_ref();
         let selected = state.and_then(|s| s.model.as_deref()).unwrap_or(&self.descriptor.title);
         let label = state.and_then(|s| s.models.iter().find(|m| m.key() == selected))
@@ -524,7 +524,7 @@ impl ExternalAgentView {
             }).into_any_element()
     }
 
-    fn effort_control(&self, tiny: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn effort_control(&self, tiny: bool, cx: &Context<Self>) -> AnyElement {
         let state = self.advanced.as_ref();
         let current = state.and_then(|s| s.effort.as_deref()).unwrap_or("Effort");
         let enabled = self.advanced_allowed(Action::SetEffort, cx) && state.is_some_and(|s| s.levels.len() > 1);
@@ -545,7 +545,7 @@ impl ExternalAgentView {
             }).into_any_element()
     }
 
-    fn advanced_panel(&self, cx: &mut Context<Self>) -> Div {
+    fn advanced_panel(&self, cx: &Context<Self>) -> Div {
         let can = |action| self.advanced_allowed(action, cx);
         let rename = can(Action::Rename);
         let compact = can(Action::Compact);
