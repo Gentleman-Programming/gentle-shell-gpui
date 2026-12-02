@@ -36,6 +36,17 @@ struct InstallReview {
     source: String,
 }
 
+impl InstallReview {
+    fn prepare(config: &Config, target: &str, source: String) -> Option<Self> {
+        (saved_machine(config, target) && super::installer::valid_source(&source))
+            .then(|| Self { target: target.to_owned(), source })
+    }
+
+    fn matches(&self, saved: &Config, current: &Config, target: &str) -> bool {
+        saved == current && self.target == target && saved_machine(current, target)
+    }
+}
+
 pub struct ExternalSessionsView {
     source: Option<String>,
     workspace_search: Entity<InputState>,
@@ -497,7 +508,7 @@ impl ExternalSessionsView {
             cx.notify();
             return;
         }
-        self.install_review = Some(InstallReview { target: self.install_target.clone(), source });
+        self.install_review = InstallReview::prepare(&catalog.config, &self.install_target, source);
         self.notice = None;
         cx.notify();
     }
@@ -507,7 +518,7 @@ impl ExternalSessionsView {
         let Some(review) = self.install_review.take() else { return; };
         let catalog = cx.global::<ExternalDiscovery>();
         if catalog.installing { cx.notify(); return; }
-        if catalog.config != self.base_config || review.target != self.install_target {
+        if !review.matches(&self.base_config, &catalog.config, &self.install_target) {
             self.notice = Some("Reload saved machine settings before installing.".into());
             cx.notify();
             return;
@@ -554,7 +565,7 @@ impl ExternalSessionsView {
             catalog.config.remotes.iter().find(|remote| remote.id == review.target)?.host.clone()
         };
         let available = !catalog.installing && !self.saving && !self.show_add_machine
-            && catalog.config == self.base_config && review.target == self.install_target;
+            && review.matches(&self.base_config, &catalog.config, &self.install_target);
         Some(v_flex().gap_2().p_3().rounded_md().border_1().border_color(ui::border())
             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Confirm bridge installation"))
             .child(div().text_sm().child(format!("Target: {label}")))
@@ -799,6 +810,7 @@ impl ExternalSessionsView {
                         this.clear_machine_form(window, cx);
                         this.show_add_machine = !this.show_add_machine;
                         this.remove_candidate = None;
+                        this.install_review = None;
                         this.notice = None;
                         cx.notify();
                     }))))
@@ -924,7 +936,7 @@ impl ExternalSessionsView {
             .when_some(self.suggested_source.clone(), |d, source| d.child(div().text_xs().text_color(ui::muted()).child(format!("Suggested source: {source}"))))
             .when(self.show_advanced, |d| d.child(Self::field("Pinned bridge Git source (optional override)", &self.install_source)))
             .child(Button::new("bridge-install-run").small().ghost()
-                 .label(if installing { "Installing…" } else { "Review installation" })
+                .label(if installing { "Installing…" } else { "Review installation" })
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.review_install(cx, true);
                 })))
@@ -1274,6 +1286,7 @@ impl Render for ExternalSessionsView {
             .when_some(error, |d, error| d.child(div().text_sm().text_color(ui::warning()).child(error)))
             .when(sections.is_empty(), |d| d.child(div().py_4().text_sm().text_color(ui::muted()).child("No machines connected.")))
             .children(install_actions)
+            .when_some(self.notice.clone(), |d, note| d.child(div().text_xs().text_color(ui::warning()).child(note)))
             .children(self.install_review_panel(cx))
             .when_some(install_notice, |d, note| d.child(div().text_xs().text_color(ui::muted()).child(note)))
             .children(sections)
@@ -1287,6 +1300,22 @@ mod tests {
     // Do not import GPUI's glob re-exports: this is a plain Rust unit test,
     // not a GPUI application test.
     use super::{AgentStatus, ProcessState, RowStatus, Session, State, row_status};
+
+    #[::core::prelude::v1::test]
+    fn install_review_binds_target_revision_and_saved_configuration() {
+        use super::{Config, InstallReview};
+        let saved = Config::default();
+        let source = super::super::installer::DEFAULT_SOURCE.to_owned();
+        let review = InstallReview::prepare(&saved, "local", source.clone()).unwrap();
+        assert_eq!(review.source, source);
+        assert!(review.matches(&saved, &saved, "local"));
+        assert!(!review.matches(&saved, &saved, "other"));
+        let mut changed = saved.clone();
+        changed.enabled = !saved.enabled;
+        assert!(!review.matches(&saved, &changed, "local"));
+        assert!(InstallReview::prepare(&saved, "unknown", source).is_none());
+        assert!(InstallReview::prepare(&saved, "local", "git:github.com/owner/gentle-session-bridge@main".into()).is_none());
+    }
 
     #[::core::prelude::v1::test]
     fn unavailable_rows_never_show_live_working_status() {
