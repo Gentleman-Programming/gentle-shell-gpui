@@ -61,7 +61,7 @@ impl Submission {
             Self::Received(code) => match code {
                 Code::Dispatched => "Accepted by the original agent. Waiting for its transcript.".into(),
                 Code::Busy => "The agent is busy. Your draft has been kept.".into(),
-                Code::Disabled => "External control is disabled. Enable it in the original terminal with /gentle-session-bridge enable.".into(),
+                Code::Disabled => "The original agent disabled external control or is using an older bridge. Enable it in the original terminal or update the bridge in Machines.".into(),
                 Code::InvalidPrompt => "The agent rejected this prompt.".into(),
                 Code::ReceiptLimit => "The agent's receipt limit was reached. Try again later.".into(),
                 _ => "The agent returned an unconfirmed result. Inspect the original terminal.".into(),
