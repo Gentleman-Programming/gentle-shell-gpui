@@ -24,7 +24,7 @@ pub(super) fn valid_source(source: &str) -> bool {
         && rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn source_from_origin(origin: &str, revision: &str) -> Option<String> {
+pub(super) fn source_from_origin(origin: &str, revision: &str) -> Option<String> {
     // Never echo or accept embedded Git credentials. Only supported canonical
     // GitHub origins for this package can be converted to a pinned source.
     let (prefix, repo) = if let Some(repo) = origin.strip_prefix("https://github.com/") {
