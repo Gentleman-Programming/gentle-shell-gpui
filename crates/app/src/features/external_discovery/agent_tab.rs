@@ -50,6 +50,34 @@ impl ExternalDiscovery {
             && (self.chats.contains_key(&request.key()) || self.chats.len() < chat_stream::MAX_STREAMS)
     }
 
+    /// Catalog entries do not reserve a reader. Keep last-known rows during
+    /// outages, but exclude legacy/manual sources and disabled discovery.
+    pub fn navigation_agents(&self) -> Vec<ExternalAgentDescriptor> {
+        if !self.enabled() { return Vec::new(); }
+        self.sources.iter().filter(|(source, _)| self.supports_agent_tabs(source))
+            .flat_map(|(source, snapshot)| snapshot.sessions.iter().map(move |row| {
+                ExternalAgentDescriptor {
+                    request: ExternalAgentRequest {
+                        workspace: WorkspaceKey { source: source.clone(), cwd: row.cwd.clone() },
+                        instance: row.instance_id.clone(),
+                    },
+                    title: row.model.clone().unwrap_or_else(|| "External agent".into()),
+                    machine: snapshot.label.clone(),
+                }
+            }))
+            .collect()
+    }
+
+    fn navigation_working(&self, request: &ExternalAgentRequest) -> bool {
+        self.enabled() && self.supports_agent_tabs(&request.workspace.source)
+            && self.sources.get(&request.workspace.source).is_some_and(|snapshot| {
+                snapshot.state == super::State::Ready && snapshot.sessions.iter().any(|row| {
+                    row.instance_id == request.instance && row.status == super::AgentStatus::Working
+                        && row.process_state == super::ProcessState::Running
+                })
+            })
+    }
+
     pub fn supports_agent_tabs(&self, source: &str) -> bool {
         if source == "local" {
             self.config.automatic_local
@@ -66,6 +94,7 @@ pub struct ExternalAgentView {
     _composer_subscription: Subscription,
     composer: Entity<TextareaState>,
     sending_enabled: bool,
+    selected: bool,
     history_offset: usize,
     follow_live: bool,
     last_rendered_seq: Option<u64>,
@@ -90,6 +119,7 @@ impl ExternalAgentView {
             _composer_subscription: composer_subscription,
             composer,
             sending_enabled: false,
+            selected: false,
             history_offset: 0,
             follow_live: true,
             last_rendered_seq: None,
@@ -221,7 +251,9 @@ impl ExternalAgentView {
     }
 
     pub fn title(&self) -> SharedString {
-        SharedString::from(format!("{} · {}", self.descriptor.title, self.descriptor.request.workspace.source))
+        let instance = &self.descriptor.request.instance;
+        let short = instance.chars().take(8).collect::<String>();
+        SharedString::from(format!("{} · {short}", self.descriptor.title))
     }
 
     pub fn focus_handle(&self) -> FocusHandle {
@@ -229,11 +261,39 @@ impl ExternalAgentView {
     }
 
     pub fn connect(&self, cx: &mut App) {
-        chat_stream::open(self.descriptor.request.key(), cx);
+        if cx.try_global::<ExternalDiscovery>().is_some() {
+            chat_stream::open(self.descriptor.request.key(), cx);
+        }
+    }
+
+    /// Called on tab activation, never from discovery. Existing failed
+    /// readers retain explicit reconnect semantics and their last transcript.
+    pub fn activate(&mut self, cx: &mut Context<Self>) {
+        self.selected = true;
+        let key = self.descriptor.request.key();
+        if cx.try_global::<ExternalDiscovery>().is_some_and(|catalog| {
+            !catalog.chats.contains_key(&key) && catalog.can_open_agent(&self.descriptor.request)
+        }) {
+            self.connect(cx);
+        }
+    }
+
+    pub fn was_selected(&self) -> bool { self.selected }
+
+    pub fn navigation_working(&self, cx: &App) -> bool {
+        cx.try_global::<ExternalDiscovery>().is_some_and(|catalog| {
+            if let Some(entry) = catalog.chats.get(&self.descriptor.request.key())
+                && entry.phase == chat_stream::Phase::Live
+            {
+                return self.working(cx);
+            }
+            catalog.navigation_working(&self.descriptor.request)
+        })
     }
 
     pub fn disconnect(&self, cx: &mut App) {
         let key = self.descriptor.request.key();
+        if cx.try_global::<ExternalDiscovery>().is_none() { return; }
         chat_stream::close(&key, cx);
         // Closing a viewer does not cancel a prompt already submitted.
         // Retain pending and uncertain requests across closing/reopening.
@@ -268,7 +328,11 @@ impl Render for ExternalAgentView {
             chat_stream::Phase::Refreshing => "Refreshing history…".to_owned(),
             chat_stream::Phase::Live => "Connected".to_owned(),
             chat_stream::Phase::Failed(error) => format!("Disconnected · {error}"),
-        }).unwrap_or_else(|| "Not connected".into());
+        }).unwrap_or_else(|| {
+            if catalog.is_some_and(|catalog| catalog.describe_agent(&self.descriptor.request).is_some()) {
+                if can_retry { "Available · open chat".into() } else { "Reader limit reached · close another external chat".into() }
+            } else { "Offline · runtime unavailable".into() }
+        });
         let disconnected = entry.is_none_or(|entry| matches!(entry.phase, chat_stream::Phase::Failed(_)));
         let transcript = entry.and_then(|entry| entry.transcript.as_ref());
         let total = transcript.map_or(0, |t| t.rows.len());
@@ -292,7 +356,7 @@ impl Render for ExternalAgentView {
         let working = self.working(cx);
         let ready = self.can_send(cx);
         let valid = prompt::valid_prompt(&self.composer.read(cx).value());
-        let status = if self.working(cx) { "Working" } else if disconnected { "Offline" } else { "External" };
+        let status = if self.working(cx) { "Working" } else if entry.is_none() && can_retry { "Available" } else if disconnected { "Offline" } else { "External" };
         v_flex().size_full().min_h_0().min_w_0().overflow_hidden().track_focus(&self.focus)
             .child(h_flex().flex_shrink_0().gap_2().p_3().border_b_1().border_color(ui::border())
                 .child(Icon::new(IconName::Globe).small().text_color(ui::muted()))
@@ -301,8 +365,8 @@ impl Render for ExternalAgentView {
                     .child(div().truncate().text_xs().text_color(ui::muted()).child(format!("{} · {}", self.descriptor.machine, self.descriptor.request.workspace.cwd)))
                     .child(div().text_xs().text_color(ui::muted()).child(phase)))
                 .child(ui::chip(status, ui::muted()))
-                .when(disconnected && can_retry, |d| d.child(Button::new("external-agent-connect").small().ghost().label("Reconnect")
-                    .on_click(cx.listener(|this, _, _, cx| this.connect(cx))))))
+                .when(disconnected && can_retry, |d| d.child(Button::new("external-agent-connect").small().ghost().label(if entry.is_none() { "Open chat" } else { "Reconnect" })
+                    .on_click(cx.listener(|this, _, _, cx| { this.selected = true; this.connect(cx); })))))
             .child(h_flex().flex_shrink_0().gap_2().p_2()
                 .child(div().flex_1().text_xs().text_color(ui::muted()).child(if total == 0 { "No messages yet".into() } else { format!("Rows {}–{} of {total}", start+1, end) }))
                 .when(start > 0, |d| d.child(Button::new("external-history-older").small().ghost().label("Older")
@@ -320,7 +384,7 @@ impl Render for ExternalAgentView {
                 .children(rows))
             .child(v_flex().flex_shrink_0().gap_2().p_3().border_t_1().border_color(ui::border())
                 .child(h_flex().gap_2()
-                    .child(div().flex_1().text_xs().text_color(ui::muted()).child("Closing this tab never stops the original agent."))
+                    .child(div().flex_1().text_xs().text_color(ui::muted()).child("Closing this chat releases its reader. Running agents remain discoverable."))
                     .child(Button::new("external-agent-enable-send").small().ghost()
                         .label(if self.sending_enabled { "Read only" } else { "Enable sending" })
                         .on_click(cx.listener(|this, _, _, cx| { this.sending_enabled = !this.sending_enabled; cx.notify(); }))))
@@ -367,15 +431,19 @@ mod tests {
             instance: "id".into(),
         };
         assert!(catalog.can_open_agent(&request));
+        assert_eq!(catalog.navigation_agents().len(), 1);
+        assert!(catalog.chats.is_empty());
         assert_eq!(catalog.describe_agent(&request).unwrap().title, "provider/model");
         request.workspace.cwd = "/other".into();
         assert!(!catalog.can_open_agent(&request));
         request.workspace.cwd = "/project".into();
         catalog.sources.get_mut("local").unwrap().state = State::Unavailable("offline".into());
         assert!(!catalog.can_open_agent(&request));
+        assert_eq!(catalog.navigation_agents().len(), 1);
         catalog.sources.get_mut("local").unwrap().state = State::Ready;
         catalog.config.automatic_local = false;
         assert!(!catalog.can_open_agent(&request));
+        assert!(catalog.navigation_agents().is_empty());
     }
 
     #[test]
