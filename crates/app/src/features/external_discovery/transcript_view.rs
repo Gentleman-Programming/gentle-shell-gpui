@@ -116,7 +116,8 @@ fn native_items(row: &Row) -> Vec<Item> {
                                 native.push(NativeBlock::ToolCall);
                                 notices.push(notice(format!("Tool call: {}", b.text)));
                             }
-                            _ => native.push(NativeBlock::Text(b.text)),
+                            _ if b.markdown => native.push(NativeBlock::Text(b.text)),
+                            _ => notices.push(notice(b.text)),
                         }
                     }
                     let mut items = vec![Item::Assistant {
@@ -165,12 +166,26 @@ fn native_items(row: &Row) -> Vec<Item> {
     }
 }
 
-pub(super) fn render_row(row: &Row) -> Div {
+pub(super) fn render_row(row: &Row, live: bool) -> Div {
     let (kind, id) = match row {
         Row::Message { id, .. } => ("message", id),
         Row::Tool { id, .. } => ("tool", id),
     };
-    v_flex().w_full().children(native_items(row).iter().enumerate()
+    let mut items = native_items(row);
+    if !live {
+        let mut partial = false;
+        for item in &mut items {
+            if let Item::Assistant { streaming, .. } = item && *streaming {
+                *streaming = false;
+                partial = true;
+            }
+        }
+        if partial {
+            items.push(Item::Notice { level: NoticeLevel::Warning,
+                text: "Partial message · waiting for a live connection".into() });
+        }
+    }
+    v_flex().w_full().children(items.iter().enumerate()
         .filter(|(_, item)| gentle_core::transcript::assistant_visible(item))
         .map(|(index, item)| remote_chat_row(render_remote_chat_item(
             SharedString::from(format!("external-{kind}-{id}-{index}")), item))))
@@ -210,7 +225,7 @@ mod tests {
         assert!(*streaming);
         assert!(matches!(&blocks[0], Block::Thinking(t) if t == "thinking"));
         assert!(matches!(&blocks[1], Block::Text(t) if t == "answer"));
-        assert!(matches!(&blocks[2], Block::Text(t) if t.contains("not loaded")));
+        assert!(matches!(&items[1], Item::Notice { text, .. } if text.contains("not loaded")));
         let tool = Row::Message { id: "result".into(), phase: RowPhase::Complete,
             message: serde_json::json!({"role":"toolResult","toolName":"read","isError":true,
                 "content":[{"type":"text","text":"missing"},{"type":"image","data":"secret"}]}) };
