@@ -10,7 +10,7 @@ use gpui_kit::*;
 
 use super::{ExternalDiscovery, WorkspaceKey, attachment::Key, chat_stream, prompt, transcript_view};
 use crate::shared::ui;
-use crate::features::session::{ChatFoldAction, RemoteChatList, chat_is_narrow, input_style, shared_composer_bar, shared_composer_card, shared_composer_pill, shared_composer_prompt, shared_composer_shell, shared_composer_soft, shared_prompt_strip, shared_jump_down, shared_style_action};
+use crate::features::session::{ChatFoldAction, RemoteChatList, chat_is_narrow, input_style, shared_composer_bar, shared_composer_card, shared_composer_pill, shared_composer_prompt, shared_composer_shell, shared_composer_soft, shared_prompt_strip, shared_jump_down, shared_run_line, shared_style_action};
 use gentle_core::input_style::InputStyle;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,12 +107,14 @@ pub struct ExternalAgentView {
     search_open: bool,
     search_key: String,
     search_hits: Vec<usize>,
-    search_cursor: usize,
+    search_cursor: Option<usize>,
     composer: Entity<TextareaState>,
     sending_enabled: bool,
     composer_focused: bool,
     selected: bool,
     list: RemoteChatList,
+    tool_index: transcript_view::ToolIndex,
+    tool_runs: Vec<transcript_view::ToolRun>,
     pane_width: Rc<Cell<f32>>,
     toggled: HashSet<String>,
     list_rows: Vec<(bool, String, u64)>,
@@ -149,12 +151,14 @@ impl ExternalAgentView {
             search_open: false,
             search_key: String::new(),
             search_hits: Vec::new(),
-            search_cursor: 0,
+            search_cursor: None,
             composer,
             sending_enabled: false,
             composer_focused: false,
             selected: false,
             list: RemoteChatList::new(),
+            tool_index: transcript_view::ToolIndex::default(),
+            tool_runs: Vec::new(),
             pane_width: Rc::new(Cell::new(10_000.)),
             toggled: HashSet::new(),
             list_rows: Vec::new(),
@@ -377,9 +381,24 @@ impl ExternalAgentView {
     fn jump_search(&mut self, forward: bool, cx: &mut Context<Self>) {
         let count = self.search_hits.len();
         if count == 0 { return; }
-        self.search_cursor = if forward { (self.search_cursor + 1) % count } else { (self.search_cursor + count - 1) % count };
-        self.list.scroll_to_row(self.search_hits[self.search_cursor]);
+        let index = match self.search_cursor {
+            Some(ix) if forward => (ix + 1) % count,
+            Some(ix) => (ix + count - 1) % count,
+            None if forward => 0,
+            None => count - 1,
+        };
+        self.search_cursor = Some(index);
+        self.navigate_to(self.search_hits[index]);
         cx.notify();
+    }
+
+    fn navigate_to(&mut self, index: usize) {
+        if let Some(run) = self.tool_runs.iter().find(|run| run.range.contains(&index)) {
+            if self.toggled.insert(run.key.clone()) {
+                self.list.remeasure_range(run.range.clone());
+            }
+        }
+        self.list.scroll_to_row(index);
     }
 
     fn render_history_row(&self, ix: usize, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -391,6 +410,30 @@ impl ExternalAgentView {
         let Some(transcript) = &entry.transcript else { return div(); };
         if ix == transcript.rows.len() + 1 { return div().h(rems(32. / 16.)); }
         let Some(row) = transcript.rows.get(ix - 1) else { return div(); };
+        let run = self.tool_runs.iter().find(|run| run.range.contains(&(ix - 1)));
+        let narrow = chat_is_narrow(self.pane_width.get(), window.rem_size());
+        let mut summary = None;
+        if let Some(run) = run {
+            let open = self.toggled.contains(&run.key);
+            if ix - 1 == run.range.start {
+                let run_key = run.key.clone();
+                let weak = cx.entity().downgrade();
+                summary = Some(crate::features::session::remote_chat_row(
+                    div().child(shared_run_line(SharedString::from(run_key.clone()),
+                        run.summary.clone(), run.took, open, move |_, _, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                if !this.toggled.remove(&run_key) { this.toggled.insert(run_key.clone()); }
+                                if let Some(run) = this.tool_runs.iter().find(|run| run.key == run_key) {
+                                    this.list.remeasure_range(run.range.clone());
+                                }
+                                cx.notify();
+                            });
+                        })), narrow));
+            }
+            if !open {
+                return summary.unwrap_or_else(div);
+            }
+        }
         let (tool, id) = row.key();
         let id = id.to_owned();
         let weak = cx.entity().downgrade();
@@ -406,7 +449,9 @@ impl ExternalAgentView {
                 cx.notify();
             });
         });
-        transcript_view::render_row(row, self.list_live, chat_is_narrow(self.pane_width.get(), window.rem_size()), &self.toggled, &toggle, cx)
+        v_flex().w_full().children(summary)
+            .child(transcript_view::render_row(&transcript.rows, ix - 1, &self.tool_index,
+                self.list_live, narrow, &self.toggled, &toggle, cx))
             .debug_selector(move || format!("external-history-row-{ix}"))
     }
 }
@@ -442,7 +487,7 @@ impl Render for ExternalAgentView {
         let epoch_changed = self.list_epoch != epoch;
         let live_changed = self.list_live != live;
         let reset = self.list_epoch.is_none() && epoch.is_some();
-        let dirty_from = if epoch_changed || self.list_seq != seq {
+        let mut dirty_from = if epoch_changed || self.list_seq != seq {
             let rows = transcript.map(|t| t.rows.iter().zip(&t.row_revisions).map(|(row, rev)| {
                 let (tool, id) = row.key();
                 (tool, id.to_owned(), *rev)
@@ -453,19 +498,33 @@ impl Render for ExternalAgentView {
         } else {
             live_changed.then_some(0)
         };
+        let bridge_rows = transcript.map(|t| t.rows.as_slice()).unwrap_or_default();
+        if dirty_from.is_some() {
+            let index = transcript_view::ToolIndex::new(bridge_rows);
+            let runs = transcript_view::tool_runs(bridge_rows, &index);
+            if self.tool_index != index || self.tool_runs != runs { dirty_from = Some(0); }
+            self.tool_index = index;
+            self.tool_runs = runs;
+        }
         if let Some(from) = dirty_from {
-            self.list.prepare_navigation(from, transcript.map(|t| t.rows.as_slice()).unwrap_or_default()
-                .get(from..).unwrap_or_default().iter().map(transcript_view::navigation_row));
+            self.list.prepare_navigation(from, (from..bridge_rows.len()).map(|ix|
+                transcript_view::navigation_row(bridge_rows, ix, &self.tool_index)));
         }
         self.list.sync(total, dirty_from, reset, window.rem_size());
+        for run in &self.tool_runs {
+            let open = self.toggled.contains(&run.key);
+            for index in run.range.clone() {
+                self.list.set_run_row(index, index == run.range.start, open);
+            }
+        }
         let query = if self.search_open { self.search.read(cx).value().trim().to_lowercase() } else { String::new() };
         if self.search_key != query || dirty_from.is_some() {
             self.search_hits = if query.is_empty() { Vec::new() } else {
-                transcript.map(|t| t.rows.iter().enumerate().filter_map(|(ix, row)|
-                    transcript_view::matches_query(row, &query).then_some(ix)).collect()).unwrap_or_default()
+                (0..bridge_rows.len()).filter(|&ix|
+                    transcript_view::matches_query(bridge_rows, ix, &self.tool_index, &query)).collect()
             };
-            if self.search_key != query { self.search_cursor = 0; }
-            self.search_cursor = self.search_cursor.min(self.search_hits.len().saturating_sub(1));
+            if self.search_key != query { self.search_cursor = None; }
+            self.search_cursor = self.search_cursor.filter(|&ix| ix < self.search_hits.len());
             self.search_key = query;
         }
         self.list_epoch = epoch;
@@ -506,7 +565,7 @@ impl Render for ExternalAgentView {
         let weak = cx.entity().downgrade();
         let rail = self.list.navigation(move |ix, cx| {
             let _ = weak.update(cx, |this, cx| {
-                if ix < this.list_rows.len() { this.list.scroll_to_row(ix); cx.notify(); }
+                if ix < this.list_rows.len() { this.navigate_to(ix); cx.notify(); }
             });
         });
         let jump = self.list.show_jump().then(|| shared_jump_down(cx.listener(|this, _, _, cx| {
@@ -555,7 +614,7 @@ impl Render for ExternalAgentView {
                     .on_click(cx.listener(|this, _, _, cx| { this.search_open = !this.search_open; cx.notify(); }))))
             .when(self.search_open, |d| d.child(h_flex().gap_2().px_3().pb_2().items_center()
                 .child(div().flex_1().min_w_0().child(Input::new(&self.search).small()))
-                .child(div().text_xs().text_color(ui::muted()).child(if self.search_hits.is_empty() { "0 matches".into() } else { format!("{} / {}", self.search_cursor + 1, self.search_hits.len()) }))
+                .child(div().text_xs().text_color(ui::muted()).child(if self.search_hits.is_empty() { "0 matches".into() } else { format!("{} / {}", self.search_cursor.map_or(0, |ix| ix + 1), self.search_hits.len()) }))
                 .child(Button::new("external-search-prev").small().ghost().icon(Icon::new(IconName::ChevronUp))
                     .disabled(self.search_hits.is_empty()).on_click(cx.listener(|this, _, _, cx| this.jump_search(false, cx))))
                 .child(Button::new("external-search-next").small().ghost().icon(Icon::new(IconName::ChevronDown))
