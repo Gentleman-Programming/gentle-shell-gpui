@@ -848,155 +848,77 @@ impl SessionView {
 
     /// Spine's keys: Stop as a framed button that names its key, send as a
     /// small ↵ keycap.
-    fn bar_action(
-        &self,
-        stop: bool,
-        blocked: bool,
-        send_tip: &'static str,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        if stop {
-            return h_flex()
-                .id("stop")
-                .h(rems(28. / 16.))
-                .px_2p5()
-                .gap_1p5()
-                .rounded_md()
-                .bg(ui::surface())
-                .border_1()
-                .border_color(ui::border_strong())
-                .cursor_pointer()
-                .hover(|s| s.bg(ui::surface_hover()))
-                .tooltip(move |window, cx| {
-                    Tooltip::new(format!("Stop (esc esc · {})", ui::shortcut(".")))
-                        .build(window, cx)
-                })
-                .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
-                .child(div().size(rems(8. / 16.)).rounded_sm().bg(ui::fg()))
-                .child(
-                    div()
-                        .text_size(rems(12. / 16.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ui::fg())
-                        .child("Stop"),
-                )
-                .child(
-                    div()
-                        .font_family(ui::mono())
-                        .text_size(ui::code_rems(11.))
-                        .text_color(ui::faint())
-                        .child("esc"),
-                )
-                .into_any_element();
-        }
-        h_flex()
-            .id("send")
-            .h(rems(26. / 16.))
-            .min_w(rems(30. / 16.))
-            .px_2()
-            .justify_center()
-            .rounded_md()
-            .bg(ui::surface())
-            .border_1()
-            .border_color(ui::border_strong())
-            .text_size(rems(12. / 16.))
-            .tooltip(move |window, cx| Tooltip::new(send_tip).build(window, cx))
-            .map(|d| {
-                if blocked {
-                    d.text_color(ui::faint())
-                } else {
-                    d.text_color(ui::muted())
-                        .cursor_pointer()
-                        .hover(|s| s.bg(ui::surface_hover()).text_color(ui::fg()))
-                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
-                }
-            })
-            .child("↵")
-            .into_any_element()
+    fn bar_action(&self, stop: bool, blocked: bool, send_tip: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        shared_style_action(InputStyle::Bar, stop, !stop && blocked, send_tip, true,
+            cx.listener(move |this, _, window, cx| {
+                if stop { this.stop(cx); } else { this.submit(window, cx); }
+            }))
     }
 
-    /// Console's keys, as a terminal's status line names them: `esc stop`
-    /// while the agent runs, else `↵ send`.
-    fn console_action(
-        &self,
-        stop: bool,
-        blocked: bool,
-        send_tip: &'static str,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let (key, word) = if stop {
-            ("esc", "stop")
-        } else {
-            ("↵", "send")
-        };
-        h_flex()
-            .id(if stop { "stop" } else { "send" })
-            .gap_1()
-            .child(div().text_color(ui::muted()).child(key))
-            .child(word)
-            .map(|d| {
-                if stop {
-                    d.cursor_pointer()
-                        .hover(|s| s.text_color(ui::danger()))
-                        .tooltip(|window, cx| Tooltip::new("Stop the agent").build(window, cx))
-                        .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
-                } else if blocked {
-                    d.opacity(0.6)
-                } else {
-                    d.cursor_pointer()
-                        .hover(|s| s.text_color(ui::fg()))
-                        .tooltip(move |window, cx| Tooltip::new(send_tip).build(window, cx))
-                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
-                }
-            })
-            .into_any_element()
+    fn console_action(&self, stop: bool, blocked: bool, send_tip: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        shared_style_action(InputStyle::Prompt, stop, !stop && blocked, send_tip, true,
+            cx.listener(move |this, _, window, cx| {
+                if stop { this.stop(cx); } else { this.submit(window, cx); }
+            }))
     }
 
-    /// Soft's send: a filled round button in the text color (the page
-    /// color for its arrow), dimmed until there's something to send; a
-    /// square while the agent runs stops it.
-    fn soft_action(
-        &self,
-        stop: bool,
-        blocked: bool,
-        send_tip: &'static str,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let button = h_flex()
-            .id(if stop { "stop" } else { "send" })
-            .size(rems(28. / 16.))
-            .flex_none()
-            .justify_center()
-            .rounded_full()
-            .bg(ui::fg());
-        if stop {
-            return button
-                .cursor_pointer()
-                .hover(|s| s.opacity(0.85))
-                .tooltip(move |window, cx| {
-                    Tooltip::new(format!("Stop ({})", ui::shortcut("."))).build(window, cx)
-                })
-                .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
-                .child(div().size(rems(9. / 16.)).rounded_sm().bg(ui::screen_bg()))
-                .into_any_element();
-        }
-        button
-            .tooltip(move |window, cx| Tooltip::new(send_tip).build(window, cx))
-            .map(|d| {
-                if blocked {
-                    d.opacity(0.3)
-                } else {
-                    d.cursor_pointer()
-                        .hover(|s| s.opacity(0.85))
-                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
-                }
+    fn soft_action(&self, stop: bool, blocked: bool, send_tip: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        shared_style_action(InputStyle::Soft, stop, !stop && blocked, send_tip, true,
+            cx.listener(move |this, _, window, cx| {
+                if stop { this.stop(cx); } else { this.submit(window, cx); }
+            }))
+    }
+}
+
+/// Action appearance is selected by the shared preference. An external
+/// owner can omit unsupported shortcuts and disable Stop while awaiting ack.
+pub(crate) fn shared_style_action(
+    style: InputStyle, stop: bool, blocked: bool, send_tip: &'static str,
+    local_shortcuts: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let id = if stop { "stop" } else { "send" };
+    match style {
+        InputStyle::Bar if stop => h_flex().id(id).h(rems(28. / 16.)).px_2p5().gap_1p5()
+            .rounded_md().bg(ui::surface()).border_1().border_color(ui::border_strong())
+            .when(!blocked, |d| d.cursor_pointer().hover(|s| s.bg(ui::surface_hover())).on_click(on_click))
+            .when(blocked, |d| d.opacity(0.6))
+            .tooltip(move |window, cx| Tooltip::new(if local_shortcuts {
+                format!("Stop (esc esc · {})", ui::shortcut("."))
+            } else { "Stop external agent".to_owned() }).build(window, cx))
+            .child(div().size(rems(8. / 16.)).rounded_sm().bg(ui::fg()))
+            .child(div().text_size(rems(12. / 16.)).font_weight(FontWeight::MEDIUM).text_color(ui::fg()).child("Stop"))
+            .when(local_shortcuts, |d| d.child(div().font_family(ui::mono()).text_size(ui::code_rems(11.)).text_color(ui::faint()).child("esc")))
+            .into_any_element(),
+        InputStyle::Bar => h_flex().id(id).h(rems(26. / 16.)).min_w(rems(30. / 16.)).px_2()
+            .justify_center().rounded_md().bg(ui::surface()).border_1().border_color(ui::border_strong())
+            .text_size(rems(12. / 16.)).tooltip(move |window, cx| Tooltip::new(send_tip).build(window, cx))
+            .map(|d| if blocked { d.text_color(ui::faint()) } else {
+                d.text_color(ui::muted()).cursor_pointer().hover(|s| s.bg(ui::surface_hover()).text_color(ui::fg())).on_click(on_click)
+            }).child("↵").into_any_element(),
+        InputStyle::Prompt => h_flex().id(id).gap_1()
+            .when(!stop || local_shortcuts, |d| d.child(div().text_color(ui::muted()).child(if stop { "esc" } else { "↵" })))
+            .child(if stop { "stop" } else { "send" })
+            .map(|d| if blocked { d.opacity(0.6) } else {
+                d.cursor_pointer().hover(move |s| s.text_color(if stop { ui::danger() } else { ui::fg() }))
+                    .tooltip(move |window, cx| Tooltip::new(if stop { "Stop the agent" } else { send_tip }).build(window, cx))
+                    .on_click(on_click)
+            }).into_any_element(),
+        InputStyle::Soft => h_flex().id(id).size(rems(28. / 16.)).flex_none().justify_center()
+            .rounded_full().bg(ui::fg())
+            .map(|d| if blocked { d.opacity(0.3) } else {
+                d.cursor_pointer().hover(|s| s.opacity(0.85)).on_click(on_click)
             })
-            .child(
-                Icon::new(IconName::ArrowUp)
-                    .small()
-                    .text_color(ui::screen_bg()),
-            )
-            .into_any_element()
+            .tooltip(move |window, cx| Tooltip::new(if stop && local_shortcuts {
+                format!("Stop ({})", ui::shortcut("."))
+            } else if stop { "Stop external agent".to_owned() } else { send_tip.to_owned() }).build(window, cx))
+            .when(stop, |d| d.child(div().size(rems(9. / 16.)).rounded_sm().bg(ui::screen_bg())))
+            .when(!stop, |d| d.child(Icon::new(IconName::ArrowUp).small().text_color(ui::screen_bg())))
+            .into_any_element(),
+        _ if stop => shared_stop_button(id, blocked)
+            .tooltip(if local_shortcuts { format!("Stop ({})", ui::shortcut(".")) } else { "Stop external agent".into() })
+            .on_click(on_click).into_any_element(),
+        _ => shared_send_button(id, blocked, send_tip).on_click(on_click).into_any_element(),
     }
 }
 
