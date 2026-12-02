@@ -200,7 +200,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.external_space().is_none() {
+        if self.external_space().is_some() { self.reveal_right_tool(LayoutTool::Files, window, cx); } else {
             self.reveal_right_tool(LayoutTool::Files, window, cx);
             cx.emit(WorkspaceEvent::FocusSidebar(SidebarFocus::Files));
         }
@@ -212,7 +212,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.external_space().is_none() {
+        if self.external_space().is_some() { self.reveal_right_tool(LayoutTool::Git, window, cx); } else {
             self.reveal_right_tool(LayoutTool::Git, window, cx);
             cx.emit(WorkspaceEvent::FocusSidebar(SidebarFocus::Changes));
         }
@@ -510,7 +510,7 @@ impl Workspace {
 
     /// Files and Git only poll while their shared view is visible.
     pub fn files_sidebar_visible(&self) -> bool {
-        self.sidebar_visible
+        self.external_space().is_none() && self.sidebar_visible
             && !self.sidebar_memory_active
             && !self.sidebar_history_active
             && !self.sidebar_agents_active
