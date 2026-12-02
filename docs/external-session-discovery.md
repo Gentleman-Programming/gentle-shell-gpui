@@ -1,5 +1,7 @@
 # External session discovery — stage 8B
 
+**Current desktop navigation (9A):** Machines is available only in Configuration → Machines. Use View sessions and Back to machines within that page. Machines no longer has a standalone overlay, a workspace-selector entry, a command-palette entry or a sidebar placement. The sections below record earlier stage implementations; their older navigation instructions are superseded by this entry point. Saved SSH settings, bridge installation and read-only session streaming remain available.
+
 The desktop can poll metadata of sessions already running in a separate terminal.
 It does not start, stop, attach to, prompt, or abort an agent. Native Pi RPC and
 workspace persistence remain unchanged. No new Cargo dependency is required.
