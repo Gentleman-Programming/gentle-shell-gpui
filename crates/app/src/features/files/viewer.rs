@@ -108,6 +108,7 @@ pub struct FileView {
 #[derive(Clone)]
 struct PatchSource {
     root: PathBuf,
+    remote: Option<crate::features::external_discovery::RemoteGitTarget>,
     /// The path relative to `root`, with `/` separators.
     rel: String,
     /// A commit and its first parent; `None` for the work tree.
@@ -413,6 +414,7 @@ impl FileView {
             diff: true,
             patch: Some(PatchSource {
                 root,
+                remote: None,
                 rel: rel_text,
                 commit,
             }),
@@ -429,6 +431,39 @@ impl FileView {
         this
     }
 
+    pub(crate) fn remote_diff(
+        target: crate::features::external_discovery::RemoteGitTarget,
+        rel: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let crumbs = match rel.rsplit_once('/') {
+            Some((dir, leaf)) => (format!("{dir}/"), leaf.to_string()),
+            None => (String::new(), rel.clone()),
+        };
+        let mut this = Self {
+            meta: Meta { language: language(Path::new(&rel)).1, ..Meta::default() },
+            path: PathBuf::new(),
+            crumbs,
+            diff: true,
+            patch: Some(PatchSource { root: PathBuf::new(), remote: Some(target), rel, commit: None }),
+            commit: None,
+            body: Body::Loading,
+            edit: None,
+            markdown: None,
+            focus: cx.focus_handle(),
+            header_width: Rc::default(),
+            diff_mode: DiffMode::Unified,
+            diff_wrap: None,
+        };
+        this.load_diff(false, window, cx);
+        this
+    }
+
+    pub(crate) fn is_remote_diff(&self) -> bool {
+        self.patch.as_ref().is_some_and(|source| source.remote.is_some())
+    }
+
     /// Run git and parse its patch off the UI thread, then show it; `asked`
     /// once the user chose to load it past its soft size limit.
     fn load_diff(&mut self, asked: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -441,13 +476,17 @@ impl FileView {
             let loaded = cx
                 .background_executor()
                 .spawn(async move {
-                    let PatchSource { root, rel, commit } = source;
-                    let patch = match commit {
+                    let PatchSource { root, remote, rel, commit } = source;
+                    let patch = if let Some(target) = remote {
+                        let patch = target.worktree_patch(&rel).await.map_err(|e| Notice::new(IconName::TriangleAlert, "Remote Git diff failed", e))?;
+                        patch_fits(patch.len() as u64, asked)?;
+                        patch
+                    } else { match commit {
                         Some((hash, parent)) => {
                             load_commit_patch(&root, &abs, &hash, parent.as_deref(), asked)
                         }
                         None => load_patch(&root, &abs, &rel, asked),
-                    }?;
+                    }? };
                     Ok((parse_patch(&patch)?, patch.len() as u64))
                 })
                 .await;
@@ -479,6 +518,7 @@ impl FileView {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| self.path.display().to_string());
+        let name = if self.is_remote_diff() { self.crumbs.1.clone() } else { name };
         if let Some(short) = &self.commit {
             format!("{name} · {short}").into()
         } else if self.diff {
@@ -1022,7 +1062,7 @@ impl FileView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(ui::fg())
                             .tooltip({
-                                let full_path = self.path.display().to_string();
+                                let full_path = self.patch.as_ref().and_then(|p| p.remote.as_ref().map(|target| format!("{}:{}/{}", target.source(), target.cwd(), p.rel))).unwrap_or_else(|| self.path.display().to_string());
                                 move |window, cx| ui::tooltip(full_path.clone()).build(window, cx)
                             })
                             .child(self.crumbs.1.clone()),
@@ -1172,6 +1212,7 @@ impl FileView {
                     .xsmall()
                     .icon(Icon::new(IconName::ExternalLink))
                     .tooltip("Open with default app")
+                    .disabled(self.is_remote_diff())
                     .on_click(cx.listener(move |_, _, _, cx| cx.open_with_system(&path))),
             )
             .child({
