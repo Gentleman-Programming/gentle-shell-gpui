@@ -9,11 +9,11 @@ use super::{Source, prompt};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Action {
-    State, SetModel, SetEffort, Files, ReadFile, WriteFile, GitStatus, GitLog, GitDiff, GitStage, GitUnstage, Rename, Compact, Launch,
+    State, SetModel, SetEffort, Files, ReadFile, WriteFile, GitStatus, GitLog, GitDiff, GitStage, GitUnstage, Rename, Compact, Launch, DialogAnswer,
 }
 impl Action {
     pub(super) fn mutates(self) -> bool {
-        matches!(self, Self::SetModel | Self::SetEffort | Self::Rename | Self::Compact | Self::Launch | Self::WriteFile | Self::GitStage | Self::GitUnstage)
+        matches!(self, Self::SetModel | Self::SetEffort | Self::Rename | Self::Compact | Self::Launch | Self::WriteFile | Self::GitStage | Self::GitUnstage | Self::DialogAnswer)
     }
 }
 
@@ -41,7 +41,20 @@ pub(super) struct Capabilities {
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct ContextUsage {
     pub percent: Option<f32>,
+    pub tokens: Option<u64>,
+    #[serde(rename = "contextWindow")]
+    pub context_window: Option<u64>,
 }
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Usage { pub input: u64, pub output: u64, pub cache_read: u64, pub cache_write: u64, pub cost: Option<f64> }
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PlanLimit { pub provider: String, pub label: String, pub percent: f32, pub reset_at: Option<u64> }
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct PendingDialog { pub id: String, pub kind: String, pub title: String, pub message: String, pub options: Vec<String> }
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct HostPrompt { pub kind: String, pub title: Option<String> }
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct State {
     pub enabled: bool,
@@ -52,6 +65,10 @@ pub(super) struct State {
     pub commands: Vec<String>,
     pub context: Option<ContextUsage>,
     pub capabilities: Capabilities,
+    #[serde(default)] pub usage: Option<Usage>,
+    #[serde(default, rename = "planLimits")] pub plan_limits: Vec<PlanLimit>,
+    #[serde(default)] pub dialog: Option<PendingDialog>,
+    #[serde(default, rename = "hostPrompt")] pub host_prompt: Option<HostPrompt>,
 }
 impl State {
     pub(super) fn permits(&self, action: Action) -> bool {
@@ -63,6 +80,7 @@ impl State {
             Action::Rename => self.capabilities.rename,
             Action::Compact => self.capabilities.compact,
             Action::Launch => self.capabilities.launch,
+            Action::DialogAnswer => self.dialog.is_some(),
             Action::Files | Action::ReadFile | Action::WriteFile => self.capabilities.files,
             Action::GitStatus | Action::GitLog | Action::GitDiff | Action::GitStage | Action::GitUnstage => self.capabilities.git,
         }
@@ -141,9 +159,39 @@ pub(super) async fn request(source: Source, instance: String, action: Action, va
     ).await
 }
 
+/// Only typed commands are routed; never forward raw slash or shell commands.
+pub(super) fn slash(text: &str) -> Option<Result<(Action, Option<String>), &'static str>> {
+    let text = text.trim();
+    if !text.starts_with('/') { return None; }
+    let (name, arg) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    let arg = arg.trim();
+    let required = |action| if arg.is_empty() { Err("This command requires an argument") } else { Ok((action, Some(arg.to_owned()))) };
+    let empty = |action| if arg.is_empty() { Ok((action, None)) } else { Err("Unexpected command arguments") };
+    Some(match name {
+        "/model" => required(Action::SetModel),
+        "/thinking" => required(Action::SetEffort),
+        "/name" | "/rename" => required(Action::Rename),
+        "/compact" => empty(Action::Compact),
+        "/session" | "/help" => empty(Action::State),
+        "/files" => Ok((Action::Files, Some(arg.to_owned()))),
+        "/git" | "/git-status" => empty(Action::GitStatus),
+        "/git-history" => empty(Action::GitLog),
+        "/git-diff" => empty(Action::GitDiff),
+        _ => Err("This slash command is not supported remotely. Use the original terminal."),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn slash_commands_are_typed_and_fail_closed() {
+        assert_eq!(slash("/model provider/model"), Some(Ok((Action::SetModel, Some("provider/model".into())))));
+        assert_eq!(slash("/compact"), Some(Ok((Action::Compact, None))));
+        assert!(slash("/compact extra").unwrap().is_err());
+        assert!(slash("/quit").unwrap().is_err());
+        assert!(slash("hello").is_none());
+    }
     #[test]
     fn advanced_receipts_require_exact_runtime_and_action() {
         let receipt = serde_json::json!({"version":1,"type":"advanced_result","instanceId":"a","id":"id","action":"set_model","ok":true,"data":{"accepted":true}});
