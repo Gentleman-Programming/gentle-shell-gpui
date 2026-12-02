@@ -547,8 +547,8 @@ impl ExternalSessionsView {
                     .child(div().truncate().text_sm().child(remote.host.clone()))
                     .child(div().truncate().text_xs().text_color(ui::muted()).child(
                         if remote.password_auth {
-                            if remote.remember_password { "Password · remembered".into() } else { "Password · this app session".into() }
-                        } else { "SSH connection".into() }
+                            if remote.remember_password { "Password · remembered" } else { "Password · this app session" }
+                        } else { "SSH connection" }
                     )))
                 .child(Button::new(("external-edit-machine", ix)).small().ghost().label("Edit")
                     .on_click(cx.listener(move |this, _, window, cx| {
