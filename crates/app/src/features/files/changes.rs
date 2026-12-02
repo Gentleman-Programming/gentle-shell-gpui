@@ -25,7 +25,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::status_color;
-use crate::features::git::{self, ChangeGroup, EntryKind, StatusEntry, WorkTree};
+use crate::features::external_discovery::RemoteGitTarget;
+use crate::features::git::{self, ChangeGroup, EntryKind, RepositoryTarget, StatusEntry, WorkTree};
 use crate::shared::{themes, ui};
 
 const POLL: Duration = Duration::from_secs(3);
@@ -82,7 +83,7 @@ pub fn bind_keys(cx: &mut App) {
 #[derive(Clone, PartialEq)]
 struct Repo {
     /// Status paths are relative to this, not to the sidebar's root.
-    toplevel: PathBuf,
+    toplevel: RepositoryTarget,
     tree: WorkTree,
     /// Shortened path of the repository when the sidebar's root sits inside a larger one.
     repository: Option<String>,
@@ -91,9 +92,17 @@ struct Repo {
 }
 
 impl Repo {
-    fn read(root: &Path, toplevel: PathBuf) -> Option<Self> {
-        let tree = git::work_tree(&toplevel)?;
-        let repository = git::repository_path(root, &toplevel);
+    fn read(root: &RepositoryTarget, toplevel: RepositoryTarget) -> Option<Self> {
+        let (tree, repository) = match &toplevel {
+            RepositoryTarget::Local(top) => (
+                git::work_tree(top)?,
+                git::repository_path(root.local_path()?, top),
+            ),
+            RepositoryTarget::Remote(target) => (
+                smol::block_on(target.work_tree()).ok()?,
+                Some(format!("{}:{}", target.source(), target.cwd())),
+            ),
+        };
         let stashes = if tree.entries.is_empty() {
             git::stash_count(&toplevel)
         } else {
@@ -132,7 +141,7 @@ enum Line {
 }
 
 pub struct ChangesView {
-    root: PathBuf,
+    root: RepositoryTarget,
     /// `None` until the first read, `Some(None)` outside a git work tree.
     repo: Option<Option<Repo>>,
     /// Group by folder (the default) or the flat list; the choice is saved
@@ -178,6 +187,14 @@ impl Focusable for ChangesView {
 
 impl ChangesView {
     pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_target(RepositoryTarget::Local(root), window, cx)
+    }
+
+    pub(crate) fn new_remote(target: RemoteGitTarget, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_target(RepositoryTarget::Remote(target), window, cx)
+    }
+
+    fn new_target(root: RepositoryTarget, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let summary = cx.new(|cx| InputState::new(window, cx).placeholder("Summary"));
         let description = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -265,7 +282,7 @@ impl ChangesView {
         self.repo.as_ref()?.as_ref()?.repository.clone()
     }
 
-    fn toplevel(&self) -> Option<PathBuf> {
+    fn toplevel(&self) -> Option<RepositoryTarget> {
         self.repo
             .as_ref()?
             .as_ref()
@@ -285,7 +302,7 @@ impl ChangesView {
         let root = self.root.clone();
         let known = self.toplevel();
         async move {
-            let toplevel = known.or_else(|| git::toplevel(&root))?;
+            let toplevel = known.or_else(|| root.resolve())?;
             Repo::read(&root, toplevel)
         }
     }
@@ -422,7 +439,7 @@ impl ChangesView {
     /// failure shows git's message under the commit box.
     fn git_op(
         &mut self,
-        job: impl FnOnce(&Path) -> Result<(), String> + Send + 'static,
+        job: impl FnOnce(&RepositoryTarget) -> Result<(), String> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
         let Some(toplevel) = self.toplevel() else {
@@ -464,7 +481,11 @@ impl ChangesView {
             return;
         };
         self.selected = Some((group, path.to_string()));
-        cx.emit(ChangesEvent::OpenDiff(toplevel.join(path)));
+        if let Some(top) = toplevel.local_path() {
+            cx.emit(ChangesEvent::OpenDiff(top.join(path)));
+        } else {
+            self.error = Some("Remote diff preview is not available in this build.".into());
+        }
         cx.notify();
     }
 
@@ -656,7 +677,7 @@ impl ChangesView {
 
     /// Cmd/Ctrl+Enter and the main button: write a message first if there is none.
     fn primary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.summary_text(cx).is_empty() && !self.amend {
+        if self.root.local_path().is_some() && self.summary_text(cx).is_empty() && !self.amend {
             self.generate(window, cx);
         } else {
             self.commit(false, window, cx);
@@ -725,7 +746,9 @@ impl ChangesView {
         if self.generating {
             return;
         }
-        let Some(toplevel) = self.toplevel() else {
+        let Some(toplevel) = self.toplevel().and_then(|top| top.local_path().map(Path::to_path_buf)) else {
+            self.error = Some("Write the commit message manually for an SSH repository.".into());
+            cx.notify();
             return;
         };
         self.generating = true;
@@ -1101,6 +1124,7 @@ impl ChangesView {
         };
         let path = entry.path.clone();
         let menu_entry = entry.clone();
+        let remote = self.root.local_path().is_none();
         // A list item is laid out as its own root, so the row only gets the
         // list's width (and its folder only gives way) when it asks for it:
         // the wrapper takes the full width, the row fills it inside the inset.
@@ -1187,7 +1211,7 @@ impl ChangesView {
                     let (weak, path) = (weak.clone(), entry.path.clone());
                     move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                         let _ = weak.update(cx, |this, cx| {
-                            if let Some(top) = this.toplevel() {
+                            if let Some(top) = this.toplevel().and_then(|top| top.local_path().map(Path::to_path_buf)) {
                                 cx.emit(ChangesEvent::OpenFile(top.join(&path)));
                             }
                         });
@@ -1211,7 +1235,7 @@ impl ChangesView {
                 menu.item(
                     PopupMenuItem::new("Open file")
                         .icon(Icon::new(IconName::File))
-                        .disabled(deleted)
+                        .disabled(deleted || remote)
                         .on_click(open),
                 )
                 .item(
@@ -1242,7 +1266,12 @@ impl ChangesView {
                 return empty_state(IconName::RefreshCw, "Reading git status…").into_any_element();
             }
             Some(None) => {
-                return empty_state(IconName::GitBranch, "Not a git repository").into_any_element();
+                let message = if self.root.local_path().is_some() {
+                    "Not a git repository"
+                } else {
+                    "Remote Git unavailable or not a repository"
+                };
+                return empty_state(IconName::GitBranch, message).into_any_element();
             }
             Some(Some(repo)) => repo,
         };
@@ -1292,7 +1321,7 @@ impl ChangesView {
         let staged = self
             .tree()
             .is_some_and(|t| t.entries.iter().any(|e| e.staged().is_some()));
-        let writes = self.summary_text(cx).is_empty() && !self.amend;
+        let writes = self.root.local_path().is_some() && self.summary_text(cx).is_empty() && !self.amend;
         // "Generate" alone keeps the footer inside the sidebar; the tooltip
         // and the menu spell out "Generate message".
         let (primary_label, primary_tip) = if writes {
@@ -1349,7 +1378,7 @@ impl ChangesView {
                                     .xsmall()
                                     .icon(Icon::new(IconName::Sparkles))
                                     .loading(self.generating)
-                                    .disabled(!ready || working || !staged)
+                                    .disabled(!ready || working || !staged || self.root.local_path().is_none())
                                     .tooltip(
                                         "Write the message from the staged diff with Gentle Shell",
                                     )
@@ -1656,7 +1685,7 @@ mod tests {
         let (view, cx) =
             cx.add_window_view(|window, cx| ChangesView::new(root.clone(), window, cx));
         let repo = |raw: &str| Repo {
-            toplevel: root.clone(),
+            toplevel: RepositoryTarget::Local(root.clone()),
             tree: parse_status_v2(raw),
             repository: None,
             stashes: 0,
@@ -1711,7 +1740,7 @@ mod tests {
         let (view, cx) =
             cx.add_window_view(|window, cx| ChangesView::new(root.clone(), window, cx));
         let repo = |raw: &str| Repo {
-            toplevel: root.clone(),
+            toplevel: RepositoryTarget::Local(root.clone()),
             tree: parse_status_v2(raw),
             repository: None,
             stashes: 0,
