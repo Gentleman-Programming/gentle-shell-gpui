@@ -212,7 +212,7 @@ async fn resolve(host: &str, password: Option<&Arc<Secret>>) -> Result<Locator, 
 }
 
 fn invocation(locator: &Locator, operation: &str, id: Option<&str>) -> Result<String, String> {
-    if !matches!((operation, id), ("list", None) | ("attach" | "watch", Some(_))) {
+    if !matches!((operation, id), ("list", None) | ("attach" | "watch" | "prompt", Some(_))) {
         return Err("Invalid remote desktop operation".into());
     }
     if let Some(id) = id
