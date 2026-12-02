@@ -1209,54 +1209,18 @@ impl SessionView {
                 streaming,
                 error,
             } => {
-                let mut column = v_flex().w_full().gap_3();
-                // The answer shows whole once the message ends, not as it
-                // streams in: half-built tables and lists jump around.
-                let has_text = !*streaming
-                    && blocks
-                        .iter()
-                        .any(|b| matches!(b, Block::Text(t) if !t.is_empty()));
-                // While the agent writes, the petal line beside the answer
-                // marks it live (the composer's orbit is the turn's one
-                // moving indicator); when it's done, the line fades and the
-                // text, shown whole at once, fades in along it.
+                let has_text = !*streaming && blocks.iter().any(|b| matches!(b, Block::Text(t) if !t.is_empty()));
                 let settle = self.answer_settle(ix, *streaming);
                 let text_alpha = settle.map_or(1., |k| k * k * (3. - 2. * k));
-                let mut thinking_live = false;
-                // The answer starts a step away from the thought before it,
-                // so the eye finds where to begin reading.
-                let mut after_thought = false;
-                for (block_ix, block) in blocks.iter().enumerate() {
-                    match block {
-                        Block::Text(_) if *streaming => {}
-                        Block::Text(text) => {
-                            if let Some((state, ..)) = self.markdown.get(&(ix, block_ix)) {
-                                column = column.child(
-                                    shared_answer_body()
-                                        .opacity(text_alpha)
-                                        .when(std::mem::take(&mut after_thought), |d| {
-                                            d.pt(rems(8. / 16.))
-                                        })
-                                        .child(self.markdown_view(
-                                            state,
-                                            text,
-                                            ("mermaid-install", ix * 64 + block_ix),
-                                            (ix, block_ix),
-                                            cx,
-                                        )),
-                                );
-                            }
-                        }
-                        Block::Thinking(text) if !text.trim().is_empty() => {
-                            let live = *streaming && block_ix + 1 == blocks.len();
-                            thinking_live |= live;
-                            after_thought = true;
-                            column =
-                                column.child(self.render_thinking(ix, block_ix, text, live, cx));
-                        }
-                        _ => {}
-                    }
-                }
+                let (mut column, thinking_live) = shared_assistant_blocks(
+                    blocks, *streaming, text_alpha, cx,
+                    |block_ix, text, cx| {
+                        self.markdown.get(&(ix, block_ix)).map(|(state, ..)| {
+                            self.markdown_view(state, text, ("mermaid-install", ix * 64 + block_ix), (ix, block_ix), cx)
+                        })
+                    },
+                    |block_ix, text, live, cx| self.render_thinking(ix, block_ix, text, live, cx),
+                );
                 if *streaming && !thinking_live {
                     let since = self.live.turn.map(|t| t.elapsed());
                     column = column.child(working_indicator(
@@ -3225,6 +3189,37 @@ fn folder_missing_action(id: &'static str, style: impl FnOnce(Button) -> Button)
         .child(style(Button::new(id).small()).min_w_0().flex_shrink(1.))
 }
 
+/// Both transports use the same ordering, spacing and visibility rules.
+/// Only Markdown resolution and fold state are supplied by the owner.
+fn shared_assistant_blocks<C>(
+    blocks: &[Block], streaming: bool, text_alpha: f32, cx: &mut C,
+    mut markdown: impl FnMut(usize, &str, &mut C) -> Option<Div>,
+    mut thought: impl FnMut(usize, &str, bool, &mut C) -> Div,
+) -> (Div, bool) {
+    let mut column = v_flex().w_full().gap_3();
+    let mut after_thought = false;
+    let mut thinking_live = false;
+    for (index, block) in blocks.iter().enumerate() {
+        match block {
+            Block::Text(text) if !streaming => {
+                if let Some(body) = markdown(index, text, cx) {
+                    column = column.child(shared_answer_body().opacity(text_alpha)
+                        .when(std::mem::take(&mut after_thought), |d| d.pt(rems(8. / 16.)))
+                        .child(body));
+                }
+            }
+            Block::Thinking(text) if !text.trim().is_empty() => {
+                let live = streaming && index + 1 == blocks.len();
+                thinking_live |= live;
+                after_thought = true;
+                column = column.child(thought(index, text, live, cx));
+            }
+            _ => {}
+        }
+    }
+    (column, thinking_live)
+}
+
 fn shared_answer_body() -> Div {
     div().text_size(rems(14. / 16.)).text_color(ui::fg())
 }
@@ -3790,33 +3785,27 @@ pub(crate) fn render_remote_chat_item(
                 .child(remote_copy(subkey("copy"), text.clone(), true))
         }
         Item::Assistant { blocks, streaming, error } => {
-            let mut column = v_flex().w_full().gap_3().group("assistant");
-            let mut answers = Vec::new();
-            let mut after_thought = false;
-            let mut thinking_live = false;
-            for (index, block) in blocks.iter().enumerate() {
-                match block {
-                    Block::Text(text) if !*streaming => {
-                        column = column.child(shared_answer_body()
-                            .when(std::mem::take(&mut after_thought), |d| d.pt(rems(8. / 16.)))
-                             .child(remote_answer_markdown(subkey(&format!("text-{index}")), text, toggled, on_toggle, cx)));
-                        answers.push(text.as_str());
-                    }
-                    Block::Thinking(text) if !text.trim().is_empty() => {
-                        after_thought = true;
-                        let live = *streaming && index + 1 == blocks.len();
-                        thinking_live |= live;
-                        let fold = format!("{key}-thought-{index}");
-                        let open = live != toggled.contains(&fold);
-                        let toggle = on_toggle.clone();
-                        column = column.child(v_flex().w_full().gap_1p5()
-                            .child(shared_thought_header(SharedString::from(fold.clone()), live, open, None)
-                                .on_click(move |_, _, cx| toggle(fold.clone(), cx)))
-                            .when(open, |d| d.child(thought_text(text.trim().to_owned().into()))));
-                    }
-                    _ => {}
-                }
-            }
+            let mut context = cx;
+            let (mut column, thinking_live) = shared_assistant_blocks(
+                blocks, *streaming, 1., &mut context,
+                |index, text, cx| Some(remote_answer_markdown(subkey(&format!("text-{index}")), text, toggled, on_toggle, cx)),
+                |index, text, live, _| {
+                    let fold = format!("{key}-thought-{index}");
+                    let open = live != toggled.contains(&fold);
+                    let toggle = on_toggle.clone();
+                    v_flex().w_full().gap_1p5()
+                        .child(shared_thought_header(SharedString::from(fold.clone()), live, open, None)
+                            .on_click(move |_, _, cx| toggle(fold.clone(), cx)))
+                        .when(open, |d| d.child(thought_text(text.trim().to_owned().into())))
+                },
+            );
+            column = column.group("assistant");
+            let answers: Vec<_> = if *streaming { Vec::new() } else {
+                blocks.iter().filter_map(|block| match block {
+                    Block::Text(text) if !text.trim().is_empty() => Some(text.trim()),
+                    _ => None,
+                }).collect()
+            };
             if *streaming && !thinking_live {
                 column = column.child(h_flex().gap_2().items_center()
                     .child(div().text_color(ui::petal()).child("✿"))
