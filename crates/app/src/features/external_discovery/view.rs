@@ -38,6 +38,8 @@ pub struct ExternalSessionsView {
     install_confirm: bool,
     enabled: bool,
     automatic_local: bool,
+    show_advanced: bool,
+    show_add_machine: bool,
     advanced_local: bool,
     advanced_remote: bool,
     password_auth: bool,
@@ -69,7 +71,7 @@ impl ExternalSessionsView {
             .try_global::<ExternalDiscovery>()
             .and_then(|c| c.configuration_error.clone());
         let workspace_search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search external workspaces by path or machine")
+            InputState::new(window, cx).placeholder("Search workspaces or machines")
         });
         let search_subscription = cx.subscribe_in(
             &workspace_search,
@@ -106,6 +108,8 @@ impl ExternalSessionsView {
             install_confirm: false,
             enabled: config.enabled,
             automatic_local: config.automatic_local,
+            show_advanced: false,
+            show_add_machine: false,
             advanced_local: !config.automatic_local || config.remotes.iter().any(|r| !r.cli.is_empty()),
             advanced_remote: false,
             password_auth: false,
@@ -270,6 +274,15 @@ impl ExternalSessionsView {
         cx.notify();
     }
 
+    fn connect_machine(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving { return; }
+        self.add_remote(window, cx);
+        if self.notice.is_some() { return; }
+        self.enabled = true;
+        self.show_add_machine = false;
+        self.apply(cx);
+    }
+
     fn apply(&mut self, cx: &mut Context<Self>) {
         if self.saving { return; }
         if [
@@ -363,6 +376,7 @@ impl ExternalSessionsView {
                 match result {
                     Ok(()) => {
                         this.pending_passwords.clear();
+                        this.show_add_machine = false;
                         this.base_config = config;
                         this.notice = None;
                         this.editing = this.settings_only;
@@ -422,7 +436,7 @@ impl ExternalSessionsView {
                         } else if this.ssh_aliases.is_empty() {
                             "No literal SSH aliases found in your SSH config.".into()
                         } else {
-                            "Select aliases to add. Nothing connects until Save and apply.".into()
+                            "Select the computers you want to connect.".into()
                         });
                     }
                     Err(error) => {
@@ -439,7 +453,8 @@ impl ExternalSessionsView {
         if self.saving { return; }
         let selected = std::mem::take(&mut self.ssh_selected);
         let count = selected.iter().filter(|host| super::ssh_config::add_alias(&mut self.remotes, host)).count();
-        self.ssh_notice = Some(format!("Added {count} machine(s). Save and apply to connect (maximum 32)."));
+        self.ssh_notice = Some(format!("Added {count} machine(s)."));
+        if count > 0 { self.enabled = true; self.apply(cx); }
         cx.notify();
     }
 
@@ -466,7 +481,7 @@ impl ExternalSessionsView {
     fn start_install(&mut self, cx: &mut Context<Self>) {
         if self.saving || !self.install_confirm { return; }
         let mut source = Self::value(&self.install_source, cx);
-        if source.is_empty() { source = self.suggested_source.clone().unwrap_or_default(); }
+        if source.is_empty() { source = self.suggested_source.clone().unwrap_or_else(|| super::installer::DEFAULT_SOURCE.to_owned()); }
         if !super::installer::valid_source(&source) {
             self.notice = Some("Enter a pinned Git source for gentle-session-bridge (40-character commit SHA).".into());
             cx.notify();
@@ -505,7 +520,7 @@ impl ExternalSessionsView {
             cx.update(|cx| cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
                 catalog.installing = false;
                 catalog.install_notice = Some(match result {
-                    Ok(()) => format!("Package installed on {label}. Start a new Gentle Shell session with the extension; existing agents are untouched. Save and apply to retry discovery."),
+                    Ok(()) => format!("Bridge installed on {label}. Start a new Gentle Shell agent with the extension to register it. Existing agents are untouched."),
                     Err(error) => error,
                 });
             }));
@@ -526,15 +541,16 @@ impl ExternalSessionsView {
             h_flex()
                 .gap_2()
                 .child(v_flex().flex_1().min_w_0()
-                    .child(div().truncate().text_sm().child(format!("{} · {}", remote.id, remote.host)))
+                    .child(div().truncate().text_sm().child(remote.host.clone()))
                     .child(div().truncate().text_xs().text_color(ui::muted()).child(
                         if remote.password_auth {
                             if remote.remember_password { "Password · remembered".into() } else { "Password · this app session".into() }
-                        } else if remote.cli.is_empty() { "Automatic discovery · SSH keys".into() } else { remote.cli }
+                        } else { "SSH connection".into() }
                     )))
                 .child(Button::new(("external-edit-machine", ix)).small().ghost().label("Edit")
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this.saving { return; }
+                        this.show_add_machine = true;
                         this.advanced_remote = !edit.cli.is_empty();
                         this.password_auth = edit.password_auth;
                         this.remember_password = edit.remember_password;
@@ -552,6 +568,7 @@ impl ExternalSessionsView {
                             this.pending_passwords.remove(&remote.host);
                         }
                         this.remotes.retain(|r| r.id != id);
+                        this.apply(cx);
                         cx.notify();
                     })))
         }).collect();
@@ -600,16 +617,16 @@ impl ExternalSessionsView {
             .gap_3()
             .child(div().text_sm().text_color(ui::muted()).child("Discover local and remote sessions automatically. SSH always verifies the remote host key."))
             .when(changed, |d| d.child(div().text_xs().text_color(ui::warning()).child("Saved settings changed in another view. Reload before applying.")))
-            .child(Button::new("external-reload-settings").small().ghost().label("Reload saved settings")
-                .on_click(cx.listener(|this, _, window, cx| this.reload_machine_settings(window, cx))))
-            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Machine status"))
+            .when(changed, |d| d.child(Button::new("external-reload-settings").small().ghost().label("Reload saved settings")
+                .on_click(cx.listener(|this, _, window, cx| this.reload_machine_settings(window, cx)))))
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Connected computers"))
             .children(machine_status)
             .child(h_flex().gap_2()
                 .child(div().flex_1().text_sm().child("External discovery"))
                 .child(Button::new("external-enable").small().ghost().selected(self.enabled)
                     .label(if self.enabled { "Enabled" } else { "Disabled" })
-                    .on_click(cx.listener(|this, _, _, cx| { this.enabled = !this.enabled; cx.notify(); }))))
-            .child(h_flex().gap_2()
+                    .on_click(cx.listener(|this, _, _, cx| { if this.saving { return; } this.enabled = !this.enabled; this.apply(cx); cx.notify(); }))))
+            .when(self.show_advanced, |d| d.child(h_flex().gap_2()
                 .child(div().flex_1().text_sm().child("Local discovery"))
                 .child(ui::segmented(
                     "external-local-mode",
@@ -620,11 +637,11 @@ impl ExternalSessionsView {
                         if !this.automatic_local { this.advanced_local = true; }
                         cx.notify();
                     }),
-                )))
-            .when(self.automatic_local, |d| d.child(
+                ))))
+            .when(self.show_advanced && self.automatic_local, |d| d.child(
                 div().text_xs().text_color(ui::muted()).child("Start Gentle Shell with the updated bridge extension once. The local machine will be discovered without paths.")
             ))
-            .when(self.automatic_local, |d| d.child(
+            .when(self.show_advanced && self.automatic_local, |d| d.child(
                 Button::new("external-advanced-local").small().ghost()
                     .label(if self.advanced_local { "Hide advanced paths" } else { "Advanced paths (legacy SSH)" })
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -632,13 +649,28 @@ impl ExternalSessionsView {
                         cx.notify();
                     }))
             ))
-            .when(!self.automatic_local || self.advanced_local, |d| d
+            .when(self.show_advanced && (!self.automatic_local || self.advanced_local), |d| d
                 .child(Self::field("Discovery executable", &self.bin))
                 .child(Self::field("Local CLI", &self.cli))
                 .child(Self::field("Local Node (optional)", &self.node)))
             .child(div().pt_2().font_weight(FontWeight::SEMIBOLD).child("Remote machines"))
-            .child(div().text_xs().text_color(ui::muted()).child("Enter an SSH alias or user@host. The bridge and active sessions are discovered automatically."))
             .children(rows)
+            .child(Button::new("machines-add-toggle").small().ghost().label(if self.show_add_machine { "Cancel" } else { "Add machine" })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.saving { return; }
+                    this.show_add_machine = !this.show_add_machine;
+                    if !this.show_add_machine {
+                        for field in [&this.remote_id, &this.remote_host, &this.remote_cli, &this.remote_node, &this.password] {
+                            field.update(cx, |s, cx| s.set_value("", window, cx));
+                        }
+                        this.password_auth = false;
+                        this.remember_password = false;
+                        this.advanced_remote = false;
+                        this.notice = None;
+                    }
+                    cx.notify();
+                })))
+            .when(self.show_add_machine, |d| d.child(v_flex().gap_2()
             .child(Button::new("ssh-import-scan").small().ghost().label(if self.ssh_scanning { "Reading SSH config…" } else { "Import from SSH config" })
                 .on_click(cx.listener(|this, _, _, cx| this.scan_ssh(cx))))
             .when_some(self.ssh_notice.clone(), |d, note| d.child(div().text_xs().text_color(ui::muted()).child(note)))
@@ -647,6 +679,7 @@ impl ExternalSessionsView {
                     .child(Button::new("ssh-import-selected").small().ghost().label(format!("Import selected ({})", self.ssh_selected.len()))
                         .on_click(cx.listener(|this, _, _, cx| this.import_ssh(cx))))
             ))
+            .child(Self::field("SSH address", &self.remote_host))
             .child(h_flex().gap_2()
                 .child(div().flex_1().text_sm().child("Authentication"))
                 .child(ui::segmented(
@@ -666,7 +699,6 @@ impl ExternalSessionsView {
                         cx.notify();
                     }),
                 )))
-            .child(Self::field(if self.password_auth { "Username@host (direct SSH)" } else { "SSH alias / host" }, &self.remote_host))
             .when(self.password_auth, |d| d
                 .child(Self::field("Password", &self.password))
                 .child(h_flex().gap_2()
@@ -681,7 +713,7 @@ impl ExternalSessionsView {
                             }
                         }))))
                 .child(div().text_xs().text_color(ui::muted()).child("Direct SSH requires a trusted host. Without Remember, the password stays in memory until GPUI exits.")))
-            .when(!self.password_auth, |d| d.child(Button::new("external-advanced-remote").small().ghost()
+            .when(self.show_advanced && !self.password_auth, |d| d.child(Button::new("external-advanced-remote").small().ghost()
                 .label(if self.advanced_remote { "Use automatic discovery" } else { "Advanced remote settings" })
                 .on_click(cx.listener(|this, _, window, cx| {
                     if this.saving { return; }
@@ -692,32 +724,31 @@ impl ExternalSessionsView {
                     }
                     cx.notify();
                 }))))
-            .when(!self.password_auth && self.advanced_remote, |d| d
+            .when(!self.password_auth && (self.show_advanced || self.advanced_remote) && self.advanced_remote, |d| d
                 .child(Self::field("Machine ID (optional)", &self.remote_id))
                 .child(Self::field("Remote CLI (manual)", &self.remote_cli))
                 .child(Self::field("Remote Node (optional)", &self.remote_node)))
-            .child(Button::new("external-add-machine").small().ghost().label("Add / update machine")
-                .on_click(cx.listener(|this, _, window, cx| this.add_remote(window, cx))))
+            .child(Button::new("external-add-machine").primary().label(if self.saving { "Connecting…" } else { "Connect" })
+                .on_click(cx.listener(|this, _, window, cx| this.connect_machine(window, cx))))))
             .when_some(self.notice.clone(), |d, note| d.child(div().text_xs().text_color(ui::warning()).child(note)))
-            .child(Button::new("external-save-config").primary().label(if self.saving { "Applying…" } else { "Save and apply" })
-                .on_click(cx.listener(|this, _, _, cx| this.apply(cx))))
+            .child(Button::new("machines-advanced-toggle").small().ghost().label(if self.show_advanced { "Hide advanced settings" } else { "Advanced settings" })
+                .on_click(cx.listener(|this, _, _, cx| { this.show_advanced = !this.show_advanced; cx.notify(); })))
+            .when(self.show_advanced, |d| d.child(Button::new("external-save-config").primary().label(if self.saving { "Applying…" } else { "Save advanced settings" })
+                .on_click(cx.listener(|this, _, _, cx| this.apply(cx)))))
             .child(div().pt_3().font_weight(FontWeight::SEMIBOLD).child("Install / update session bridge"))
-            .child(div().text_xs().text_color(ui::muted()).child("Select a saved machine and a trusted, commit-pinned Git package source. Runs Gentle Shell's package installer on that machine, without stopping agents."))
+            .child(div().text_xs().text_color(ui::muted()).child("Choose a computer and install the compatible bridge. Existing agents are not stopped."))
             .child(h_flex().gap_1().flex_wrap().children(target_rows))
-            .child(Button::new("bridge-install-suggest").small().ghost()
+            .when(self.show_advanced, |d| d.child(Button::new("bridge-install-suggest").small().ghost()
                 .label(if self.suggesting_source { "Reading local checkout…" } else { "Use installed local bridge source" })
-                .on_click(cx.listener(|this, _, _, cx| this.suggest_install_source(cx))))
+                .on_click(cx.listener(|this, _, _, cx| this.suggest_install_source(cx)))))
             .when_some(self.suggested_source.clone(), |d, source| d.child(div().text_xs().text_color(ui::muted()).child(format!("Suggested source: {source}"))))
-            .child(Self::field("Pinned bridge Git source (optional override)", &self.install_source))
-            .child(Button::new("bridge-install-confirm").small().ghost().selected(self.install_confirm)
-                .label(if self.install_confirm { "Authorized for this operation" } else { "Authorize package installation on selected machine" })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.install_confirm = !this.install_confirm;
-                    cx.notify();
-                })))
+            .when(self.show_advanced, |d| d.child(Self::field("Pinned bridge Git source (optional override)", &self.install_source)))
             .child(Button::new("bridge-install-run").small().ghost()
-                .label(if installing { "Installing…" } else { "Install / update bridge" })
-                .on_click(cx.listener(|this, _, _, cx| this.start_install(cx))))
+                .label(if installing { "Installing…" } else { "Install & connect" })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.install_confirm = true;
+                    this.start_install(cx);
+                })))
             .when_some(install_notice, |d, note| d.child(div().text_xs().text_color(ui::muted()).child(note)))
     }
 }
@@ -837,7 +868,7 @@ fn session_row(source: &str, row: &Session, state: &State, catalog: &ExternalDis
         Some(Phase::Connecting) => "Cancel",
         Some(Phase::Attached) => "Detach",
         Some(Phase::Failed(_)) => "Retry",
-        None => "Attach",
+        None => "Open",
     };
     let attachment_label = match &phase {
         Some(Phase::Connecting) => Some(("Connecting…", ui::muted())),
@@ -874,7 +905,7 @@ fn session_row(source: &str, row: &Session, state: &State, catalog: &ExternalDis
                         .truncate()
                         .text_xs()
                         .text_color(ui::faint())
-                        .child(format!("PID {} · {}", row.pid, row.instance_id)),
+                        .child(format!("Session {}", row.session_id)),
                 ),
         )
         .child(ui::chip(label, color).flex_shrink_0()))
@@ -882,9 +913,9 @@ fn session_row(source: &str, row: &Session, state: &State, catalog: &ExternalDis
             h_flex().gap_2()
                 .when_some(attachment_label, |d, (label, color)| d.child(ui::chip(label, color)))
                 .child(div().flex_1())
-                .when(can_open_chat, |d| d.child(Button::new(chat_id).small().ghost().label("Read chat")
+                .when(can_open_chat, |d| d.child(Button::new(chat_id).small().ghost().label("Open session")
                     .on_click(move |_, _, cx| super::chat_stream::open(chat_key.clone(), cx))))
-                .when(active || can_attach, |d| {
+                .when(active || (can_attach && !automatic), |d| {
                     d.child(Button::new(button_id).small().ghost().label(action_label)
                         .on_click(move |_, _, cx| {
                             if active { attachment::detach(&key, cx); }
@@ -1006,7 +1037,7 @@ fn source_section(
                         State::Ready if selected.is_some() => {
                             "No running sessions remain in this workspace."
                         }
-                        State::Ready if !query.is_empty() => "No matching external workspaces.",
+                        State::Ready if !query.is_empty() => "No matching workspaces.",
                         State::Ready => "No running sessions found.",
                         State::Unavailable(_) => "No last-known sessions.",
                     }),
@@ -1065,7 +1096,7 @@ impl Render for ExternalSessionsView {
             .enumerate()
             .map(|(ix, id)| {
                 let active = self.source == id;
-                let label = id.clone().unwrap_or_else(|| "All machines".into());
+                let label = id.as_ref().map(|id| if id == "local" { "This computer".to_owned() } else { id.clone() }).unwrap_or_else(|| "All machines".into());
                 Button::new(("external-source", ix))
                     .small()
                     .ghost()
@@ -1099,14 +1130,14 @@ impl Render for ExternalSessionsView {
                                 .text_base()
                                 .when(self.docked, |d| d.text_sm())
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(if self.docked { "External" } else { "External sessions" }),
+                                .child("Machines"),
                         )
                         .child(
                             Button::new("external-settings")
                                 .small()
                                 .ghost()
                                 .selected(self.editing)
-                                .label(if self.editing { "Sessions" } else { "Configure" })
+                                .label(if self.editing { "Sessions" } else { "Manage" })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.editing = !this.editing;
                                     cx.notify();
@@ -1172,7 +1203,7 @@ impl Render for ExternalSessionsView {
                                 })
                                 .when(sections.is_empty(), |d| {
                                     d.child(div().py_4().text_sm().text_color(ui::muted()).child(
-                                        "Discovery is disabled or no sources are configured. Open Configure to get started.",
+                                        "No machines connected. Open Manage to get started.",
                                     ))
                                 })
                                 .children(sections),
@@ -1186,7 +1217,7 @@ impl Render for ExternalSessionsView {
                         .border_color(ui::border())
                         .text_xs()
                         .text_color(ui::muted())
-                        .child("Attach / Detach affects only the connection. Closing this view does not stop agents."),
+                        .child("Closing a session view does not stop the original agent."),
                 );
         if self.docked {
             panel.into_any_element()
