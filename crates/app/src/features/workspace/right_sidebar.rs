@@ -73,6 +73,12 @@ impl Workspace {
         let view = cx.new(|cx| crate::features::files::ChangesView::new_remote(target, window, cx));
         let visible = self.sidebar_visible;
         view.update(cx, |view, cx| view.set_visible(visible, cx));
+        let owner = key.clone();
+        cx.subscribe_in(&view, window, move |this, _, event: &crate::features::files::RemoteDiff, window, cx| {
+            if this.external_space() == Some(&owner) {
+                this.open_remote_diff(event, window, cx);
+            }
+        }).detach();
         self.sidebar_remote_changes = Some((key, view));
         cx.notify();
         Ok(())
