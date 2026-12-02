@@ -157,8 +157,8 @@ impl Workspace {
         }
     }
 
-    /// A separate, read-only section: external workspaces never become native
-    /// tab indices or saved workspace folders.
+    /// Discovered machine workspaces share the workspace navigator without
+    /// being mistaken for native workspace folders or tab indices.
     fn external_workspace_sidebar(&self, compact: bool, cx: &mut Context<Self>) -> Option<Div> {
         use crate::features::external_discovery::{ExternalDiscovery, WorkspaceSummary};
         let catalog = cx.try_global::<ExternalDiscovery>()?;
@@ -191,12 +191,11 @@ impl Workspace {
                     .small()
                     .ghost()
                     .icon(Icon::new(IconName::Globe))
-                    .label(format!("External workspaces ({count})"))
+                    .label(format!("Machines ({count} workspaces)"))
                     .on_click(cx.listener(|this, _, window, cx| this.open_external_sessions(window, cx))),
             );
         for (ix, group) in groups.into_iter().take(12).enumerate() {
             let key = group.key;
-            let tooltip = format!("{} · {}", group.machine, key.cwd);
             let color = if group.live { ui::fg() } else { ui::muted() };
             let machine = if group.live {
                 group.machine
@@ -218,7 +217,6 @@ impl Workspace {
                     .rounded_md()
                     .cursor_pointer()
                     .hover(|d| d.bg(ui::surface_hover()))
-                    .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_external_workspace(Some(key.clone()), window, cx);
                     }))
@@ -234,7 +232,7 @@ impl Workspace {
             );
         }
         if count > 12 {
-            section = section.child(div().px_2().text_xs().text_color(ui::muted()).child(format!("{} more in External sessions", count - 12)));
+            section = section.child(div().px_2().text_xs().text_color(ui::muted()).child(format!("{} more in Machines", count - 12)));
         }
         Some(section)
     }
