@@ -70,7 +70,7 @@ impl Workspace {
         let view = cx.new(|cx| ExternalAgentView::new(descriptor, window, cx));
         view.update(cx, |view, cx| view.init_project_dock(cx));
         let project_subscription = cx.subscribe_in(&view, window, |this, agent, event: &crate::features::external_discovery::OpenRemoteProject, _, cx| {
-            if this.active_external_agent().as_ref() == Some(&agent) {
+            if this.active_external_agent().as_ref() == Some(agent) {
                 this.reveal_external_project(event.0, cx);
             }
         });
