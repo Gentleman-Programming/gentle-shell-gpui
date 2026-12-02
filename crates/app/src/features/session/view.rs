@@ -28,7 +28,7 @@ use gentle_core::transcript::{Block, Item, NoticeLevel, ToolStatus, assistant_vi
 mod activity;
 mod cards;
 mod composer;
-pub(crate) use composer::{ComposerLayout, external_composer_controls, external_effort_button, external_model_button, shared_action_ring, shared_attach_button, shared_composer_dock, shared_composer_layout, shared_composer_shell, shared_style_action};
+pub(crate) use composer::{ComposerLayout, external_composer_controls, external_effort_button, external_model_button, external_stat_chip, shared_action_ring, shared_attach_button, shared_composer_dock, shared_composer_layout, shared_composer_shell, shared_style_action};
 mod dialogs;
 mod effort;
 mod history_picker;
