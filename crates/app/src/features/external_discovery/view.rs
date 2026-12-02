@@ -918,67 +918,6 @@ impl RowStatus {
     }
 }
 
-// Temporary diagnostic surface for 9A. Native chat tabs and rich transcript
-// rendering are deliberately independent follow-up stages.
-pub(super) fn chat_preview(entry: &super::chat_stream::Entry, key: &Key, can_retry: bool) -> Div {
-    use super::chat_stream::{Phase as ChatPhase, Row, RowPhase, Status};
-    let phase = match &entry.phase {
-        ChatPhase::Connecting => "Connecting to chat…".to_owned(),
-        ChatPhase::Refreshing => "Loading conversation…".to_owned(),
-        ChatPhase::Live => "Live chat · read only".to_owned(),
-        ChatPhase::Failed(error) => format!("Disconnected · {error}"),
-    };
-    let retry_key = key.clone();
-    let failed = matches!(entry.phase, ChatPhase::Failed(_));
-    let suffix = format!("{}-{}", key.source, key.instance);
-    let mut body = v_flex().gap_2().p_2().rounded_md().border_1().border_color(ui::border())
-        .child(h_flex().gap_2()
-            .child(div().flex_1().min_w_0().text_xs().text_color(if failed { ui::warning() } else { ui::muted() }).child(phase))
-            .when(failed && can_retry, |d| d.child(
-                Button::new(SharedString::from(format!("external-chat-retry-{suffix}"))).small().ghost().label("Reconnect")
-                    .on_click(move |_, _, cx| super::chat_stream::open(retry_key.clone(), cx))
-            )));
-    if let Some(transcript) = &entry.transcript {
-        let status = if transcript.status == Status::Working { "Working" } else { "Idle" };
-        body = body.child(div().text_xs().text_color(ui::muted()).child(format!("{status} · {} messages and events", transcript.rows.len())));
-        if transcript.rows.is_empty() {
-            body = body.child(div().text_xs().text_color(ui::muted()).child("No messages in this session yet."));
-        }
-        let start = transcript.rows.len().saturating_sub(30);
-        if start > 0 {
-            body = body.child(div().text_xs().text_color(ui::muted()).child(format!("Preview: last 30 of {} rows", transcript.rows.len())));
-        }
-        for row in &transcript.rows[start..] {
-            let (role, text, streaming) = match row {
-                Row::Message { phase, message, .. } => {
-                    let role = message.get("role").and_then(serde_json::Value::as_str).unwrap_or("Message");
-                    let content = message.get("content");
-                    let text = match content {
-                        Some(serde_json::Value::String(text)) => text.clone(),
-                        Some(serde_json::Value::Array(parts)) => parts.iter().filter_map(|part| part.get("text").and_then(serde_json::Value::as_str)).collect::<Vec<_>>().join("\n"),
-                        _ => message.get("preview").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned(),
-                    };
-                    (role.to_owned(), text, *phase == RowPhase::Streaming)
-                }
-                Row::Tool { phase, event, .. } => (
-                    "Tool".to_owned(),
-                    event.get("toolName").and_then(serde_json::Value::as_str).unwrap_or("Active tool").to_owned(),
-                    *phase == RowPhase::Streaming,
-                ),
-            };
-            let mut chars = text.chars();
-            let mut text: String = chars.by_ref().take(4000).collect();
-            if chars.next().is_some() { text.push_str("\n[Preview shortened]"); }
-            if text.is_empty() { text = "[Non-text content]".into(); }
-            body = body.child(v_flex().gap_1()
-                .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(ui::muted())
-                    .child(if streaming { format!("{role} · streaming") } else { role }))
-                .child(div().text_sm().text_color(ui::fg()).child(text)));
-        }
-    }
-    body
-}
-
 fn session_row(source: &str, row: &Session, state: &State, catalog: &ExternalDiscovery, emitter: &WeakEntity<ExternalSessionsView>) -> Div {
     let (label, color) = row_status(row, state).display();
     let key = Key { source: source.into(), instance: row.instance_id.clone() };
