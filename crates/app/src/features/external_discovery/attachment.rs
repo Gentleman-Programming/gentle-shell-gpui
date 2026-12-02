@@ -125,9 +125,13 @@ impl ExternalDiscovery {
         self.attachments.retain(|key, _| {
             key.source != source || rows.iter().any(|row| row.instance_id == key.instance)
         });
-        self.chats.retain(|key, _| {
-            key.source != source || rows.iter().any(|row| row.instance_id == key.instance)
-        });
+        for (key, entry) in &mut self.chats {
+            if key.source == source && !rows.iter().any(|row| {
+                row.instance_id == key.instance && row.process_state == ProcessState::Running
+            }) {
+                entry.unavailable("External runtime is no longer running. Last known history is retained.");
+            }
+        }
     }
 
     fn accept_phase(&mut self, key: &Key, token: u64, phase: Phase) {
