@@ -29,7 +29,7 @@ use gentle_core::transcript::{Block, Item, NoticeLevel, ToolStatus, assistant_vi
 mod activity;
 mod cards;
 mod composer;
-pub(crate) use composer::{shared_action_ring, shared_composer_bar, shared_composer_card, shared_composer_pill, shared_composer_prompt, shared_composer_shell, shared_composer_soft, shared_prompt_strip, shared_style_action};
+pub(crate) use composer::{ComposerLayout, external_composer_controls, shared_action_ring, shared_attach_button, shared_composer_dock, shared_composer_layout, shared_composer_shell, shared_style_action};
 mod dialogs;
 mod effort;
 mod history_picker;
@@ -2105,32 +2105,11 @@ impl Render for SessionView {
                 let (composer, strip) = self.render_composer(rem_size, cx);
                 // Bar docks the composer in a strip across the pane, on a
                 // hairline; Prompt adds its status strip along the bottom.
-                let dock = super::input_style::style(cx) == InputStyle::Bar;
-                main.child(
-                    h_flex()
-                        .w_full()
-                        .justify_center()
-                        .map(|d| if narrow { d.px_3() } else { d.px_6() })
-                        .when(dock, |d| {
-                            d.pt_3()
-                                .border_t_1()
-                                .border_color(ui::border())
-                                .bg(ui::surface().opacity(0.35))
-                                // Its bottom corners follow the pane's.
-                                .rounded_b_xl()
-                        })
-                        .pb_2()
-                        .child(
-                            // The `@` menu opens over the composer, above it.
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .max_w(rems(720. / 16.))
-                                .gap_1p5()
-                                .children(self.render_path_menu(cx))
-                                .child(composer),
-                        ),
-                )
+                main.child(shared_composer_dock(
+                    super::input_style::style(cx), narrow,
+                    v_flex().w_full().min_w_0().gap_1p5()
+                        .children(self.render_path_menu(cx)).child(composer),
+                ))
                 .children(strip)
             })
             // The Todos island floats over the top of the conversation, where
@@ -3928,6 +3907,10 @@ fn shared_chat_row(content: impl IntoElement, narrow: bool, tight: bool, card_ga
 
 /// Width is supplied by a pane measurement, never borrowed from ListState
 /// during a virtual row callback (GPUI is already laying out that state).
+pub(crate) fn chat_is_tiny(width: f32, rem_size: Pixels) -> bool {
+    width < f32::from(rems(TINY / 16.).to_pixels(rem_size))
+}
+
 pub(crate) fn chat_is_narrow(width: f32, rem_size: Pixels) -> bool {
     width < f32::from(rems(NARROW / 16.).to_pixels(rem_size))
 }
