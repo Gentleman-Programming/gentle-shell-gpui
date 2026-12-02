@@ -391,7 +391,7 @@ impl Workspace {
                     let weak = workspace.clone();
                     let label = format!(
                         "{} · {} · {} agents{}",
-                        group.key.source,
+                        group.machine,
                         group.key.cwd,
                         group.sessions,
                         if group.live { "" } else { " (offline)" },
