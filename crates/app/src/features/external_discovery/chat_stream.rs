@@ -428,6 +428,7 @@ mod tests {
         transcript.apply(seq, event).unwrap();
         assert_eq!(transcript.seq, 5);
         assert_eq!(transcript.rows.len(), 1);
+        assert_eq!(transcript.row_revisions, vec![5]);
         assert!(matches!(&transcript.rows[0], Row::Message { message, phase: RowPhase::Complete, .. } if message["content"] == "answer"));
         assert!(decoder.read(&frame(serde_json::json!({"type":"event","seq":7,"kind":"agent.end","data":{"status":"idle"}})), "agent").is_err());
     }
@@ -443,7 +444,9 @@ mod tests {
         transcript.apply(2, Event::Upsert(tool(RowPhase::Streaming))).unwrap();
         transcript.apply(3, Event::Upsert(tool(RowPhase::Streaming))).unwrap();
         assert_eq!(transcript.rows.len(), 2);
+        assert_eq!(transcript.row_revisions, vec![1, 3]);
         transcript.apply(4, Event::ToolEnd("tool-1".into())).unwrap();
+        assert_eq!(transcript.row_revisions, vec![1]);
         assert_eq!(transcript.rows.len(), 1);
         transcript.apply(5, Event::Status(Status::Idle, None)).unwrap();
         assert_eq!(transcript.status, Status::Idle);
