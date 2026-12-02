@@ -401,10 +401,10 @@ impl ExternalAgentView {
     }
 
     fn navigate_to(&mut self, index: usize) {
-        if let Some(run) = self.tool_runs.iter().find(|run| run.range.contains(&index)) {
-            if self.toggled.insert(run.key.clone()) {
-                self.list.remeasure_range(run.range.clone());
-            }
+        if let Some(run) = self.tool_runs.iter().find(|run| run.range.contains(&index))
+            && self.toggled.insert(run.key.clone())
+        {
+            self.list.remeasure_range(run.range.clone());
         }
         self.list.scroll_to_row(index);
     }
@@ -436,7 +436,7 @@ impl ExternalAgentView {
                                 }
                                 cx.notify();
                             });
-                        })), narrow));
+                        })).debug_selector(move || format!("external-tool-run-{ix}")), narrow));
             }
             if !open {
                 return summary.unwrap_or_else(div);
@@ -448,7 +448,10 @@ impl ExternalAgentView {
         let toggle: ChatFoldAction = Rc::new(move |key, cx| {
             let _ = weak.update(cx, |this, cx| {
                 if !this.toggled.remove(&key) {
-                    if this.toggled.len() >= 8192 { this.toggled.clear(); }
+                    if this.toggled.len() >= 8192 {
+                        this.toggled.clear();
+                        this.list.remeasure_range(0..this.list_rows.len());
+                    }
                     this.toggled.insert(key);
                 }
                 if let Some(index) = this.list_rows.iter().position(|(kind, row_id, _)| *kind == tool && row_id == &id) {
@@ -637,7 +640,7 @@ impl Render for ExternalAgentView {
                 .children(jump))
             .child(v_flex().flex_shrink_0().gap_2().p_3().border_t_1().border_color(ui::border())
                 .child(h_flex().gap_2()
-                    .child(div().flex_1().text_xs().text_color(ui::muted()).child("Closing this chat releases its reader. Running agents remain discoverable."))
+                    .child(div().flex_1().text_xs().text_color(ui::muted()).child(if self.sending_enabled { "Remote control · text only" } else { "Read-only chat" }))
                     .child(Button::new("external-agent-enable-send").small().ghost()
                         .label(if self.sending_enabled { "Read only" } else { "Enable sending" })
                         .on_click(cx.listener(|this, _, _, cx| { this.sending_enabled = !this.sending_enabled; cx.notify(); }))))
@@ -706,6 +709,47 @@ mod tests {
         assert!(cx.debug_bounds("external-history-row-2").is_some());
     }
 
+
+    #[gpui::test]
+    fn external_tool_group_expands_for_search_navigation(cx: &mut TestAppContext) {
+        let request = ExternalAgentRequest {
+            workspace: WorkspaceKey { source: "remote".into(), cwd: "/project".into() },
+            instance: "agent".into(),
+        };
+        let key = request.key();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            let mut catalog = ExternalDiscovery::default();
+            catalog.chats.insert(key, chat_stream::test_entry(vec![
+                chat_stream::Row::Message {
+                    id: "first".into(), phase: chat_stream::RowPhase::Complete,
+                    message: serde_json::json!({"role":"toolResult","toolCallId":"one","toolName":"read","isError":false,"content":"first"}),
+                },
+                chat_stream::Row::Message {
+                    id: "second".into(), phase: chat_stream::RowPhase::Complete,
+                    message: serde_json::json!({"role":"toolResult","toolCallId":"two","toolName":"bash","isError":false,"content":"second"}),
+                },
+            ]));
+            cx.set_global(catalog);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ExternalAgentView::new(ExternalAgentDescriptor {
+                request, title: "test model".into(), machine: "remote".into(),
+            }, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("external-tool-run-1").is_some());
+        assert!(cx.debug_bounds("external-history-row-2").is_none());
+        view.update(cx, |this, cx| {
+            assert_eq!(this.tool_runs.len(), 1);
+            this.navigate_to(1);
+            assert!(this.toggled.contains(&this.tool_runs[0].key));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("external-history-row-2").is_some());
+    }
 
     #[test]
     fn descriptor_requires_matching_workspace_runtime_and_automatic_source() {
