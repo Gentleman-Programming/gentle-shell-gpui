@@ -39,6 +39,19 @@ impl BridgeStatus {
         matches!(self, Self::Installed { managed: true, source: Some(_), .. }) && self.different_revision()
     }
 
+    /// Do not overwrite an unknown, dirty or manually loaded checkout.
+    /// A different repository is a separate installation, not an update.
+    pub(super) fn install_conflict(&self, requested: &str) -> Option<&'static str> {
+        match self {
+            Self::Checking => Some("Wait for the bridge check to finish."),
+            Self::Installed { managed: false, .. } => Some("The registered bridge is in a custom or legacy location. Migrate or remove that registration manually before installing another copy."),
+            Self::Installed { source: None, .. } => Some("The installed revision is unknown or modified. Verify or repair the checkout before updating."),
+            Self::Installed { source: Some(source), .. } if !same_repository(source, requested) =>
+                Some("The installed bridge belongs to another repository. Choose a revision from the same repository or migrate it manually."),
+            _ => None,
+        }
+    }
+
     pub(super) fn summary(&self) -> String {
         match self {
             Self::Checking => "Checking bridge installation…".into(),
@@ -210,6 +223,9 @@ mod tests {
         assert!(decode(Some(0), different.as_bytes(), false, true).can_update());
         let custom = different.replacen("\n1\n1\n", "\n1\n0\n", 1);
         assert!(!decode(Some(0), custom.as_bytes(), false, true).can_update());
+        assert!(decode(Some(0), custom.as_bytes(), false, true).install_conflict(installer::DEFAULT_SOURCE).is_some());
+        assert!(decode(Some(0), dirty.as_bytes(), false, true).install_conflict(installer::DEFAULT_SOURCE).is_some());
+        assert!(status.install_conflict(installer::DEFAULT_SOURCE).is_none());
         let fork = different.replace("javijec", "another");
         assert!(!decode(Some(0), fork.as_bytes(), false, true).different_revision());
         assert_eq!(decode(Some(43), b"", false, false), BridgeStatus::NotFound);
