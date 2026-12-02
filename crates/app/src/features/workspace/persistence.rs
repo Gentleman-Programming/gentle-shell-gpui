@@ -73,7 +73,7 @@ impl Workspace {
 
     pub(super) fn saved_pane(&self, id: PaneId, cx: &App) -> Option<SavedPane> {
         let pane = self.panes.get(&id)?;
-        if pane.item.kind == PaneKind::ExternalAgent { return None; }
+        if pane.item.kind == PaneKind::ExternalAgent || pane.item.view.clone().downcast::<crate::features::files::FileView>().ok().is_some_and(|view| view.read(cx).is_remote_diff()) { return None; }
         Some(SavedPane {
             kind: pane.item.kind,
             cwd: self.pane_cwd(pane, cx),
