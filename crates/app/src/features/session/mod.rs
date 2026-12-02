@@ -28,7 +28,7 @@ mod rpc;
 mod state;
 mod submit;
 mod view;
-pub(crate) use view::{remote_chat_row, render_remote_chat_item};
+pub(crate) use view::{remote_chat_row, render_remote_chat_item, shared_composer_card, shared_composer_shell, shared_send_button, shared_stop_button};
 #[cfg(test)]
 mod view_tests;
 
