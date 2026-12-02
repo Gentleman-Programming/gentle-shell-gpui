@@ -14,6 +14,7 @@ use smol::{future, io::AsyncReadExt as _, process::Command, Timer};
 
 pub(crate) mod askpass;
 mod agent_tab;
+mod prompt;
 mod attachment;
 mod chat_stream;
 mod config;
