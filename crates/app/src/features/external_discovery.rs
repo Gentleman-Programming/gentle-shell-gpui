@@ -432,7 +432,7 @@ fn start_sources(sources: Vec<Source>, cx: &mut App) {
         }
         let id = source.id().to_owned();
         let label = source.remote.as_ref().map_or_else(
-            || "Local machine".to_string(),
+            || "This computer".to_string(),
             |remote| format!("{} · {}", remote.id, remote.host),
         );
         cx.global_mut::<ExternalDiscovery>().sources.insert(
