@@ -15,6 +15,7 @@ use smol::{future, io::AsyncReadExt as _, process::Command, Timer};
 pub(crate) mod askpass;
 mod agent_tab;
 mod prompt;
+mod transcript_view;
 mod attachment;
 mod chat_stream;
 mod config;
@@ -368,6 +369,7 @@ pub struct ExternalDiscovery {
     attachment_token: u64,
     chats: BTreeMap<attachment::Key, chat_stream::Entry>,
     chat_token: u64,
+    prompt_requests: BTreeMap<attachment::Key, prompt::Submission>,
     passwords: BTreeMap<String, Arc<askpass::Secret>>,
     installing: bool,
     saving_settings: bool,
