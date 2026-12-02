@@ -197,6 +197,13 @@ mod tests {
         assert!(!script.contains("gentle-shell install"));
         assert!(!script.contains("npm install"));
         assert!(script.contains("Directory]::Move($backup,$target)"));
+        // A duplicated script body previously broke both the regex and the
+        // Windows SSH command length. Keep one deployment and all guards.
+        assert_eq!(script.matches("Invoke-BridgeGit fetch --depth=1").count(), 1);
+        assert_eq!(script.matches("exit 0").count(), 1);
+        assert!(script.contains("-notmatch '^[0-9a-fA-F]{40}$'"));
+        assert!(script.contains("$head -ne (Get-Content -LiteralPath $m -Raw).Trim()"));
+        assert!(script.contains("status --porcelain --untracked-files=normal"));
         let longest = format!("git:git@github.com:{}/gentle-session-bridge@{SHA}", "a".repeat(100));
         assert!(valid_source(&longest));
         assert!(windows_ssh_install_command(&longest).len() < 8191);
