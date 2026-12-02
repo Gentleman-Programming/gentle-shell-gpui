@@ -359,7 +359,7 @@ pub(super) fn matches_query(rows: &[Row], ix: usize, index: &ToolIndex, query: &
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn render_row(rows: &[Row], ix: usize, index: &ToolIndex, live: bool, narrow: bool, toggled: &HashSet<String>, on_toggle: &ChatFoldAction, cx: &App) -> Div {
+pub(super) fn render_row(rows: &[Row], ix: usize, index: &ToolIndex, live: bool, narrow: bool, toggled: &HashSet<String>, on_toggle: &ChatFoldAction, cx: &App, slots: &crate::shared::overlay::LiveSlots) -> Div {
     let row = &rows[ix];
     let (kind, id) = match row {
         Row::Message { id, .. } => ("message", id),
@@ -382,7 +382,7 @@ pub(super) fn render_row(rows: &[Row], ix: usize, index: &ToolIndex, live: bool,
     v_flex().w_full().children(items.iter().enumerate()
         .filter(|(_, item)| gentle_core::transcript::assistant_visible(item))
         .map(|(index, item)| remote_chat_row(render_remote_chat_item(
-            SharedString::from(format!("external-{kind}-{id}-{index}")), item, toggled, on_toggle, cx), narrow)))
+            SharedString::from(format!("external-{kind}-{id}-{index}")), item, toggled, on_toggle, cx, slots, narrow), narrow)))
 }
 
 #[cfg(test)]
