@@ -695,3 +695,63 @@ locator with installed package, no active sessions, old locator, dirty
 checkout, unsupported legacy layout, changed config during review, failed
 fetch and confirmation cancellation. Test the four-reader limit and verify
 other machines' active chats are not disconnected by diagnostics or updates.
+
+
+## Stage 10E — shared native and external chat presentation (planned)
+
+Schedule after the 10B–10D validation gate and before stage 11. The goal is
+one shared chat presentation and interaction layer, not a second imitation
+of the native UI. This section is a plan, not an implementation or test result.
+
+Current boundary: native `SessionView` owns a `gentle_core::transcript::Transcript`,
+native transcript list and composer, plus a backend tied to `PiProcess`.
+External `ExternalAgentView` owns a separate textarea and renders the bridge's
+bounded row-based transcript through `transcript_view.rs`. Both already use
+native prose styles/Markdown components, but their remaining presentation,
+actions and lifecycle are separate.
+
+Target: shared transcript presentation model, row renderers, virtualized
+scrolling, composer and interaction chrome, with separate local RPC and
+external IPC/SSH adapters. Reuse the native components incrementally; do not
+blindly instantiate SessionView for an external runtime or start a PiProcess
+to view it. Keep ownership, capability availability and host trust explicit.
+Whether to extract a shared view entity or eventually consolidate SessionView
+is a design decision to settle after the dependency inventory.
+
+- 10E.1 — inventory native rendering, event and composer dependencies;
+  define the shared presentation contract and capability flags, preserving
+  the native path and testing it before migrating external rendering.
+- 10E.2 — adapt validated bridge snapshot/delta rows into shared transcript
+  items. Preserve source/instance identity, ordering, stable message IDs,
+  incremental streaming, reset/reconnect and truncation/unsupported-content
+  markers. Cover tool calls/results, thinking, Markdown and fenced code;
+  never fabricate missing information or tool state.
+- 10E.3 — share the native message renderers and transcript list, including
+  bubbles, spacing, fonts, theme, code copy, safe selection/search, folding,
+  scrolling and streaming indicators. Preserve native performance and
+  external transcript memory bounds.
+- 10E.4 — share composer chrome and supported behavior (send, Stop, draft,
+  keyboard shortcuts and status), routing only supported actions through
+  the correct adapter. Unsupported model/effort, attachments, permissions,
+  slash commands, session operations and modal actions remain hidden or
+  clearly disabled until the bridge supports them. Stage 11 extends
+  capabilities, rather than introducing a second presentation.
+- 10E.5 — retire duplicated external-only presentation once equivalent
+  behavior is covered. Validate native/external, local/SSH, Windows/Linux/
+  macOS and both tab layouts. Compare equivalent transcript fixtures at
+  the same theme, font scale and viewport; exercise streaming, reconnect,
+  copy, folding, draft preservation and Stop. Closing an external view
+  must only release its reader, never terminate or spawn the original agent.
+
+Security boundary: do not inherit native local-file reads, image/URL loading,
+path actions, shell execution or repository operations for remote content.
+Such actions require host-aware capabilities and separate explicit design.
+The bridge remains the source of truth for remote session state. Retain
+offline history and draft, prevent duplicate messages/readers, and do not
+regress native chats, workspace grouping, or the existing reader limit.
+
+Acceptance: equivalent supported content and actions use the same shared
+renderer and composer components with the same visual result. Differences
+are limited to connection identity/status and genuinely unsupported
+capabilities. Add automated adapter, UI regression and lifecycle tests,
+plus real-host visual verification before closing the stage.
