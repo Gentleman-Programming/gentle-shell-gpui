@@ -55,12 +55,6 @@ pub(super) fn screen_rows(
             PaletteAction::Sessions,
         ),
         row(
-            IconName::Globe,
-            "Machines",
-            "Discover running agents on local and remote machines",
-            PaletteAction::ExternalWorkspaces,
-        ),
-        row(
             IconName::Brain,
             "Memory",
             "Browse and search Engram, the persistent memory",

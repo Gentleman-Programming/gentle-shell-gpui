@@ -74,6 +74,7 @@ pub struct SettingsView {
     layout_profiles: LayoutProfiles,
     page: SettingsPage,
     machines: Entity<crate::features::external_discovery::ExternalSessionsView>,
+    _machines: Subscription,
     body_scroll: ScrollHandle,
     settings_search: Entity<InputState>,
     _settings_search: Subscription,
@@ -159,6 +160,9 @@ impl SettingsView {
         let layout_profiles = initial.presentation_snapshot(cx);
         let package = packages::PackageUiState::new(window, cx);
         let machines = cx.new(|cx| crate::features::external_discovery::ExternalSessionsView::machine_settings(window, cx));
+        let machines_sub = cx.subscribe(&machines, |_, _, event: &crate::features::external_discovery::OpenAgent, cx| {
+            cx.emit(SettingsEvent::OpenExternalAgent(event.0.clone()));
+        });
         let settings_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Find a setting…"));
         let settings_search_subscription = cx.subscribe(
@@ -201,6 +205,7 @@ impl SettingsView {
             layout_profiles,
             page: SettingsPage::default(),
             machines,
+            _machines: machines_sub,
             body_scroll: ScrollHandle::new(),
             settings_search,
             _settings_search: settings_search_subscription,
@@ -306,6 +311,11 @@ impl SettingsView {
     #[cfg(test)]
     pub fn tabs_sidebar_hidden(&self) -> bool {
         self.tabs_sidebar_hidden
+    }
+
+    pub(crate) fn show_machines(&mut self, cx: &mut Context<Self>) {
+        self.navigate_to(SettingsPage::Machines, cx);
+        self.machines.update(cx, |view, cx| view.show_sessions(cx));
     }
 
     /// Open on the Updates page, where this app's update is installed.

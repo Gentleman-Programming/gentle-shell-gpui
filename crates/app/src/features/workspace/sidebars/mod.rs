@@ -138,7 +138,6 @@ pub(super) fn saved_title(pane: &SavedPane) -> SharedString {
     }
     let kind = match pane.kind {
         PaneKind::Agent => "Agent",
-        PaneKind::ExternalAgent => "External agent",
         PaneKind::Terminal => "Terminal",
         PaneKind::File => "File",
         PaneKind::History => "Git",
@@ -156,116 +155,6 @@ impl Workspace {
         } else {
             self.render_accordion_sidebar(cx)
         }
-    }
-
-    /// Discovered machine workspaces share the workspace navigator without
-    /// being mistaken for native workspace folders or tab indices.
-    fn external_workspace_sidebar(&self, compact: bool, cx: &mut Context<Self>) -> Option<Div> {
-        use crate::features::external_discovery::{ExternalDiscovery, WorkspaceSummary};
-        let catalog = cx.try_global::<ExternalDiscovery>()?;
-        if !catalog.enabled()
-            || self.layout_profiles.current().placement(LayoutTool::ExternalWorkspaces)
-                != ToolPlacement::Left
-        {
-            return None;
-        }
-        let mut groups: Vec<WorkspaceSummary> = catalog.workspaces();
-        let query = self.tab_search.read(cx).value().trim().to_lowercase();
-        if !compact && !query.is_empty() {
-            groups.retain(|group| {
-                group.key.cwd.to_lowercase().contains(&query)
-                    || group.machine.to_lowercase().contains(&query)
-            });
-        }
-        if compact {
-            // The configured left activity rail already supplies its globe.
-            return None;
-        }
-        let count = groups.len();
-        let mut section = v_flex()
-            .gap_1()
-            .pt_2()
-            .border_t_1()
-            .border_color(ui::border())
-            .child(
-                Button::new("sidebar-external-workspaces")
-                    .small()
-                    .ghost()
-                    .icon(Icon::new(IconName::Globe))
-                    .label(format!("Machines ({count} workspaces)"))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_external_sessions(window, cx))),
-            );
-        let mut previous_machine = None;
-        for (ix, group) in groups.into_iter().take(12).enumerate() {
-            let key = group.key;
-            let sessions = catalog.workspace_sessions(&key);
-            let session_workspace = key.clone();
-            if previous_machine.as_ref() != Some(&key.source) {
-                previous_machine = Some(key.source.clone());
-                section = section.child(div().px_2().pt_2().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(ui::muted()).child(group.machine.clone()));
-            }
-            let color = if group.live { ui::fg() } else { ui::muted() };
-            let machine = if group.live {
-                group.machine
-            } else {
-                format!("{} · Last seen", group.machine)
-            };
-            let folder = key
-                .cwd
-                .rsplit(['/', '\\'])
-                .find(|part| !part.is_empty())
-                .unwrap_or(&key.cwd)
-                .to_string();
-            section = section.child(
-                h_flex()
-                    .id(("sidebar-external-group", ix))
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .hover(|d| d.bg(ui::surface_hover()))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_external_workspace(Some(key.clone()), window, cx);
-                    }))
-                    .child(Icon::new(IconName::Folder).xsmall().text_color(color))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().truncate().text_sm().text_color(color).child(folder))
-                            .child(div().truncate().text_xs().text_color(ui::muted()).child(machine)),
-                    )
-                    .child(ui::chip(group.sessions.to_string(), color)),
-            );
-            for (session_ix, session) in sessions.into_iter().take(8).enumerate() {
-                let workspace = session_workspace.clone();
-                let instance = session.instance;
-                let available = session.available;
-                let automatic = catalog.supports_agent_tabs(&workspace.source);
-                let tone = if session.working { ui::accent() } else if available { ui::fg() } else { ui::muted() };
-                section = section.child(h_flex().id(("machine-session", ix * 8 + session_ix))
-                    .pl_6().pr_2().py_1().gap_2().rounded_md().cursor_pointer()
-                    .hover(|d| d.bg(ui::surface_hover()))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if automatic && this.open_external_agent(
-                            crate::features::external_discovery::ExternalAgentRequest {
-                                workspace: workspace.clone(), instance: instance.clone(),
-                            }, window, cx,
-                        ) { return; }
-                        if available && !automatic {
-                            crate::features::external_discovery::open_workspace_session(&workspace, &instance, cx);
-                        }
-                        this.open_external_workspace(Some(workspace.clone()), window, cx);
-                    }))
-                    .child(Icon::new(IconName::Bot).xsmall().text_color(tone))
-                    .child(div().flex_1().min_w_0().truncate().text_sm().text_color(tone).child(session.title)));
-            }
-        }
-        if count > 12 {
-            section = section.child(div().px_2().text_xs().text_color(ui::muted()).child(format!("{} more in Machines", count - 12)));
-        }
-        Some(section)
     }
 
     pub(super) fn sidebar_spaces(&self) -> Vec<SpaceEntry> {

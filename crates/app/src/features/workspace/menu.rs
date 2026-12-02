@@ -358,10 +358,6 @@ impl Workspace {
         .into_iter()
         .map(|index| (index, self.spaces[index].name.clone()))
         .collect();
-        let external = cx
-            .try_global::<crate::features::external_discovery::ExternalDiscovery>()
-            .map(|catalog| catalog.workspaces())
-            .unwrap_or_default();
         self.open_owned_menu(
             "workspace-selector",
             position,
@@ -381,27 +377,6 @@ impl Workspace {
                         let _ = weak.update(cx, |ws, cx| ws.open_workspace_switcher(window, cx));
                     },
                 ));
-                let weak = workspace.clone();
-                menu = menu.separator().item(
-                    PopupMenuItem::new("Machines…").on_click(move |_, window, cx| {
-                        let _ = weak.update(cx, |ws, cx| ws.open_external_sessions(window, cx));
-                    }),
-                );
-                for group in external.into_iter().take(8) {
-                    let weak = workspace.clone();
-                    let label = format!(
-                        "{} · {} · {} agents{}",
-                        group.machine,
-                        group.key.cwd,
-                        group.sessions,
-                        if group.live { "" } else { " (offline)" },
-                    );
-                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                        let _ = weak.update(cx, |ws, cx| {
-                            ws.open_external_workspace(Some(group.key.clone()), window, cx)
-                        });
-                    }));
-                }
                 Self::tab_placement_menu(menu.separator(), layout, compact, workspace)
             },
             window,

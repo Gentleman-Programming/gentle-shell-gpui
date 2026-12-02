@@ -190,10 +190,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.external_space().is_none() {
-            self.reveal_right_tool(LayoutTool::Files, window, cx);
-            cx.emit(WorkspaceEvent::FocusSidebar(SidebarFocus::Files));
-        }
+        self.reveal_right_tool(LayoutTool::Files, window, cx);
+        cx.emit(WorkspaceEvent::FocusSidebar(SidebarFocus::Files));
     }
 
     pub(super) fn on_focus_changes(
@@ -202,10 +200,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.external_space().is_none() {
-            self.reveal_right_tool(LayoutTool::Git, window, cx);
-            cx.emit(WorkspaceEvent::FocusSidebar(SidebarFocus::Changes));
-        }
+        self.reveal_right_tool(LayoutTool::Git, window, cx);
+        cx.emit(WorkspaceEvent::FocusSidebar(SidebarFocus::Changes));
     }
 
     pub(super) fn on_next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -504,7 +500,6 @@ impl Workspace {
             && !self.sidebar_memory_active
             && !self.sidebar_history_active
             && !self.sidebar_agents_active
-            && !self.external_sidebar_active()
     }
 
     pub(super) fn on_open_providers(

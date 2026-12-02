@@ -229,7 +229,6 @@ impl Workspace {
         match action {
             PaletteAction::Providers => self.open_providers(window, cx),
             PaletteAction::Sessions => self.open_sessions(window, cx),
-            PaletteAction::ExternalWorkspaces => self.open_external_sessions(window, cx),
             PaletteAction::Profiles => self.open_profiles(window, cx),
             PaletteAction::Usage => self.open_usage(window, cx),
             PaletteAction::Memory => {
@@ -385,7 +384,7 @@ impl Workspace {
                             this.show_folder(parent.to_path_buf(), window, cx);
                         }
                         this.open_file(path.clone(), window, cx);
-                    },
+                    }
                     ExplorerEvent::Close => {}
                 }
             },
@@ -402,10 +401,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let folder = workspaces::root_key(folder);
-        let existing = self.spaces.iter().enumerate().find_map(|(index, space)| {
-            (space.external.is_none() && workspaces::find_root(std::iter::once(&space.root), &folder).is_some()).then_some(index)
-        });
-        match existing {
+        match self.spaces.iter().enumerate().find_map(|(index, space)| {
+            (space.external.is_none() && workspaces::root_key(space.root.clone()) == folder).then_some(index)
+        }) {
             Some(index) => self.switch_workspace(index, window, cx),
             None => self.create_workspace(None, folder, window, cx),
         }
@@ -723,31 +721,6 @@ impl Workspace {
         self.show_overlay(Overlay::Sessions(view), subscription, window, cx);
     }
 
-    pub(super) fn open_external_sessions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_external_workspace(None, window, cx);
-    }
-
-    pub(super) fn open_external_workspace(
-        &mut self,
-        key: Option<crate::features::external_discovery::WorkspaceKey>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        use crate::features::external_discovery::{ExternalEvent, ExternalSessionsView};
-        let view = cx.new(|cx| {
-            let mut view = ExternalSessionsView::new(window, cx);
-            if let Some(key) = key {
-                view.show_workspace(key);
-            }
-            view
-        });
-        let subscription = cx.subscribe_in(&view, window, |this, _, event: &ExternalEvent, window, cx| match event {
-            ExternalEvent::Close => this.close_overlay(window, cx),
-            ExternalEvent::OpenAgent(request) => { this.open_external_agent(request.clone(), window, cx); }
-        });
-        self.show_overlay(Overlay::ExternalSessions(view), subscription, window, cx);
-    }
-
     fn open_fork(
         &mut self,
         session: Entity<SessionView>,
@@ -845,9 +818,16 @@ impl Workspace {
         }
     }
 
+    pub(super) fn open_machines_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(window, cx);
+        if let Some((Overlay::Settings(view), _)) = &self.overlay {
+            view.update(cx, |view, cx| view.show_machines(cx));
+        }
+    }
+
     pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.start_active_session(window, cx);
-        let cwd = self.active_cwd(cx);
+        let cwd = if self.external_space().is_some() { crate::cli::default_cwd() } else { self.active_cwd(cx) };
         let session = self.active_session();
         let workspace = cx.entity();
         let view = cx.new(|cx| SettingsView::new(cwd, workspace, self, session, window, cx));
@@ -856,6 +836,7 @@ impl Workspace {
             window,
             |this, view, event: &SettingsEvent, window, cx| match event {
                 SettingsEvent::Close => this.close_overlay(window, cx),
+                SettingsEvent::OpenExternalAgent(request) => { this.open_external_agent(request.clone(), window, cx); }
                 SettingsEvent::PresentationChanged(profiles) => {
                     this.apply_presentation(profiles.clone(), window, cx)
                 }

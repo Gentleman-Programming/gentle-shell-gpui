@@ -268,7 +268,7 @@ impl Workspace {
                                     div().size(rems(7. / 16.)).rounded_full().bg(ui::accent()),
                                 )
                                 .into_any_element()
-                            } else if matches!(kind, PaneKind::Agent | PaneKind::ExternalAgent) {
+                            } else if kind == PaneKind::Agent {
                                 div()
                                     .text_size(rems(13. / 16.))
                                     .line_height(relative(1.))
@@ -524,7 +524,6 @@ impl Workspace {
                     | Overlay::Profiles(_)
                     | Overlay::Memory(_)
                     | Overlay::Sessions(_)
-                    | Overlay::ExternalSessions(_)
                     | Overlay::Providers(_),
                 _
             ))
@@ -582,13 +581,6 @@ impl Workspace {
                                 "Resume a past session",
                                 ui::platform_shortcut("⌘⇧O", "Ctrl+Shift+O"),
                                 |this, window, cx| this.open_sessions(window, cx),
-                            ))
-                            .item(entry(
-                                IconName::Globe,
-                                "Machines",
-                                "Discover running agents on local and remote machines",
-                                "",
-                                |this, window, cx| this.open_external_sessions(window, cx),
                             ))
                             .item(entry(
                                 IconName::KeyRound,
@@ -919,16 +911,6 @@ impl Workspace {
                         })),
                 )
                 .into_any_element(),
-            None if self.external_space().is_some() => v_flex()
-                .size_full().items_center().justify_center().gap_3()
-                .text_sm().text_color(ui::muted())
-                .child("No external agent viewers open")
-                .child(Button::new("empty-open-external").primary().small().label("External sessions")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let key = this.external_space().cloned();
-                        this.open_external_workspace(key, window, cx);
-                    })))
-                .into_any_element(),
             None => v_flex()
                 .size_full()
                 .items_center()
@@ -1126,7 +1108,6 @@ mod tests {
                         sidebar_agents: None,
                         sidebar_history_active: false,
                         sidebar_history: None,
-                        sidebar_external: None,
                         layout_profiles: {
                             let mut profiles =
                                 crate::features::workspaces::LayoutProfiles::default();

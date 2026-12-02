@@ -554,7 +554,7 @@ impl Workspace {
             let tab = self.spaces[space].tabs.remove(idx);
             if tab.is_built() {
                 for pane in tab.leaves() {
-                    self.release_pane(pane, cx);
+                    self.panes.remove(&pane);
                 }
             }
         }
@@ -580,7 +580,6 @@ impl Workspace {
             // Kept, the shown workspace gets a fresh agent tab.
             self.after_last_tab(space, window, cx, |this, space, window, cx| {
                 if space == this.current
-                    && this.external_space().is_none()
                     && let Some(root) = this
                         .space()
                         .filter(|s| s.tabs.is_empty())
@@ -780,7 +779,6 @@ impl Workspace {
     fn tabs_in_folder(&self, folder: &Path, cx: &App) -> Vec<(usize, usize, SharedString)> {
         let mut found = Vec::new();
         for (space, entry) in self.spaces.iter().enumerate() {
-            if entry.external.is_some() { continue; }
             for tab in &entry.tabs {
                 let title = match tab.state.unbuilt() {
                     Some(saved) => saved
@@ -868,7 +866,6 @@ fn transfer_tab(spaces: &mut [Space], from: usize, to: usize, id: usize) -> Opti
     if from == to || from >= spaces.len() || to >= spaces.len() {
         return None;
     }
-    if spaces[from].external.is_some() || spaces[to].external.is_some() { return None; }
     let index = spaces[from].tabs.iter().position(|tab| tab.id == id)?;
     let tab = spaces[from].tabs.remove(index);
     after_removal(&mut spaces[from], index);
@@ -1158,18 +1155,6 @@ pub(super) mod tests {
         assert_eq!(space.active, 1);
     }
 
-    #[test]
-    fn external_tabs_cannot_be_transferred_into_local_or_other_machine_spaces() {
-        use crate::features::external_discovery::WorkspaceKey;
-        let mut spaces = vec![space_with("local", &[1]), space_with("remote", &[2]), space_with("other", &[3])];
-        spaces[1].external = Some(WorkspaceKey { source: "remote".into(), cwd: "/same".into() });
-        spaces[2].external = Some(WorkspaceKey { source: "other".into(), cwd: "/same".into() });
-        assert!(transfer_tab(&mut spaces, 1, 0, 2).is_none());
-        assert!(transfer_tab(&mut spaces, 0, 1, 1).is_none());
-        assert!(transfer_tab(&mut spaces, 1, 2, 2).is_none());
-        assert_eq!(spaces.iter().map(|s| s.tabs[0].id).collect::<Vec<_>>(), [1, 2, 3]);
-    }
-
     fn space_with(name: &str, ids: &[usize]) -> Space {
         let mut space = Space::new(name.into(), std::env::temp_dir());
         space.tabs = ids.iter().map(|id| unbuilt(*id, false)).collect();
@@ -1227,7 +1212,6 @@ pub(super) mod tests {
                         sidebar_agents: None,
                         sidebar_history_active: false,
                         sidebar_history: None,
-                        sidebar_external: None,
                         sidebar_visible: false,
                         layout_profiles: crate::features::workspaces::LayoutProfiles::from_saved(
                             &crate::features::workspaces::SavedState {

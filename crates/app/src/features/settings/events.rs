@@ -7,6 +7,7 @@ use crate::features::workspaces::LayoutProfiles;
 
 pub enum SettingsEvent {
     Close,
+    OpenExternalAgent(crate::features::external_discovery::ExternalAgentRequest),
     /// Apply a presentation edit without changing the workspace's sessions.
     PresentationChanged(LayoutProfiles),
     /// Open the application's full profile-routing editor.

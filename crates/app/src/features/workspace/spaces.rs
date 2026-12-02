@@ -205,9 +205,9 @@ impl Workspace {
             return;
         };
         space.sidebar_expanded = true;
-        if let Some(key) = space.external.clone() {
+        if space.external.is_some() {
             if index != self.current { self.switch_workspace(index, window, cx); }
-            self.open_external_workspace(Some(key), window, cx);
+            self.open_machines_settings(window, cx);
             return;
         }
         let root = space.root.clone();

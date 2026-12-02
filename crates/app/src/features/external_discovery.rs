@@ -25,8 +25,8 @@ mod view;
 mod workspaces;
 use config::Config;
 pub use agent_tab::{ExternalAgentDescriptor, ExternalAgentRequest, ExternalAgentView};
-pub use view::{ExternalEvent, ExternalSessionsView};
-pub use workspaces::{WorkspaceKey, WorkspaceSummary, open_workspace_session};
+pub use view::{ExternalSessionsView, OpenAgent};
+pub use workspaces::WorkspaceKey;
 
 const INTERVAL: Duration = Duration::from_secs(10);
 const OUTPUT_LIMIT: u64 = 8 * 1024 * 1024;

@@ -53,7 +53,6 @@ impl Workspace {
         if searching && matches == 0 {
             list = list.child(Self::quiet_row("No matching workspaces or sessions", 0.));
         }
-        list = list.children(self.external_workspace_sidebar(false, cx));
         v_flex()
             .size_full()
             .pt_2()
