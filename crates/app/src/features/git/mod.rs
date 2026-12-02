@@ -32,6 +32,98 @@ pub use refs::{
 };
 pub use snapshot::snapshot;
 
+/// Explicit command target shared by native Git operations and SSH.
+pub trait GitCommandTarget {
+    fn read_git(&self, args: &[&str]) -> Option<String>;
+    fn run_git(&self, args: &[&str]) -> Result<String, String>;
+
+    fn has_head(&self) -> Result<bool, String> {
+        Ok(self.read_git(&["rev-parse", "--verify", "-q", "HEAD"]).is_some())
+    }
+
+    fn is_remote(&self) -> bool {
+        false
+    }
+}
+
+impl GitCommandTarget for Path {
+    fn read_git(&self, args: &[&str]) -> Option<String> {
+        git(self, args)
+    }
+
+    fn run_git(&self, args: &[&str]) -> Result<String, String> {
+        run(self, args)
+    }
+}
+
+impl GitCommandTarget for PathBuf {
+    fn read_git(&self, args: &[&str]) -> Option<String> {
+        self.as_path().read_git(args)
+    }
+
+    fn run_git(&self, args: &[&str]) -> Result<String, String> {
+        self.as_path().run_git(args)
+    }
+}
+
+/// A remote repository never becomes a desktop PathBuf, even when the
+/// machines happen to have identical folder names.
+#[derive(Clone, PartialEq)]
+pub(crate) enum RepositoryTarget {
+    Local(PathBuf),
+    Remote(crate::features::external_discovery::RemoteGitTarget),
+}
+
+impl RepositoryTarget {
+    pub(crate) fn local_path(&self) -> Option<&Path> {
+        match self {
+            Self::Local(path) => Some(path),
+            Self::Remote(_) => None,
+        }
+    }
+
+    pub(crate) fn resolve(&self) -> Option<Self> {
+        match self {
+            Self::Local(path) => toplevel(path).map(Self::Local),
+            Self::Remote(target) => smol::block_on(target.repository()).ok().map(Self::Remote),
+        }
+    }
+}
+
+impl GitCommandTarget for RepositoryTarget {
+    fn read_git(&self, args: &[&str]) -> Option<String> {
+        match self {
+            Self::Local(path) => path.read_git(args),
+            Self::Remote(target) => smol::block_on(target.run(args)).ok(),
+        }
+    }
+
+    fn run_git(&self, args: &[&str]) -> Result<String, String> {
+        match self {
+            Self::Local(path) => path.run_git(args),
+            Self::Remote(target) => smol::block_on(target.run(args)),
+        }
+    }
+
+    fn has_head(&self) -> Result<bool, String> {
+        if let Self::Local(path) = self {
+            return path.has_head();
+        }
+        // A transport error is not evidence of an unborn branch. In
+        // particular, never run the rm fallback after an SSH failure.
+        let status = self.run_git(&[
+            "--no-optional-locks", "status", "--porcelain=v2", "--branch", "--untracked-files=no",
+        ])?;
+        let oid = status.lines().find_map(|line| line.strip_prefix("# branch.oid "))
+            .ok_or("Remote Git did not report the branch object ID")?;
+        Ok(oid != "(initial)")
+    }
+
+    fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote(_))
+    }
+}
+
 fn git(cwd: &Path, args: &[&str]) -> Option<String> {
     let mut command = crate::features::backend::git(cwd, &[]);
     command
