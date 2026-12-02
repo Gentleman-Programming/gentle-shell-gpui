@@ -50,6 +50,7 @@ impl Row {
 pub(super) struct Transcript {
     pub seq: u64,
     pub status: Status,
+    pub turn: Option<u64>,
     pub rows: Vec<Row>,
     bytes: usize,
 }
@@ -87,8 +88,9 @@ impl Transcript {
             return Err("External transcript sequence gap".into());
         }
         match event {
-            Event::Status(status) => {
+            Event::Status(status, turn) => {
                 self.status = status;
+                self.turn = turn;
                 if status == Status::Idle {
                     self.rows.retain(|row| !row.key().0);
                     self.bytes = self.rows.iter().map(Row::bytes).sum();
@@ -105,7 +107,7 @@ impl Transcript {
 
 #[derive(Debug)]
 enum Event {
-    Status(Status),
+    Status(Status, Option<u64>),
     Upsert(Row),
     ToolEnd(String),
     Reset,
@@ -118,7 +120,8 @@ fn decode_event(kind: &str, data: Value) -> Result<Event, String> {
             let status: Status = serde_json::from_value(data.get("status").cloned().unwrap_or(Value::Null))
                 .map_err(|_| "Invalid external agent status")?;
             if status != expected { return Err("Invalid external agent event".into()); }
-            Ok(Event::Status(status))
+            let turn = data.get("turn").and_then(Value::as_u64).filter(|turn| *turn > 0 && status == Status::Working);
+            Ok(Event::Status(status, turn))
         }
         "history.reset" => Ok(Event::Reset),
         "message.start" | "message.update" | "message.end" | "tool.start" | "tool.update" | "tool.end" => {
@@ -148,7 +151,7 @@ struct Envelope {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Frame {
-    SnapshotBegin { seq: u64, status: Status, count: usize },
+    SnapshotBegin { seq: u64, status: Status, count: usize, #[serde(default)] turn: Option<u64> },
     SnapshotRow { index: usize, row: Row },
     SnapshotEnd { seq: u64 },
     Event { seq: u64, kind: String, data: Value },
@@ -182,12 +185,12 @@ impl Decoder {
             return Err("Unexpected external transcript identity or version".into());
         }
         match envelope.frame {
-            Frame::SnapshotBegin { seq, status, count } => {
+            Frame::SnapshotBegin { seq, status, count, turn } => {
                 if self.pending.is_some() || count > MAX_ROWS || self.seq.is_some_and(|previous| seq < previous) {
                     return Err("Invalid external snapshot header".into());
                 }
                 self.pending = Some(Pending {
-                    transcript: Transcript { seq, status, rows: Vec::with_capacity(count), bytes: 0 },
+                    transcript: Transcript { seq, status, turn: turn.filter(|turn| *turn > 0 && status == Status::Working), rows: Vec::with_capacity(count), bytes: 0 },
                     count, keys: HashSet::new(),
                 });
                 Ok(Some(Update::Refreshing))
@@ -357,7 +360,7 @@ pub(super) fn close(key: &Key, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Decoder, Event, MAX_ROWS, Row, RowPhase, Status, Transcript, Update, Value};
 
     fn frame(data: Value) -> String {
         let mut frame = data.as_object().unwrap().clone();
@@ -386,7 +389,7 @@ mod tests {
 
     #[test]
     fn tool_updates_are_transient_and_complete_messages_survive_idle() {
-        let mut transcript = Transcript { seq: 0, status: Status::Working, rows: Vec::new(), bytes: 0 };
+        let mut transcript = Transcript { seq: 0, status: Status::Working, turn: Some(1), rows: Vec::new(), bytes: 0 };
         let message = serde_json::from_value(message("hello", "complete")).unwrap();
         transcript.apply(1, Event::Upsert(message)).unwrap();
         let tool = |phase| Row::Tool {
@@ -397,10 +400,22 @@ mod tests {
         assert_eq!(transcript.rows.len(), 2);
         transcript.apply(4, Event::ToolEnd("tool-1".into())).unwrap();
         assert_eq!(transcript.rows.len(), 1);
-        transcript.apply(5, Event::Status(Status::Idle)).unwrap();
+        transcript.apply(5, Event::Status(Status::Idle, None)).unwrap();
         assert_eq!(transcript.status, Status::Idle);
         assert_eq!(transcript.rows.len(), 1);
         assert!(transcript.bytes > 0);
+    }
+
+    #[test]
+    fn turn_identity_is_authoritative_and_cleared_at_end() {
+        let mut decoder = Decoder::default();
+        decoder.read(&frame(serde_json::json!({"type":"snapshot_begin","seq":4,"status":"working","count":0,"turn":2})), "agent").unwrap();
+        let Some(Update::Snapshot(mut transcript)) = decoder.read(&frame(serde_json::json!({"type":"snapshot_end","seq":4})), "agent").unwrap() else { panic!("missing snapshot") };
+        assert_eq!(transcript.turn, Some(2));
+        transcript.apply(5, Event::Status(Status::Idle, None)).unwrap();
+        assert_eq!(transcript.turn, None);
+        transcript.apply(6, Event::Status(Status::Working, Some(3))).unwrap();
+        assert_eq!(transcript.turn, Some(3));
     }
 
     #[test]
