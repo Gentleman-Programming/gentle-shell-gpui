@@ -426,3 +426,57 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 Native agent tabs belong to 9B, native rich rendering to 9C, and external
 control remains a later stage (9D/9E). Do not claim platform validation
 until real host tests and the inherited 8G gate pass.
+
+## Stage 9B — native external agent tabs
+
+GPUI branch: feat/09b-external-agent-tabs. Use the same bridge build from
+feat/09a-external-chat-stream on the machine hosting each agent; no bridge
+protocol changes or new dependency are required for 9B.
+
+External sessions → Open session opens a real native pane and tab. The
+left Machines session row does the same for automatic discovery sources.
+A second click reveals the same pane by source ID + runtime UUID instead
+of opening a duplicate. Native horizontal/vertical tabs and agent
+navigation share the same pane model; the workspace group uses the exact
+machine ID + opaque cwd. Identical paths on distinct machines are not
+merged. This is still the plain-text, read-only transcript from 9A.
+Markdown, full conversation rendering and the composer are later work.
+
+External groups are intentionally ephemeral. Their paths are labels, not
+local filesystem roots, and no external panes or groups are serialized to
+workspaces.json or the local recently closed stack. Reopen existing agents
+from Machines after restarting GPUI. New local panes and moving tabs
+between external and native groups are disabled; there is no remote
+filesystem mapping in this stage. Standard local workspaces retain their
+normal persistence. Closing the final viewer removes its group if another
+workspace exists; otherwise an empty external group remains with an
+External sessions action.
+
+Closing a viewer (including batch close or deleting an external group)
+releases only its stream. It does not stop, abort, resume or spawn an agent.
+A busy external viewer does not participate in the local backend-stop
+confirmation. Network failure remains read-only and reconnects explicitly
+to the same runtime after discovery recovers. Maximum four external panes,
+including disconnected panes, during this stage. Manual legacy discovery
+sources retain attachment without native chat tabs.
+
+Manual validation:
+- Open a local and two remote sessions using Open session. Verify groups
+  and native tabs appear in horizontal and vertical layouts.
+- Open the same instance twice; verify no extra tab or process starts.
+- Open two sessions in the same remote project, and one from another host
+  with the same cwd; verify independent machine/project groups.
+- Switch tabs during streaming. Close a working external tab; confirm the
+  original TUI continues uninterrupted and can be reopened.
+- Test closing multiple viewers and deleting an external workspace; local
+  agents remain intact. Verify external groups do not enter workspaces.json.
+- Disconnect SSH, restore it, reconnect in the same viewer; verify 9A history.
+- Restart GPUI; local tabs restore, external agents are rediscovered rather
+  than relaunched. Verify local Files/Git only in a native workspace.
+- Run cargo test -p gentle-shell-gpui --locked external_discovery,
+  cargo test -p gentle-shell-gpui --locked external_tabs,
+  cargo test -p gentle-shell-gpui --locked external_tabs_cannot_be_transferred,
+  and cargo clippy --workspace --all-targets --locked -- -D warnings.
+
+The above checks are test gates, not claims of successful compilation or
+cross-platform validation.

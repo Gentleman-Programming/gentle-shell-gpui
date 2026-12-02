@@ -24,7 +24,7 @@ mod installer;
 mod view;
 mod workspaces;
 use config::Config;
-pub use agent_tab::{ExternalAgentRequest, ExternalAgentView};
+pub use agent_tab::{ExternalAgentDescriptor, ExternalAgentRequest, ExternalAgentView};
 pub use view::{ExternalEvent, ExternalSessionsView};
 pub use workspaces::{WorkspaceKey, WorkspaceSummary, open_workspace_session};
 

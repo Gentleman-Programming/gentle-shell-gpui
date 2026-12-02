@@ -1,7 +1,7 @@
 //! Native tabs that observe existing local or SSH agent runtimes. External
 //! workspaces are transient containers, never desktop filesystem roots.
 use super::*;
-use crate::features::external_discovery::{ExternalAgentRequest, ExternalAgentView, ExternalDiscovery, WorkspaceKey};
+use crate::features::external_discovery::{ExternalAgentDescriptor, ExternalAgentRequest, ExternalAgentView, ExternalDiscovery, WorkspaceKey};
 
 impl Workspace {
     pub(super) fn external_space(&self) -> Option<&WorkspaceKey> {
@@ -41,6 +41,18 @@ impl Workspace {
         }
         if self.overlay.is_some() { self.close_overlay(window, cx); }
 
+        let view = self.place_external_agent(descriptor, window, cx);
+        view.update(cx, |view, cx| view.connect(cx));
+        cx.notify();
+        true
+    }
+
+    /// Place the view without starting any transport. This also lets the
+    /// headless workspace tests exercise the real native tab lifecycle.
+    fn place_external_agent(
+        &mut self, descriptor: ExternalAgentDescriptor, window: &mut Window, cx: &mut Context<Self>,
+    ) -> Entity<ExternalAgentView> {
+        let request = descriptor.request.clone();
         let index = self.spaces.iter().position(|space| space.external.as_ref() == Some(&request.workspace))
             .unwrap_or_else(|| {
                 let folder = request.workspace.cwd.rsplit(['/', '\\']).find(|part| !part.is_empty())
@@ -92,9 +104,7 @@ impl Workspace {
             self.spaces[index].active = tab_index;
             self.switch_workspace(index, window, cx);
         }
-        view.update(cx, |view, cx| view.connect(cx));
-        cx.notify();
-        true
+        view
     }
 
     /// All tab/pane/workspace close paths use this method. A viewer releases
@@ -105,5 +115,62 @@ impl Workspace {
         {
             view.update(cx, |view, cx| view.disconnect(cx));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::features::workspace::tab_panel::tests::with_workspace;
+
+    fn descriptor(source: &str, cwd: &str, instance: &str) -> ExternalAgentDescriptor {
+        ExternalAgentDescriptor {
+            request: ExternalAgentRequest {
+                workspace: WorkspaceKey { source: source.into(), cwd: cwd.into() },
+                instance: instance.into(),
+            },
+            title: "test model".into(),
+            machine: source.into(),
+        }
+    }
+
+    #[gpui::test]
+    fn native_external_tabs_are_grouped_deduplicated_and_not_persisted(cx: &mut TestAppContext) {
+        let local = Space::new("Desktop".into(), std::env::temp_dir());
+        with_workspace(cx, vec![local], 0, |ws, window, cx| {
+            cx.set_global(ExternalDiscovery::default());
+            let first = descriptor("remote-a", "/same/project", "one");
+            let request = first.request.clone();
+            ws.place_external_agent(first, window, cx);
+            let first_pane = ws.focused_pane().unwrap();
+            assert_eq!(ws.spaces.len(), 2);
+            assert_eq!(ws.agent_tabs(), [true]);
+            assert!(ws.active_session().is_none());
+            assert!(ws.sessions().is_empty());
+            assert!(ws.saved_pane(first_pane, cx).is_none());
+            assert!(ws.busy_titles([first_pane]).is_empty());
+
+            ws.place_external_agent(descriptor("remote-a", "/same/project", "two"), window, cx);
+            assert_eq!(ws.spaces.len(), 2);
+            assert_eq!(ws.space().unwrap().tabs.len(), 2);
+            assert!(ws.open_external_agent(request, window, cx));
+            assert_eq!(ws.focused_pane(), Some(first_pane));
+            assert_eq!(ws.space().unwrap().tabs.len(), 2);
+
+            ws.place_external_agent(descriptor("remote-b", "/same/project", "one"), window, cx);
+            assert_eq!(ws.spaces.len(), 3);
+            assert_eq!(ws.space().unwrap().tabs.len(), 1);
+            assert_eq!(ws.snapshot(cx).workspaces.len(), 1);
+            assert_eq!(ws.snapshot(cx).current, 0);
+            assert!(ws.sessions().is_empty());
+
+            let before = ws.panes.len();
+            ws.open_tab(PaneKind::Agent, std::env::temp_dir(), None, None, window, cx);
+            assert_eq!(ws.panes.len(), before);
+            ws.close_tab_now(0, window, cx);
+            assert_eq!(ws.panes.len(), before - 1);
+            assert_eq!(ws.spaces.len(), 2);
+            assert!(ws.sessions().is_empty());
+        });
     }
 }
