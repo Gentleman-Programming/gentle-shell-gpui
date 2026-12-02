@@ -29,7 +29,7 @@ use gentle_core::transcript::{Block, Item, NoticeLevel, ToolStatus, assistant_vi
 mod activity;
 mod cards;
 mod composer;
-pub(crate) use composer::{shared_composer_bar, shared_composer_card, shared_composer_pill, shared_composer_prompt, shared_composer_shell, shared_composer_soft, shared_prompt_strip, shared_style_action};
+pub(crate) use composer::{shared_action_ring, shared_composer_bar, shared_composer_card, shared_composer_pill, shared_composer_prompt, shared_composer_shell, shared_composer_soft, shared_prompt_strip, shared_style_action};
 mod dialogs;
 mod effort;
 mod history_picker;
