@@ -1,12 +1,13 @@
-//! A native pane backed exclusively by the external runtime's read-only stream.
+//! A native pane backed by the external runtime's transcript and explicit prompt control.
 //! This view never constructs a SessionView or a PiProcess.
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{ExternalDiscovery, WorkspaceKey, attachment::Key, chat_stream, view::chat_preview};
+use super::{ExternalDiscovery, WorkspaceKey, attachment::Key, chat_stream, prompt, transcript_view};
 use crate::shared::ui;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,15 +63,95 @@ pub struct ExternalAgentView {
     descriptor: ExternalAgentDescriptor,
     focus: FocusHandle,
     _subscription: Subscription,
+    _composer_subscription: Subscription,
+    composer: Entity<TextareaState>,
+    sending_enabled: bool,
+    history_offset: usize,
+    scroll: ScrollHandle,
 }
 
 impl ExternalAgentView {
-    pub fn new(descriptor: ExternalAgentDescriptor, cx: &mut Context<Self>) -> Self {
+    pub fn new(descriptor: ExternalAgentDescriptor, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let composer = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8)
+            .submit_on_enter(true).placeholder("Message the external agent"));
+        let composer_subscription = cx.subscribe_in(&composer, window, |this, _, event: &InputEvent, window, cx| {
+            match event {
+                InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            }
+        });
         Self {
             descriptor,
             focus: cx.focus_handle(),
             _subscription: cx.observe_global::<ExternalDiscovery>(|_, cx| cx.notify()),
+            _composer_subscription: composer_subscription,
+            composer,
+            sending_enabled: false,
+            history_offset: 0,
+            scroll: ScrollHandle::new(),
         }
+    }
+
+    fn can_send(&self, cx: &App) -> bool {
+        if !self.sending_enabled { return false; }
+        let key = self.descriptor.request.key();
+        let Some(catalog) = cx.try_global::<ExternalDiscovery>() else { return false; };
+        catalog.target(&key).is_some()
+            && catalog.chats.get(&key).is_some_and(|entry| {
+                entry.phase == chat_stream::Phase::Live
+                    && entry.transcript.as_ref().is_some_and(|t| t.status == chat_stream::Status::Idle)
+            })
+            && !catalog.prompt_requests.get(&key).is_some_and(prompt::Submission::blocks_send)
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_send(cx) { return; }
+        let text = self.composer.read(cx).value().to_string();
+        if !prompt::valid_prompt(&text) { return; }
+        let key = self.descriptor.request.key();
+        let Some(source) = cx.global::<ExternalDiscovery>().target(&key) else { return; };
+        let Ok(id) = prompt::request_id() else { return; };
+        let full = cx.global::<ExternalDiscovery>().prompt_requests.len() >= 256
+            && !cx.global::<ExternalDiscovery>().prompt_requests.contains_key(&key);
+        if full { return; }
+        cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
+            catalog.prompt_requests.insert(key.clone(), prompt::Submission::Pending(id.clone()));
+        });
+        cx.notify();
+        let sent = text.clone();
+        let worker_id = id.clone();
+        let instance = key.instance.clone();
+        let task = cx.background_executor().spawn(async move {
+            prompt::submit(source, instance, worker_id, text).await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let dispatched = result == Ok(prompt::Code::Dispatched);
+            let expected = prompt::Submission::Pending(id.clone());
+            let finished = prompt::Submission::finish(id, result);
+            let _ = cx.update(|_, cx| cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
+                if catalog.prompt_requests.get(&key) == Some(&expected) {
+                    catalog.prompt_requests.insert(key, finished);
+                }
+            }));
+            let _ = this.update_in(cx, |this, window, cx| {
+                if dispatched && this.composer.read(cx).value().as_ref() == sent.as_str() {
+                    this.composer.update(cx, |state, cx| state.set_value("", window, cx));
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn acknowledge(&mut self, cx: &mut Context<Self>) {
+        let key = self.descriptor.request.key();
+        cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
+            if matches!(catalog.prompt_requests.get(&key), Some(prompt::Submission::Uncertain(_))) {
+                catalog.prompt_requests.remove(&key);
+            }
+        });
+        cx.notify();
     }
 
     pub fn request(&self) -> &ExternalAgentRequest {
@@ -90,7 +171,15 @@ impl ExternalAgentView {
     }
 
     pub fn disconnect(&self, cx: &mut App) {
-        chat_stream::close(&self.descriptor.request.key(), cx);
+        let key = self.descriptor.request.key();
+        chat_stream::close(&key, cx);
+        // Closing a viewer does not cancel a prompt already submitted.
+        // Retain pending and uncertain requests across closing/reopening.
+        cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
+            if matches!(catalog.prompt_requests.get(&key), Some(prompt::Submission::Received(_))) {
+                catalog.prompt_requests.remove(&key);
+            }
+        });
     }
 
     pub fn working(&self, cx: &App) -> bool {
@@ -109,26 +198,60 @@ impl Render for ExternalAgentView {
         let catalog = cx.try_global::<ExternalDiscovery>();
         let entry = catalog.and_then(|catalog| catalog.chats.get(&key));
         let can_retry = catalog.is_some_and(|catalog| catalog.can_open_agent(&self.descriptor.request));
-        let preview = entry.map(|entry| chat_preview(entry, &key, can_retry));
-        let missing = preview.is_none();
-        let status = if self.working(cx) { "Working" } else { "Read only" };
-        v_flex().size_full().min_h_0().min_w_0().overflow_hidden()
-            .track_focus(&self.focus)
+        let phase = entry.map(|entry| match &entry.phase {
+            chat_stream::Phase::Connecting => "Connecting…".to_owned(),
+            chat_stream::Phase::Refreshing => "Refreshing history…".to_owned(),
+            chat_stream::Phase::Live => "Connected".to_owned(),
+            chat_stream::Phase::Failed(error) => format!("Disconnected · {error}"),
+        }).unwrap_or_else(|| "Not connected".into());
+        let disconnected = entry.is_none_or(|entry| matches!(entry.phase, chat_stream::Phase::Failed(_)));
+        let transcript = entry.and_then(|entry| entry.transcript.as_ref());
+        let total = transcript.map_or(0, |t| t.rows.len());
+        let offset = self.history_offset.min(total.saturating_sub(1));
+        let end = total.saturating_sub(offset);
+        let start = end.saturating_sub(40);
+        let rows = transcript.map(|t| t.rows[start..end].iter().map(transcript_view::render_row).collect::<Vec<_>>()).unwrap_or_default();
+        let submission = catalog.and_then(|catalog| catalog.prompt_requests.get(&key)).cloned();
+        let uncertain = matches!(submission, Some(prompt::Submission::Uncertain(_)));
+        let pending = matches!(submission, Some(prompt::Submission::Pending(_)));
+        let ready = self.can_send(cx);
+        let valid = prompt::valid_prompt(&self.composer.read(cx).value());
+        let status = if self.working(cx) { "Working" } else if disconnected { "Offline" } else { "External" };
+        v_flex().size_full().min_h_0().min_w_0().overflow_hidden().track_focus(&self.focus)
             .child(h_flex().flex_shrink_0().gap_2().p_3().border_b_1().border_color(ui::border())
                 .child(Icon::new(IconName::Globe).small().text_color(ui::muted()))
                 .child(v_flex().flex_1().min_w_0().gap_1()
                     .child(div().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(self.descriptor.title.clone()))
-                    .child(div().truncate().text_xs().text_color(ui::muted()).child(self.descriptor.machine.clone()))
-                    .child(div().truncate().text_xs().text_color(ui::muted()).child(self.descriptor.request.workspace.cwd.clone())))
-                .child(ui::chip(status, ui::muted())))
-            .child(div().id("external-agent-transcript").flex_1().min_h_0().overflow_y_scroll().p_4()
-                .when_some(preview, |body, preview| body.child(preview))
-                .when(missing, |body| body.child(v_flex().gap_2()
-                    .child(div().text_sm().text_color(ui::muted()).child("Not connected to this external session. The original agent is unaffected."))
-                    .when(can_retry, |body| body.child(Button::new("external-agent-connect").small().ghost().label("Reconnect")
-                        .on_click(cx.listener(|this, _, _, cx| this.connect(cx))))))))
-            .child(div().flex_shrink_0().p_3().border_t_1().border_color(ui::border())
-                .text_xs().text_color(ui::muted()).child("External agent · read only. Closing this tab disconnects the viewer, not the agent."))
+                    .child(div().truncate().text_xs().text_color(ui::muted()).child(format!("{} · {}", self.descriptor.machine, self.descriptor.request.workspace.cwd)))
+                    .child(div().text_xs().text_color(ui::muted()).child(phase)))
+                .child(ui::chip(status, ui::muted()))
+                .when(disconnected && can_retry, |d| d.child(Button::new("external-agent-connect").small().ghost().label("Reconnect")
+                    .on_click(cx.listener(|this, _, _, cx| this.connect(cx))))))
+            .child(h_flex().flex_shrink_0().gap_2().p_2()
+                .child(div().flex_1().text_xs().text_color(ui::muted()).child(if total == 0 { "No messages yet".into() } else { format!("Rows {}–{} of {total}", start+1, end) }))
+                .when(start > 0, |d| d.child(Button::new("external-history-older").small().ghost().label("Older")
+                    .on_click(cx.listener(move |this, _, _, cx| { this.history_offset = offset + 40; this.scroll.scroll_to_item(0); cx.notify(); }))))
+                .when(offset > 0, |d| d.child(Button::new("external-history-newer").small().ghost().label("Newer")
+                    .on_click(cx.listener(move |this, _, _, cx| { this.history_offset = offset.saturating_sub(40); this.scroll.scroll_to_item(0); cx.notify(); }))))
+                .child(Button::new("external-history-latest").small().ghost().label("Latest")
+                    .on_click(cx.listener(|this, _, _, cx| { this.history_offset = 0; this.scroll.scroll_to_item(39); cx.notify(); }))))
+            .child(div().id("external-agent-transcript").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).p_4()
+                .children(rows))
+            .child(v_flex().flex_shrink_0().gap_2().p_3().border_t_1().border_color(ui::border())
+                .child(h_flex().gap_2()
+                    .child(div().flex_1().text_xs().text_color(ui::muted()).child("Closing this tab never stops the original agent."))
+                    .child(Button::new("external-agent-enable-send").small().ghost()
+                        .label(if self.sending_enabled { "Read only" } else { "Enable sending" })
+                        .on_click(cx.listener(|this, _, _, cx| { this.sending_enabled = !this.sending_enabled; cx.notify(); }))))
+                .when(self.sending_enabled, |d| d
+                    .child(div().text_xs().text_color(ui::muted()).child("Enable external control in the original terminal with /gentle-session-bridge enable. Only plain text prompts are supported."))
+                    .child(Textarea::new(&self.composer).disabled(pending))
+                    .child(Button::new("external-agent-send").small().primary().label("Send").disabled(!ready || !valid)
+                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))))
+                .when_some(submission, |d, state| d.child(div().text_xs().text_color(if uncertain { ui::warning() } else { ui::muted() }).child(state.message())))
+                .when(uncertain, |d| d.child(Button::new("external-acknowledge").small().ghost()
+                    .label("I checked the original conversation")
+                    .on_click(cx.listener(|this, _, _, cx| this.acknowledge(cx))))))
     }
 }
 
