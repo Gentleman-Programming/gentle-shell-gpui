@@ -565,3 +565,42 @@ Validation:
 Remaining stage 10 work: independent bridge installation/version diagnostics,
 explicit upgrade state and cross-platform end-to-end validation. Stage 11
 covers advanced Gentle Shell actions, permissions and modal compatibility.
+
+
+## Stage 9G — automatic external workspace navigation
+
+This extends 9B and is included in the cumulative `fix/windows-bridge-install`
+branch. Machines remains a configuration page; no new Machines/Externals
+sidebar entry is added. The regular workspace model includes discovered
+automatic-source agents even before opening their conversations. Both the
+vertical navigator (including compact navigation) and the horizontal workspace
+selector/tab strip read the same model. Groups are keyed by machine ID and
+exact cwd; runtime identity is machine ID plus instance UUID. Tab titles show
+the model and short runtime ID, and offline/disconnected state when applicable.
+
+Catalog reconciliation occurs on the existing one-second workspace title
+poll, following the discovery snapshots (the discovery interval is ten
+seconds). Discovery does not switch the active workspace or start a reader or
+a backend. Selecting an external tab opens its chat; the four-reader bound
+applies only to connected/failed chat readers, not the number of visible
+catalog entries. Existing failed readers require explicit reconnect or the
+bounded stage 9F recovery. Closing a chat releases its reader without stopping
+the original agent; if it is still discovered, its catalog tab reappears
+without reopening the reader. Previously selected viewers remain available
+offline until closed; unselected missing runtimes are removed. The current
+empty workspace is retained to avoid stealing focus. External groups are
+never persisted as local workspaces. Legacy/manual discovery sources still
+require their previous attachment flow.
+
+Tests added for more than four discovered agents, independent groups with
+identical cwd, stable IDs across repeated discovery, changing layout without
+losing the selected pane, stale unselected entries and closing/rediscovering
+a runtime. They are not a record of executed tests.
+
+Manual validation: enable discovery, run agents on local and SSH machines,
+verify they appear without opening Machines, click each in vertical and
+horizontal layouts, switch orientation mid-stream, verify no duplicate
+view/backend, close and reopen a running agent, disconnect SSH, terminate an
+unselected agent, verify offline selected history and local workspace
+persistence. Check that adding agents does not expand an intentionally
+collapsed group or switch the current workspace.
