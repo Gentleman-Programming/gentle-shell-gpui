@@ -3,7 +3,8 @@
 //! composer, its pickers, dialogs and overlays live in the child modules.
 
 use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1413,45 +1414,10 @@ impl SessionView {
         // Live thoughts read along; finished ones fold away. A click flips either.
         let open = live != self.expanded.contains(&key);
         let elapsed = self.live.thinking.get(&(ix, block_ix)).map(Span::elapsed);
-        let star = div()
-            .text_color(if live { ui::info() } else { ui::faint() })
-            .child("✳");
-        v_flex()
-            .w_full()
-            .gap_1p5()
-            .child(
-                h_flex()
-                    .id(("thinking", key))
-                    .gap_1p5()
-                    .cursor_pointer()
-                    .text_size(rems(13. / 16.))
-                    .italic()
-                    .text_color(ui::muted())
-                    .hover(|s| s.text_color(ui::fg()))
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(key, cx)))
-                    .child(star)
-                    // Live, its time counts up once a second.
-                    .when(live, |this| this.child(ui::each_second()))
-                    .child(if live { "Thinking…" } else { "Thought" })
-                    .when_some(elapsed, |this, d| {
-                        this.child(
-                            div()
-                                .font_family(ui::mono())
-                                .text_size(ui::code_rems(11.))
-                                .text_color(ui::faint())
-                                .child(ui::format_duration(d.as_millis() as u64)),
-                        )
-                    })
-                    .child(
-                        Icon::new(if open {
-                            IconName::ChevronUp
-                        } else {
-                            IconName::ChevronDown
-                        })
-                        .xsmall()
-                        .text_color(ui::faint()),
-                    ),
-            )
+        v_flex().w_full().gap_1p5().child(
+            shared_thought_header(("thinking", key), live, open, elapsed)
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle(key, cx))),
+        )
             .when(open, |this| {
                 // Trimmed once per change of the item, not per frame.
                 let shown = match self.list.prepared(ix) {
@@ -1837,90 +1803,11 @@ impl SessionView {
         fold: Option<(usize, bool)>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let (title_color, title_weight, subject_color) = match style {
-            StepRowStyle::Quiet => (ui::muted(), FontWeight::NORMAL, ui::faint()),
-            StepRowStyle::Card => (ui::champagne(), FontWeight::SEMIBOLD, ui::muted()),
-        };
-        h_flex()
-            .id(id)
-            .debug_selector(|| format!("step-row:{}:{}", spec.title, spec.subject))
-            .px_3()
-            .py_2()
-            .gap_2()
-            .min_w_0()
-            .when_some(fold, |this, (key, _)| {
-                this.cursor_pointer()
-                    .rounded_lg()
-                    .hover(|s| s.bg(ui::surface_hover()))
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(key, cx)))
-            })
-            .child(icon)
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_shrink(1.)
-                    .max_w(rems(420. / 16.))
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .text_size(rems(13. / 16.))
-                    .font_weight(title_weight)
-                    .text_color(title_color)
-                    .child(spec.title.clone()),
-            )
-            .when_some(spec.chip.clone(), |this, chip| {
-                this.child(ui::chip(chip, ui::info()).flex_shrink_0())
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .font_family(ui::mono())
-                    .text_size(ui::code_rems(12.))
-                    .text_color(subject_color)
-                    .child(spec.subject.clone()),
-            )
-            .when_some(spec.added, |this, n| {
-                this.child(
-                    div()
-                        .font_family(ui::mono())
-                        .text_size(ui::code_rems(12.))
-                        .text_color(ui::success())
-                        .child(format!("+{n}")),
-                )
-            })
-            .when_some(spec.removed, |this, n| {
-                this.child(
-                    div()
-                        .font_family(ui::mono())
-                        .text_size(ui::code_rems(12.))
-                        .text_color(ui::danger())
-                        .child(format!("−{n}")),
-                )
-            })
-            .when_some(duration, |this, d| {
-                this.child(
-                    div()
-                        .font_family(ui::mono())
-                        .text_size(ui::code_rems(11.))
-                        .text_color(ui::faint())
-                        .child(ui::format_duration(d.as_millis() as u64)),
-                )
-            })
-            .when_some(fold, |this, (_, up)| {
-                this.child(
-                    Icon::new(if up {
-                        IconName::ChevronUp
-                    } else {
-                        IconName::ChevronDown
-                    })
-                    .xsmall()
-                    .text_color(ui::faint()),
-                )
-            })
+        shared_step_header(id, spec, icon, style, duration, fold.map(|(_, open)| open))
+            .when_some(fold, |this, (key, _)| this.cursor_pointer().rounded_lg()
+                .hover(|s| s.bg(ui::surface_hover()))
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle(key, cx))))
+
     }
 
     /// A command, file body or diff (`lines` long), clipped from the bottom with a fade.
@@ -3594,6 +3481,39 @@ fn code_preview(code: &str, language: Option<&str>) -> Option<(String, usize)> {
     ))
 }
 
+fn shared_thought_header(id: impl Into<ElementId>, live: bool, open: bool, elapsed: Option<Duration>) -> Stateful<Div> {
+    let star = div().text_color(if live { ui::info() } else { ui::faint() }).child("✳");
+    h_flex()
+                    .id(id)
+                    .gap_1p5()
+                    .cursor_pointer()
+                    .text_size(rems(13. / 16.))
+                    .italic()
+                    .text_color(ui::muted())
+                    .hover(|s| s.text_color(ui::fg()))
+                    .child(star)
+                    // Live, its time counts up once a second.
+                    .when(live, |this| this.child(ui::each_second()))
+                    .child(if live { "Thinking…" } else { "Thought" })
+                    .when_some(elapsed, |this, d| {
+                        this.child(
+                            div()
+                                .font_family(ui::mono())
+                                .text_size(ui::code_rems(11.))
+                                .text_color(ui::faint())
+                                .child(ui::format_duration(d.as_millis() as u64)),
+                        )
+                    })
+                    .child(
+                        Icon::new(if open {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .xsmall()
+                        .text_color(ui::faint()),
+}
+
 /// A thought's text as the conversation shows it: plain, set in under its
 /// header, italic and muted.
 pub(super) fn thought_text(text: SharedString) -> Div {
@@ -3661,6 +3581,91 @@ fn code_block_header(block: &gpui_kit::base::text::CodeBlock, cx: &App) -> Div {
         )
 }
 
+fn shared_step_header(
+    id: impl Into<ElementId>, spec: &CardSpec, icon: AnyElement,
+    style: StepRowStyle, duration: Option<Duration>, fold: Option<bool>,
+) -> Stateful<Div> {
+        let (title_color, title_weight, subject_color) = match style {
+            StepRowStyle::Quiet => (ui::muted(), FontWeight::NORMAL, ui::faint()),
+            StepRowStyle::Card => (ui::champagne(), FontWeight::SEMIBOLD, ui::muted()),
+        };
+        h_flex()
+            .id(id)
+            .debug_selector(|| format!("step-row:{}:{}", spec.title, spec.subject))
+            .px_3()
+            .py_2()
+            .gap_2()
+            .min_w_0()
+
+            .child(icon)
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_shrink(1.)
+                    .max_w(rems(420. / 16.))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .text_size(rems(13. / 16.))
+                    .font_weight(title_weight)
+                    .text_color(title_color)
+                    .child(spec.title.clone()),
+            )
+            .when_some(spec.chip.clone(), |this, chip| {
+                this.child(ui::chip(chip, ui::info()).flex_shrink_0())
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .font_family(ui::mono())
+                    .text_size(ui::code_rems(12.))
+                    .text_color(subject_color)
+                    .child(spec.subject.clone()),
+            )
+            .when_some(spec.added, |this, n| {
+                this.child(
+                    div()
+                        .font_family(ui::mono())
+                        .text_size(ui::code_rems(12.))
+                        .text_color(ui::success())
+                        .child(format!("+{n}")),
+                )
+            })
+            .when_some(spec.removed, |this, n| {
+                this.child(
+                    div()
+                        .font_family(ui::mono())
+                        .text_size(ui::code_rems(12.))
+                        .text_color(ui::danger())
+                        .child(format!("−{n}")),
+                )
+            })
+            .when_some(duration, |this, d| {
+                this.child(
+                    div()
+                        .font_family(ui::mono())
+                        .text_size(ui::code_rems(11.))
+                        .text_color(ui::faint())
+                        .child(ui::format_duration(d.as_millis() as u64)),
+                )
+            })
+            .when_some(fold, |this, up| {
+                this.child(
+                    Icon::new(if up {
+                        IconName::ChevronUp
+                    } else {
+                        IconName::ChevronDown
+                    })
+                    .xsmall()
+                    .text_color(ui::faint()),
+                )
+            })
+}
+
 /// Presentation-only native components for a remote transcript. Never
 /// instantiate SessionView or resolve local paths from remote content.
 fn remote_markdown(key: SharedString, text: String) -> impl IntoElement {
@@ -3687,7 +3692,12 @@ fn remote_copy(key: SharedString, text: String, user: bool) -> Div {
 
 /// Native visual primitives over a shared transcript Item. Remote tools are
 /// display-only: no local file, subagent, GenUI, or command actions.
-pub(crate) fn render_remote_chat_item(key: SharedString, item: &Item) -> Div {
+pub(crate) type ChatFoldAction = Rc<dyn Fn(String, &mut App)>;
+
+pub(crate) fn render_remote_chat_item(
+    key: SharedString, item: &Item, toggled: &HashSet<String>,
+    on_toggle: &ChatFoldAction,
+) -> Div {
     let subkey = |suffix: &str| SharedString::from(format!("{key}-{suffix}"));
     match item {
         Item::User { text, .. } => {
@@ -3711,11 +3721,14 @@ pub(crate) fn render_remote_chat_item(key: SharedString, item: &Item) -> Div {
                     }
                     Block::Thinking(text) if !text.trim().is_empty() => {
                         after_thought = true;
-                        column = column.child(v_flex().gap_1p5()
-                            .child(h_flex().gap_1p5().text_size(rems(13. / 16.)).italic().text_color(ui::muted())
-                                .child(div().text_color(ui::faint()).child("✳"))
-                                .child(if *streaming { "Thinking…" } else { "Thought" }))
-                            .child(thought_text(text.trim().to_owned().into())));
+                        let live = *streaming && index + 1 == blocks.len();
+                        let fold = format!("{key}-thought-{index}");
+                        let open = live != toggled.contains(&fold);
+                        let toggle = on_toggle.clone();
+                        column = column.child(v_flex().w_full().gap_1p5()
+                            .child(shared_thought_header(SharedString::from(fold.clone()), live, open, None)
+                                .on_click(move |_, _, cx| toggle(fold.clone(), cx)))
+                            .when(open, |d| d.child(thought_text(text.trim().to_owned().into()))));
                     }
                     _ => {}
                 }
@@ -3734,11 +3747,20 @@ pub(crate) fn render_remote_chat_item(key: SharedString, item: &Item) -> Div {
         Item::Tool { status, output, duration_ms, .. } => {
             let Some(spec) = card_spec(item) else { return div(); };
             let (input, _) = card_texts(item);
+            let fold = format!("{key}-tool");
+            let open = gentle_core::transcript::step_open_by_default(item).unwrap_or(false) != toggled.contains(&fold);
+            let toggle = on_toggle.clone();
+            let failed = *status == ToolStatus::Failed;
+            let icon = Icon::new(if failed { IconName::CircleX } else { spec.icon }).small()
+                .text_color(if failed { ui::danger() } else { step_tone(spec.icon) }).into_any_element();
+            let duration = duration_ms.map(Duration::from_millis);
+            let header = shared_step_header(SharedString::from(fold.clone()), &spec, icon,
+                StepRowStyle::Quiet, duration, Some(open)).w_full()
+                .cursor_pointer().rounded_lg().hover(|s| s.bg(ui::surface_hover()))
+                .on_click(move |_, _, cx| toggle(fold.clone(), cx));
+            if !open { return div().w_full().child(header); }
             ui::card().w_full().overflow_hidden()
-                .child(h_flex().gap_2().px_3().py_2().items_center()
-                    .child(Icon::new(spec.icon).small().text_color(ui::muted()))
-                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(spec.title))
-                    .child(div().flex_1().min_w_0().truncate().text_xs().text_color(ui::muted()).child(spec.subject)))
+                .child(header)
                 .when_some(input, |d, (text, _)| d.child(div().px_3().pb_2().font_family(ui::mono())
                     .text_xs().whitespace_normal().child(text.to_owned())))
                 .when(!output.is_empty(), |d| d.child(div().px_3().pb_2().font_family(ui::mono())
@@ -3765,6 +3787,7 @@ impl RemoteChatList {
 
     pub(crate) fn state(&self) -> ListState { self.0.state() }
     pub(crate) fn scroll_to_end(&self) { self.0.scroll_to_end(); }
+    pub(crate) fn remeasure(&mut self, index: usize) { self.0.remeasure_items(index..index + 1); }
 }
 
 /// Same centering, text column width and padding as the local transcript.
