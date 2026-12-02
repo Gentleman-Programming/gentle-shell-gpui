@@ -115,6 +115,7 @@ impl ExternalAgentView {
         let key = self.descriptor.request.key();
         let catalog = cx.try_global::<ExternalDiscovery>()?;
         catalog.target(&key)?;
+        if catalog.stop_requests.len() >= 256 && !catalog.stop_requests.contains_key(&key) { return None; }
         if catalog.stop_requests.get(&key).is_some_and(prompt::StopState::blocks)
             || matches!(catalog.prompt_requests.get(&key), Some(prompt::Submission::Pending(_))) {
             return None;
@@ -126,8 +127,8 @@ impl ExternalAgentView {
         transcript.turn
     }
 
-    fn stop_turn(&mut self, cx: &mut Context<Self>) {
-        let Some(turn) = self.stoppable_turn(cx) else { return; };
+    fn stop_turn(&mut self, turn: u64, cx: &mut Context<Self>) {
+        if self.stoppable_turn(cx) != Some(turn) { return; }
         let key = self.descriptor.request.key();
         let Some(source) = cx.global::<ExternalDiscovery>().target(&key) else { return; };
         let Ok(id) = prompt::request_id() else { return; };
@@ -240,6 +241,9 @@ impl ExternalAgentView {
             if matches!(catalog.prompt_requests.get(&key), Some(prompt::Submission::Received(_))) {
                 catalog.prompt_requests.remove(&key);
             }
+            if matches!(catalog.stop_requests.get(&key), Some(prompt::StopState::Refused(_))) {
+                catalog.stop_requests.remove(&key);
+            }
         });
     }
 
@@ -283,7 +287,8 @@ impl Render for ExternalAgentView {
         let stop_state = catalog.and_then(|catalog| catalog.stop_requests.get(&key)).cloned();
         let uncertain_stop = matches!(stop_state, Some(prompt::StopState::Uncertain { .. }));
         let stopping = stop_state.as_ref().is_some_and(prompt::StopState::blocks);
-        let can_stop = self.stoppable_turn(cx).is_some();
+        let stop_turn = self.stoppable_turn(cx);
+        let can_stop = stop_turn.is_some();
         let working = self.working(cx);
         let ready = self.can_send(cx);
         let valid = prompt::valid_prompt(&self.composer.read(cx).value());
@@ -324,7 +329,7 @@ impl Render for ExternalAgentView {
                     .child(Textarea::new(&self.composer).disabled(pending))
                     .when(working || stopping, |d| d.child(Button::new("external-agent-stop").small().primary()
                         .label(if stopping { "Stopping…" } else { "Stop" }).disabled(!can_stop)
-                        .on_click(cx.listener(|this, _, _, cx| this.stop_turn(cx)))))
+                        .on_click(cx.listener(move |this, _, _, cx| { if let Some(turn) = stop_turn { this.stop_turn(turn, cx); } }))))
                     .when(!working && !stopping, |d| d.child(Button::new("external-agent-send").small().primary().label("Send").disabled(!ready || !valid)
                         .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))))))
                 .when_some(stop_state, |d, state| d.child(div().text_xs().text_color(if uncertain_stop { ui::warning() } else { ui::muted() }).child(state.message())))
