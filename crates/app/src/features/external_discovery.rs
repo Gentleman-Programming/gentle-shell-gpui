@@ -413,6 +413,7 @@ fn save_config(
     pending: BTreeMap<String, Arc<askpass::Secret>>,
     cx: &mut App,
 ) -> Result<(), String> {
+    let config = config.into_automatic();
     let sources = config.sources()?;
     config::save(&config)?;
     let catalog = cx.global_mut::<ExternalDiscovery>();
