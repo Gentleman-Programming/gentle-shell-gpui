@@ -21,6 +21,7 @@ mod chat_stream;
 mod config;
 mod installation;
 mod ssh_auto;
+mod remote_git;
 mod ssh_config;
 mod installer;
 mod view;
@@ -29,6 +30,7 @@ use config::Config;
 pub use agent_tab::{ExternalAgentDescriptor, ExternalAgentRequest, ExternalAgentView};
 pub use view::{ExternalSessionsView, OpenAgent};
 pub use workspaces::WorkspaceKey;
+pub use remote_git::RemoteGitTarget;
 
 const INTERVAL: Duration = Duration::from_secs(10);
 const OUTPUT_LIMIT: u64 = 8 * 1024 * 1024;
