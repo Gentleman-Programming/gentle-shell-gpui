@@ -3512,6 +3512,7 @@ fn shared_thought_header(id: impl Into<ElementId>, live: bool, open: bool, elaps
                         })
                         .xsmall()
                         .text_color(ui::faint()),
+                    )
 }
 
 /// A thought's text as the conversation shows it: plain, set in under its
@@ -3711,6 +3712,7 @@ pub(crate) fn render_remote_chat_item(
             let mut column = v_flex().w_full().gap_3().group("assistant");
             let mut answers = Vec::new();
             let mut after_thought = false;
+            let mut thinking_live = false;
             for (index, block) in blocks.iter().enumerate() {
                 match block {
                     Block::Text(text) if !*streaming => {
@@ -3722,6 +3724,7 @@ pub(crate) fn render_remote_chat_item(
                     Block::Thinking(text) if !text.trim().is_empty() => {
                         after_thought = true;
                         let live = *streaming && index + 1 == blocks.len();
+                        thinking_live |= live;
                         let fold = format!("{key}-thought-{index}");
                         let open = live != toggled.contains(&fold);
                         let toggle = on_toggle.clone();
@@ -3733,7 +3736,7 @@ pub(crate) fn render_remote_chat_item(
                     _ => {}
                 }
             }
-            if *streaming {
+            if *streaming && !thinking_live {
                 column = column.child(h_flex().gap_2().items_center()
                     .child(div().text_color(ui::petal()).child("✿"))
                     .child(div().text_size(rems(13. / 16.)).italic().text_color(ui::muted()).child("Working…")));
