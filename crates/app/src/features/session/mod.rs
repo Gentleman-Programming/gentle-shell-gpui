@@ -28,6 +28,7 @@ mod rpc;
 mod state;
 mod submit;
 mod view;
+pub(crate) use view::{remote_chat_row, render_remote_chat_item};
 #[cfg(test)]
 mod view_tests;
 
