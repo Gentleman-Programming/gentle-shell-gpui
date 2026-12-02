@@ -481,18 +481,10 @@ impl SessionView {
                     column = if code {
                         if let Some(block) = block {
                             column.child(
-                                div()
-                                    .id(SharedString::from(format!(
+                                shared_code_card(SharedString::from(format!(
                                         "answer-code-card-{}-{}-{}",
                                         segment_key.0, segment_key.1, segment.range.start
                                     )))
-                                    .w_full()
-                                    .min_w_0()
-                                    .rounded_lg()
-                                    .border_1()
-                                    .border_color(ui::border())
-                                    .p(rems(10. / 16.))
-                                    .bg(ui::surface())
                                     .child(code_block_header(&block, cx))
                                     .child(
                                         div()
@@ -504,15 +496,7 @@ impl SessionView {
                                             })
                                             .child(
                                                 view.style(
-                                                    ui::prose_style().code_block(
-                                                        StyleRefinement::default()
-                                                            .rounded_md()
-                                                            .bg(ui::well())
-                                                            .border_1()
-                                                            .border_color(ui::border())
-                                                            .pt(rems(14. / 16.))
-                                                            .line_height(relative(1.7)),
-                                                    ),
+                                                    ui::prose_style().code_block(shared_code_style()),
                                                 )
                                                 .code_block_actions(|_, _, _| div()),
                                             ),
@@ -3690,6 +3674,69 @@ fn shared_step_header(
 
 /// Presentation-only native components for a remote transcript. Never
 /// instantiate SessionView or resolve local paths from remote content.
+fn shared_code_card(id: impl Into<ElementId>) -> Stateful<Div> {
+    div().id(id).w_full().min_w_0().rounded_lg().border_1()
+        .border_color(ui::border()).p(rems(10. / 16.)).bg(ui::surface())
+}
+
+fn shared_code_style() -> StyleRefinement {
+    StyleRefinement::default().rounded_md().bg(ui::well()).border_1()
+        .border_color(ui::border()).pt(rems(14. / 16.)).line_height(relative(1.7))
+}
+
+fn remote_answer_markdown(
+    key: SharedString, text: &str, toggled: &HashSet<String>,
+    on_toggle: &ChatFoldAction, cx: &App,
+) -> Div {
+    use gentle_core::markdown::{MarkdownPlan, SegmentKind};
+    use gpui_kit::base::text::editor_host::{BlockNode, parse_markdown};
+    let MarkdownPlan::Segmented(segments) = gentle_core::markdown::segment_source(text) else {
+        return div().child(remote_markdown(key, text.to_owned()));
+    };
+    if !segments.iter().any(|s| s.kind == SegmentKind::Code) {
+        return div().child(remote_markdown(key, text.to_owned()));
+    }
+    let mut column = v_flex().gap_2();
+    for segment in segments {
+        let source = &text[segment.range.clone()];
+        let segment_id = format!("{key}-{}", segment.range.start);
+        let block = if segment.kind == SegmentKind::Code {
+            parse_markdown(source, Arc::default()).ok().and_then(|nodes| {
+                nodes.into_iter().find_map(|node| match node {
+                    BlockNode::CodeBlock(block) => Some(block),
+                    _ => None,
+                })
+            })
+        } else { None };
+        let Some(block) = block else {
+            column = column.child(remote_markdown(segment_id.into(), source.to_owned()));
+            continue;
+        };
+        let fold = format!("{segment_id}-code");
+        let open = toggled.contains(&fold);
+        let preview = code_preview(&block.code(), block.lang().as_deref());
+        let displayed = if open { None } else { preview.as_ref().map(|(s, _)| s.clone()) }
+            .unwrap_or_else(|| source.to_owned());
+        let mut card = shared_code_card(SharedString::from(segment_id.clone()))
+            .child(code_block_header(&block, cx))
+            .child(TextView::markdown(SharedString::from(format!("{segment_id}-{open}")), displayed)
+                .selectable(true)
+                .style(ui::prose_style().code_block(shared_code_style()))
+                .list_style(ui::prose_list_style())
+                .image_source(|_| no_image())
+                .code_block_actions(|_, _, _| div()));
+        if let Some((_, count)) = preview {
+            let count_label = if open { format!("{count} lines") } else { format!("12 of {count} lines") };
+            card = card.child(h_flex().w_full().justify_between().pt_2().text_size(rems(12. / 16.))
+                .text_color(ui::muted())
+                .child(remote_fold(fold, if open { "Show less".into() } else { "Show more".into() }, open, on_toggle, cx))
+                .child(div().child(count_label)));
+        }
+        column = column.child(card);
+    }
+    column
+}
+
 fn remote_markdown(key: SharedString, text: String) -> impl IntoElement {
     TextView::markdown(key, text)
         .selectable(true)
@@ -3752,7 +3799,7 @@ pub(crate) fn render_remote_chat_item(
                     Block::Text(text) if !*streaming => {
                         column = column.child(shared_answer_body()
                             .when(std::mem::take(&mut after_thought), |d| d.pt(rems(8. / 16.)))
-                            .child(remote_markdown(subkey(&format!("text-{index}")), text.clone())));
+                             .child(remote_answer_markdown(subkey(&format!("text-{index}")), text, toggled, on_toggle, cx)));
                         answers.push(text.as_str());
                     }
                     Block::Thinking(text) if !text.trim().is_empty() => {
