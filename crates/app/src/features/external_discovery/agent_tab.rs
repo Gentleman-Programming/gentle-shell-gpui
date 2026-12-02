@@ -10,8 +10,7 @@ use gpui_kit::*;
 
 use super::{ExternalDiscovery, WorkspaceKey, attachment::Key, chat_stream, prompt, transcript_view};
 use crate::shared::{overlay::{LiveLayer, LiveSlots}, ui};
-use crate::features::session::{ChatFoldAction, RemoteChatList, chat_is_narrow, input_style, shared_action_ring, shared_composer_bar, shared_composer_card, shared_composer_pill, shared_composer_prompt, shared_composer_shell, shared_composer_soft, shared_prompt_strip, shared_jump_down, shared_run_line, shared_style_action};
-use gentle_core::input_style::InputStyle;
+use crate::features::session::{ChatFoldAction, ComposerLayout, RemoteChatList, chat_is_narrow, chat_is_tiny, external_composer_controls, input_style, shared_action_ring, shared_attach_button, shared_composer_dock, shared_composer_layout, shared_composer_shell, shared_jump_down, shared_run_line, shared_style_action};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExternalAgentRequest {
@@ -128,7 +127,7 @@ pub struct ExternalAgentView {
 impl ExternalAgentView {
     pub fn new(descriptor: ExternalAgentDescriptor, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let composer = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 10)
-            .submit_on_enter(true).placeholder("Message the external agent"));
+            .submit_on_enter(true).placeholder("Message the agent"));
         let composer_subscription = cx.subscribe_in(&composer, window, |this, _, event: &InputEvent, window, cx| {
             match event {
                 InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
@@ -567,10 +566,7 @@ impl Render for ExternalAgentView {
             }),
         )).children(shared_action_ring(&self.live_slots, style, live && working));
         let text = div().min_w_0().text_size(rems(14. / 16.))
-            .child(Textarea::new(&self.composer).appearance(false).disabled(pending));
-        let controls = || h_flex().w_full().min_w_0().gap_1p5().items_center()
-            .child(div().flex_1().min_w_0().truncate().text_xs().text_color(ui::muted())
-                .child(self.descriptor.title.clone()));
+            .child(Textarea::new(&self.composer).appearance(false).disabled(pending || !self.sending_enabled || !live));
         let narrow = chat_is_narrow(self.pane_width.get(), window.rem_size());
         let width = self.pane_width.clone();
         let view = cx.entity_id();
@@ -584,22 +580,13 @@ impl Render for ExternalAgentView {
             this.list.scroll_to_end();
             cx.notify();
         })));
-        let mut prompt_strip = None;
-        let composer = match style {
-            InputStyle::Card => shared_composer_card(
-                shared_composer_shell(self.composer_focused, px(0.)), None,
-                text, controls().child(action), narrow,
-            ),
-            InputStyle::Bar => shared_composer_bar(None, text, controls().child(action)),
-            InputStyle::Prompt => {
-                if self.sending_enabled {
-                    prompt_strip = Some(shared_prompt_strip(controls(), None, None, None, action));
-                }
-                shared_composer_prompt(None, text, self.composer_focused)
-            },
-            InputStyle::Pill => shared_composer_pill(None, text, None, action, controls(), self.composer_focused),
-            InputStyle::Soft => shared_composer_soft(None, text, controls().child(action), self.composer_focused),
-        };
+        let tiny = chat_is_tiny(self.pane_width.get(), window.rem_size());
+        let (controls, ring, usage) = external_composer_controls(self.descriptor.title.clone(), narrow, tiny);
+        let (composer, prompt_strip) = shared_composer_layout(ComposerLayout {
+            style, shell: shared_composer_shell(self.composer_focused, px(0.)),
+            attachments: None, text, attach: shared_attach_button(style, false),
+            controls, ring, usage, action, narrow, focused: self.composer_focused,
+        });
         v_flex().size_full().min_h_0().min_w_0().relative().overflow_hidden().track_focus(&self.focus)
             .child(canvas(
                 move |bounds, _, cx| {
@@ -611,18 +598,17 @@ impl Render for ExternalAgentView {
                 },
                 |_, _, _, _| {},
             ).absolute().size_full())
-            .child(h_flex().flex_shrink_0().gap_2().p_3().border_b_1().border_color(ui::border())
-                .child(Icon::new(IconName::Globe).small().text_color(ui::muted()))
-                .child(v_flex().flex_1().min_w_0().gap_1()
-                    .child(div().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(self.descriptor.title.clone()))
-                    .child(div().truncate().text_xs().text_color(ui::muted()).child(format!("{} · {}", self.descriptor.machine, self.descriptor.request.workspace.cwd)))
-                    .child(div().text_xs().text_color(ui::muted()).child(phase)))
+            // Only remote identity and connection/authorization need extra
+            // chrome. The transcript and composer occupy their native slots.
+            .child(h_flex().flex_shrink_0().min_w_0().gap_2().px_3().py_1()
+                .child(Icon::new(IconName::Globe).xsmall().text_color(ui::muted()))
+                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(ui::muted())
+                    .child(format!("{} · {} · {phase}", self.descriptor.machine, self.descriptor.request.workspace.cwd)))
                 .child(ui::chip(status, ui::muted()))
                 .when(disconnected && can_retry, |d| d.child(Button::new("external-agent-connect").small().ghost().label(if entry.is_none() { "Open chat" } else { "Reconnect" })
-                    .on_click(cx.listener(|this, _, _, cx| { this.selected = true; this.connect(cx); })))))
-            .child(h_flex().flex_shrink_0().gap_2().p_2()
-                .child(div().flex_1().text_xs().text_color(ui::muted()).child(if total == 0 { "No messages yet".into() } else { format!("{total} transcript rows") }))
-                .child(Button::new("external-history-search").small().ghost().label(if self.search_open { "Close search" } else { "Search" })
+                    .on_click(cx.listener(|this, _, _, cx| { this.selected = true; this.connect(cx); }))))
+                .child(Button::new("external-history-search").xsmall().ghost().icon(Icon::new(IconName::Search))
+                    .tooltip(if self.search_open { "Close search" } else { "Search conversation" })
                     .on_click(cx.listener(|this, _, _, cx| { this.search_open = !this.search_open; cx.notify(); }))))
             .when(self.search_open, |d| d.child(h_flex().gap_2().px_3().pb_2().items_center()
                 .child(div().flex_1().min_w_0().child(Input::new(&self.search).small()))
@@ -638,17 +624,13 @@ impl Render for ExternalAgentView {
                 })).size_full())
                 .children(rail)
                 .children(jump))
-            .child(v_flex().flex_shrink_0().gap_2().p_3().border_t_1().border_color(ui::border())
-                .child(h_flex().gap_2()
+            .child(v_flex().flex_shrink_0().gap_1().px_3().pb_1()
+                .child(h_flex().gap_2().items_center()
                     .child(div().flex_1().text_xs().text_color(ui::muted()).child(if self.sending_enabled { "Remote control · text only" } else { "Read-only chat" }))
-                    .child(Button::new("external-agent-enable-send").small().ghost()
+                    .child(Button::new("external-agent-enable-send").xsmall().ghost()
                         .label(if self.sending_enabled { "Read only" } else { "Enable sending" })
+                        .tooltip("External control also requires /gentle-session-bridge enable in the original terminal")
                         .on_click(cx.listener(|this, _, _, cx| { this.sending_enabled = !this.sending_enabled; cx.notify(); }))))
-                .when(self.sending_enabled, |d| d
-                    .child(div().text_xs().text_color(ui::muted()).child("Enable external control in the original terminal with /gentle-session-bridge enable. Only plain text prompts are supported."))
-                    .child(h_flex().w_full().justify_center().child(
-                        div().w_full().min_w_0().max_w(rems(720. / 16.)).child(composer),
-                    )))
                 .when_some(stop_state, |d, state| d.child(div().text_xs().text_color(if uncertain_stop { ui::warning() } else { ui::muted() }).child(state.message())))
                 .when(uncertain_stop, |d| d.child(Button::new("external-stop-acknowledge").small().ghost()
                     .label("I checked the original turn")
@@ -657,6 +639,7 @@ impl Render for ExternalAgentView {
                 .when(uncertain, |d| d.child(Button::new("external-acknowledge").small().ghost()
                     .label("I checked the original conversation")
                     .on_click(cx.listener(|this, _, _, cx| this.acknowledge(cx))))))
+            .child(shared_composer_dock(style, narrow, composer))
             .children(prompt_strip)
     }
 }
