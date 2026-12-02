@@ -385,6 +385,7 @@ impl ExternalAgentView {
             });
         });
         transcript_view::render_row(row, self.list_live, chat_is_narrow(self.pane_width.get(), window.rem_size()), &self.toggled, &toggle, cx)
+            .debug_selector(move || format!("external-history-row-{ix}"))
     }
 }
 
@@ -538,7 +539,44 @@ mod tests {
         assert_eq!(super::first_changed_row(&[1, 2, 3], &[1, 3]), Some(1));
     }
 
-    use super::{ExternalAgentRequest, ExternalDiscovery, WorkspaceKey};
+    use gpui_kit::{AppContext as _, TestAppContext};
+    use super::{ExternalAgentDescriptor, ExternalAgentRequest, ExternalAgentView, ExternalDiscovery, WorkspaceKey, chat_stream};
+
+    /// Render populated rows in a real GPUI list: its layout holds a mutable
+    /// RefCell borrow while invoking the row processor. No transport is started.
+    #[gpui::test]
+    fn external_chat_draws_populated_virtual_rows_without_reentrant_list_borrow(cx: &mut TestAppContext) {
+        let request = ExternalAgentRequest {
+            workspace: WorkspaceKey { source: "remote".into(), cwd: "/project".into() },
+            instance: "agent".into(),
+        };
+        let key = request.key();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            let mut catalog = ExternalDiscovery::default();
+            catalog.chats.insert(key, chat_stream::test_entry(vec![
+                chat_stream::Row::Message {
+                    id: "user".into(), phase: chat_stream::RowPhase::Complete,
+                    message: serde_json::json!({"role":"user","content":"Hello"}),
+                },
+                chat_stream::Row::Message {
+                    id: "assistant".into(), phase: chat_stream::RowPhase::Complete,
+                    message: serde_json::json!({"role":"assistant","content":"**Hello back**"}),
+                },
+            ]));
+            cx.set_global(catalog);
+        });
+        let (_view, cx) = cx.add_window_view(|window, cx| {
+            ExternalAgentView::new(ExternalAgentDescriptor {
+                request, title: "test model".into(), machine: "remote".into(),
+            }, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("external-history-row-1").is_some());
+        assert!(cx.debug_bounds("external-history-row-2").is_some());
+    }
+
 
     #[test]
     fn descriptor_requires_matching_workspace_runtime_and_automatic_source() {
