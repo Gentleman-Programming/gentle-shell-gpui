@@ -28,7 +28,7 @@ mod rpc;
 mod state;
 mod submit;
 mod view;
-pub(crate) use view::{ChatFoldAction, RemoteChatList, chat_is_narrow, remote_chat_row, render_remote_chat_item, shared_composer_bar, shared_composer_card, shared_composer_pill, shared_composer_prompt, shared_composer_shell, shared_composer_soft, shared_prompt_strip, shared_jump_down, shared_run_line, shared_style_action};
+pub(crate) use view::{ChatFoldAction, RemoteChatList, chat_is_narrow, remote_chat_row, render_remote_chat_item, shared_action_ring, shared_composer_bar, shared_composer_card, shared_composer_pill, shared_composer_prompt, shared_composer_shell, shared_composer_soft, shared_prompt_strip, shared_jump_down, shared_run_line, shared_style_action};
 #[cfg(test)]
 mod view_tests;
 
