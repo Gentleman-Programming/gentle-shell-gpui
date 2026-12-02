@@ -383,7 +383,7 @@ impl Workspace {
                 ));
                 let weak = workspace.clone();
                 menu = menu.separator().item(
-                    PopupMenuItem::new("External workspaces…").on_click(move |_, window, cx| {
+                    PopupMenuItem::new("Machines…").on_click(move |_, window, cx| {
                         let _ = weak.update(cx, |ws, cx| ws.open_external_sessions(window, cx));
                     }),
                 );
