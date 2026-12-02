@@ -2,16 +2,22 @@
 //! what acts on it (stage, unstage, discard, stash, commit, push), plus the
 //! last commit message and the staged diff.
 
-use std::path::Path;
-
 use gentle_core::git::status::{EntryKind, StatusEntry, WorkTree, parse_status_v2};
 use gentle_core::git::truncate_diff;
 
-use super::{git, run};
+use super::GitCommandTarget;
+
+fn git<T: GitCommandTarget + ?Sized>(target: &T, args: &[&str]) -> Option<String> {
+    target.read_git(args)
+}
+
+fn run<T: GitCommandTarget + ?Sized>(target: &T, args: &[&str]) -> Result<String, String> {
+    target.run_git(args)
+}
 
 /// The work tree of the repository at `toplevel`, with each entry's staged
 /// and unstaged line counts; `None` outside one.
-pub fn work_tree(toplevel: &Path) -> Option<WorkTree> {
+pub fn work_tree<T: GitCommandTarget + ?Sized>(toplevel: &T) -> Option<WorkTree> {
     let mut tree = git(
         toplevel,
         &[
@@ -41,7 +47,7 @@ pub fn work_tree(toplevel: &Path) -> Option<WorkTree> {
 
 /// Run `args` on `paths`, which are file names from `git status`: taken
 /// literally, so a name with `[`, `*` or `?` never matches other files.
-fn run_with(cwd: &Path, args: &[&str], paths: &[String]) -> Result<(), String> {
+fn run_with<T: GitCommandTarget + ?Sized>(cwd: &T, args: &[&str], paths: &[String]) -> Result<(), String> {
     let mut all: Vec<&str> = vec!["--literal-pathspecs"];
     all.extend(args);
     all.push("--");
@@ -49,16 +55,16 @@ fn run_with(cwd: &Path, args: &[&str], paths: &[String]) -> Result<(), String> {
     run(cwd, &all).map(drop)
 }
 
-fn has_head(toplevel: &Path) -> bool {
-    git(toplevel, &["rev-parse", "--verify", "-q", "HEAD"]).is_some()
+fn has_head<T: GitCommandTarget + ?Sized>(toplevel: &T) -> Result<bool, String> {
+    toplevel.has_head()
 }
 
-pub fn stage(toplevel: &Path, paths: &[String]) -> Result<(), String> {
+pub fn stage<T: GitCommandTarget + ?Sized>(toplevel: &T, paths: &[String]) -> Result<(), String> {
     run_with(toplevel, &["add", "-A"], paths)
 }
 
-pub fn unstage(toplevel: &Path, paths: &[String]) -> Result<(), String> {
-    if has_head(toplevel) {
+pub fn unstage<T: GitCommandTarget + ?Sized>(toplevel: &T, paths: &[String]) -> Result<(), String> {
+    if has_head(toplevel)? {
         run_with(toplevel, &["restore", "--staged"], paths)
     } else {
         run_with(toplevel, &["rm", "--cached", "-r", "-q"], paths)
@@ -66,12 +72,12 @@ pub fn unstage(toplevel: &Path, paths: &[String]) -> Result<(), String> {
 }
 
 /// Stage every tracked file's edits; untracked files stay out.
-pub fn stage_tracked(toplevel: &Path) -> Result<(), String> {
+pub fn stage_tracked<T: GitCommandTarget + ?Sized>(toplevel: &T) -> Result<(), String> {
     run(toplevel, &["add", "-u"]).map(drop)
 }
 
-pub fn unstage_all(toplevel: &Path) -> Result<(), String> {
-    if has_head(toplevel) {
+pub fn unstage_all<T: GitCommandTarget + ?Sized>(toplevel: &T) -> Result<(), String> {
+    if has_head(toplevel)? {
         run(toplevel, &["reset", "-q"]).map(drop)
     } else {
         run(toplevel, &["rm", "--cached", "-r", "-q", "--", "."]).map(drop)
@@ -81,7 +87,7 @@ pub fn unstage_all(toplevel: &Path) -> Result<(), String> {
 /// Throw away one side of an entry. Unstaged: the worktree goes back to the
 /// index (untracked files are deleted). Staged: index and worktree go back
 /// to HEAD (a staged new file is deleted).
-pub fn discard(toplevel: &Path, entry: &StatusEntry, staged: bool) -> Result<(), String> {
+pub fn discard<T: GitCommandTarget + ?Sized>(toplevel: &T, entry: &StatusEntry, staged: bool) -> Result<(), String> {
     let path = vec![entry.path.clone()];
     if !staged {
         return match entry.kind {
@@ -109,7 +115,7 @@ pub fn discard(toplevel: &Path, entry: &StatusEntry, staged: bool) -> Result<(),
 }
 
 /// How many stashes the repository keeps.
-pub fn stash_count(toplevel: &Path) -> usize {
+pub fn stash_count<T: GitCommandTarget + ?Sized>(toplevel: &T) -> usize {
     git(
         toplevel,
         &["--no-optional-locks", "stash", "list", "--format=%gd"],
@@ -118,7 +124,7 @@ pub fn stash_count(toplevel: &Path) -> usize {
 }
 
 /// Stash every change, untracked files included.
-pub fn stash_push(toplevel: &Path, message: &str) -> Result<(), String> {
+pub fn stash_push<T: GitCommandTarget + ?Sized>(toplevel: &T, message: &str) -> Result<(), String> {
     let mut args = vec!["stash", "push", "--include-untracked"];
     if !message.trim().is_empty() {
         args.extend(["-m", message.trim()]);
@@ -127,8 +133,8 @@ pub fn stash_push(toplevel: &Path, message: &str) -> Result<(), String> {
 }
 
 /// `git commit`; an amend with an empty summary keeps the old message.
-pub fn commit(
-    toplevel: &Path,
+pub fn commit<T: GitCommandTarget + ?Sized>(
+    toplevel: &T,
     summary: &str,
     description: &str,
     amend: bool,
@@ -154,7 +160,12 @@ pub fn commit(
 
 /// `git push`, publishing the branch to a remote first when it has no
 /// upstream (`origin` if present, else the only/first remote).
-pub fn push(toplevel: &Path) -> Result<(), String> {
+pub fn push<T: GitCommandTarget + ?Sized>(toplevel: &T) -> Result<(), String> {
+    if toplevel.is_remote() {
+        // Do not interpret a failed SSH upstream probe as permission to
+        // publish a branch or guess a remote.
+        return run(toplevel, &["push"]).map(drop);
+    }
     if git(toplevel, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_some() {
         return run(toplevel, &["push"]).map(drop);
     }
@@ -173,7 +184,7 @@ pub fn push(toplevel: &Path) -> Result<(), String> {
 }
 
 /// The last commit's message as `(summary, description)`.
-pub fn last_commit_message(toplevel: &Path) -> Option<(String, String)> {
+pub fn last_commit_message<T: GitCommandTarget + ?Sized>(toplevel: &T) -> Option<(String, String)> {
     let message = git(toplevel, &["log", "-1", "--format=%B"])?;
     let message = message.trim();
     let (summary, description) = message.split_once('\n').unwrap_or((message, ""));
@@ -181,7 +192,7 @@ pub fn last_commit_message(toplevel: &Path) -> Option<(String, String)> {
 }
 
 /// The staged diff with a stat header, cut to `max` bytes on a line break.
-pub fn staged_diff(toplevel: &Path, max: usize) -> Result<String, String> {
+pub fn staged_diff<T: GitCommandTarget + ?Sized>(toplevel: &T, max: usize) -> Result<String, String> {
     let diff = run(
         toplevel,
         &[
