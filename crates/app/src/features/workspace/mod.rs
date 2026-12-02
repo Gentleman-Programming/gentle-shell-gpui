@@ -172,7 +172,6 @@ pub enum SidebarFocus {
 enum Overlay {
     Providers(Entity<ProvidersView>),
     Sessions(Entity<SessionsView>),
-    ExternalSessions(Entity<crate::features::external_discovery::ExternalSessionsView>),
     Fork(Entity<ForkView>),
     Palette(Entity<PaletteView>),
     Explorer(Entity<ExplorerView>),
@@ -511,7 +510,6 @@ pub struct Workspace {
     )>,
     sidebar_history_active: bool,
     sidebar_history: Option<(PathBuf, Entity<crate::features::history::HistoryView>)>,
-    sidebar_external: Option<(Entity<crate::features::external_discovery::ExternalSessionsView>, Subscription)>,
     sidebar_visible: bool,
     layout_profiles: LayoutProfiles,
     tabs_sidebar_motion: sidebar_motion::SidebarMotion,
@@ -708,7 +706,6 @@ impl Workspace {
             sidebar_agents: None,
             sidebar_history_active: presentation.dock == LayoutTool::History,
             sidebar_history: None,
-            sidebar_external: None,
             sidebar_visible: presentation.sidebar_visible,
             layout_profiles,
             tabs_sidebar_motion: Default::default(),
@@ -912,8 +909,6 @@ impl Workspace {
             self.ensure_sidebar_history(self.root(), window, cx);
         } else if self.sidebar_agents_active {
             self.ensure_sidebar_agents(window, cx);
-        } else if self.external_sidebar_active() {
-            self.ensure_sidebar_external(window, cx);
         }
         cx.notify();
     }
