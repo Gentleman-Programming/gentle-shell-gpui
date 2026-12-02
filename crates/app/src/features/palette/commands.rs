@@ -56,7 +56,7 @@ pub(super) fn screen_rows(
         ),
         row(
             IconName::Globe,
-            "External workspaces",
+            "Machines",
             "Discover running agents on local and remote machines",
             PaletteAction::ExternalWorkspaces,
         ),
