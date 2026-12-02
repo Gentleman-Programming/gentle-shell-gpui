@@ -249,20 +249,28 @@ pub(crate) fn shared_attach_button(style: InputStyle, enabled: bool) -> Button {
 
 /// The bridge does not yet report effort, usage, plan or context metrics.
 /// Keep the native control slots, but never invent a value or open a picker.
-pub(crate) fn external_composer_controls(model: String, narrow: bool, tiny: bool) -> (Div, Option<Stateful<Div>>, Option<Div>) {
+pub(crate) fn external_model_button(model: String, narrow: bool, enabled: bool) -> Button {
+    super::model_picker::shared_model_button(model, ui::info(), narrow, enabled)
+}
+pub(crate) fn external_effort_button(effort: &str, tiny: bool, enabled: bool) -> Button {
+    super::effort::shared_effort_button(effort, tiny, enabled)
+}
+
+pub(crate) fn external_composer_controls(model: AnyElement, effort: AnyElement, narrow: bool, context: Option<f32>) -> (Div, Option<Stateful<Div>>, Option<Div>) {
     let disabled_chip = |id, icon, label, tip| Button::new(id)
         .ghost().xsmall().text_color(ui::faint()).icon(Icon::new(icon))
         .label(label).tooltip(tip).disabled(true);
     let controls = h_flex().debug_selector(|| "external-disabled-controls".into()).min_w_0().flex_shrink(1.).gap_1p5().items_center()
         .child(div().min_w_0().flex_shrink(1.).overflow_hidden()
-            .child(super::model_picker::shared_model_button(model, ui::faint(), narrow, false)))
-        .child(super::effort::shared_effort_button("Effort", tiny, false))
+            .child(model))
+        .child(effort)
         .child(div().flex_shrink_0().child(disabled_chip("plan-limits", IconName::Gauge, "—", "Plan limits unavailable for external agents")));
     let ring = Some(div().id("context-ring").relative().flex_shrink_0()
         .child(Button::new("context-ring-trigger").ghost().xsmall().size(rems(25. / 16.)).p_0()
             .rounded_full().text_color(ui::faint())
-            .child(super::activity::context_ring(f32::NAN, ui::faint(), false))
-            .tooltip("Context usage and compaction unavailable for external agents").disabled(true)));
+            .child(super::activity::context_ring(context.unwrap_or(f32::NAN),
+                if context.is_some() { ui::muted() } else { ui::faint() }, false))
+            .tooltip(context.map_or_else(|| "Context usage unavailable".into(), |p| format!("Context usage: {p:.0}% · see remote actions for compaction"))).disabled(true)));
     let usage = (!narrow).then(|| div().flex_shrink_0()
         .child(disabled_chip("last-usage-chip", IconName::ChartPie, "—", "Usage and cost unavailable for external agents")));
     (controls, ring, usage)
