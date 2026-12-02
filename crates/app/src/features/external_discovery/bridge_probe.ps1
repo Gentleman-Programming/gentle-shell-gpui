@@ -2,15 +2,16 @@
 $ErrorActionPreference='Stop'
 $homeDir=[Environment]::GetFolderPath('UserProfile')
 $local=[Environment]::GetFolderPath('LocalApplicationData')
-$roots=@()
-if ($registeredRoot) { $roots=@($registeredRoot) }
-else {
-    $agents=@((Join-Path $local 'gentle-shell\install\agent'),(Join-Path $homeDir '.gentle-shell\agent'))
-    foreach ($agent in $agents) {
-        $roots+=Join-Path $agent 'extensions\gentle-session-bridge'
-        $roots+=Join-Path $agent 'git\github.com\javijec\gentle-session-bridge'
-    }
+$managedRoots=@()
+$agents=@((Join-Path $local 'gentle-shell\install\agent'),(Join-Path $homeDir '.gentle-shell\agent'))
+foreach ($agent in $agents) {
+    $managedRoots+=Join-Path $agent 'extensions\gentle-session-bridge'
 }
+$roots=@($managedRoots)
+foreach ($agent in $agents) {
+    $roots+=Join-Path $agent 'git\github.com\javijec\gentle-session-bridge'
+}
+if ($registeredRoot) { $roots=@($registeredRoot) }
 $found=@($roots | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'package.json') -PathType Leaf })
 if ($found.Count -eq 0) { exit 43 }
 if ($found.Count -ne 1) { exit 44 }
@@ -34,4 +35,4 @@ if ($git -and (Test-Path -LiteralPath (Join-Path $root '.git'))) {
 }
 if ($origin -notmatch '^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)[A-Za-z0-9_.-]+/gentle-session-bridge(\.git)?$') { $origin='' }
 [Console]::OutputEncoding=New-Object System.Text.UTF8Encoding($false)
-[Console]::WriteLine((@{version=[string]$p.version;revision=[string]$revision;origin=[string]$origin;clean=[bool]$clean} | ConvertTo-Json -Compress))
+[Console]::WriteLine((@{version=[string]$p.version;revision=[string]$revision;origin=[string]$origin;clean=[bool]$clean;managed=[bool]($managedRoots -contains $root)} | ConvertTo-Json -Compress))
