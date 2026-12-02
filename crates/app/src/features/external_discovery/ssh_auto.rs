@@ -314,8 +314,9 @@ pub(super) async fn git_output(
                 return Err("Remote Git output exceeds size limit".into());
             }
             let status = child.status().await.map_err(|e| e.to_string())?;
-            if status.success() {
-                return Ok(String::from_utf8_lossy(&out).into_owned());
+            if status.success() || (status.code() == Some(1) && err.is_empty() && !out.is_empty()
+                && args.starts_with(&["--literal-pathspecs", "diff", "--no-index"])) {
+                return String::from_utf8(out).map_err(|_| "Remote Git output is not valid UTF-8".into());
             }
             let detail = String::from_utf8_lossy(if err.is_empty() { &out } else { &err });
             let detail = detail.trim();
