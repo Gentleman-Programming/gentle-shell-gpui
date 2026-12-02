@@ -1859,59 +1859,9 @@ impl SessionView {
                 _ => None,
             })
             .sum();
-        let parts = steps::run_summary(items, run)
-            .into_iter()
-            .enumerate()
-            .flat_map(|(n, (kind, count))| {
-                let icon = kind_icon(kind);
-                let separator =
-                    (n > 0).then(|| div().text_color(ui::faint()).child("·").into_any_element());
-                separator.into_iter().chain([h_flex()
-                    .gap_2()
-                    .flex_shrink_0()
-                    .child(Icon::new(icon).small().text_color(step_tone(icon)))
-                    .child(div().text_color(ui::muted()).child(kind.label(count)))
-                    .into_any_element()])
-            });
-        h_flex()
-            .id(("run", start))
-            .w_full()
-            .px_3()
-            .py_2()
-            .gap_2()
-            .min_w_0()
-            .cursor_pointer()
-            .rounded_lg()
-            .hover(|s| s.bg(ui::surface_hover()))
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(start, cx)))
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .gap_2()
-                    .whitespace_nowrap()
-                    .text_size(rems(13. / 16.))
-                    .children(parts),
-            )
-            .when(!took.is_zero(), |this| {
-                this.child(
-                    div()
-                        .font_family(ui::mono())
-                        .text_size(ui::code_rems(11.))
-                        .text_color(ui::faint())
-                        .child(ui::format_duration(took.as_millis() as u64)),
-                )
-            })
-            .child(
-                Icon::new(if open {
-                    IconName::ChevronUp
-                } else {
-                    IconName::ChevronDown
-                })
-                .xsmall()
-                .text_color(ui::faint()),
-            )
+        shared_run_line(("run", start), steps::run_summary(items, run), took, open,
+            cx.listener(move |this, _, _, cx| this.toggle_group(start, cx)))
+
     }
 
     /// One row of the transcript list; `cx.processor` calls it for the
@@ -3447,6 +3397,65 @@ fn code_block_header(block: &gpui_kit::base::text::CodeBlock, cx: &App) -> Div {
         )
 }
 
+pub(crate) fn shared_run_line(
+    id: impl Into<ElementId>, summary: Vec<(StepKind, usize)>, took: Duration, open: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+        let parts = summary
+            .into_iter()
+            .enumerate()
+            .flat_map(|(n, (kind, count))| {
+                let icon = kind_icon(kind);
+                let separator =
+                    (n > 0).then(|| div().text_color(ui::faint()).child("·").into_any_element());
+                separator.into_iter().chain([h_flex()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .child(Icon::new(icon).small().text_color(step_tone(icon)))
+                    .child(div().text_color(ui::muted()).child(kind.label(count)))
+                    .into_any_element()])
+            });
+        h_flex()
+            .id(id)
+            .w_full()
+            .px_3()
+            .py_2()
+            .gap_2()
+            .min_w_0()
+            .cursor_pointer()
+            .rounded_lg()
+            .hover(|s| s.bg(ui::surface_hover()))
+            .on_click(on_click)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .gap_2()
+                    .whitespace_nowrap()
+                    .text_size(rems(13. / 16.))
+                    .children(parts),
+            )
+            .when(!took.is_zero(), |this| {
+                this.child(
+                    div()
+                        .font_family(ui::mono())
+                        .text_size(ui::code_rems(11.))
+                        .text_color(ui::faint())
+                        .child(ui::format_duration(took.as_millis() as u64)),
+                )
+            })
+            .child(
+                Icon::new(if open {
+                    IconName::ChevronUp
+                } else {
+                    IconName::ChevronDown
+                })
+                .xsmall()
+                .text_color(ui::faint()),
+            )
+}
+
 fn shared_code_well(
     text: &str, lines: usize, diff: bool, rows: &BodyLines, open: bool,
     fold: impl FnOnce(String, bool) -> Stateful<Div>,
@@ -3871,6 +3880,17 @@ impl RemoteChatList {
 
     pub(crate) fn prepare_navigation(&mut self, from: usize, rows: impl IntoIterator<Item = (f32, Option<SharedString>)>) {
         self.0.prepare_external(from, rows);
+    }
+
+    pub(crate) fn set_run_row(&mut self, index: usize, first: bool, open: bool) {
+        let group = if first {
+            if open { GroupRow::Open } else { GroupRow::Summary }
+        } else if open { self.0.set_group(index, None); return; } else { GroupRow::Hidden };
+        self.0.set_group(index, Some(group));
+    }
+
+    pub(crate) fn remeasure_range(&mut self, range: Range<usize>) {
+        self.0.remeasure_items(range);
     }
 
     pub(crate) fn scroll_to_row(&self, index: usize) {
