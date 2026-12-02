@@ -30,7 +30,7 @@ pub struct ExternalAgentDescriptor {
 }
 
 impl ExternalDiscovery {
-    /// Only automatic sources support the versioned desktop-watch contract.
+    /// All configured sources now use the versioned desktop-watch contract.
     pub fn describe_agent(&self, request: &ExternalAgentRequest) -> Option<ExternalAgentDescriptor> {
         let key = request.key();
         if !self.target(&key)?.automatic { return None; }
@@ -51,7 +51,7 @@ impl ExternalDiscovery {
     }
 
     /// Catalog entries do not reserve a reader. Keep last-known rows during
-    /// outages, but exclude legacy/manual sources and disabled discovery.
+    /// outages, but exclude removed sources and disabled discovery.
     pub fn navigation_agents(&self) -> Vec<ExternalAgentDescriptor> {
         if !self.enabled() { return Vec::new(); }
         self.sources.iter().filter(|(source, _)| self.supports_agent_tabs(source))
@@ -79,11 +79,8 @@ impl ExternalDiscovery {
     }
 
     pub fn supports_agent_tabs(&self, source: &str) -> bool {
-        if source == "local" {
-            self.config.automatic_local
-        } else {
-            self.config.remotes.iter().any(|remote| remote.id == source && remote.cli.is_empty())
-        }
+        self.enabled() && (source == "local"
+            || self.config.remotes.iter().any(|remote| remote.id == source))
     }
 }
 
@@ -460,7 +457,11 @@ mod tests {
         assert!(!catalog.can_open_agent(&request));
         assert_eq!(catalog.navigation_agents().len(), 1);
         catalog.sources.get_mut("local").unwrap().state = State::Ready;
+        // Legacy path settings cannot suppress the normal navigation.
         catalog.config.automatic_local = false;
+        assert!(catalog.can_open_agent(&request));
+        assert_eq!(catalog.navigation_agents().len(), 1);
+        catalog.config.enabled = false;
         assert!(!catalog.can_open_agent(&request));
         assert!(catalog.navigation_agents().is_empty());
     }
