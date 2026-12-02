@@ -1820,82 +1820,9 @@ impl SessionView {
         rows: &BodyLines,
         cx: &mut Context<Self>,
     ) -> Div {
-        let max = if diff { DIFF_LINES } else { INPUT_LINES };
-        let open = self.expanded.contains(&key);
-        let shown_max = if open { 400 } else { max };
-        let hidden = lines.saturating_sub(shown_max);
-        let shown = rows.get(open, || {
-            let (shown, _) = head_slice(text, lines, shown_max);
-            shown
-                .lines()
-                .map(|line| {
-                    if diff {
-                        CodeLine::diff(line)
-                    } else {
-                        CodeLine::plain(line)
-                    }
-                })
-                .collect()
-        });
-        let more = lines.saturating_sub(max);
-        let clipped = !open && hidden > 0;
-        let lines = v_flex()
-            .relative()
-            .py_2()
-            .overflow_hidden()
-            .children(shown.iter().map(|line| {
-                if diff {
-                    diff_row(line)
-                } else {
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .px_3()
-                        .whitespace_normal()
-                        .text_color(ui::fg())
-                        .child(line.text.clone())
-                }
-            }))
-            .when(clipped, |this| {
-                this.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .h(rems(28. / 16.))
-                        .bg(linear_gradient(
-                            180.,
-                            linear_color_stop(ui::well().opacity(0.), 0.),
-                            linear_color_stop(ui::well(), 1.),
-                        )),
-                )
-            });
-        ui::well_box()
-            .w_full()
-            .overflow_hidden()
-            .child(lines)
-            .when(open && hidden > 0, |this| {
-                this.child(
-                    div()
-                        .px_3()
-                        .pb_1()
-                        .text_color(ui::faint())
-                        .child(format!("… {hidden} more lines not shown")),
-                )
-            })
-            .when(more > 0, |this| {
-                this.child(div().pb_1().child(self.fold_toggle(
-                    key,
-                    if open {
-                        "Show less".into()
-                    } else {
-                        format!("{more} more lines")
-                    },
-                    open,
-                    cx,
-                )))
-            })
+        shared_code_well(text, lines, diff, rows, self.expanded.contains(&key),
+            |label, up| self.fold_toggle(key, label, up, cx))
+
     }
 
     /// Command output (`lines` long), clipped from the top so the latest lines show.
@@ -1907,54 +1834,9 @@ impl SessionView {
         rows: &BodyLines,
         cx: &mut Context<Self>,
     ) -> Div {
-        let open = self.expanded.contains(&key);
-        let shown_max = if open { 200 } else { OUTPUT_LINES };
-        let hidden = lines.saturating_sub(shown_max);
-        let shown = rows.get(open, || {
-            let (shown, _) = tail_slice(body, lines, shown_max);
-            shown.lines().map(CodeLine::plain).collect()
-        });
-        let more = lines.saturating_sub(OUTPUT_LINES);
-        v_flex()
-            .w_full()
-            .pt_1p5()
-            .pb_1()
-            .when(more > 0, |this| {
-                this.child(self.fold_toggle(
-                    key,
-                    if open {
-                        "Show fewer lines".into()
-                    } else {
-                        format!("{more} earlier lines")
-                    },
-                    !open,
-                    cx,
-                ))
-            })
-            .child(
-                v_flex()
-                    .px_3()
-                    .py_1()
-                    .overflow_hidden()
-                    .font_family(ui::mono())
-                    .text_size(ui::code_rems(12.))
-                    .text_color(ui::muted())
-                    .when(open && hidden > 0, |this| {
-                        this.child(
-                            div()
-                                .text_color(ui::faint())
-                                .child(format!("… {hidden} earlier lines not shown")),
-                        )
-                    })
-                    .children(shown.iter().map(|line| {
-                        div()
-                            .debug_selector(|| "output-wrap-padding-row".into())
-                            .w_full()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .child(line.text.clone())
-                    })),
-            )
+        shared_output_block(body, lines, rows, self.expanded.contains(&key),
+            |label, up| self.fold_toggle(key, label, up, cx))
+
     }
 
     /// A folded message's "N more lines" / "Show less", if it folds.
@@ -3585,6 +3467,142 @@ fn code_block_header(block: &gpui_kit::base::text::CodeBlock, cx: &App) -> Div {
         )
 }
 
+fn shared_code_well(
+    text: &str, lines: usize, diff: bool, rows: &BodyLines, open: bool,
+    fold: impl FnOnce(String, bool) -> Stateful<Div>,
+) -> Div {
+        let max = if diff { DIFF_LINES } else { INPUT_LINES };
+        let shown_max = if open { 400 } else { max };
+        let hidden = lines.saturating_sub(shown_max);
+        let shown = rows.get(open, || {
+            let (shown, _) = head_slice(text, lines, shown_max);
+            shown
+                .lines()
+                .map(|line| {
+                    if diff {
+                        CodeLine::diff(line)
+                    } else {
+                        CodeLine::plain(line)
+                    }
+                })
+                .collect()
+        });
+        let more = lines.saturating_sub(max);
+        let clipped = !open && hidden > 0;
+        let lines = v_flex()
+            .relative()
+            .py_2()
+            .overflow_hidden()
+            .children(shown.iter().map(|line| {
+                if diff {
+                    diff_row(line)
+                } else {
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px_3()
+                        .whitespace_normal()
+                        .text_color(ui::fg())
+                        .child(line.text.clone())
+                }
+            }))
+            .when(clipped, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .h(rems(28. / 16.))
+                        .bg(linear_gradient(
+                            180.,
+                            linear_color_stop(ui::well().opacity(0.), 0.),
+                            linear_color_stop(ui::well(), 1.),
+                        )),
+                )
+            });
+        ui::well_box()
+            .w_full()
+            .overflow_hidden()
+            .child(lines)
+            .when(open && hidden > 0, |this| {
+                this.child(
+                    div()
+                        .px_3()
+                        .pb_1()
+                        .text_color(ui::faint())
+                        .child(format!("… {hidden} more lines not shown")),
+                )
+            })
+            .when(more > 0, |this| {
+                this.child(div().pb_1().child(fold(
+                    if open {
+                        "Show less".into()
+                    } else {
+                        format!("{more} more lines")
+                    },
+                    open,
+                )))
+            })
+}
+
+fn shared_output_block(
+    body: &str, lines: usize, rows: &BodyLines, open: bool,
+    fold: impl FnOnce(String, bool) -> Stateful<Div>,
+) -> Div {
+        let shown_max = if open { 200 } else { OUTPUT_LINES };
+        let hidden = lines.saturating_sub(shown_max);
+        let shown = rows.get(open, || {
+            let (shown, _) = tail_slice(body, lines, shown_max);
+            shown.lines().map(CodeLine::plain).collect()
+        });
+        let more = lines.saturating_sub(OUTPUT_LINES);
+        v_flex()
+            .w_full()
+            .pt_1p5()
+            .pb_1()
+            .when(more > 0, |this| {
+                this.child(fold(
+                    if open {
+                        "Show fewer lines".into()
+                    } else {
+                        format!("{more} earlier lines")
+                    },
+                    !open,
+                ))
+            })
+            .child(
+                v_flex()
+                    .px_3()
+                    .py_1()
+                    .overflow_hidden()
+                    .font_family(ui::mono())
+                    .text_size(ui::code_rems(12.))
+                    .text_color(ui::muted())
+                    .when(open && hidden > 0, |this| {
+                        this.child(
+                            div()
+                                .text_color(ui::faint())
+                                .child(format!("… {hidden} earlier lines not shown")),
+                        )
+                    })
+                    .children(shown.iter().map(|line| {
+                        div()
+                            .debug_selector(|| "output-wrap-padding-row".into())
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .child(line.text.clone())
+                    })),
+            )
+}
+
+fn remote_fold(key: String, label: String, up: bool, action: &ChatFoldAction, cx: &App) -> Stateful<Div> {
+    let action = action.clone();
+    shared_fold_toggle(SharedString::from(key.clone()), label, up, cx)
+        .on_click(move |_, _, cx| action(key.clone(), cx))
+}
+
 fn shared_step_header(
     id: impl Into<ElementId>, spec: &CardSpec, icon: AnyElement,
     style: StepRowStyle, duration: Option<Duration>, fold: Option<bool>,
@@ -3780,10 +3798,20 @@ pub(crate) fn render_remote_chat_item(
             if !open { return div().w_full().child(header); }
             ui::card().w_full().overflow_hidden()
                 .child(header)
-                .when_some(input, |d, (text, _)| d.child(div().px_3().pb_2().font_family(ui::mono())
-                    .text_xs().whitespace_normal().child(text.to_owned())))
-                .when(!output.is_empty(), |d| d.child(div().px_3().pb_2().font_family(ui::mono())
-                    .text_xs().whitespace_normal().child(output.clone())))
+                .when_some(input, |d, (text, diff)| {
+                    let fold = format!("{key}-input");
+                    d.child(div().px_3().pb_2().child(shared_code_well(
+                        text, line_count(text), diff, &spec.input_rows, toggled.contains(&fold),
+                        |label, up| remote_fold(fold, label, up, on_toggle, cx),
+                    )))
+                })
+                .when(!output.is_empty(), |d| {
+                    let fold = format!("{key}-output");
+                    d.child(shared_output_block(
+                        output, line_count(output), &spec.output_rows, toggled.contains(&fold),
+                        |label, up| remote_fold(fold, label, up, on_toggle, cx),
+                    ))
+                })
                 .child(status_footer(*status, duration_ms.map(Duration::from_millis)))
         }
         Item::Notice { level, text } => notice_card(*level, text),
