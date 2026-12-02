@@ -122,6 +122,9 @@ impl Workspace {
                     cx.emit(WorkspaceEvent::RootChanged(root));
                 } else {
                     cx.emit(WorkspaceEvent::FilesVisibilityChanged(false));
+                    if self.sidebar_visible {
+                        let _ = self.ensure_remote_changes(window, cx);
+                    }
                 }
             }
         } else {
