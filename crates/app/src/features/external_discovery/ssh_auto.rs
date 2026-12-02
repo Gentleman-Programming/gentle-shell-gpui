@@ -188,6 +188,10 @@ pub(super) async fn install_command(
 async fn resolve(host: &str, password: Option<&Arc<Secret>>) -> Result<Locator, String> {
     // Probe with a fixed, simple command first.
     let unix = unix_host(host, password).await?;
+    resolve_platform(host, password, unix).await
+}
+
+async fn resolve_platform(host: &str, password: Option<&Arc<Secret>>, unix: bool) -> Result<Locator, String> {
     let (code, bytes) = if unix {
         probe(host, &format!("sh -c {}", quote(UNIX_PROBE)), password).await?
     } else {
@@ -205,6 +209,41 @@ async fn resolve(host: &str, password: Option<&Arc<Secret>>) -> Result<Locator, 
         Some(44) => Err("Unsafe remote bridge installation locator".into()),
         Some(255) => Err("SSH connection failed. Verify the alias, authentication and host key.".into()),
         _ => Err("Remote bridge locator unavailable or unsafe".into()),
+    }
+}
+
+pub(super) async fn inspect_bridge(host: &str, password: Option<&Arc<Secret>>) -> super::diagnostics::BridgeStatus {
+    use super::diagnostics::{self, BridgeStatus};
+    let unix = match unix_host(host, password).await {
+        Ok(unix) => unix,
+        Err(error) => return BridgeStatus::Unverified(error),
+    };
+    let (root, registered) = match resolve_platform(host, password, unix).await {
+        Ok(locator) => {
+            // Remote paths must not be interpreted with the local OS's Path.
+            let Some((parent, _)) = locator.cli.rsplit_once(['/', '\\']) else {
+                return BridgeStatus::Unverified("Invalid remote package root".into());
+            };
+            let Some((root, _)) = parent.rsplit_once(['/', '\\']) else {
+                return BridgeStatus::Unverified("Invalid remote package root".into());
+            };
+            (root.to_owned(), true)
+        }
+        Err(error) if diagnostics::missing_locator(&error) => (String::new(), false),
+        Err(error) => return BridgeStatus::Unverified(error),
+    };
+    let script = if unix {
+        format!("sh -c {} bridge-probe {}", quote(diagnostics::UNIX_SCRIPT), quote(&root))
+    } else {
+        // UTF-8 avoids cmd.exe's 8191 character command limit.
+        let script = format!("$registeredRoot={}\n{}", ps_quote(&root), diagnostics::WINDOWS_SCRIPT);
+        let encoded = STANDARD.encode(script.as_bytes());
+        format!("powershell.exe -NoLogo -NoProfile -NonInteractive -Command \"& ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}'))))\"")
+    };
+    match probe(host, &script, password).await {
+        Ok((Some(255), _)) => BridgeStatus::Unverified("SSH connection failed".into()),
+        Ok((code, bytes)) => diagnostics::decode(code, &bytes, !unix, registered),
+        Err(error) => BridgeStatus::Unverified(error),
     }
 }
 
