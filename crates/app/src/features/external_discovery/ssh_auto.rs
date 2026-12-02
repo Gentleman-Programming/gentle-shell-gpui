@@ -180,10 +180,7 @@ pub(super) async fn install_command(
     let command = if unix_host(host, password).await? {
         format!("cd \"$HOME\" && GIT_TERMINAL_PROMPT=0 npm_config_include=dev gentle-shell install {}", quote(source))
     } else {
-        powershell(&format!(
-            "$ErrorActionPreference='Stop'; Set-Location -LiteralPath $HOME; $env:GIT_TERMINAL_PROMPT='0'; $env:npm_config_include='dev'; & gentle-shell install {}; exit $LASTEXITCODE",
-            ps_quote(source)
-        ))
+        super::installer::windows_ssh_install_command(source)
     };
     ssh(host, &command, password)
 }
