@@ -920,3 +920,47 @@ transport authentication are unchanged. The user deferred the separate
 stage 10D multiplatform validation, but regression and real-host tests for
 stage 11 still need execution. This is an initial implementation across
 all four sub-stages, not full feature parity or a passed validation gate.
+
+
+### Stage 11E/G/H/K — workspace integration follow-up
+
+The remote footer no longer displays "text only" or an ambiguous "Read only"
+button. Read-only is a toggle in Actions, off by default; a warning is visible
+only while read-only is enabled. Attachment controls remain disabled.
+
+11E: Files, Changes and History are routed from the existing workspace
+right-side rail to a dock tied to the selected external agent, never the
+local tree. It shares native sidebar tabs, file row shell and file icons,
+supports directory filtering, bounded remote file preview/edit and revision
+checks, Git status/log/diff, branch listing and per-file stage/unstage.
+Unsupported new-file, new-folder and commit controls are disabled. The full
+native editor, Git graph, per-commit diff and recursive file search still
+need a provider abstraction; the current project content remains a distinct
+remote renderer inside the native dock.
+
+11G: submit typed slash commands directly in the external composer:
+ /model provider/model, /thinking level, /name or /rename title, /compact,
+ /files [relative-folder], /git, /git-status, /git-history, /git-diff,
+ /git-branches, /session and /help. Unsupported commands remain refused and
+ drafts are retained. No arbitrary host command or shell forwarding.
+
+11H: compatible extensions can delegate confirm/select/input dialogs through
+the bridge's explicit event contract. Desktop displays only the actual
+pending dialog and checks the runtime identity and dialog ID on response.
+No automatic approval; denial, cancellation and expiry are distinct.
+Ordinary host UI prompts are shown as waiting on the original terminal;
+responding to those requires a host-side API or integration in the
+permission extension. Do not intercept or bypass local permission policy.
+
+11K: composer chips reuse native popovers for actual session tokens,
+cache usage, reported costs and available context metrics. Plan windows
+are populated from observed Codex/Anthropic response headers or a cooperating
+provider extension; absent, expired or stale values remain unavailable.
+These are observed usage estimates, not billing records or live account
+polls. Other provider integrations remain pending.
+
+Recommended bridge revision: `ad35a4350d374d4718bb9ee18bb69fd18bcb147c`. Install/update on each machine
+and start a fresh agent runtime. Added tests but no full build or real-host
+validation has been run in this environment. These are partial implementations
+of 11E and 11H, and supported-subset implementations of 11G/K; do not claim
+full native parity or unrestricted remote permissions.
