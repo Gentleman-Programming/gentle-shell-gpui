@@ -361,14 +361,14 @@ impl ExternalAgentView {
                     self.advanced_panel = true;
                     self.refresh_advanced(true, cx);
                     self.composer.update(cx, |editor, cx| editor.set_value("", window, cx));
-                    self.advanced_notice = Some("Remote commands: /model provider/model · /thinking level · /name title · /compact · /files [folder] · /git · /git-history · /git-diff · /session".into());
+                    self.advanced_notice = Some("Remote commands: /model provider/model · /thinking level · /name title · /compact · /files [folder] · /git · /git-history · /git-diff · /git-branches · /session".into());
                 }
                 Ok((action, value)) if self.advanced_allowed(action, cx) => {
                     self.slash_inflight = Some(text);
                     let project_tool = match action {
                         Action::Files => Some(LayoutTool::Files),
                         Action::GitLog => Some(LayoutTool::History),
-                        Action::GitStatus | Action::GitDiff => Some(LayoutTool::Git),
+                        Action::GitStatus | Action::GitDiff | Action::GitBranches => Some(LayoutTool::Git),
                         _ => None,
                     };
                     if let Some(tool) = project_tool {
@@ -615,7 +615,7 @@ impl ExternalAgentView {
                                 }
                                 this.project_text = None;
                             }
-                            Action::GitStatus | Action::GitLog | Action::GitDiff | Action::GitStage | Action::GitUnstage => {
+                            Action::GitStatus | Action::GitLog | Action::GitDiff | Action::GitBranches | Action::GitStage | Action::GitUnstage => {
                                 this.project_text = serde_json::from_value::<advanced::TextResult>(data).ok().map(|result| result.text);
                             }
                             _ => {}
@@ -867,7 +867,8 @@ impl ExternalAgentView {
                         .on_click(cx.listener(move |this, _, window, cx| this.run_advanced(action, None, window, cx)))
                 }))
                 .child(Button::new("remote-commit").ghost().small().label("Commit").disabled(true))
-                .child(Button::new("remote-branches").ghost().small().label("Branches").disabled(true))))
+                .child(Button::new("remote-branches").ghost().small().label("Branches").disabled(!git)
+                    .on_click(cx.listener(|this, _, window, cx| this.run_advanced(Action::GitBranches, None, window, cx))))))
             .when(self.advanced.is_none(), |d| d.child(div().px_3().text_xs().text_color(ui::muted()).child("Connect and update the bridge to load remote project data.")));
         if show_files && let Some(dir) = dir {
             let parent = dir.path.rsplit_once('/').map_or("", |(p, _)| p).to_owned();
