@@ -248,7 +248,7 @@ pub(super) async fn inspect_bridge(host: &str, password: Option<&Arc<Secret>>) -
 }
 
 fn invocation(locator: &Locator, operation: &str, id: Option<&str>) -> Result<String, String> {
-    if !matches!((operation, id), ("list", None) | ("attach" | "watch" | "watch-live" | "prompt" | "abort", Some(_))) {
+    if !matches!((operation, id), ("list", None) | ("attach" | "watch" | "watch-live" | "prompt" | "abort" | "advanced", Some(_))) {
         return Err("Invalid remote desktop operation".into());
     }
     if let Some(id) = id
