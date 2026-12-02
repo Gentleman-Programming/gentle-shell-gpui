@@ -421,8 +421,20 @@ impl ExternalAgentView {
 }
 
 impl ExternalAgentView {
+    fn project_dirty(&self, cx: &App) -> bool {
+        self.project_file.as_ref().is_some_and(|file| AsRef::<str>::as_ref(&self.project_editor.read(cx).value()) != file.text.as_str())
+    }
+
+    pub(crate) fn request_new_agent(&mut self, cx: &mut Context<Self>) {
+        self.advanced_panel = true;
+        self.confirm_launch = self.advanced_allowed(Action::Launch, cx);
+        self.refresh_advanced(false, cx);
+        cx.notify();
+    }
+
     fn advanced_allowed(&self, action: Action, cx: &App) -> bool {
-        if self.advanced_busy || self.advanced_loading || !self.sending_enabled { return false; }
+        if self.advanced_busy || self.advanced_loading || !self.sending_enabled
+            || (matches!(action, Action::Files | Action::ReadFile) && self.project_dirty(cx)) { return false; }
         let key = self.descriptor.request.key();
         let Some(catalog) = cx.try_global::<ExternalDiscovery>() else { return false; };
         let live = catalog.chats.get(&key).is_some_and(|entry| entry.phase == chat_stream::Phase::Live);
@@ -480,7 +492,7 @@ impl ExternalAgentView {
                 match result {
                     Ok(data) => {
                         this.advanced_notice = Some(match action {
-                            Action::Launch => "Persistent agent requested. It will appear when its bridge registers.".into(),
+                            Action::Launch => format!("Persistent agent requested. It will appear when its bridge registers. Terminal: tmux attach -t {}", data.get("session").and_then(serde_json::Value::as_str).unwrap_or("unknown")),
                             Action::Compact => "Compaction completed on the original agent.".into(),
                             _ => "Operation completed on the original host.".into(),
                         });
@@ -494,7 +506,7 @@ impl ExternalAgentView {
                                 this.project_file = serde_json::from_value::<advanced::FileText>(data).ok();
                                 if let Some(file) = &this.project_file {
                                     let text = file.text.clone();
-                                    this.project_editor.update(cx, |editor, cx| editor.set_value(&text, window, cx));
+                                    this.project_editor.update(cx, |editor, cx| editor.set_value(text.as_str(), window, cx));
                                 }
                                 this.project_text = None;
                             }
@@ -638,6 +650,14 @@ impl ExternalAgentView {
                                 let text = this.project_editor.read(cx).value().to_string();
                                 let payload = serde_json::json!({"path":file.path,"revision":revision,"text":text}).to_string();
                                 this.run_advanced(Action::WriteFile, Some(payload), window, cx);
+                            }
+                        })))
+                    .child(Button::new("remote-discard-file").small().ghost().label("Discard edits").disabled(!self.project_dirty(cx) || self.advanced_busy)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(file) = &this.project_file {
+                                let text = file.text.clone();
+                                this.project_editor.update(cx, |editor, cx| editor.set_value(text.as_str(), window, cx));
+                                cx.notify();
                             }
                         })))
                     .child(Button::new("remote-stage-file").small().ghost().label("Stage saved file").disabled(!git_write || edited != file.text)
