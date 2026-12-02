@@ -107,6 +107,63 @@ impl ExternalAgentView {
                     && entry.transcript.as_ref().is_some_and(|t| t.status == chat_stream::Status::Idle)
             })
             && !catalog.prompt_requests.get(&key).is_some_and(prompt::Submission::blocks_send)
+            && !catalog.stop_requests.get(&key).is_some_and(prompt::StopState::blocks)
+    }
+
+    fn stoppable_turn(&self, cx: &App) -> Option<u64> {
+        if !self.sending_enabled { return None; }
+        let key = self.descriptor.request.key();
+        let catalog = cx.try_global::<ExternalDiscovery>()?;
+        catalog.target(&key)?;
+        if catalog.stop_requests.get(&key).is_some_and(prompt::StopState::blocks)
+            || matches!(catalog.prompt_requests.get(&key), Some(prompt::Submission::Pending(_))) {
+            return None;
+        }
+        let entry = catalog.chats.get(&key)?;
+        if entry.phase != chat_stream::Phase::Live { return None; }
+        let transcript = entry.transcript.as_ref()?;
+        if transcript.status != chat_stream::Status::Working { return None; }
+        transcript.turn
+    }
+
+    fn stop_turn(&mut self, cx: &mut Context<Self>) {
+        let Some(turn) = self.stoppable_turn(cx) else { return; };
+        let key = self.descriptor.request.key();
+        let Some(source) = cx.global::<ExternalDiscovery>().target(&key) else { return; };
+        let Ok(id) = prompt::request_id() else { return; };
+        cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
+            catalog.stop_requests.insert(key.clone(), prompt::StopState::Pending { id: id.clone(), turn });
+        });
+        let worker_id = id.clone();
+        let instance = key.instance.clone();
+        let task = cx.background_executor().spawn(async move {
+            prompt::abort(source, instance, worker_id, turn).await
+        });
+        cx.spawn(async move |_, cx| {
+            let result = task.await;
+            let expected = prompt::StopState::Pending { id: id.clone(), turn };
+            let finished = prompt::StopState::finish(id, turn, result);
+            cx.update(|cx| cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
+                if catalog.stop_requests.get(&key) == Some(&expected) {
+                    let completed = catalog.chats.get(&key).is_some_and(|entry| {
+                        entry.phase == chat_stream::Phase::Live && entry.transcript.as_ref().is_some_and(|t| finished.completed(t.status, t.turn))
+                    });
+                    if completed { catalog.stop_requests.remove(&key); }
+                    else { catalog.stop_requests.insert(key, finished); }
+                }
+            }));
+        }).detach();
+        cx.notify();
+    }
+
+    fn acknowledge_stop(&mut self, cx: &mut Context<Self>) {
+        let key = self.descriptor.request.key();
+        cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
+            if matches!(catalog.stop_requests.get(&key), Some(prompt::StopState::Uncertain { .. })) {
+                catalog.stop_requests.remove(&key);
+            }
+        });
+        cx.notify();
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -223,6 +280,11 @@ impl Render for ExternalAgentView {
         let submission = catalog.and_then(|catalog| catalog.prompt_requests.get(&key)).cloned();
         let uncertain = matches!(submission, Some(prompt::Submission::Uncertain(_)));
         let pending = matches!(submission, Some(prompt::Submission::Pending(_)));
+        let stop_state = catalog.and_then(|catalog| catalog.stop_requests.get(&key)).cloned();
+        let uncertain_stop = matches!(stop_state, Some(prompt::StopState::Uncertain { .. }));
+        let stopping = stop_state.as_ref().is_some_and(prompt::StopState::blocks);
+        let can_stop = self.stoppable_turn(cx).is_some();
+        let working = self.working(cx);
         let ready = self.can_send(cx);
         let valid = prompt::valid_prompt(&self.composer.read(cx).value());
         let status = if self.working(cx) { "Working" } else if disconnected { "Offline" } else { "External" };
@@ -260,8 +322,15 @@ impl Render for ExternalAgentView {
                 .when(self.sending_enabled, |d| d
                     .child(div().text_xs().text_color(ui::muted()).child("Enable external control in the original terminal with /gentle-session-bridge enable. Only plain text prompts are supported."))
                     .child(Textarea::new(&self.composer).disabled(pending))
-                    .child(Button::new("external-agent-send").small().primary().label("Send").disabled(!ready || !valid)
-                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))))
+                    .when(working || stopping, |d| d.child(Button::new("external-agent-stop").small().primary()
+                        .label(if stopping { "Stopping…" } else { "Stop" }).disabled(!can_stop)
+                        .on_click(cx.listener(|this, _, _, cx| this.stop_turn(cx)))))
+                    .when(!working && !stopping, |d| d.child(Button::new("external-agent-send").small().primary().label("Send").disabled(!ready || !valid)
+                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))))))
+                .when_some(stop_state, |d, state| d.child(div().text_xs().text_color(if uncertain_stop { ui::warning() } else { ui::muted() }).child(state.message())))
+                .when(uncertain_stop, |d| d.child(Button::new("external-stop-acknowledge").small().ghost()
+                    .label("I checked the original turn")
+                    .on_click(cx.listener(|this, _, _, cx| this.acknowledge_stop(cx)))))
                 .when_some(submission, |d, state| d.child(div().text_xs().text_color(if uncertain { ui::warning() } else { ui::muted() }).child(state.message())))
                 .when(uncertain, |d| d.child(Button::new("external-acknowledge").small().ghost()
                     .label("I checked the original conversation")
