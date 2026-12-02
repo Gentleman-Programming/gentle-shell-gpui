@@ -513,9 +513,11 @@ fn start_source(mut source: Source, generation: u64, cx: &mut App) {
                     return false;
                 };
                 if snapshot.matches_result(&result) {
+                    if result.is_ok() { chat_stream::recover_source(&id, cx); }
                     return true;
                 }
-                cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
+                let ready = result.is_ok();
+                let current = cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
                     if !catalog.is_current_source(&id, generation, epoch) {
                         return false;
                     }
@@ -538,7 +540,9 @@ fn start_source(mut source: Source, generation: u64, cx: &mut App) {
                         );
                     }
                     true
-                })
+                });
+                if current && ready { chat_stream::recover_source(&id, cx); }
+                current
             });
             if !source_exists || stop_password_retry {
                 break;
