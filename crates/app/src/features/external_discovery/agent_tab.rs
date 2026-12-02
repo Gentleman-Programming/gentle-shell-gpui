@@ -4,6 +4,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::gpui_base::Disableable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -271,7 +272,7 @@ impl Render for ExternalAgentView {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{ExternalAgentRequest, ExternalDiscovery, WorkspaceKey};
 
     #[test]
     fn descriptor_requires_matching_workspace_runtime_and_automatic_source() {
