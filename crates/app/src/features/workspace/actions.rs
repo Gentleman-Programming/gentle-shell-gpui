@@ -45,6 +45,16 @@ impl Workspace {
     }
 
     pub(super) fn on_new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.external_space().is_some() {
+            let view = self.focused_pane().and_then(|id| self.panes.get(&id))
+                .and_then(|pane| pane.item.view.clone().downcast::<crate::features::external_discovery::ExternalAgentView>().ok());
+            if let Some(view) = view {
+                view.update(cx, |this, cx| this.request_new_agent(cx));
+            } else {
+                window.push_notification(Notification::warning("Select a connected external agent in this workspace to create another."), cx);
+            }
+            return;
+        }
         if self.ask_for_workspace(window, cx) {
             return;
         }
