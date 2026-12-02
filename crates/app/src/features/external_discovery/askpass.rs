@@ -62,7 +62,7 @@ pub(super) fn credential_key(host: &str) -> String {
 }
 
 #[cfg(unix)]
-fn random_token() -> Result<[u8; 32], String> {
+pub(super) fn random_token() -> Result<[u8; 32], String> {
     let mut bytes = [0; 32];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut file| file.read_exact(&mut bytes))
@@ -71,7 +71,7 @@ fn random_token() -> Result<[u8; 32], String> {
 }
 
 #[cfg(windows)]
-fn random_token() -> Result<[u8; 32], String> {
+pub(super) fn random_token() -> Result<[u8; 32], String> {
     #[link(name = "bcrypt")]
     unsafe extern "system" {
         fn BCryptGenRandom(algorithm: *mut std::ffi::c_void, buffer: *mut u8, len: u32, flags: u32) -> i32;
