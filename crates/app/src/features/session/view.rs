@@ -28,6 +28,7 @@ use gentle_core::transcript::{Block, Item, NoticeLevel, ToolStatus, assistant_vi
 mod activity;
 mod cards;
 mod composer;
+pub(crate) use composer::{shared_composer_card, shared_composer_shell, shared_send_button, shared_stop_button};
 mod dialogs;
 mod effort;
 mod history_picker;
