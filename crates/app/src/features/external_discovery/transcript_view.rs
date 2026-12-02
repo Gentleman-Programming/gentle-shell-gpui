@@ -1,12 +1,13 @@
 //! Adapter from validated bridge rows into the native transcript model.
 //! Remote content is display-only and does not resolve host files or images.
+use std::collections::HashSet;
 use gpui_kit::component::v_flex;
 use gpui_kit::*;
 use gentle_core::transcript::{Block as NativeBlock, Item, NoticeLevel, ToolStatus};
 use serde_json::Value;
 
 use super::chat_stream::{Row, RowPhase};
-use crate::features::session::{remote_chat_row, render_remote_chat_item};
+use crate::features::session::{ChatFoldAction, remote_chat_row, render_remote_chat_item};
 
 #[derive(Debug, PartialEq, Eq)]
 struct Block {
@@ -166,7 +167,7 @@ fn native_items(row: &Row) -> Vec<Item> {
     }
 }
 
-pub(super) fn render_row(row: &Row, live: bool) -> Div {
+pub(super) fn render_row(row: &Row, live: bool, toggled: &HashSet<String>, on_toggle: &ChatFoldAction) -> Div {
     let (kind, id) = match row {
         Row::Message { id, .. } => ("message", id),
         Row::Tool { id, .. } => ("tool", id),
@@ -188,7 +189,7 @@ pub(super) fn render_row(row: &Row, live: bool) -> Div {
     v_flex().w_full().children(items.iter().enumerate()
         .filter(|(_, item)| gentle_core::transcript::assistant_visible(item))
         .map(|(index, item)| remote_chat_row(render_remote_chat_item(
-            SharedString::from(format!("external-{kind}-{id}-{index}")), item))))
+            SharedString::from(format!("external-{kind}-{id}-{index}")), item, toggled, on_toggle))))
 }
 
 #[cfg(test)]
