@@ -697,11 +697,12 @@ fetch and confirmation cancellation. Test the four-reader limit and verify
 other machines' active chats are not disconnected by diagnostics or updates.
 
 
-## Stage 10E — shared native and external chat presentation (planned)
+## Stage 10E — shared native and external chat presentation (in progress)
 
-Schedule after the 10B–10D validation gate and before stage 11. The goal is
-one shared chat presentation and interaction layer, not a second imitation
-of the native UI. This section is a plan, not an implementation or test result.
+Scheduled before stage 11; implementation has begun before the pending real-host
+10D validation at the user's request. The goal is one shared presentation layer,
+not a second imitation of the native UI. The initial implementation below still
+requires compile, test and real-host validation.
 
 Current boundary: native `SessionView` owns a `gentle_core::transcript::Transcript`,
 native transcript list and composer, plus a backend tied to `PiProcess`.
@@ -755,3 +756,42 @@ renderer and composer components with the same visual result. Differences
 are limited to connection identity/status and genuinely unsupported
 capabilities. Add automated adapter, UI regression and lifecycle tests,
 plus real-host visual verification before closing the stage.
+
+
+### Stage 10E implementation — first shared presentation pass
+
+The external adapter converts validated bridge rows into
+`gentle_core::transcript::Item` only for presentation, with separate transport
+ownership and stable row IDs. It preserves known text, thoughts, tool
+completion/error state and explicit unsupported/truncated content. Remote
+images are not loaded; missing tool facts are not invented. The native and
+external renderers now share the user-bubble frame, long-message folding,
+answer typography, code-copy header, notice cards, thinking header and
+tool-step header/summary, and responsive centered conversation width.
+External tool bodies remain plain display-only output.
+
+External views reuse the native TranscriptList's virtual list state with
+incremental row remeasurement and tail following, replacing 40-row pages.
+Snapshot epochs and per-row revisions invalidate stale row measurements;
+fold controls identify rows by stable bridge IDs. A disconnected partial
+answer remains visible with a warning. Existing bridge row/byte/reader
+bounds remain unchanged.
+
+The five native Appearance composer layouts (Card, Bar, Prompt, Pill,
+Soft) and the send/stop action styles are shared. The native owner still
+supplies RPC-specific model, attachment, usage and modal controls. The
+external owner retains its explicit send opt-in, draft, pending/uncertain
+submission state and turn-checked Stop. It uses the same Appearance setting
+and does not spawn or terminate a local backend.
+
+Still pending before calling 10E complete: compile and execute regression
+tests, compare native/external screenshots and live streaming; share the
+remaining full message rendering orchestration, advanced Markdown/code
+preview layout, tool body and grouped-step rendering, live animations,
+scroll rail/search and native Prompt status strip. Do not enable local
+file/remote path actions, GenUI/modals, model/effort or unsupported
+shortcuts simply for appearance parity. The two view owners still exist;
+this pass shares substantial presentation primitives, not a fully unified
+SessionView/backend abstraction. Tests added cover adapter semantics,
+remote image placeholders, row revisions and changed-suffix detection.
+No test execution is claimed.
