@@ -2,7 +2,6 @@
 use std::collections::BTreeMap;
 
 use super::{ExternalDiscovery, Session, Snapshot, State};
-use gpui_kit::BorrowAppContext as _;
 
 /// Remote paths are opaque: never canonicalize them on the desktop host.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
