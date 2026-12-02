@@ -23,8 +23,7 @@ mod installer;
 mod view;
 mod workspaces;
 use config::Config;
-pub use view::{Close, ExternalSessionsView};
-pub use workspaces::{WorkspaceKey, WorkspaceSummary, open_workspace_session};
+pub use view::ExternalSessionsView;
 
 const INTERVAL: Duration = Duration::from_secs(10);
 const OUTPUT_LIMIT: u64 = 8 * 1024 * 1024;
