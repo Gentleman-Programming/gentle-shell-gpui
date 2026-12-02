@@ -177,6 +177,12 @@ pub struct ChangesView {
     _vim_keys: Subscription,
 }
 
+pub(crate) struct RemoteDiff {
+    pub(crate) target: RemoteGitTarget,
+    pub(crate) rel: String,
+}
+
+impl EventEmitter<RemoteDiff> for ChangesView {}
 impl EventEmitter<ChangesEvent> for ChangesView {}
 
 impl Focusable for ChangesView {
@@ -481,10 +487,9 @@ impl ChangesView {
             return;
         };
         self.selected = Some((group, path.to_string()));
-        if let Some(top) = toplevel.local_path() {
-            cx.emit(ChangesEvent::OpenDiff(top.join(path)));
-        } else {
-            self.error = Some("Remote diff preview is not available in this build.".into());
+        match toplevel {
+            RepositoryTarget::Local(top) => cx.emit(ChangesEvent::OpenDiff(top.join(path))),
+            RepositoryTarget::Remote(target) => cx.emit(RemoteDiff { target, rel: path.to_string() }),
         }
         cx.notify();
     }
