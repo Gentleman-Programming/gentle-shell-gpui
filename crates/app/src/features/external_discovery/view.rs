@@ -462,6 +462,11 @@ impl ExternalSessionsView {
             cx.notify();
             return;
         }
+        if let Some(error) = catalog.bridge_status.get(&self.install_target).and_then(|status| status.install_conflict(&source)) {
+            self.notice = Some(error.into());
+            cx.notify();
+            return;
+        }
         self.install_review = InstallReview::prepare(&catalog.config, &self.install_target, source);
         self.notice = None;
         cx.notify();
@@ -474,6 +479,11 @@ impl ExternalSessionsView {
         if catalog.installing { cx.notify(); return; }
         if !review.matches(&self.base_config, &catalog.config, &self.install_target) {
             self.notice = Some("Reload saved machine settings before installing.".into());
+            cx.notify();
+            return;
+        }
+        if let Some(error) = catalog.bridge_status.get(&review.target).and_then(|status| status.install_conflict(&review.source)) {
+            self.notice = Some(error.into());
             cx.notify();
             return;
         }
