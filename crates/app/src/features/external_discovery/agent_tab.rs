@@ -132,6 +132,9 @@ pub struct ExternalAgentView {
     advanced_name: Entity<InputState>,
     _advanced_name_subscription: Subscription,
     project_directory: Option<advanced::Directory>,
+    project_file: Option<advanced::FileText>,
+    project_editor: Entity<TextareaState>,
+    _project_editor_subscription: Subscription,
     project_text: Option<String>,
     confirm_launch: bool,
     confirm_compact: bool,
@@ -156,6 +159,8 @@ impl ExternalAgentView {
         let search_subscription = cx.subscribe_in(&search, window, |_, _, _: &InputEvent, _, cx| cx.notify());
         let advanced_name = cx.new(|cx| InputState::new(window, cx).placeholder("Conversation name"));
         let advanced_name_subscription = cx.subscribe_in(&advanced_name, window, |_, _, _: &InputEvent, _, cx| cx.notify());
+        let project_editor = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 10).placeholder("File contents"));
+        let project_editor_subscription = cx.subscribe_in(&project_editor, window, |_, _, _: &InputEvent, _, cx| cx.notify());
         let live_slots = LiveSlots::default();
         let live_layer = cx.new(|_| LiveLayer::new(live_slots.clone()));
         Self {
@@ -194,6 +199,9 @@ impl ExternalAgentView {
             advanced_name,
             _advanced_name_subscription: advanced_name_subscription,
             project_directory: None,
+            project_file: None,
+            project_editor,
+            _project_editor_subscription: project_editor_subscription,
             project_text: None,
             confirm_launch: false,
             confirm_compact: false,
@@ -445,7 +453,7 @@ impl ExternalAgentView {
         }).detach();
     }
 
-    fn run_advanced(&mut self, action: Action, value: Option<String>, cx: &mut Context<Self>) {
+    fn run_advanced(&mut self, action: Action, value: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         if !self.advanced_allowed(action, cx) { return; }
         let key = self.descriptor.request.key();
         let Some(source) = cx.global::<ExternalDiscovery>().target(&key) else { return; };
@@ -461,9 +469,9 @@ impl ExternalAgentView {
             } else { None };
             (result, state)
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let (result, state) = task.await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 this.advanced_busy = false;
                 if action.mutates() {
                     this.advanced = state;
@@ -480,8 +488,17 @@ impl ExternalAgentView {
                             Action::Files => {
                                 this.project_directory = serde_json::from_value(data).ok();
                                 this.project_text = None;
+                                this.project_file = None;
                             }
-                            Action::ReadFile | Action::GitStatus | Action::GitLog | Action::GitDiff => {
+                            Action::ReadFile | Action::WriteFile => {
+                                this.project_file = serde_json::from_value::<advanced::FileText>(data).ok();
+                                if let Some(file) = &this.project_file {
+                                    let text = file.text.clone();
+                                    this.project_editor.update(cx, |editor, cx| editor.set_value(&text, window, cx));
+                                }
+                                this.project_text = None;
+                            }
+                            Action::GitStatus | Action::GitLog | Action::GitDiff | Action::GitStage | Action::GitUnstage => {
                                 this.project_text = serde_json::from_value::<advanced::TextResult>(data).ok().map(|result| result.text);
                             }
                             _ => {}
@@ -518,7 +535,7 @@ impl ExternalAgentView {
                     column = column.child(Button::new(SharedString::from(format!("remote-model-{key}")))
                         .ghost().small().w_full().label(format!("{} · {}", model.provider, model.name))
                         .when(model.reasoning, |b| b.icon(Icon::new(IconName::Zap)))
-                        .on_click(move |_, _, cx| { let _ = weak.update(cx, |this, cx| this.run_advanced(Action::SetModel, Some(key.clone()), cx)); }));
+                        .on_click(move |_, window, cx| { let _ = weak.update(cx, |this, cx| this.run_advanced(Action::SetModel, Some(key.clone()), window, cx)); }));
                 }
                 ui::island(cx).w_full().child(column).into_any_element()
             }).into_any_element()
@@ -539,7 +556,7 @@ impl ExternalAgentView {
                     let level = level.clone();
                     let weak = weak.clone();
                     Button::new(SharedString::from(format!("remote-effort-{level}"))).ghost().small().label(level.clone())
-                        .on_click(move |_, _, cx| { let _ = weak.update(cx, |this, cx| this.run_advanced(Action::SetEffort, Some(level.clone()), cx)); })
+                        .on_click(move |_, window, cx| { let _ = weak.update(cx, |this, cx| this.run_advanced(Action::SetEffort, Some(level.clone()), window, cx)); })
                 }));
                 ui::island(cx).w_full().child(column).into_any_element()
             }).into_any_element()
@@ -562,27 +579,27 @@ impl ExternalAgentView {
             .child(h_flex().gap_1().items_center()
                 .child(div().flex_1().min_w_0().child(Input::new(&self.advanced_name).small()))
                 .child(Button::new("remote-rename").ghost().small().label("Rename").disabled(!rename)
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
                         let name = this.advanced_name.read(cx).value().to_string();
-                        this.run_advanced(Action::Rename, Some(name), cx);
+                        this.run_advanced(Action::Rename, Some(name), window, cx);
                     }))))
             .child(h_flex().gap_1().flex_wrap().items_center()
                 .child(Button::new("remote-compact").ghost().small().label(if self.confirm_compact { "Confirm compact" } else { "Compact" }).disabled(!compact)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.confirm_compact { this.run_advanced(Action::Compact, None, cx); }
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.confirm_compact { this.run_advanced(Action::Compact, None, window, cx); }
                         else { this.confirm_compact = true; cx.notify(); }
                     })))
                 .child(Button::new("remote-launch").ghost().small().label(if self.confirm_launch { "Confirm new agent" } else { "New agent" }).disabled(!launch)
                     .tooltip("Start a separate persistent Gentle Shell TUI in this project (Unix + tmux)")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.confirm_launch { this.run_advanced(Action::Launch, None, cx); }
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.confirm_launch { this.run_advanced(Action::Launch, None, window, cx); }
                         else { this.confirm_launch = true; cx.notify(); }
                     })))
                 .child(Button::new("remote-files").ghost().small().label("Files").disabled(!files)
-                    .on_click(cx.listener(|this, _, _, cx| this.run_advanced(Action::Files, Some(String::new()), cx))))
+                    .on_click(cx.listener(|this, _, window, cx| this.run_advanced(Action::Files, Some(String::new()), window, cx))))
                 .children([(Action::GitStatus, "Status"), (Action::GitLog, "History"), (Action::GitDiff, "Diff")].into_iter().map(|(action,label)| {
                     Button::new(SharedString::from(format!("remote-git-{label}"))).ghost().small().label(label).disabled(!git)
-                        .on_click(cx.listener(move |this, _, _, cx| this.run_advanced(action, None, cx)))
+                        .on_click(cx.listener(move |this, _, window, cx| this.run_advanced(action, None, window, cx)))
                 })))
             .child(div().text_xs().text_color(ui::muted()).child("Tool approvals and interactive extension modals remain in the original terminal."))
             .child(div().text_xs().text_color(ui::faint()).truncate().child(command_summary));
@@ -591,15 +608,42 @@ impl ExternalAgentView {
             let mut entries = v_flex().id("remote-file-list").max_h(rems(180. / 16.)).overflow_y_scroll().gap_1()
                 .child(div().text_xs().text_color(ui::muted()).child(format!("/{}", dir.path)))
                 .when(!dir.path.is_empty(), |d| d.child(Button::new("remote-parent").ghost().small().label("..").disabled(!files)
-                    .on_click(cx.listener(move |this, _, _, cx| this.run_advanced(Action::Files, Some(parent.clone()), cx)))));
+                    .on_click(cx.listener(move |this, _, window, cx| this.run_advanced(Action::Files, Some(parent.clone()), window, cx)))));
             for item in &dir.entries {
                 let path = if dir.path.is_empty() { item.name.clone() } else { format!("{}/{}", dir.path, item.name) };
                 let action = if item.directory { Action::Files } else { Action::ReadFile };
                 entries = entries.child(Button::new(SharedString::from(format!("remote-file-{path}"))).ghost().small()
                     .label(item.name.clone()).icon(Icon::new(if item.directory { IconName::Folder } else { IconName::FileText }))
-                    .disabled(!files).on_click(cx.listener(move |this, _, _, cx| this.run_advanced(action, Some(path.clone()), cx))));
+                    .disabled(!files).on_click(cx.listener(move |this, _, window, cx| this.run_advanced(action, Some(path.clone()), window, cx))));
             }
             panel = panel.child(entries).when(dir.truncated, |d| d.child(div().text_xs().text_color(ui::muted()).child("Directory listing truncated.")));
+        }
+        if let Some(file) = &self.project_file {
+            let edited = self.project_editor.read(cx).value().to_string();
+            let save = self.advanced_allowed(Action::WriteFile, cx) && file.revision.is_some()
+                && edited != file.text && edited.len() <= 12000;
+            let git_write = self.advanced_allowed(Action::GitStage, cx);
+            let stage_path = file.path.clone();
+            let unstage_path = file.path.clone();
+            panel = panel.child(v_flex().gap_1()
+                .child(div().text_xs().font_weight(FontWeight::MEDIUM).child(file.path.clone()))
+                .child(Textarea::new(&self.project_editor).disabled(self.advanced_busy || file.truncated || !self.advanced_allowed(Action::WriteFile, cx)))
+                .when(file.truncated, |d| d.child(div().text_xs().text_color(ui::muted()).child("Preview only · file exceeds editing limit")))
+                .child(h_flex().gap_1().flex_wrap()
+                    .child(Button::new("remote-save-file").small().primary().label("Save remote file").disabled(!save)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(file) = &this.project_file
+                                && let Some(revision) = &file.revision
+                            {
+                                let text = this.project_editor.read(cx).value().to_string();
+                                let payload = serde_json::json!({"path":file.path,"revision":revision,"text":text}).to_string();
+                                this.run_advanced(Action::WriteFile, Some(payload), window, cx);
+                            }
+                        })))
+                    .child(Button::new("remote-stage-file").small().ghost().label("Stage saved file").disabled(!git_write || edited != file.text)
+                        .on_click(cx.listener(move |this, _, window, cx| this.run_advanced(Action::GitStage, Some(stage_path.clone()), window, cx))))
+                    .child(Button::new("remote-unstage-file").small().ghost().label("Unstage file").disabled(!git_write)
+                        .on_click(cx.listener(move |this, _, window, cx| this.run_advanced(Action::GitUnstage, Some(unstage_path.clone()), window, cx))))));
         }
         if let Some(text) = &self.project_text {
             panel = panel.child(div().id("remote-project-output").max_h(rems(220. / 16.)).overflow_y_scroll()
