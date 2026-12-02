@@ -45,6 +45,24 @@ impl RemoteGitTarget {
         Ok(Self { cwd: path.to_owned(), ..self.clone() })
     }
 
+    /// Read a working-tree diff without resolving a path on the desktop.
+    pub async fn worktree_patch(&self, rel: &str) -> Result<String, String> {
+        if rel.contains('\0') || rel.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
+            return Err("Invalid repository-relative path".into());
+        }
+        let status = self.run(&["--literal-pathspecs", "--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--", rel]).await?;
+        if status.split('\0').any(|row| row.strip_prefix("? ") == Some(rel)) {
+            return self.run(&["--literal-pathspecs", "diff", "--no-index", "--no-color", "--no-ext-diff", "--", "/dev/null", rel]).await;
+        }
+        let initial = status.split('\0').any(|row| row == "# branch.oid (initial)");
+        if initial {
+            let staged = self.run(&["--literal-pathspecs", "--no-optional-locks", "diff", "--cached", "--no-color", "--no-ext-diff", "--", rel]).await?;
+            if !staged.is_empty() { return Ok(staged); }
+            return self.run(&["--literal-pathspecs", "-c", "diff.autoRefreshIndex=false", "--no-optional-locks", "diff", "--no-color", "--no-ext-diff", "--", rel]).await;
+        }
+        self.run(&["--literal-pathspecs", "-c", "diff.autoRefreshIndex=false", "--no-optional-locks", "diff", "--no-color", "--no-ext-diff", "HEAD", "--", rel]).await
+    }
+
     /// The same porcelain parser and status model used by the native Changes
     /// view. Remote paths are not interpreted on the desktop.
     pub async fn work_tree(&self) -> Result<WorkTree, String> {
