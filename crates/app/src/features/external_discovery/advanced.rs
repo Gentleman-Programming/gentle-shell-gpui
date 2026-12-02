@@ -1,0 +1,152 @@
+//! Stage 11: bounded typed requests to the original agent, not local actions.
+use std::{process::Stdio, time::Duration};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use smol::{Timer, future, io::{AsyncReadExt as _, AsyncWriteExt as _}};
+
+use super::{Source, prompt};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Action {
+    State, SetModel, SetEffort, Files, ReadFile, GitStatus, GitLog, GitDiff, Rename, Compact, Launch,
+}
+impl Action {
+    pub(super) fn mutates(self) -> bool {
+        matches!(self, Self::SetModel | Self::SetEffort | Self::Rename | Self::Compact | Self::Launch)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct ModelChoice {
+    pub provider: String,
+    pub id: String,
+    pub name: String,
+    pub reasoning: bool,
+}
+impl ModelChoice {
+    pub(super) fn key(&self) -> String { format!("{}/{}", self.provider, self.id) }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub(super) struct Capabilities {
+    pub model: bool,
+    pub effort: bool,
+    pub rename: bool,
+    pub compact: bool,
+    pub files: bool,
+    pub git: bool,
+    pub launch: bool,
+}
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct ContextUsage {
+    pub percent: Option<f32>,
+}
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct State {
+    pub enabled: bool,
+    pub models: Vec<ModelChoice>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub levels: Vec<String>,
+    pub commands: Vec<String>,
+    pub context: Option<ContextUsage>,
+    pub capabilities: Capabilities,
+}
+impl State {
+    pub(super) fn permits(&self, action: Action) -> bool {
+        if action == Action::State { return true; }
+        self.enabled && match action {
+            Action::State => true,
+            Action::SetModel => self.capabilities.model,
+            Action::SetEffort => self.capabilities.effort,
+            Action::Rename => self.capabilities.rename,
+            Action::Compact => self.capabilities.compact,
+            Action::Launch => self.capabilities.launch,
+            Action::Files | Action::ReadFile => self.capabilities.files,
+            Action::GitStatus | Action::GitLog | Action::GitDiff => self.capabilities.git,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct FileEntry { pub name: String, pub directory: bool }
+#[derive(Debug, Deserialize)]
+pub(super) struct Directory { pub path: String, pub entries: Vec<FileEntry>, pub truncated: bool }
+#[derive(Debug, Deserialize)]
+pub(super) struct TextResult { pub text: String }
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Receipt {
+    version: u32,
+    #[serde(rename = "type")]
+    kind: String,
+    instance_id: String,
+    id: String,
+    action: String,
+    ok: bool,
+    data: Option<Value>,
+    error: Option<String>,
+}
+
+fn decode(bytes: &[u8], instance: &str, id: &str, action: Action) -> Result<Value, String> {
+    let receipt: Receipt = serde_json::from_slice(bytes).map_err(|_| "Invalid advanced receipt")?;
+    if receipt.version != 1 || receipt.kind != "advanced_result" || receipt.instance_id != instance
+        || receipt.id != id || serde_json::to_value(action).ok().as_ref().and_then(Value::as_str) != Some(receipt.action.as_str())
+    {
+        return Err("Advanced receipt identity mismatch".into());
+    }
+    if receipt.ok {
+        receipt.data.ok_or_else(|| "Missing advanced result".into())
+    } else {
+        Err(receipt.error.unwrap_or_else(|| "Operation refused by original agent".into()))
+    }
+}
+
+pub(super) async fn request(source: Source, instance: String, action: Action, value: Option<String>) -> Result<Value, String> {
+    if !source.automatic { return Err("Unsupported source".into()); }
+    if value.as_ref().is_some_and(|v| v.len() > 2048 || v.contains('\0')) { return Err("Invalid request value".into()); }
+    let id = prompt::request_id()?;
+    let data = serde_json::to_vec(&serde_json::json!({"version":1,"type":"advanced","id":id,"action":action,"value":value}))
+        .map_err(|_| "Could not encode advanced request")?;
+    // Null is not a protocol value: omit the optional field for no-argument actions.
+    let data = if value.is_none() {
+        serde_json::to_vec(&serde_json::json!({"version":1,"type":"advanced","id":id,"action":action}))
+            .map_err(|_| "Could not encode advanced request")?
+    } else { data };
+    future::race(
+        async {
+            let mut command = source.command("advanced", "remote-advanced", Some(&instance)).await?;
+            command.stdin(Stdio::piped()).stdout(Stdio::piped());
+            let mut child = command.spawn().map_err(|_| "Could not start advanced transport")?;
+            let mut stdin = child.stdin.take().ok_or("Missing advanced input")?;
+            stdin.write_all(&data).await.map_err(|_| "Advanced transport closed")?;
+            stdin.flush().await.map_err(|_| "Advanced transport closed")?;
+            drop(stdin);
+            let mut bytes = Vec::new();
+            child.stdout.take().ok_or("Missing advanced output")?.take(65537)
+                .read_to_end(&mut bytes).await.map_err(|_| "Advanced response transport closed")?;
+            if bytes.len() > 65536 { return Err("Oversized advanced receipt".into()); }
+            if !child.status().await.map_err(|_| "Advanced transport exited")?.success() {
+                return Err("Advanced request unavailable (check bridge revision and connection)".into());
+            }
+            decode(&bytes, &instance, &id, action)
+        },
+        async { Timer::after(Duration::from_secs(120)).await; Err("Advanced request timed out; check the original agent before retrying".into()) },
+    ).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn advanced_receipts_require_exact_runtime_and_action() {
+        let receipt = serde_json::json!({"version":1,"type":"advanced_result","instanceId":"a","id":"id","action":"set_model","ok":true,"data":{"accepted":true}});
+        let bytes = serde_json::to_vec(&receipt).unwrap();
+        assert!(decode(&bytes, "a", "id", Action::SetModel).is_ok());
+        assert!(decode(&bytes, "b", "id", Action::SetModel).is_err());
+        assert!(decode(&bytes, "a", "other", Action::SetModel).is_err());
+        assert!(decode(&bytes, "a", "id", Action::SetEffort).is_err());
+    }
+}
