@@ -155,7 +155,7 @@ impl Workspace {
                 &self.files_sidebar_motion,
             ),
         };
-        let fraction = if matches!(side, Side::Files) && self.right_sidebar_view().is_none() {
+        let fraction = if matches!(side, Side::Files) && !self.has_right_sidebar() {
             0.
         } else {
             motion.fraction(open, now)
