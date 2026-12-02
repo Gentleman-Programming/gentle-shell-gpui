@@ -524,7 +524,6 @@ impl Workspace {
                     | Overlay::Profiles(_)
                     | Overlay::Memory(_)
                     | Overlay::Sessions(_)
-                    | Overlay::ExternalSessions(_)
                     | Overlay::Providers(_),
                 _
             ))
@@ -582,13 +581,6 @@ impl Workspace {
                                 "Resume a past session",
                                 ui::platform_shortcut("⌘⇧O", "Ctrl+Shift+O"),
                                 |this, window, cx| this.open_sessions(window, cx),
-                            ))
-                            .item(entry(
-                                IconName::Globe,
-                                "Machines",
-                                "Discover running agents on local and remote machines",
-                                "",
-                                |this, window, cx| this.open_external_sessions(window, cx),
                             ))
                             .item(entry(
                                 IconName::KeyRound,
@@ -1116,7 +1108,6 @@ mod tests {
                         sidebar_agents: None,
                         sidebar_history_active: false,
                         sidebar_history: None,
-                        sidebar_external: None,
                         layout_profiles: {
                             let mut profiles =
                                 crate::features::workspaces::LayoutProfiles::default();
