@@ -480,8 +480,11 @@ impl ExternalSessionsView {
 
     fn start_install(&mut self, cx: &mut Context<Self>) {
         if self.saving || !self.install_confirm { return; }
-        let mut source = Self::value(&self.install_source, cx);
-        if source.is_empty() { source = self.suggested_source.clone().unwrap_or_else(|| super::installer::DEFAULT_SOURCE.to_owned()); }
+        let mut source = if self.show_advanced { Self::value(&self.install_source, cx) } else { String::new() };
+        if source.is_empty() {
+            source = if self.show_advanced { self.suggested_source.clone() } else { None }
+                .unwrap_or_else(|| super::installer::DEFAULT_SOURCE.to_owned());
+        }
         if !super::installer::valid_source(&source) {
             self.notice = Some("Enter a pinned Git source for gentle-session-bridge (40-character commit SHA).".into());
             cx.notify();
@@ -1136,6 +1139,7 @@ impl Render for ExternalSessionsView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !installing {
                             this.install_target = id.clone();
+                            this.show_advanced = false;
                             this.install_confirm = true;
                             this.start_install(cx);
                         }
