@@ -83,6 +83,28 @@ pub(crate) fn shared_composer_prompt(attachments: Option<Div>, text: Div, focuse
         .child(v_flex().flex_1().min_w_0().gap_2().children(attachments).child(text))
 }
 
+/// Edge-to-edge Prompt status line. Missing capabilities do not leave
+/// empty segments or imply local attachment/model actions.
+pub(crate) fn shared_prompt_strip(
+    controls: Div, attach: Option<AnyElement>, ring: Option<Div>,
+    usage: Option<Div>, action: Div,
+) -> Div {
+    let segment = |d: Div| d.h_full().flex().items_center().flex_none()
+        .px_2p5().border_r_1().border_color(ui::border());
+    h_flex().w_full().min_w_0().h(rems(26. / 16.)).flex_none()
+        .border_t_1().border_color(ui::border()).bg(ui::well()).rounded_b_xl()
+        .font_family(ui::mono()).text_size(ui::code_rems(12.)).text_color(ui::faint())
+        .overflow_hidden()
+        .child(segment(div()).rounded_bl_xl().bg(ui::accent().opacity(0.16))
+            .text_color(ui::accent()).child("❀"))
+        .child(segment(div()).min_w_0().flex_shrink(1.).child(controls))
+        .when_some(attach, |d, attach| d.child(segment(div()).px_1().child(attach)))
+        .child(div().flex_1().min_w_0())
+        .children(ring)
+        .children(usage.map(|usage| segment(div()).px_1().border_r_0().border_l_1().child(usage)))
+        .child(segment(div()).border_r_0().border_l_1().child(action))
+}
+
 pub(crate) fn shared_composer_pill(
     attachments: Option<Div>, text: Div, leading: Option<Div>,
     action: Div, controls: Div, focused: bool,
@@ -772,47 +794,7 @@ impl SessionView {
             // spend and keys move to a status strip along the pane's
             // bottom edge, as a terminal's status line.
             InputStyle::Prompt => {
-                let segment = |d: Div| {
-                    d.h_full()
-                        .flex()
-                        .items_center()
-                        .flex_none()
-                        .px_2p5()
-                        .border_r_1()
-                        .border_color(ui::border())
-                };
-                strip = Some(
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .h(rems(26. / 16.))
-                        .flex_none()
-                        .border_t_1()
-                        .border_color(ui::border())
-                        .bg(ui::well())
-                        // Its bottom corners follow the pane's.
-                        .rounded_b_xl()
-                        .font_family(ui::mono())
-                        .text_size(ui::code_rems(12.))
-                        .text_color(ui::faint())
-                        .overflow_hidden()
-                        .child(
-                            segment(div())
-                                .rounded_bl_xl()
-                                .bg(ui::accent().opacity(0.16))
-                                .text_color(ui::accent())
-                                .child("❀"),
-                        )
-                        .child(segment(div()).min_w_0().flex_shrink(1.).child(controls))
-                        .child(segment(div()).px_1().child(attach))
-                        .child(spacer())
-                        .children(ring)
-                        .children(usage.map(|usage| {
-                            segment(div()).px_1().border_r_0().border_l_1().child(usage)
-                        }))
-                        .child(segment(div()).border_r_0().border_l_1().child(action))
-                        .into_any_element(),
-                );
+                strip = Some(shared_prompt_strip(controls, Some(attach.into_any_element()), ring, usage, action).into_any_element());
                 shared_composer_prompt(attachments, text, self.composer_focused)
             }
             // One rounded pill: attach, text and send on a line; the
