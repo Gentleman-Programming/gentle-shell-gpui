@@ -296,7 +296,7 @@ fn configured_sources(
     Ok(sources)
 }
 
-#[derive(Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
 enum State {
     #[default]
     Loading,
@@ -371,7 +371,9 @@ pub struct ExternalDiscovery {
     installing: bool,
     saving_settings: bool,
     install_notice: Option<String>,
-    _tasks: Vec<Task<()>>,
+    _tasks: BTreeMap<String, Task<()>>,
+    source_epochs: BTreeMap<String, u64>,
+    next_source_epoch: u64,
 }
 
 impl Global for ExternalDiscovery {}
@@ -379,6 +381,10 @@ impl Global for ExternalDiscovery {}
 impl ExternalDiscovery {
     pub fn enabled(&self) -> bool {
         self.config.enabled
+    }
+
+    fn is_current_source(&self, id: &str, generation: u64, epoch: u64) -> bool {
+        self.generation == generation && self.source_epochs.get(id) == Some(&epoch)
     }
 }
 
@@ -421,109 +427,145 @@ fn start_sources(sources: Vec<Source>, cx: &mut App) {
     let generation = cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
         catalog.generation = catalog.generation.checked_add(1).expect("discovery generation exhausted");
         catalog._tasks.clear();
+        catalog.source_epochs.clear();
         catalog.attachments.clear();
         catalog.chats.clear();
         catalog.sources.clear();
         catalog.configuration_error = None;
         catalog.generation
     });
+    for source in sources {
+        start_source(source, generation, cx);
+    }
+}
+
+/// Retry only this machine, without resetting other sources or their streams.
+fn reconnect_source(id: &str, cx: &mut App) -> Result<(), String> {
+    let catalog = cx.global::<ExternalDiscovery>();
+    let generation = catalog.generation;
+    let source = catalog.config.sources()?.into_iter().find(|source| source.id() == id)
+        .ok_or_else(|| "Machine discovery is disabled or the connection no longer exists.".to_owned())?;
+    start_source(source, generation, cx);
+    Ok(())
+}
+
+fn start_source(mut source: Source, generation: u64, cx: &mut App) {
     let log = std::env::var_os("GENTLE_BRIDGE_DISCOVERY_LOG").is_some_and(|v| v == "1");
-    for mut source in sources {
-        if let Some(remote) = &source.remote {
-            source.password = cx.global::<ExternalDiscovery>().passwords.get(&remote.host).cloned();
-        }
-        let id = source.id().to_owned();
-        let label = source.remote.as_ref().map_or_else(
-            || "This computer".to_string(),
-            |remote| format!("{} · {}", remote.id, remote.host),
-        );
-        cx.global_mut::<ExternalDiscovery>().sources.insert(
-            id.clone(),
-            Snapshot {
-                label,
-                ..Snapshot::default()
-            },
-        );
-        let task = cx.spawn(async move |cx| {
-            if let Some(remote) = &source.remote
-                && remote.password_auth && remote.remember_password && source.password.is_none()
+    if let Some(remote) = &source.remote {
+        source.password = cx.global::<ExternalDiscovery>().passwords.get(&remote.host).cloned();
+    }
+    let id = source.id().to_owned();
+    let label = source.remote.as_ref().map_or_else(
+        || "This computer".to_string(),
+        |remote| remote.host.clone(),
+    );
+    let epoch = cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
+        catalog._tasks.remove(&id);
+        catalog.next_source_epoch = catalog.next_source_epoch.checked_add(1).expect("discovery source epoch exhausted");
+        let epoch = catalog.next_source_epoch;
+        catalog.source_epochs.insert(id.clone(), epoch);
+        let snapshot = catalog.sources.entry(id.clone()).or_default();
+        snapshot.label = label;
+        snapshot.state = State::Loading;
+        epoch
+    });
+    let task_id = id.clone();
+    let task = cx.spawn(async move |cx| {
+        if let Some(remote) = &source.remote
+            && remote.password_auth && remote.remember_password && source.password.is_none()
+        {
+            let host = remote.host.clone();
+            let key = askpass::credential_key(&host);
+            if let Ok(Some((account, bytes))) = cx.update(|cx| cx.read_credentials(&key)).await
+                && account == host
+                && let Ok(secret) = askpass::Secret::new(bytes)
             {
-                let host = remote.host.clone();
-                let key = askpass::credential_key(&host);
-                if let Ok(Some((account, bytes))) = cx.update(|cx| cx.read_credentials(&key)).await
-                    && account == host
-                    && let Ok(secret) = askpass::Secret::new(bytes)
-                {
-                    let secret = Arc::new(secret);
-                    let current = cx.update(|cx| {
-                        let catalog = cx.global_mut::<ExternalDiscovery>();
-                        if catalog.generation != generation { return false; }
-                        catalog.passwords.insert(host, secret.clone());
-                        true
-                    });
-                    if !current { return; }
-                    source.password = Some(secret);
-                }
+                let secret = Arc::new(secret);
+                let current = cx.update(|cx| {
+                    let catalog = cx.global_mut::<ExternalDiscovery>();
+                    if !catalog.is_current_source(&id, generation, epoch) { return false; }
+                    catalog.passwords.insert(host, secret.clone());
+                    true
+                });
+                if !current { return; }
+                source.password = Some(secret);
             }
-            loop {
-                let worker_source = source.clone();
-                let result = cx
-                    .background_executor()
-                    .spawn(async move { worker_source.list().await })
-                    .await;
-                // Password auth can cause account lockout. Any failed poll
-                // stops this source until the user explicitly saves again.
-                let stop_password_retry = source.password_mode() && result.is_err();
-                let source_exists = cx.update(|cx| {
-                    let catalog = cx.global::<ExternalDiscovery>();
-                    if catalog.generation != generation {
+        }
+        loop {
+            let worker_source = source.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { worker_source.list().await })
+                .await;
+            // Password auth can cause account lockout. Any failed poll
+            // stops this source until the user explicitly reconnects or saves again.
+            let stop_password_retry = source.password_mode() && result.is_err();
+            let source_exists = cx.update(|cx| {
+                let catalog = cx.global::<ExternalDiscovery>();
+                if !catalog.is_current_source(&id, generation, epoch) {
+                    return false;
+                }
+                let Some(snapshot) = catalog.sources.get(&id) else {
+                    return false;
+                };
+                if snapshot.matches_result(&result) {
+                    return true;
+                }
+                cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
+                    if !catalog.is_current_source(&id, generation, epoch) {
                         return false;
                     }
-                    let Some(snapshot) = catalog.sources.get(&id) else {
+                    if let Ok(rows) = &result {
+                        catalog.retain_discovered(&id, rows);
+                    }
+                    let Some(snapshot) = catalog.sources.get_mut(&id) else {
                         return false;
                     };
-                    if snapshot.matches_result(&result) {
-                        return true;
+                    let result = if stop_password_retry {
+                        result.map_err(|error| format!("{error} · Reconnect to retry."))
+                    } else {
+                        result
+                    };
+                    if snapshot.finish(result) && log {
+                        let (sessions, workspaces, working) = snapshot.counts();
+                        eprintln!(
+                            "external discovery [{id}]: {:?}; {sessions} sessions, {workspaces} workspaces, {working} working",
+                            snapshot.state
+                        );
                     }
-                    cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
-                        if catalog.generation != generation {
-                            return false;
-                        }
-                        if let Ok(rows) = &result {
-                            catalog.retain_discovered(&id, rows);
-                        }
-                        let Some(snapshot) = catalog.sources.get_mut(&id) else {
-                            return false;
-                        };
-                        let result = if stop_password_retry {
-                            result.map_err(|error| format!("{error} · Save settings to retry."))
-                        } else {
-                            result
-                        };
-                        if snapshot.finish(result) && log {
-                            let (sessions, workspaces, working) = snapshot.counts();
-                            eprintln!(
-                                "external discovery [{id}]: {:?}; {sessions} sessions, {workspaces} workspaces, {working} working",
-                                snapshot.state
-                            );
-                        }
-                        true
-                    })
-                });
-                if !source_exists || stop_password_retry {
-                    break;
-                }
-                cx.background_executor().timer(INTERVAL).await;
+                    true
+                })
+            });
+            if !source_exists || stop_password_retry {
+                break;
             }
-        });
-        cx.global_mut::<ExternalDiscovery>()._tasks.push(task);
-    }
+            cx.background_executor().timer(INTERVAL).await;
+        }
+    });
+    cx.global_mut::<ExternalDiscovery>()._tasks.insert(task_id, task);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reconnect_epoch_invalidates_only_the_restarted_machine() {
+        let mut catalog = ExternalDiscovery {
+            generation: 7,
+            ..Default::default()
+        };
+        catalog.source_epochs.insert("local".into(), 1);
+        catalog.source_epochs.insert("remote".into(), 2);
+        assert!(catalog.is_current_source("local", 7, 1));
+        assert!(catalog.is_current_source("remote", 7, 2));
+        catalog.source_epochs.insert("remote".into(), 3);
+        assert!(catalog.is_current_source("local", 7, 1));
+        assert!(!catalog.is_current_source("remote", 7, 2));
+        assert!(catalog.is_current_source("remote", 7, 3));
+        assert!(!catalog.is_current_source("remote", 6, 3));
+    }
 
     fn row(id: &str) -> serde_json::Value {
         json!({"schemaVersion":1,"protocolVersion":1,"instanceId":id,"pid":42,
