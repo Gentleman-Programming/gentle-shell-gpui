@@ -463,7 +463,7 @@ impl ExternalSessionsView {
             return;
         }
         if let Some(error) = catalog.bridge_status.get(&self.install_target).and_then(|status| status.install_conflict(&source)) {
-            self.notice = Some(error.into());
+            self.notice = Some(error);
             cx.notify();
             return;
         }
@@ -483,7 +483,7 @@ impl ExternalSessionsView {
             return;
         }
         if let Some(error) = catalog.bridge_status.get(&review.target).and_then(|status| status.install_conflict(&review.source)) {
-            self.notice = Some(error.into());
+            self.notice = Some(error);
             cx.notify();
             return;
         }
@@ -521,7 +521,7 @@ impl ExternalSessionsView {
                 if let Some(candidate) = inspection.as_ref() {
                     let before = super::diagnostics::inspect(candidate).await;
                     if let Some(error) = before.install_conflict(&source) {
-                        return (Err(error.to_owned()), Some(before));
+                        return (Err(error), Some(before));
                     }
                 }
                 let result = super::installer::install(remote, password, source).await;
