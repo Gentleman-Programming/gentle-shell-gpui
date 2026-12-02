@@ -256,7 +256,23 @@ pub(crate) fn external_effort_button(effort: &str, tiny: bool, enabled: bool) ->
     super::effort::shared_effort_button(effort, tiny, enabled)
 }
 
-pub(crate) fn external_composer_controls(model: AnyElement, effort: AnyElement, narrow: bool, context: Option<f32>) -> (Div, Option<Stateful<Div>>, Option<Div>) {
+/// Build remote statistics with the same native chip/popover primitive.
+pub(crate) fn external_stat_chip(
+    id: &'static str, icon: IconName, title: &'static str,
+    label: String, rows: Vec<(String, String)>,
+) -> AnyElement {
+    chip_popover(ChipPopoverOptions::new(id, icon, ui::muted(), label).title(title).mono(), move || {
+        rows.iter().map(|(label, value)| h_flex().gap_2().text_size(rems(12. / 16.))
+            .child(div().flex_1().text_color(ui::muted()).child(label.clone()))
+            .child(div().font_family(ui::mono()).text_color(ui::fg()).child(value.clone()))
+            .into_any_element()).collect()
+    }).into_any_element()
+}
+
+pub(crate) fn external_composer_controls(
+    model: AnyElement, effort: AnyElement, narrow: bool, context: Option<f32>,
+    plan: Option<AnyElement>, statistics: Option<AnyElement>,
+) -> (Div, Option<Stateful<Div>>, Option<Div>) {
     let disabled_chip = |id, icon, label, tip| Button::new(id)
         .ghost().xsmall().text_color(ui::faint()).icon(Icon::new(icon))
         .label(label).tooltip(tip).disabled(true);
@@ -264,7 +280,7 @@ pub(crate) fn external_composer_controls(model: AnyElement, effort: AnyElement, 
         .child(div().min_w_0().flex_shrink(1.).overflow_hidden()
             .child(model))
         .child(effort)
-        .child(div().flex_shrink_0().child(disabled_chip("plan-limits", IconName::Gauge, "—", "Plan limits unavailable for external agents")));
+        .child(div().flex_shrink_0().child(plan.unwrap_or_else(|| disabled_chip("plan-limits", IconName::Gauge, "—", "Plan limits not reported by the remote host").into_any_element())));
     let ring = Some(div().id("context-ring").relative().flex_shrink_0()
         .child(Button::new("context-ring-trigger").ghost().xsmall().size(rems(25. / 16.)).p_0()
             .rounded_full().text_color(ui::faint())
@@ -272,7 +288,7 @@ pub(crate) fn external_composer_controls(model: AnyElement, effort: AnyElement, 
                 if context.is_some() { ui::muted() } else { ui::faint() }, false))
             .tooltip(context.map_or_else(|| "Context usage unavailable".into(), |p| format!("Context usage: {p:.0}% · see remote actions for compaction"))).disabled(true)));
     let usage = (!narrow).then(|| div().flex_shrink_0()
-        .child(disabled_chip("last-usage-chip", IconName::ChartPie, "—", "Usage and cost unavailable for external agents")));
+        .child(statistics.unwrap_or_else(|| disabled_chip("last-usage-chip", IconName::ChartPie, "—", "Usage and cost unavailable for external agents").into_any_element())));
     (controls, ring, usage)
 }
 
