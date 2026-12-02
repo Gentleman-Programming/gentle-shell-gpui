@@ -17,11 +17,11 @@ if ($found.Count -eq 0) { exit 43 }
 if ($found.Count -ne 1) { exit 44 }
 $root=$found[0]
 foreach ($p in @($root,(Join-Path $root 'package.json'))) {
-    if ((Get-Item -LiteralPath $p -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { exit 44 }
+    if ((Get-Item -LiteralPath $p -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { exit 45 }
 }
-if ((Get-Item -LiteralPath (Join-Path $root 'package.json')).Length -gt 8192) { exit 44 }
-$p=Get-Content -LiteralPath (Join-Path $root 'package.json') -Raw | ConvertFrom-Json
-if ($p.name -ne 'gentle-session-bridge') { exit 44 }
+if ((Get-Item -LiteralPath (Join-Path $root 'package.json')).Length -gt 8192) { exit 46 }
+try { $p=Get-Content -LiteralPath (Join-Path $root 'package.json') -Raw | ConvertFrom-Json } catch { exit 47 }
+if ($p.name -ne 'gentle-session-bridge') { exit 47 }
 $revision=''; $origin=''; $clean=$false
 $git=Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue
 if ($git -and (Test-Path -LiteralPath (Join-Path $root '.git'))) {
