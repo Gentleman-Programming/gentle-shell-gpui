@@ -134,13 +134,8 @@ pub(crate) fn shared_composer_soft(
             .child(controls))
 }
 
-impl SessionView {
-    /// While the agent works a light runs round the composer's action
-    /// button (stop, or send while you steer), just outside it, on the live
-    /// overlay. Round buttons get a round lap (the orbit's corner radius
-    /// clamps to a circle); Bar's framed Stop follows its corners; Prompt's
-    /// words get none.
-    fn action_ring(&self, style: InputStyle) -> Option<Div> {
+/// The same live-layer orbit, without any backend-specific state.
+pub(crate) fn shared_action_ring(slots: &crate::shared::overlay::LiveSlots, style: InputStyle, busy: bool) -> Option<Div> {
         /// How far outside the button the light runs.
         const GAP: f32 = 3.;
         let radius = match style {
@@ -148,8 +143,8 @@ impl SessionView {
             InputStyle::Bar => rems((6. + GAP) / 16.),
             _ => rems(99.),
         };
-        self.busy().then(|| {
-            self.live_slots
+        busy.then(|| {
+            slots
                 .slot("action-ring", move || {
                     ui::orbit(ui::petal(), radius).into_any_element()
                 })
@@ -159,6 +154,16 @@ impl SessionView {
                 .right(px(-GAP))
                 .bottom(px(-GAP))
         })
+}
+
+impl SessionView {
+    /// While the agent works a light runs round the composer's action
+    /// button (stop, or send while you steer), just outside it, on the live
+    /// overlay. Round buttons get a round lap (the orbit's corner radius
+    /// clamps to a circle); Bar's framed Stop follows its corners; Prompt's
+    /// words get none.
+    fn action_ring(&self, style: InputStyle) -> Option<Div> {
+        shared_action_ring(&self.live_slots, style, self.busy())
     }
 
     /// Prefer the session feed's window, falling back to the current model.
