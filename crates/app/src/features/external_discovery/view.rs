@@ -279,7 +279,6 @@ impl ExternalSessionsView {
         self.add_remote(window, cx);
         if self.notice.is_some() { return; }
         self.enabled = true;
-        self.show_add_machine = false;
         self.apply(cx);
     }
 
@@ -396,6 +395,7 @@ impl ExternalSessionsView {
         self.enabled = config.enabled;
         self.automatic_local = config.automatic_local;
         self.advanced_local = !config.automatic_local || config.remotes.iter().any(|r| !r.cli.is_empty());
+        self.show_add_machine = false;
         self.advanced_remote = false;
         self.password_auth = false;
         self.remember_password = false;
@@ -735,6 +735,7 @@ impl ExternalSessionsView {
                 .on_click(cx.listener(|this, _, _, cx| { this.show_advanced = !this.show_advanced; cx.notify(); })))
             .when(self.show_advanced, |d| d.child(Button::new("external-save-config").primary().label(if self.saving { "Applying…" } else { "Save advanced settings" })
                 .on_click(cx.listener(|this, _, _, cx| this.apply(cx)))))
+            .when(self.show_advanced, |d| d.child(v_flex().gap_2()
             .child(div().pt_3().font_weight(FontWeight::SEMIBOLD).child("Install / update session bridge"))
             .child(div().text_xs().text_color(ui::muted()).child("Choose a computer and install the compatible bridge. Existing agents are not stopped."))
             .child(h_flex().gap_1().flex_wrap().children(target_rows))
@@ -749,6 +750,7 @@ impl ExternalSessionsView {
                     this.install_confirm = true;
                     this.start_install(cx);
                 })))
+            ))
             .when_some(install_notice, |d, note| d.child(div().text_xs().text_color(ui::muted()).child(note)))
     }
 }
@@ -790,7 +792,7 @@ fn chat_preview(entry: &super::chat_stream::Entry, key: &Key, can_retry: bool) -
     use super::chat_stream::{Phase as ChatPhase, Row, RowPhase, Status};
     let phase = match &entry.phase {
         ChatPhase::Connecting => "Connecting to chat…".to_owned(),
-        ChatPhase::Refreshing => "Refreshing authoritative history…".to_owned(),
+        ChatPhase::Refreshing => "Loading conversation…".to_owned(),
         ChatPhase::Live => "Live chat · read only".to_owned(),
         ChatPhase::Failed(error) => format!("Disconnected · {error}"),
     };
@@ -805,11 +807,11 @@ fn chat_preview(entry: &super::chat_stream::Entry, key: &Key, can_retry: bool) -
                 Button::new(SharedString::from(format!("external-chat-retry-{suffix}"))).small().ghost().label("Reconnect")
                     .on_click(move |_, _, cx| super::chat_stream::open(retry_key.clone(), cx))
             ))
-            .child(Button::new(SharedString::from(format!("external-chat-close-{suffix}"))).small().ghost().label("Close chat")
+            .child(Button::new(SharedString::from(format!("external-chat-close-{suffix}"))).small().ghost().label("Close session")
                 .on_click(move |_, _, cx| super::chat_stream::close(&close_key, cx))));
     if let Some(transcript) = &entry.transcript {
         let status = if transcript.status == Status::Working { "Working" } else { "Idle" };
-        body = body.child(div().text_xs().text_color(ui::muted()).child(format!("{status} · sequence {} · {} rows", transcript.seq, transcript.rows.len())));
+        body = body.child(div().text_xs().text_color(ui::muted()).child(format!("{status} · {} messages and events", transcript.rows.len())));
         if transcript.rows.is_empty() {
             body = body.child(div().text_xs().text_color(ui::muted()).child("No messages in this session yet."));
         }
@@ -905,7 +907,7 @@ fn session_row(source: &str, row: &Session, state: &State, catalog: &ExternalDis
                         .truncate()
                         .text_xs()
                         .text_color(ui::faint())
-                        .child(format!("Session {}", row.session_id)),
+                        .child(if row.process_state == ProcessState::Suspended { "Suspended" } else { "" }),
                 ),
         )
         .child(ui::chip(label, color).flex_shrink_0()))
@@ -927,6 +929,12 @@ fn session_row(source: &str, row: &Session, state: &State, catalog: &ExternalDis
             d.child(div().text_xs().text_color(ui::warning()).child(error))
         })
         .when_some(preview, |d, preview| d.child(preview))
+}
+
+fn bridge_not_registered(error: &str) -> bool {
+    error.starts_with("Bridge not registered yet.")
+        || error.starts_with("Remote bridge not registered.")
+        || error.starts_with("Bridge installation moved or was removed.")
 }
 
 fn source_section(
@@ -1110,6 +1118,29 @@ impl Render for ExternalSessionsView {
             })
             .collect();
         let workspace_path = self.workspace.as_ref().map(|key| key.cwd.clone());
+        let missing_bridges: Vec<_> = catalog.into_iter().flat_map(|c| c.sources.iter())
+            .filter(|(id, snapshot)| {
+                self.source.as_ref().is_none_or(|selected| selected == *id)
+                    && matches!(&snapshot.state, State::Unavailable(error) if bridge_not_registered(error))
+            })
+            .map(|(id, snapshot)| (id.clone(), snapshot.label.clone()))
+            .collect();
+        let installing = catalog.is_some_and(|c| c.installing);
+        let install_notice = catalog.and_then(|c| c.install_notice.clone());
+        let install_actions: Vec<_> = missing_bridges.into_iter().enumerate().map(|(ix, (id, name))| {
+            v_flex().gap_1().p_2().rounded_md().border_1().border_color(ui::border())
+                .child(div().text_sm().child(format!("Enable sessions on {name}")))
+                .child(div().text_xs().text_color(ui::muted()).child("Install the session bridge, then start an agent to register it."))
+                .child(Button::new(("machines-quick-install", ix)).small().primary()
+                    .label(if installing { "Installing…" } else { "Install & connect" })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !installing {
+                            this.install_target = id.clone();
+                            this.install_confirm = true;
+                            this.start_install(cx);
+                        }
+                    })))
+        }).collect();
         let settings = self.editing.then(|| self.settings(cx));
         let (backdrop, panel) = ui::workspace_screen(Some(760.));
         let panel = if self.docked {
@@ -1206,6 +1237,8 @@ impl Render for ExternalSessionsView {
                                         "No machines connected. Open Manage to get started.",
                                     ))
                                 })
+                                .children(install_actions)
+                                .when_some(install_notice, |d, note| d.child(div().text_xs().text_color(ui::muted()).child(note)))
                                 .children(sections),
                         )),
                 )
