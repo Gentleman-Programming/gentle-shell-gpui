@@ -9,7 +9,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{ExternalDiscovery, WorkspaceKey, attachment::Key, chat_stream, prompt, transcript_view};
-use crate::shared::ui;
+use crate::shared::{overlay::{LiveLayer, LiveSlots}, ui};
 use crate::features::session::{ChatFoldAction, RemoteChatList, chat_is_narrow, input_style, shared_composer_bar, shared_composer_card, shared_composer_pill, shared_composer_prompt, shared_composer_shell, shared_composer_soft, shared_prompt_strip, shared_jump_down, shared_run_line, shared_style_action};
 use gentle_core::input_style::InputStyle;
 
@@ -113,6 +113,8 @@ pub struct ExternalAgentView {
     composer_focused: bool,
     selected: bool,
     list: RemoteChatList,
+    live_slots: LiveSlots,
+    live_layer: Entity<LiveLayer>,
     tool_index: transcript_view::ToolIndex,
     tool_runs: Vec<transcript_view::ToolRun>,
     pane_width: Rc<Cell<f32>>,
@@ -140,6 +142,8 @@ impl ExternalAgentView {
         });
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search conversation…"));
         let search_subscription = cx.subscribe_in(&search, window, |_, _, _: &InputEvent, _, cx| cx.notify());
+        let live_slots = LiveSlots::default();
+        let live_layer = cx.new(|_| LiveLayer::new(live_slots.clone()));
         Self {
             descriptor,
             focus: cx.focus_handle(),
@@ -157,6 +161,8 @@ impl ExternalAgentView {
             composer_focused: false,
             selected: false,
             list: RemoteChatList::new(),
+            live_slots,
+            live_layer,
             tool_index: transcript_view::ToolIndex::default(),
             tool_runs: Vec::new(),
             pane_width: Rc::new(Cell::new(10_000.)),
@@ -167,6 +173,8 @@ impl ExternalAgentView {
             list_live: false,
         }
     }
+
+    pub(crate) fn live_layer(&self) -> Entity<LiveLayer> { self.live_layer.clone() }
 
     fn can_send(&self, cx: &App) -> bool {
         if !self.sending_enabled { return false; }
@@ -451,7 +459,7 @@ impl ExternalAgentView {
         });
         v_flex().w_full().children(summary)
             .child(transcript_view::render_row(&transcript.rows, ix - 1, &self.tool_index,
-                self.list_live, narrow, &self.toggled, &toggle, cx))
+                self.list_live, narrow, &self.toggled, &toggle, cx, &self.live_slots))
             .debug_selector(move || format!("external-history-row-{ix}"))
     }
 }
@@ -464,6 +472,7 @@ fn first_changed_row<T: PartialEq>(old: &[T], new: &[T]) -> Option<usize> {
 
 impl Render for ExternalAgentView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.live_slots.clear(cx.entity_id());
         let key = self.descriptor.request.key();
         let catalog = cx.try_global::<ExternalDiscovery>();
         let entry = catalog.and_then(|catalog| catalog.chats.get(&key));
