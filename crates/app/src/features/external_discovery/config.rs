@@ -7,7 +7,7 @@ use super::{Remote, Source, configured_sources};
 
 const KEY: &str = "discovery";
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub(super) struct Config {
     pub enabled: bool,
@@ -18,7 +18,34 @@ pub(super) struct Config {
     pub remotes: Vec<Remote>,
 }
 
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            automatic_local: true,
+            bin: PathBuf::new(),
+            cli: PathBuf::new(),
+            node: None,
+            remotes: Vec::new(),
+        }
+    }
+}
+
 impl Config {
+    /// Old helper paths are accepted on disk for migration only. Machine IDs,
+    /// SSH destinations, authentication and the discovery opt-in survive.
+    fn into_automatic(mut self) -> Self {
+        self.automatic_local = true;
+        self.bin.clear();
+        self.cli.clear();
+        self.node = None;
+        for remote in &mut self.remotes {
+            remote.cli.clear();
+            remote.node = None;
+        }
+        self
+    }
+
     pub fn sources(&self) -> Result<Vec<Source>, String> {
         if self.remotes.len() > 32 {
             return Err("At most 32 remote machines are supported".into());
@@ -26,16 +53,8 @@ impl Config {
         if !self.enabled {
             return Ok(Vec::new());
         }
-        let mut sources = configured_sources(
-            self.bin.clone(),
-            self.cli.clone(),
-            &self.remotes,
-            self.automatic_local,
-        )?;
-        for source in &mut sources {
-            source.node = self.node.clone();
-        }
-        Ok(sources)
+        let automatic = self.clone().into_automatic();
+        configured_sources(PathBuf::new(), PathBuf::new(), &automatic.remotes, true)
     }
 }
 
@@ -53,12 +72,14 @@ fn read(path: &Path) -> Result<Option<Config>, String> {
     };
     let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     let value = value.get(KEY).ok_or("Missing discovery configuration")?;
-    serde_json::from_value(value.clone()).map(Some).map_err(|e| e.to_string())
+    serde_json::from_value::<Config>(value.clone())
+        .map(|config| Some(config.into_automatic()))
+        .map_err(|e| e.to_string())
 }
 
 fn write(path: &Path, config: &Config) -> Result<(), String> {
     config.sources()?;
-    let value = serde_json::to_value(config).map_err(|e| e.to_string())?;
+    let value = serde_json::to_value(config.clone().into_automatic()).map_err(|e| e.to_string())?;
     crate::shared::themes::write_key(path, KEY, value).map_err(|e| e.to_string())
 }
 
@@ -72,9 +93,6 @@ pub(super) fn load() -> Result<Config, String> {
     if let Some(saved) = path().and_then(|path| read(&path))? {
         return Ok(saved);
     }
-    let bin = std::env::var_os("GENTLE_BRIDGE_DISCOVERY_BIN");
-    let automatic_local = bin.as_ref().is_none_or(|v| v.is_empty());
-    let cli = std::env::var_os("GENTLE_BRIDGE_CLI");
     let remotes = match std::env::var("GENTLE_BRIDGE_DISCOVERY_REMOTES") {
         Ok(value) => serde_json::from_str(&value).map_err(|_| "Invalid remote machines JSON")?,
         Err(std::env::VarError::NotPresent) => Vec::new(),
@@ -82,12 +100,9 @@ pub(super) fn load() -> Result<Config, String> {
     };
     Ok(Config {
         enabled: true,
-        automatic_local,
-        bin: bin.unwrap_or_default().into(),
-        cli: cli.unwrap_or_default().into(),
-        node: std::env::var_os("GENTLE_BRIDGE_NODE").map(Into::into),
         remotes,
-    })
+        ..Config::default()
+    }.into_automatic())
 }
 
 #[cfg(test)]
@@ -118,7 +133,7 @@ mod tests {
         };
         assert!(read(&path).unwrap().is_none());
         write(&path, &config).unwrap();
-        assert_eq!(read(&path).unwrap(), Some(config.clone()));
+        assert_eq!(read(&path).unwrap(), Some(config.clone().into_automatic()));
         assert!(config.sources().unwrap().is_empty());
         let changed = Config { remotes: Vec::new(), ..config };
         write(&path, &changed).unwrap();
@@ -142,7 +157,7 @@ mod tests {
     }
 
     #[test]
-    fn automatic_remote_requires_only_alias_and_keeps_legacy_validation() {
+    fn automatic_remote_ignores_legacy_paths() {
         let mut config = Config {
             enabled: true,
             automatic_local: true,
@@ -161,13 +176,22 @@ mod tests {
         assert!(sources.iter().all(|source| source.automatic));
         assert_eq!(sources[1].id(), "remote-linux");
         config.remotes[0].cli = "/legacy/src/cli.ts".into();
-        assert!(config.sources().is_err());
-        let root = std::env::current_dir().unwrap();
-        config.bin = root.join("helper");
-        config.cli = root.join("cli.ts");
+        config.remotes[0].node = Some("/legacy/node".into());
+        config.automatic_local = false;
+        config.bin = "obsolete-helper".into();
+        config.cli = "obsolete-cli".into();
+        config.node = Some("obsolete-node".into());
         let sources = config.sources().unwrap();
-        assert!(sources[0].automatic);
-        assert!(!sources[1].automatic);
+        assert!(sources.iter().all(|source| source.automatic));
+        assert_eq!(sources[1].id(), "remote-linux");
+        let migrated = config.into_automatic();
+        assert!(migrated.automatic_local);
+        assert!(migrated.bin.as_os_str().is_empty());
+        assert!(migrated.cli.as_os_str().is_empty());
+        assert!(migrated.node.is_none());
+        assert_eq!(migrated.remotes[0].host, "javiomarchi");
+        assert!(migrated.remotes[0].cli.is_empty());
+        assert!(migrated.remotes[0].node.is_none());
     }
 
     #[test]
@@ -204,12 +228,32 @@ mod tests {
     }
 
     #[test]
-    fn enabled_configuration_requires_absolute_local_paths() {
-        let config = Config {
-            enabled: true,
-            bin: "relative".into(),
-            ..Config::default()
-        };
-        assert!(config.sources().is_err());
+    fn saved_legacy_configuration_migrates_without_losing_authentication() {
+        let dir = std::env::temp_dir().join(format!(
+            "gentle-discovery-migration-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("external-discovery.json");
+        let legacy = serde_json::json!({"discovery": {
+            "enabled": true, "automatic_local": false, "bin": "old-helper",
+            "cli": "old-cli", "node": "old-node",
+            "remotes": [
+                {"id":"linux","host":"javiomarchi","cli":"/old/cli.ts","node":"/old/node"},
+                {"id":"password","host":"user@host","password_auth":true,"remember_password":true}
+            ]
+        }});
+        std::fs::write(&path, legacy.to_string()).unwrap();
+        let migrated = read(&path).unwrap().unwrap();
+        assert!(migrated.enabled && migrated.automatic_local);
+        assert!(migrated.sources().unwrap().iter().all(|source| source.automatic));
+        assert_eq!(migrated.remotes[0].id, "linux");
+        assert_eq!(migrated.remotes[0].host, "javiomarchi");
+        assert!(migrated.remotes[0].cli.is_empty());
+        assert!(migrated.remotes[1].password_auth && migrated.remotes[1].remember_password);
+        write(&path, &migrated).unwrap();
+        assert_eq!(read(&path).unwrap(), Some(migrated));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
