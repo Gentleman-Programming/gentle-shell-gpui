@@ -629,3 +629,22 @@ confirm the machine ID and SSH authentication survive, the source becomes
 automatic, and the discovered runtime appears in both workspace layouts.
 Check that disabled discovery remains disabled and that a missing locator
 reports its normal error rather than invoking the manual helper.
+
+
+### Workspace navigation by machine
+
+The expanded and compact vertical navigation and the horizontal workspace
+selector now group workspaces by stable machine ID. Native Desktop workspaces
+and external local sessions are under This computer, followed by separate
+groups for remote SSH machines. Remote headings use the configured host label,
+and generated workspace names omit the redundant machine suffix inside the
+group. The original model indices, tab IDs, workspace collapse state,
+activation, and external runtime identity are unchanged. Machine headings are
+navigation labels, not management controls; connection settings remain under
+Settings > Machines. The horizontal quick selector retains its existing
+recent-workspace limit; the full workspace search remains available.
+
+Verify interleaved local and remote workspaces, identical paths on two hosts,
+search by machine name, compact navigation, and orientation switching with an
+active external chat. Group ordering has a unit regression test; visual
+and platform validation remain manual.
