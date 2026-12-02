@@ -4,6 +4,7 @@ use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -15,6 +16,16 @@ use super::{
 use crate::shared::ui;
 
 const MAX_ROWS: usize = 200;
+
+struct MachineRow {
+    id: String,
+    name: String,
+    remote: Option<Remote>,
+    state: Option<State>,
+    enabled: bool,
+    sessions: usize,
+    installing: bool,
+}
 
 #[derive(Clone, Debug)]
 pub struct OpenAgent(pub super::ExternalAgentRequest);
@@ -38,6 +49,8 @@ pub struct ExternalSessionsView {
     automatic_local: bool,
     show_advanced: bool,
     show_add_machine: bool,
+    remove_candidate: Option<String>,
+    editing_machine: bool,
     advanced_local: bool,
     advanced_remote: bool,
     password_auth: bool,
@@ -111,6 +124,8 @@ impl ExternalSessionsView {
             automatic_local: config.automatic_local,
             show_advanced: false,
             show_add_machine: false,
+            remove_candidate: None,
+            editing_machine: false,
             advanced_local: !config.automatic_local || config.remotes.iter().any(|r| !r.cli.is_empty()),
             advanced_remote: false,
             password_auth: false,
@@ -351,6 +366,8 @@ impl ExternalSessionsView {
                     Ok(()) => {
                         this.pending_passwords.clear();
                         this.show_add_machine = false;
+                        this.editing_machine = false;
+                        this.remove_candidate = None;
                         this.base_config = config;
                         this.notice = None;
                         this.editing = true;
@@ -370,6 +387,8 @@ impl ExternalSessionsView {
         self.automatic_local = config.automatic_local;
         self.advanced_local = !config.automatic_local || config.remotes.iter().any(|r| !r.cli.is_empty());
         self.show_add_machine = false;
+        self.editing_machine = false;
+        self.remove_candidate = None;
         self.advanced_remote = false;
         self.password_auth = false;
         self.remember_password = false;
@@ -452,11 +471,11 @@ impl ExternalSessionsView {
         }).detach();
     }
 
-    fn start_install(&mut self, cx: &mut Context<Self>) {
+    fn start_install(&mut self, cx: &mut Context<Self>, advanced: bool) {
         if self.saving || !self.install_confirm { return; }
-        let mut source = if self.show_advanced { Self::value(&self.install_source, cx) } else { String::new() };
+        let mut source = if advanced { Self::value(&self.install_source, cx) } else { String::new() };
         if source.is_empty() {
-            source = if self.show_advanced { self.suggested_source.clone() } else { None }
+            source = if advanced { self.suggested_source.clone() } else { None }
                 .unwrap_or_else(|| super::installer::DEFAULT_SOURCE.to_owned());
         }
         if !super::installer::valid_source(&source) {
@@ -511,44 +530,161 @@ impl ExternalSessionsView {
             .child(Input::new(input).small())
     }
 
-    fn settings(&self, cx: &mut Context<Self>) -> Div {
-        let rows: Vec<_> = self.remotes.iter().cloned().enumerate().map(|(ix, remote)| {
-            let edit = remote.clone();
-            let id = remote.id.clone();
-            h_flex()
-                .gap_2()
-                .child(v_flex().flex_1().min_w_0()
-                    .child(div().truncate().text_sm().child(remote.host.clone()))
-                    .child(div().truncate().text_xs().text_color(ui::muted()).child(
-                        if remote.password_auth {
-                            if remote.remember_password { "Password · remembered" } else { "Password · this app session" }
-                        } else { "SSH connection" }
-                    )))
-                .child(Button::new(("external-edit-machine", ix)).small().ghost().label("Edit")
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.saving { return; }
-                        this.show_add_machine = true;
-                        this.advanced_remote = !edit.cli.is_empty();
-                        this.password_auth = edit.password_auth;
-                        this.remember_password = edit.remember_password;
-                        this.password.update(cx, |s, cx| s.set_value("", window, cx));
-                        this.remote_id.update(cx, |s, cx| s.set_value(edit.id.clone(), window, cx));
-                        this.remote_host.update(cx, |s, cx| s.set_value(edit.host.clone(), window, cx));
-                        this.remote_cli.update(cx, |s, cx| s.set_value(edit.cli.clone(), window, cx));
-                        this.remote_node.update(cx, |s, cx| s.set_value(edit.node.clone().unwrap_or_default(), window, cx));
-                        cx.notify();
-                    })))
-                .child(Button::new(("external-remove-machine", ix)).small().ghost().label("Remove")
+    fn clear_machine_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for field in [&self.remote_id, &self.remote_host, &self.remote_cli, &self.remote_node, &self.password] {
+            field.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        self.password_auth = false;
+        self.remember_password = false;
+        self.advanced_remote = false;
+        self.editing_machine = false;
+        self.ssh_selected.clear();
+        self.ssh_notice = None;
+    }
+
+    fn edit_machine(&mut self, remote: Remote, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving || self.show_add_machine { return; }
+        self.clear_machine_form(window, cx);
+        self.show_add_machine = true;
+        self.editing_machine = true;
+        self.remove_candidate = None;
+        self.advanced_remote = !remote.cli.is_empty();
+        self.password_auth = remote.password_auth;
+        self.remember_password = remote.remember_password;
+        self.remote_id.update(cx, |s, cx| s.set_value(remote.id, window, cx));
+        self.remote_host.update(cx, |s, cx| s.set_value(remote.host, window, cx));
+        self.remote_cli.update(cx, |s, cx| s.set_value(remote.cli, window, cx));
+        self.remote_node.update(cx, |s, cx| s.set_value(remote.node.unwrap_or_default(), window, cx));
+        self.notice = None;
+        cx.notify();
+    }
+
+    fn machine_row(
+        &self,
+        ix: usize,
+        machine: MachineRow,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let MachineRow { id, name, remote, state, enabled, sessions, installing } = machine;
+        let (status, tone) = if !enabled {
+            ("Discovery off".to_owned(), ui::muted())
+        } else {
+            match state.as_ref() {
+                Some(State::Ready) => (format!("Connected · {sessions} {}", if sessions == 1 { "session" } else { "sessions" }), ui::success()),
+                Some(State::Loading) => ("Connecting…".to_owned(), ui::muted()),
+                Some(State::Unavailable(error)) if bridge_not_registered(error) => ("Bridge not registered".to_owned(), ui::warning()),
+                Some(State::Unavailable(_)) => ("Unavailable".to_owned(), ui::warning()),
+                None => ("Not connected".to_owned(), ui::muted()),
+            }
+        };
+        let detail = state.as_ref().and_then(|state| match state {
+            State::Unavailable(error) if enabled => Some(error.clone()),
+            _ => None,
+        });
+        let needs_bridge = enabled && matches!(state.as_ref(), Some(State::Unavailable(error)) if bridge_not_registered(error));
+        let weak = cx.entity().downgrade();
+        let busy = self.saving || self.show_add_machine;
+        let install_id = id.clone();
+        let menu_id = id.clone();
+        let remove_id = id.clone();
+        let can_install = !installing && !busy;
+        let can_reconnect = enabled && !busy && saved_machine(&self.base_config, &id) && !matches!(state, Some(State::Loading));
+        let can_view = enabled;
+        let saved = saved_machine(&self.base_config, &id);
+        let mut row = v_flex().gap_1().p_3();
+        if ix > 0 { row = row.border_t_1().border_color(ui::border()); }
+        row.child(h_flex().gap_3().items_center()
+            .child(Icon::new(if remote.is_some() { IconName::Globe } else { IconName::SquareTerminal }).small().text_color(ui::muted()))
+            .child(v_flex().flex_1().min_w_0().gap_1()
+                .child(div().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(name))
+                .child(h_flex().gap_2().items_center()
+                    .child(div().size(rems(6. / 16.)).rounded_full().bg(tone))
+                    .child(div().text_xs().text_color(ui::muted()).child(status))))
+            .when(needs_bridge && saved && can_install, |d| d.child(
+                Button::new(("machine-install-missing", ix)).small().ghost().label("Install bridge")
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.saving { return; }
-                        if let Some(remote) = this.remotes.iter().find(|r| r.id == id) {
-                            this.pending_passwords.remove(&remote.host);
-                        }
-                        this.remotes.retain(|r| r.id != id);
-                        this.apply(cx);
-                        cx.notify();
-                    })))
-        }).collect();
+                        this.install_target = install_id.clone();
+                        this.install_confirm = true;
+                        this.start_install(cx, false);
+                    }))))
+            .child(Button::new(("machine-actions", ix)).ghost().xsmall()
+                .icon(Icon::new(IconName::Ellipsis))
+                .dropdown_menu(move |mut menu, _, _| {
+                    if can_view {
+                        let weak = weak.clone();
+                        let id = menu_id.clone();
+                        menu = menu.item(PopupMenuItem::new("View sessions").on_click(move |_, _, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.source = Some(id.clone());
+                                this.editing = false;
+                                cx.notify();
+                            });
+                        }));
+                    }
+                    if can_reconnect {
+                        let weak = weak.clone();
+                        let id = menu_id.clone();
+                        menu = menu.item(PopupMenuItem::new("Reconnect").on_click(move |_, _, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                if !this.saving && !this.show_add_machine {
+                                    this.notice = super::reconnect_source(&id, cx).err();
+                                    cx.notify();
+                                }
+                            });
+                        }));
+                    }
+                    if !busy && let Some(remote) = remote.clone() {
+                        let weak = weak.clone();
+                        menu = menu.item(PopupMenuItem::new("Edit connection").on_click(move |_, window, cx| {
+                            let _ = weak.update(cx, |this, cx| this.edit_machine(remote.clone(), window, cx));
+                        }));
+                    }
+                    if saved && can_install {
+                        let weak = weak.clone();
+                        let id = menu_id.clone();
+                        menu = menu.item(PopupMenuItem::new("Install / update bridge").on_click(move |_, _, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.install_target = id.clone();
+                                this.install_confirm = true;
+                                this.start_install(cx, false);
+                            });
+                        }));
+                    }
+                    if remote.is_some() && !busy {
+                        let weak = weak.clone();
+                        let id = remove_id.clone();
+                        menu = menu.item(PopupMenuItem::new("Remove machine").on_click(move |_, _, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.remove_candidate = Some(id.clone());
+                                cx.notify();
+                            });
+                        }));
+                    }
+                    menu
+                })))
+            .when_some(detail, |d, detail| d.child(div().text_xs().text_color(ui::warning()).child(detail)))
+            .when(self.remove_candidate.as_ref() == Some(&id), |d| {
+                let id = id.clone();
+                d.child(v_flex().gap_2().p_2().rounded_md().bg(ui::well())
+                    .child(div().text_xs().child("Remove this connection? Running agents will not be stopped."))
+                    .child(h_flex().gap_2().justify_end()
+                        .child(Button::new(("machine-cancel-remove", ix)).small().ghost().label("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| { this.remove_candidate = None; cx.notify(); })))
+                        .child(Button::new(("machine-confirm-remove", ix)).small().ghost().label("Remove")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.saving || this.show_add_machine { return; }
+                                if let Some(remote) = this.remotes.iter().find(|r| r.id == id) {
+                                    this.pending_passwords.remove(&remote.host);
+                                }
+                                this.remotes.retain(|r| r.id != id);
+                                this.remove_candidate = None;
+                                this.apply(cx);
+                                cx.notify();
+                            })))))
+            })
+    }
+
+    fn settings(&self, cx: &mut Context<Self>) -> Div {
         let import_rows: Vec<_> = self.ssh_aliases.iter().cloned().enumerate().map(|(ix, host)| {
             let added = self.remotes.iter().any(|r| r.host.eq_ignore_ascii_case(&host));
             let selected = self.ssh_selected.contains(&host);
@@ -573,17 +709,15 @@ impl ExternalSessionsView {
         let mut targets = vec![("local".to_owned(), "Local machine".to_owned())];
         targets.extend(catalog.config.remotes.iter().map(|r| (r.id.clone(), r.host.clone())));
         let workspaces = catalog.workspaces();
-        let machine_status: Vec<_> = catalog.sources.iter().map(|(id, snapshot)| {
-            let groups = workspaces.iter().filter(|group| group.key.source == *id && group.live);
-            let sessions: usize = groups.map(|group| group.sessions).sum();
-            let status = match &snapshot.state {
-                State::Loading => "Discovering…".to_owned(),
-                State::Ready => format!("{sessions} active session(s)"),
-                State::Unavailable(error) => format!("Unavailable · {error}"),
-            };
-            v_flex().gap_1()
-                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(snapshot.label.clone()))
-                .child(div().text_xs().text_color(ui::muted()).child(status))
+        let mut machines = vec![("local".to_owned(), "This computer".to_owned(), None)];
+        machines.extend(self.remotes.iter().cloned().map(|r| (r.id.clone(), r.host.clone(), Some(r))));
+        let machine_data: Vec<_> = machines.into_iter().map(|(id, name, remote)| {
+            let sessions = workspaces.iter().filter(|g| g.key.source == id && g.live).map(|g| g.sessions).sum();
+            let state = catalog.sources.get(&id).map(|snapshot| snapshot.state.clone());
+            MachineRow { id, name, remote, state, enabled: discovery_enabled, sessions, installing }
+        }).collect();
+        let rows: Vec<_> = machine_data.into_iter().enumerate().map(|(ix, machine)| {
+            self.machine_row(ix, machine, cx)
         }).collect();
         let target_rows: Vec<_> = targets.into_iter().enumerate().map(|(ix, (id, name))| {
             Button::new(("bridge-install-target", ix)).small().ghost()
@@ -596,17 +730,114 @@ impl ExternalSessionsView {
         }).collect();
         v_flex()
             .gap_3()
-            .child(div().text_sm().text_color(ui::muted()).child("Discover local and remote sessions automatically. SSH always verifies the remote host key."))
+
             .when(changed, |d| d.child(div().text_xs().text_color(ui::warning()).child("Saved settings changed in another view. Reload before applying.")))
             .when(changed, |d| d.child(Button::new("external-reload-settings").small().ghost().label("Reload saved settings")
                 .on_click(cx.listener(|this, _, window, cx| this.reload_machine_settings(window, cx)))))
-            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Connected computers"))
-            .children(machine_status)
+            .child(h_flex().gap_2().items_center()
+                .child(v_flex().flex_1().gap_1()
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Session discovery"))
+                    .child(div().text_xs().text_color(ui::muted()).child("Find running agents automatically.")))
+                .child(ui::segmented("external-enable", &["Off", "On"], Some(usize::from(discovery_enabled)),
+                    cx.listener(|this, index: &usize, _, cx| {
+                        if this.saving || this.show_add_machine { return; }
+                        this.enabled = *index == 1;
+                        this.apply(cx);
+                    }))))
+            .child(h_flex().gap_2().items_center()
+                .child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child("Machines"))
+                .child(Button::new("machines-add-toggle").small().primary()
+                    .label(if self.show_add_machine { "Cancel" } else { "+ Add machine" })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.saving { return; }
+                        this.clear_machine_form(window, cx);
+                        this.show_add_machine = !this.show_add_machine;
+                        this.remove_candidate = None;
+                        this.notice = None;
+                        cx.notify();
+                    }))))
+            .child(v_flex().rounded_lg().border_1().border_color(ui::border()).children(rows))
+            .when(self.show_add_machine, |d| d.child(v_flex().gap_2().p_3().rounded_lg().border_1().border_color(ui::border())
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(if self.editing_machine { "Edit connection" } else { "Add machine" }))
+            .child(Self::field("SSH address", &self.remote_host))
+            .when(!self.editing_machine, |d| d.child(Button::new("ssh-import-scan").small().ghost().label(if self.ssh_scanning { "Reading SSH config…" } else { "Import from SSH config" })
+                .on_click(cx.listener(|this, _, _, cx| this.scan_ssh(cx)))))
+            .when_some(self.ssh_notice.clone(), |d, note| d.child(div().text_xs().text_color(ui::muted()).child(note)))
+            .when(!self.editing_machine && !import_rows.is_empty(), |d| d.child(
+                v_flex().gap_1().children(import_rows)
+                    .child(Button::new("ssh-import-selected").small().ghost().label(format!("Import selected ({})", self.ssh_selected.len()))
+                        .on_click(cx.listener(|this, _, _, cx| this.import_ssh(cx))))
+            ))
             .child(h_flex().gap_2()
-                .child(div().flex_1().text_sm().child("External discovery"))
-                .child(Button::new("external-enable").small().ghost().selected(self.enabled)
-                    .label(if discovery_enabled { "Enabled" } else { "Disabled" })
-                    .on_click(cx.listener(|this, _, _, cx| { if this.saving { return; } this.enabled = !this.enabled; this.apply(cx); cx.notify(); }))))
+                .child(div().flex_1().text_xs().text_color(ui::muted()).child("Authentication"))
+                .child(Button::new("external-remote-auth").small().ghost()
+                    .label(if self.password_auth { "Use SSH keys instead" } else { "Use password instead" })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.saving { return; }
+                        this.password_auth = !this.password_auth;
+                        this.remember_password = false;
+                        this.password.update(cx, |s, cx| s.set_value("", window, cx));
+                        if this.password_auth {
+                            this.advanced_remote = false;
+                            this.remote_cli.update(cx, |s, cx| s.set_value("", window, cx));
+                            this.remote_node.update(cx, |s, cx| s.set_value("", window, cx));
+                        }
+                        cx.notify();
+                    }))))
+            .when(self.password_auth, |d| d
+                .child(Self::field("Password", &self.password))
+                .child(h_flex().gap_2()
+                    .child(div().flex_1().text_sm().child("Remember password"))
+                    .child(Button::new("external-remember-password").small().ghost()
+                        .selected(self.remember_password)
+                        .label(if self.remember_password { "On" } else { "Off" })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.saving {
+                                this.remember_password = !this.remember_password;
+                                cx.notify();
+                            }
+                        }))))
+                .child(div().text_xs().text_color(ui::muted()).child("Direct SSH requires a trusted host. Without Remember, the password stays in memory until GPUI exits.")))
+            .when((self.show_advanced || self.advanced_remote) && !self.password_auth, |d| d.child(Button::new("external-advanced-remote").small().ghost()
+                .label(if self.advanced_remote { "Use automatic discovery" } else { "Advanced remote settings" })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.saving { return; }
+                    this.advanced_remote = !this.advanced_remote;
+                    if !this.advanced_remote {
+                        this.remote_cli.update(cx, |s, cx| s.set_value("", window, cx));
+                        this.remote_node.update(cx, |s, cx| s.set_value("", window, cx));
+                    }
+                    cx.notify();
+                }))))
+            .when(!self.password_auth && self.advanced_remote, |d| d
+                .child(Self::field("Machine ID (optional)", &self.remote_id))
+                .child(Self::field("Remote CLI (manual)", &self.remote_cli))
+                .child(Self::field("Remote Node (optional)", &self.remote_node)))
+            .child(h_flex().gap_2().justify_end()
+                .child(Button::new("machines-cancel-add").small().ghost().label("Cancel")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.saving { return; }
+                        this.clear_machine_form(window, cx);
+                        this.show_add_machine = false;
+                        this.notice = None;
+                        cx.notify();
+                    })))
+                .child(Button::new("external-add-machine").small().primary()
+                    .label(if self.saving { "Connecting…" } else if self.editing_machine { "Save connection" } else { "Connect" })
+                    .on_click(cx.listener(|this, _, window, cx| this.connect_machine(window, cx)))))))
+            .when_some(self.notice.clone(), |d, note| d.child(div().text_xs().text_color(ui::warning()).child(note)))
+            .child(h_flex().gap_2().items_center()
+                .child(div().flex_1().text_sm().child("Sessions"))
+                .child(Button::new("machines-show-sessions").small().ghost().label("View sessions")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.source = None;
+                        this.editing = false;
+                        cx.notify();
+                    }))))
+            .child(h_flex().gap_2().items_center().border_t_1().border_color(ui::border()).pt_2()
+                .child(div().flex_1().text_sm().child("Advanced settings"))
+                .child(Button::new("machines-advanced-toggle").small().ghost().label(if self.show_advanced { "Hide" } else { "Show" })
+                    .on_click(cx.listener(|this, _, _, cx| { this.show_advanced = !this.show_advanced; cx.notify(); }))))
             .when(self.show_advanced, |d| d.child(h_flex().gap_2()
                 .child(div().flex_1().text_sm().child("Local discovery"))
                 .child(ui::segmented(
@@ -634,86 +865,6 @@ impl ExternalSessionsView {
                 .child(Self::field("Discovery executable", &self.bin))
                 .child(Self::field("Local CLI", &self.cli))
                 .child(Self::field("Local Node (optional)", &self.node)))
-            .child(div().pt_2().font_weight(FontWeight::SEMIBOLD).child("Remote machines"))
-            .children(rows)
-            .child(Button::new("machines-add-toggle").small().ghost().label(if self.show_add_machine { "Cancel" } else { "Add machine" })
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if this.saving { return; }
-                    this.show_add_machine = !this.show_add_machine;
-                    if !this.show_add_machine {
-                        for field in [&this.remote_id, &this.remote_host, &this.remote_cli, &this.remote_node, &this.password] {
-                            field.update(cx, |s, cx| s.set_value("", window, cx));
-                        }
-                        this.password_auth = false;
-                        this.remember_password = false;
-                        this.advanced_remote = false;
-                        this.notice = None;
-                    }
-                    cx.notify();
-                })))
-            .when(self.show_add_machine, |d| d.child(v_flex().gap_2()
-            .child(Button::new("ssh-import-scan").small().ghost().label(if self.ssh_scanning { "Reading SSH config…" } else { "Import from SSH config" })
-                .on_click(cx.listener(|this, _, _, cx| this.scan_ssh(cx))))
-            .when_some(self.ssh_notice.clone(), |d, note| d.child(div().text_xs().text_color(ui::muted()).child(note)))
-            .when(!import_rows.is_empty(), |d| d.child(
-                v_flex().gap_1().children(import_rows)
-                    .child(Button::new("ssh-import-selected").small().ghost().label(format!("Import selected ({})", self.ssh_selected.len()))
-                        .on_click(cx.listener(|this, _, _, cx| this.import_ssh(cx))))
-            ))
-            .child(Self::field("SSH address", &self.remote_host))
-            .child(h_flex().gap_2()
-                .child(div().flex_1().text_sm().child("Authentication"))
-                .child(ui::segmented(
-                    "external-remote-auth",
-                    &["SSH keys / alias", "Password"],
-                    Some(usize::from(self.password_auth)),
-                    cx.listener(|this, index: &usize, window, cx| {
-                        if this.saving { return; }
-                        this.password_auth = *index == 1;
-                        this.remember_password = false;
-                        this.password.update(cx, |s, cx| s.set_value("", window, cx));
-                        if this.password_auth {
-                            this.advanced_remote = false;
-                            this.remote_cli.update(cx, |s, cx| s.set_value("", window, cx));
-                            this.remote_node.update(cx, |s, cx| s.set_value("", window, cx));
-                        }
-                        cx.notify();
-                    }),
-                )))
-            .when(self.password_auth, |d| d
-                .child(Self::field("Password", &self.password))
-                .child(h_flex().gap_2()
-                    .child(div().flex_1().text_sm().child("Remember password"))
-                    .child(Button::new("external-remember-password").small().ghost()
-                        .selected(self.remember_password)
-                        .label(if self.remember_password { "On" } else { "Off" })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if !this.saving {
-                                this.remember_password = !this.remember_password;
-                                cx.notify();
-                            }
-                        }))))
-                .child(div().text_xs().text_color(ui::muted()).child("Direct SSH requires a trusted host. Without Remember, the password stays in memory until GPUI exits.")))
-            .when(self.show_advanced && !self.password_auth, |d| d.child(Button::new("external-advanced-remote").small().ghost()
-                .label(if self.advanced_remote { "Use automatic discovery" } else { "Advanced remote settings" })
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if this.saving { return; }
-                    this.advanced_remote = !this.advanced_remote;
-                    if !this.advanced_remote {
-                        this.remote_cli.update(cx, |s, cx| s.set_value("", window, cx));
-                        this.remote_node.update(cx, |s, cx| s.set_value("", window, cx));
-                    }
-                    cx.notify();
-                }))))
-            .when(!self.password_auth && (self.show_advanced || self.advanced_remote) && self.advanced_remote, |d| d
-                .child(Self::field("Machine ID (optional)", &self.remote_id))
-                .child(Self::field("Remote CLI (manual)", &self.remote_cli))
-                .child(Self::field("Remote Node (optional)", &self.remote_node)))
-            .child(Button::new("external-add-machine").primary().label(if self.saving { "Connecting…" } else { "Connect" })
-                .on_click(cx.listener(|this, _, window, cx| this.connect_machine(window, cx))))))
-            .when_some(self.notice.clone(), |d, note| d.child(div().text_xs().text_color(ui::warning()).child(note)))
-            .child(Button::new("machines-advanced-toggle").small().ghost().label(if self.show_advanced { "Hide advanced settings" } else { "Advanced settings" })
-                .on_click(cx.listener(|this, _, _, cx| { this.show_advanced = !this.show_advanced; cx.notify(); })))
             .when(self.show_advanced, |d| d.child(Button::new("external-save-config").primary().label(if self.saving { "Applying…" } else { "Save advanced settings" })
                 .on_click(cx.listener(|this, _, _, cx| this.apply(cx)))))
             .when(self.show_advanced, |d| d.child(v_flex().gap_2()
@@ -729,7 +880,7 @@ impl ExternalSessionsView {
                 .label(if installing { "Installing…" } else { "Install & connect" })
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.install_confirm = true;
-                    this.start_install(cx);
+                    this.start_install(cx, true);
                 })))
             ))
             .when_some(install_notice, |d, note| d.child(div().text_xs().text_color(ui::muted()).child(note)))
@@ -910,6 +1061,10 @@ fn session_row(source: &str, row: &Session, state: &State, catalog: &ExternalDis
         })
 }
 
+fn saved_machine(config: &Config, id: &str) -> bool {
+    id == "local" || config.remotes.iter().any(|remote| remote.id == id)
+}
+
 fn bridge_not_registered(error: &str) -> bool {
     error.starts_with("Bridge not registered yet.")
         || error.starts_with("Remote bridge not registered.")
@@ -1045,16 +1200,16 @@ fn source_section(
 impl Render for ExternalSessionsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.editing {
-            return v_flex().p_4().gap_3()
-                .child(h_flex().justify_end().child(Button::new("machines-show-sessions").small().ghost().label("View sessions")
-                    .on_click(cx.listener(|this, _, _, cx| { this.editing = false; cx.notify(); }))))
-                .child(self.settings(cx)).into_any_element();
+            return self.settings(cx).p_4().into_any_element();
         }
         let emitter = cx.weak_entity();
         let catalog = cx.try_global::<ExternalDiscovery>();
         let ids = catalog
             .map(|c| c.sources.keys().cloned().collect::<Vec<_>>())
             .unwrap_or_default();
+        let labels: BTreeMap<String, String> = catalog.map(|c| {
+            c.config.remotes.iter().map(|remote| (remote.id.clone(), remote.host.clone())).collect()
+        }).unwrap_or_default();
         if self.source.as_ref().is_some_and(|source| !ids.contains(source)) {
             self.source = None;
         }
@@ -1088,7 +1243,7 @@ impl Render for ExternalSessionsView {
             .enumerate()
             .map(|(ix, id)| {
                 let active = self.source == id;
-                let label = id.as_ref().map(|id| if id == "local" { "This computer".to_owned() } else { id.clone() }).unwrap_or_else(|| "All machines".into());
+                let label = id.as_ref().map(|id| if id == "local" { "This computer".to_owned() } else { labels.get(id).cloned().unwrap_or_else(|| id.clone()) }).unwrap_or_else(|| "All machines".into());
                 Button::new(("external-source", ix))
                     .small()
                     .ghost()
@@ -1120,7 +1275,7 @@ impl Render for ExternalSessionsView {
                             this.install_target = id.clone();
                             this.show_advanced = false;
                             this.install_confirm = true;
-                            this.start_install(cx);
+                            this.start_install(cx, false);
                         }
                     })))
         }).collect();
