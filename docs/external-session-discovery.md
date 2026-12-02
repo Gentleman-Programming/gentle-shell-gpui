@@ -831,3 +831,19 @@ chat its own bridge lifecycle. These owners should not be merged by
 constructing a local PiProcess for a remote agent. Treat the presentation
 work as implemented to the scope above, not as proof of complete visual
 parity or a closed validation gate.
+
+
+### Shared composer layout and unavailable controls
+
+Native and external chats now use the same composer layout and bottom dock
+for Card, Bar, Prompt, Pill and Soft. External chat always shows the composer,
+even in read-only mode; the text field and send action respect connection and
+explicit local authorization. Model and effort selectors, attachments, context
+and compaction, usage/cost and plan limits occupy native control positions
+but are grey, disabled and have no local picker/action handlers. Unknown
+metrics are not displayed as zero or substituted from the local machine.
+Responsive layout retains the native narrow-pane rules. Remote identity,
+reconnect, search and send authorization remain compact additional chrome.
+The bridge authorization in the original terminal is still required.
+The view owners and remaining specialized native surfaces are not merged
+by this change. Compile, clippy and actual GPUI visual testing are pending.
