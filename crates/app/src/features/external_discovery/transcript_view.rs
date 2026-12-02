@@ -3,7 +3,7 @@
 use std::{collections::{HashMap, HashSet}, ops::Range, time::Duration};
 use gpui_kit::component::v_flex;
 use gpui_kit::*;
-use gentle_core::transcript::{Block as NativeBlock, Item, NoticeLevel, ToolStatus, steps::{self, StepKind}};
+use gentle_core::transcript::{Block as NativeBlock, Item, NoticeLevel, ToolStatus, steps::StepKind};
 use serde_json::Value;
 
 use super::chat_stream::{Row, RowPhase};
@@ -130,14 +130,17 @@ fn native_items(row: &Row) -> Vec<Item> {
                     items
                 }
                 "toolResult" => {
-                    let output = output_text(&message["content"]);
-                    match message.get("isError").and_then(Value::as_bool) {
+                    let output = if message["truncated"] == true {
+                        format!("{}\n[Content truncated by bridge]", message["preview"].as_str().unwrap_or_default())
+                    } else { output_text(&message["content"]) };
+                    match message.get("isError").and_then(Value::as_bool).filter(|_| *phase == RowPhase::Complete) {
                         Some(failed) => vec![Item::Tool {
                             call_id: message["toolCallId"].as_str().unwrap_or_default().to_owned(),
                             name: message["toolName"].as_str().unwrap_or("Tool").to_owned(),
                             args: Value::Null,
                             status: if failed { ToolStatus::Failed } else { ToolStatus::Done },
-                            output, images: Vec::new(), details: Value::Null, duration_ms: None,
+                            output, images: Vec::new(), details: Value::Null,
+                            duration_ms: message.get("durationMs").and_then(Value::as_u64),
                         }],
                         None => vec![notice(format!("Tool result (status unknown)\n{output}"))],
                     }
@@ -169,7 +172,7 @@ fn native_items(row: &Row) -> Vec<Item> {
 
 /// Pair calls with results by their protocol identity, never by tool name
 /// alone. The index stores offsets, not another copy of the transcript.
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub(super) struct ToolIndex {
     calls: HashMap<String, Option<(usize, usize)>>,
     results: HashMap<String, Option<usize>>,
@@ -179,7 +182,7 @@ impl ToolIndex {
     pub(super) fn new(rows: &[Row]) -> Self {
         let mut index = Self::default();
         for (ix, row) in rows.iter().enumerate() {
-            if let Row::Message { message, .. } = row {
+            if let Row::Message { message, phase, .. } = row {
                 match message["role"].as_str() {
                     Some("assistant") => {
                         if let Some(parts) = message["content"].as_array() {
@@ -192,7 +195,7 @@ impl ToolIndex {
                             }
                         }
                     }
-                    Some("toolResult") if message["isError"].is_boolean() => {
+                    Some("toolResult") if *phase == RowPhase::Complete && message["isError"].is_boolean() => {
                         if let Some(id) = message["toolCallId"].as_str().filter(|id| !id.is_empty()) {
                             index.results.entry(id.to_owned()).and_modify(|entry| *entry = None).or_insert(Some(ix));
                         }
@@ -290,20 +293,39 @@ pub(super) fn tool_runs(rows: &[Row], index: &ToolIndex) -> Vec<ToolRun> {
         *count = 0; summary.clear(); *took = Duration::ZERO;
     };
     for (ix, row) in rows.iter().enumerate() {
-        let possible_tool = matches!(row, Row::Message { message, .. } if message["role"] == "toolResult");
-        let items = projected_items(rows, ix, index);
-        if possible_tool && let [item @ Item::Tool { name, duration_ms, output, .. }] = items.as_slice()
-            && steps::groupable(item) && !output.contains("[Image on agent host") && !output.contains("[Unsupported tool content]")
-            && !matches!(row, Row::Message { message, .. } if message["truncated"] == true)
-        {
+        let (tool, transparent) = match row {
+            Row::Message { message, phase: RowPhase::Complete, .. }
+                if message["role"] == "toolResult" && message["isError"] == false
+                    && message["truncated"] != true
+                    && message["toolName"].as_str().is_some_and(|name| name != gentle_core::genui::TOOL)
+                    && (message["content"].is_string() || message["content"].as_array()
+                        .is_some_and(|parts| parts.iter().all(|p| p["type"] == "text"))) => {
+                (message["toolName"].as_str().map(|name| (StepKind::of(name), message["durationMs"].as_u64().unwrap_or(0))), false)
+            }
+            Row::Message { message, phase: RowPhase::Complete, .. } if message["role"] == "assistant" => {
+                let invisible = message["truncated"] != true && message["errorMessage"].as_str().is_none()
+                    && message["content"].as_array().is_some_and(|parts| parts.iter().all(|part| match part["type"].as_str() {
+                        Some("text") => part["text"].as_str().is_some_and(|t| t.trim().is_empty()),
+                        Some("thinking") => part["thinking"].as_str().is_some_and(|t| t.trim().is_empty()),
+                        Some("toolCall") => part["id"].as_str().zip(part["name"].as_str()).is_some_and(|(id, name)| {
+                            index.calls.get(id).copied().flatten().is_some_and(|(call_ix, _)| call_ix == ix)
+                                && index.matched_result(rows, id, name).is_some_and(|result_ix| result_ix > ix)
+                        }),
+                        _ => false,
+                    }));
+                (None, invisible)
+            }
+            Row::Tool { id, event, .. } if event["toolName"].as_str().is_some_and(|name| index.matched_result(rows, id, name).is_some()) => (None, true),
+            _ => (None, false),
+        };
+        if let Some((kind, duration)) = tool {
             start.get_or_insert(ix);
             end = ix + 1;
             count += 1;
-            let kind = StepKind::of(name);
             if let Some((_, n)) = summary.iter_mut().find(|(k, _)| *k == kind) { *n += 1; }
             else { summary.push((kind, 1)); }
-            took = took.saturating_add(Duration::from_millis(duration_ms.unwrap_or(0)));
-        } else if items.iter().any(gentle_core::transcript::assistant_visible) {
+            took = took.saturating_add(Duration::from_millis(duration));
+        } else if !transparent {
             flush(&mut runs, &mut start, end, &mut count, &mut summary, &mut took);
         }
     }
@@ -403,6 +425,28 @@ mod tests {
                 "content":[{"type":"text","text":"missing"},{"type":"image","data":"secret"}]}) };
         assert!(matches!(&native_items(&tool)[0], Item::Tool { status: ToolStatus::Failed, images, output, .. }
             if images.is_empty() && output.contains("missing") && !output.contains("secret")));
+    }
+
+    #[test]
+    fn matched_tool_calls_become_single_result_cards_and_group_across_calls() {
+        let message = |id: &str, value: serde_json::Value| Row::Message {
+            id: id.into(), phase: RowPhase::Complete, message: value,
+        };
+        let rows = vec![
+            message("a", serde_json::json!({"role":"assistant","content":[{"type":"toolCall","id":"call-1","name":"bash","arguments":{"command":"pwd"}}]})),
+            message("b", serde_json::json!({"role":"toolResult","toolCallId":"call-1","toolName":"bash","isError":false,"content":"ok"})),
+            message("c", serde_json::json!({"role":"assistant","content":[{"type":"toolCall","id":"call-2","name":"read","arguments":{"path":"file.rs"}}]})),
+            message("d", serde_json::json!({"role":"toolResult","toolCallId":"call-2","toolName":"read","isError":false,"content":"text"})),
+            message("e", serde_json::json!({"role":"toolResult","toolName":"read","isError":true,"content":"failed"})),
+        ];
+        let index = super::ToolIndex::new(&rows);
+        assert!(!super::projected_items(&rows, 0, &index).iter().any(gentle_core::transcript::assistant_visible));
+        assert!(matches!(&super::projected_items(&rows, 1, &index)[0], Item::Tool { args, .. } if args["command"] == "pwd"));
+        let runs = super::tool_runs(&rows, &index);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].range, 1..4);
+        assert!(super::matches_query(&rows, 1, &index, "pwd"));
+        assert!(!super::matches_query(&rows, 1, &index, "absent"));
     }
 
     #[test]
