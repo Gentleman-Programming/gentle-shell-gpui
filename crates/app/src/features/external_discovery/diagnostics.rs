@@ -18,6 +18,7 @@ pub(super) enum BridgeStatus {
         version: String,
         source: Option<String>,
         registered: bool,
+        managed: bool,
     },
     Unverified(String),
 }
@@ -34,18 +35,23 @@ impl BridgeStatus {
                 && !same_source(source, installer::DEFAULT_SOURCE))
     }
 
+    pub(super) fn can_update(&self) -> bool {
+        matches!(self, Self::Installed { managed: true, source: Some(_), .. }) && self.different_revision()
+    }
+
     pub(super) fn summary(&self) -> String {
         match self {
             Self::Checking => "Checking bridge installation…".into(),
             Self::NotFound => "Bridge not found in supported locations".into(),
             Self::Unverified(error) => format!("Bridge not verified · {error}"),
-            Self::Installed { version, source, registered } => {
+            Self::Installed { version, source, registered, managed } => {
                 let revision = source.as_ref().and_then(|s| s.rsplit_once('@'))
                     .map_or_else(|| "revision unknown".to_owned(), |(_, sha)| sha.chars().take(8).collect());
                 let state = if self.recommended() { " · Recommended revision" }
                     else if self.different_revision() { " · Different revision" } else { "" };
                 let registration = if *registered { "" } else { " · Start agent to register" };
-                format!("Bridge {version} · {revision}{state}{registration}")
+                let layout = if *managed { "" } else { " · Custom or legacy location" };
+                format!("Bridge {version} · {revision}{state}{registration}{layout}")
             }
         }
     }
@@ -77,6 +83,7 @@ struct WindowsPackage {
     revision: String,
     origin: String,
     clean: bool,
+    managed: bool,
 }
 
 fn valid_version(version: &str) -> bool {
@@ -92,29 +99,30 @@ pub(super) fn decode(code: Option<i32>, bytes: &[u8], windows: bool, registered:
     if code != Some(0) || bytes.len() as u64 > LIMIT {
         return BridgeStatus::Unverified("Package inspection failed or multiple installations were found".into());
     }
-    let parsed = (|| -> Option<(String, String, String, bool)> {
+    let parsed = (|| -> Option<(String, String, String, bool, bool)> {
         if windows {
             let p: WindowsPackage = serde_json::from_slice(bytes).ok()?;
-            Some((p.version, p.revision, p.origin, p.clean))
+            Some((p.version, p.revision, p.origin, p.clean, p.managed))
         } else {
             let input = std::str::from_utf8(bytes).ok()?;
-            let mut fields = input.splitn(4, '\n');
+            let mut fields = input.splitn(5, '\n');
             let revision = fields.next()?.trim().to_owned();
             let origin = fields.next()?.trim().to_owned();
             let clean = fields.next()?.trim() == "1";
+            let managed = fields.next()?.trim() == "1";
             let p: Package = serde_json::from_str(fields.next()?).ok()?;
             if p.name != "gentle-session-bridge" { return None; }
-            Some((p.version, revision, origin, clean))
+            Some((p.version, revision, origin, clean, managed))
         }
     })();
-    let Some((version, revision, origin, clean)) = parsed else {
+    let Some((version, revision, origin, clean, managed)) = parsed else {
         return BridgeStatus::Unverified("Invalid package metadata".into());
     };
     if !valid_version(&version) {
         return BridgeStatus::Unverified("Invalid package version".into());
     }
     let source = clean.then(|| installer::source_from_origin(&origin, &revision)).flatten();
-    BridgeStatus::Installed { version, source, registered }
+    BridgeStatus::Installed { version, source, registered, managed }
 }
 
 pub(super) fn missing_locator(error: &str) -> bool {
@@ -192,14 +200,16 @@ mod tests {
     #[test]
     fn compares_clean_pinned_revisions_and_distinguishes_registration() {
         let sha = installer::DEFAULT_SOURCE.rsplit_once('@').unwrap().1;
-        let raw = format!("{sha}\nhttps://github.com/javijec/gentle-session-bridge.git\n1\n{{\"name\":\"gentle-session-bridge\",\"version\":\"0.1.0\"}}");
+        let raw = format!("{sha}\nhttps://github.com/javijec/gentle-session-bridge.git\n1\n1\n{{\"name\":\"gentle-session-bridge\",\"version\":\"0.1.0\"}}");
         let status = decode(Some(0), raw.as_bytes(), false, false);
         assert!(status.recommended());
         assert!(status.summary().contains("Start agent to register"));
         let dirty = raw.replace("\n1\n", "\n0\n");
         assert!(!decode(Some(0), dirty.as_bytes(), false, true).recommended());
         let different = raw.replace(sha, "0123456789abcdef0123456789abcdef01234567");
-        assert!(decode(Some(0), different.as_bytes(), false, true).different_revision());
+        assert!(decode(Some(0), different.as_bytes(), false, true).can_update());
+        let custom = different.replacen("\n1\n1\n", "\n1\n0\n", 1);
+        assert!(!decode(Some(0), custom.as_bytes(), false, true).can_update());
         let fork = different.replace("javijec", "another");
         assert!(!decode(Some(0), fork.as_bytes(), false, true).different_revision());
         assert_eq!(decode(Some(43), b"", false, false), BridgeStatus::NotFound);
