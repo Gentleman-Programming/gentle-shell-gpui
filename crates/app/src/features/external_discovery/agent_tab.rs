@@ -9,6 +9,7 @@ use gpui_kit::*;
 
 use super::{ExternalDiscovery, WorkspaceKey, attachment::Key, chat_stream, prompt, transcript_view};
 use crate::shared::ui;
+use crate::features::session::{shared_composer_card, shared_composer_shell, shared_send_button, shared_stop_button};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExternalAgentRequest {
@@ -100,6 +101,7 @@ pub struct ExternalAgentView {
     _composer_subscription: Subscription,
     composer: Entity<TextareaState>,
     sending_enabled: bool,
+    composer_focused: bool,
     selected: bool,
     history_offset: usize,
     follow_live: bool,
@@ -115,6 +117,10 @@ impl ExternalAgentView {
             match event {
                 InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
                 InputEvent::Change => cx.notify(),
+                InputEvent::Focus | InputEvent::Blur => {
+                    this.composer_focused = matches!(event, InputEvent::Focus);
+                    cx.notify();
+                }
                 _ => {}
             }
         });
@@ -125,6 +131,7 @@ impl ExternalAgentView {
             _composer_subscription: composer_subscription,
             composer,
             sending_enabled: false,
+            composer_focused: false,
             selected: false,
             history_offset: 0,
             follow_live: true,
@@ -405,7 +412,7 @@ impl Render for ExternalAgentView {
                         if this.follow_live { this.history_offset = 0; this.scroll.scroll_to_bottom(); }
                         cx.notify();
                     }))))
-            .child(div().id("external-agent-transcript").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).p_4()
+            .child(div().id("external-agent-transcript").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).py_2()
                 .children(rows))
             .child(v_flex().flex_shrink_0().gap_2().p_3().border_t_1().border_color(ui::border())
                 .child(h_flex().gap_2()
@@ -415,12 +422,28 @@ impl Render for ExternalAgentView {
                         .on_click(cx.listener(|this, _, _, cx| { this.sending_enabled = !this.sending_enabled; cx.notify(); }))))
                 .when(self.sending_enabled, |d| d
                     .child(div().text_xs().text_color(ui::muted()).child("Enable external control in the original terminal with /gentle-session-bridge enable. Only plain text prompts are supported."))
-                    .child(Textarea::new(&self.composer).disabled(pending))
-                    .when(working || stopping, |d| d.child(Button::new("external-agent-stop").small().primary()
-                        .label(if stopping { "Stopping…" } else { "Stop" }).disabled(!can_stop)
-                        .on_click(cx.listener(move |this, _, _, cx| { if let Some(turn) = stop_turn { this.stop_turn(turn, cx); } }))))
-                    .when(!working && !stopping, |d| d.child(Button::new("external-agent-send").small().primary().label("Send").disabled(!ready || !valid)
-                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))))))
+                    .child(h_flex().w_full().justify_center().child(
+                        div().w_full().min_w_0().max_w(rems(720. / 16.))
+                            .child(shared_composer_card(
+                                shared_composer_shell(self.composer_focused, px(0.)),
+                                None,
+                                div().min_w_0().text_size(rems(14. / 16.))
+                                    .child(Textarea::new(&self.composer).appearance(false).disabled(pending)),
+                                h_flex().w_full().min_w_0().gap_1p5().items_center()
+                                    .child(div().flex_1().min_w_0().truncate().text_xs().text_color(ui::muted())
+                                        .child(self.descriptor.title.clone()))
+                                    .when(working || stopping, |d| d.child(
+                                        shared_stop_button("external-agent-stop", !can_stop)
+                                            .tooltip(if stopping { "Stopping…" } else { "Stop external agent" })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(turn) = stop_turn { this.stop_turn(turn, cx); }
+                                            }))))
+                                    .when(!working && !stopping, |d| d.child(
+                                        shared_send_button("external-agent-send", !ready || !valid, "Send")
+                                            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))))),
+                                false,
+                            )),
+                    )))
                 .when_some(stop_state, |d, state| d.child(div().text_xs().text_color(if uncertain_stop { ui::warning() } else { ui::muted() }).child(state.message())))
                 .when(uncertain_stop, |d| d.child(Button::new("external-stop-acknowledge").small().ghost()
                     .label("I checked the original turn")
