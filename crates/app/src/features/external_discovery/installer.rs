@@ -6,7 +6,7 @@ use smol::{Timer, future, io::AsyncReadExt as _};
 
 use super::{Remote, askpass::Secret, ssh_auto};
 
-pub(super) const DEFAULT_SOURCE: &str = "git:github.com/javijec/gentle-session-bridge@ec94aa8be6bada77b83c7e27a3833e3ba1080fe9";
+pub(super) const DEFAULT_SOURCE: &str = "git:github.com/javijec/gentle-session-bridge@ad35a4350d374d4718bb9ee18bb69fd18bcb147c";
 
 const LIMIT: u64 = 1024 * 1024;
 
