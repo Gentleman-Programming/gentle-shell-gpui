@@ -9,7 +9,7 @@ use gpui_kit::*;
 
 use super::{ExternalDiscovery, WorkspaceKey, attachment::Key, chat_stream, prompt, transcript_view};
 use crate::shared::ui;
-use crate::features::session::{input_style, shared_composer_bar, shared_composer_card, shared_composer_pill, shared_composer_prompt, shared_composer_shell, shared_composer_soft, shared_style_action};
+use crate::features::session::{RemoteChatList, input_style, shared_composer_bar, shared_composer_card, shared_composer_pill, shared_composer_prompt, shared_composer_shell, shared_composer_soft, shared_style_action};
 use gentle_core::input_style::InputStyle;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,10 +105,10 @@ pub struct ExternalAgentView {
     sending_enabled: bool,
     composer_focused: bool,
     selected: bool,
-    history_offset: usize,
-    follow_live: bool,
-    last_rendered_seq: Option<u64>,
-    scroll: ScrollHandle,
+    list: RemoteChatList,
+    list_rows: Vec<(bool, String, u64)>,
+    list_epoch: Option<(u64, u64)>,
+    list_live: bool,
 }
 
 impl ExternalAgentView {
@@ -136,10 +136,10 @@ impl ExternalAgentView {
             sending_enabled: false,
             composer_focused: false,
             selected: false,
-            history_offset: 0,
-            follow_live: true,
-            last_rendered_seq: None,
-            scroll: ScrollHandle::new(),
+            list: RemoteChatList::new(),
+            list_rows: Vec::new(),
+            list_epoch: None,
+            list_live: false,
         }
     }
 
@@ -352,8 +352,21 @@ impl ExternalAgentView {
     }
 }
 
+impl ExternalAgentView {
+    fn render_history_row(&self, ix: usize, cx: &App) -> Div {
+        if ix == 0 { return div().h(rems(4. / 16.)); }
+        let key = self.descriptor.request.key();
+        let Some(entry) = cx.try_global::<ExternalDiscovery>().and_then(|catalog| catalog.chats.get(&key)) else {
+            return div();
+        };
+        let Some(transcript) = &entry.transcript else { return div(); };
+        if ix == transcript.rows.len() + 1 { return div().h(rems(32. / 16.)); }
+        transcript.rows.get(ix - 1).map(|row| transcript_view::render_row(row, self.list_live)).unwrap_or_else(div)
+    }
+}
+
 impl Render for ExternalAgentView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let key = self.descriptor.request.key();
         let catalog = cx.try_global::<ExternalDiscovery>();
         let entry = catalog.and_then(|catalog| catalog.chats.get(&key));
@@ -371,15 +384,24 @@ impl Render for ExternalAgentView {
         let disconnected = entry.is_none_or(|entry| matches!(entry.phase, chat_stream::Phase::Failed(_)));
         let transcript = entry.and_then(|entry| entry.transcript.as_ref());
         let total = transcript.map_or(0, |t| t.rows.len());
-        let offset = self.history_offset.min(total.saturating_sub(1) / 40 * 40);
-        let end = total.saturating_sub(offset);
-        let start = end.saturating_sub(40);
-        let seq = transcript.map(|t| t.seq);
-        if self.follow_live && offset == 0 && self.last_rendered_seq != seq {
-            self.scroll.scroll_to_bottom();
-        }
-        self.last_rendered_seq = seq;
-        let rows = transcript.map(|t| t.rows[start..end].iter().map(transcript_view::render_row).collect::<Vec<_>>()).unwrap_or_default();
+        let epoch = entry.map(chat_stream::Entry::presentation_epoch);
+        let live = entry.is_some_and(|entry| entry.phase == chat_stream::Phase::Live);
+        let rows = transcript.map(|t| t.rows.iter().zip(&t.row_revisions).map(|(row, rev)| {
+            let (tool, id) = row.key();
+            (tool, id.to_owned(), *rev)
+        }).collect::<Vec<_>>()).unwrap_or_default();
+        let dirty_from = if self.list_epoch != epoch || self.list_live != live {
+            Some(0)
+        } else {
+            let common = self.list_rows.len().min(rows.len());
+            (0..common).find(|&ix| self.list_rows[ix] != rows[ix])
+                .or_else(|| (self.list_rows.len() != rows.len()).then_some(common))
+        };
+        let reset = self.list_epoch.is_none() && epoch.is_some();
+        self.list.sync(total, dirty_from, reset, window.rem_size());
+        self.list_rows = rows;
+        self.list_epoch = epoch;
+        self.list_live = live;
         let submission = catalog.and_then(|catalog| catalog.prompt_requests.get(&key)).cloned();
         let uncertain = matches!(submission, Some(prompt::Submission::Uncertain(_)));
         let pending = matches!(submission, Some(prompt::Submission::Pending(_)));
@@ -432,20 +454,13 @@ impl Render for ExternalAgentView {
                 .when(disconnected && can_retry, |d| d.child(Button::new("external-agent-connect").small().ghost().label(if entry.is_none() { "Open chat" } else { "Reconnect" })
                     .on_click(cx.listener(|this, _, _, cx| { this.selected = true; this.connect(cx); })))))
             .child(h_flex().flex_shrink_0().gap_2().p_2()
-                .child(div().flex_1().text_xs().text_color(ui::muted()).child(if total == 0 { "No messages yet".into() } else { format!("Rows {}–{} of {total}", start+1, end) }))
-                .when(start > 0, |d| d.child(Button::new("external-history-older").small().ghost().label("Older")
-                    .on_click(cx.listener(move |this, _, _, cx| { this.follow_live = false; this.history_offset = offset + 40; this.scroll.scroll_to_item(0); cx.notify(); }))))
-                .when(offset > 0, |d| d.child(Button::new("external-history-newer").small().ghost().label("Newer")
-                    .on_click(cx.listener(move |this, _, _, cx| { this.follow_live = false; this.history_offset = offset.saturating_sub(40); this.scroll.scroll_to_item(0); cx.notify(); }))))
-                .child(Button::new("external-history-latest").small().ghost()
-                    .label(if self.follow_live && offset == 0 { "Pause follow" } else { "Follow live" })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.follow_live = !this.follow_live || offset > 0;
-                        if this.follow_live { this.history_offset = 0; this.scroll.scroll_to_bottom(); }
-                        cx.notify();
-                    }))))
-            .child(div().id("external-agent-transcript").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).py_2()
-                .children(rows))
+                .child(div().flex_1().text_xs().text_color(ui::muted()).child(if total == 0 { "No messages yet".into() } else { format!("{total} transcript rows") }))
+                .child(Button::new("external-history-latest").small().ghost().label("Jump to latest")
+                    .on_click(cx.listener(|this, _, _, cx| { this.list.scroll_to_end(); cx.notify(); }))))
+            .child(div().id("external-agent-transcript").flex_1().min_h_0()
+                .child(list(self.list.state(), cx.processor(|this, ix, _, cx| {
+                    this.render_history_row(ix, cx).into_any_element()
+                })).size_full()))
             .child(v_flex().flex_shrink_0().gap_2().p_3().border_t_1().border_color(ui::border())
                 .child(h_flex().gap_2()
                     .child(div().flex_1().text_xs().text_color(ui::muted()).child("Closing this chat releases its reader. Running agents remain discoverable."))
