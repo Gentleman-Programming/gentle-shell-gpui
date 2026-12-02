@@ -498,6 +498,116 @@ impl ExternalAgentView {
         }).detach();
     }
 
+    fn model_control(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
+        let state = self.advanced.as_ref();
+        let selected = state.and_then(|s| s.model.as_deref()).unwrap_or(&self.descriptor.title);
+        let label = state.and_then(|s| s.models.iter().find(|m| m.key() == selected))
+            .map_or_else(|| selected.to_owned(), |m| m.name.clone());
+        let enabled = self.advanced_allowed(Action::SetModel, cx) && state.is_some_and(|s| !s.models.is_empty());
+        let button = external_model_button(label, narrow, enabled);
+        if !enabled { return button.into_any_element(); }
+        let models = state.map(|s| s.models.clone()).unwrap_or_default();
+        let weak = cx.entity().downgrade();
+        Popover::new("external-model-picker").anchor(Anchor::BottomLeft).trigger(button)
+            .w(rems(380. / 16.)).appearance(false)
+            .content(move |_, _, cx| {
+                let mut column = v_flex().id("external-model-list").max_h(rems(340. / 16.)).overflow_y_scroll().p_2().gap_1();
+                for model in &models {
+                    let key = model.key();
+                    let weak = weak.clone();
+                    column = column.child(Button::new(SharedString::from(format!("remote-model-{key}")))
+                        .ghost().small().w_full().label(format!("{} · {}", model.provider, model.name))
+                        .when(model.reasoning, |b| b.icon(Icon::new(IconName::Zap)))
+                        .on_click(move |_, _, cx| { let _ = weak.update(cx, |this, cx| this.run_advanced(Action::SetModel, Some(key.clone()), cx)); }));
+                }
+                ui::island(cx).w_full().child(column).into_any_element()
+            }).into_any_element()
+    }
+
+    fn effort_control(&self, tiny: bool, cx: &mut Context<Self>) -> AnyElement {
+        let state = self.advanced.as_ref();
+        let current = state.and_then(|s| s.effort.as_deref()).unwrap_or("Effort");
+        let enabled = self.advanced_allowed(Action::SetEffort, cx) && state.is_some_and(|s| s.levels.len() > 1);
+        let button = external_effort_button(current, tiny, enabled);
+        if !enabled { return button.into_any_element(); }
+        let levels = state.map(|s| s.levels.clone()).unwrap_or_default();
+        let weak = cx.entity().downgrade();
+        Popover::new("external-effort-picker").anchor(Anchor::BottomLeft).trigger(button)
+            .w(rems(180. / 16.)).appearance(false)
+            .content(move |_, _, cx| {
+                let column = v_flex().p_2().gap_1().children(levels.iter().map(|level| {
+                    let level = level.clone();
+                    let weak = weak.clone();
+                    Button::new(SharedString::from(format!("remote-effort-{level}"))).ghost().small().label(level.clone())
+                        .on_click(move |_, _, cx| { let _ = weak.update(cx, |this, cx| this.run_advanced(Action::SetEffort, Some(level.clone()), cx)); })
+                }));
+                ui::island(cx).w_full().child(column).into_any_element()
+            }).into_any_element()
+    }
+
+    fn advanced_panel(&self, cx: &mut Context<Self>) -> Div {
+        let can = |action| self.advanced_allowed(action, cx);
+        let rename = can(Action::Rename);
+        let compact = can(Action::Compact);
+        let launch = can(Action::Launch);
+        let files = can(Action::Files);
+        let git = can(Action::GitStatus);
+        let command_summary = self.advanced.as_ref().map(|s| format!("Host commands: {}", s.commands.join(", "))).unwrap_or_else(|| "Advanced bridge unavailable · update the extension in Machines".into());
+        let dir = self.project_directory.as_ref();
+        let mut panel = v_flex().id("remote-actions-panel").max_h(rems(300. / 16.)).overflow_y_scroll().gap_2().px_3().py_2().border_t_1().border_color(ui::border())
+            .child(h_flex().items_center().gap_2()
+                .child(div().flex_1().text_sm().font_weight(FontWeight::MEDIUM).child("Remote actions"))
+                .child(Button::new("advanced-refresh").ghost().xsmall().label("Refresh capabilities")
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_advanced(true, cx)))))
+            .child(h_flex().gap_1().items_center()
+                .child(div().flex_1().min_w_0().child(Input::new(&self.advanced_name).small()))
+                .child(Button::new("remote-rename").ghost().small().label("Rename").disabled(!rename)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let name = this.advanced_name.read(cx).value().to_string();
+                        this.run_advanced(Action::Rename, Some(name), cx);
+                    }))))
+            .child(h_flex().gap_1().flex_wrap().items_center()
+                .child(Button::new("remote-compact").ghost().small().label(if self.confirm_compact { "Confirm compact" } else { "Compact" }).disabled(!compact)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.confirm_compact { this.run_advanced(Action::Compact, None, cx); }
+                        else { this.confirm_compact = true; cx.notify(); }
+                    })))
+                .child(Button::new("remote-launch").ghost().small().label(if self.confirm_launch { "Confirm new agent" } else { "New agent" }).disabled(!launch)
+                    .tooltip("Start a separate persistent Gentle Shell TUI in this project (Unix + tmux)")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.confirm_launch { this.run_advanced(Action::Launch, None, cx); }
+                        else { this.confirm_launch = true; cx.notify(); }
+                    })))
+                .child(Button::new("remote-files").ghost().small().label("Files").disabled(!files)
+                    .on_click(cx.listener(|this, _, _, cx| this.run_advanced(Action::Files, Some(String::new()), cx))))
+                .children([(Action::GitStatus, "Status"), (Action::GitLog, "History"), (Action::GitDiff, "Diff")].into_iter().map(|(action,label)| {
+                    Button::new(SharedString::from(format!("remote-git-{label}"))).ghost().small().label(label).disabled(!git)
+                        .on_click(cx.listener(move |this, _, _, cx| this.run_advanced(action, None, cx)))
+                })))
+            .child(div().text_xs().text_color(ui::muted()).child("Tool approvals and interactive extension modals remain in the original terminal."))
+            .child(div().text_xs().text_color(ui::faint()).truncate().child(command_summary));
+        if let Some(dir) = dir {
+            let parent = dir.path.rsplit_once('/').map_or("", |(p, _)| p).to_owned();
+            let mut entries = v_flex().id("remote-file-list").max_h(rems(180. / 16.)).overflow_y_scroll().gap_1()
+                .child(div().text_xs().text_color(ui::muted()).child(format!("/{}", dir.path)))
+                .when(!dir.path.is_empty(), |d| d.child(Button::new("remote-parent").ghost().small().label("..").disabled(!files)
+                    .on_click(cx.listener(move |this, _, _, cx| this.run_advanced(Action::Files, Some(parent.clone()), cx)))));
+            for item in &dir.entries {
+                let path = if dir.path.is_empty() { item.name.clone() } else { format!("{}/{}", dir.path, item.name) };
+                let action = if item.directory { Action::Files } else { Action::ReadFile };
+                entries = entries.child(Button::new(SharedString::from(format!("remote-file-{path}"))).ghost().small()
+                    .label(item.name.clone()).icon(Icon::new(if item.directory { IconName::Folder } else { IconName::FileText }))
+                    .disabled(!files).on_click(cx.listener(move |this, _, _, cx| this.run_advanced(action, Some(path.clone()), cx))));
+            }
+            panel = panel.child(entries).when(dir.truncated, |d| d.child(div().text_xs().text_color(ui::muted()).child("Directory listing truncated.")));
+        }
+        if let Some(text) = &self.project_text {
+            panel = panel.child(div().id("remote-project-output").max_h(rems(220. / 16.)).overflow_y_scroll()
+                .font_family(ui::mono()).text_xs().whitespace_normal().bg(ui::well()).rounded_md().p_2().child(text.clone()));
+        }
+        div().child(panel)
+    }
+
     fn jump_search(&mut self, forward: bool, cx: &mut Context<Self>) {
         let count = self.search_hits.len();
         if count == 0 { return; }
@@ -694,7 +804,10 @@ impl Render for ExternalAgentView {
             cx.notify();
         })));
         let tiny = chat_is_tiny(self.pane_width.get(), window.rem_size());
-        let (controls, ring, usage) = external_composer_controls(self.descriptor.title.clone(), narrow, tiny);
+        let model_control = self.model_control(narrow, cx);
+        let effort_control = self.effort_control(tiny, cx);
+        let context = self.advanced.as_ref().and_then(|s| s.context.as_ref()).and_then(|c| c.percent).filter(|p| p.is_finite());
+        let (controls, ring, usage) = external_composer_controls(model_control, effort_control, narrow, context);
         let (composer, prompt_strip) = shared_composer_layout(ComposerLayout {
             style, shell: shared_composer_shell(self.composer_focused, px(0.)),
             attachments: None, text, attach: shared_attach_button(style, false),
@@ -722,7 +835,9 @@ impl Render for ExternalAgentView {
                     .on_click(cx.listener(|this, _, _, cx| { this.selected = true; this.connect(cx); }))))
                 .child(Button::new("external-history-search").xsmall().ghost().icon(Icon::new(IconName::Search))
                     .tooltip(if self.search_open { "Close search" } else { "Search conversation" })
-                    .on_click(cx.listener(|this, _, _, cx| { this.search_open = !this.search_open; cx.notify(); }))))
+                    .on_click(cx.listener(|this, _, _, cx| { this.search_open = !this.search_open; cx.notify(); })))
+                .child(Button::new("external-advanced").ghost().xsmall().label("Actions")
+                    .on_click(cx.listener(|this, _, _, cx| { this.advanced_panel = !this.advanced_panel; this.refresh_advanced(true, cx); cx.notify(); }))))
             .when(self.search_open, |d| d.child(h_flex().gap_2().px_3().pb_2().items_center()
                 .child(div().flex_1().min_w_0().child(Input::new(&self.search).small()))
                 .child(div().text_xs().text_color(ui::muted()).child(if self.search_hits.is_empty() { "0 matches".into() } else { format!("{} / {}", self.search_cursor.map_or(0, |ix| ix + 1), self.search_hits.len()) }))
@@ -752,6 +867,8 @@ impl Render for ExternalAgentView {
                 .when(uncertain, |d| d.child(Button::new("external-acknowledge").small().ghost()
                     .label("I checked the original conversation")
                     .on_click(cx.listener(|this, _, _, cx| this.acknowledge(cx))))))
+            .when(self.advanced_panel, |d| d.child(self.advanced_panel(cx)))
+            .when_some(self.advanced_notice.clone(), |d, notice| d.child(div().px_3().text_xs().text_color(ui::muted()).child(notice)))
             .child(shared_composer_dock(style, narrow, composer))
             .children(prompt_strip)
     }
