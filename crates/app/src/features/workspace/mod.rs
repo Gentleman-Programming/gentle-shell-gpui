@@ -507,6 +507,10 @@ pub struct Workspace {
     /// `sync_web_views`).
     web_shown: std::collections::HashSet<PaneId>,
     sidebar: Option<Entity<FileTreeView>>,
+    sidebar_remote_changes: Option<(
+        crate::features::external_discovery::WorkspaceKey,
+        Entity<crate::features::files::ChangesView>,
+    )>,
     sidebar_memory_active: bool,
     sidebar_memory: Option<(Entity<MemoryView>, Subscription)>,
     /// The right sidebar shows the docked Agents panel.
@@ -708,6 +712,7 @@ impl Workspace {
             overlay: None,
             web_shown: Default::default(),
             sidebar: None,
+            sidebar_remote_changes: None,
             sidebar_memory_active: presentation.dock == LayoutTool::Engram,
             sidebar_memory: None,
             sidebar_agents_active: presentation.dock == LayoutTool::Agents,
