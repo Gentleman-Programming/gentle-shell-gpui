@@ -16,7 +16,11 @@ use crate::shared::ui;
 
 const MAX_ROWS: usize = 200;
 
-pub struct Close;
+#[derive(Clone, Debug)]
+pub enum ExternalEvent {
+    Close,
+    OpenAgent(super::ExternalAgentRequest),
+}
 
 pub struct ExternalSessionsView {
     source: Option<String>,
@@ -59,7 +63,7 @@ pub struct ExternalSessionsView {
     _subscription: Subscription,
 }
 
-impl EventEmitter<Close> for ExternalSessionsView {}
+impl EventEmitter<ExternalEvent> for ExternalSessionsView {}
 
 impl ExternalSessionsView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -791,7 +795,7 @@ impl RowStatus {
 
 // Temporary diagnostic surface for 9A. Native chat tabs and rich transcript
 // rendering are deliberately independent follow-up stages.
-fn chat_preview(entry: &super::chat_stream::Entry, key: &Key, can_retry: bool) -> Div {
+pub(super) fn chat_preview(entry: &super::chat_stream::Entry, key: &Key, can_retry: bool) -> Div {
     use super::chat_stream::{Phase as ChatPhase, Row, RowPhase, Status};
     let phase = match &entry.phase {
         ChatPhase::Connecting => "Connecting to chat…".to_owned(),
@@ -800,7 +804,6 @@ fn chat_preview(entry: &super::chat_stream::Entry, key: &Key, can_retry: bool) -
         ChatPhase::Failed(error) => format!("Disconnected · {error}"),
     };
     let retry_key = key.clone();
-    let close_key = key.clone();
     let failed = matches!(entry.phase, ChatPhase::Failed(_));
     let suffix = format!("{}-{}", key.source, key.instance);
     let mut body = v_flex().gap_2().p_2().rounded_md().border_1().border_color(ui::border())
@@ -809,9 +812,7 @@ fn chat_preview(entry: &super::chat_stream::Entry, key: &Key, can_retry: bool) -
             .when(failed && can_retry, |d| d.child(
                 Button::new(SharedString::from(format!("external-chat-retry-{suffix}"))).small().ghost().label("Reconnect")
                     .on_click(move |_, _, cx| super::chat_stream::open(retry_key.clone(), cx))
-            ))
-            .child(Button::new(SharedString::from(format!("external-chat-close-{suffix}"))).small().ghost().label("Close session")
-                .on_click(move |_, _, cx| super::chat_stream::close(&close_key, cx))));
+            )));
     if let Some(transcript) = &entry.transcript {
         let status = if transcript.status == Status::Working { "Working" } else { "Idle" };
         body = body.child(div().text_xs().text_color(ui::muted()).child(format!("{status} · {} messages and events", transcript.rows.len())));
@@ -853,7 +854,7 @@ fn chat_preview(entry: &super::chat_stream::Entry, key: &Key, can_retry: bool) -
     body
 }
 
-fn session_row(source: &str, row: &Session, state: &State, catalog: &ExternalDiscovery) -> Div {
+fn session_row(source: &str, row: &Session, state: &State, catalog: &ExternalDiscovery, emitter: &WeakEntity<ExternalSessionsView>) -> Div {
     let (label, color) = row_status(row, state).display();
     let key = Key { source: source.into(), instance: row.instance_id.clone() };
     let phase = catalog.attachments.get(&key).map(|entry| entry.phase.clone());
@@ -864,11 +865,14 @@ fn session_row(source: &str, row: &Session, state: &State, catalog: &ExternalDis
     } else {
         catalog.config.remotes.iter().any(|remote| remote.id == source && remote.cli.is_empty())
     };
-    let chat = catalog.chats.get(&key);
-    let preview = chat.map(|entry| chat_preview(entry, &key, can_attach && automatic));
-    let chat_key = key.clone();
+    let chat_open = catalog.chats.contains_key(&key);
+    let request = super::ExternalAgentRequest {
+        workspace: WorkspaceKey { source: source.into(), cwd: row.cwd.clone() },
+        instance: row.instance_id.clone(),
+    };
+    let emitter = emitter.clone();
     let chat_id = SharedString::from(format!("external-chat-{}-{}", key.source, key.instance));
-    let can_open_chat = chat.is_none() && can_attach && automatic && catalog.chats.len() < super::chat_stream::MAX_STREAMS;
+    let can_open_chat = automatic && (chat_open || catalog.can_open_agent(&request));
     let action_label = match &phase {
         Some(Phase::Connecting) => "Cancel",
         Some(Phase::Attached) => "Detach",
@@ -918,8 +922,10 @@ fn session_row(source: &str, row: &Session, state: &State, catalog: &ExternalDis
             h_flex().gap_2()
                 .when_some(attachment_label, |d, (label, color)| d.child(ui::chip(label, color)))
                 .child(div().flex_1())
-                .when(can_open_chat, |d| d.child(Button::new(chat_id).small().ghost().label("Open session")
-                    .on_click(move |_, _, cx| super::chat_stream::open(chat_key.clone(), cx))))
+                .when(can_open_chat, |d| d.child(Button::new(chat_id).small().ghost().label(if chat_open { "Show tab" } else { "Open session" })
+                    .on_click(move |_, _, cx| {
+                        let _ = emitter.update(cx, |_, cx| cx.emit(ExternalEvent::OpenAgent(request.clone())));
+                    })))
                 .when(active || (can_attach && !automatic), |d| {
                     d.child(Button::new(button_id).small().ghost().label(action_label)
                         .on_click(move |_, _, cx| {
@@ -931,7 +937,6 @@ fn session_row(source: &str, row: &Session, state: &State, catalog: &ExternalDis
         .when_some(error, |d, error| {
             d.child(div().text_xs().text_color(ui::warning()).child(error))
         })
-        .when_some(preview, |d, preview| d.child(preview))
 }
 
 fn bridge_not_registered(error: &str) -> bool {
@@ -947,6 +952,7 @@ fn source_section(
     query: &str,
     remaining: &mut usize,
     catalog: &ExternalDiscovery,
+    emitter: &WeakEntity<ExternalSessionsView>,
 ) -> Div {
     let (label, color) = match &snapshot.state {
         State::Loading => ("Connecting", ui::muted()),
@@ -992,7 +998,7 @@ fn source_section(
                         )
                         .child(ui::chip(format!("{} agents", rows.len()), ui::muted())),
                 )
-                .children(rows.into_iter().take(count).map(|row| session_row(id, row, &snapshot.state, catalog))),
+                .children(rows.into_iter().take(count).map(|row| session_row(id, row, &snapshot.state, catalog, emitter))),
         );
     }
     v_flex()
@@ -1070,6 +1076,7 @@ impl Render for ExternalSessionsView {
         if self.settings_only {
             return self.settings(cx).p_4().into_any_element();
         }
+        let emitter = cx.weak_entity();
         let catalog = cx.try_global::<ExternalDiscovery>();
         let ids = catalog
             .map(|c| c.sources.keys().cloned().collect::<Vec<_>>())
@@ -1096,6 +1103,7 @@ impl Render for ExternalSessionsView {
                     &query,
                     &mut remaining,
                     catalog,
+                    &emitter,
                 )
             })
             .collect();
@@ -1183,7 +1191,7 @@ impl Render for ExternalSessionsView {
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::X))
-                                .on_click(cx.listener(|_, _, _, cx| cx.emit(Close))),
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(ExternalEvent::Close))),
                         ),
                 )
                 .when(!self.editing, |panel| panel.child(
