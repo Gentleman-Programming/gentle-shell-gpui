@@ -57,6 +57,8 @@ pub struct OpenTerminalAt {
 pub enum PaneKind {
     /// A Gentle Shell conversation ([`crate::features::session::SessionView`]).
     Agent,
+    /// An already-running external agent; never restored as a local backend.
+    ExternalAgent,
     Terminal,
     File,
     /// A repository's Git pane ([`crate::features::history::HistoryView`]).
@@ -73,6 +75,7 @@ impl PaneKind {
     pub fn icon(self) -> IconName {
         match self {
             PaneKind::Agent => IconName::Bot,
+            PaneKind::ExternalAgent => IconName::Globe,
             PaneKind::Terminal => IconName::SquareTerminal,
             PaneKind::File => IconName::FileText,
             PaneKind::History => IconName::GitGraph,
