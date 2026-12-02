@@ -224,6 +224,7 @@ impl LayoutProfile {
             .map(|s| s.tool)
     }
 
+    #[cfg(test)]
     pub fn placement(&self, tool: LayoutTool) -> ToolPlacement {
         self.shortcuts
             .iter()
