@@ -21,7 +21,6 @@ use super::state::BackendStatus;
 use super::{CONTEXT, SessionView};
 use crate::shared::overlay::LiveSlots;
 use crate::shared::ui;
-use gentle_core::input_style::InputStyle;
 use gentle_core::tools;
 use gentle_core::transcript::steps::{self, StepKind};
 use gentle_core::transcript::{Block, Item, NoticeLevel, ToolStatus, assistant_visible};
