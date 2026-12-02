@@ -151,6 +151,7 @@ struct Envelope {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Frame {
+    Heartbeat,
     SnapshotBegin { seq: u64, status: Status, count: usize, #[serde(default)] turn: Option<u64> },
     SnapshotRow { index: usize, row: Row },
     SnapshotEnd { seq: u64 },
@@ -185,6 +186,7 @@ impl Decoder {
             return Err("Unexpected external transcript identity or version".into());
         }
         match envelope.frame {
+            Frame::Heartbeat => Ok(None),
             Frame::SnapshotBegin { seq, status, count, turn } => {
                 if self.pending.is_some() || count > MAX_ROWS || self.seq.is_some_and(|previous| seq < previous) {
                     return Err("Invalid external snapshot header".into());
@@ -241,6 +243,7 @@ pub(super) enum Phase {
 
 pub(super) struct Entry {
     token: u64,
+    retries: u8,
     pub phase: Phase,
     pub transcript: Option<Transcript>,
     stop: async_channel::Sender<()>,
@@ -280,7 +283,7 @@ impl Entry {
 async fn read_stream(
     source: Source, instance: &str, updates: &async_channel::Sender<Update>,
 ) -> Result<(), String> {
-    let mut command = source.command("watch", "remote-watch", Some(instance)).await?;
+    let mut command = source.command("watch-live", "remote-watch", Some(instance)).await?;
     command.stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut child = command.spawn().map_err(|e| format!("Could not start external chat: {e}"))?;
     // Keep stdin open. Cancellation drops it and the owned helper; the agent
@@ -292,16 +295,15 @@ async fn read_stream(
     loop {
         let mut line = String::new();
         let mut bounded = (&mut reader).take(MAX_LINE + 1);
-        let n = if decoder.seq.is_none() || decoder.pending.is_some() || decoder.needs_snapshot {
+        let timeout = if decoder.seq.is_none() || decoder.pending.is_some() || decoder.needs_snapshot { 120 } else { 25 };
+        let n = {
             future::race(
                 async { bounded.read_line(&mut line).await.map_err(|e| e.to_string()) },
                 async {
-                    Timer::after(Duration::from_secs(120)).await;
-                    Err("External snapshot timed out".into())
+                    Timer::after(Duration::from_secs(timeout)).await;
+                    Err("External transcript heartbeat or snapshot timed out".into())
                 },
             ).await?
-        } else {
-            bounded.read_line(&mut line).await.map_err(|e| e.to_string())?
         };
         if n == 0 { return Err("External chat disconnected. Reconnect to refresh history.".into()); }
         if n as u64 > MAX_LINE || !line.ends_with('\n') {
@@ -314,6 +316,10 @@ async fn read_stream(
 }
 
 pub(super) fn open(key: Key, cx: &mut App) {
+    open_attempt(key, 0, cx);
+}
+
+fn open_attempt(key: Key, retries: u8, cx: &mut App) {
     let catalog = cx.global::<ExternalDiscovery>();
     if catalog.chats.get(&key).is_some_and(|entry| !matches!(entry.phase, Phase::Failed(_))) {
         return;
@@ -326,7 +332,7 @@ pub(super) fn open(key: Key, cx: &mut App) {
         catalog.chat_token = catalog.chat_token.checked_add(1).expect("chat token exhausted");
         let token = catalog.chat_token;
         let transcript = catalog.chats.remove(&key).and_then(|entry| entry.transcript);
-        catalog.chats.insert(key.clone(), Entry { token, phase: Phase::Connecting, transcript, stop });
+        catalog.chats.insert(key.clone(), Entry { token, retries, phase: Phase::Connecting, transcript, stop });
         token
     });
     cx.spawn(async move |cx| {
@@ -345,11 +351,35 @@ pub(super) fn open(key: Key, cx: &mut App) {
             cx.update(|cx| cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
                 if let Some(entry) = catalog.chats.get_mut(&key) && entry.token == token {
                     entry.accept(update);
+                    if entry.phase == Phase::Live && entry.transcript.as_ref().is_some_and(|t| catalog.stop_requests.get(&key).is_some_and(|state| state.completed(t.status, t.turn))) {
+                        catalog.stop_requests.remove(&key);
+                    }
                 }
             }));
         }
         task.await;
     }).detach();
+}
+
+// Discovery drives bounded read-only retries after a failure. Password
+// sources always require an explicit retry to avoid account lockouts.
+pub(super) fn recover_source(id: &str, cx: &mut App) {
+    let catalog = cx.global::<ExternalDiscovery>();
+    let candidates: Vec<_> = catalog.chats.iter().filter_map(|(key, entry)| {
+        if key.source != id || entry.retries >= 2 || !matches!(entry.phase, Phase::Failed(_)) {
+            return None;
+        }
+        let source = catalog.target(key)?;
+        (!source.password_mode() && source.automatic).then(|| (key.clone(), entry.retries + 1))
+    }).collect();
+    for (key, retries) in candidates { open_attempt(key, retries, cx); }
+}
+
+impl Entry {
+    pub(super) fn unavailable(&mut self, message: &str) {
+        self.stop.close();
+        self.phase = Phase::Failed(message.into());
+    }
 }
 
 pub(super) fn close(key: &Key, cx: &mut App) {
