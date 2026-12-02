@@ -10,7 +10,7 @@ use gpui_kit::*;
 
 use super::{ExternalDiscovery, WorkspaceKey, attachment::Key, chat_stream, prompt, transcript_view};
 use crate::shared::ui;
-use crate::features::session::{ChatFoldAction, RemoteChatList, chat_is_narrow, input_style, shared_composer_bar, shared_composer_card, shared_composer_pill, shared_composer_prompt, shared_composer_shell, shared_composer_soft, shared_style_action};
+use crate::features::session::{ChatFoldAction, RemoteChatList, chat_is_narrow, input_style, shared_composer_bar, shared_composer_card, shared_composer_pill, shared_composer_prompt, shared_composer_shell, shared_composer_soft, shared_prompt_strip, shared_style_action};
 use gentle_core::input_style::InputStyle;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -467,15 +467,19 @@ impl Render for ExternalAgentView {
         let narrow = chat_is_narrow(self.pane_width.get(), window.rem_size());
         let width = self.pane_width.clone();
         let view = cx.entity_id();
+        let mut prompt_strip = None;
         let composer = match style {
             InputStyle::Card => shared_composer_card(
                 shared_composer_shell(self.composer_focused, px(0.)), None,
                 text, controls().child(action), narrow,
             ),
             InputStyle::Bar => shared_composer_bar(None, text, controls().child(action)),
-            InputStyle::Prompt => v_flex().gap_1()
-                .child(shared_composer_prompt(None, text, self.composer_focused))
-                .child(controls().font_family(ui::mono()).bg(ui::well()).px_2().child(action)),
+            InputStyle::Prompt => {
+                if self.sending_enabled {
+                    prompt_strip = Some(shared_prompt_strip(controls(), None, None, None, action));
+                }
+                shared_composer_prompt(None, text, self.composer_focused)
+            },
             InputStyle::Pill => shared_composer_pill(None, text, None, action, controls(), self.composer_focused),
             InputStyle::Soft => shared_composer_soft(None, text, controls().child(action), self.composer_focused),
         };
@@ -526,6 +530,7 @@ impl Render for ExternalAgentView {
                 .when(uncertain, |d| d.child(Button::new("external-acknowledge").small().ghost()
                     .label("I checked the original conversation")
                     .on_click(cx.listener(|this, _, _, cx| this.acknowledge(cx))))))
+            .children(prompt_strip)
     }
 }
 
