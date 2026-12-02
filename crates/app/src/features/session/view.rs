@@ -1246,13 +1246,11 @@ impl SessionView {
                         Block::Text(text) => {
                             if let Some((state, ..)) = self.markdown.get(&(ix, block_ix)) {
                                 column = column.child(
-                                    div()
+                                    shared_answer_body()
                                         .opacity(text_alpha)
                                         .when(std::mem::take(&mut after_thought), |d| {
                                             d.pt(rems(8. / 16.))
                                         })
-                                        .text_size(rems(14. / 16.))
-                                        .text_color(ui::fg())
                                         .child(self.markdown_view(
                                             state,
                                             text,
@@ -3227,6 +3225,19 @@ fn message_body(text: &str) -> &str {
 /// shows load only from `data:` URLs (decoded into `embedded`) and local
 /// files: one linked on the network shows nothing, so a message fetches
 /// nothing.
+fn shared_user_bubble_body() -> Div {
+    v_flex()
+        .min_w_0()
+        .max_w(rems(560. / 16.))
+        .gap_2()
+        .px_4()
+        .py_2p5()
+        .rounded_2xl()
+        .bg(ui::raised())
+        .text_size(rems(14. / 16.))
+        .text_color(ui::fg())
+}
+
 fn user_bubble(
     ix: usize,
     shown: &BubbleText,
@@ -3246,16 +3257,7 @@ fn user_bubble(
     // min_w_0 on both levels: without it the bubble's minimum width is its
     // unwrapped text, so in a narrow pane it overflows (clipped on the left).
     h_flex().w_full().min_w_0().justify_end().child(
-        v_flex()
-            .min_w_0()
-            .max_w(rems(560. / 16.))
-            .gap_2()
-            .px_4()
-            .py_2p5()
-            .rounded_2xl()
-            .bg(ui::raised())
-            .text_size(rems(14. / 16.))
-            .text_color(ui::fg())
+        shared_user_bubble_body()
             .when_some(skill.map(|(_, row)| row), |this, row| {
                 this.child(
                     // The row's own padding, undone so its label lines up
@@ -3503,6 +3505,10 @@ fn folder_missing_action(id: &'static str, style: impl FnOnce(Button) -> Button)
         .child(style(Button::new(id).small()).min_w_0().flex_shrink(1.))
 }
 
+fn shared_answer_body() -> Div {
+    div().text_size(rems(14. / 16.)).text_color(ui::fg())
+}
+
 fn notice_card(level: NoticeLevel, text: &str) -> Div {
     let (icon, color) = match level {
         NoticeLevel::Info => (IconName::Info, ui::muted()),
@@ -3666,6 +3672,102 @@ fn code_block_header(block: &gpui_kit::base::text::CodeBlock, cx: &App) -> Div {
                     }),
             ),
         )
+}
+
+/// Presentation-only native components for a remote transcript. Never
+/// instantiate SessionView or resolve local paths from remote content.
+fn remote_markdown(key: SharedString, text: String) -> impl IntoElement {
+    TextView::markdown(key, text)
+        .selectable(true)
+        .style(ui::prose_style())
+        .list_style(ui::prose_list_style())
+        .image_source(|_| no_image())
+        .code_block_actions(|block, _, cx| code_block_header(block, cx))
+}
+
+fn remote_copy(key: SharedString, text: String, user: bool) -> Div {
+    h_flex()
+        .w_full()
+        .when(user, |d| d.justify_end())
+        .h(rems(20. / 16.))
+        .invisible()
+        .group_hover(if user { "user" } else { "assistant" }, |s| s.visible())
+        .child(Button::new(key).ghost().xsmall().text_color(ui::faint())
+            .icon(Icon::new(IconName::Copy))
+            .tooltip(if user { "Copy message" } else { "Copy answer" })
+            .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))))
+}
+
+/// Native visual primitives over a shared transcript Item. Remote tools are
+/// display-only: no local file, subagent, GenUI, or command actions.
+pub(crate) fn render_remote_chat_item(key: SharedString, item: &Item) -> Div {
+    let subkey = |suffix: &str| SharedString::from(format!("{key}-{suffix}"));
+    match item {
+        Item::User { text, .. } => {
+            let shown = gentle_core::markdown::sent_message(text);
+            v_flex().w_full().group("user")
+                .child(h_flex().w_full().min_w_0().justify_end().child(
+                    shared_user_bubble_body().child(remote_markdown(subkey("body"), shown))))
+                .child(remote_copy(subkey("copy"), text.clone(), true))
+        }
+        Item::Assistant { blocks, streaming, error } => {
+            let mut column = v_flex().w_full().gap_3().group("assistant");
+            let mut answers = Vec::new();
+            let mut after_thought = false;
+            for (index, block) in blocks.iter().enumerate() {
+                match block {
+                    Block::Text(text) if !*streaming => {
+                        column = column.child(shared_answer_body()
+                            .when(std::mem::take(&mut after_thought), |d| d.pt(rems(8. / 16.)))
+                            .child(remote_markdown(subkey(&format!("text-{index}")), text.clone())));
+                        answers.push(text.as_str());
+                    }
+                    Block::Thinking(text) if !text.trim().is_empty() => {
+                        after_thought = true;
+                        column = column.child(v_flex().gap_1p5()
+                            .child(h_flex().gap_1p5().text_size(rems(13. / 16.)).italic().text_color(ui::muted())
+                                .child(div().text_color(ui::faint()).child("✳"))
+                                .child(if *streaming { "Thinking…" } else { "Thought" }))
+                            .child(thought_text(text.trim().to_owned().into())));
+                    }
+                    _ => {}
+                }
+            }
+            if *streaming {
+                column = column.child(h_flex().gap_2().items_center()
+                    .child(div().text_color(ui::petal()).child("✿"))
+                    .child(div().text_size(rems(13. / 16.)).italic().text_color(ui::muted()).child("Working…")));
+            }
+            if let Some(error) = error { column = column.child(notice_card(NoticeLevel::Error, error)); }
+            if !answers.is_empty() {
+                column = column.child(remote_copy(subkey("copy"), answers.join("\n\n"), false));
+            }
+            column
+        }
+        Item::Tool { status, output, duration_ms, .. } => {
+            let Some(spec) = card_spec(item) else { return div(); };
+            let (input, _) = card_texts(item);
+            ui::card().w_full().overflow_hidden()
+                .child(h_flex().gap_2().px_3().py_2().items_center()
+                    .child(Icon::new(spec.icon).small().text_color(ui::muted()))
+                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(spec.title))
+                    .child(div().flex_1().min_w_0().truncate().text_xs().text_color(ui::muted()).child(spec.subject)))
+                .when_some(input, |d, (text, _)| d.child(div().px_3().pb_2().font_family(ui::mono())
+                    .text_xs().whitespace_normal().child(text.to_owned())))
+                .when(!output.is_empty(), |d| d.child(div().px_3().pb_2().font_family(ui::mono())
+                    .text_xs().whitespace_normal().child(output.clone())))
+                .child(status_footer(*status, duration_ms.map(Duration::from_millis)))
+        }
+        Item::Notice { level, text } => notice_card(*level, text),
+        _ => notice_card(NoticeLevel::Info, "Unsupported remote item"),
+    }
+}
+
+/// Shared width and centering; external history retains its bounded pages
+/// until the native virtual list is extracted.
+pub(crate) fn remote_chat_row(content: Div) -> Div {
+    h_flex().w_full().justify_center().child(
+        v_flex().w_full().min_w_0().max_w(rems(760. / 16.)).px_6().py_2().child(content))
 }
 
 /// The petal-and-shimmer "agent is on it" row, its clock counting up once
