@@ -1209,6 +1209,7 @@ pub(super) mod tests {
                         overlay: None,
                         web_shown: Default::default(),
                         sidebar: None,
+                        sidebar_remote_changes: None,
                         sidebar_memory_active: false,
                         sidebar_memory: None,
                         sidebar_agents_active: false,
