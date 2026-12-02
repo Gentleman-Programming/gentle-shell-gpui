@@ -14,6 +14,12 @@ pub struct RemoteGitTarget {
     password: Option<Arc<Secret>>,
 }
 
+impl PartialEq for RemoteGitTarget {
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source && self.host == other.host && self.cwd == other.cwd
+    }
+}
+
 impl RemoteGitTarget {
     pub fn source(&self) -> &str {
         &self.source
