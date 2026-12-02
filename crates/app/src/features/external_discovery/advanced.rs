@@ -9,7 +9,7 @@ use super::{Source, prompt};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Action {
-    State, SetModel, SetEffort, Files, ReadFile, WriteFile, GitStatus, GitLog, GitDiff, GitStage, GitUnstage, Rename, Compact, Launch, DialogAnswer,
+    State, SetModel, SetEffort, Files, ReadFile, WriteFile, GitStatus, GitLog, GitDiff, GitBranches, GitStage, GitUnstage, Rename, Compact, Launch, DialogAnswer,
 }
 impl Action {
     pub(super) fn mutates(self) -> bool {
@@ -82,7 +82,7 @@ impl State {
             Action::Launch => self.capabilities.launch,
             Action::DialogAnswer => self.dialog.is_some(),
             Action::Files | Action::ReadFile | Action::WriteFile => self.capabilities.files,
-            Action::GitStatus | Action::GitLog | Action::GitDiff | Action::GitStage | Action::GitUnstage => self.capabilities.git,
+            Action::GitStatus | Action::GitLog | Action::GitDiff | Action::GitBranches | Action::GitStage | Action::GitUnstage => self.capabilities.git,
         }
     }
 }
@@ -177,6 +177,7 @@ pub(super) fn slash(text: &str) -> Option<Result<(Action, Option<String>), &'sta
         "/git" | "/git-status" => empty(Action::GitStatus),
         "/git-history" => empty(Action::GitLog),
         "/git-diff" => empty(Action::GitDiff),
+        "/git-branches" => empty(Action::GitBranches),
         _ => Err("This slash command is not supported remotely. Use the original terminal."),
     })
 }
