@@ -1314,18 +1314,7 @@ impl SessionView {
     /// text while the agent writes; once the answer is done it draws back
     /// up and fades out, and finished answers have none.
     fn petal_line(&self, settle: Option<f32>, narrow: bool) -> Option<Div> {
-        let settle = settle.filter(|k| *k < 1.)?;
-        let k = ease_out_quint()(settle);
-        Some(
-            div()
-                .absolute()
-                .top(px(2.))
-                .h(relative(1. - k))
-                .left(rems((if narrow { -8. } else { -14. }) / 16.))
-                .w(px(2.))
-                .rounded_full()
-                .bg(ui::petal().opacity(0.75 * (1. - k))),
-        )
+        shared_petal_line(settle, narrow)
     }
 
     /// Answer `ix` just finished: fade its petal line (frames are asked
@@ -3171,6 +3160,21 @@ fn shared_assistant_blocks<C>(
     (column, thinking_live)
 }
 
+fn shared_petal_line(settle: Option<f32>, narrow: bool) -> Option<Div> {
+        let settle = settle.filter(|k| *k < 1.)?;
+        let k = ease_out_quint()(settle);
+        Some(
+            div()
+                .absolute()
+                .top(px(2.))
+                .h(relative(1. - k))
+                .left(rems((if narrow { -8. } else { -14. }) / 16.))
+                .w(px(2.))
+                .rounded_full()
+                .bg(ui::petal().opacity(0.75 * (1. - k))),
+        )
+}
+
 fn shared_answer_body() -> Div {
     div().text_size(rems(14. / 16.)).text_color(ui::fg())
 }
@@ -3772,6 +3776,8 @@ pub(crate) fn render_remote_chat_item(
     key: SharedString, item: &Item, toggled: &HashSet<String>,
     on_toggle: &ChatFoldAction,
     cx: &App,
+    slots: &LiveSlots,
+    narrow: bool,
 ) -> Div {
     let subkey = |suffix: &str| SharedString::from(format!("{key}-{suffix}"));
     match item {
@@ -3817,15 +3823,15 @@ pub(crate) fn render_remote_chat_item(
                 }).collect()
             };
             if *streaming && !thinking_live {
-                column = column.child(h_flex().gap_2().items_center()
-                    .child(div().text_color(ui::petal()).child("✿"))
-                    .child(div().text_size(rems(13. / 16.)).italic().text_color(ui::muted()).child("Working…")));
+                column = column.child(working_indicator(slots, subkey("working"), "Working…", None));
             }
             if let Some(error) = error { column = column.child(notice_card(NoticeLevel::Error, error)); }
             if !answers.is_empty() {
                 column = column.child(remote_copy(subkey("copy"), answers.join("\n\n"), false));
             }
-            column
+            if let Some(line) = shared_petal_line(streaming.then_some(0.), narrow) {
+                div().relative().w_full().child(line).child(column)
+            } else { column }
         }
         Item::Tool { status, output, duration_ms, .. } => {
             let Some(spec) = card_spec(item) else { return div(); };
