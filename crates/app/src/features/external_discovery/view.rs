@@ -516,6 +516,14 @@ impl ExternalSessionsView {
         cx.spawn(async move |_, cx| {
             let requested = source.clone();
             let (result, checked) = cx.background_executor().spawn(async move {
+                // Re-inspect on the target before modifying a checkout; the
+                // status displayed during review may have become stale.
+                if let Some(candidate) = inspection.as_ref() {
+                    let before = super::diagnostics::inspect(candidate).await;
+                    if let Some(error) = before.install_conflict(&source) {
+                        return (Err(error.to_owned()), Some(before));
+                    }
+                }
                 let result = super::installer::install(remote, password, source).await;
                 let checked = if result.is_ok() {
                     match inspection {
