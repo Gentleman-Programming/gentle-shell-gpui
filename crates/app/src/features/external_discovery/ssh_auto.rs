@@ -262,9 +262,91 @@ pub(super) async fn command(
     ssh(host, &invocation(&locator, operation, id)?, password)
 }
 
+/// Git paths belong to the SSH host, not to the desktop's filesystem.
+fn git_script(cwd: &str, args: &[&str]) -> Result<String, String> {
+    if !cwd.starts_with('/') || cwd.chars().any(char::is_control) {
+        return Err("Remote Git currently requires an absolute Unix repository path".into());
+    }
+    if args.is_empty() || args.iter().any(|arg| arg.contains('\0')) {
+        return Err("Invalid Git arguments".into());
+    }
+    let mut script = format!(
+        "exec env GIT_TERMINAL_PROMPT=0 git --no-pager -C {}",
+        quote(cwd)
+    );
+    for arg in args {
+        script.push(' ');
+        script.push_str(&quote(arg));
+    }
+    Ok(script)
+}
+
+/// Execute Git against an explicit SSH target. Never fall back to desktop Git.
+/// Bound both output streams; dropping the child on a timeout closes the SSH
+/// transport. A timed-out write is never retried automatically.
+pub(super) async fn git_output(
+    host: &str,
+    cwd: &str,
+    args: &[&str],
+    password: Option<&Arc<Secret>>,
+) -> Result<String, String> {
+    const GIT_LIMIT: u64 = 16 * 1024 * 1024;
+    let script = git_script(cwd, args)?;
+    let mut command = ssh(host, &script, password)?;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    future::race(
+        async {
+            let mut child = command.spawn().map_err(|e| format!("Could not start OpenSSH: {e}"))?;
+            let mut stdout = child.stdout.take().ok_or("Missing SSH stdout")?.take(GIT_LIMIT + 1);
+            let mut stderr = child.stderr.take().ok_or("Missing SSH stderr")?.take(GIT_LIMIT + 1);
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let (read_out, read_err) = future::zip(
+                stdout.read_to_end(&mut out),
+                stderr.read_to_end(&mut err),
+            ).await;
+            read_out.map_err(|e| e.to_string())?;
+            read_err.map_err(|e| e.to_string())?;
+            if out.len() as u64 > GIT_LIMIT || err.len() as u64 > GIT_LIMIT {
+                return Err("Remote Git output exceeds size limit".into());
+            }
+            let status = child.status().await.map_err(|e| e.to_string())?;
+            if status.success() {
+                return Ok(String::from_utf8_lossy(&out).into_owned());
+            }
+            let detail = String::from_utf8_lossy(if err.is_empty() { &out } else { &err });
+            let detail = detail.trim();
+            if detail.is_empty() {
+                Err(format!("Remote Git or SSH exited with {status}"))
+            } else {
+                Err(detail.to_owned())
+            }
+        },
+        async {
+            Timer::after(Duration::from_secs(90)).await;
+            Err("Remote Git timed out. Refresh before retrying; the command may have completed on the remote machine.".into())
+        },
+    ).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_arguments_are_quoted_and_never_use_a_desktop_path() {
+        let script = git_script("/home/user's repo", &["commit", "-m", "a; $(echo unsafe)\nbody"]).unwrap();
+        assert_eq!(
+            script,
+            "exec env GIT_TERMINAL_PROMPT=0 git --no-pager -C '/home/user'\\''s repo' 'commit' '-m' 'a; $(echo unsafe)\nbody'"
+        );
+        assert!(git_script("relative/repo", &["status"]).is_err());
+        assert!(git_script("C:\\repo", &["status"]).is_err());
+        assert!(git_script("/repo", &["status\0invalid"]).is_err());
+    }
 
     #[test]
     fn alias_and_user_host_are_valid_but_options_and_shell_syntax_are_not() {
