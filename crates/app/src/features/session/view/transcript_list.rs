@@ -364,6 +364,7 @@ impl TranscriptList {
         self.stale = true;
         self.weights.truncate(from);
         self.prepared.clear();
+        self.groups.retain(|&ix, _| ix < from);
         let kept = self.marks.partition_point(|(ix, _)| *ix < from);
         self.marks.truncate(kept);
         for (ix, (weight, text)) in (from..).zip(rows) {
