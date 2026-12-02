@@ -9,11 +9,11 @@ use super::{Source, prompt};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Action {
-    State, SetModel, SetEffort, Files, ReadFile, GitStatus, GitLog, GitDiff, Rename, Compact, Launch,
+    State, SetModel, SetEffort, Files, ReadFile, WriteFile, GitStatus, GitLog, GitDiff, GitStage, GitUnstage, Rename, Compact, Launch,
 }
 impl Action {
     pub(super) fn mutates(self) -> bool {
-        matches!(self, Self::SetModel | Self::SetEffort | Self::Rename | Self::Compact | Self::Launch)
+        matches!(self, Self::SetModel | Self::SetEffort | Self::Rename | Self::Compact | Self::Launch | Self::WriteFile | Self::GitStage | Self::GitUnstage)
     }
 }
 
@@ -63,8 +63,8 @@ impl State {
             Action::Rename => self.capabilities.rename,
             Action::Compact => self.capabilities.compact,
             Action::Launch => self.capabilities.launch,
-            Action::Files | Action::ReadFile => self.capabilities.files,
-            Action::GitStatus | Action::GitLog | Action::GitDiff => self.capabilities.git,
+            Action::Files | Action::ReadFile | Action::WriteFile => self.capabilities.files,
+            Action::GitStatus | Action::GitLog | Action::GitDiff | Action::GitStage | Action::GitUnstage => self.capabilities.git,
         }
     }
 }
@@ -75,6 +75,8 @@ pub(super) struct FileEntry { pub name: String, pub directory: bool }
 pub(super) struct Directory { pub path: String, pub entries: Vec<FileEntry>, pub truncated: bool }
 #[derive(Debug, Deserialize)]
 pub(super) struct TextResult { pub text: String }
+#[derive(Debug, Deserialize)]
+pub(super) struct FileText { pub path: String, pub text: String, pub truncated: bool, pub revision: Option<String> }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -106,7 +108,8 @@ fn decode(bytes: &[u8], instance: &str, id: &str, action: Action) -> Result<Valu
 
 pub(super) async fn request(source: Source, instance: String, action: Action, value: Option<String>) -> Result<Value, String> {
     if !source.automatic { return Err("Unsupported source".into()); }
-    if value.as_ref().is_some_and(|v| v.len() > 2048 || v.contains('\0')) { return Err("Invalid request value".into()); }
+    let limit = if action == Action::WriteFile { 32000 } else { 2048 };
+    if value.as_ref().is_some_and(|v| v.len() > limit || v.contains('\0')) { return Err("Invalid request value".into()); }
     let id = prompt::request_id()?;
     let data = serde_json::to_vec(&serde_json::json!({"version":1,"type":"advanced","id":id,"action":action,"value":value}))
         .map_err(|_| "Could not encode advanced request")?;
@@ -115,6 +118,7 @@ pub(super) async fn request(source: Source, instance: String, action: Action, va
         serde_json::to_vec(&serde_json::json!({"version":1,"type":"advanced","id":id,"action":action}))
             .map_err(|_| "Could not encode advanced request")?
     } else { data };
+    if data.len() > 64000 { return Err("Advanced request exceeds frame limit".into()); }
     future::race(
         async {
             let mut command = source.command("advanced", "remote-advanced", Some(&instance)).await?;
