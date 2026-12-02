@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use smol::{future, io::AsyncReadExt as _, process::Command, Timer};
 
 pub(crate) mod askpass;
+mod agent_tab;
 mod attachment;
 mod chat_stream;
 mod config;
@@ -23,7 +24,8 @@ mod installer;
 mod view;
 mod workspaces;
 use config::Config;
-pub use view::{Close, ExternalSessionsView};
+pub use agent_tab::{ExternalAgentRequest, ExternalAgentView};
+pub use view::{ExternalEvent, ExternalSessionsView};
 pub use workspaces::{WorkspaceKey, WorkspaceSummary, open_workspace_session};
 
 const INTERVAL: Duration = Duration::from_secs(10);
