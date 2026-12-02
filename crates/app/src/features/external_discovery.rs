@@ -29,6 +29,7 @@ mod view;
 mod workspaces;
 use config::Config;
 pub use agent_tab::{ExternalAgentDescriptor, ExternalAgentRequest, ExternalAgentView};
+pub(crate) use agent_tab::OpenRemoteProject;
 pub use view::{ExternalSessionsView, OpenAgent};
 pub use workspaces::WorkspaceKey;
 
