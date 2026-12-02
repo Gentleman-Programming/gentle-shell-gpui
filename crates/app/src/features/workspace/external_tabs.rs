@@ -120,7 +120,9 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use gpui_kit::TestAppContext;
+
+    use super::{ExternalAgentDescriptor, ExternalAgentRequest, ExternalDiscovery, PaneKind, Space, WorkspaceKey};
     use crate::features::workspace::tab_panel::tests::with_workspace;
 
     fn descriptor(source: &str, cwd: &str, instance: &str) -> ExternalAgentDescriptor {
