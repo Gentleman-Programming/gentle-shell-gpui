@@ -911,6 +911,15 @@ impl Workspace {
                         })),
                 )
                 .into_any_element(),
+            None if self.external_space().is_some() => v_flex()
+                .size_full().items_center().justify_center().gap_3()
+                .text_sm().text_color(ui::muted())
+                .child("No external agent viewers open")
+                .child(Button::new("empty-open-machines").primary().small().label("Machines")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_machines_settings(window, cx);
+                    })))
+                .into_any_element(),
             None => v_flex()
                 .size_full()
                 .items_center()

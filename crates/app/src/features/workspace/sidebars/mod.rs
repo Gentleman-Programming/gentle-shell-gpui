@@ -138,6 +138,7 @@ pub(super) fn saved_title(pane: &SavedPane) -> SharedString {
     }
     let kind = match pane.kind {
         PaneKind::Agent => "Agent",
+        PaneKind::ExternalAgent => "External agent",
         PaneKind::Terminal => "Terminal",
         PaneKind::File => "File",
         PaneKind::History => "Git",

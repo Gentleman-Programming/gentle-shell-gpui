@@ -190,8 +190,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.reveal_right_tool(LayoutTool::Files, window, cx);
-        cx.emit(WorkspaceEvent::FocusSidebar(SidebarFocus::Files));
+        if self.external_space().is_none() {
+            self.reveal_right_tool(LayoutTool::Files, window, cx);
+            cx.emit(WorkspaceEvent::FocusSidebar(SidebarFocus::Files));
+        }
     }
 
     pub(super) fn on_focus_changes(
@@ -200,8 +202,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.reveal_right_tool(LayoutTool::Git, window, cx);
-        cx.emit(WorkspaceEvent::FocusSidebar(SidebarFocus::Changes));
+        if self.external_space().is_none() {
+            self.reveal_right_tool(LayoutTool::Git, window, cx);
+            cx.emit(WorkspaceEvent::FocusSidebar(SidebarFocus::Changes));
+        }
     }
 
     pub(super) fn on_next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
