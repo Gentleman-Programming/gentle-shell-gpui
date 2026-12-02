@@ -29,7 +29,7 @@ impl Workspace {
     }
 
     pub(super) fn right_sidebar_view(&self) -> Option<AnyView> {
-        if self.external_space().is_some() { return None; }
+        self.project_tools_root()?;
         if self.sidebar_history_active {
             self.sidebar_history
                 .as_ref()
@@ -185,7 +185,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.external_space().is_some() { return; }
+        if self.project_tools_root().is_none() { return; }
         self.ensure_sidebar_history(cwd, window, cx);
         self.files_sidebar_motion.requested_at = Some(std::time::Instant::now());
         self.sidebar_history_active = true;
@@ -251,8 +251,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.external_space().is_some() {
-            window.push_notification(Notification::info("Local project tools are not available in an external workspace."), cx);
+        if self.external_space().is_some()
+            && (self.project_tools_root().is_none()
+                || !matches!(tool, LayoutTool::Files | LayoutTool::Git | LayoutTool::History))
+        {
+            window.push_notification(Notification::info("This project tool is not available for the selected external machine."), cx);
             return;
         }
         // History is a section of Git in Expanded, including when the dock
@@ -270,7 +273,7 @@ impl Workspace {
         }
         self.files_sidebar_motion.requested_at = Some(std::time::Instant::now());
         if tool == LayoutTool::History {
-            let cwd = self.root();
+            let Some(cwd) = self.project_tools_root() else { return; };
             self.show_sidebar_history(cwd, window, cx);
             return;
         }
