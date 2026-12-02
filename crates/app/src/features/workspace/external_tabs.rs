@@ -62,7 +62,7 @@ impl Workspace {
                 self.spaces[index].external = Some(request.workspace.clone());
                 index
             });
-        let view = cx.new(|cx| ExternalAgentView::new(descriptor, cx));
+        let view = cx.new(|cx| ExternalAgentView::new(descriptor, window, cx));
         let focus = view.read(cx).focus_handle();
         let title = view.read(cx).title();
         let pane_id = self.alloc_id();
