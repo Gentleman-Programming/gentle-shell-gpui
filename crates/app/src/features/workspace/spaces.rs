@@ -134,6 +134,7 @@ impl Workspace {
             self.focus_active(window, cx);
         }
         self.spaces[index].last_active = workspaces::now();
+        if changed { cx.emit(WorkspaceEvent::FilesVisibilityChanged(self.files_sidebar_visible())); }
         if self.spaces[index].external.is_none() {
             self.remember_folder(self.spaces[index].root.clone());
             if changed {
