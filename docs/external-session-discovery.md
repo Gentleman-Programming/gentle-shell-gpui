@@ -315,10 +315,22 @@ command or inline access token is rejected. Review the target and source,
 authorize the operation, and click Install / update bridge. Only the chosen
 machine is affected. Installation is never a side effect of discovery/import.
 
-The installer calls Gentle Shell's own per-user package installer
+On Linux/macOS the installer calls Gentle Shell's per-user package installer
 (`gentle-shell install <source>`), with Git terminal prompting disabled and
-npm dev dependencies included for the bridge build. Local and remote targets
-require Gentle Shell, Git and a working Node/npm environment on PATH.
+npm dev dependencies included for the bridge build. On Windows (local or SSH),
+Desktop instead fetches the exact approved Git commit into a staging directory
+under the agent home and deploys its dependency-free Pi package manifest to
+`agent/extensions/gentle-session-bridge`. It does not run npm, package lifecycle
+scripts or `gentle-shell install`. It verifies the commit and required entry
+points, rejects runtime dependencies and conflicting existing registrations,
+and keeps the prior Desktop-managed checkout outside the auto-discovery folder
+as a backup on update. If publishing fails, it attempts to restore that checkout.
+Windows support is limited to the default Separate launcher and the standard
+per-user npm launcher with the default agent directory; unknown layouts are
+rejected without falling back to npm. A damaged Separate runtime must first be
+repaired using Gentle AI. Existing manual/package-manager registrations are not
+silently removed. All targets require Gentle Shell and Git; the Unix installer
+also requires a working npm environment.
 A private source additionally requires Git access on the target account.
 The desktop does not transfer GitHub credentials, publish a package, run sudo,
 or update all extensions. It requests a new pinned source for updates instead
@@ -327,6 +339,11 @@ behavior and the installation from a private repository must be tested on
 the target; installer exit success is not proof that an extension is loaded.
 A new UI-enabled agent (or an appropriate reload) must register the new
 installation. Existing running agents are not terminated or restarted by GPUI.
+For Windows regression testing, compare the protected `prefix` files before and
+after both install and update; confirm `gentle-shell --version` still works,
+restart an agent and verify discovery. Also test a failed fetch, a damaged
+runtime, a conflicting registration and both local and Windows SSH installation.
+These live Windows tests are required before marking the fix validated.
 Do not load the same extension both manually and as an installed package in
 the test session. After an explicit install, use Save and apply to retry if
 a password-authenticated discovery poll paused.
