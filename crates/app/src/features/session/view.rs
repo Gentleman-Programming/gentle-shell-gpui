@@ -2089,8 +2089,7 @@ impl SessionView {
         let Some(row) = self.list.row(ix) else {
             return div().into_any_element();
         };
-        let narrow =
-            self.pane_width.get() < f32::from(rems(NARROW / 16.).to_pixels(window.rem_size()));
+        let narrow = chat_is_narrow(self.pane_width.get(), window.rem_size());
         let hero = self.hero_shown();
         // `render_backend_state` shows something unless the backend is ready.
         let header = hero || !self.backend.is_ready();
@@ -2240,7 +2239,7 @@ impl Render for SessionView {
         let scroll = self.scroll_estimate();
         let width = self.pane_width.clone();
         let view = cx.entity_id();
-        let narrow = self.pane_width.get() < f32::from(rems(NARROW / 16.).to_pixels(rem_size));
+        let narrow = chat_is_narrow(self.pane_width.get(), rem_size);
         // An expanded generative UI surface takes the conversation's place;
         // the composer stays, to talk about it. A web view there hides while
         // the `/` menu, which opens over it, is up, or the tab isn't shown.
@@ -3808,9 +3807,7 @@ impl RemoteChatList {
     pub(crate) fn state(&self) -> ListState { self.0.state() }
     pub(crate) fn scroll_to_end(&self) { self.0.scroll_to_end(); }
     pub(crate) fn remeasure(&mut self, index: usize) { self.0.remeasure_items(index..index + 1); }
-    pub(crate) fn narrow(&self, rem_size: Pixels) -> bool {
-        self.0.state().viewport_bounds().size.width < rems(NARROW / 16.).to_pixels(rem_size)
-    }
+
 }
 
 /// Same centering, text column width and padding as the local transcript.
@@ -3821,6 +3818,12 @@ fn shared_chat_row(content: impl IntoElement, narrow: bool, tight: bool, card_ga
             .when(!tight, |d| d.pt(rems(24. / 16.)))
             .when(card_gap, |d| d.pt(rems(8. / 16.)))
             .child(content))
+}
+
+/// Width is supplied by a pane measurement, never borrowed from ListState
+/// during a virtual row callback (GPUI is already laying out that state).
+pub(crate) fn chat_is_narrow(width: f32, rem_size: Pixels) -> bool {
+    width < f32::from(rems(NARROW / 16.).to_pixels(rem_size))
 }
 
 pub(crate) fn remote_chat_row(content: Div, narrow: bool) -> Div {
