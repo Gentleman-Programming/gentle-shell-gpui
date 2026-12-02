@@ -138,6 +138,7 @@ pub(super) fn saved_title(pane: &SavedPane) -> SharedString {
     }
     let kind = match pane.kind {
         PaneKind::Agent => "Agent",
+        PaneKind::ExternalAgent => "External agent",
         PaneKind::Terminal => "Terminal",
         PaneKind::File => "File",
         PaneKind::History => "Git",
@@ -241,12 +242,18 @@ impl Workspace {
                 let workspace = session_workspace.clone();
                 let instance = session.instance;
                 let available = session.available;
+                let automatic = catalog.supports_agent_tabs(&workspace.source);
                 let tone = if session.working { ui::accent() } else if available { ui::fg() } else { ui::muted() };
                 section = section.child(h_flex().id(("machine-session", ix * 8 + session_ix))
                     .pl_6().pr_2().py_1().gap_2().rounded_md().cursor_pointer()
                     .hover(|d| d.bg(ui::surface_hover()))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if available {
+                        if automatic && this.open_external_agent(
+                            crate::features::external_discovery::ExternalAgentRequest {
+                                workspace: workspace.clone(), instance: instance.clone(),
+                            }, window, cx,
+                        ) { return; }
+                        if available && !automatic {
                             crate::features::external_discovery::open_workspace_session(&workspace, &instance, cx);
                         }
                         this.open_external_workspace(Some(workspace.clone()), window, cx);

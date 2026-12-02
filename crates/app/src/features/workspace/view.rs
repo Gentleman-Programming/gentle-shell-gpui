@@ -268,7 +268,7 @@ impl Workspace {
                                     div().size(rems(7. / 16.)).rounded_full().bg(ui::accent()),
                                 )
                                 .into_any_element()
-                            } else if kind == PaneKind::Agent {
+                            } else if matches!(kind, PaneKind::Agent | PaneKind::ExternalAgent) {
                                 div()
                                     .text_size(rems(13. / 16.))
                                     .line_height(relative(1.))
@@ -918,6 +918,16 @@ impl Workspace {
                             this.on_open_explorer(&OpenExplorer, window, cx)
                         })),
                 )
+                .into_any_element(),
+            None if self.external_space().is_some() => v_flex()
+                .size_full().items_center().justify_center().gap_3()
+                .text_sm().text_color(ui::muted())
+                .child("No external agent viewers open")
+                .child(Button::new("empty-open-external").primary().small().label("External sessions")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let key = this.external_space().cloned();
+                        this.open_external_workspace(key, window, cx);
+                    })))
                 .into_any_element(),
             None => v_flex()
                 .size_full()

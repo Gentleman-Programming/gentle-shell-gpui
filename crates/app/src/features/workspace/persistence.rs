@@ -13,6 +13,7 @@ impl Workspace {
     /// The agent the screens act on: the focused pane's, else the first agent
     /// in the tab, else any in the workspace.
     pub(super) fn active_session(&self) -> Option<Entity<SessionView>> {
+        if self.external_space().is_some() { return None; }
         let session = |id: &PaneId| self.panes.get(id).and_then(|p| p.session.clone());
         let tab = self.tab()?;
         tab.focused()
@@ -31,6 +32,7 @@ impl Workspace {
     /// Build the current workspace's first unbuilt tab holding an agent when
     /// no built tab has one, so [`Self::active_session`] finds it.
     pub(super) fn ensure_agent_built(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.external_space().is_some() { return; }
         if self.active_session().is_some() {
             return;
         }
@@ -71,6 +73,7 @@ impl Workspace {
 
     pub(super) fn saved_pane(&self, id: PaneId, cx: &App) -> Option<SavedPane> {
         let pane = self.panes.get(&id)?;
+        if pane.item.kind == PaneKind::ExternalAgent { return None; }
         Some(SavedPane {
             kind: pane.item.kind,
             cwd: self.pane_cwd(pane, cx),
@@ -89,10 +92,11 @@ impl Workspace {
     }
 
     pub(super) fn snapshot(&self, cx: &App) -> SavedState {
-        let workspaces = self
-            .spaces
-            .iter()
-            .map(|space| {
+        let local: Vec<_> = self.spaces.iter().enumerate().filter(|(_, space)| space.external.is_none()).collect();
+        let current = local.iter().position(|(index, _)| *index == self.current)
+            .or_else(|| local.iter().enumerate().max_by_key(|(_, (_, space))| space.last_active).map(|(index, _)| index))
+            .unwrap_or(0);
+        let workspaces = local.into_iter().map(|(_, space)| {
                 let tabs = space
                     .tabs
                     .iter()
@@ -111,7 +115,7 @@ impl Workspace {
             .collect();
         SavedState {
             version: workspaces::VERSION,
-            current: self.current,
+            current,
             workspaces,
             sidebar: self.sidebar_visible,
             tab_layout: self.tab_layout,

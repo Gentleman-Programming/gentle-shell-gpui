@@ -50,7 +50,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let target = match folder {
-            Some(folder) => match self.spaces.iter().position(|s| s.root == folder) {
+            Some(folder) => match self.spaces.iter().position(|s| s.external.is_none() && s.root == folder) {
                 Some(index) => index,
                 None => self.push_space(None, folder),
             },
@@ -134,9 +134,11 @@ impl Workspace {
             self.focus_active(window, cx);
         }
         self.spaces[index].last_active = workspaces::now();
-        self.remember_folder(self.spaces[index].root.clone());
-        if changed {
-            cx.emit(WorkspaceEvent::RootChanged(self.spaces[index].root.clone()));
+        if self.spaces[index].external.is_none() {
+            self.remember_folder(self.spaces[index].root.clone());
+            if changed {
+                cx.emit(WorkspaceEvent::RootChanged(self.spaces[index].root.clone()));
+            }
         }
         self.schedule_save(cx);
         cx.notify();
@@ -203,6 +205,11 @@ impl Workspace {
             return;
         };
         space.sidebar_expanded = true;
+        if let Some(key) = space.external.clone() {
+            if index != self.current { self.switch_workspace(index, window, cx); }
+            self.open_external_workspace(Some(key), window, cx);
+            return;
+        }
         let root = space.root.clone();
         if index != self.current {
             self.switch_workspace(index, window, cx);
@@ -219,7 +226,7 @@ impl Workspace {
         let Some(space) = self.space_mut() else {
             return;
         };
-        if space.root == root || !root.is_dir() {
+        if space.external.is_some() || space.root == root || !root.is_dir() {
             return;
         }
         space.root = root.clone();
@@ -230,13 +237,19 @@ impl Workspace {
 
     /// The Files sidebar's search field: the palette's file finder.
     pub fn search_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_palette(Category::Files, window, cx);
+        if self.external_space().is_none() {
+            self.open_palette(Category::Files, window, cx);
+        }
     }
 
     /// The sidebar header: pick a folder, [`Self::set_root`] to it and move
     /// the focused agent there too, so the files shown are the ones it works
     /// on. An agent with a conversation asks first (it restarts fresh).
     pub fn choose_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.external_space().is_some() {
+            self.open_explorer(window, cx);
+            return;
+        }
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -351,10 +364,11 @@ impl Workspace {
         }
         let title = format!("Delete workspace \u{201c}{}\u{201d}?", space.name);
         let tabs = space.tabs.len();
-        let description = format!(
-            "Its {tabs} {} close and any running agent in them stops. Files and conversations stay on disk.",
-            if tabs == 1 { "tab" } else { "tabs" }
-        );
+        let description = if space.external.is_some() {
+            "Only the desktop viewers close. External agents keep running.".to_owned()
+        } else {
+            format!("Its {tabs} {} close and any running agent in them stops. Files and conversations stay on disk.", if tabs == 1 { "tab" } else { "tabs" })
+        };
         let this = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let this = this.clone();
@@ -387,12 +401,12 @@ impl Workspace {
             self.switch_workspace(next, window, cx);
         }
         let space = self.spaces.remove(index);
-        self.remember_folder(space.root.clone());
+        if space.external.is_none() { self.remember_folder(space.root.clone()); }
         self.forget_closed_in(index);
         for tab in space.tabs {
             for pane in tab.leaves() {
                 // Dropping a session drops its PiProcess, which shuts the backend down.
-                self.panes.remove(&pane);
+                self.release_pane(pane, cx);
             }
         }
         if self.current > index {

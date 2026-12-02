@@ -397,7 +397,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let folder = workspaces::root_key(folder);
-        match workspaces::find_root(self.spaces.iter().map(|s| &s.root), &folder) {
+        let existing = self.spaces.iter().enumerate().find_map(|(index, space)| {
+            (space.external.is_none() && workspaces::find_root(std::iter::once(&space.root), &folder).is_some()).then_some(index)
+        });
+        match existing {
             Some(index) => self.switch_workspace(index, window, cx),
             None => self.create_workspace(None, folder, window, cx),
         }
@@ -725,7 +728,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use crate::features::external_discovery::{Close, ExternalSessionsView};
+        use crate::features::external_discovery::{ExternalEvent, ExternalSessionsView};
         let view = cx.new(|cx| {
             let mut view = ExternalSessionsView::new(window, cx);
             if let Some(key) = key {
@@ -733,8 +736,9 @@ impl Workspace {
             }
             view
         });
-        let subscription = cx.subscribe_in(&view, window, |this, _, _: &Close, window, cx| {
-            this.close_overlay(window, cx);
+        let subscription = cx.subscribe_in(&view, window, |this, _, event: &ExternalEvent, window, cx| match event {
+            ExternalEvent::Close => this.close_overlay(window, cx),
+            ExternalEvent::OpenAgent(request) => { this.open_external_agent(request.clone(), window, cx); }
         });
         self.show_overlay(Overlay::ExternalSessions(view), subscription, window, cx);
     }

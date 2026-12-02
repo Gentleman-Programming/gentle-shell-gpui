@@ -354,6 +354,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PaneId> {
+        if self.external_space().is_some() { return None; }
         let root = self.root();
         self.new_factory_pane_at(kind, target, &root, window, cx)
     }
@@ -373,7 +374,7 @@ impl Workspace {
             PaneKind::History => factories.history,
             PaneKind::Canvas => factories.canvas,
             PaneKind::Tower => factories.tower,
-            PaneKind::Agent => None,
+            PaneKind::Agent | PaneKind::ExternalAgent => None,
         };
         let Some(factory) = factory else {
             window.push_notification(
@@ -518,7 +519,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PaneId> {
+        if self.external_space().is_some() {
+            window.push_notification(Notification::info("External workspaces show existing agents only. Choose a local workspace to create a local pane."), cx);
+            return None;
+        }
         match kind {
+            PaneKind::ExternalAgent => None,
             // Register the pane before starting its backend. Activation
             // starts shown agents after the new tab has been inserted.
             PaneKind::Agent => Some(self.new_agent_pane(target, prompt, resume, false, window, cx)),
@@ -569,6 +575,7 @@ impl Workspace {
             instead
         };
         let id = match saved.kind {
+            PaneKind::ExternalAgent => return None,
             PaneKind::Agent => {
                 let resume = saved.session.clone().filter(|p| p.exists());
                 // Started once its tab is shown (see `start_shown`).
@@ -1127,7 +1134,7 @@ impl Workspace {
         panes
             .into_iter()
             .filter_map(|id| self.panes.get(&id))
-            .filter(|p| p.running || p.needs_you)
+            .filter(|p| p.item.kind != PaneKind::ExternalAgent && (p.running || p.needs_you))
             .map(|p| p.title.clone())
             .collect()
     }
@@ -1219,7 +1226,7 @@ impl Workspace {
         let active = index == self.spaces[space].active;
         self.spaces[space].tabs[index].state.remove_pane(&pane);
         // Dropping a session drops its PiProcess, which shuts the backend down.
-        self.panes.remove(&pane);
+        self.release_pane(pane, cx);
         if active {
             self.focus_active(window, cx);
         }
@@ -1348,7 +1355,7 @@ impl Workspace {
         self.remember_close(space, index, &leaves, cx);
         let tab = self.spaces[space].tabs.remove(index);
         for pane in tab.leaves() {
-            self.panes.remove(&pane);
+            self.release_pane(pane, cx);
         }
         self.finish_tab_close(space, index, window, cx);
     }

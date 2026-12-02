@@ -143,7 +143,7 @@ impl Workspace {
                     Some(id) => self.panes.get(&id).map(|pane| pane.item.kind),
                     None => tab.state.saved_focused().map(|saved| saved.kind),
                 };
-                kind == Some(PaneKind::Agent)
+                matches!(kind, Some(PaneKind::Agent | PaneKind::ExternalAgent))
             })
             .collect()
     }

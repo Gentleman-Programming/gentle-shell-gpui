@@ -35,6 +35,7 @@ impl Workspace {
     }
 
     pub(super) fn right_sidebar_view(&self) -> Option<AnyView> {
+        if self.external_space().is_some() && !self.external_sidebar_active() { return None; }
         if self.external_sidebar_active() {
             self.sidebar_external
                 .as_ref()
@@ -60,12 +61,13 @@ impl Workspace {
         if self.sidebar_external.is_some() {
             return;
         }
-        use crate::features::external_discovery::{Close, ExternalSessionsView};
+        use crate::features::external_discovery::{ExternalEvent, ExternalSessionsView};
         let view = cx.new(|cx| ExternalSessionsView::new_docked(window, cx));
-        let subscription = cx.subscribe_in(&view, window, |this, _, _: &Close, _, cx| {
-            if this.external_sidebar_active() && this.sidebar_visible {
-                this.toggle_sidebar(cx);
+        let subscription = cx.subscribe_in(&view, window, |this, _, event: &ExternalEvent, window, cx| match event {
+            ExternalEvent::Close => {
+                if this.external_sidebar_active() && this.sidebar_visible { this.toggle_sidebar(cx); }
             }
+            ExternalEvent::OpenAgent(request) => { this.open_external_agent(request.clone(), window, cx); }
         });
         self.sidebar_external = Some((view, subscription));
     }

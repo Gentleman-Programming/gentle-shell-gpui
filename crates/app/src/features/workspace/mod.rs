@@ -51,6 +51,7 @@ use gentle_core::commands::Screen;
 mod actions;
 mod badge;
 mod closed;
+mod external_tabs;
 mod commands;
 pub(crate) mod last_tab;
 mod layout;
@@ -214,10 +215,14 @@ impl Pane {
     /// Re-read the title and activity; whether any changed.
     fn sync_chrome(&mut self, cx: &App) -> bool {
         let title = (self.item.title)(cx);
-        let (running, needs_you) = self.session.as_ref().map_or((false, false), |s| {
-            let s = s.read(cx);
-            (s.is_running(), s.needs_you())
-        });
+        let (running, needs_you) = if let Some(session) = &self.session {
+            let session = session.read(cx);
+            (session.is_running(), session.needs_you())
+        } else if let Ok(view) = self.item.view.clone().downcast::<crate::features::external_discovery::ExternalAgentView>() {
+            (view.read(cx).working(cx), false)
+        } else {
+            (false, false)
+        };
         let changed = title != self.title || running != self.running || needs_you != self.needs_you;
         self.title = title;
         self.running = running;
@@ -356,6 +361,8 @@ impl Tab {
 
 /// One named workspace.
 struct Space {
+    /// Ephemeral external grouping; its cwd is not a desktop path.
+    external: Option<crate::features::external_discovery::WorkspaceKey>,
     name: String,
     root: PathBuf,
     last_active: u64,
@@ -373,6 +380,7 @@ struct Space {
 impl Space {
     fn new(name: String, root: PathBuf) -> Self {
         Self {
+            external: None,
             name,
             root,
             last_active: workspaces::now(),
@@ -623,6 +631,7 @@ impl Workspace {
             .map(|w| {
                 restored.push((w.tabs, w.active_tab));
                 Space {
+                    external: None,
                     name: w.name,
                     root: w.root,
                     last_active: w.last_active,
@@ -692,7 +701,10 @@ impl Workspace {
         );
         lifecycle.push(leader::watch_leader_keys(cx.weak_entity(), cx));
         if cx.try_global::<crate::features::external_discovery::ExternalDiscovery>().is_some() {
-            lifecycle.push(cx.observe_global::<crate::features::external_discovery::ExternalDiscovery>(|_, cx| cx.notify()));
+            lifecycle.push(cx.observe_global::<crate::features::external_discovery::ExternalDiscovery>(|this, cx| {
+                this.refresh_titles(cx);
+                cx.notify();
+            }));
         }
         let mut this = Self {
             current: saved.current.min(spaces.len().saturating_sub(1)),

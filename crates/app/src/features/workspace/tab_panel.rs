@@ -554,7 +554,7 @@ impl Workspace {
             let tab = self.spaces[space].tabs.remove(idx);
             if tab.is_built() {
                 for pane in tab.leaves() {
-                    self.panes.remove(&pane);
+                    self.release_pane(pane, cx);
                 }
             }
         }
@@ -580,6 +580,7 @@ impl Workspace {
             // Kept, the shown workspace gets a fresh agent tab.
             self.after_last_tab(space, window, cx, |this, space, window, cx| {
                 if space == this.current
+                    && this.external_space().is_none()
                     && let Some(root) = this
                         .space()
                         .filter(|s| s.tabs.is_empty())
@@ -866,6 +867,7 @@ fn transfer_tab(spaces: &mut [Space], from: usize, to: usize, id: usize) -> Opti
     if from == to || from >= spaces.len() || to >= spaces.len() {
         return None;
     }
+    if spaces[from].external.is_some() || spaces[to].external.is_some() { return None; }
     let index = spaces[from].tabs.iter().position(|tab| tab.id == id)?;
     let tab = spaces[from].tabs.remove(index);
     after_removal(&mut spaces[from], index);

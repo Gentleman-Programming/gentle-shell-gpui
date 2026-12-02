@@ -56,6 +56,10 @@ impl Workspace {
         cx: &mut Context<Self>,
         keep: impl Fn(&mut Self, usize, &mut Window, &mut Context<Self>) + 'static,
     ) {
+        if self.spaces.get(space).is_some_and(|space| space.external.is_some()) {
+            if self.spaces.len() > 1 { self.close_emptied_workspace(space, window, cx); }
+            return;
+        }
         if self.spaces.len() < 2 {
             keep(self, space, window, cx);
             return;
