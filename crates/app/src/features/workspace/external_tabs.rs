@@ -241,6 +241,28 @@ mod tests {
     }
 
     #[gpui::test]
+    fn closing_external_chat_leaves_running_agent_discoverable(cx: &mut TestAppContext) {
+        let local = Space::new("Desktop".into(), std::env::temp_dir());
+        with_workspace(cx, vec![local], 0, |ws, window, cx| {
+            cx.set_global(ExternalDiscovery::default());
+            let agent = descriptor("remote", "/project", "one");
+            let request = agent.request.clone();
+            ws.reconcile_external_agents(vec![agent.clone()], window, cx);
+            assert!(ws.open_external_agent(request.clone(), window, cx));
+            let pane = ws.focused_pane().unwrap();
+            ws.close_tab_now(0, window, cx);
+            assert!(!ws.panes.contains_key(&pane));
+            assert_eq!(ws.current, 0);
+            ws.reconcile_external_agents(vec![agent], window, cx);
+            assert_eq!(ws.current, 0);
+            let rediscovered = ws.external_pane(&request, cx).unwrap();
+            let view = ws.panes[&rediscovered].item.view.clone().downcast::<super::ExternalAgentView>().unwrap();
+            assert!(!view.read(cx).was_selected());
+            assert!(ws.sessions().is_empty());
+        });
+    }
+
+    #[gpui::test]
     fn native_external_tabs_are_grouped_deduplicated_and_not_persisted(cx: &mut TestAppContext) {
         let local = Space::new("Desktop".into(), std::env::temp_dir());
         with_workspace(cx, vec![local], 0, |ws, window, cx| {
