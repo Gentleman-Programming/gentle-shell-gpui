@@ -41,14 +41,14 @@ impl BridgeStatus {
 
     /// Do not overwrite an unknown, dirty or manually loaded checkout.
     /// A different repository is a separate installation, not an update.
-    pub(super) fn install_conflict(&self, requested: &str) -> Option<&'static str> {
+    pub(super) fn install_conflict(&self, requested: &str) -> Option<String> {
         match self {
-            Self::Checking => Some("Wait for the bridge check to finish."),
-            Self::Unverified(_) => Some("Bridge inspection was inconclusive. Resolve the diagnostic or reconnect before installing."),
-            Self::Installed { managed: false, .. } => Some("The registered bridge is in a custom or legacy location. Migrate or remove that registration manually before installing another copy."),
-            Self::Installed { source: None, .. } => Some("The installed revision is unknown or modified. Verify or repair the checkout before updating."),
+            Self::Checking => Some("Wait for the bridge check to finish.".into()),
+            Self::Unverified(error) => Some(format!("Bridge inspection was inconclusive: {error}. Use Check bridge to retry before installing.")),
+            Self::Installed { managed: false, .. } => Some("The registered bridge is in a custom or legacy location. Migrate or remove that registration manually before installing another copy.".into()),
+            Self::Installed { source: None, .. } => Some("The installed revision is unknown or modified. Verify or repair the checkout before updating.".into()),
             Self::Installed { source: Some(source), .. } if !same_repository(source, requested) =>
-                Some("The installed bridge belongs to another repository. Choose a revision from the same repository or migrate it manually."),
+                Some("The installed bridge belongs to another repository. Choose a revision from the same repository or migrate it manually.".into()),
             _ => None,
         }
     }
@@ -110,8 +110,19 @@ pub(super) fn decode(code: Option<i32>, bytes: &[u8], windows: bool, registered:
         return if registered { BridgeStatus::Unverified("Registered package is missing".into()) }
             else { BridgeStatus::NotFound };
     }
-    if code != Some(0) || bytes.len() as u64 > LIMIT {
-        return BridgeStatus::Unverified("Package inspection failed or multiple installations were found".into());
+    if bytes.len() as u64 > LIMIT {
+        return BridgeStatus::Unverified("Package inspection output exceeded the size limit".into());
+    }
+    if code != Some(0) {
+        let reason = match code {
+            Some(44) => "Multiple supported bridge installations were found".into(),
+            Some(45) => "Bridge package root or manifest is a symbolic link or reparse point".into(),
+            Some(46) => "Bridge package manifest exceeded the size limit".into(),
+            Some(47) => "Bridge package manifest is invalid or belongs to another package".into(),
+            Some(code) => format!("Package inspection failed (exit code {code})"),
+            None => "Package inspection terminated without an exit code".into(),
+        };
+        return BridgeStatus::Unverified(reason);
     }
     let parsed = (|| -> Option<(String, String, String, bool, bool)> {
         if windows {
@@ -232,5 +243,10 @@ mod tests {
         assert_eq!(decode(Some(43), b"", false, false), BridgeStatus::NotFound);
         assert!(matches!(decode(Some(43), b"", false, true), BridgeStatus::Unverified(_)));
         assert!(matches!(decode(Some(44), b"", false, false), BridgeStatus::Unverified(_)));
+        for (code, expected) in [(44, "Multiple"), (45, "symbolic link"), (46, "size limit"), (47, "manifest is invalid"), (1, "exit code 1")] {
+            let status = decode(Some(code), b"", false, false);
+            assert!(status.install_conflict(installer::DEFAULT_SOURCE).unwrap().contains(expected));
+        }
+
     }
 }
