@@ -132,7 +132,7 @@ mod tests {
     fn external_content_keeps_markdown_and_tool_arguments_separate() {
         let row = Row::Message { id: "id".into(), phase: RowPhase::Complete,
             message: serde_json::json!({"role":"assistant","content":[
-                {"type":"text","text":"**answer**\n\`\`\`rs\nfn main() {}\n\`\`\`"},
+                {"type":"text","text":"**answer**\n```rs\nfn main() {}\n```"},
                 {"type":"toolCall","name":"read","arguments":{"path":"/remote/path"}},
                 {"type":"image","data":"not a local image"}
             ]}) };
