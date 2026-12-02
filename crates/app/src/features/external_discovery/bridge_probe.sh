@@ -9,7 +9,7 @@ for agent in "$HOME/.gentle-shell/agent" "$HOME/.local/share/gentle-shell/instal
         [ -z "$root" ] || exit 44
         root=$candidate
       fi
-      if [ "$root" = "$candidate" ]; then managed=1; fi
+      if [ "$root" = "$candidate" ] && [ "$candidate" = "$agent/git/github.com/javijec/gentle-session-bridge" ]; then managed=1; fi
     fi
   done
 done
