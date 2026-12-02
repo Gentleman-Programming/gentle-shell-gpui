@@ -31,6 +31,41 @@ pub(super) enum Code {
     Dispatched, Busy, Disabled, InvalidPrompt, IdConflict, ReceiptLimit, HostError, DispatchUncertain,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Submission {
+    Pending(String),
+    Received(Code),
+    Uncertain(String),
+}
+
+impl Submission {
+    pub(super) fn blocks_send(&self) -> bool {
+        matches!(self, Self::Pending(_) | Self::Uncertain(_))
+    }
+
+    pub(super) fn finish(id: String, result: Result<Code, String>) -> Self {
+        match result {
+            Ok(Code::HostError | Code::DispatchUncertain | Code::IdConflict) | Err(_) => Self::Uncertain(id),
+            Ok(code) => Self::Received(code),
+        }
+    }
+
+    pub(super) fn message(&self) -> String {
+        match self {
+            Self::Pending(_) => "Sending to the original agent…".into(),
+            Self::Uncertain(id) => format!("Outcome unconfirmed (request {id}). Inspect the original conversation before sending anything again."),
+            Self::Received(code) => match code {
+                Code::Dispatched => "Accepted by the original agent. Waiting for its transcript.".into(),
+                Code::Busy => "The agent is busy. Your draft has been kept.".into(),
+                Code::Disabled => "External control is disabled. Enable it in the original terminal with /gentle-session-bridge enable.".into(),
+                Code::InvalidPrompt => "The agent rejected this prompt.".into(),
+                Code::ReceiptLimit => "The agent's receipt limit was reached. Try again later.".into(),
+                _ => "The agent returned an unconfirmed result. Inspect the original terminal.".into(),
+            },
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Receipt {
@@ -90,6 +125,17 @@ mod tests {
         for text in ["", " ", " /quit", "\t!ls", "a\0b"] { assert!(!valid_prompt(text)); }
         assert!(!valid_prompt(&"é".repeat(8193)));
     }
+    #[test]
+    fn uncertain_dispatch_blocks_until_explicit_acknowledgment() {
+        for code in [Code::HostError, Code::DispatchUncertain, Code::IdConflict] {
+            assert!(Submission::finish("id".into(), Ok(code)).blocks_send());
+        }
+        assert!(Submission::finish("id".into(), Err("disconnected".into())).blocks_send());
+        assert!(Submission::Pending("id".into()).blocks_send());
+        assert!(!Submission::finish("id".into(), Ok(Code::Dispatched)).blocks_send());
+        assert!(!Submission::finish("id".into(), Ok(Code::Disabled)).blocks_send());
+    }
+
     #[test]
     fn receipt_must_match_instance_request_and_action() {
         let receipt = serde_json::json!({"version":1,"type":"control_result","instanceId":"runtime","id":"request","action":"send_prompt","ok":true,"code":"dispatched"});
