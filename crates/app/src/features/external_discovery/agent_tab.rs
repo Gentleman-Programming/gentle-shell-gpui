@@ -256,6 +256,25 @@ impl ExternalAgentView {
         SharedString::from(format!("{} · {short}", self.descriptor.title))
     }
 
+    /// Sidebar and horizontal tabs use the same title and source state.
+    /// A failed stream must not masquerade as a connected idle agent.
+    pub fn navigation_title(&self, cx: &App) -> SharedString {
+        let request = &self.descriptor.request;
+        let Some(catalog) = cx.try_global::<ExternalDiscovery>() else { return self.title(); };
+        let snapshot = catalog.sources.get(&request.workspace.source);
+        let row = snapshot.and_then(|snapshot| snapshot.sessions.iter().find(|row| {
+            row.instance_id == request.instance
+        }));
+        let model = row.and_then(|row| row.model.as_deref()).unwrap_or(&self.descriptor.title);
+        let short = request.instance.chars().take(8).collect::<String>();
+        let available = catalog.enabled() && catalog.supports_agent_tabs(&request.workspace.source)
+            && snapshot.is_some_and(|snapshot| snapshot.state == super::State::Ready)
+            && row.is_some_and(|row| row.process_state == super::ProcessState::Running);
+        let failed = catalog.chats.get(&request.key()).is_some_and(|entry| matches!(entry.phase, chat_stream::Phase::Failed(_)));
+        let suffix = if !available { " · Offline" } else if failed { " · Disconnected" } else { "" };
+        SharedString::from(format!("{model} · {short}{suffix}"))
+    }
+
     pub fn focus_handle(&self) -> FocusHandle {
         self.focus.clone()
     }
