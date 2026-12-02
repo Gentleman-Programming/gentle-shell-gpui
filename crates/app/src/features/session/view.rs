@@ -1479,19 +1479,7 @@ impl SessionView {
 
     /// Under a finished answer, shown on hover: copy it.
     fn render_answer_actions(&self, ix: usize, cx: &mut Context<Self>) -> Div {
-        h_flex()
-            .h(rems(20. / 16.))
-            .mt(rems(-4. / 16.))
-            .invisible()
-            .group_hover("assistant", |s| s.visible())
-            .child(
-                Button::new(("copy-answer", ix))
-                    .ghost()
-                    .xsmall()
-                    .text_color(ui::faint())
-                    .icon(Icon::new(IconName::Copy))
-                    .tooltip("Copy answer")
-                    .on_click(cx.listener(move |this, _, _, cx| {
+        shared_copy_action(("copy-answer", ix), false, None, cx.listener(move |this, _, _, cx| {
                         let Some(Item::Assistant { blocks, .. }) = this.transcript.items.get(ix)
                         else {
                             return;
@@ -1505,30 +1493,12 @@ impl SessionView {
                             .collect::<Vec<_>>()
                             .join("\n\n");
                         this.copy_text(text, cx);
-                    })),
-            )
+                    }))
     }
 
     /// Under a message you sent, shown on hover: copy its text.
     fn render_message_actions(&self, ix: usize, cx: &mut Context<Self>) -> Div {
-        h_flex()
-            .w_full()
-            .justify_end()
-            .h(rems(20. / 16.))
-            .mt(px(2.))
-            .invisible()
-            .group_hover("user", |s| s.visible())
-            .child(
-                div()
-                    .debug_selector(move || format!("copy-message-{ix}"))
-                    .child(
-                        Button::new(("copy-message", ix))
-                            .ghost()
-                            .xsmall()
-                            .text_color(ui::faint())
-                            .icon(Icon::new(IconName::Copy))
-                            .tooltip("Copy message")
-                            .on_click(cx.listener(move |this, _, _, cx| {
+        shared_copy_action(("copy-message", ix), true, Some(format!("copy-message-{ix}")), cx.listener(move |this, _, _, cx| {
                                 let Some(item @ Item::User { text, images }) =
                                     this.transcript.items.get(ix)
                                 else {
@@ -1544,9 +1514,7 @@ impl SessionView {
                                     ),
                                 };
                                 this.copy_text(copied.to_string(), cx);
-                            })),
-                    ),
-            )
+                            }))
     }
 
     fn render_card(
@@ -3755,17 +3723,27 @@ fn remote_markdown(key: SharedString, text: String) -> impl IntoElement {
         .code_block_actions(|block, _, cx| code_block_header(block, cx))
 }
 
-fn remote_copy(key: SharedString, text: String, user: bool) -> Div {
+fn shared_copy_action(
+    id: impl Into<ElementId>, user: bool, selector: Option<String>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    let button = Button::new(id).ghost().xsmall().text_color(ui::faint())
+        .icon(Icon::new(IconName::Copy))
+        .tooltip(if user { "Copy message" } else { "Copy answer" })
+        .on_click(on_click);
     h_flex()
-        .w_full()
-        .when(user, |d| d.justify_end())
+        .when(user, |d| d.w_full().justify_end().mt(px(2.)))
+        .when(!user, |d| d.mt(rems(-4. / 16.)))
         .h(rems(20. / 16.))
         .invisible()
         .group_hover(if user { "user" } else { "assistant" }, |s| s.visible())
-        .child(Button::new(key).ghost().xsmall().text_color(ui::faint())
-            .icon(Icon::new(IconName::Copy))
-            .tooltip(if user { "Copy message" } else { "Copy answer" })
-            .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))))
+        .child(div().when_some(selector, |d, selector| d.debug_selector(move || selector.clone())).child(button))
+}
+
+fn remote_copy(key: SharedString, text: String, user: bool) -> Div {
+    shared_copy_action(key, user, None, move |_, _, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+    })
 }
 
 /// Native visual primitives over a shared transcript Item. Remote tools are
@@ -3833,9 +3811,11 @@ pub(crate) fn render_remote_chat_item(
                 div().relative().w_full().child(line).child(column)
             } else { column }
         }
-        Item::Tool { status, output, duration_ms, .. } => {
+        Item::Tool { status, output, duration_ms, args, .. } => {
             let Some(spec) = card_spec(item) else { return div(); };
             let (input, _) = card_texts(item);
+            let fallback = (input.is_none() && !args.is_null()).then(|| serde_json::to_string_pretty(args).unwrap_or_default());
+            let input = input.or_else(|| fallback.as_deref().map(|text| (text, false)));
             let fold = format!("{key}-tool");
             let open = gentle_core::transcript::step_open_by_default(item).unwrap_or(false) != toggled.contains(&fold);
             let toggle = on_toggle.clone();
