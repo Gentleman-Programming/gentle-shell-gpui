@@ -226,30 +226,29 @@ impl ToolIndex {
 /// restored when the bridge supplied them. Unmatched calls remain notices.
 fn projected_items(rows: &[Row], ix: usize, index: &ToolIndex) -> Vec<Item> {
     let row = &rows[ix];
-    if let Row::Message { message, phase, .. } = row {
-        if message["role"] == "assistant" {
-            // Suppress only tool calls that have an unambiguous persisted
-            // result after this row; other call metadata remains visible.
-            if let Some(parts) = message["content"].as_array() {
-                let matched = |part: &Value| {
-                    let Some(id) = part["id"].as_str() else { return false; };
-                    let Some(name) = part["name"].as_str() else { return false; };
-                    part["type"] == "toolCall"
-                        && index.calls.get(id).copied().flatten().is_some_and(|(call_ix, _)| call_ix == ix)
-                        && index.matched_result(rows, id, name).is_some_and(|result_ix| result_ix > ix)
-                };
-                if parts.iter().any(matched) {
-                    let mut message = message.clone();
-                    message["content"] = Value::Array(parts.iter().filter(|part| !matched(part)).cloned().collect());
-                    let projected = Row::Message { id: row.key().1.to_owned(), phase: *phase, message };
-                    return native_items(&projected);
-                }
-            }
+    if let Row::Message { message, phase, .. } = row
+        && message["role"] == "assistant"
+        && let Some(parts) = message["content"].as_array()
+    {
+        // Only hide calls which have a matching authoritative result.
+        let matched = |part: &Value| {
+            let Some(id) = part["id"].as_str() else { return false; };
+            let Some(name) = part["name"].as_str() else { return false; };
+            part["type"] == "toolCall"
+                && index.calls.get(id).copied().flatten().is_some_and(|(call_ix, _)| call_ix == ix)
+                && index.matched_result(rows, id, name).is_some_and(|result_ix| result_ix > ix)
+        };
+        if parts.iter().any(matched) {
+            let mut message = message.clone();
+            message["content"] = Value::Array(parts.iter().filter(|part| !matched(part)).cloned().collect());
+            let projected = Row::Message { id: row.key().1.to_owned(), phase: *phase, message };
+            return native_items(&projected);
         }
-    } else if let Row::Tool { id, event, .. } = row {
-        if event["toolName"].as_str().is_some_and(|name| index.matched_result(rows, id, name).is_some()) {
-            return Vec::new();
-        }
+    }
+    if let Row::Tool { id, event, .. } = row
+        && event["toolName"].as_str().is_some_and(|name| index.matched_result(rows, id, name).is_some())
+    {
+        return Vec::new();
     }
     let mut items = native_items(row);
     if let Row::Message { message, .. } = row {
