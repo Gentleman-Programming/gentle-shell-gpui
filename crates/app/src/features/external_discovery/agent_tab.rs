@@ -110,6 +110,7 @@ pub struct ExternalAgentView {
     toggled: HashSet<String>,
     list_rows: Vec<(bool, String, u64)>,
     list_epoch: Option<(u64, u64)>,
+    list_seq: Option<u64>,
     list_live: bool,
 }
 
@@ -142,6 +143,7 @@ impl ExternalAgentView {
             toggled: HashSet::new(),
             list_rows: Vec::new(),
             list_epoch: None,
+            list_seq: None,
             list_live: false,
         }
     }
@@ -356,7 +358,7 @@ impl ExternalAgentView {
 }
 
 impl ExternalAgentView {
-    fn render_history_row(&self, ix: usize, cx: &mut Context<Self>) -> Div {
+    fn render_history_row(&self, ix: usize, window: &Window, cx: &mut Context<Self>) -> Div {
         if ix == 0 { return div().h(rems(4. / 16.)); }
         let key = self.descriptor.request.key();
         let Some(entry) = cx.try_global::<ExternalDiscovery>().and_then(|catalog| catalog.chats.get(&key)) else {
@@ -364,6 +366,9 @@ impl ExternalAgentView {
         };
         let Some(transcript) = &entry.transcript else { return div(); };
         if ix == transcript.rows.len() + 1 { return div().h(rems(32. / 16.)); }
+        let Some(row) = transcript.rows.get(ix - 1) else { return div(); };
+        let (tool, id) = row.key();
+        let id = id.to_owned();
         let weak = cx.entity().downgrade();
         let toggle: ChatFoldAction = Rc::new(move |key, cx| {
             let _ = weak.update(cx, |this, cx| {
@@ -371,12 +376,20 @@ impl ExternalAgentView {
                     if this.toggled.len() >= 8192 { this.toggled.clear(); }
                     this.toggled.insert(key);
                 }
-                this.list.remeasure(ix - 1);
+                if let Some(index) = this.list_rows.iter().position(|(kind, row_id, _)| *kind == tool && row_id == &id) {
+                    this.list.remeasure(index);
+                }
                 cx.notify();
             });
         });
-        transcript.rows.get(ix - 1).map(|row| transcript_view::render_row(row, self.list_live, &self.toggled, &toggle)).unwrap_or_else(div)
+        transcript_view::render_row(row, self.list_live, self.list.narrow(window.rem_size()), &self.toggled, &toggle, cx)
     }
+}
+
+fn first_changed_row<T: PartialEq>(old: &[T], new: &[T]) -> Option<usize> {
+    let common = old.len().min(new.len());
+    (0..common).find(|&ix| old[ix] != new[ix])
+        .or_else(|| (old.len() != new.len()).then_some(common))
 }
 
 impl Render for ExternalAgentView {
@@ -400,21 +413,24 @@ impl Render for ExternalAgentView {
         let total = transcript.map_or(0, |t| t.rows.len());
         let epoch = entry.map(chat_stream::Entry::presentation_epoch);
         let live = entry.is_some_and(|entry| entry.phase == chat_stream::Phase::Live);
-        let rows = transcript.map(|t| t.rows.iter().zip(&t.row_revisions).map(|(row, rev)| {
-            let (tool, id) = row.key();
-            (tool, id.to_owned(), *rev)
-        }).collect::<Vec<_>>()).unwrap_or_default();
-        let dirty_from = if self.list_epoch != epoch || self.list_live != live {
-            Some(0)
-        } else {
-            let common = self.list_rows.len().min(rows.len());
-            (0..common).find(|&ix| self.list_rows[ix] != rows[ix])
-                .or_else(|| (self.list_rows.len() != rows.len()).then_some(common))
-        };
+        let seq = transcript.map(|t| t.seq);
+        let epoch_changed = self.list_epoch != epoch;
+        let live_changed = self.list_live != live;
         let reset = self.list_epoch.is_none() && epoch.is_some();
+        let dirty_from = if epoch_changed || self.list_seq != seq {
+            let rows = transcript.map(|t| t.rows.iter().zip(&t.row_revisions).map(|(row, rev)| {
+                let (tool, id) = row.key();
+                (tool, id.to_owned(), *rev)
+            }).collect::<Vec<_>>()).unwrap_or_default();
+            let dirty = if epoch_changed || live_changed { Some(0) } else { first_changed_row(&self.list_rows, &rows) };
+            self.list_rows = rows;
+            dirty
+        } else {
+            live_changed.then_some(0)
+        };
         self.list.sync(total, dirty_from, reset, window.rem_size());
-        self.list_rows = rows;
         self.list_epoch = epoch;
+        self.list_seq = seq;
         self.list_live = live;
         let submission = catalog.and_then(|catalog| catalog.prompt_requests.get(&key)).cloned();
         let uncertain = matches!(submission, Some(prompt::Submission::Uncertain(_)));
@@ -448,7 +464,7 @@ impl Render for ExternalAgentView {
         let composer = match style {
             InputStyle::Card => shared_composer_card(
                 shared_composer_shell(self.composer_focused, px(0.)), None,
-                text, controls().child(action), false,
+                text, controls().child(action), self.list.narrow(window.rem_size()),
             ),
             InputStyle::Bar => shared_composer_bar(None, text, controls().child(action)),
             InputStyle::Prompt => v_flex().gap_1()
@@ -472,8 +488,8 @@ impl Render for ExternalAgentView {
                 .child(Button::new("external-history-latest").small().ghost().label("Jump to latest")
                     .on_click(cx.listener(|this, _, _, cx| { this.list.scroll_to_end(); cx.notify(); }))))
             .child(div().id("external-agent-transcript").flex_1().min_h_0()
-                .child(list(self.list.state(), cx.processor(|this, ix, _, cx| {
-                    this.render_history_row(ix, cx).into_any_element()
+                .child(list(self.list.state(), cx.processor(|this, ix, window, cx| {
+                    this.render_history_row(ix, window, cx).into_any_element()
                 })).size_full()))
             .child(v_flex().flex_shrink_0().gap_2().p_3().border_t_1().border_color(ui::border())
                 .child(h_flex().gap_2()
@@ -499,6 +515,14 @@ impl Render for ExternalAgentView {
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn virtual_history_invalidates_only_changed_suffix() {
+        assert_eq!(super::first_changed_row(&[1, 2, 3], &[1, 2, 3]), None);
+        assert_eq!(super::first_changed_row(&[1, 2, 3], &[1, 4, 3]), Some(1));
+        assert_eq!(super::first_changed_row(&[1, 2], &[1, 2, 3]), Some(2));
+        assert_eq!(super::first_changed_row(&[1, 2, 3], &[1, 3]), Some(1));
+    }
+
     use super::{ExternalAgentRequest, ExternalDiscovery, WorkspaceKey};
 
     #[test]
