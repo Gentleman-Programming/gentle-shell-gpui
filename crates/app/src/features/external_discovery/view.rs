@@ -30,6 +30,12 @@ struct MachineRow {
 #[derive(Clone, Debug)]
 pub struct OpenAgent(pub super::ExternalAgentRequest);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InstallReview {
+    target: String,
+    source: String,
+}
+
 pub struct ExternalSessionsView {
     source: Option<String>,
     workspace_search: Entity<InputState>,
@@ -44,7 +50,7 @@ pub struct ExternalSessionsView {
     suggested_source: Option<String>,
     suggesting_source: bool,
     install_target: String,
-    install_confirm: bool,
+    install_review: Option<InstallReview>,
     enabled: bool,
     automatic_local: bool,
     show_advanced: bool,
@@ -75,6 +81,7 @@ impl EventEmitter<OpenAgent> for ExternalSessionsView {}
 impl ExternalSessionsView {
     pub fn show_sessions(&mut self, cx: &mut Context<Self>) {
         self.editing = false;
+        self.install_review = None;
         cx.notify();
     }
 
@@ -119,7 +126,7 @@ impl ExternalSessionsView {
             suggested_source: None,
             suggesting_source: false,
             install_target: "local".into(),
-            install_confirm: false,
+            install_review: None,
             enabled: config.enabled,
             automatic_local: config.automatic_local,
             show_advanced: false,
@@ -396,7 +403,7 @@ impl ExternalSessionsView {
         self.base_config = config.clone();
         self.pending_passwords.clear();
         self.ssh_selected.clear();
-        self.install_confirm = false;
+        self.install_review = None;
         for (field, value) in [
             (&self.bin, config.bin.to_string_lossy().into_owned()),
             (&self.cli, config.cli.to_string_lossy().into_owned()),
@@ -454,14 +461,14 @@ impl ExternalSessionsView {
     fn suggest_install_source(&mut self, cx: &mut Context<Self>) {
         if self.suggesting_source || self.saving { return; }
         self.suggesting_source = true;
-        self.install_confirm = false;
+        self.install_review = None;
         self.suggested_source = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(super::installer::suggested_source()).await;
             let _ = this.update(cx, |this, cx| {
                 this.suggesting_source = false;
-                this.install_confirm = false;
+                this.install_review = None;
                 match result {
                     Ok(source) => { this.suggested_source = Some(source); this.notice = None; }
                     Err(error) => { this.notice = Some(error); }
@@ -471,8 +478,9 @@ impl ExternalSessionsView {
         }).detach();
     }
 
-    fn start_install(&mut self, cx: &mut Context<Self>, advanced: bool) {
-        if self.saving || !self.install_confirm { return; }
+    fn review_install(&mut self, cx: &mut Context<Self>, advanced: bool) {
+        if self.saving || self.show_add_machine || cx.global::<ExternalDiscovery>().installing { return; }
+        self.install_review = None;
         let mut source = if advanced { Self::value(&self.install_source, cx) } else { String::new() };
         if source.is_empty() {
             source = if advanced { self.suggested_source.clone() } else { None }
@@ -484,16 +492,30 @@ impl ExternalSessionsView {
             return;
         }
         let catalog = cx.global::<ExternalDiscovery>();
-        if catalog.installing { return; }
-        if catalog.config != self.base_config {
+        if catalog.config != self.base_config || !saved_machine(&catalog.config, &self.install_target) {
+            self.notice = Some("Save or reload the selected machine before installing.".into());
+            cx.notify();
+            return;
+        }
+        self.install_review = Some(InstallReview { target: self.install_target.clone(), source });
+        self.notice = None;
+        cx.notify();
+    }
+
+    fn start_install(&mut self, cx: &mut Context<Self>) {
+        if self.saving || self.show_add_machine { return; }
+        let Some(review) = self.install_review.take() else { return; };
+        let catalog = cx.global::<ExternalDiscovery>();
+        if catalog.installing { cx.notify(); return; }
+        if catalog.config != self.base_config || review.target != self.install_target {
             self.notice = Some("Reload saved machine settings before installing.".into());
             cx.notify();
             return;
         }
-        let remote = if self.install_target == "local" {
+        let remote = if review.target == "local" {
             None
         } else {
-            let Some(remote) = catalog.config.remotes.iter().find(|r| r.id == self.install_target) else {
+            let Some(remote) = catalog.config.remotes.iter().find(|r| r.id == review.target) else {
                 self.notice = Some("Save the selected machine before installing.".into());
                 cx.notify();
                 return;
@@ -501,7 +523,7 @@ impl ExternalSessionsView {
             Some(remote.clone())
         };
         let password = remote.as_ref().and_then(|r| catalog.passwords.get(&r.host).cloned());
-        self.install_confirm = false;
+        let source = review.source;
         self.notice = None;
         let label = remote.as_ref().map_or_else(|| "Local machine".to_owned(), |r| r.host.clone());
         cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
@@ -517,10 +539,35 @@ impl ExternalSessionsView {
                 catalog.installing = false;
                 catalog.install_notice = Some(match result {
                     Ok(()) => format!("Bridge installed on {label}. Start a new Gentle Shell agent with the extension to register it. Existing agents are untouched."),
-                    Err(error) => error,
+                    Err(error) => format!("Bridge installation on {label} failed: {error}"),
                 });
             }));
         }).detach();
+    }
+
+    fn install_review_panel(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let review = self.install_review.as_ref()?;
+        let catalog = cx.try_global::<ExternalDiscovery>()?;
+        let label = if review.target == "local" {
+            "This computer".to_owned()
+        } else {
+            catalog.config.remotes.iter().find(|remote| remote.id == review.target)?.host.clone()
+        };
+        let available = !catalog.installing && !self.saving && !self.show_add_machine
+            && catalog.config == self.base_config && review.target == self.install_target;
+        Some(v_flex().gap_2().p_3().rounded_md().border_1().border_color(ui::border())
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Confirm bridge installation"))
+            .child(div().text_sm().child(format!("Target: {label}")))
+            .child(div().text_xs().text_color(ui::muted()).child(format!("Source: {}", review.source)))
+            .child(div().text_xs().text_color(ui::muted()).child("Installs the displayed revision. Running agents are not restarted; start a new agent to register the bridge."))
+            .child(h_flex().gap_2().justify_end()
+                .child(Button::new("bridge-review-cancel").small().ghost().label("Cancel")
+                    .on_click(cx.listener(|this, _, _, cx| { this.install_review = None; cx.notify(); })))
+                .child(Button::new("bridge-review-confirm").small().primary()
+                    .label(if available { "Confirm install" } else { "Unavailable" })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if available { this.start_install(cx); }
+                    })))))
     }
 
     fn field(label: &'static str, input: &Entity<InputState>) -> Div {
@@ -604,8 +651,7 @@ impl ExternalSessionsView {
                 Button::new(("machine-install-missing", ix)).small().ghost().label("Install bridge")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.install_target = install_id.clone();
-                        this.install_confirm = true;
-                        this.start_install(cx, false);
+                        this.review_install(cx, false);
                     }))))
             .child(Button::new(("machine-actions", ix)).ghost().xsmall()
                 .icon(Icon::new(IconName::Ellipsis))
@@ -617,6 +663,7 @@ impl ExternalSessionsView {
                             let _ = weak.update(cx, |this, cx| {
                                 this.source = Some(id.clone());
                                 this.editing = false;
+                                this.install_review = None;
                                 cx.notify();
                             });
                         }));
@@ -645,8 +692,7 @@ impl ExternalSessionsView {
                         menu = menu.item(PopupMenuItem::new("Install / update bridge").on_click(move |_, _, cx| {
                             let _ = weak.update(cx, |this, cx| {
                                 this.install_target = id.clone();
-                                this.install_confirm = true;
-                                this.start_install(cx, false);
+                                this.review_install(cx, false);
                             });
                         }));
                     }
@@ -724,7 +770,7 @@ impl ExternalSessionsView {
                 .selected(self.install_target == id).label(name)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.install_target = id.clone();
-                    this.install_confirm = false;
+                    this.install_review = None;
                     cx.notify();
                 }))
         }).collect();
@@ -832,6 +878,7 @@ impl ExternalSessionsView {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.source = None;
                         this.editing = false;
+                        this.install_review = None;
                         cx.notify();
                     }))))
             .child(h_flex().gap_2().items_center().border_t_1().border_color(ui::border()).pt_2()
@@ -877,12 +924,12 @@ impl ExternalSessionsView {
             .when_some(self.suggested_source.clone(), |d, source| d.child(div().text_xs().text_color(ui::muted()).child(format!("Suggested source: {source}"))))
             .when(self.show_advanced, |d| d.child(Self::field("Pinned bridge Git source (optional override)", &self.install_source)))
             .child(Button::new("bridge-install-run").small().ghost()
-                .label(if installing { "Installing…" } else { "Install & connect" })
+                 .label(if installing { "Installing…" } else { "Review installation" })
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.install_confirm = true;
-                    this.start_install(cx, true);
+                    this.review_install(cx, true);
                 })))
             ))
+            .children(self.install_review_panel(cx))
             .when_some(install_notice, |d, note| d.child(div().text_xs().text_color(ui::muted()).child(note)))
     }
 }
@@ -1208,13 +1255,12 @@ impl Render for ExternalSessionsView {
                 .child(div().text_sm().child(format!("Enable sessions on {name}")))
                 .child(div().text_xs().text_color(ui::muted()).child("Install the session bridge, then start an agent to register it."))
                 .child(Button::new(("machines-quick-install", ix)).small().primary()
-                    .label(if installing { "Installing…" } else { "Install & connect" })
+                    .label(if installing { "Installing…" } else { "Review installation" })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !installing {
                             this.install_target = id.clone();
                             this.show_advanced = false;
-                            this.install_confirm = true;
-                            this.start_install(cx, false);
+                            this.review_install(cx, false);
                         }
                     })))
         }).collect();
@@ -1222,12 +1268,13 @@ impl Render for ExternalSessionsView {
             .child(h_flex().gap_2()
                 .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child("Sessions"))
                 .child(Button::new("machines-back-settings").small().ghost().label("Back to machines")
-                    .on_click(cx.listener(|this, _, _, cx| { this.editing = true; cx.notify(); }))))
+                    .on_click(cx.listener(|this, _, _, cx| { this.editing = true; this.install_review = None; cx.notify(); }))))
             .child(h_flex().flex_wrap().gap_1().children(filters))
             .child(Input::new(&self.workspace_search).small())
             .when_some(error, |d, error| d.child(div().text_sm().text_color(ui::warning()).child(error)))
             .when(sections.is_empty(), |d| d.child(div().py_4().text_sm().text_color(ui::muted()).child("No machines connected.")))
             .children(install_actions)
+            .children(self.install_review_panel(cx))
             .when_some(install_notice, |d, note| d.child(div().text_xs().text_color(ui::muted()).child(note)))
             .children(sections)
             .child(div().text_xs().text_color(ui::muted()).child("Closing a session view does not stop the original agent."))
