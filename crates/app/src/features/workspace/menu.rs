@@ -350,26 +350,34 @@ impl Workspace {
         let current = self.current;
         let compact = self.sidebar_compact;
         let last_active: Vec<u64> = self.spaces.iter().map(|s| s.last_active).collect();
-        let names: Vec<_> = gentle_core::workspaces::chip_workspaces(
+        let visible = gentle_core::workspaces::chip_workspaces(
             &last_active,
             current,
             gentle_core::workspaces::CHIP_WORKSPACES,
-        )
-        .into_iter()
-        .map(|index| (index, self.spaces[index].name.clone()))
-        .collect();
+        );
+        let groups: Vec<_> = self.sidebar_machine_groups(cx).into_iter().filter_map(|group| {
+            let names: Vec<_> = group.spaces.into_iter()
+                .filter(|space| visible.contains(&space.index))
+                .map(|space| (space.index, space.name.to_string()))
+                .collect();
+            (!names.is_empty()).then_some((group.label, names))
+        }).collect();
         self.open_owned_menu(
             "workspace-selector",
             position,
             move |mut menu, _, _| {
-                for (index, name) in names {
-                    let weak = workspace.clone();
-                    menu = menu.item(PopupMenuItem::new(name).checked(index == current).on_click(
-                        move |_, window, cx| {
-                            let _ =
-                                weak.update(cx, |ws, cx| ws.switch_workspace(index, window, cx));
-                        },
-                    ));
+                for (group_index, (label, names)) in groups.into_iter().enumerate() {
+                    if group_index > 0 { menu = menu.separator(); }
+                    menu = menu.item(PopupMenuItem::new(label).disabled(true));
+                    for (index, name) in names {
+                        let weak = workspace.clone();
+                        menu = menu.item(PopupMenuItem::new(name).checked(index == current).on_click(
+                            move |_, window, cx| {
+                                let _ =
+                                    weak.update(cx, |ws, cx| ws.switch_workspace(index, window, cx));
+                            },
+                        ));
+                    }
                 }
                 let weak = workspace.clone();
                 menu = menu.item(PopupMenuItem::new("Search workspaces…").on_click(
