@@ -508,6 +508,9 @@ fn start_source(mut source: Source, generation: u64, cx: &mut App) {
     );
     let epoch = cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
         catalog._tasks.remove(&id);
+        catalog.bridge_checks.remove(&id);
+        catalog.bridge_check_tokens.remove(&id);
+        catalog.bridge_status.remove(&id);
         catalog.next_source_epoch = catalog.next_source_epoch.checked_add(1).expect("discovery source epoch exhausted");
         let epoch = catalog.next_source_epoch;
         catalog.source_epochs.insert(id.clone(), epoch);
@@ -557,7 +560,10 @@ fn start_source(mut source: Source, generation: u64, cx: &mut App) {
                     return false;
                 }
                 if !catalog.sources.contains_key(&id) { return false; }
-                if inspect {
+                // Recheck once the first registered agent becomes visible
+                // after a previously unregistered package was installed.
+                let became_ready = result.is_ok() && catalog.sources[&id].state != State::Ready;
+                if inspect || became_ready {
                     let _ = check_bridge(&id, cx);
                 }
                 // Reborrow after a diagnostic may have updated global state.
