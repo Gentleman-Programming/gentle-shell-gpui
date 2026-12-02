@@ -40,6 +40,7 @@ mod paths;
 mod permissions;
 mod plan_limits;
 mod rail;
+pub(crate) use rail::shared_jump_down;
 mod review;
 mod session_details;
 mod slash_menu;
@@ -3866,6 +3867,41 @@ impl RemoteChatList {
         self.0.follow_rem_size(rem_size);
         let dirty = dirty_from.map(|from| gentle_core::transcript::Dirty { from, reset });
         self.0.sync(count, Vec::new(), HeaderKey { hero: false, backend: 0 }, dirty);
+    }
+
+    pub(crate) fn prepare_navigation(&mut self, from: usize, rows: impl IntoIterator<Item = (f32, Option<SharedString>)>) {
+        self.0.prepare_external(from, rows);
+    }
+
+    pub(crate) fn scroll_to_row(&self, index: usize) {
+        self.0.state().scroll_to(ListOffset { item_ix: index + 1, offset_in_item: px(0.) });
+    }
+
+    /// Called by the owner before list layout, never from its row processor.
+    pub(crate) fn navigation(&mut self, navigate: impl Fn(usize, &mut App) + Clone + 'static) -> Option<Div> {
+        self.0.record_heights();
+        let (estimate, viewport) = self.0.estimate();
+        let content = estimate.content;
+        let offset = estimate.offset;
+        if viewport <= 26. || content <= viewport + 1. { return None; }
+        self.0.lay_rail((viewport - 26.).max(1.), content, false);
+        let marks = self.0.marks();
+        let tops = &self.0.last_estimate().tops;
+        let reading = offset + viewport / 3.;
+        let read = marks.partition_point(|(ix, _)| tops.get(ix + 1).is_some_and(|top| *top <= reading));
+        let current = read.checked_sub(1).or((!marks.is_empty()).then_some(0));
+        let elements = self.0.rail().iter().filter_map(|mark| {
+            let (ix, text) = marks.get(mark.last)?.clone();
+            let active = current.is_some_and(|at| mark.first <= at && at <= mark.last);
+            let navigate = navigate.clone();
+            Some(rail::shared_rail_mark(("remote-rail-mark", ix), mark.y, text, active,
+                move |_, _, cx| navigate(ix, cx)))
+        }).collect::<Vec<_>>();
+        Some(div().absolute().top(px(10.)).bottom(px(16.)).right(px(2.)).w(px(16.)).children(elements))
+    }
+
+    pub(crate) fn show_jump(&self) -> bool {
+        self.0.state().max_offset_for_scrollbar().y > px(0.) && !self.0.at_bottom()
     }
 
     pub(crate) fn state(&self) -> ListState { self.0.state() }
