@@ -25,6 +25,7 @@ struct MachineRow {
     enabled: bool,
     sessions: usize,
     installing: bool,
+    bridge_status: Option<super::diagnostics::BridgeStatus>,
 }
 
 #[derive(Clone, Debug)]
@@ -488,21 +489,46 @@ impl ExternalSessionsView {
         };
         let password = remote.as_ref().and_then(|r| catalog.passwords.get(&r.host).cloned());
         let source = review.source;
+        let target = review.target;
+        let generation = catalog.generation;
+        let inspection = catalog.config.sources().ok().and_then(|sources| sources.into_iter().find(|candidate| candidate.id() == target))
+            .map(|mut candidate| { candidate.password = password.clone(); candidate });
         self.notice = None;
         let label = remote.as_ref().map_or_else(|| "Local machine".to_owned(), |r| r.host.clone());
         cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
             catalog.installing = true;
+            catalog.bridge_checks.remove(&target);
+            catalog.bridge_check_tokens.remove(&target);
+            catalog.bridge_status.insert(target.clone(), super::diagnostics::BridgeStatus::Checking);
             catalog.install_notice = Some(format!("Installing bridge on {label}…"));
         });
         cx.notify();
         cx.spawn(async move |_, cx| {
-            let result = cx.background_executor().spawn(async move {
-                super::installer::install(remote, password, source).await
+            let requested = source.clone();
+            let (result, checked) = cx.background_executor().spawn(async move {
+                let result = super::installer::install(remote, password, source).await;
+                let checked = if result.is_ok() {
+                    match inspection {
+                        Some(candidate) => Some(super::diagnostics::inspect(&candidate).await),
+                        None => None,
+                    }
+                } else { None };
+                (result, checked)
             }).await;
             cx.update(|cx| cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
                 catalog.installing = false;
+                if catalog.generation == generation {
+                    if let Some(status) = checked.as_ref() {
+                        catalog.bridge_status.insert(target.clone(), status.clone());
+                    } else {
+                        catalog.bridge_status.remove(&target);
+                    }
+                }
+                let verified = matches!(&checked, Some(super::diagnostics::BridgeStatus::Installed { source: Some(installed), .. })
+                    if super::diagnostics::same_source(installed, &requested));
                 catalog.install_notice = Some(match result {
-                    Ok(()) => format!("Bridge installed on {label}. Start a new Gentle Shell agent with the extension to register it. Existing agents are untouched."),
+                    Ok(()) if verified => format!("Requested bridge revision verified on {label}. Start a new Gentle Shell agent to load/register it. Existing agents are untouched."),
+                    Ok(()) => format!("Installer completed on {label}, but the requested revision could not be verified. Start a new agent and check the bridge again."),
                     Err(error) => format!("Bridge installation on {label} failed: {error}"),
                 });
             }));
@@ -519,16 +545,18 @@ impl ExternalSessionsView {
         };
         let available = !catalog.installing && !self.saving && !self.show_add_machine
             && review.matches(&self.base_config, &catalog.config, &self.install_target);
+        let installed = catalog.bridge_status.get(&review.target).map(super::diagnostics::BridgeStatus::summary);
         Some(v_flex().gap_2().p_3().rounded_md().border_1().border_color(ui::border())
-            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Confirm bridge installation"))
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Confirm bridge install / update"))
+            .when_some(installed, |d, status| d.child(div().text_xs().text_color(ui::muted()).child(status)))
             .child(div().text_sm().child(format!("Target: {label}")))
             .child(div().text_xs().text_color(ui::muted()).child(format!("Source: {}", review.source)))
-            .child(div().text_xs().text_color(ui::muted()).child("Installs the displayed revision. Running agents are not restarted; start a new agent to register the bridge."))
+            .child(div().text_xs().text_color(ui::muted()).child("Installs the displayed revision (which may be older than the current checkout). Running agents are not restarted; start a new agent to load/register it."))
             .child(h_flex().gap_2().justify_end()
                 .child(Button::new("bridge-review-cancel").small().ghost().label("Cancel")
                     .on_click(cx.listener(|this, _, _, cx| { this.install_review = None; cx.notify(); })))
                 .child(Button::new("bridge-review-confirm").small().primary()
-                    .label(if available { "Confirm install" } else { "Unavailable" })
+                    .label(if available { "Confirm install / update" } else { "Unavailable" })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if available { this.start_install(cx); }
                     })))))
@@ -572,7 +600,7 @@ impl ExternalSessionsView {
         machine: MachineRow,
         cx: &mut Context<Self>,
     ) -> Div {
-        let MachineRow { id, name, remote, state, enabled, sessions, installing } = machine;
+        let MachineRow { id, name, remote, state, enabled, sessions, installing, bridge_status } = machine;
         let (status, tone) = if !enabled {
             ("Discovery off".to_owned(), ui::muted())
         } else {
@@ -588,13 +616,17 @@ impl ExternalSessionsView {
             State::Unavailable(error) if enabled => Some(error.clone()),
             _ => None,
         });
-        let needs_bridge = enabled && matches!(state.as_ref(), Some(State::Unavailable(error)) if bridge_not_registered(error));
+        let needs_bridge = enabled && matches!(bridge_status.as_ref(), Some(super::diagnostics::BridgeStatus::NotFound));
+        let update_available = enabled && bridge_status.as_ref().is_some_and(super::diagnostics::BridgeStatus::different_revision);
+        let bridge_summary = bridge_status.as_ref().map(super::diagnostics::BridgeStatus::summary);
+        let checking = matches!(bridge_status, Some(super::diagnostics::BridgeStatus::Checking));
         let weak = cx.entity().downgrade();
         let busy = self.saving || self.show_add_machine;
         let install_id = id.clone();
         let menu_id = id.clone();
         let remove_id = id.clone();
-        let can_install = !installing && !busy;
+        let can_install = !installing && !busy && !checking;
+        let can_check = enabled && !installing && !busy && !checking;
         let can_reconnect = enabled && !busy && saved_machine(&self.base_config, &id) && !matches!(state, Some(State::Loading));
         let can_view = enabled;
         let saved = saved_machine(&self.base_config, &id);
@@ -607,8 +639,8 @@ impl ExternalSessionsView {
                 .child(h_flex().gap_2().items_center()
                     .child(div().size(rems(6. / 16.)).rounded_full().bg(tone))
                     .child(div().text_xs().text_color(ui::muted()).child(status))))
-            .when(needs_bridge && saved && can_install, |d| d.child(
-                Button::new(("machine-install-missing", ix)).small().ghost().label("Install bridge")
+            .when((needs_bridge || update_available) && saved && can_install, |d| d.child(
+                Button::new(("machine-install-missing", ix)).small().ghost().label(if update_available { "Review update" } else { "Install bridge" })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.install_target = install_id.clone();
                         this.review_install(cx, false);
@@ -624,6 +656,16 @@ impl ExternalSessionsView {
                                 this.source = Some(id.clone());
                                 this.editing = false;
                                 this.install_review = None;
+                                cx.notify();
+                            });
+                        }));
+                    }
+                    if saved && can_check {
+                        let weak = weak.clone();
+                        let id = menu_id.clone();
+                        menu = menu.item(PopupMenuItem::new("Check bridge").on_click(move |_, _, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.notice = super::check_bridge(&id, cx).err();
                                 cx.notify();
                             });
                         }));
@@ -668,6 +710,7 @@ impl ExternalSessionsView {
                     }
                     menu
                 })))
+            .when_some(bridge_summary, |d, summary| d.child(div().text_xs().text_color(if update_available { ui::warning() } else { ui::muted() }).child(summary)))
             .when_some(detail, |d, detail| d.child(div().text_xs().text_color(ui::warning()).child(detail)))
             .when(self.remove_candidate.as_ref() == Some(&id), |d| {
                 let id = id.clone();
@@ -720,7 +763,8 @@ impl ExternalSessionsView {
         let machine_data: Vec<_> = machines.into_iter().map(|(id, name, remote)| {
             let sessions = workspaces.iter().filter(|g| g.key.source == id && g.live).map(|g| g.sessions).sum();
             let state = catalog.sources.get(&id).map(|snapshot| snapshot.state.clone());
-            MachineRow { id, name, remote, state, enabled: discovery_enabled, sessions, installing }
+            let bridge_status = catalog.bridge_status.get(&id).cloned();
+            MachineRow { id, name, remote, state, enabled: discovery_enabled, sessions, installing, bridge_status }
         }).collect();
         let rows: Vec<_> = machine_data.into_iter().enumerate().map(|(ix, machine)| {
             self.machine_row(ix, machine, cx)
