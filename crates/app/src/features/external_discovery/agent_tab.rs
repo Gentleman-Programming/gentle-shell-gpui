@@ -143,6 +143,7 @@ pub struct ExternalAgentView {
     dialog_input: Entity<InputState>,
     _dialog_input_subscription: Subscription,
     dialog_responding: bool,
+    dialog_input_id: Option<String>,
     project_section: LayoutTool,
     project_dock: Option<Entity<RemoteProjectDock>>,
     project_query: Entity<InputState>,
@@ -271,6 +272,7 @@ impl ExternalAgentView {
             dialog_input,
             _dialog_input_subscription: dialog_input_subscription,
             dialog_responding: false,
+            dialog_input_id: None,
             project_section: LayoutTool::Files,
             project_dock: None,
             project_query,
@@ -281,7 +283,7 @@ impl ExternalAgentView {
     pub(crate) fn live_layer(&self) -> Entity<LiveLayer> { self.live_layer.clone() }
 
     fn can_send(&self, cx: &App) -> bool {
-        if !self.sending_enabled || self.advanced_busy || self.advanced.as_ref().is_some_and(|state| !state.enabled) { return false; }
+        if !self.sending_enabled || self.advanced_busy || self.advanced.as_ref().is_some_and(|state| !state.enabled || state.dialog.is_some() || state.host_prompt.is_some()) { return false; }
         let key = self.descriptor.request.key();
         let Some(catalog) = cx.try_global::<ExternalDiscovery>() else { return false; };
         catalog.target(&key).is_some()
@@ -653,6 +655,7 @@ impl ExternalAgentView {
                 match result {
                     Ok(_) => {
                         if let Some(state) = &mut this.advanced { state.dialog = None; }
+                        this.dialog_input_id = None;
                         this.dialog_input.update(cx, |input, cx| input.set_value("", window, cx));
                         this.advanced_notice = Some("Response accepted by the requesting extension".into());
                     }
@@ -695,13 +698,24 @@ impl ExternalAgentView {
                     }
                 }
                 "input" => {
-                    panel = panel.child(Input::new(&self.dialog_input).small());
-                    let id = id.clone();
-                    buttons = buttons.child(Button::new("dialog-respond").small().ghost().label("Respond").disabled(!enabled)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            let value = this.dialog_input.read(cx).value().to_string();
-                            this.reply_dialog(id.clone(), Some(value.into()), window, cx);
-                        })));
+                    let started = self.dialog_input_id.as_deref() == Some(dialog.id.as_str());
+                    if started {
+                        panel = panel.child(Input::new(&self.dialog_input).small());
+                        let id = id.clone();
+                        buttons = buttons.child(Button::new("dialog-respond").small().ghost().label("Respond").disabled(!enabled)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let value = this.dialog_input.read(cx).value().to_string();
+                                this.reply_dialog(id.clone(), Some(value.into()), window, cx);
+                            })));
+                    } else {
+                        let id = id.clone();
+                        buttons = buttons.child(Button::new("dialog-start-input").small().ghost().label("Enter response").disabled(!enabled)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.dialog_input.update(cx, |input, cx| input.set_value("", window, cx));
+                                this.dialog_input_id = Some(id.clone());
+                                cx.notify();
+                            })));
+                    }
                 }
                 _ => {}
             }
@@ -1084,7 +1098,7 @@ impl Render for ExternalAgentView {
         let working = self.working(cx);
         let ready = self.can_send(cx);
         let draft = self.composer.read(cx).value();
-        let valid = prompt::valid_prompt(&draft) || advanced::slash(draft.as_ref()).is_some();
+        let valid = prompt::valid_prompt(&draft) || advanced::slash(AsRef::<str>::as_ref(&draft)).is_some();
         let status = if self.working(cx) { "Working" } else if entry.is_none() && can_retry { "Available" } else if disconnected { "Offline" } else { "External" };
         let style = input_style::style(cx);
         let stop = working || stopping;
@@ -1134,7 +1148,11 @@ impl Render for ExternalAgentView {
         });
         let plan = self.advanced.as_ref().filter(|s| !s.plan_limits.is_empty()).map(|s| {
             let rows = s.plan_limits.iter().map(|limit| (format!("{} · {}", limit.provider, limit.label),
-                limit.reset_at.map_or_else(|| format!("{:.0}%", limit.percent), |at| format!("{:.0}% · reset epoch ms {at}", limit.percent)))).collect();
+                limit.reset_at.map_or_else(|| format!("{:.0}%", limit.percent), |at| {
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+                    let minutes = at.saturating_sub(now).div_ceil(60_000);
+                    format!("{:.0}% · resets in {}h {}m", limit.percent, minutes / 60, minutes % 60)
+                }))).collect();
             let percent = s.plan_limits.iter().map(|limit| limit.percent).fold(0_f32, f32::max);
             external_stat_chip("remote-plan", IconName::Gauge, "Reported plan limits", format!("{percent:.0}%"), rows)
         });
