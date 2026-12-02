@@ -10,6 +10,18 @@ pub struct WorkspaceKey {
     pub cwd: String,
 }
 
+impl WorkspaceKey {
+    /// Only the local discovery source can name a desktop filesystem path.
+    /// Never interpret an SSH machine's cwd as a path on this computer.
+    pub(crate) fn local_project_path(&self) -> Option<std::path::PathBuf> {
+        if self.source != "local" || self.cwd.chars().any(char::is_control) {
+            return None;
+        }
+        let path = std::path::PathBuf::from(&self.cwd);
+        path.is_absolute().then_some(path)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkspaceSummary {
     pub key: WorkspaceKey,
@@ -58,6 +70,15 @@ mod tests {
             "cwd": cwd, "model": null, "status": "idle", "processState": "running"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn only_the_local_source_can_resolve_a_desktop_path() {
+        let path = std::env::temp_dir();
+        let cwd = path.to_string_lossy().into_owned();
+        assert_eq!(WorkspaceKey { source: "local".into(), cwd: cwd.clone() }.local_project_path(), Some(path));
+        assert!(WorkspaceKey { source: "remote".into(), cwd }.local_project_path().is_none());
+        assert!(WorkspaceKey { source: "local".into(), cwd: "relative/project".into() }.local_project_path().is_none());
     }
 
     #[test]
