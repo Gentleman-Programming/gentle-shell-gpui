@@ -63,25 +63,17 @@ pub struct ExternalSessionsView {
     install_target: String,
     install_review: Option<InstallReview>,
     enabled: bool,
-    automatic_local: bool,
     show_advanced: bool,
     show_add_machine: bool,
     remove_candidate: Option<String>,
     editing_machine: bool,
-    advanced_local: bool,
-    advanced_remote: bool,
     password_auth: bool,
     remember_password: bool,
     password: Entity<InputState>,
     pending_passwords: BTreeMap<String, Arc<super::askpass::Secret>>,
     saving: bool,
-    bin: Entity<InputState>,
-    cli: Entity<InputState>,
-    node: Entity<InputState>,
     remote_id: Entity<InputState>,
     remote_host: Entity<InputState>,
-    remote_cli: Entity<InputState>,
-    remote_node: Entity<InputState>,
     remotes: Vec<Remote>,
     notice: Option<String>,
     _subscription: Subscription,
@@ -139,37 +131,17 @@ impl ExternalSessionsView {
             install_target: "local".into(),
             install_review: None,
             enabled: config.enabled,
-            automatic_local: config.automatic_local,
             show_advanced: false,
             show_add_machine: false,
             remove_candidate: None,
             editing_machine: false,
-            advanced_local: !config.automatic_local || config.remotes.iter().any(|r| !r.cli.is_empty()),
-            advanced_remote: false,
             password_auth: false,
             remember_password: false,
             password,
             pending_passwords: BTreeMap::new(),
             saving: false,
-            bin: input(
-                "Absolute path to gentle-bridge-discovery",
-                config.bin.to_string_lossy().into_owned(),
-            ),
-            cli: input(
-                "Absolute path to src/cli.ts",
-                config.cli.to_string_lossy().into_owned(),
-            ),
-            node: input(
-                "Optional Node executable",
-                config
-                    .node
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-            ),
             remote_id: input("Machine ID (e.g. linux)", String::new()),
             remote_host: input("SSH alias or user@host", String::new()),
-            remote_cli: input("Absolute remote path to src/cli.ts", String::new()),
-            remote_node: input("Optional remote Node executable", String::new()),
             remotes: config.remotes,
             notice,
             _subscription: cx.observe_global::<ExternalDiscovery>(|_, cx| cx.notify()),
@@ -189,8 +161,6 @@ impl ExternalSessionsView {
             return;
         }
         let mut id = Self::value(&self.remote_id, cx);
-        let cli = if self.advanced_remote { Self::value(&self.remote_cli, cx) } else { String::new() };
-        let node = if self.advanced_remote { Self::value(&self.remote_node, cx) } else { String::new() };
         if id.is_empty() {
             if let Some(existing) = self.remotes.iter().find(|r| r.host == host) {
                 id = existing.id.clone();
@@ -200,9 +170,8 @@ impl ExternalSessionsView {
         }
         if id == "local"
             || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            || (cli.is_empty() && !node.is_empty())
         {
-            self.notice = Some("Invalid machine ID or manual CLI settings.".into());
+            self.notice = Some("Invalid machine ID.".into());
             cx.notify();
             return;
         }
@@ -211,7 +180,7 @@ impl ExternalSessionsView {
             cx.notify();
             return;
         }
-        if self.password_auth && (!host.contains('@') || !cli.is_empty()) {
+        if self.password_auth && !host.contains('@') {
             self.notice = Some("Password authentication requires direct username@host and automatic discovery.".into());
             cx.notify();
             return;
@@ -252,8 +221,8 @@ impl ExternalSessionsView {
         let remote = Remote {
             id,
             host,
-            cli,
-            node: (!node.is_empty()).then_some(node),
+            cli: String::new(),
+            node: None,
             password_auth: self.password_auth,
             remember_password: self.password_auth && self.remember_password,
         };
@@ -269,14 +238,11 @@ impl ExternalSessionsView {
         for field in [
             &self.remote_id,
             &self.remote_host,
-            &self.remote_cli,
-            &self.remote_node,
             &self.password,
         ] {
             field.update(cx, |state, cx| state.set_value("", window, cx));
         }
         self.notice = None;
-        self.advanced_remote = false;
         self.password_auth = false;
         self.remember_password = false;
         cx.notify();
@@ -295,8 +261,6 @@ impl ExternalSessionsView {
         if [
             &self.remote_id,
             &self.remote_host,
-            &self.remote_cli,
-            &self.remote_node,
         ]
         .iter()
         .any(|field| !Self::value(field, cx).is_empty())
@@ -306,14 +270,10 @@ impl ExternalSessionsView {
             cx.notify();
             return;
         }
-        let node = Self::value(&self.node, cx);
         let config = Config {
             enabled: self.enabled,
-            automatic_local: self.automatic_local,
-            bin: Self::value(&self.bin, cx).into(),
-            cli: Self::value(&self.cli, cx).into(),
-            node: (!node.is_empty()).then(|| node.into()),
             remotes: self.remotes.clone(),
+            ..Config::default()
         };
         if let Err(error) = config.sources() {
             self.notice = Some(error);
@@ -402,12 +362,9 @@ impl ExternalSessionsView {
         if self.saving { return; }
         let config = cx.global::<ExternalDiscovery>().config.clone();
         self.enabled = config.enabled;
-        self.automatic_local = config.automatic_local;
-        self.advanced_local = !config.automatic_local || config.remotes.iter().any(|r| !r.cli.is_empty());
         self.show_add_machine = false;
         self.editing_machine = false;
         self.remove_candidate = None;
-        self.advanced_remote = false;
         self.password_auth = false;
         self.remember_password = false;
         self.remotes = config.remotes.clone();
@@ -416,11 +373,7 @@ impl ExternalSessionsView {
         self.ssh_selected.clear();
         self.install_review = None;
         for (field, value) in [
-            (&self.bin, config.bin.to_string_lossy().into_owned()),
-            (&self.cli, config.cli.to_string_lossy().into_owned()),
-            (&self.node, config.node.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()),
             (&self.remote_id, String::new()), (&self.remote_host, String::new()),
-            (&self.remote_cli, String::new()), (&self.remote_node, String::new()),
             (&self.password, String::new()),
         ] {
             field.update(cx, |s, cx| s.set_value(value, window, cx));
@@ -589,12 +542,11 @@ impl ExternalSessionsView {
     }
 
     fn clear_machine_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for field in [&self.remote_id, &self.remote_host, &self.remote_cli, &self.remote_node, &self.password] {
+        for field in [&self.remote_id, &self.remote_host, &self.password] {
             field.update(cx, |s, cx| s.set_value("", window, cx));
         }
         self.password_auth = false;
         self.remember_password = false;
-        self.advanced_remote = false;
         self.editing_machine = false;
         self.ssh_selected.clear();
         self.ssh_notice = None;
@@ -606,13 +558,10 @@ impl ExternalSessionsView {
         self.show_add_machine = true;
         self.editing_machine = true;
         self.remove_candidate = None;
-        self.advanced_remote = !remote.cli.is_empty();
         self.password_auth = remote.password_auth;
         self.remember_password = remote.remember_password;
         self.remote_id.update(cx, |s, cx| s.set_value(remote.id, window, cx));
         self.remote_host.update(cx, |s, cx| s.set_value(remote.host, window, cx));
-        self.remote_cli.update(cx, |s, cx| s.set_value(remote.cli, window, cx));
-        self.remote_node.update(cx, |s, cx| s.set_value(remote.node.unwrap_or_default(), window, cx));
         self.notice = None;
         cx.notify();
     }
@@ -835,11 +784,6 @@ impl ExternalSessionsView {
                         this.password_auth = !this.password_auth;
                         this.remember_password = false;
                         this.password.update(cx, |s, cx| s.set_value("", window, cx));
-                        if this.password_auth {
-                            this.advanced_remote = false;
-                            this.remote_cli.update(cx, |s, cx| s.set_value("", window, cx));
-                            this.remote_node.update(cx, |s, cx| s.set_value("", window, cx));
-                        }
                         cx.notify();
                     }))))
             .when(self.password_auth, |d| d
@@ -856,21 +800,6 @@ impl ExternalSessionsView {
                             }
                         }))))
                 .child(div().text_xs().text_color(ui::muted()).child("Direct SSH requires a trusted host. Without Remember, the password stays in memory until GPUI exits.")))
-            .when((self.show_advanced || self.advanced_remote) && !self.password_auth, |d| d.child(Button::new("external-advanced-remote").small().ghost()
-                .label(if self.advanced_remote { "Use automatic discovery" } else { "Advanced remote settings" })
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if this.saving { return; }
-                    this.advanced_remote = !this.advanced_remote;
-                    if !this.advanced_remote {
-                        this.remote_cli.update(cx, |s, cx| s.set_value("", window, cx));
-                        this.remote_node.update(cx, |s, cx| s.set_value("", window, cx));
-                    }
-                    cx.notify();
-                }))))
-            .when(!self.password_auth && self.advanced_remote, |d| d
-                .child(Self::field("Machine ID (optional)", &self.remote_id))
-                .child(Self::field("Remote CLI (manual)", &self.remote_cli))
-                .child(Self::field("Remote Node (optional)", &self.remote_node)))
             .child(h_flex().gap_2().justify_end()
                 .child(Button::new("machines-cancel-add").small().ghost().label("Cancel")
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -897,35 +826,9 @@ impl ExternalSessionsView {
                 .child(div().flex_1().text_sm().child("Advanced settings"))
                 .child(Button::new("machines-advanced-toggle").small().ghost().label(if self.show_advanced { "Hide" } else { "Show" })
                     .on_click(cx.listener(|this, _, _, cx| { this.show_advanced = !this.show_advanced; cx.notify(); }))))
-            .when(self.show_advanced, |d| d.child(h_flex().gap_2()
-                .child(div().flex_1().text_sm().child("Local discovery"))
-                .child(ui::segmented(
-                    "external-local-mode",
-                    &["Automatic", "Manual"],
-                    Some(usize::from(!self.automatic_local)),
-                    cx.listener(|this, index: &usize, _, cx| {
-                        this.automatic_local = *index == 0;
-                        if !this.automatic_local { this.advanced_local = true; }
-                        cx.notify();
-                    }),
-                ))))
-            .when(self.show_advanced && self.automatic_local, |d| d.child(
-                div().text_xs().text_color(ui::muted()).child("Start Gentle Shell with the updated bridge extension once. The local machine will be discovered without paths.")
+            .when(self.show_advanced, |d| d.child(
+                div().text_xs().text_color(ui::muted()).child("Automatic discovery uses the bridge registered by Gentle Shell on each machine. No executable paths are required.")
             ))
-            .when(self.show_advanced && self.automatic_local, |d| d.child(
-                Button::new("external-advanced-local").small().ghost()
-                    .label(if self.advanced_local { "Hide advanced paths" } else { "Advanced paths (legacy SSH)" })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.advanced_local = !this.advanced_local;
-                        cx.notify();
-                    }))
-            ))
-            .when(self.show_advanced && (!self.automatic_local || self.advanced_local), |d| d
-                .child(Self::field("Discovery executable", &self.bin))
-                .child(Self::field("Local CLI", &self.cli))
-                .child(Self::field("Local Node (optional)", &self.node)))
-            .when(self.show_advanced, |d| d.child(Button::new("external-save-config").primary().label(if self.saving { "Applying…" } else { "Save advanced settings" })
-                .on_click(cx.listener(|this, _, _, cx| this.apply(cx)))))
             .when(self.show_advanced, |d| d.child(v_flex().gap_2()
             .child(div().pt_3().font_weight(FontWeight::SEMIBOLD).child("Install / update session bridge"))
             .child(div().text_xs().text_color(ui::muted()).child("Choose a computer and install the compatible bridge. Existing agents are not stopped."))
