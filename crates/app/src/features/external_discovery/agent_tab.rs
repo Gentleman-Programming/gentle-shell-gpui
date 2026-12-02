@@ -10,7 +10,7 @@ use gpui_kit::*;
 
 use super::{ExternalDiscovery, WorkspaceKey, attachment::Key, chat_stream, prompt, transcript_view};
 use crate::shared::{overlay::{LiveLayer, LiveSlots}, ui};
-use crate::features::session::{ChatFoldAction, RemoteChatList, chat_is_narrow, input_style, shared_composer_bar, shared_composer_card, shared_composer_pill, shared_composer_prompt, shared_composer_shell, shared_composer_soft, shared_prompt_strip, shared_jump_down, shared_run_line, shared_style_action};
+use crate::features::session::{ChatFoldAction, RemoteChatList, chat_is_narrow, input_style, shared_action_ring, shared_composer_bar, shared_composer_card, shared_composer_pill, shared_composer_prompt, shared_composer_shell, shared_composer_soft, shared_prompt_strip, shared_jump_down, shared_run_line, shared_style_action};
 use gentle_core::input_style::InputStyle;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -553,7 +553,7 @@ impl Render for ExternalAgentView {
         let status = if self.working(cx) { "Working" } else if entry.is_none() && can_retry { "Available" } else if disconnected { "Offline" } else { "External" };
         let style = input_style::style(cx);
         let stop = working || stopping;
-        let action = div().flex_shrink_0().child(shared_style_action(
+        let action = div().relative().flex_shrink_0().child(shared_style_action(
             style, stop, if stop { !can_stop } else { !ready || !valid }, "Send", false,
             cx.listener(move |this, _, window, cx| {
                 if stop {
@@ -562,7 +562,7 @@ impl Render for ExternalAgentView {
                     this.submit(window, cx);
                 }
             }),
-        ));
+        )).children(shared_action_ring(&self.live_slots, style, live && working));
         let text = div().min_w_0().text_size(rems(14. / 16.))
             .child(Textarea::new(&self.composer).appearance(false).disabled(pending));
         let controls = || h_flex().w_full().min_w_0().gap_1p5().items_center()
