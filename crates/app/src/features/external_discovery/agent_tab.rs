@@ -1,16 +1,17 @@
 //! A native pane backed by the external runtime's transcript and explicit prompt control.
 //! This view never constructs a SessionView or a PiProcess.
-use std::{cell::Cell, collections::HashSet, rc::Rc};
+use std::{cell::Cell, collections::HashSet, rc::Rc, time::{Duration, Instant}};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{ExternalDiscovery, WorkspaceKey, attachment::Key, chat_stream, prompt, transcript_view};
+use super::{ExternalDiscovery, WorkspaceKey, attachment::Key, advanced::{self, Action}, chat_stream, prompt, transcript_view};
 use crate::shared::{overlay::{LiveLayer, LiveSlots}, ui};
-use crate::features::session::{ChatFoldAction, ComposerLayout, RemoteChatList, chat_is_narrow, chat_is_tiny, external_composer_controls, input_style, shared_action_ring, shared_attach_button, shared_composer_dock, shared_composer_layout, shared_composer_shell, shared_jump_down, shared_run_line, shared_style_action};
+use crate::features::session::{ChatFoldAction, ComposerLayout, RemoteChatList, chat_is_narrow, chat_is_tiny, external_composer_controls, external_effort_button, external_model_button, input_style, shared_action_ring, shared_attach_button, shared_composer_dock, shared_composer_layout, shared_composer_shell, shared_jump_down, shared_run_line, shared_style_action};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExternalAgentRequest {
@@ -122,6 +123,18 @@ pub struct ExternalAgentView {
     list_epoch: Option<(u64, u64)>,
     list_seq: Option<u64>,
     list_live: bool,
+    advanced: Option<advanced::State>,
+    advanced_busy: bool,
+    advanced_loading: bool,
+    advanced_checked: Option<Instant>,
+    advanced_notice: Option<String>,
+    advanced_panel: bool,
+    advanced_name: Entity<InputState>,
+    _advanced_name_subscription: Subscription,
+    project_directory: Option<advanced::Directory>,
+    project_text: Option<String>,
+    confirm_launch: bool,
+    confirm_compact: bool,
 }
 
 impl ExternalAgentView {
@@ -141,12 +154,14 @@ impl ExternalAgentView {
         });
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search conversation…"));
         let search_subscription = cx.subscribe_in(&search, window, |_, _, _: &InputEvent, _, cx| cx.notify());
+        let advanced_name = cx.new(|cx| InputState::new(window, cx).placeholder("Conversation name"));
+        let advanced_name_subscription = cx.subscribe_in(&advanced_name, window, |_, _, _: &InputEvent, _, cx| cx.notify());
         let live_slots = LiveSlots::default();
         let live_layer = cx.new(|_| LiveLayer::new(live_slots.clone()));
         Self {
             descriptor,
             focus: cx.focus_handle(),
-            _subscription: cx.observe_global::<ExternalDiscovery>(|_, cx| cx.notify()),
+            _subscription: cx.observe_global::<ExternalDiscovery>(|this, cx| { this.refresh_advanced(false, cx); cx.notify(); }),
             _composer_subscription: composer_subscription,
             _style_subscription: input_style::follow(cx),
             _search_subscription: search_subscription,
@@ -170,13 +185,25 @@ impl ExternalAgentView {
             list_epoch: None,
             list_seq: None,
             list_live: false,
+            advanced: None,
+            advanced_busy: false,
+            advanced_loading: false,
+            advanced_checked: None,
+            advanced_notice: None,
+            advanced_panel: false,
+            advanced_name,
+            _advanced_name_subscription: advanced_name_subscription,
+            project_directory: None,
+            project_text: None,
+            confirm_launch: false,
+            confirm_compact: false,
         }
     }
 
     pub(crate) fn live_layer(&self) -> Entity<LiveLayer> { self.live_layer.clone() }
 
     fn can_send(&self, cx: &App) -> bool {
-        if !self.sending_enabled { return false; }
+        if !self.sending_enabled || self.advanced_busy || self.advanced.as_ref().is_some_and(|state| !state.enabled) { return false; }
         let key = self.descriptor.request.key();
         let Some(catalog) = cx.try_global::<ExternalDiscovery>() else { return false; };
         catalog.target(&key).is_some()
@@ -189,7 +216,7 @@ impl ExternalAgentView {
     }
 
     fn stoppable_turn(&self, cx: &App) -> Option<u64> {
-        if !self.sending_enabled { return None; }
+        if !self.sending_enabled || self.advanced_busy || self.advanced.as_ref().is_some_and(|state| !state.enabled) { return None; }
         let key = self.descriptor.request.key();
         let catalog = cx.try_global::<ExternalDiscovery>()?;
         catalog.target(&key)?;
@@ -343,6 +370,7 @@ impl ExternalAgentView {
         }) {
             self.connect(cx);
         }
+        self.refresh_advanced(false, cx);
     }
 
     pub fn was_selected(&self) -> bool { self.selected }
@@ -385,6 +413,91 @@ impl ExternalAgentView {
 }
 
 impl ExternalAgentView {
+    fn advanced_allowed(&self, action: Action, cx: &App) -> bool {
+        if self.advanced_busy || self.advanced_loading || !self.sending_enabled { return false; }
+        let key = self.descriptor.request.key();
+        let Some(catalog) = cx.try_global::<ExternalDiscovery>() else { return false; };
+        let live = catalog.chats.get(&key).is_some_and(|entry| entry.phase == chat_stream::Phase::Live);
+        live && catalog.target(&key).is_some()
+            && self.advanced.as_ref().is_some_and(|state| state.permits(action))
+            && (!action.mutates() || self.can_send(cx))
+    }
+
+    /// Refresh only selected readers during the existing discovery poll.
+    fn refresh_advanced(&mut self, force: bool, cx: &mut Context<Self>) {
+        if !self.selected || self.advanced_busy || self.advanced_loading || (!force && self.advanced_checked.is_some_and(|at| at.elapsed() < Duration::from_secs(15))) {
+            return;
+        }
+        let key = self.descriptor.request.key();
+        let Some(catalog) = cx.try_global::<ExternalDiscovery>() else { return; };
+        if !catalog.chats.get(&key).is_some_and(|entry| entry.phase == chat_stream::Phase::Live) { return; }
+        let Some(source) = catalog.target(&key) else { return; };
+        self.advanced_checked = Some(Instant::now());
+        self.advanced_loading = true;
+        let task = cx.background_executor().spawn(async move { advanced::request(source, key.instance, Action::State, None).await });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.advanced_loading = false;
+                this.advanced = result.ok().and_then(|value| serde_json::from_value(value).ok());
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn run_advanced(&mut self, action: Action, value: Option<String>, cx: &mut Context<Self>) {
+        if !self.advanced_allowed(action, cx) { return; }
+        let key = self.descriptor.request.key();
+        let Some(source) = cx.global::<ExternalDiscovery>().target(&key) else { return; };
+        self.advanced_busy = true;
+        self.advanced_notice = Some("Requesting operation on original host…".into());
+        self.confirm_launch = false;
+        self.confirm_compact = false;
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            let result = advanced::request(source.clone(), key.instance.clone(), action, value).await;
+            let state = if action.mutates() {
+                advanced::request(source, key.instance, Action::State, None).await.ok().and_then(|data| serde_json::from_value::<advanced::State>(data).ok())
+            } else { None };
+            (result, state)
+        });
+        cx.spawn(async move |this, cx| {
+            let (result, state) = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.advanced_busy = false;
+                if action.mutates() {
+                    this.advanced = state;
+                    this.advanced_checked = Some(Instant::now());
+                }
+                match result {
+                    Ok(data) => {
+                        this.advanced_notice = Some(match action {
+                            Action::Launch => "Persistent agent requested. It will appear when its bridge registers.".into(),
+                            Action::Compact => "Compaction completed on the original agent.".into(),
+                            _ => "Operation completed on the original host.".into(),
+                        });
+                        match action {
+                            Action::Files => {
+                                this.project_directory = serde_json::from_value(data).ok();
+                                this.project_text = None;
+                            }
+                            Action::ReadFile | Action::GitStatus | Action::GitLog | Action::GitDiff => {
+                                this.project_text = serde_json::from_value::<advanced::TextResult>(data).ok().map(|result| result.text);
+                            }
+                            _ => {}
+                        }
+                    }
+                    Err(error) => {
+                        this.advanced_notice = Some(if action.mutates() {
+                            format!("{error}. Inspect the original agent before repeating a mutation.")
+                        } else { error });
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
     fn jump_search(&mut self, forward: bool, cx: &mut Context<Self>) {
         let count = self.search_hits.len();
         if count == 0 { return; }
