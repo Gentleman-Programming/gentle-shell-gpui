@@ -197,6 +197,31 @@ mod tests {
     }
 
     #[test]
+    fn stop_waits_for_authoritative_turn_end() {
+        use super::super::chat_stream::Status;
+        let pending = StopState::Pending { id: "stop".into(), turn: 4 };
+        assert!(pending.blocks());
+        assert!(!pending.completed(Status::Idle, None));
+        let waiting = StopState::finish("stop".into(), 4, Ok(Code::AbortRequested));
+        assert!(waiting.blocks());
+        assert!(!waiting.completed(Status::Working, Some(4)));
+        assert!(waiting.completed(Status::Idle, None));
+        assert!(waiting.completed(Status::Working, Some(5)));
+        let uncertain = StopState::finish("stop".into(), 4, Err("lost receipt".into()));
+        assert!(uncertain.blocks());
+        assert!(!uncertain.completed(Status::Working, Some(4)));
+        assert!(!StopState::finish("stop".into(), 4, Ok(Code::StaleTurn)).blocks());
+    }
+
+    #[test]
+    fn abort_receipts_are_not_interchangeable_with_prompt_receipts() {
+        let receipt = serde_json::json!({"version":1,"type":"control_result","instanceId":"runtime","id":"request","action":"abort_turn","ok":true,"code":"abort_requested"});
+        let bytes = serde_json::to_vec(&receipt).unwrap();
+        assert_eq!(decode(&bytes, "runtime", "request", true), Ok(Code::AbortRequested));
+        assert!(decode(&bytes, "runtime", "request", false).is_err());
+    }
+
+    #[test]
     fn receipt_must_match_instance_request_and_action() {
         let receipt = serde_json::json!({"version":1,"type":"control_result","instanceId":"runtime","id":"request","action":"send_prompt","ok":true,"code":"dispatched"});
         let bytes = serde_json::to_vec(&receipt).unwrap();
