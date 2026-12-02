@@ -8,7 +8,22 @@ pub(super) const ACTIVITY_BAR_WIDTH: f32 = 42.;
 struct ShortcutDrag(LayoutTool);
 
 impl Workspace {
+    pub(super) fn active_external_agent(&self) -> Option<Entity<crate::features::external_discovery::ExternalAgentView>> {
+        if self.external_space().is_none() { return None; }
+        self.focused_pane().and_then(|id| self.panes.get(&id))
+            .and_then(|pane| pane.item.view.clone().downcast::<crate::features::external_discovery::ExternalAgentView>().ok())
+    }
+
+    pub(super) fn reveal_external_project(&mut self, _tool: LayoutTool, cx: &mut Context<Self>) {
+        if self.external_space().is_none() { return; }
+        self.files_sidebar_motion.requested_at = Some(std::time::Instant::now());
+        if !self.sidebar_visible { self.toggle_sidebar(cx); }
+        cx.emit(WorkspaceEvent::FilesVisibilityChanged(false));
+        cx.notify();
+    }
+
     pub(super) fn active_right_tool(&self, cx: &App) -> LayoutTool {
+        if let Some(agent) = self.active_external_agent() { return agent.read(cx).project_section(); }
         if self.sidebar_history_active {
             LayoutTool::History
         } else if self.sidebar_memory_active {
@@ -28,8 +43,8 @@ impl Workspace {
         }
     }
 
-    pub(super) fn right_sidebar_view(&self) -> Option<AnyView> {
-        if self.external_space().is_some() { return None; }
+    pub(super) fn right_sidebar_view(&self, cx: &App) -> Option<AnyView> {
+        if self.external_space().is_some() { return self.active_external_agent().and_then(|agent| agent.read(cx).project_dock()); }
         if self.sidebar_history_active {
             self.sidebar_history
                 .as_ref()
@@ -185,7 +200,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.external_space().is_some() { return; }
+        if self.external_space().is_some() { self.select_right_tool(LayoutTool::History, window, cx); return; }
         self.ensure_sidebar_history(cwd, window, cx);
         self.files_sidebar_motion.requested_at = Some(std::time::Instant::now());
         self.sidebar_history_active = true;
@@ -252,7 +267,18 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.external_space().is_some() {
-            window.push_notification(Notification::info("Local project tools are not available in an external workspace."), cx);
+            if !matches!(tool, LayoutTool::Files | LayoutTool::Git | LayoutTool::History) {
+                window.push_notification(Notification::info("This tool is not available in the external workspace."), cx);
+                return;
+            }
+            if let Some(agent) = self.active_external_agent() {
+                if self.sidebar_visible && agent.read(cx).project_section() == tool {
+                    self.request_sidebar(cx);
+                } else {
+                    agent.update(cx, |agent, cx| agent.select_project_tool(tool, window, cx));
+                    self.reveal_external_project(tool, cx);
+                }
+            }
             return;
         }
         // History is a section of Git in Expanded, including when the dock
