@@ -233,7 +233,7 @@ pub(super) async fn inspect_bridge(host: &str, password: Option<&Arc<Secret>>) -
         Err(error) => return BridgeStatus::Unverified(error),
     };
     let script = if unix {
-        format!("sh -c {} bridge-probe {}", quote(diagnostics::UNIX_SCRIPT), quote(&root))
+        format!("sh -c {} bridge-probe {}", quote(&diagnostics::unix_probe_script()), quote(&root))
     } else {
         // UTF-8 avoids cmd.exe's 8191 character command limit.
         let script = format!("$registeredRoot={}\n{}", ps_quote(&root), diagnostics::WINDOWS_SCRIPT);
