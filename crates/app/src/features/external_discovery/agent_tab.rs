@@ -9,7 +9,8 @@ use gpui_kit::*;
 
 use super::{ExternalDiscovery, WorkspaceKey, attachment::Key, chat_stream, prompt, transcript_view};
 use crate::shared::ui;
-use crate::features::session::{shared_composer_card, shared_composer_shell, shared_send_button, shared_stop_button};
+use crate::features::session::{input_style, shared_composer_bar, shared_composer_card, shared_composer_pill, shared_composer_prompt, shared_composer_shell, shared_composer_soft, shared_style_action};
+use gentle_core::input_style::InputStyle;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExternalAgentRequest {
@@ -99,6 +100,7 @@ pub struct ExternalAgentView {
     focus: FocusHandle,
     _subscription: Subscription,
     _composer_subscription: Subscription,
+    _style_subscription: Subscription,
     composer: Entity<TextareaState>,
     sending_enabled: bool,
     composer_focused: bool,
@@ -111,7 +113,7 @@ pub struct ExternalAgentView {
 
 impl ExternalAgentView {
     pub fn new(descriptor: ExternalAgentDescriptor, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let composer = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8)
+        let composer = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 10)
             .submit_on_enter(true).placeholder("Message the external agent"));
         let composer_subscription = cx.subscribe_in(&composer, window, |this, _, event: &InputEvent, window, cx| {
             match event {
@@ -129,6 +131,7 @@ impl ExternalAgentView {
             focus: cx.focus_handle(),
             _subscription: cx.observe_global::<ExternalDiscovery>(|_, cx| cx.notify()),
             _composer_subscription: composer_subscription,
+            _style_subscription: input_style::follow(cx),
             composer,
             sending_enabled: false,
             composer_focused: false,
@@ -389,6 +392,35 @@ impl Render for ExternalAgentView {
         let ready = self.can_send(cx);
         let valid = prompt::valid_prompt(&self.composer.read(cx).value());
         let status = if self.working(cx) { "Working" } else if entry.is_none() && can_retry { "Available" } else if disconnected { "Offline" } else { "External" };
+        let style = input_style::style(cx);
+        let stop = working || stopping;
+        let action = div().flex_shrink_0().child(shared_style_action(
+            style, stop, if stop { !can_stop } else { !ready || !valid }, "Send", false,
+            cx.listener(move |this, _, window, cx| {
+                if stop {
+                    if let Some(turn) = stop_turn { this.stop_turn(turn, cx); }
+                } else {
+                    this.submit(window, cx);
+                }
+            }),
+        ));
+        let text = div().min_w_0().text_size(rems(14. / 16.))
+            .child(Textarea::new(&self.composer).appearance(false).disabled(pending));
+        let controls = || h_flex().w_full().min_w_0().gap_1p5().items_center()
+            .child(div().flex_1().min_w_0().truncate().text_xs().text_color(ui::muted())
+                .child(self.descriptor.title.clone()));
+        let composer = match style {
+            InputStyle::Card => shared_composer_card(
+                shared_composer_shell(self.composer_focused, px(0.)), None,
+                text, controls().child(action), false,
+            ),
+            InputStyle::Bar => shared_composer_bar(None, text, controls().child(action)),
+            InputStyle::Prompt => v_flex().gap_1()
+                .child(shared_composer_prompt(None, text, self.composer_focused))
+                .child(controls().font_family(ui::mono()).bg(ui::well()).px_2().child(action)),
+            InputStyle::Pill => shared_composer_pill(None, text, None, action, controls(), self.composer_focused),
+            InputStyle::Soft => shared_composer_soft(None, text, controls().child(action), self.composer_focused),
+        };
         v_flex().size_full().min_h_0().min_w_0().overflow_hidden().track_focus(&self.focus)
             .child(h_flex().flex_shrink_0().gap_2().p_3().border_b_1().border_color(ui::border())
                 .child(Icon::new(IconName::Globe).small().text_color(ui::muted()))
@@ -423,26 +455,7 @@ impl Render for ExternalAgentView {
                 .when(self.sending_enabled, |d| d
                     .child(div().text_xs().text_color(ui::muted()).child("Enable external control in the original terminal with /gentle-session-bridge enable. Only plain text prompts are supported."))
                     .child(h_flex().w_full().justify_center().child(
-                        div().w_full().min_w_0().max_w(rems(720. / 16.))
-                            .child(shared_composer_card(
-                                shared_composer_shell(self.composer_focused, px(0.)),
-                                None,
-                                div().min_w_0().text_size(rems(14. / 16.))
-                                    .child(Textarea::new(&self.composer).appearance(false).disabled(pending)),
-                                h_flex().w_full().min_w_0().gap_1p5().items_center()
-                                    .child(div().flex_1().min_w_0().truncate().text_xs().text_color(ui::muted())
-                                        .child(self.descriptor.title.clone()))
-                                    .when(working || stopping, |d| d.child(
-                                        shared_stop_button("external-agent-stop", !can_stop)
-                                            .tooltip(if stopping { "Stopping…" } else { "Stop external agent" })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(turn) = stop_turn { this.stop_turn(turn, cx); }
-                                            }))))
-                                    .when(!working && !stopping, |d| d.child(
-                                        shared_send_button("external-agent-send", !ready || !valid, "Send")
-                                            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))))),
-                                false,
-                            )),
+                        div().w_full().min_w_0().max_w(rems(720. / 16.)).child(composer),
                     )))
                 .when_some(stop_state, |d, state| d.child(div().text_xs().text_color(if uncertain_stop { ui::warning() } else { ui::muted() }).child(state.message())))
                 .when(uncertain_stop, |d| d.child(Button::new("external-stop-acknowledge").small().ghost()
