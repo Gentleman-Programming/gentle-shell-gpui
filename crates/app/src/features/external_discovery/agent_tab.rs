@@ -1,16 +1,16 @@
 //! A native pane backed by the external runtime's transcript and explicit prompt control.
 //! This view never constructs a SessionView or a PiProcess.
-use std::{collections::HashSet, rc::Rc};
+use std::{cell::Cell, collections::HashSet, rc::Rc};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{ExternalDiscovery, WorkspaceKey, attachment::Key, chat_stream, prompt, transcript_view};
 use crate::shared::ui;
-use crate::features::session::{ChatFoldAction, RemoteChatList, input_style, shared_composer_bar, shared_composer_card, shared_composer_pill, shared_composer_prompt, shared_composer_shell, shared_composer_soft, shared_style_action};
+use crate::features::session::{ChatFoldAction, RemoteChatList, chat_is_narrow, input_style, shared_composer_bar, shared_composer_card, shared_composer_pill, shared_composer_prompt, shared_composer_shell, shared_composer_soft, shared_style_action};
 use gentle_core::input_style::InputStyle;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,6 +107,7 @@ pub struct ExternalAgentView {
     composer_focused: bool,
     selected: bool,
     list: RemoteChatList,
+    pane_width: Rc<Cell<f32>>,
     toggled: HashSet<String>,
     list_rows: Vec<(bool, String, u64)>,
     list_epoch: Option<(u64, u64)>,
@@ -140,6 +141,7 @@ impl ExternalAgentView {
             composer_focused: false,
             selected: false,
             list: RemoteChatList::new(),
+            pane_width: Rc::new(Cell::new(10_000.)),
             toggled: HashSet::new(),
             list_rows: Vec::new(),
             list_epoch: None,
@@ -382,7 +384,7 @@ impl ExternalAgentView {
                 cx.notify();
             });
         });
-        transcript_view::render_row(row, self.list_live, self.list.narrow(window.rem_size()), &self.toggled, &toggle, cx)
+        transcript_view::render_row(row, self.list_live, chat_is_narrow(self.pane_width.get(), window.rem_size()), &self.toggled, &toggle, cx)
     }
 }
 
@@ -461,10 +463,13 @@ impl Render for ExternalAgentView {
         let controls = || h_flex().w_full().min_w_0().gap_1p5().items_center()
             .child(div().flex_1().min_w_0().truncate().text_xs().text_color(ui::muted())
                 .child(self.descriptor.title.clone()));
+        let narrow = chat_is_narrow(self.pane_width.get(), window.rem_size());
+        let width = self.pane_width.clone();
+        let view = cx.entity_id();
         let composer = match style {
             InputStyle::Card => shared_composer_card(
                 shared_composer_shell(self.composer_focused, px(0.)), None,
-                text, controls().child(action), self.list.narrow(window.rem_size()),
+                text, controls().child(action), narrow,
             ),
             InputStyle::Bar => shared_composer_bar(None, text, controls().child(action)),
             InputStyle::Prompt => v_flex().gap_1()
@@ -473,7 +478,17 @@ impl Render for ExternalAgentView {
             InputStyle::Pill => shared_composer_pill(None, text, None, action, controls(), self.composer_focused),
             InputStyle::Soft => shared_composer_soft(None, text, controls().child(action), self.composer_focused),
         };
-        v_flex().size_full().min_h_0().min_w_0().overflow_hidden().track_focus(&self.focus)
+        v_flex().size_full().min_h_0().min_w_0().relative().overflow_hidden().track_focus(&self.focus)
+            .child(canvas(
+                move |bounds, _, cx| {
+                    let w = f32::from(bounds.size.width);
+                    if (w - width.get()).abs() > 1. {
+                        width.set(w);
+                        cx.notify(view);
+                    }
+                },
+                |_, _, _, _| {},
+            ).absolute().size_full())
             .child(h_flex().flex_shrink_0().gap_2().p_3().border_b_1().border_color(ui::border())
                 .child(Icon::new(IconName::Globe).small().text_color(ui::muted()))
                 .child(v_flex().flex_1().min_w_0().gap_1()
