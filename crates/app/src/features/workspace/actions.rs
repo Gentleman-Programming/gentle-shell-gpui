@@ -205,6 +205,17 @@ impl Workspace {
         if self.project_tools_root().is_some() {
             self.reveal_right_tool(LayoutTool::Git, window, cx);
             cx.emit(WorkspaceEvent::FocusSidebar(SidebarFocus::Changes));
+        } else if self.external_space().is_some() {
+            if let Err(error) = self.ensure_remote_changes(window, cx) {
+                window.push_notification(Notification::warning(error), cx);
+                return;
+            }
+            if !self.sidebar_visible {
+                self.toggle_sidebar(cx);
+            }
+            if let Some((_, view)) = &self.sidebar_remote_changes {
+                view.read(cx).focus_handle(cx).focus(window, cx);
+            }
         }
     }
 
@@ -491,6 +502,10 @@ impl Workspace {
             self.files_sidebar_motion.requested_at = Some(std::time::Instant::now());
         }
         self.files_sidebar_motion.suspended = false;
+        if let Some((_, view)) = &self.sidebar_remote_changes {
+            let visible = self.sidebar_visible;
+            view.update(cx, |view, cx| view.set_visible(visible, cx));
+        }
         cx.emit(WorkspaceEvent::FilesVisibilityChanged(
             self.files_sidebar_visible(),
         ));
