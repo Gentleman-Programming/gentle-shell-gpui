@@ -44,6 +44,7 @@ impl BridgeStatus {
     pub(super) fn install_conflict(&self, requested: &str) -> Option<&'static str> {
         match self {
             Self::Checking => Some("Wait for the bridge check to finish."),
+            Self::Unverified(_) => Some("Bridge inspection was inconclusive. Resolve the diagnostic or reconnect before installing."),
             Self::Installed { managed: false, .. } => Some("The registered bridge is in a custom or legacy location. Migrate or remove that registration manually before installing another copy."),
             Self::Installed { source: None, .. } => Some("The installed revision is unknown or modified. Verify or repair the checkout before updating."),
             Self::Installed { source: Some(source), .. } if !same_repository(source, requested) =>
