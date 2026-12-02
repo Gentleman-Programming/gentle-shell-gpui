@@ -585,7 +585,7 @@ impl Workspace {
                             ))
                             .item(entry(
                                 IconName::Globe,
-                                "External sessions",
+                                "Machines",
                                 "Discover running agents on local and remote machines",
                                 "",
                                 |this, window, cx| this.open_external_sessions(window, cx),

@@ -725,26 +725,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.layout_profiles.current().placement(LayoutTool::ExternalWorkspaces)
-            != ToolPlacement::Hidden
-        {
-            if self.overlay.is_some() {
-                self.close_overlay(window, cx);
-            }
-            self.reveal_right_tool(LayoutTool::ExternalWorkspaces, window, cx);
-            self.ensure_sidebar_external(window, cx);
-            if let Some((view, _)) = &self.sidebar_external {
-                view.update(cx, |view, cx| {
-                    if let Some(key) = key {
-                        view.show_workspace(key);
-                    } else {
-                        view.show_all_workspaces();
-                    }
-                    cx.notify();
-                });
-            }
-            return;
-        }
         use crate::features::external_discovery::{Close, ExternalSessionsView};
         let view = cx.new(|cx| {
             let mut view = ExternalSessionsView::new(window, cx);

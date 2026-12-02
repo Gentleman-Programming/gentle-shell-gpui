@@ -19,13 +19,14 @@ pub enum LayoutTool {
     Tower,
     Profiles,
     Sessions,
+    // Legacy saved layout value; Machines now opens in a separate screen.
     ExternalWorkspaces,
     Providers,
     Configuration,
 }
 
 impl LayoutTool {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 13] = [
         Self::Files,
         Self::Git,
         Self::History,
@@ -37,7 +38,6 @@ impl LayoutTool {
         Self::Tower,
         Self::Profiles,
         Self::Sessions,
-        Self::ExternalWorkspaces,
         Self::Providers,
         Self::Configuration,
     ];
@@ -85,7 +85,6 @@ impl LayoutTool {
                 | Self::History
                 | Self::Engram
                 | Self::Agents
-                | Self::ExternalWorkspaces
         )
     }
 
@@ -170,9 +169,7 @@ impl LayoutProfile {
                 .into_iter()
                 .map(|tool| ToolShortcut {
                     tool,
-                    placement: if tool == LayoutTool::ExternalWorkspaces {
-                        ToolPlacement::Hidden
-                    } else if expanded && tool != LayoutTool::History {
+                    placement: if expanded && tool != LayoutTool::History {
                         ToolPlacement::Right
                     } else {
                         ToolPlacement::Hidden
@@ -265,7 +262,7 @@ impl LayoutProfile {
         }
         let mut seen = Vec::new();
         self.shortcuts.retain(|s| {
-            if seen.contains(&s.tool) {
+            if !LayoutTool::ALL.contains(&s.tool) || seen.contains(&s.tool) {
                 false
             } else {
                 seen.push(s.tool);
@@ -281,10 +278,7 @@ impl LayoutProfile {
         if preset == LayoutPreset::Expanded {
             self.place(LayoutTool::History, ToolPlacement::Hidden);
         }
-        if !self.dock.docked()
-            || (self.dock == LayoutTool::ExternalWorkspaces
-                && self.placement(LayoutTool::ExternalWorkspaces) == ToolPlacement::Hidden)
-        {
+        if !self.dock.docked() {
             self.dock = LayoutTool::Files;
         }
         self.tabs_width = gentle_core::workspaces::saved_sidebar_width(self.tabs_width);
@@ -553,7 +547,6 @@ mod tests {
                 LayoutTool::History,
                 LayoutTool::Engram,
                 LayoutTool::Agents,
-                LayoutTool::ExternalWorkspaces,
             ]
         );
         let mut profiles = LayoutProfiles::default();
@@ -570,21 +563,26 @@ mod tests {
     }
 
     #[test]
-    fn external_workspaces_placement_is_independent_and_persistent() {
+    fn legacy_machines_sidebar_is_removed_from_both_layouts() {
         let mut profiles = LayoutProfiles::default();
-        assert_eq!(profiles.expanded.placement(LayoutTool::ExternalWorkspaces), ToolPlacement::Hidden);
-        profiles.expanded.place(LayoutTool::ExternalWorkspaces, ToolPlacement::Right);
+        profiles.minimal.shortcuts.push(ToolShortcut {
+            tool: LayoutTool::ExternalWorkspaces,
+            placement: ToolPlacement::Left,
+        });
+        profiles.expanded.shortcuts.push(ToolShortcut {
+            tool: LayoutTool::ExternalWorkspaces,
+            placement: ToolPlacement::Right,
+        });
         profiles.expanded.dock = LayoutTool::ExternalWorkspaces;
-        profiles.normalize();
-        assert_eq!(profiles.minimal.placement(LayoutTool::ExternalWorkspaces), ToolPlacement::Hidden);
-        assert_eq!(profiles.expanded.dock, LayoutTool::ExternalWorkspaces);
         let json = serde_json::to_string(&profiles).unwrap();
         let mut restored: LayoutProfiles = serde_json::from_str(&json).unwrap();
         restored.normalize();
-        assert_eq!(restored, profiles);
-        restored.expanded.place(LayoutTool::ExternalWorkspaces, ToolPlacement::Hidden);
-        restored.normalize();
-        assert_eq!(restored.expanded.dock, LayoutTool::Files);
+        for profile in [&restored.minimal, &restored.expanded] {
+            assert_eq!(profile.placement(LayoutTool::ExternalWorkspaces), ToolPlacement::Hidden);
+            assert!(!profile.shortcuts.iter().any(|s| s.tool == LayoutTool::ExternalWorkspaces));
+            assert_eq!(profile.dock, LayoutTool::Files);
+        }
+        assert!(!LayoutTool::ExternalWorkspaces.docked());
     }
 
     #[test]
