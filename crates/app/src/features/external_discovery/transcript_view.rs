@@ -167,7 +167,7 @@ fn native_items(row: &Row) -> Vec<Item> {
     }
 }
 
-pub(super) fn render_row(row: &Row, live: bool, toggled: &HashSet<String>, on_toggle: &ChatFoldAction) -> Div {
+pub(super) fn render_row(row: &Row, live: bool, narrow: bool, toggled: &HashSet<String>, on_toggle: &ChatFoldAction, cx: &App) -> Div {
     let (kind, id) = match row {
         Row::Message { id, .. } => ("message", id),
         Row::Tool { id, .. } => ("tool", id),
@@ -189,7 +189,7 @@ pub(super) fn render_row(row: &Row, live: bool, toggled: &HashSet<String>, on_to
     v_flex().w_full().children(items.iter().enumerate()
         .filter(|(_, item)| gentle_core::transcript::assistant_visible(item))
         .map(|(index, item)| remote_chat_row(render_remote_chat_item(
-            SharedString::from(format!("external-{kind}-{id}-{index}")), item, toggled, on_toggle))))
+            SharedString::from(format!("external-{kind}-{id}-{index}")), item, toggled, on_toggle, cx), narrow)))
 }
 
 #[cfg(test)]
