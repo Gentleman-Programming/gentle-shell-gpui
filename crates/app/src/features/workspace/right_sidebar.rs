@@ -8,14 +8,8 @@ pub(super) const ACTIVITY_BAR_WIDTH: f32 = 42.;
 struct ShortcutDrag(LayoutTool);
 
 impl Workspace {
-    pub(super) fn external_sidebar_active(&self) -> bool {
-        self.layout_profiles.current().dock == LayoutTool::ExternalWorkspaces
-    }
-
     pub(super) fn active_right_tool(&self, cx: &App) -> LayoutTool {
-        if self.external_sidebar_active() {
-            LayoutTool::ExternalWorkspaces
-        } else if self.sidebar_history_active {
+        if self.sidebar_history_active {
             LayoutTool::History
         } else if self.sidebar_memory_active {
             LayoutTool::Engram
@@ -35,11 +29,7 @@ impl Workspace {
     }
 
     pub(super) fn right_sidebar_view(&self) -> Option<AnyView> {
-        if self.external_sidebar_active() {
-            self.sidebar_external
-                .as_ref()
-                .map(|(view, _)| view.clone().into())
-        } else if self.sidebar_history_active {
+        if self.sidebar_history_active {
             self.sidebar_history
                 .as_ref()
                 .map(|(_, view)| view.clone().into())
@@ -54,20 +44,6 @@ impl Workspace {
         } else {
             self.sidebar.clone().map(Into::into)
         }
-    }
-
-    pub(super) fn ensure_sidebar_external(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.sidebar_external.is_some() {
-            return;
-        }
-        use crate::features::external_discovery::{Close, ExternalSessionsView};
-        let view = cx.new(|cx| ExternalSessionsView::new_docked(window, cx));
-        let subscription = cx.subscribe_in(&view, window, |this, _, _: &Close, _, cx| {
-            if this.external_sidebar_active() && this.sidebar_visible {
-                this.toggle_sidebar(cx);
-            }
-        });
-        self.sidebar_external = Some((view, subscription));
     }
 
     pub(super) fn ensure_sidebar_memory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -297,9 +273,7 @@ impl Workspace {
         self.sidebar_agents_active = tool == LayoutTool::Agents;
         self.layout_profiles.current_mut().dock = tool;
         self.schedule_save(cx);
-        if self.external_sidebar_active() {
-            self.ensure_sidebar_external(window, cx);
-        } else if self.sidebar_memory_active {
+        if self.sidebar_memory_active {
             self.ensure_sidebar_memory(window, cx);
         } else if self.sidebar_agents_active {
             self.ensure_sidebar_agents(window, cx);
@@ -436,9 +410,6 @@ impl Workspace {
         let old_dock = self.active_right_tool(cx);
         self.cancel_workspace_rename_state(cx);
         self.layout_profiles = profiles;
-        if p.placement(LayoutTool::ExternalWorkspaces) == ToolPlacement::Hidden {
-            self.sidebar_external = None;
-        }
         let integrated = self.layout_profiles.active == LayoutPreset::Expanded;
         if let Some(tree) = self.sidebar.clone() {
             tree.update(cx, |tree, cx| {
@@ -463,9 +434,7 @@ impl Workspace {
             self.sidebar_memory_active = p.dock == LayoutTool::Engram;
             self.sidebar_history_active = p.dock == LayoutTool::History;
             self.sidebar_agents_active = p.dock == LayoutTool::Agents;
-            if self.external_sidebar_active() {
-                self.ensure_sidebar_external(window, cx);
-            } else if self.sidebar_memory_active {
+            if self.sidebar_memory_active {
                 self.ensure_sidebar_memory(window, cx);
             } else if self.sidebar_agents_active {
                 self.ensure_sidebar_agents(window, cx);
