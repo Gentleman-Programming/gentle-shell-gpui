@@ -34,7 +34,7 @@ impl Default for Config {
 impl Config {
     /// Old helper paths are accepted on disk for migration only. Machine IDs,
     /// SSH destinations, authentication and the discovery opt-in survive.
-    fn into_automatic(mut self) -> Self {
+    pub(super) fn into_automatic(mut self) -> Self {
         self.automatic_local = true;
         self.bin.clear();
         self.cli.clear();
