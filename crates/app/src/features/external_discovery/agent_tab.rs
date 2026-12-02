@@ -156,7 +156,7 @@ impl ExternalAgentView {
             search_hits: Vec::new(),
             search_cursor: None,
             composer,
-            sending_enabled: false,
+            sending_enabled: true,
             composer_focused: false,
             selected: false,
             list: RemoteChatList::new(),
@@ -629,7 +629,7 @@ impl Render for ExternalAgentView {
                     .child(div().flex_1().text_xs().text_color(ui::muted()).child(if self.sending_enabled { "Remote control · text only" } else { "Read-only chat" }))
                     .child(Button::new("external-agent-enable-send").xsmall().ghost()
                         .label(if self.sending_enabled { "Read only" } else { "Enable sending" })
-                        .tooltip("External control also requires /gentle-session-bridge enable in the original terminal")
+                        .tooltip("Toggle sending from this chat. The original agent can still revoke external control.")
                         .on_click(cx.listener(|this, _, _, cx| { this.sending_enabled = !this.sending_enabled; cx.notify(); }))))
                 .when_some(stop_state, |d, state| d.child(div().text_xs().text_color(if uncertain_stop { ui::warning() } else { ui::muted() }).child(state.message())))
                 .when(uncertain_stop, |d| d.child(Button::new("external-stop-acknowledge").small().ghost()
@@ -682,7 +682,7 @@ mod tests {
             ]));
             cx.set_global(catalog);
         });
-        let (_view, cx) = cx.add_window_view(|window, cx| {
+        let (view, cx) = cx.add_window_view(|window, cx| {
             ExternalAgentView::new(ExternalAgentDescriptor {
                 request, title: "test model".into(), machine: "remote".into(),
             }, window, cx)
@@ -690,8 +690,17 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("external-history-row-1").is_some());
         assert!(cx.debug_bounds("external-history-row-2").is_some());
-        // Read-only external chat must still reserve the native composer
-        // control slots; opening a reader is not authorization to send.
+        // Sending defaults to enabled, but only a deliberate submission to
+        // a live eligible runtime can send. The read-only switch still works.
+        view.update(cx, |this, cx| {
+            assert!(this.sending_enabled);
+            this.sending_enabled = false;
+            assert!(!this.can_send(cx));
+            assert!(this.stoppable_turn(cx).is_none());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        // Read-only still reserves the native composer control slots.
         assert!(cx.debug_bounds("external-disabled-controls").is_some());
         assert!(cx.debug_bounds("composer-attach").is_some());
     }
