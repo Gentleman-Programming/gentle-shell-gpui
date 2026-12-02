@@ -126,7 +126,7 @@ pub(super) fn render_row(row: &Row) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Row, RowPhase, row_blocks};
 
     #[test]
     fn external_content_keeps_markdown_and_tool_arguments_separate() {
