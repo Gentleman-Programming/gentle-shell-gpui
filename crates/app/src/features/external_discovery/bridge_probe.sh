@@ -14,9 +14,9 @@ for agent in "$HOME/.gentle-shell/agent" "$HOME/.local/share/gentle-shell/instal
   done
 done
 [ -n "$root" ] && [ -f "$root/package.json" ] || exit 43
-[ ! -L "$root" ] && [ ! -L "$root/package.json" ] || exit 44
+[ ! -L "$root" ] && [ ! -L "$root/package.json" ] || exit 45
 size=$(wc -c < "$root/package.json")
-[ "$size" -le 8192 ] || exit 44
+[ "$size" -le 8192 ] || exit 46
 revision=''; origin=''; clean=0
 if command -v git >/dev/null 2>&1 && [ -e "$root/.git" ]; then
   if prefix=$(git -C "$root" rev-parse --show-prefix 2>/dev/null) && [ -z "$prefix" ]; then
