@@ -983,6 +983,7 @@ impl Workspace {
 
     /// Expanded keeps Git history inside Git; Minimal opens the original preview.
     pub fn open_history(&mut self, cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.external_space().is_some() { self.reveal_right_tool(LayoutTool::History, window, cx); return; }
         if self.layout_profiles.active == LayoutPreset::Minimal {
             if let Some(id) = self.new_factory_pane(PaneKind::History, cwd, window, cx) {
                 self.place_preview(id, window, cx);
