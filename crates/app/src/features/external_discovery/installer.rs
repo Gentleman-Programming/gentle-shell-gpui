@@ -90,6 +90,21 @@ pub(super) async fn suggested_source() -> Result<String, String> {
     source_from_origin(&origin, &revision).ok_or_else(|| "The local bridge has no supported credential-free GitHub origin".into())
 }
 
+// Pi discovers package manifests in agent/extensions. Windows must not run
+// the package manager against the supervisor's protected npm prefix.
+pub(super) fn windows_install_script(source: &str) -> String {
+    debug_assert!(valid_source(source));
+    format!("$source='{}'\n{}", source, include_str!("windows_bridge_install.ps1"))
+}
+
+pub(super) fn windows_ssh_install_command(source: &str) -> String {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    // UTF-8 payload keeps the remote command under cmd.exe's 8191-character
+    // limit. The outer command contains no interpolated PowerShell variables.
+    let encoded = STANDARD.encode(windows_install_script(source).as_bytes());
+    format!("powershell.exe -NoLogo -NoProfile -NonInteractive -Command \"& ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}'))))\"")
+}
+
 pub(super) async fn install(
     remote: Option<Remote>,
     password: Option<Arc<Secret>>,
@@ -104,16 +119,29 @@ pub(super) async fn install(
         } else { None };
         ssh_auto::install_command(&remote.host, &source, password).await?
     } else {
-        let mut native = std::process::Command::new(if cfg!(windows) { "cmd.exe" } else { "gentle-shell" });
         #[cfg(windows)]
-        {
+        let mut native = {
+            use base64::{Engine as _, engine::general_purpose::STANDARD};
             use std::os::windows::process::CommandExt as _;
+            let system = std::env::var_os("SystemRoot")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+            let mut native = std::process::Command::new(
+                system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+            );
             native.creation_flags(0x08000000);
-            native.args(["/d", "/c", "gentle-shell", "install", &source]);
-        }
+            let bytes: Vec<u8> = windows_install_script(&source)
+                .encode_utf16().flat_map(u16::to_le_bytes).collect();
+            native.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", &STANDARD.encode(bytes)]);
+            native
+        };
         #[cfg(not(windows))]
-        native.args(["install", &source]);
-        native.env("GIT_TERMINAL_PROMPT", "0").env("npm_config_include", "dev");
+        let mut native = {
+            let mut native = std::process::Command::new("gentle-shell");
+            native.args(["install", &source]);
+            native.env("GIT_TERMINAL_PROMPT", "0").env("npm_config_include", "dev");
+            native
+        };
         if let Some(home) = dirs::home_dir() { native.current_dir(home); }
         smol::process::Command::from(native).into()
     };
@@ -129,7 +157,13 @@ pub(super) async fn install(
             }
             let status = child.status().await.map_err(|e| e.to_string())?;
             if !status.success() {
-                return Err(format!("Package install exited with {status}. Check Gentle Shell, Git access and npm on the target."));
+                return Err(match status.code() {
+                    Some(21) => "Unsupported Windows Gentle Shell layout. Start a supported installation first; no npm fallback was run.".into(),
+                    Some(22) => "The protected Gentle Shell runtime is incomplete. Repair Gentle Shell before installing the bridge.".into(),
+                    Some(23) => "Conflicting bridge registration or unsafe extension path. Resolve it manually; no existing package was removed.".into(),
+                    Some(24) => "The selected revision is not a supported dependency-free bridge package.".into(),
+                    _ => format!("Package install exited with {status}. Check Gentle Shell and Git access on the target."),
+                });
             }
             Ok(())
         },
@@ -152,6 +186,20 @@ mod tests {
             Some(format!("git:git@github.com:owner/gentle-session-bridge@{SHA}")));
         assert!(source_from_origin("https://token@github.com/owner/gentle-session-bridge.git", SHA).is_none());
         assert!(source_from_origin("https://github.com/owner/gentle-session-bridge.git", "main").is_none());
+    }
+
+    #[test]
+    fn windows_install_uses_git_and_never_calls_the_package_manager() {
+        let script = windows_install_script(DEFAULT_SOURCE);
+        assert!(script.contains("Invoke-BridgeGit fetch --depth=1"));
+        assert!(script.contains("agent"));
+        assert!(script.contains("extensions"));
+        assert!(!script.contains("gentle-shell install"));
+        assert!(!script.contains("npm install"));
+        assert!(script.contains("Directory]::Move($backup,$target)"));
+        let longest = format!("git:git@github.com:{}/gentle-session-bridge@{SHA}", "a".repeat(100));
+        assert!(valid_source(&longest));
+        assert!(windows_ssh_install_command(&longest).len() < 8191);
     }
 
     #[test]
