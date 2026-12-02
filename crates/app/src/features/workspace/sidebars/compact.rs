@@ -56,7 +56,21 @@ impl Workspace {
             .px(rems(RAIL_INSET / 16.))
             .gap_1();
 
-        for space in self.sidebar_spaces() {
+        for (group_index, group) in self.sidebar_machine_groups(cx).into_iter().enumerate() {
+            let machine = group.label;
+            let machine_tip = machine.clone();
+            list = list.child(
+                h_flex()
+                    .id(("compact-machine", group_index))
+                    .w(rems(TILE_WIDTH / 16.))
+                    .h(rems(SESSION_HEIGHT / 16.))
+                    .flex_none()
+                    .justify_center()
+                    .when(group_index > 0, |d| d.mt_2().border_t_1().border_color(ui::border()))
+                    .when(!self.popups_open(), |d| d.tooltip(move |window, cx| Tooltip::new(machine_tip.clone()).build(window, cx)))
+                    .child(Icon::new(if group.source == "local" { IconName::SquareTerminal } else { IconName::Globe }).xsmall().text_color(ui::muted()))
+            );
+            for space in group.spaces {
             let index = space.index;
             let color = space.mark.hue();
             let tabs = self.sidebar_tabs(index);
@@ -64,9 +78,9 @@ impl Workspace {
             // A collapsed workspace names its tabs on hover and carries
             // their state on its tile.
             let tip: SharedString = if open {
-                space.tooltip()
+                format!("{machine} · {}", space.tooltip()).into()
             } else {
-                std::iter::once(space.tooltip().to_string())
+                std::iter::once(format!("{machine} · {}", space.tooltip()))
                     .chain(tabs.iter().map(|tab| format!("· {}", tab.tooltip())))
                     .collect::<Vec<_>>()
                     .join("\n")
@@ -193,7 +207,7 @@ impl Workspace {
                             ui::muted()
                         };
                         let tip: SharedString =
-                            format!("{} · {} · {}", space.name, number, title).into();
+                            format!("{machine} · {} · {} · {}", space.name, number, title).into();
                         list = list.child(
                             h_flex()
                                 .id(SharedString::from(format!("compact-pane-{tab_id}-{leaf}")))
@@ -250,7 +264,7 @@ impl Workspace {
 
                 number += 1;
                 let tip: SharedString =
-                    format!("{} · {} · {}", space.name, number, tab.tooltip()).into();
+                    format!("{machine} · {} · {} · {}", space.name, number, tab.tooltip()).into();
                 let row = h_flex()
                     .id(("compact-tab", tab.id))
                     .relative()
@@ -311,6 +325,7 @@ impl Workspace {
                     )
                     .child(Icon::new(IconName::Plus).small().text_color(ui::muted())),
             );
+            }
         }
 
         v_flex()
