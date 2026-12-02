@@ -77,8 +77,8 @@ impl Workspace {
                 view: view.clone().into(),
                 focus,
                 title: Rc::new({
-                    let title = title.clone();
-                    move |_| title.clone()
+                    let view = view.clone();
+                    move |cx| view.read(cx).navigation_title(cx)
                 }),
                 unsaved: None,
             },
@@ -96,7 +96,7 @@ impl Workspace {
         // pane it has no local backend to start on activation.
         let tab_id = self.alloc_id();
         let space = &mut self.spaces[index];
-        space.sidebar_expanded = true;
+        // Preserve a user's collapsed workspace across subsequent discovery.
         space.tabs.push(Tab {
             id: tab_id,
             pinned: false,
@@ -225,9 +225,9 @@ mod tests {
             ws.switch_workspace(1, window, cx);
             assert_eq!(ws.agent_tabs(), vec![true; 6]);
             let active = ws.focused_pane().unwrap();
-            ws.tab_layout = super::TabLayout::Vertical;
+            ws.set_tab_layout(super::TabLayout::Vertical, cx);
             assert_eq!(ws.focused_pane(), Some(active));
-            ws.tab_layout = super::TabLayout::Horizontal;
+            ws.set_tab_layout(super::TabLayout::Horizontal, cx);
             assert_eq!(ws.focused_pane(), Some(active));
             assert!(ws.sessions().is_empty());
             assert_eq!(ws.snapshot(cx).workspaces.len(), 1);
