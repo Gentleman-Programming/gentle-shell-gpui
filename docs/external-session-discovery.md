@@ -878,3 +878,45 @@ before release. Next development stage: 11A, remote model and reasoning effort
 selection, through the bridge and existing shared composer controls. Keep
 normal regression tests for new changes and the original runtime as the
 authority for capabilities and selected values.
+
+
+## Stage 11 — advanced external capabilities (implementation pass)
+
+Desktop is pinned to bridge revision `ec94aa8be6bada77b83c7e27a3833e3ba1080fe9`.
+Update the bridge on each machine and start a fresh runtime. The older bridge
+continues to support the stage 9 chat but advanced controls remain disabled.
+
+- 11A: native-styled composer selectors use the original runtime model catalog
+  and supported reasoning levels, with capability and idle guards. Selected
+  views refresh state during discovery updates (throttled to 15 seconds),
+  and after mutations. Current values are host-authoritative, not local
+  defaults; the existing private IPC and SSH locator are reused.
+- 11B: Actions → New agent (or the workspace New Agent action) opens an
+  explicit confirmation. A trusted Unix project with tmux and gentle-shell
+  on PATH can launch an independent persistent TUI in that project. The
+  new agent appears only when discovery observes its bridge registration.
+  The launch receipt contains the tmux session name. No local fallback and
+  no Windows launcher yet.
+- 11C: Actions includes the available host command names, typed rename and
+  compaction, plus a read-only context metric when reported. Generic slash
+  commands, third-party permission events and extension modals are not
+  forwarded: those still require the original terminal. Never bypass the
+  original runtime's approval policy.
+- 11D: Actions includes a bounded project browser and UTF-8 preview/editor,
+  revision-checked saves of complete files up to 12,000 bytes, and Git
+  status, history, diff and explicit stage/unstage of selected files.
+  Git requires the workspace to be the repository root. Symlinks, traversal,
+  Git metadata and untrusted projects are rejected. Unsaved file drafts
+  block file navigation until saved or discarded. No arbitrary Git arguments,
+  commit, checkout, push, full native editor integration or new-file creation.
+  The optimistic revision guard does not provide a transaction against all
+  concurrent changes.
+
+New operations are capability-aware and require a live target; mutations
+require idle host admission and remain deduplicated within the original
+runtime. No automatic retries. File/Git actions do not invoke desktop-local
+filesystem tools. Normal host permissions, explicit remote disable and
+transport authentication are unchanged. The user deferred the separate
+stage 10D multiplatform validation, but regression and real-host tests for
+stage 11 still need execution. This is an initial implementation across
+all four sub-stages, not full feature parity or a passed validation gate.
