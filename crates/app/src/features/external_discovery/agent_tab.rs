@@ -1,5 +1,6 @@
 //! A native pane backed by the external runtime's transcript and explicit prompt control.
 //! This view never constructs a SessionView or a PiProcess.
+use std::{collections::HashSet, rc::Rc};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
@@ -9,7 +10,7 @@ use gpui_kit::*;
 
 use super::{ExternalDiscovery, WorkspaceKey, attachment::Key, chat_stream, prompt, transcript_view};
 use crate::shared::ui;
-use crate::features::session::{RemoteChatList, input_style, shared_composer_bar, shared_composer_card, shared_composer_pill, shared_composer_prompt, shared_composer_shell, shared_composer_soft, shared_style_action};
+use crate::features::session::{ChatFoldAction, RemoteChatList, input_style, shared_composer_bar, shared_composer_card, shared_composer_pill, shared_composer_prompt, shared_composer_shell, shared_composer_soft, shared_style_action};
 use gentle_core::input_style::InputStyle;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,6 +107,7 @@ pub struct ExternalAgentView {
     composer_focused: bool,
     selected: bool,
     list: RemoteChatList,
+    toggled: HashSet<String>,
     list_rows: Vec<(bool, String, u64)>,
     list_epoch: Option<(u64, u64)>,
     list_live: bool,
@@ -137,6 +139,7 @@ impl ExternalAgentView {
             composer_focused: false,
             selected: false,
             list: RemoteChatList::new(),
+            toggled: HashSet::new(),
             list_rows: Vec::new(),
             list_epoch: None,
             list_live: false,
@@ -353,7 +356,7 @@ impl ExternalAgentView {
 }
 
 impl ExternalAgentView {
-    fn render_history_row(&self, ix: usize, cx: &App) -> Div {
+    fn render_history_row(&self, ix: usize, cx: &mut Context<Self>) -> Div {
         if ix == 0 { return div().h(rems(4. / 16.)); }
         let key = self.descriptor.request.key();
         let Some(entry) = cx.try_global::<ExternalDiscovery>().and_then(|catalog| catalog.chats.get(&key)) else {
@@ -361,7 +364,18 @@ impl ExternalAgentView {
         };
         let Some(transcript) = &entry.transcript else { return div(); };
         if ix == transcript.rows.len() + 1 { return div().h(rems(32. / 16.)); }
-        transcript.rows.get(ix - 1).map(|row| transcript_view::render_row(row, self.list_live)).unwrap_or_else(div)
+        let weak = cx.entity().downgrade();
+        let toggle: ChatFoldAction = Rc::new(move |key, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                if !this.toggled.remove(&key) {
+                    if this.toggled.len() >= 8192 { this.toggled.clear(); }
+                    this.toggled.insert(key);
+                }
+                this.list.remeasure(ix - 1);
+                cx.notify();
+            });
+        });
+        transcript.rows.get(ix - 1).map(|row| transcript_view::render_row(row, self.list_live, &self.toggled, &toggle)).unwrap_or_else(div)
     }
 }
 
