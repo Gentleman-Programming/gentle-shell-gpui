@@ -32,7 +32,6 @@ pub enum PaletteAction {
     Providers,
     Profiles,
     Sessions,
-    ExternalWorkspaces,
     Usage,
     Memory,
     Docs,
