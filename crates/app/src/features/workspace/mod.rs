@@ -218,7 +218,7 @@ impl Pane {
             let session = session.read(cx);
             (session.is_running(), session.needs_you())
         } else if let Ok(view) = self.item.view.clone().downcast::<crate::features::external_discovery::ExternalAgentView>() {
-            (view.read(cx).working(cx), false)
+            (view.read(cx).navigation_working(cx), false)
         } else {
             (false, false)
         };
@@ -755,11 +755,14 @@ impl Workspace {
             focus: cx.focus_handle(),
             shell_check: Default::default(),
             _surge_end: None,
-            _title_poll: cx.spawn(async move |this, cx| {
+            _title_poll: cx.spawn_in(window, async move |this, cx| {
                 loop {
                     cx.background_executor().timer(Duration::from_secs(1)).await;
                     crate::shared::diagnostics::tick();
-                    let Ok(()) = this.update(cx, |this, cx| this.refresh_titles(cx)) else {
+                    let Ok(()) = this.update_in(cx, |this, window, cx| {
+                        this.sync_external_navigation(window, cx);
+                        this.refresh_titles(cx);
+                    }) else {
                         break;
                     };
                 }
@@ -783,6 +786,7 @@ impl Workspace {
             space.tabs = tabs;
         }
         this.show_launch(folder, prompt, window, cx);
+        this.sync_external_navigation(window, cx);
         if let Some(url) = url {
             this.open_agent_page(url, None, false, window, cx);
         }
