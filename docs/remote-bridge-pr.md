@@ -21,3 +21,5 @@ The stage-11 owner adapter patch is included, not applied automatically. Arbitra
 
 Base: Gentleman-Programming/gentle-shell-gpui:main
 Head: javijec/gentle-shell-gpui:feat/remote-session-bridge
+
+The Unix installer and probe were syntax-checked and tested in four isolated temporary-directory fixtures (fresh install, clean managed update and backup, dirty-file refusal, invalid payload/custom registration/ambiguous layout refusal). The test harness simulates the Node 24 version check; this is not a live Gentle Shell or SSH smoke test. Run `node --test crates/app/src/features/external_discovery/bundled_bridge_install.test.cjs` on Unix.

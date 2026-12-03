@@ -11,3 +11,5 @@ On Unix the target requires Node 24+ on the non-interactive PATH and exactly one
 ## Validation
 
 Compile and run the Desktop workspace tests, then test fresh installs and managed upgrades against both Windows and Unix targets, including dirty file refusal, registration, multiple layouts and SSH password/key authentication. The bundled code uses the same source-mode CLI as the existing Windows installer. No live host test or current upstream rebase is implied by this integration.
+
+The Unix installer and probe were syntax-checked and tested in four isolated temporary-directory fixtures (fresh install, clean managed update and backup, dirty-file refusal, invalid payload/custom registration/ambiguous layout refusal). The test harness simulates the Node 24 version check; this is not a live Gentle Shell or SSH smoke test. Run `node --test crates/app/src/features/external_discovery/bundled_bridge_install.test.cjs` on Unix.
