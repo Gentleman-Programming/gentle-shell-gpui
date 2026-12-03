@@ -29,6 +29,10 @@ impl RemoteGitTarget {
         &self.cwd
     }
 
+    pub(crate) fn terminal_argv(&self) -> Result<Vec<String>, String> {
+        ssh_auto::terminal_argv(&self.host, &self.cwd, self.password.is_some())
+    }
+
     /// Run exactly once on this target. In particular, an SSH or Git error
     /// must never cause an operation to run on the desktop instead.
     pub async fn run(&self, args: &[&str]) -> Result<String, String> {

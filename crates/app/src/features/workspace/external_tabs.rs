@@ -24,6 +24,39 @@ impl Workspace {
         }
     }
 
+    pub(super) fn new_external_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<PaneId> {
+        use crate::features::terminal::{TerminalEvent, TerminalView};
+        let key = self.external_space()?.clone();
+        let view = if let Some(path) = key.local_project_path() {
+            if !matches!(crate::features::backend::for_tab(&path), gentle_core::backend::Backend::Local) {
+                window.push_notification(Notification::warning("The external local workspace is not a native local backend"), cx);
+                return None;
+            }
+            cx.new(|cx| TerminalView::new(path, window, cx))
+        } else {
+            let result = cx.try_global::<ExternalDiscovery>().ok_or("External discovery unavailable".to_owned())
+                .and_then(|catalog| catalog.remote_git_target(&key)).and_then(|target| target.terminal_argv());
+            let argv = match result { Ok(argv) => argv, Err(error) => { window.push_notification(Notification::warning(error), cx); return None; } };
+            let label = format!("{} · {}", key.source, key.cwd);
+            cx.new(|cx| TerminalView::new_ssh(argv, label, window, cx))
+        };
+        let id = self.alloc_id();
+        let subscription = cx.subscribe_in(&view, window, move |this, _, event: &TerminalEvent, window, cx| match event {
+            TerminalEvent::Exited => this.close_pane_now(id, window, cx),
+            TerminalEvent::CloseRequested => this.close_pane(id, window, cx),
+            TerminalEvent::TitleChanged => { this.refresh_titles(cx); cx.notify(); }
+        });
+        let focus = view.read(cx).focus_handle(cx);
+        let title = view.read(cx).title();
+        self.panes.insert(id, Pane {
+            item: PaneItem { kind: PaneKind::Terminal, view: view.clone().into(), focus,
+                title: Rc::new({ let view = view.clone(); move |cx| view.read(cx).title() }), unsaved: None },
+            session: None, cwd: PathBuf::new(), path: None, session_file: None, conversation: 0,
+            title, running: false, needs_you: false, _subscriptions: vec![subscription],
+        });
+        Some(id)
+    }
+
     pub(super) fn open_remote_diff(&mut self, event: &crate::features::files::RemoteDiff, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.new(|cx| crate::features::files::FileView::remote_diff(event.target.clone(), event.rel.clone(), event.commit.clone(), window, cx));
         let focus = view.read(cx).focus_handle(cx);

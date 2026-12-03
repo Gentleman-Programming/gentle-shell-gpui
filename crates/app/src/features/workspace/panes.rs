@@ -354,6 +354,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PaneId> {
+        if self.external_space().is_some() && kind == PaneKind::Terminal {
+            return self.new_external_terminal(window, cx);
+        }
         if self.external_space().is_some() && kind != PaneKind::File { return None; }
         let root = self.project_tools_root()?;
         self.new_factory_pane_at(kind, target, &root, window, cx)
@@ -520,6 +523,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<PaneId> {
         if self.external_space().is_some()
+            && kind != PaneKind::Terminal
             && (kind != PaneKind::File || self.project_tools_root().is_none())
         {
             window.push_notification(Notification::info("External workspaces show existing agents only. Choose a local workspace to create a local pane."), cx);

@@ -124,6 +124,7 @@ pub struct TerminalView {
     error: Option<SharedString>,
     focus_handle: FocusHandle,
     cwd: PathBuf,
+    remote_label: Option<String>,
     osc_title: Option<String>,
     exited: bool,
     geometry: Rc<RefCell<Geometry>>,
@@ -190,6 +191,7 @@ fn login_shell() -> (String, Vec<String>) {
 /// `ssh`) runs its jobs where this machine can't see them.
 fn spawn_pty(
     cwd: &Path,
+    remote_argv: Option<Vec<String>>,
     term: Arc<FairMutex<Term<Listener>>>,
     listener: Listener,
     size: WindowSize,
@@ -197,7 +199,8 @@ fn spawn_pty(
     // Where the project's agents run, the backend's login shell in the
     // project folder; there the folder is the backend's, so the PTY starts
     // from the user's home here.
-    let (shell, working_directory, local) = match crate::features::backend::terminal(cwd) {
+    let argv = remote_argv.or_else(|| crate::features::backend::terminal(cwd));
+    let (shell, working_directory, local) = match argv {
         Some(argv) => (
             tty::Shell::new(argv[0].clone(), argv[1..].to_vec()),
             dirs::home_dir().unwrap_or_else(std::env::temp_dir),
@@ -258,6 +261,14 @@ pub(crate) fn bind_keys(cx: &mut App) {
 
 impl TerminalView {
     pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_command(cwd, None, None, window, cx)
+    }
+
+    pub(crate) fn new_ssh(argv: Vec<String>, label: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_command(PathBuf::new(), Some(argv), Some(label), window, cx)
+    }
+
+    fn with_command(cwd: PathBuf, argv: Option<Vec<String>>, remote_label: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (tx, rx) = async_channel::unbounded::<TermEvent>();
         let listener = Listener(tx);
         let dims = TermDims {
@@ -277,7 +288,7 @@ impl TerminalView {
             dims,
         };
         let (pty, shell_idle, error) =
-            match spawn_pty(&cwd, term.clone(), listener, geometry.window_size()) {
+            match spawn_pty(&cwd, argv, term.clone(), listener, geometry.window_size()) {
                 Ok((sender, shell_idle)) => (Some(sender), shell_idle, None),
                 Err(err) => (
                     None,
@@ -313,6 +324,7 @@ impl TerminalView {
             error,
             focus_handle: cx.focus_handle(),
             cwd,
+            remote_label,
             osc_title: None,
             exited: false,
             geometry: Rc::new(RefCell::new(geometry)),
@@ -330,11 +342,17 @@ impl TerminalView {
     /// terminal (or quitting) stops. A shell this machine can't follow (a
     /// backend's) counts as idle: nothing tells.
     pub fn running_command(&self) -> bool {
-        !self.exited && self.shell_idle.as_ref().is_some_and(|shell| !shell.idle())
+        !self.exited && self.pty.is_some() && (self.remote_label.is_some() || self.shell_idle.as_ref().is_some_and(|shell| !shell.idle()))
     }
 
     /// OSC title if the shell set one, otherwise `user@cwd-leaf`.
     pub fn title(&self) -> SharedString {
+        if let Some(label) = &self.remote_label {
+            return match self.osc_title.as_ref().filter(|t| !t.trim().is_empty()) {
+                Some(title) => format!("SSH · {label} · {title}").into(),
+                None => format!("SSH · {label}").into(),
+            };
+        }
         if let Some(title) = self.osc_title.as_ref().filter(|t| !t.trim().is_empty()) {
             return title.clone().into();
         }

@@ -208,7 +208,9 @@ impl Workspace {
         space.sidebar_expanded = true;
         if space.external.is_some() {
             if index != self.current { self.switch_workspace(index, window, cx); }
-            self.open_machines_settings(window, cx);
+            if kind == PaneKind::Terminal {
+                self.open_tab(PaneKind::Terminal, PathBuf::new(), None, None, window, cx);
+            } else { self.open_machines_settings(window, cx); }
             return;
         }
         let root = space.root.clone();

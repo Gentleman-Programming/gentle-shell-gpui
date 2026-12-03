@@ -298,6 +298,32 @@ pub(super) async fn command(
     ssh(host, &invocation(&locator, operation, id)?, password)
 }
 
+/// Interactive SSH runs in the native terminal's PTY. Passwords are typed
+/// into OpenSSH itself, never injected into the terminal or placed in argv.
+pub(super) fn terminal_argv(host: &str, cwd: &str, password_auth: bool) -> Result<Vec<String>, String> {
+    if !valid_host(host) || cwd.chars().any(char::is_control) || !(cwd.starts_with('/') || windows_git_path(cwd)) {
+        return Err("Invalid SSH terminal destination".into());
+    }
+    let command = if windows_git_path(cwd) {
+        let script = format!("$ErrorActionPreference='Stop'; Set-Location -LiteralPath {}", ps_quote(cwd));
+        let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        format!("powershell.exe -NoLogo -NoProfile -NoExit -EncodedCommand {}", STANDARD.encode(bytes))
+    } else {
+        let script = format!("cd -- {} && exec \"${{SHELL:-/bin/sh}}\" -l", quote(cwd));
+        format!("sh -c {}", quote(&script))
+    };
+    let mut argv = vec!["ssh".to_owned()];
+    if password_auth {
+        argv.extend(["-F", "none", "-o", "PreferredAuthentications=password", "-o", "PubkeyAuthentication=no",
+            "-o", "KbdInteractiveAuthentication=no", "-o", "NumberOfPasswordPrompts=1", "-o", "ControlMaster=no", "-o", "ControlPath=none"].map(str::to_owned));
+    }
+    argv.extend(["-tt", "-o", "BatchMode=no", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10",
+        "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3", "-o", "ClearAllForwardings=yes",
+        "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "PermitLocalCommand=no", "--", host].map(str::to_owned));
+    argv.push(command);
+    Ok(argv)
+}
+
 /// Classify paths on the remote host independently of the desktop OS.
 pub(super) fn windows_git_path(path: &str) -> bool {
     let b = path.as_bytes();
@@ -432,6 +458,18 @@ pub(super) async fn git_markers(host: &str, cwd: &str, password: Option<&Arc<Sec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_uses_interactive_ssh_and_explicit_host_and_path() {
+        let argv = terminal_argv("user@host", "/home/user's repo", false).unwrap();
+        assert_eq!(argv.first().map(String::as_str), Some("ssh"));
+        assert!(argv.iter().any(|arg| arg == "-tt"));
+        assert!(argv.iter().any(|arg| arg == "StrictHostKeyChecking=yes"));
+        assert!(argv.last().unwrap().contains("sh -c"));
+        assert!(terminal_argv("-oProxyCommand=evil", "/repo", false).is_err());
+        assert!(terminal_argv("host", "relative", false).is_err());
+        assert!(terminal_argv("host", "C:\\repo", true).unwrap().last().unwrap().starts_with("powershell.exe "));
+    }
 
     #[test]
     fn windows_git_arguments_preserve_shell_metacharacters_and_trailing_slashes() {
