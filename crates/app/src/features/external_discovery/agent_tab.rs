@@ -163,6 +163,8 @@ pub struct ExternalAgentView {
     _dialog_input_subscription: Subscription,
     dialog_responding: bool,
     dialog_input_id: Option<String>,
+    dialog_cursor: usize,
+    dialog_epoch: u64,
     project_section: LayoutTool,
     project_dock: Option<Entity<RemoteProjectDock>>,
     native_files: Option<Entity<crate::features::files::RemoteFilesView>>,
@@ -389,7 +391,7 @@ impl ExternalAgentView {
         });
         let weak = cx.entity().downgrade();
         let model_keys = cx.intercept_keystrokes(move |event, window, cx| {
-            let consumed = weak.update(cx, |this,cx| this.model_picker_key(&event.keystroke, window,cx)).unwrap_or(false);
+            let consumed = weak.update(cx, |this,cx| this.remote_question_key(&event.keystroke, window,cx) || this.model_picker_key(&event.keystroke, window,cx)).unwrap_or(false);
             if consumed { cx.stop_propagation(); }
         });
         let advanced_name = cx.new(|cx| InputState::new(window, cx).placeholder("Conversation name"));
@@ -397,7 +399,12 @@ impl ExternalAgentView {
         let project_editor = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 10).placeholder("File contents"));
         let project_editor_subscription = cx.subscribe_in(&project_editor, window, |_, _, _: &InputEvent, _, cx| cx.notify());
         let dialog_input = cx.new(|cx| InputState::new(window, cx).placeholder("Response"));
-        let dialog_input_subscription = cx.subscribe_in(&dialog_input, window, |_, _, _: &InputEvent, _, cx| cx.notify());
+        let dialog_input_subscription = cx.subscribe_in(&dialog_input, window, |this, _, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                this.submit_question_text(window,cx);
+            }
+            cx.notify();
+        });
         let project_query = cx.new(|cx| InputState::new(window, cx).placeholder("Filter files"));
         let project_query_subscription = cx.subscribe_in(&project_query, window, |_, _, _: &InputEvent, _, cx| cx.notify());
         let live_slots = LiveSlots::default();
@@ -465,6 +472,8 @@ impl ExternalAgentView {
             _dialog_input_subscription: dialog_input_subscription,
             dialog_responding: false,
             dialog_input_id: None,
+            dialog_cursor: 0,
+            dialog_epoch: 0,
             project_section: LayoutTool::Files,
             project_dock: None,
             native_files: None,
@@ -764,11 +773,17 @@ impl ExternalAgentView {
         let Some(source) = catalog.target(&key) else { return; };
         self.advanced_checked = Some(Instant::now());
         self.advanced_loading = true;
+        let dialog_epoch = self.dialog_epoch;
         let task = cx.background_executor().spawn(async move { advanced::request(source, key.instance, Action::State, None).await });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.advanced_loading = false;
+                if this.dialog_epoch != dialog_epoch {
+                    this.refresh_advanced(true,cx);
+                    cx.notify();
+                    return;
+                }
                 match result.and_then(|value| serde_json::from_value(value).map_err(|error| format!("Invalid remote state: {error}"))) {
                     Ok(state) => { this.adopt_advanced(state); }
                     Err(error) => this.advanced_error = Some(error),
@@ -848,7 +863,7 @@ impl ExternalAgentView {
     }
 
     fn reply_dialog(&mut self, id: String, value: Option<serde_json::Value>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog_responding || !self.sending_enabled || !self.advanced.as_ref().is_some_and(|state|
+        if self.dialog_responding || self.advanced_error.is_some() || !self.sending_enabled || !self.advanced.as_ref().is_some_and(|state|
             state.enabled && state.dialog.as_ref().is_some_and(|dialog| dialog.id == id)) { return; }
         let key = self.descriptor.request.key();
         let Some(catalog) = cx.try_global::<ExternalDiscovery>() else { return; };
@@ -859,6 +874,7 @@ impl ExternalAgentView {
             None => serde_json::json!({"id":id,"cancel":true}),
         }.to_string();
         self.dialog_responding = true;
+        self.dialog_epoch = self.dialog_epoch.wrapping_add(1);
         cx.notify();
         let task = cx.background_executor().spawn(async move {
             advanced::request(source, key.instance, Action::DialogAnswer, Some(payload)).await
@@ -871,6 +887,7 @@ impl ExternalAgentView {
                     Ok(_) => {
                         if let Some(state) = &mut this.advanced { state.dialog = None; }
                         this.dialog_input_id = None;
+                        this.dialog_cursor = 0;
                         this.dialog_input.update(cx, |input, cx| input.set_value("", window, cx));
                         this.advanced_notice = Some("Response accepted by the requesting extension".into());
                     }
@@ -882,11 +899,97 @@ impl ExternalAgentView {
         }).detach();
     }
 
+    fn submit_question_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.advanced.as_ref().and_then(|s| s.dialog.as_ref()) else { return; };
+        if dialog.kind != "ask" || !dialog.custom || self.dialog_input_id.as_deref() != Some(dialog.id.as_str()) { return; }
+        let id = dialog.id.clone();
+        let text = self.dialog_input.read(cx).value().to_string();
+        if !text.trim().is_empty() { self.reply_dialog(id,Some(serde_json::json!({"text":text})),window,cx); }
+    }
+
+    fn open_question_text(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.dialog_input_id = Some(id);
+        self.dialog_input.update(cx, |input,cx| { input.set_value("",window,cx); input.focus(window,cx); });
+        cx.notify();
+    }
+
+    fn remote_question_key(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.selected || self.dialog_responding || !self.sending_enabled || self.advanced_error.is_some() ||
+            !self.focus.contains_focused(window,cx) || key.modifiers.platform || key.modifiers.control || key.modifiers.alt { return false; }
+        let Some(dialog) = self.advanced.as_ref().filter(|s| s.enabled).and_then(|s| s.dialog.as_ref()).filter(|d| d.kind == "ask") else { return false; };
+        let id = dialog.id.clone();
+        if self.dialog_input_id.as_deref() == Some(id.as_str()) {
+            if key.key == "escape" { self.dialog_input_id = None; self.focus.focus(window,cx); cx.notify(); return true; }
+            return false;
+        }
+        let count = dialog.options.len();
+        let n = count + usize::from(dialog.custom);
+        if n == 0 { return false; }
+        let pick = match key.key.as_str() {
+            "up" => { self.dialog_cursor = (self.dialog_cursor.min(n-1)+n-1)%n; cx.notify(); return true; }
+            "down" => { self.dialog_cursor = (self.dialog_cursor.min(n-1)+1)%n; cx.notify(); return true; }
+            "enter" => self.dialog_cursor.min(n-1),
+            "1" | "2" | "3" | "4" | "5" => key.key.parse::<usize>().unwrap_or(1)-1,
+            _ => return false,
+        };
+        if pick < count { self.reply_dialog(id,Some(serde_json::json!({"option":pick})),window,cx); }
+        else if pick == count && dialog.custom { self.open_question_text(id,window,cx); }
+        else { return false; }
+        true
+    }
+
+    fn native_question_card(&self, dialog: &advanced::PendingDialog, enabled: bool, cx: &Context<Self>) -> Div {
+        let id = dialog.id.clone();
+        let editing = self.dialog_input_id.as_deref() == Some(id.as_str());
+        let mut body = v_flex().gap_1();
+        if editing {
+            body = body.child(div().w_full().px_3().py_2().rounded_lg().bg(ui::well()).border_1().border_color(ui::border_strong())
+                .child(Input::new(&self.dialog_input).appearance(false)))
+                .child(h_flex().justify_end().gap_2()
+                    .child(Button::new("remote-question-back").ghost().small().label("Back").on_click(cx.listener(|this,_,window,cx| {
+                        this.dialog_input_id = None; this.focus.focus(window,cx); cx.notify();
+                    })))
+                    .child(Button::new("remote-question-submit").primary().small().label("Submit")
+                        .disabled(!enabled || self.dialog_input.read(cx).value().trim().is_empty())
+                        .on_click(cx.listener(|this,_,window,cx| this.submit_question_text(window,cx)))));
+        } else {
+            let count = dialog.options.len();
+            for (index, label) in dialog.options.iter().enumerate().map(|(i,label)|(i,label.clone()))
+                .chain(dialog.custom.then_some((count,"Type your answer".to_owned()))) {
+                let custom = index == count;
+                let description = if custom { "Answer in your own words".to_owned() } else { dialog.descriptions.get(index).cloned().unwrap_or_default() };
+                let selected = self.dialog_cursor == index;
+                let id = id.clone();
+                body = body.child(h_flex().id(("remote-question-option",index)).relative().w_full().gap_3().px_3().py_2().rounded_lg()
+                    .text_size(rems(13. / 16.)).text_color(ui::fg())
+                    .when(selected, |row| row.bg(ui::surface_hover()).child(div().absolute().left_0().top_1().bottom_1().w(px(2.)).rounded_full().bg(ui::accent())))
+                    .child(v_flex().flex_1().min_w_0().gap_0p5().child(div().child(label))
+                        .when(!description.is_empty(), |d| d.child(div().text_xs().text_color(ui::muted()).whitespace_normal().child(description))))
+                    .child(ui::kbd(format!("{}",index+1)))
+                    .when(enabled, |row| row.cursor_pointer().hover(|s| s.bg(ui::surface_hover())).on_click(cx.listener(move |this,_,window,cx| {
+                        if custom { this.open_question_text(id.clone(),window,cx); }
+                        else { this.reply_dialog(id.clone(),Some(serde_json::json!({"option":index})),window,cx); }
+                    })))
+                    .when(!enabled, |row| row.opacity(0.5)));
+            }
+        }
+        let card = v_flex().w_full().gap_3().p_4().rounded_2xl().border_1().border_color(ui::accent().opacity(0.45)).bg(ui::surface()).shadow_lg()
+            .child(h_flex().gap_2p5()
+                .child(div().size(rems(28. / 16.)).flex_shrink_0().flex().items_center().justify_center().rounded_lg().bg(ui::accent().opacity(0.12)).child(Icon::new(IconName::ListTodo).small().text_color(ui::accent())))
+                .child(div().flex_1().min_w_0().text_size(rems(14. / 16.)).font_weight(FontWeight::SEMIBOLD).text_color(ui::fg()).whitespace_normal().child(dialog.title.clone())))
+            .child(body)
+            .child(h_flex().gap_3().pt_2().border_t_1().border_color(ui::border()).text_size(rems(11. / 16.)).text_color(ui::muted())
+                .child(if self.dialog_responding { "Sending answer…" } else if editing { "Enter to submit · Esc to go back" } else { "↑↓ navigate · Enter choose" })
+                .child(div().flex_1()).child(ui::chip("Needs you",ui::warning())));
+        div().mx_3().child(ui::pop_in(ElementId::Name(format!("remote-question-{}",dialog.id).into()),card))
+    }
+
     fn dialog_panel(&self, live: bool, cx: &Context<Self>) -> Option<Div> {
         let state = self.advanced.as_ref()?;
         let mut panel = v_flex().gap_1().mx_3().p_3().rounded_lg().border_1().border_color(ui::border()).bg(ui::surface());
         if let Some(dialog) = &state.dialog {
-            let enabled = live && self.sending_enabled && state.enabled && !self.dialog_responding;
+            let enabled = live && self.sending_enabled && state.enabled && !self.dialog_responding && self.advanced_error.is_none();
+            if dialog.kind == "ask" { return Some(self.native_question_card(dialog,enabled,cx)); }
             panel = panel.child(div().font_weight(FontWeight::MEDIUM).child(dialog.title.clone()))
                 .child(div().text_sm().child(dialog.message.clone()))
                 .child(div().text_xs().text_color(ui::muted()).child("Remote extension request · review before responding"));
@@ -949,6 +1052,10 @@ impl ExternalAgentView {
             self.effort_from = effort_motion_fraction(&previous.levels, previous.effort.as_deref().unwrap_or("off"));
             self.effort_moved_at = Some(Instant::now());
             self.effort_moves += 1;
+        }
+        if self.advanced.as_ref().and_then(|s| s.dialog.as_ref()).map(|d| &d.id) != state.dialog.as_ref().map(|d| &d.id) {
+            self.dialog_cursor = 0;
+            self.dialog_input_id = None;
         }
         self.advanced = Some(state);
         self.advanced_error = None;
@@ -1491,7 +1598,8 @@ impl Render for ExternalAgentView {
         let ready = self.can_send(cx);
         let draft = self.composer.read(cx).value();
         let valid = prompt::valid_prompt(&draft) || advanced::slash(AsRef::<str>::as_ref(&draft)).is_some();
-        let status = if self.working(cx) { "Working" } else if entry.is_none() && can_retry { "Available" } else if disconnected { "Offline" } else { "External" };
+        let waiting_for_answer = self.advanced.as_ref().is_some_and(|s| s.dialog.is_some() || s.host_prompt.is_some());
+        let status = if live && waiting_for_answer { "Needs you" } else if self.working(cx) { "Working" } else if entry.is_none() && can_retry { "Available" } else if disconnected { "Offline" } else { "External" };
         let style = input_style::style(cx);
         let stop = working || stopping;
         let action = div().relative().flex_shrink_0().child(shared_style_action(
@@ -1505,7 +1613,7 @@ impl Render for ExternalAgentView {
             }),
         )).children(shared_action_ring(&self.live_slots, style, live && working));
         let text = div().min_w_0().text_size(rems(14. / 16.))
-            .child(Textarea::new(&self.composer).appearance(false).disabled(pending || !self.sending_enabled || !live));
+            .child(Textarea::new(&self.composer).appearance(false).disabled(pending || !self.sending_enabled || !live || waiting_for_answer));
         let narrow = chat_is_narrow(self.pane_width.get(), window.rem_size());
         let width = self.pane_width.clone();
         let view = cx.entity_id();

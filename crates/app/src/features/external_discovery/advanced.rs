@@ -65,7 +65,11 @@ impl PlanLimit {
     }
 }
 #[derive(Clone, Debug, Deserialize)]
-pub(super) struct PendingDialog { pub id: String, pub kind: String, pub title: String, pub message: String, pub options: Vec<String> }
+pub(super) struct PendingDialog {
+    pub id: String, pub kind: String, pub title: String, pub message: String, pub options: Vec<String>,
+    #[serde(default)] pub descriptions: Vec<String>,
+    #[serde(default)] pub custom: bool,
+}
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct HostPrompt { pub kind: String, pub title: Option<String> }
 #[derive(Clone, Debug, Deserialize)]
