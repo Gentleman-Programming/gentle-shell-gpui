@@ -85,6 +85,7 @@ pub struct FileView {
     /// Where a diff comes from, to load it again past its size limit;
     /// `None` in file mode.
     patch: Option<PatchSource>,
+    remote_file: Option<RemoteFile>,
     /// A commit's diff shows its short hash here; `None` is the work tree's.
     commit: Option<String>,
     body: Body,
@@ -102,6 +103,13 @@ pub struct FileView {
     /// Long diff lines wrap; `None` follows the mode (Split wraps, so the
     /// new side stays in view) until the header's wrap button picks.
     diff_wrap: Option<bool>,
+}
+
+#[derive(Clone)]
+struct RemoteFile {
+    target: crate::features::external_discovery::RemoteGitTarget,
+    rel: String,
+    revision: String,
 }
 
 /// What a diff pane runs git for.
@@ -221,6 +229,7 @@ impl FileView {
             path,
             diff: false,
             patch: None,
+            remote_file: None,
             commit: None,
             body: Body::Loading,
             edit: None,
@@ -236,6 +245,43 @@ impl FileView {
             Ok((text, size)) => this.show_text(text, size, stamp, false, window, cx),
             Err(notice) => this.show_notice(notice),
         }
+        this
+    }
+
+    pub(crate) fn open_remote(target: crate::features::external_discovery::RemoteGitTarget, rel: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let path = PathBuf::from(&rel);
+        let crumbs = match rel.rsplit_once('/') {
+            Some((dir, leaf)) => (format!("{dir}/"), leaf.to_owned()),
+            None => (String::new(), rel.clone()),
+        };
+        let this = Self {
+            crumbs, meta: Meta { language: language(&path).1, ..Meta::default() },
+            path, diff: false, patch: None, remote_file: Some(RemoteFile { target: target.clone(), rel: rel.clone(), revision: String::new() }),
+            commit: None, body: Body::Loading, edit: None, markdown: None, focus: cx.focus_handle(),
+            header_width: Rc::default(), diff_mode: DiffMode::Unified, diff_wrap: None,
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let read = cx.background_executor().spawn(async move {
+                target.file_request(serde_json::json!({"op":"read","path":rel})).await
+            }).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let focused = this.focus.contains_focused(window, cx);
+                match read.and_then(|v| {
+                    let text = v.get("text").and_then(serde_json::Value::as_str).ok_or("Missing file content")?.to_owned();
+                    let revision = v.get("revision").and_then(serde_json::Value::as_str).ok_or("Missing file revision")?.to_owned();
+                    Ok((text, revision))
+                }) {
+                    Ok((text, revision)) => {
+                        if let Some(file) = &mut this.remote_file { file.revision = revision; }
+                        let size = text.len() as u64;
+                        this.show_text(text, size, None, false, window, cx);
+                    }
+                    Err(error) => this.show_notice(Notice::new(IconName::CircleAlert, "Remote file unavailable", error)),
+                }
+                this.refocus(focused, window, cx);
+                cx.notify();
+            });
+        }).detach();
         this
     }
 
@@ -295,7 +341,7 @@ impl FileView {
         let token = language(&path).0.filter(|_| !plain);
         let diagrams = Arc::new(mermaid::Diagrams::default());
         let (mut drawing, mut diagram_blocks) = (Vec::new(), 0);
-        let preview = (!plain && is_markdown(&path)).then(|| {
+        let preview = (self.remote_file.is_none() && !plain && is_markdown(&path)).then(|| {
             let prepared =
                 diagrams.prepare(&text, mermaid::dark(cx), mermaid::ready_cli(cx).as_ref());
             (drawing, diagram_blocks) = (prepared.jobs, prepared.blocks);
@@ -314,7 +360,7 @@ impl FileView {
         self.meta.lines = Some(rope_lines(editor.read(cx).text()));
         self.edit = Some(Editing {
             saved: editor.read(cx).text().clone(),
-            dirty: stamp.is_none(),
+            dirty: self.remote_file.is_none() && stamp.is_none(),
             stamp,
             saving: false,
             just_saved: false,
@@ -325,7 +371,7 @@ impl FileView {
                     this.schedule_preview(cx);
                 }
             }),
-            _poll: Self::watch(path.clone(), asked, window, cx),
+            _poll: if self.remote_file.is_some() { Task::ready(()) } else { Self::watch(path.clone(), asked, window, cx) },
             _flash: Task::ready(()),
         });
         self.markdown = preview.map(|preview| Markdown {
@@ -418,6 +464,7 @@ impl FileView {
                 rel: rel_text,
                 commit,
             }),
+            remote_file: None,
             commit: short,
             body: Body::Loading,
             edit: None,
@@ -449,6 +496,7 @@ impl FileView {
             crumbs,
             diff: true,
             patch: Some(PatchSource { root: PathBuf::new(), remote: Some(target), rel, commit }),
+            remote_file: None,
             commit: short,
             body: Body::Loading,
             edit: None,
@@ -702,7 +750,7 @@ impl FileView {
             return;
         };
         let buffer = editor.read(cx).text();
-        edit.dirty = edit.stamp.is_none() || *buffer != edit.saved;
+        edit.dirty = (self.remote_file.is_none() && edit.stamp.is_none()) || *buffer != edit.saved;
         self.meta.lines = Some(rope_lines(buffer));
         cx.notify();
     }
@@ -719,6 +767,24 @@ impl FileView {
         edit.banner = None;
         edit.saving = true;
         let text = editor.read(cx).text().clone();
+        if let Some(file) = self.remote_file.clone() {
+            let content = text.to_string();
+            cx.spawn(async move |this, cx| {
+                let result = cx.background_executor().spawn(async move {
+                    file.target.file_request(serde_json::json!({"op":"write","path":file.rel,"revision":file.revision,"text":content})).await
+                }).await;
+                let _ = this.update(cx, |this, cx| {
+                    let result = result.and_then(|v| v.get("revision").and_then(serde_json::Value::as_str).map(str::to_owned).ok_or("Missing save revision".into()));
+                    let saved = match result {
+                        Ok(revision) => { if let Some(file) = &mut this.remote_file { file.revision = revision; } Ok(None) }
+                        Err(error) => Err(io::Error::other(error)),
+                    };
+                    this.finish_save(text, saved, cx);
+                });
+            }).detach();
+            cx.notify();
+            return;
+        }
         let path = self.path.clone();
         cx.spawn(async move |this, cx| {
             let job_text = text.clone();
@@ -1067,7 +1133,7 @@ impl FileView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(ui::fg())
                             .tooltip({
-                                let full_path = self.patch.as_ref().and_then(|p| p.remote.as_ref().map(|target| format!("{}:{}/{}", target.source(), target.cwd(), p.rel))).unwrap_or_else(|| self.path.display().to_string());
+                                let full_path = self.remote_file.as_ref().map(|file| format!("{}:{}/{}", file.target.source(), file.target.cwd(), file.rel)).or_else(|| self.patch.as_ref().and_then(|p| p.remote.as_ref().map(|target| format!("{}:{}/{}", target.source(), target.cwd(), p.rel)))).unwrap_or_else(|| self.path.display().to_string());
                                 move |window, cx| ui::tooltip(full_path.clone()).build(window, cx)
                             })
                             .child(self.crumbs.1.clone()),
@@ -1217,7 +1283,7 @@ impl FileView {
                     .xsmall()
                     .icon(Icon::new(IconName::ExternalLink))
                     .tooltip("Open with default app")
-                    .disabled(self.is_remote_diff())
+                    .disabled(self.is_remote_diff() || self.remote_file.is_some())
                     .on_click(cx.listener(move |_, _, _, cx| cx.open_with_system(&path))),
             )
             .child({

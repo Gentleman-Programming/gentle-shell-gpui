@@ -298,6 +298,49 @@ pub(super) async fn command(
     ssh(host, &invocation(&locator, operation, id)?, password)
 }
 
+/// Execute a fixed Node filesystem helper using the registered remote Node.
+pub(super) async fn file_request(host: &str, cwd: &str, password: Option<&Arc<Secret>>, request: serde_json::Value) -> Result<serde_json::Value, String> {
+    use smol::io::AsyncWriteExt as _;
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let locator = resolve(host, password).await?;
+    let script = include_str!("remote_files.cjs");
+    let command = if locator.platform == "win32" {
+        if !windows_git_path(cwd) { return Err("Remote filesystem platform mismatch".into()); }
+        let args = ["-e", script].into_iter().map(windows_arg).collect::<Vec<_>>().join(" ");
+        powershell(&format!("$ErrorActionPreference='Stop'; $i=New-Object System.Diagnostics.ProcessStartInfo; $i.FileName={}; $i.Arguments={}; $i.UseShellExecute=$false; $p=[System.Diagnostics.Process]::Start($i); $p.WaitForExit(); exit $p.ExitCode", ps_quote(&locator.node), ps_quote(&args)))
+    } else {
+        if !cwd.starts_with('/') { return Err("Remote filesystem platform mismatch".into()); }
+        let inner = format!("exec {} -e {}", quote(&locator.node), quote(script));
+        format!("sh -c {}", quote(&inner))
+    };
+    let payload = serde_json::to_vec(&serde_json::json!({"root":cwd,"request":request})).map_err(|e| e.to_string())?;
+    if payload.len() as u64 > LIMIT { return Err("Remote filesystem request exceeds limit".into()); }
+    let mut command = ssh(host, &command, password)?;
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    future::race(async {
+        let mut child = command.spawn().map_err(|e| e.to_string())?;
+        let mut stdin = child.stdin.take().ok_or("Missing SSH stdin")?;
+        let mut stdout = child.stdout.take().ok_or("Missing SSH stdout")?.take(LIMIT + 1);
+        let mut stderr = child.stderr.take().ok_or("Missing SSH stderr")?.take(LIMIT + 1);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let write = async { stdin.write_all(&payload).await?; drop(stdin); Ok::<(), std::io::Error>(()) };
+        let (written, (read_out, read_err)) = future::zip(write, future::zip(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err))).await;
+        written.map_err(|e| e.to_string())?;
+        read_out.map_err(|e| e.to_string())?;
+        read_err.map_err(|e| e.to_string())?;
+        if out.len() as u64 > LIMIT || err.len() as u64 > LIMIT { return Err("Remote filesystem response exceeds limit".into()); }
+        let status = child.status().await.map_err(|e| e.to_string())?;
+        if !status.success() { return Err(format!("Remote filesystem SSH failed: {}", String::from_utf8_lossy(&err).trim())); }
+        let value: serde_json::Value = serde_json::from_slice(&out).map_err(|_| "Invalid remote filesystem response")?;
+        if let Some(error) = value.get("error").and_then(serde_json::Value::as_str) { return Err(error.to_owned()); }
+        value.get("data").cloned().ok_or("Missing remote filesystem result".into())
+    }, async {
+        Timer::after(Duration::from_secs(60)).await;
+        Err("Remote filesystem operation timed out. Refresh before retrying.".into())
+    }).await
+}
+
 /// Interactive SSH runs in the native terminal's PTY. Passwords are typed
 /// into OpenSSH itself, never injected into the terminal or placed in argv.
 pub(super) fn terminal_argv(host: &str, cwd: &str, password_auth: bool) -> Result<Vec<String>, String> {

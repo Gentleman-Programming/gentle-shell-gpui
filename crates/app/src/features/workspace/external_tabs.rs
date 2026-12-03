@@ -57,6 +57,25 @@ impl Workspace {
         Some(id)
     }
 
+    fn open_remote_file(&mut self, event: &crate::features::files::OpenRemoteFile, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.new(|cx| crate::features::files::FileView::open_remote(event.target.clone(), event.rel.clone(), window, cx));
+        let focus = view.read(cx).focus_handle(cx);
+        let title = view.read(cx).title();
+        let id = self.alloc_id();
+        self.panes.insert(id, Pane {
+            item: PaneItem { kind: PaneKind::File, view: view.clone().into(), focus,
+                title: Rc::new({ let view = view.clone(); move |cx| view.read(cx).title() }),
+                unsaved: Some(Rc::new({ let view = view.clone(); move |cx| view.read(cx).has_unsaved() })) },
+            session: None, cwd: PathBuf::new(), path: None, session_file: None, conversation: 0,
+            title, running: false, needs_you: false, _subscriptions: Vec::new(),
+        });
+        // Never replace an existing preview containing unsaved edits.
+        if self.tab().is_some_and(|tab| tab.leaves().into_iter().any(|id| self.panes.get(&id).is_some_and(|p| p.item.kind == PaneKind::File && p.item.unsaved.as_ref().is_some_and(|u| u(cx))))) {
+            self.push_pane_tab(id, window, cx);
+        } else { self.place_preview(id, window, cx); }
+        cx.notify();
+    }
+
     pub(super) fn open_remote_diff(&mut self, event: &crate::features::files::RemoteDiff, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.new(|cx| crate::features::files::FileView::remote_diff(event.target.clone(), event.rel.clone(), event.commit.clone(), window, cx));
         let focus = view.read(cx).focus_handle(cx);
@@ -190,6 +209,9 @@ impl Workspace {
                 this.open_remote_diff(event, window, cx);
             }
         });
+        let file_subscription = cx.subscribe_in(&view, window, |this, agent, event: &crate::features::files::OpenRemoteFile, window, cx| {
+            if this.active_external_agent().as_ref() == Some(agent) { this.open_remote_file(event, window, cx); }
+        });
         let history_subscription = cx.subscribe_in(&view, window, |this, agent, event: &crate::features::history::OpenTargetHistory, window, cx| {
             if this.active_external_agent().as_ref() == Some(agent) { this.open_external_history(event, window, cx); }
         });
@@ -223,7 +245,7 @@ impl Workspace {
             title,
             running: false,
             needs_you: false,
-            _subscriptions: vec![project_subscription, remote_diff_subscription, local_changes_subscription, history_subscription],
+            _subscriptions: vec![project_subscription, remote_diff_subscription, local_changes_subscription, history_subscription, file_subscription],
         });
         // Build directly in the destination group. Unlike a native agent
         // pane it has no local backend to start on activation.

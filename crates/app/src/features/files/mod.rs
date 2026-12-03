@@ -7,11 +7,13 @@ mod listing;
 mod mermaid;
 mod ops;
 mod refs;
+mod remote;
 mod tree;
 mod viewer;
 
 pub use changes::{ChangesEvent, ChangesView};
 pub(crate) use refs::{RefsEvent, RefsView};
+pub(crate) use remote::{OpenRemoteFile, RemoteFilesView};
 pub(crate) use changes::RemoteDiff;
 pub(crate) use listing::list_dir;
 pub use mermaid::{

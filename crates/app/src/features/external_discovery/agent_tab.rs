@@ -149,6 +149,7 @@ pub struct ExternalAgentView {
     dialog_input_id: Option<String>,
     project_section: LayoutTool,
     project_dock: Option<Entity<RemoteProjectDock>>,
+    native_files: Option<Entity<crate::features::files::RemoteFilesView>>,
     native_changes: Option<Entity<ChangesView>>,
     native_refs: Option<Entity<RefsView>>,
     native_history: Option<Entity<HistoryView>>,
@@ -162,6 +163,7 @@ pub struct ExternalAgentView {
 pub(crate) struct OpenRemoteProject(pub LayoutTool);
 impl EventEmitter<OpenRemoteProject> for ExternalAgentView {}
 impl EventEmitter<RemoteDiff> for ExternalAgentView {}
+impl EventEmitter<crate::features::files::OpenRemoteFile> for ExternalAgentView {}
 impl EventEmitter<crate::features::history::OpenTargetHistory> for ExternalAgentView {}
 impl EventEmitter<ChangesEvent> for ExternalAgentView {}
 
@@ -209,6 +211,14 @@ impl ExternalAgentView {
                 .then_some(RepositoryTarget::Local(path));
         }
         cx.try_global::<ExternalDiscovery>()?.remote_git_target(key).ok().map(RepositoryTarget::Remote)
+    }
+
+    fn ensure_native_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.native_files.is_some() { return; }
+        let Some(RepositoryTarget::Remote(target)) = self.native_git_target(cx) else { return; };
+        let view = cx.new(|cx| crate::features::files::RemoteFilesView::new(target, window, cx));
+        cx.subscribe_in(&view, window, |_, _, event: &crate::features::files::OpenRemoteFile, _, cx| cx.emit(event.clone())).detach();
+        self.native_files = Some(view);
     }
 
     fn ensure_native_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -301,9 +311,11 @@ impl ExternalAgentView {
             if self.native_changes.is_some() { self.project_text = None; }
         } else if tool == LayoutTool::History {
             self.ensure_native_history(window, cx);
+        } else if tool == LayoutTool::Files {
+            self.ensure_native_files(window, cx);
         }
         match tool {
-            LayoutTool::Files if self.project_directory.is_none() => self.run_advanced(Action::Files, Some(String::new()), window, cx),
+            LayoutTool::Files if self.native_files.is_none() && self.project_directory.is_none() => self.run_advanced(Action::Files, Some(String::new()), window, cx),
             LayoutTool::Git if self.native_changes.is_none() => self.run_advanced(Action::GitStatus, None, window, cx),
             LayoutTool::History if self.native_history.is_none() => self.run_advanced(Action::GitLog, None, window, cx),
             _ => {}
@@ -387,6 +399,7 @@ impl ExternalAgentView {
             dialog_input_id: None,
             project_section: LayoutTool::Files,
             project_dock: None,
+            native_files: None,
             native_changes: None,
             native_refs: None,
             native_history: None,
@@ -966,8 +979,8 @@ impl ExternalAgentView {
                     .tooltip("Refresh remote project")
                     .on_click(cx.listener(|this, _, window, cx| {
                         if this.project_section == LayoutTool::Files {
-                            let path = this.project_directory.as_ref().map(|dir| dir.path.clone()).unwrap_or_default();
-                            this.run_advanced(Action::Files, Some(path), window, cx);
+                            if let Some(view) = &this.native_files { view.update(cx, |view, cx| view.refresh(cx)); }
+                            else { let path = this.project_directory.as_ref().map(|dir| dir.path.clone()).unwrap_or_default(); this.run_advanced(Action::Files, Some(path), window, cx); }
                         } else if this.project_section == LayoutTool::History {
                             if let Some(view) = &this.native_history { view.update(cx, |view, cx| view.reload(cx)); }
                             else { this.run_advanced(Action::GitLog, None, window, cx); }
@@ -986,7 +999,7 @@ impl ExternalAgentView {
                     this.select_project_tool(section, window, cx);
                     cx.emit(OpenRemoteProject(section));
                 })))))
-            .when(show_files, |d| d.child(h_flex().px_2().gap_1()
+            .when(show_files && self.native_files.is_none(), |d| d.child(h_flex().px_2().gap_1()
                 .child(div().flex_1().min_w_0().child(Input::new(&self.project_query).small()))
                 .child(Button::new("remote-new-file").ghost().xsmall().icon(Icon::new(IconName::FilePlus)).disabled(true).tooltip("New file unavailable"))
                 .child(Button::new("remote-new-folder").ghost().xsmall().icon(Icon::new(IconName::FolderPlus)).disabled(true).tooltip("New folder unavailable"))))
@@ -998,7 +1011,10 @@ impl ExternalAgentView {
                 .child(Button::new("remote-commit").ghost().small().label("Commit").disabled(true))
                 .child(Button::new("remote-branches").ghost().small().label("Branches").disabled(!git)
                     .on_click(cx.listener(|this, _, window, cx| this.run_advanced(Action::GitBranches, None, window, cx))))))
-            .when(self.advanced.is_none() && !native_git, |d| d.child(div().px_3().text_xs().text_color(ui::muted()).child("Connect and update the bridge to load remote project data.")));
+            .when(self.advanced.is_none() && !native_git && !(show_files && self.native_files.is_some()), |d| d.child(div().px_3().text_xs().text_color(ui::muted()).child("Connect and update the bridge to load remote project data.")));
+        if show_files && let Some(files) = &self.native_files {
+            return div().size_full().min_h_0().child(panel.child(div().flex_1().min_h_0().child(files.clone())));
+        }
         if let Some(history) = native_history {
             return div().size_full().min_h_0().child(panel.child(div().flex_1().min_h_0().child(history)));
         }

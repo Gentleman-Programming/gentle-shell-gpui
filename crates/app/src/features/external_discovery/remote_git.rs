@@ -29,6 +29,10 @@ impl RemoteGitTarget {
         &self.cwd
     }
 
+    pub(crate) async fn file_request(&self, request: serde_json::Value) -> Result<serde_json::Value, String> {
+        ssh_auto::file_request(&self.host, &self.cwd, self.password.as_ref(), request).await
+    }
+
     pub(crate) fn terminal_argv(&self) -> Result<Vec<String>, String> {
         ssh_auto::terminal_argv(&self.host, &self.cwd, self.password.is_some())
     }
