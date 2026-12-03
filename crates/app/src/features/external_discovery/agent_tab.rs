@@ -100,6 +100,41 @@ impl ExternalDiscovery {
     }
 }
 
+#[derive(Clone, Debug, Default, serde::Serialize)]
+struct FormPick {
+    options: Vec<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+}
+impl FormPick {
+    fn valid(&self, q: &advanced::FormQuestion) -> bool {
+        self.options.iter().all(|&i| i < q.options.len())
+            && self.text.as_ref().is_none_or(|s| q.custom && !s.trim().is_empty() && s.encode_utf16().count() <= 1500 && !s.contains('\0'))
+            && (q.multi || self.options.len() + usize::from(self.text.is_some()) == 1)
+    }
+    fn toggle(&mut self, q: &advanced::FormQuestion, index: usize) {
+        if index >= q.options.len() { return; }
+        if q.multi {
+            if let Some(pos) = self.options.iter().position(|&i| i == index) { self.options.remove(pos); }
+            else { self.options.push(index); self.options.sort_unstable(); }
+        } else {
+            self.options = vec![index];
+            self.text = None;
+        }
+    }
+}
+#[derive(Debug)]
+struct FormDraft {
+    id: String,
+    step: usize,
+    answers: Vec<FormPick>,
+}
+impl FormDraft {
+    fn new(id: String, count: usize) -> Self {
+        Self { id, step: 0, answers: vec![FormPick::default(); count] }
+    }
+}
+
 pub struct ExternalAgentView {
     descriptor: ExternalAgentDescriptor,
     focus: FocusHandle,
@@ -165,6 +200,7 @@ pub struct ExternalAgentView {
     dialog_input_id: Option<String>,
     dialog_cursor: usize,
     dialog_epoch: u64,
+    form_draft: Option<FormDraft>,
     project_section: LayoutTool,
     project_dock: Option<Entity<RemoteProjectDock>>,
     native_files: Option<Entity<crate::features::files::RemoteFilesView>>,
@@ -474,6 +510,7 @@ impl ExternalAgentView {
             dialog_input_id: None,
             dialog_cursor: 0,
             dialog_epoch: 0,
+            form_draft: None,
             project_section: LayoutTool::Files,
             project_dock: None,
             native_files: None,
@@ -889,6 +926,7 @@ impl ExternalAgentView {
                         if let Some(state) = &mut this.advanced { state.dialog = None; }
                         this.dialog_input_id = None;
                         this.dialog_cursor = 0;
+                        this.form_draft = None;
                         this.dialog_input.update(cx, |input, cx| input.set_value("", window, cx));
                         this.advanced_notice = Some("Response accepted by the requesting extension".into());
                     }
@@ -902,6 +940,11 @@ impl ExternalAgentView {
 
     fn submit_question_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dialog) = self.advanced.as_ref().and_then(|s| s.dialog.as_ref()) else { return; };
+        if dialog.kind == "form" {
+            let id = dialog.id.clone();
+            self.form_save_text(&id,window,cx);
+            return;
+        }
         if dialog.kind != "ask" || !dialog.custom || self.dialog_input_id.as_deref() != Some(dialog.id.as_str()) { return; }
         let id = dialog.id.clone();
         let text = self.dialog_input.read(cx).value().to_string();
@@ -917,8 +960,9 @@ impl ExternalAgentView {
     fn remote_question_key(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.selected || self.dialog_responding || !self.sending_enabled || self.advanced_error.is_some() ||
             !self.focus.contains_focused(window,cx) || key.modifiers.platform || key.modifiers.control || key.modifiers.alt { return false; }
-        let Some(dialog) = self.advanced.as_ref().filter(|s| s.enabled).and_then(|s| s.dialog.as_ref()).filter(|d| d.kind == "ask") else { return false; };
+        let Some(dialog) = self.advanced.as_ref().filter(|s| s.enabled).and_then(|s| s.dialog.as_ref()).filter(|d| d.kind == "ask" || d.kind == "form") else { return false; };
         let id = dialog.id.clone();
+        if dialog.kind == "form" { return self.form_key(&id,key,window,cx); }
         if self.dialog_input_id.as_deref() == Some(id.as_str()) {
             if key.key == "escape" { self.dialog_input_id = None; self.focus.focus(window,cx); cx.notify(); return true; }
             return false;
@@ -985,12 +1029,169 @@ impl ExternalAgentView {
         div().mx_3().child(ui::pop_in(ElementId::Name(format!("remote-question-{}",dialog.id).into()),card))
     }
 
+    fn active_form(&self, id: &str) -> Option<&advanced::PendingDialog> {
+        if !self.selected || !self.list_live || !self.sending_enabled || self.dialog_responding || self.advanced_error.is_some() { return None; }
+        self.advanced.as_ref().filter(|s| s.enabled)?.dialog.as_ref()
+            .filter(|d| d.kind == "form" && d.id == id && self.form_draft.as_ref().is_some_and(|f| f.id == id && f.answers.len() == d.questions.len()))
+    }
+
+    fn form_choose(&mut self, id: &str, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(step) = self.form_draft.as_ref().map(|f| f.step) else { return; };
+        let Some(question) = self.active_form(id).and_then(|d| d.questions.get(step)).cloned() else { return; };
+        if index == question.options.len() && question.custom {
+            let previous = self.form_draft.as_ref().and_then(|f| f.answers.get(step)).and_then(|a| a.text.clone()).unwrap_or_default();
+            self.dialog_input_id = Some(id.to_owned());
+            self.dialog_input.update(cx, |input,cx| { input.set_value(previous,window,cx); input.focus(window,cx); });
+        } else if index < question.options.len() {
+            if let Some(pick) = self.form_draft.as_mut().and_then(|f| f.answers.get_mut(step)) { pick.toggle(&question,index); }
+            self.dialog_cursor = index;
+            self.focus.focus(window,cx);
+        }
+        cx.notify();
+    }
+
+    fn form_save_text(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(step) = self.form_draft.as_ref().map(|f| f.step) else { return; };
+        let Some(question) = self.active_form(id).and_then(|d| d.questions.get(step)).cloned() else { return; };
+        if !question.custom || self.dialog_input_id.as_deref() != Some(id) { return; }
+        let text = self.dialog_input.read(cx).value().to_string();
+        if text.trim().is_empty() || text.encode_utf16().count() > 1500 || text.contains('\0') { return; }
+        if let Some(pick) = self.form_draft.as_mut().and_then(|f| f.answers.get_mut(step)) {
+            if !question.multi { pick.options.clear(); }
+            pick.text = Some(text);
+        }
+        self.dialog_input_id = None;
+        self.focus.focus(window,cx);
+        cx.notify();
+    }
+
+    fn form_remove_text(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.active_form(id).is_none() { return; }
+        if let Some(form) = &mut self.form_draft { form.answers[form.step].text = None; }
+        cx.notify();
+    }
+
+    fn form_move(&mut self, id: &str, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.active_form(id) else { return; };
+        let Some(form) = self.form_draft.as_ref() else { return; };
+        let step = form.step;
+        let count = dialog.questions.len();
+        if self.dialog_input_id.is_some() { return; }
+        if forward {
+            if !form.answers[step].valid(&dialog.questions[step]) { return; }
+            if step + 1 == count {
+                if form.answers.iter().zip(&dialog.questions).all(|(a,q)| a.valid(q)) {
+                    let payload = serde_json::json!({"answers":form.answers});
+                    self.reply_dialog(id.to_owned(),Some(payload),window,cx);
+                }
+                return;
+            }
+        } else if step == 0 { return; }
+        if let Some(form) = &mut self.form_draft { form.step = if forward {step + 1} else {step - 1}; }
+        self.dialog_cursor = 0;
+        self.focus.focus(window,cx);
+        cx.notify();
+    }
+
+    fn form_key(&mut self, id: &str, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(form) = self.form_draft.as_ref() else { return false; };
+        let Some(q) = self.active_form(id).and_then(|d| d.questions.get(form.step)) else { return false; };
+        if self.dialog_input_id.as_deref() == Some(id) {
+            if key.key == "escape" { self.dialog_input_id = None; self.focus.focus(window,cx); cx.notify(); return true; }
+            return false;
+        }
+        let n = q.options.len() + usize::from(q.custom);
+        if n == 0 { return false; }
+        let pick = match key.key.as_str() {
+            "up" => { self.dialog_cursor = (self.dialog_cursor.min(n-1)+n-1)%n; cx.notify(); return true; }
+            "down" => { self.dialog_cursor = (self.dialog_cursor.min(n-1)+1)%n; cx.notify(); return true; }
+            "left" => { self.form_move(id,false,window,cx); return true; }
+            "right" => { self.form_move(id,true,window,cx); return true; }
+            "enter" | "space" => self.dialog_cursor.min(n-1),
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => key.key.parse::<usize>().unwrap_or(1)-1,
+            _ => return false,
+        };
+        if pick >= n { return false; }
+        self.form_choose(id,pick,window,cx);
+        true
+    }
+
+    fn native_form_card(&self, dialog: &advanced::PendingDialog, enabled: bool, cx: &Context<Self>) -> Div {
+        let Some(form) = self.form_draft.as_ref().filter(|f| f.id == dialog.id) else { return div(); };
+        let Some(q) = dialog.questions.get(form.step) else { return div(); };
+        let Some(answer) = form.answers.get(form.step) else { return div(); };
+        let id = dialog.id.clone();
+        let editing = self.dialog_input_id.as_deref() == Some(id.as_str());
+        let mut body = v_flex().gap_1();
+        if editing {
+            let save_id = id.clone();
+            body = body.child(div().w_full().px_3().py_2().rounded_lg().bg(ui::well()).border_1().border_color(ui::border_strong())
+                .child(Input::new(&self.dialog_input).appearance(false)))
+                .child(h_flex().justify_end().gap_2()
+                    .child(Button::new("remote-form-text-back").ghost().small().label("Back").on_click(cx.listener(|this,_,window,cx| {
+                        this.dialog_input_id = None; this.focus.focus(window,cx); cx.notify();
+                    })))
+                    .child(Button::new("remote-form-text-save").primary().small().label("Save answer")
+                        .disabled(!enabled || self.dialog_input.read(cx).value().trim().is_empty())
+                        .on_click(cx.listener(move |this,_,window,cx| this.form_save_text(&save_id,window,cx)))));
+        } else {
+            for (index,label) in q.options.iter().enumerate().map(|(i,l)|(i,l.clone()))
+                .chain(q.custom.then_some((q.options.len(), "Type your answer".to_owned()))) {
+                let custom = index == q.options.len();
+                let checked = if custom { answer.text.is_some() } else { answer.options.contains(&index) };
+                let description = if custom { answer.text.clone().unwrap_or_else(||"Answer in your own words".to_owned()) } else { q.descriptions.get(index).cloned().unwrap_or_default() };
+                let marker = if q.multi { if checked {"☑"} else {"☐"} } else if checked {"◉"} else {"○"};
+                let row_id = id.clone();
+                body = body.child(h_flex().id(("remote-form-option",index)).relative().w_full().gap_3().px_3().py_2().rounded_lg()
+                    .text_size(rems(13. / 16.)).text_color(ui::fg())
+                    .when(self.dialog_cursor == index, |row| row.bg(ui::surface_hover()).child(div().absolute().left_0().top_1().bottom_1().w(px(2.)).rounded_full().bg(ui::accent())))
+                    .child(div().text_color(if checked {ui::accent()} else {ui::muted()}).child(marker))
+                    .child(v_flex().flex_1().min_w_0().gap_0p5().child(div().whitespace_normal().child(label))
+                        .when(!description.is_empty(), |d| d.child(div().text_xs().text_color(ui::muted()).whitespace_normal().child(description))))
+                    .child(ui::kbd(format!("{}",index+1)))
+                    .when(enabled, |row| row.cursor_pointer().hover(|s| s.bg(ui::surface_hover())).on_click(cx.listener(move |this,_,window,cx| this.form_choose(&row_id,index,window,cx))))
+                    .when(!enabled, |row| row.opacity(0.5)));
+            }
+            if answer.text.is_some() {
+                let remove_id = id.clone();
+                body = body.child(Button::new("remote-form-remove-text").ghost().small().label("Remove custom answer").disabled(!enabled)
+                    .on_click(cx.listener(move |this,_,_,cx| this.form_remove_text(&remove_id,cx))));
+            }
+        }
+        let prev_id = id.clone();
+        let next_id = id.clone();
+        let cancel_id = id.clone();
+        let last = form.step + 1 == dialog.questions.len();
+        let buttons = h_flex().gap_2().justify_end()
+            .when(dialog.cancellable, |row| row.child(Button::new("remote-form-cancel").ghost().small().label("Cancel").disabled(!enabled)
+                .on_click(cx.listener(move |this,_,window,cx| this.reply_dialog(cancel_id.clone(),None,window,cx)))))
+            .child(div().flex_1())
+            .child(Button::new("remote-form-prev").ghost().small().label("Back").disabled(!enabled || editing || form.step == 0)
+                .on_click(cx.listener(move |this,_,window,cx| this.form_move(&prev_id,false,window,cx))))
+            .child(Button::new("remote-form-next").primary().small().label(if last {"Submit"} else {"Next"}).disabled(!enabled || editing || !answer.valid(q))
+                .on_click(cx.listener(move |this,_,window,cx| this.form_move(&next_id,true,window,cx))));
+        let card = v_flex().w_full().gap_3().p_4().rounded_2xl().border_1().border_color(ui::accent().opacity(0.45)).bg(ui::surface()).shadow_lg()
+            .child(h_flex().gap_2p5()
+                .child(div().size(rems(28. / 16.)).flex_shrink_0().flex().items_center().justify_center().rounded_lg().bg(ui::accent().opacity(0.12)).child(Icon::new(IconName::ListTodo).small().text_color(ui::accent())))
+                .child(v_flex().flex_1().min_w_0().gap_1()
+                    .child(div().text_xs().text_color(ui::muted()).child(format!("{} · {} of {}",dialog.title,form.step+1,dialog.questions.len())))
+                    .child(div().text_size(rems(14. / 16.)).font_weight(FontWeight::SEMIBOLD).text_color(ui::fg()).whitespace_normal().child(q.title.clone()))))
+            .when(!dialog.message.is_empty(), |d| d.child(div().text_sm().text_color(ui::muted()).whitespace_normal().child(dialog.message.clone())))
+            .when(q.multi, |d| d.child(div().text_xs().text_color(ui::muted()).child("Select any number of options")))
+            .child(body).child(buttons)
+            .child(h_flex().gap_3().pt_2().border_t_1().border_color(ui::border()).text_size(rems(11. / 16.)).text_color(ui::muted())
+                .child(if self.dialog_responding {"Sending answer…"} else if editing {"Enter save · Esc back"} else {"↑↓ navigate · Enter select · ←→ questions"})
+                .child(div().flex_1()).child(ui::chip("Needs you",ui::warning())));
+        div().mx_3().child(ui::pop_in(ElementId::Name(format!("remote-question-{}",dialog.id).into()),card))
+    }
+
     fn dialog_panel(&self, live: bool, cx: &Context<Self>) -> Option<Div> {
         let state = self.advanced.as_ref()?;
         let mut panel = v_flex().gap_1().mx_3().p_3().rounded_lg().border_1().border_color(ui::border()).bg(ui::surface());
         if let Some(dialog) = &state.dialog {
             let enabled = live && self.sending_enabled && state.enabled && !self.dialog_responding && self.advanced_error.is_none();
             if dialog.kind == "ask" { return Some(self.native_question_card(dialog,enabled,cx)); }
+            if dialog.kind == "form" { return Some(self.native_form_card(dialog,enabled,cx)); }
             panel = panel.child(div().font_weight(FontWeight::MEDIUM).child(dialog.title.clone()))
                 .child(div().text_sm().child(dialog.message.clone()))
                 .child(div().text_xs().text_color(ui::muted()).child("Remote extension request · review before responding"));
@@ -1057,6 +1258,8 @@ impl ExternalAgentView {
         if self.advanced.as_ref().and_then(|s| s.dialog.as_ref()).map(|d| &d.id) != state.dialog.as_ref().map(|d| &d.id) {
             self.dialog_cursor = 0;
             self.dialog_input_id = None;
+            self.form_draft = state.dialog.as_ref().filter(|d| d.kind == "form" && !d.questions.is_empty() && d.questions.len() <= 8)
+                .map(|d| FormDraft::new(d.id.clone(),d.questions.len()));
         }
         self.advanced = Some(state);
         self.advanced_error = None;
@@ -1863,5 +2066,42 @@ mod tests {
         };
         assert_ne!(request("local", "/same").key(), request("remote", "/same").key());
         assert_eq!(request("remote", "/one").key(), request("remote", "/two").key());
+    }
+}
+
+#[cfg(test)]
+mod remote_form_tests {
+    use super::*;
+    fn question(multi: bool) -> advanced::FormQuestion {
+        advanced::FormQuestion { title:"Question".into(), options:vec!["A".into(),"B".into()], descriptions:vec![], multi, custom:true }
+    }
+    #[test]
+    fn multi_toggles_are_sorted_and_preserve_custom() {
+        let q=question(true);
+        let mut pick=FormPick { options:vec![],text:Some("extra".into()) };
+        pick.toggle(&q,1); pick.toggle(&q,0);
+        assert_eq!(pick.options,vec![0,1]);
+        pick.toggle(&q,1);
+        assert_eq!(pick.options,vec![0]);
+        assert!(pick.valid(&q));
+        assert_eq!(pick.text.as_deref(),Some("extra"));
+    }
+    #[test]
+    fn single_select_replaces_text_and_requires_an_answer() {
+        let q=question(false);
+        let mut pick=FormPick::default();
+        assert!(!pick.valid(&q));
+        pick.text=Some("custom".into()); pick.toggle(&q,1);
+        assert!(pick.valid(&q));
+        assert_eq!(pick.options,vec![1]);
+        assert!(pick.text.is_none());
+        assert_eq!(serde_json::to_value(pick).unwrap(),serde_json::json!({"options":[1]}));
+    }
+    #[test]
+    fn drafts_are_isolated_by_dialog_and_question() {
+        let mut draft=FormDraft::new("one".into(),2);
+        draft.answers[0].toggle(&question(false),0);
+        assert!(draft.answers[1].options.is_empty());
+        assert_eq!(FormDraft::new("two".into(),2).answers[0].options.len(),0);
     }
 }

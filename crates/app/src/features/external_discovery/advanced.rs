@@ -65,10 +65,20 @@ impl PlanLimit {
     }
 }
 #[derive(Clone, Debug, Deserialize)]
+pub(super) struct FormQuestion {
+    pub title: String,
+    pub options: Vec<String>,
+    #[serde(default)] pub descriptions: Vec<String>,
+    pub multi: bool,
+    pub custom: bool,
+}
+#[derive(Clone, Debug, Deserialize)]
 pub(super) struct PendingDialog {
     pub id: String, pub kind: String, pub title: String, pub message: String, pub options: Vec<String>,
     #[serde(default)] pub descriptions: Vec<String>,
     #[serde(default)] pub custom: bool,
+    #[serde(default)] pub questions: Vec<FormQuestion>,
+    #[serde(default)] pub cancellable: bool,
 }
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct HostPrompt { pub kind: String, pub title: Option<String> }
