@@ -582,7 +582,7 @@ impl ExternalAgentView {
         let catalog = cx.try_global::<ExternalDiscovery>()?;
         let key = self.descriptor.request.key();
         let source = catalog.target(&key)?;
-        Some(advanced::RemoteSession::new(source, key.instance, self.descriptor.request.source.clone()))
+        Some(advanced::RemoteSession::new(source, key.instance, self.descriptor.machine.clone()))
     }
 
     pub fn request(&self) -> &ExternalAgentRequest {

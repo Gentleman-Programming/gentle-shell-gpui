@@ -121,7 +121,7 @@ impl ProfilesView {
             .when(on && edited, |b| b.text_color(ui::warning()))
             .label(label)
             .tooltip(tooltip)
-            .disabled(self.busy)
+            .disabled(self.busy || self.external.is_some())
     }
 
     /// The shown profile's orchestrator mode (gentle-pi's per-profile
@@ -302,7 +302,7 @@ impl ProfilesView {
                             .icon(Icon::new(IconName::Zap))
                             .label("All Fast")
                             .tooltip("Set every compatible OpenAI route to Fast (draft only)")
-                            .disabled(self.busy)
+                            .disabled(self.busy || self.external.is_some())
                             .on_click(cx.listener(|this, _, _, cx| this.all_fast(cx))),
                     ),
             )

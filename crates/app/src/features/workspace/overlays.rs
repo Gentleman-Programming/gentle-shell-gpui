@@ -737,6 +737,15 @@ impl Workspace {
     }
 
     pub(super) fn open_profiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.external_space().is_some() {
+            let Some(target) = self.active_external_agent().and_then(|agent| agent.read(cx).remote_session(cx)) else { return; };
+            let view = cx.new(|cx| ProfilesView::new_external(target, window, cx));
+            let subscription = cx.subscribe_in(&view, window, |this, _, event: &ProfilesEvent, window, cx| {
+                if matches!(event, ProfilesEvent::Close) { this.close_overlay(window, cx); }
+            });
+            self.show_overlay(Overlay::Profiles(view), subscription, window, cx);
+            return;
+        }
         self.start_active_session(window, cx);
         let cwd = self.active_cwd(cx);
         let models = self

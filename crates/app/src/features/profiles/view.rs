@@ -137,7 +137,7 @@ impl Render for ProfilesView {
                                 .truncate()
                                 .text_xs()
                                 .text_color(ui::muted())
-                                .child("Agent-model routing snapshots, like /gentle:profiles."),
+                                .child(self.external.as_ref().map_or_else(|| "Agent-model routing snapshots, like /gentle:profiles.".to_string(), |target| format!("Profiles on {} · saved profiles only", target.label()))),
                         )
                         .when(self.busy, |d| {
                             d.child(Spinner::new().small().color(ui::muted()))

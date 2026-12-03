@@ -48,7 +48,7 @@ impl ProfilesView {
                             .ghost()
                             .icon(Icon::new(IconName::Download))
                             .tooltip("Import a profile…")
-                            .disabled(self.busy)
+                            .disabled(self.busy || self.external.is_some())
                             .on_click(cx.listener(|this, _, _, cx| this.import_profile(cx))),
                     )
                     .child(
@@ -57,7 +57,7 @@ impl ProfilesView {
                             .ghost()
                             .icon(Icon::new(IconName::Upload))
                             .tooltip("Export this profile…")
-                            .disabled(self.busy || !has_selection)
+                            .disabled(self.busy || !has_selection || self.external.is_some())
                             .on_click(cx.listener(|this, _, _, cx| this.export_profile(cx))),
                     ),
             )
@@ -201,7 +201,7 @@ impl ProfilesView {
                                                 .outline()
                                                 .icon(Icon::new(IconName::Check))
                                                 .label("OK")
-                                                .disabled(self.busy)
+                                                .disabled(self.busy || self.external.is_some())
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.submit_name(window, cx)
                                                 })),
@@ -229,7 +229,7 @@ impl ProfilesView {
                                     .ghost()
                                     .icon(Icon::new(IconName::Plus))
                                     .label("New")
-                                    .disabled(self.busy)
+                                    .disabled(self.busy || self.external.is_some())
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.leave(Leave::New, window, cx)
                                     })),
@@ -241,7 +241,7 @@ impl ProfilesView {
                                     .ghost()
                                     .icon(Icon::new(IconName::Copy))
                                     .tooltip("Duplicate")
-                                    .disabled(self.busy || !has_selection)
+                                    .disabled(self.busy || !has_selection || self.external.is_some())
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.leave(Leave::Duplicate, window, cx)
                                     })),
@@ -252,7 +252,7 @@ impl ProfilesView {
                                     .ghost()
                                     .icon(Icon::new(IconName::Replace))
                                     .tooltip("Rename")
-                                    .disabled(self.busy || !has_selection)
+                                    .disabled(self.busy || !has_selection || self.external.is_some())
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_name(NameMode::Rename, window, cx)
                                     })),
@@ -263,7 +263,7 @@ impl ProfilesView {
                                     .ghost()
                                     .icon(Icon::new(IconName::Trash))
                                     .tooltip("Delete")
-                                    .disabled(self.busy || !has_selection)
+                                    .disabled(self.busy || !has_selection || self.external.is_some())
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.request_delete(cx)),
                                     ),

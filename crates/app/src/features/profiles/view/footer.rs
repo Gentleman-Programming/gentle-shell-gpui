@@ -71,7 +71,7 @@ impl ProfilesView {
                                     .icon(Icon::new(IconName::Upload))
                                     .label(if declared_here { "Unpublish from repo" } else { "Publish to repo" })
                                     .tooltip("Toggle the committed .pi/gentle-ai/profile.json declaration")
-                                    .disabled(disabled)
+                                    .disabled(disabled || self.external.is_some())
                                     .on_click(cx.listener(|this, _, _, cx| this.publish(cx))),
                             )
                             .child(
@@ -98,7 +98,7 @@ impl ProfilesView {
                                     .ghost()
                                     .icon(Icon::new(IconName::Check))
                                     .label("Save")
-                                    .disabled(disabled || unsaved == 0)
+                                    .disabled(disabled || unsaved == 0 || self.external.is_some())
                                     .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
                             )
                             .child(

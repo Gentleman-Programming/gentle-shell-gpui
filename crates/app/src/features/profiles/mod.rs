@@ -182,6 +182,7 @@ const ALL_ROW: &str = "__all";
 
 pub struct ProfilesView {
     env: Option<Env>,
+    external: Option<crate::features::external_discovery::RemoteSession>,
     cwd: PathBuf,
     /// The tab whose Gentle Shell owns the config, when there is one.
     session: Option<Entity<SessionView>>,
@@ -253,6 +254,12 @@ impl ProfilesView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::with_target(cwd, models, session, None, window, cx)
+    }
+    pub(crate) fn new_external(target: crate::features::external_discovery::RemoteSession, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_target(PathBuf::new(), Vec::new(), None, Some(target), window, cx)
+    }
+    fn with_target(cwd: PathBuf, models: Vec<ModelChoice>, session: Option<Entity<SessionView>>, external: Option<crate::features::external_discovery::RemoteSession>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("profile-name"));
         let custom_input = cx.new(|cx| InputState::new(window, cx).placeholder("provider/model"));
         let model_search =
@@ -305,6 +312,7 @@ impl ProfilesView {
             .and_then(|s| s.read(cx).session_profile().map(str::to_string));
         let mut this = Self {
             env: None,
+            external,
             cwd,
             session,
             backend: Backend::Undecided,
@@ -387,6 +395,44 @@ impl ProfilesView {
     /// profile survive when that profile still exists. Which path reads them
     /// is decided here, once, from what the tab's Shell reports.
     fn reload(&mut self, cx: &mut Context<Self>) {
+        if let Some(target) = self.external.clone() {
+            self.loading = true;
+            self.error = None;
+            let task = cx.background_executor().spawn(async move {
+                target.request(crate::features::external_discovery::RemoteAction::ShellProfiles, None).await
+                    .and_then(|v| serde_json::from_value::<pi_rpc::desktop_rpc::SessionProfiles>(v).map_err(|e| e.to_string()))
+            });
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(data) => {
+                            let mut file = ProfilesFile::default();
+                            file.active = data.default;
+                            let mut names = Vec::new();
+                            let optional = |value: String| (!value.is_empty() && value != "inherit").then_some(value);
+                            for item in data.items {
+                                let mut routing = Routing::default();
+                                if let Some(row) = item.orchestrator {
+                                    routing.set(ORCHESTRATOR, RouteEntry { model: optional(row.model), thinking: optional(row.thinking), tier: row.tier });
+                                }
+                                for row in item.roles {
+                                    if !names.contains(&row.agent) { names.push(row.agent.clone()); }
+                                    routing.set(&row.agent, RouteEntry { model: optional(row.model), thinking: optional(row.thinking), tier: None });
+                                }
+                                file.profiles.push((item.name, routing));
+                            }
+                            this.in_session = data.active;
+                            this.apply_loaded(Loaded {file, names, pin: None, notices: vec!["Remote saved profiles. Editing and repository pins are not available through this view.".into()], pi_default: None, status: None}, cx);
+                        }
+                        Err(error) => { this.loading = false; this.error = Some(error); }
+                    }
+                    cx.notify();
+                });
+            }).detach();
+            cx.notify();
+            return;
+        }
         match self.backend {
             Backend::Legacy => return self.reload_files(cx),
             Backend::Rpc(_) => return self.reload_rpc(cx),

@@ -84,7 +84,7 @@ impl ProfilesView {
             .text_color(color)
             .label(label)
             .dropdown_caret(true)
-            .disabled(self.busy);
+            .disabled(self.busy || self.external.is_some());
         // A stretched column gives the trigger a definite width, so a long
         // model id ellipsizes instead of spilling into the effort column.
         v_flex()
@@ -174,7 +174,7 @@ impl ProfilesView {
             .text_color(color)
             .label(label)
             .dropdown_caret(true)
-            .disabled(self.busy);
+            .disabled(self.busy || self.external.is_some());
         let menu = Popover::new(SharedString::from(format!("effort-menu-{key}")))
             .anchor(Anchor::TopLeft)
             .trigger(trigger)
@@ -312,7 +312,7 @@ impl ProfilesView {
                     None => "Standard",
                 })
                 .tooltip("OpenAI Fast (service_tier priority): 2.5x subscription usage or 2x purchased credits")
-                .disabled(self.busy)
+                .disabled(self.busy || self.external.is_some())
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_tier(&key, cx))),
         )
         .into_any_element()

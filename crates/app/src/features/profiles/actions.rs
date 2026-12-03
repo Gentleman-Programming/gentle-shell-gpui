@@ -168,6 +168,7 @@ impl ProfilesView {
         let Some(name) = self.selected.clone() else {
             return;
         };
+        if self.external.is_some() { self.shell_apply(ProfileApply::new(name, ProfileApplyMode::Session), cx); return; }
         if self.shell_applies(cx) {
             self.save_then(cx, move |this, saved, cx| {
                 if saved {
@@ -210,6 +211,7 @@ impl ProfilesView {
         let Some(name) = self.selected.clone() else {
             return;
         };
+        if self.external.is_some() { self.shell_apply(ProfileApply::new(name, ProfileApplyMode::Default), cx); return; }
         if self.shell_applies(cx) {
             self.save_then(cx, move |this, saved, cx| {
                 if saved {
@@ -308,6 +310,35 @@ impl ProfilesView {
     /// store write waits until it answers.
     pub(super) fn shell_apply(&mut self, request: ProfileApply, cx: &mut Context<Self>) {
         let name = request.profile.clone();
+        if let Some(target) = self.external.clone() {
+            self.busy = true;
+            self.say(format!("Applying {name} on original host…"), Tone::Info);
+            let mode = if request.mode == ProfileApplyMode::Session { "session" } else { "default" };
+            let mut value = serde_json::json!({"profile":request.profile,"mode":mode});
+            if let Some(token) = &request.confirmation { value["confirmation"] = serde_json::json!(token); }
+            let task = cx.background_executor().spawn(async move { target.request(crate::features::external_discovery::RemoteAction::ProfileApply, Some(value.to_string())).await });
+            cx.spawn(async move |this,cx| {
+                let result = task.await;
+                let _ = this.update(cx, |this,cx| {
+                    this.busy = false;
+                    match result {
+                        Ok(value) => match value.get("status").and_then(serde_json::Value::as_str) {
+                            Some("confirmation_required") => {
+                                if let (Some(title), Some(message), Some(token)) = (value.get("title").and_then(serde_json::Value::as_str), value.get("message").and_then(serde_json::Value::as_str), value.get("confirmation").and_then(serde_json::Value::as_str)) {
+                                    this.confirm = Some(super::Confirm::ApplyProfile { title: title.into(), message: message.into(), retry: request.confirmed(token) });
+                                } else { this.say("Invalid confirmation from original host", Tone::Bad); }
+                            }
+                            Some("applied") => { this.say("Profile applied on original host", Tone::Good); this.reload(cx); }
+                            _ => this.say(format!("Original host did not apply profile: {value}"), Tone::Bad),
+                        },
+                        Err(error) => this.say(error, Tone::Bad),
+                    }
+                    cx.notify();
+                });
+            }).detach();
+            cx.notify();
+            return;
+        }
         let sent = self.with_remote(cx, |remote, port| remote.apply(port, request));
         match sent {
             Some(Ok(_)) => self.say(format!("Applying \"{name}\" in Gentle Shell…"), Tone::Info),
@@ -483,6 +514,24 @@ impl ProfilesView {
     }
 
     pub(super) fn clear_session(&mut self, cx: &mut Context<Self>) {
+        if let Some(target) = self.external.clone() {
+            self.busy = true;
+            let task = cx.background_executor().spawn(async move { target.request(crate::features::external_discovery::RemoteAction::ProfileClear, None).await });
+            cx.spawn(async move |this,cx| {
+                let result = task.await;
+                let _ = this.update(cx, |this,cx| {
+                    this.busy = false;
+                    match result {
+                        Ok(value) if matches!(value.get("status").and_then(serde_json::Value::as_str), Some("cleared" | "unchanged")) => { this.say("Session binding cleared on original host", Tone::Good); this.reload(cx); }
+                        Ok(value) => this.say(format!("Original host did not clear binding: {value}"), Tone::Bad),
+                        Err(error) => this.say(error, Tone::Bad),
+                    }
+                    cx.notify();
+                });
+            }).detach();
+            cx.notify();
+            return;
+        }
         if let Some(session) = self.session.clone()
             && self.is_rpc()
             && session.read(cx).binding_clear_supported()
