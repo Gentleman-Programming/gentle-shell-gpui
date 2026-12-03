@@ -432,7 +432,7 @@ mod tests {
             assert!(ws.active_session().is_none());
             assert!(ws.sessions().is_empty());
             assert!(ws.saved_pane(first_pane, cx).is_none());
-            assert!(ws.busy_titles([first_pane]).is_empty());
+            assert!(ws.busy_titles([first_pane], cx).is_empty());
 
             ws.place_external_agent(descriptor("remote-a", "/same/project", "two"), window, cx);
             assert_eq!(ws.spaces.len(), 2);
