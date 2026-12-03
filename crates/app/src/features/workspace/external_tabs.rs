@@ -32,6 +32,7 @@ impl Workspace {
                 window.push_notification(Notification::warning("The external local workspace is not a native local backend"), cx);
                 return None;
             }
+            if !path.is_dir() { window.push_notification(Notification::warning("External workspace folder is unavailable"), cx); return None; }
             cx.new(|cx| TerminalView::new(path, window, cx))
         } else {
             let result = cx.try_global::<ExternalDiscovery>().ok_or("External discovery unavailable".to_owned())

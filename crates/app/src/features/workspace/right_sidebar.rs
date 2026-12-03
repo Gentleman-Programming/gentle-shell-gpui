@@ -13,7 +13,8 @@ impl Workspace {
         let agent_at = |id| self.panes.get(&id)
             .and_then(|pane| pane.item.view.clone().downcast::<crate::features::external_discovery::ExternalAgentView>().ok());
         self.focused_pane().and_then(&agent_at)
-            .or_else(|| self.tab()?.leaves().into_iter().find_map(agent_at))
+            .or_else(|| self.tab()?.leaves().into_iter().find_map(&agent_at))
+            .or_else(|| self.space()?.tabs.iter().flat_map(|tab| tab.leaves()).find_map(agent_at))
     }
 
     /// Only the selected and visible external Git panel polls its repository.

@@ -345,6 +345,8 @@ impl TerminalView {
         !self.exited && self.pty.is_some() && (self.remote_label.is_some() || self.shell_idle.as_ref().is_some_and(|shell| !shell.idle()))
     }
 
+    pub(crate) fn is_ssh(&self) -> bool { self.remote_label.is_some() }
+
     /// OSC title if the shell set one, otherwise `user@cwd-leaf`.
     pub fn title(&self) -> SharedString {
         if let Some(label) = &self.remote_label {

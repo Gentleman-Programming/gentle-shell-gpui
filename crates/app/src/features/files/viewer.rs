@@ -510,6 +510,8 @@ impl FileView {
         this
     }
 
+    pub(crate) fn is_remote_file(&self) -> bool { self.remote_file.is_some() }
+
     pub(crate) fn is_remote_diff(&self) -> bool {
         self.patch.as_ref().is_some_and(|source| source.remote.is_some())
     }

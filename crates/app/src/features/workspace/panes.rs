@@ -24,7 +24,7 @@ impl Workspace {
                 && self
                     .panes
                     .get(id)
-                    .is_some_and(|p| Some(p.item.kind) == kind)
+                    .is_some_and(|p| Some(p.item.kind) == kind && !p.item.unsaved.as_ref().is_some_and(|check| check(cx)))
         });
         if let Some(old) = preview
             && let Some(pane) = self.panes.remove(&new)
@@ -1144,7 +1144,8 @@ impl Workspace {
         panes
             .into_iter()
             .filter_map(|id| self.panes.get(&id))
-            .filter(|p| p.item.kind != PaneKind::ExternalAgent && (p.running || p.needs_you))
+            .filter(|p| p.item.kind != PaneKind::ExternalAgent && (p.running || p.needs_you
+                || p.item.view.clone().downcast::<crate::features::terminal::TerminalView>().ok().is_some_and(|terminal| terminal.read(cx).is_ssh() && terminal.read(cx).running_command())))
             .map(|p| p.title.clone())
             .collect()
     }

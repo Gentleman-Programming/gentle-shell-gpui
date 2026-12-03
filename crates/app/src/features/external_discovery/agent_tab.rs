@@ -182,8 +182,11 @@ impl RemoteProjectDock {
 }
 
 impl Render for RemoteProjectDock {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let panel = self.agent.update(cx, |agent, cx| agent.project_panel(cx)).ok();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let panel = self.agent.update(cx, |agent, cx| {
+            if agent.project_section == LayoutTool::Files && !agent.project_dirty(cx) { agent.ensure_native_files(window, cx); }
+            agent.project_panel(cx)
+        }).ok();
         div().size_full().min_w_0().min_h_0().children(panel)
     }
 }

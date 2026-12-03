@@ -348,7 +348,7 @@ pub(super) fn terminal_argv(host: &str, cwd: &str, password_auth: bool) -> Resul
         return Err("Invalid SSH terminal destination".into());
     }
     let command = if windows_git_path(cwd) {
-        let script = format!("$ErrorActionPreference='Stop'; Set-Location -LiteralPath {}", ps_quote(cwd));
+        let script = format!("$ErrorActionPreference='Stop'; try {{ Set-Location -LiteralPath {} }} catch {{ [Console]::Error.WriteLine($_); exit 1 }}", ps_quote(cwd));
         let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
         format!("powershell.exe -NoLogo -NoProfile -NoExit -EncodedCommand {}", STANDARD.encode(bytes))
     } else {
