@@ -32,30 +32,30 @@ const NO_DATA_LINE: &str = "No plan usage reported yet.";
 
 /// One window row of the plan-limits card.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct PlanRow {
+pub(crate) struct PlanRow {
     /// "5-hour limit", "Weekly · all models", "period" (NaN's billing-period
     /// allowance).
-    pub(super) label: String,
+    pub(crate) label: String,
     /// "resets at 5:30 p.m." today, "resets Sun 6:00 a.m." later, "" unknown.
-    pub(super) reset: String,
-    pub(super) percent: i64,
+    pub(crate) reset: String,
+    pub(crate) percent: i64,
 }
 
 /// What the plan-limits chip shows, as plain values so the decision is
 /// testable without a session.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct PlanChip {
+pub(crate) struct PlanChip {
     /// The most-used window's percent: the trigger's label and tone.
-    pub(super) percent: i64,
+    pub(crate) percent: i64,
     /// The provider's plan, when it reports one ("Plan usage limits · plus").
-    pub(super) plan: Option<String>,
+    pub(crate) plan: Option<String>,
     /// One row per window, shortest first. Empty when only the legacy
     /// notices exist.
-    pub(super) rows: Vec<PlanRow>,
+    pub(crate) rows: Vec<PlanRow>,
     /// Freshness of the structured data ("updated 3m ago", "stale", …).
-    pub(super) status_line: Option<String>,
+    pub(crate) status_line: Option<String>,
     /// When there are no structured windows, the one line the popover shows.
-    pub(super) fallback_line: Option<&'static str>,
+    pub(crate) fallback_line: Option<&'static str>,
 }
 
 /// What the composer's plan-limits chip shows for this session: the
@@ -138,39 +138,7 @@ fn row_color(percent: i64) -> Hsla {
     }
 }
 
-impl SessionView {
-    /// The plan-limits chip, inside the composer's box just after the effort
-    /// picker: the current model provider's plan usage, toned by the shared
-    /// 80/95 thresholds. While it has nothing to show and the session has a
-    /// model, it asks for the subscription usage itself — outside the render
-    /// pass, at most once per [`PLAN_SEED_EVERY`] (seeding is idempotent,
-    /// like the Usage screen's).
-    pub(super) fn render_plan_limits_chip(
-        &self,
-        legacy_chips_shown: bool,
-        cx: &mut Context<Self>,
-    ) -> Option<Popover> {
-        let snapshot = self.subscription_snapshot();
-        let current = self.models.current.as_ref().map(|m| m.provider.clone());
-        let chip = plan_chip(
-            &snapshot.providers,
-            snapshot.legacy,
-            legacy_chips_shown,
-            &self.extension.rate_limits,
-            current.as_deref(),
-            *self.local_offset.get_or_init(local_offset_secs),
-            now_ms(),
-        );
-        let Some(chip) = chip else {
-            // Hidden without data, so its card can't open to ask for it: once
-            // the session has a model, ask here (seeding is idempotent and a
-            // no-op on Shells without the method), throttled.
-            if current.is_some() {
-                self.ask_plan_usage(cx);
-            }
-            return None;
-        };
-        let weak = cx.entity().downgrade();
+pub(crate) fn shared_plan_limits(chip: PlanChip, action: Option<ChipHeaderAction>) -> Popover {
         let color = row_color(chip.percent);
         let title: SharedString = match &chip.plan {
             Some(plan) => format!("Plan usage limits · {plan}").into(),
@@ -257,6 +225,45 @@ impl SessionView {
             }
             items
         };
+
+    let mut options = ChipPopoverOptions::new("plan-limits", IconName::Gauge, color, format!("{}%", chip.percent)).title(title);
+    if let Some(action) = action { options = options.action(action); }
+    chip_popover(options, body)
+}
+
+impl SessionView {
+    /// The plan-limits chip, inside the composer's box just after the effort
+    /// picker: the current model provider's plan usage, toned by the shared
+    /// 80/95 thresholds. While it has nothing to show and the session has a
+    /// model, it asks for the subscription usage itself — outside the render
+    /// pass, at most once per [`PLAN_SEED_EVERY`] (seeding is idempotent,
+    /// like the Usage screen's).
+    pub(super) fn render_plan_limits_chip(
+        &self,
+        legacy_chips_shown: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Popover> {
+        let snapshot = self.subscription_snapshot();
+        let current = self.models.current.as_ref().map(|m| m.provider.clone());
+        let chip = plan_chip(
+            &snapshot.providers,
+            snapshot.legacy,
+            legacy_chips_shown,
+            &self.extension.rate_limits,
+            current.as_deref(),
+            *self.local_offset.get_or_init(local_offset_secs),
+            now_ms(),
+        );
+        let Some(chip) = chip else {
+            // Hidden without data, so its card can't open to ask for it: once
+            // the session has a model, ask here (seeding is idempotent and a
+            // no-op on Shells without the method), throttled.
+            if current.is_some() {
+                self.ask_plan_usage(cx);
+            }
+            return None;
+        };
+        let weak = cx.entity().downgrade();
         let weak_open = weak.clone();
         let weak_see_all = weak.clone();
         let see_all: ChipHeaderAction = Box::new(
@@ -280,17 +287,7 @@ impl SessionView {
             },
         );
         Some(
-            chip_popover(
-                ChipPopoverOptions::new(
-                    "plan-limits",
-                    IconName::Gauge,
-                    color,
-                    format!("{}%", chip.percent),
-                )
-                .title(title)
-                .action(see_all),
-                body,
-            )
+            shared_plan_limits(chip, Some(see_all))
             .on_open_change(move |open, _, cx| {
                 if *open {
                     let _ = weak_open.update(cx, |this, cx| this.subscription_seed(cx));

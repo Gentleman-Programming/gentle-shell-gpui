@@ -749,6 +749,7 @@ pub(super) struct ChipPopoverOptions {
     footer_action: Option<ChipFooterAction>,
     row_click: Option<ChipRowClick>,
     mono: bool,
+    custom_trigger: Option<Button>,
     ring: Option<(
         f32,
         ButtonCustomVariant,
@@ -777,6 +778,7 @@ impl ChipPopoverOptions {
             footer_action: None,
             row_click: None,
             mono: false,
+            custom_trigger: None,
             ring: None,
         }
     }
@@ -798,6 +800,8 @@ impl ChipPopoverOptions {
         self.action = Some(action);
         self
     }
+
+    pub(super) fn custom_trigger(mut self, trigger: Button) -> Self { self.custom_trigger = Some(trigger); self }
 
     pub(super) fn ring(
         mut self,
@@ -856,12 +860,13 @@ pub(super) fn chip_popover(
         footer_action,
         row_click,
         mono,
+        custom_trigger,
         ring,
     } = options;
     let ring_session = ring
         .as_ref()
         .map(|(_, _, session, open, _, compacting)| (session.downgrade(), *open && !compacting));
-    let trigger = if let Some((percent, style, session, open, hovered, compacting)) = ring {
+    let trigger = if let Some(trigger) = custom_trigger { trigger } else if let Some((percent, style, session, open, hovered, compacting)) = ring {
         let hover_session = session.downgrade();
         Button::new("context-ring-trigger")
             .custom(style)

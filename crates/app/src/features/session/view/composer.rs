@@ -249,13 +249,6 @@ pub(crate) fn shared_attach_button(style: InputStyle, enabled: bool) -> Button {
 
 /// Remote controls use the original agent's reported capabilities and metrics.
 /// Keep the native control slots, but never invent a value or open a picker.
-pub(crate) fn external_model_button(model: String, narrow: bool, enabled: bool) -> Button {
-    super::model_picker::shared_model_button(model, ui::info(), narrow, enabled)
-}
-pub(crate) fn external_effort_button(effort: &str, tiny: bool, enabled: bool) -> Button {
-    super::effort::shared_effort_button(effort, tiny, enabled)
-}
-
 /// Build remote statistics with the same native chip/popover primitive.
 pub(crate) fn external_stat_chip(
     id: &'static str, icon: IconName, title: &'static str,
@@ -270,7 +263,7 @@ pub(crate) fn external_stat_chip(
 }
 
 pub(crate) fn external_composer_controls(
-    model: AnyElement, effort: AnyElement, narrow: bool, context: Option<f32>,
+    model: AnyElement, effort: AnyElement, narrow: bool, context: AnyElement,
     plan: Option<AnyElement>, statistics: Option<AnyElement>,
 ) -> (Div, Option<Stateful<Div>>, Option<Div>) {
     let disabled_chip = |id, icon, label, tip| Button::new(id)
@@ -281,15 +274,142 @@ pub(crate) fn external_composer_controls(
             .child(model))
         .child(effort)
         .child(div().flex_shrink_0().child(plan.unwrap_or_else(|| disabled_chip("plan-limits", IconName::Gauge, "—", "Plan limits not reported by the remote host").into_any_element())));
-    let ring = Some(div().id("context-ring").relative().flex_shrink_0()
-        .child(Button::new("context-ring-trigger").ghost().xsmall().size(rems(25. / 16.)).p_0()
-            .rounded_full().text_color(ui::faint())
-            .child(super::activity::context_ring(context.unwrap_or(f32::NAN),
-                if context.is_some() { ui::muted() } else { ui::faint() }, false))
-            .tooltip(context.map_or_else(|| "Context usage unavailable".into(), |p| format!("Context usage: {p:.0}% · see remote actions for compaction"))).disabled(true)));
+    let ring = Some(div().id("external-context-control").relative().flex_shrink_0().child(context));
     let usage = (!narrow).then(|| div().flex_shrink_0()
         .child(statistics.unwrap_or_else(|| disabled_chip("last-usage-chip", IconName::ChartPie, "—", "Waiting for usage and cost from original agent").into_any_element())));
     (controls, ring, usage)
+}
+
+pub(crate) fn shared_context_rows(
+    ring_rows: &[(&'static str, &'static str, Option<String>); 3], percent: f64, color: Hsla,
+    compacting: bool, ready: bool, auto: Option<bool>, expanded: bool,
+    details: &[(&'static str,String)], stats: Option<&[(&'static str,String)]>, stats_failed: bool,
+    compact: std::rc::Rc<dyn Fn(&mut Window,&mut App)>,
+    toggle: std::rc::Rc<dyn Fn(bool,&mut Window,&mut App)>,
+    toggle_details: std::rc::Rc<dyn Fn(&mut Window,&mut App)>,
+) -> Vec<AnyElement> {
+            let mut rows = Vec::new();
+            rows.push(context_metrics(ring_rows, color).into_any_element());
+            rows.push(
+                div()
+                    .debug_selector(|| "context-ring-progress".into())
+                    .w_full()
+                    .h(px(5.))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .bg(ui::border_strong())
+                    .when(percent > 0. && percent.is_finite(), |track| {
+                        let tone = if percent >= 90. {
+                            "context-progress-danger"
+                        } else if percent >= 70. {
+                            "context-progress-warning"
+                        } else {
+                            "context-progress-success"
+                        };
+                        track.child(
+                            div()
+                                .debug_selector(move || tone.into())
+                                .h_full()
+                                .w(relative(percent.clamp(0., 100.) as f32 / 100.))
+                                .rounded_full()
+                                .bg(color)
+                                .child(
+                                    div()
+                                        .debug_selector(|| "context-progress-fill".into())
+                                        .size_full(),
+                                ),
+                        )
+                    })
+                    .into_any_element(),
+            );
+            let advice = if percent >= 90. {
+                "Context nearly full. Compact or start a new session."
+            } else if percent >= 70. {
+                "Consider compacting or starting a new session."
+            } else {
+                "Compacting summarizes the conversation to free context."
+            };
+            let instruction = "Add what to keep with /compact <instructions>.";
+            rows.push(
+                v_flex()
+                    .text_size(rems(12. / 16.))
+                    .text_color(ui::muted())
+                    .whitespace_normal()
+                    .child(div().debug_selector(move || advice.into()).child(advice))
+                    .child(
+                        div()
+                            .debug_selector(move || instruction.into())
+                            .child(instruction),
+                    )
+                    .into_any_element(),
+            );
+            rows.extend(vec![
+                h_flex()
+                    .id("context-compact-control")
+                    .debug_selector(|| "context-compact-control".into())
+                    .pt_1()
+                    .child(
+                        Button::new("context-compact")
+                            .small()
+                            .primary()
+                            .cursor(CursorStyle::Arrow)
+                            .icon(Icon::new(IconName::ChevronsDownUp))
+                            .label(if compacting {
+                                "Compacting…"
+                            } else {
+                                "Compact now"
+                            })
+                            .loading(compacting)
+                            .disabled(compacting || !ready)
+                            .on_click(move |_, window, cx| compact(window,cx)),
+                    )
+                    .into_any_element(),
+                h_flex()
+                    .id("context-auto-compaction")
+                    .debug_selector(|| "context-auto-compaction".into())
+                    .gap_2()
+                    .pt_1()
+                    .cursor(CursorStyle::Arrow)
+                    .text_size(rems(12. / 16.))
+                    .text_color(ui::fg())
+                    .when(auto.is_none() || !ready, |d| d.opacity(0.5))
+                    .child(checkbox_box(auto.unwrap_or(false)))
+                    .child("Compact automatically when nearly full")
+                    .when_some(auto.filter(|_| ready), |d, enabled| {
+                        d.on_click(move |_, window, cx| toggle(!enabled,window,cx))
+                    })
+                    .into_any_element(),
+            ]);
+            rows.push(
+                Button::new("context-session-details-toggle")
+                    .debug_selector(|| "context-session-details-toggle".into())
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(if expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    }))
+                    .label("Session information")
+                    .on_click(move |_, window, cx| toggle_details(window,cx))
+                    .into_any_element(),
+            );
+            if expanded {
+                rows.push(render_session_details(
+                    details,
+                    stats,
+                    stats_failed,
+                ));
+            }
+    rows
+}
+
+pub(crate) fn shared_external_context_popover(percent: Option<f32>, color: Hsla, compacting: bool, cx: &App, body: impl Fn() -> Vec<AnyElement> + 'static) -> gpui_kit::component::popover::Popover {
+    let trigger = Button::new("context-ring-trigger").custom(gpui_kit::component::button::ButtonCustomVariant::new(cx))
+        .xsmall().size(rems(25. / 16.)).p_0().flex().items_center().justify_center().rounded_full()
+        .cursor(CursorStyle::Arrow).disabled(compacting).tooltip("Context usage and compaction")
+        .child(div().id("context-ring").child(super::activity::context_ring(percent.unwrap_or(f32::NAN), color, false)));
+    chip_popover(ChipPopoverOptions::new("context-ring", IconName::Gauge, color, "").title("Context").custom_trigger(trigger), body)
 }
 
 impl SessionView {
@@ -418,134 +538,12 @@ impl SessionView {
         chip_popover(options, move || {
             let compact = weak.clone();
             let toggle = weak.clone();
-            let mut rows = Vec::new();
-            rows.push(context_metrics(&ring_rows, color).into_any_element());
-            rows.push(
-                div()
-                    .debug_selector(|| "context-ring-progress".into())
-                    .w_full()
-                    .h(px(5.))
-                    .rounded_full()
-                    .overflow_hidden()
-                    .bg(ui::border_strong())
-                    .when(percent > 0. && percent.is_finite(), |track| {
-                        let tone = if percent >= 90. {
-                            "context-progress-danger"
-                        } else if percent >= 70. {
-                            "context-progress-warning"
-                        } else {
-                            "context-progress-success"
-                        };
-                        track.child(
-                            div()
-                                .debug_selector(move || tone.into())
-                                .h_full()
-                                .w(relative(percent.clamp(0., 100.) as f32 / 100.))
-                                .rounded_full()
-                                .bg(color)
-                                .child(
-                                    div()
-                                        .debug_selector(|| "context-progress-fill".into())
-                                        .size_full(),
-                                ),
-                        )
-                    })
-                    .into_any_element(),
-            );
-            let advice = if percent >= 90. {
-                "Context nearly full. Compact or start a new session."
-            } else if percent >= 70. {
-                "Consider compacting or starting a new session."
-            } else {
-                "Compacting summarizes the conversation to free context."
-            };
-            let instruction = "Add what to keep with /compact <instructions>.";
-            rows.push(
-                v_flex()
-                    .text_size(rems(12. / 16.))
-                    .text_color(ui::muted())
-                    .whitespace_normal()
-                    .child(div().debug_selector(move || advice.into()).child(advice))
-                    .child(
-                        div()
-                            .debug_selector(move || instruction.into())
-                            .child(instruction),
-                    )
-                    .into_any_element(),
-            );
-            rows.extend(vec![
-                h_flex()
-                    .id("context-compact-control")
-                    .debug_selector(|| "context-compact-control".into())
-                    .pt_1()
-                    .child(
-                        Button::new("context-compact")
-                            .small()
-                            .primary()
-                            .cursor(CursorStyle::Arrow)
-                            .icon(Icon::new(IconName::ChevronsDownUp))
-                            .label(if compacting {
-                                "Compacting…"
-                            } else {
-                                "Compact now"
-                            })
-                            .loading(compacting)
-                            .disabled(compacting || !ready)
-                            .on_click(move |_, _, cx| {
-                                let _ = compact.update(cx, |this, cx| this.compact(None, cx));
-                            }),
-                    )
-                    .into_any_element(),
-                h_flex()
-                    .id("context-auto-compaction")
-                    .debug_selector(|| "context-auto-compaction".into())
-                    .gap_2()
-                    .pt_1()
-                    .cursor(CursorStyle::Arrow)
-                    .text_size(rems(12. / 16.))
-                    .text_color(ui::fg())
-                    .when(auto.is_none() || !ready, |d| d.opacity(0.5))
-                    .child(checkbox_box(auto.unwrap_or(false)))
-                    .child("Compact automatically when nearly full")
-                    .when_some(auto.filter(|_| ready), |d, enabled| {
-                        d.on_click(move |_, _, cx| {
-                            let _ = toggle
-                                .update(cx, |this, cx| this.set_auto_compaction(!enabled, cx));
-                        })
-                    })
-                    .into_any_element(),
-            ]);
             let toggle_details = weak.clone();
-            rows.push(
-                Button::new("context-session-details-toggle")
-                    .debug_selector(|| "context-session-details-toggle".into())
-                    .ghost()
-                    .small()
-                    .icon(Icon::new(if expanded {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    }))
-                    .label("Session information")
-                    .on_click(move |_, _, cx| {
-                        let _ = toggle_details.update(cx, |this, cx| {
-                            this.usage.session_details_expanded = !expanded;
-                            if !expanded {
-                                this.refresh_stats(cx);
-                            }
-                            cx.notify();
-                        });
-                    })
-                    .into_any_element(),
-            );
-            if expanded {
-                rows.push(render_session_details(
-                    &details,
-                    stats.as_deref(),
-                    stats_failed,
-                ));
-            }
-            rows
+            shared_context_rows(&ring_rows,percent,color,compacting,ready,auto,expanded,&details,stats.as_deref(),stats_failed,
+                std::rc::Rc::new(move |_,cx| { let _ = compact.update(cx, |this,cx| this.compact(None,cx)); }),
+                std::rc::Rc::new(move |enabled,_,cx| { let _ = toggle.update(cx, |this,cx| this.set_auto_compaction(enabled,cx)); }),
+                std::rc::Rc::new(move |_,cx| { let _ = toggle_details.update(cx, |this,cx| { this.usage.session_details_expanded = !expanded; if !expanded { this.refresh_stats(cx); } cx.notify(); }); }))
+
         })
     }
 

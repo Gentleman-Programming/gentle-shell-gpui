@@ -99,14 +99,14 @@ impl Backend {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct ModelInfo {
-    pub(super) provider: String,
-    pub(super) id: String,
-    pub(super) name: String,
-    pub(super) context_window: u64,
-    pub(super) reasoning: bool,
+pub(crate) struct ModelInfo {
+    pub(crate) provider: String,
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) context_window: u64,
+    pub(crate) reasoning: bool,
     /// `input` lists `"image"` (assumed when Pi does not say).
-    pub(super) images: bool,
+    pub(crate) images: bool,
 }
 
 impl ModelInfo {

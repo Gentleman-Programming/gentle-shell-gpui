@@ -12,7 +12,7 @@ use gpui_kit::*;
 use crate::features::session::SessionView;
 use crate::shared::ui;
 
-pub(super) fn shared_effort_button(current: &str, tiny: bool, enabled: bool) -> Button {
+pub(crate) fn shared_effort_button(current: &str, tiny: bool, enabled: bool) -> Button {
     Button::new("thinking").ghost().xsmall()
         .text_color(if enabled { ui::muted() } else { ui::faint() })
         .icon(Icon::new(effort_icon(current)))
@@ -54,7 +54,6 @@ impl SessionView {
     ) -> impl IntoElement {
         let levels = self.models.thinking_levels.clone();
         let current = self.models.thinking.clone();
-        let index = effort_index(&levels, &current);
         let fraction = effort_fraction(&levels, &current);
         // Glide only right after a change: the card's elements are rebuilt
         // each time it opens, and a finished glide must not replay then.
@@ -86,65 +85,9 @@ impl SessionView {
             .w(rems(EFFORT_W / 16.))
             .appearance(false)
             .content(move |_, window, cx| {
-                let keys = ui::PopoverKeys::new("effort-keys", 0, window, cx);
-                let step = {
-                    let (levels, current, weak) = (levels.clone(), current.clone(), weak.clone());
-                    move |up: bool, _: &mut Window, cx: &mut App| {
-                        if let Some(level) = effort_step(&levels, &current, up) {
-                            let level = level.to_string();
-                            let _ = weak.update(cx, |this, cx| this.set_thinking(level, cx));
-                        }
-                    }
-                };
-                let (title, detail) = effort_copy(&current);
-                let card = v_flex()
-                    .p(rems(EFFORT_PAD / 16.))
-                    .gap_3()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                Icon::new(effort_icon(&current))
-                                    .small()
-                                    .text_color(ui::petal()),
-                            )
-                            .child(ui::section_label("Effort"))
-                            .child(div().flex_1())
-                            .child(
-                                div()
-                                    .font_family(ui::mono())
-                                    .text_size(ui::code_rems(11.))
-                                    .text_color(ui::muted())
-                                    .child(current.clone()),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .items_center()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_size(rems(17. / 16.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(ui::petal())
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(rems(12. / 16.))
-                                    .text_color(ui::muted())
-                                    .child(detail),
-                            ),
-                    )
-                    .child(effort_slider(
-                        &levels, &current, fraction, from, moves, &weak,
-                    ))
-                    .child(effort_labels(&levels, index, &weak));
-                let card = keys.slider(card, step);
-                ui::island(cx)
-                    .w_full()
-                    .child(ui::popover_in(ElementId::Name("effort-in".into()), card))
-                    .into_any_element()
+                let weak = weak.clone();
+                shared_effort_content(&levels, &current, from, moves, std::rc::Rc::new(move |level, _, cx| { let _ = weak.update(cx, |this,cx| this.set_thinking(level,cx)); }), window,cx)
+
             })
     }
 
@@ -176,6 +119,75 @@ impl SessionView {
         );
     }
 }
+
+type EffortChoose = std::rc::Rc<dyn Fn(String, &mut Window, &mut App)>;
+
+pub(crate) fn shared_effort_content(levels: &[String], current: &str, from: f32, moves: u64, choose: EffortChoose, window: &mut Window, cx: &mut Context<gpui_kit::component::popover::PopoverState>) -> AnyElement {
+    let index = effort_index(levels,current);
+    let fraction = effort_fraction(levels,current);
+                let keys = ui::PopoverKeys::new("effort-keys", 0, window, cx);
+                let step = {
+                    let (levels, current, choose) = (levels.to_vec(), current.to_owned(), choose.clone());
+                    move |up: bool, window: &mut Window, cx: &mut App| {
+                        if let Some(level) = effort_step(&levels, &current, up) {
+                            let level = level.to_string();
+                            choose(level, window, cx);
+                        }
+                    }
+                };
+                let (title, detail) = effort_copy(current);
+                let card = v_flex()
+                    .p(rems(EFFORT_PAD / 16.))
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Icon::new(effort_icon(current))
+                                    .small()
+                                    .text_color(ui::petal()),
+                            )
+                            .child(ui::section_label("Effort"))
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .font_family(ui::mono())
+                                    .text_size(ui::code_rems(11.))
+                                    .text_color(ui::muted())
+                                    .child(current.to_owned()),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .items_center()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_size(rems(17. / 16.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ui::petal())
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(rems(12. / 16.))
+                                    .text_color(ui::muted())
+                                    .child(detail),
+                            ),
+                    )
+                    .child(effort_slider(
+                        levels, current, fraction, from, moves, &choose,
+                    ))
+                    .child(effort_labels(levels, index, &choose));
+                let card = keys.slider(card, step);
+                ui::island(cx)
+                    .w_full()
+                    .child(ui::popover_in(ElementId::Name("effort-in".into()), card))
+                    .into_any_element()
+}
+pub(crate) fn effort_motion_fraction(levels: &[String], current: &str) -> f32 { effort_fraction(levels,current) }
+pub(crate) fn effort_motion_duration() -> Duration { EFFORT_MOTION }
+pub(crate) fn effort_picker_width() -> f32 { EFFORT_W }
 
 /// The effort card's width and padding.
 const EFFORT_W: f32 = 320.;
@@ -312,7 +324,7 @@ fn effort_slider(
     fraction: f32,
     from: f32,
     moves: u64,
-    weak: &WeakEntity<SessionView>,
+    choose: &EffortChoose,
 ) -> Div {
     let count = levels.len();
     let sparkle = {
@@ -405,7 +417,7 @@ fn effort_slider(
         } else {
             (effort_stop_x(i, count) + effort_stop_x(i + 1, count)) / 2.
         };
-        let (down, drag) = (weak.clone(), weak.clone());
+        let (down, drag) = (choose.clone(), choose.clone());
         let (pick, over) = (level.clone(), level.clone());
         div()
             .absolute()
@@ -414,12 +426,12 @@ fn effort_slider(
             .left(rems(left / 16.))
             .w(rems((right - left) / 16.))
             .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                let _ = down.update(cx, |this, cx| this.set_thinking(pick.clone(), cx));
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                down(pick.clone(), window, cx);
             })
-            .on_mouse_move(move |event: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(move |event: &MouseMoveEvent, window, cx| {
                 if event.pressed_button == Some(MouseButton::Left) {
-                    let _ = drag.update(cx, |this, cx| this.set_thinking(over.clone(), cx));
+                    drag(over.clone(), window, cx);
                 }
             })
     });
@@ -435,14 +447,14 @@ fn effort_slider(
 }
 
 /// Level names under their stops; the current one in the brand color.
-fn effort_labels(levels: &[String], index: usize, weak: &WeakEntity<SessionView>) -> Div {
+fn effort_labels(levels: &[String], index: usize, choose: &EffortChoose) -> Div {
     let count = levels.len();
     div()
         .relative()
         .w(rems(EFFORT_TRACK_W / 16.))
         .h(rems(1.))
         .children(levels.iter().enumerate().map(|(i, level)| {
-            let weak = weak.clone();
+            let choose = choose.clone();
             let pick = level.clone();
             div()
                 .id(("effort-label", i))
@@ -457,8 +469,8 @@ fn effort_labels(levels: &[String], index: usize, weak: &WeakEntity<SessionView>
                 .cursor_pointer()
                 .text_color(if i == index { ui::petal() } else { ui::faint() })
                 .hover(|s| s.text_color(ui::fg()))
-                .on_click(move |_, _, cx| {
-                    let _ = weak.update(cx, |this, cx| this.set_thinking(pick.clone(), cx));
+                .on_click(move |_, window, cx| {
+                    choose(pick.clone(), window, cx);
                 })
                 .child(effort_short(level).to_string())
         }))

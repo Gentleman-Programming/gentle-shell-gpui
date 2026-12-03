@@ -13,7 +13,7 @@ use crate::features::session::state::{BackendStatus, ModelInfo};
 use crate::shared::ui;
 use gentle_core::transcript::format_tokens;
 
-pub(super) fn shared_model_button(label: String, dot: Hsla, narrow: bool, enabled: bool) -> Button {
+pub(crate) fn shared_model_button(label: String, dot: Hsla, narrow: bool, enabled: bool) -> Button {
     Button::new("model")
             .ghost()
             .xsmall()
@@ -194,12 +194,28 @@ impl SessionView {
             .w(rems(380. / 16.))
             .appearance(false)
             .content(move |_, _, cx| {
-                let weak = content_weak.clone();
+                let choose = content_weak.clone();
+                let sign_in = content_weak.clone();
+                shared_model_picker_content(&models, current.as_ref(), cursor, &search, &scroll, &empty_message, has_any, show_sign_in,
+                    std::rc::Rc::new(move |pick, window, cx| { let _ = choose.update(cx, |this,cx| this.pick_model(pick, window, cx)); }),
+                    std::rc::Rc::new(move |window,cx| { let _ = sign_in.update(cx, |this,cx| { this.set_model_picker(false,window,cx); cx.emit(crate::features::session::SessionEvent::OpenProviders); }); }), cx)
+
+            })
+    }
+}
+
+pub(crate) fn shared_model_picker_content(
+    models: &[ModelInfo], current: Option<&ModelInfo>, cursor: usize,
+    search: &Entity<gpui_kit::component::input::InputState>, scroll: &ScrollHandle,
+    empty_message: &str, has_any: bool, show_sign_in: bool,
+    choose: std::rc::Rc<dyn Fn(ModelInfo, &mut Window, &mut App)>,
+    sign_in: std::rc::Rc<dyn Fn(&mut Window, &mut App)>, cx: &mut Context<gpui_kit::component::popover::PopoverState>,
+) -> AnyElement {
                 let mut list = v_flex()
                     .id("model-list")
                     .max_h(rems(340. / 16.))
                     .overflow_y_scroll()
-                    .track_scroll(&scroll)
+                    .track_scroll(scroll)
                     .px(rems(6. / 16.));
                 let mut provider = "";
                 for (i, model) in models.iter().enumerate() {
@@ -220,9 +236,9 @@ impl SessionView {
                                 .child(ui::section_label(provider.to_string())),
                         );
                     }
-                    let is_current = current.as_ref() == Some(model);
+                    let is_current = current.is_some_and(|current| current.provider == model.provider && current.id == model.id);
                     let pick = model.clone();
-                    let weak = weak.clone();
+                    let choose = choose.clone();
                     list = list.child(
                         h_flex()
                             .id(("model-row", i))
@@ -264,9 +280,7 @@ impl SessionView {
                                 )
                             })
                             .on_click(move |_, window, cx| {
-                                let _ = weak.update(cx, |this, cx| {
-                                    this.pick_model(pick.clone(), window, cx)
-                                });
+                                choose(pick.clone(), window, cx);
                             }),
                     );
                 }
@@ -277,10 +291,10 @@ impl SessionView {
                             .py_4()
                             .text_size(rems(12. / 16.))
                             .text_color(ui::faint())
-                            .child(empty_message.clone()),
+                            .child(empty_message.to_owned()),
                     );
                 }
-                let sign_in = weak.clone();
+                let sign_in = sign_in.clone();
                 let content = v_flex()
                     .w_full()
                     .font_family(cx.theme().font_family.clone())
@@ -295,7 +309,7 @@ impl SessionView {
                                 .rounded(rems(ui::ISLAND_ROW / 16.))
                                 .bg(ui::well())
                                 .child(Icon::new(IconName::Search).xsmall().text_color(ui::faint()))
-                                .child(div().flex_1().child(Input::new(&search).appearance(false))),
+                                .child(div().flex_1().child(Input::new(search).appearance(false))),
                         ),
                     )
                     .child(list)
@@ -312,12 +326,7 @@ impl SessionView {
                                     "Sign in to a provider…"
                                 })
                                 .on_click(move |_, window, cx| {
-                                    let _ = sign_in.update(cx, |this, cx| {
-                                        this.set_model_picker(false, window, cx);
-                                        cx.emit(
-                                            crate::features::session::SessionEvent::OpenProviders,
-                                        );
-                                    });
+                                    sign_in(window, cx);
                                 }),
                         )
                     }));
@@ -328,8 +337,6 @@ impl SessionView {
                         content,
                     ))
                     .into_any_element()
-            })
-    }
 }
 
 /// The list is still on its way only while the backend can answer; once it
