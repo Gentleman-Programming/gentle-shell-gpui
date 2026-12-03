@@ -260,7 +260,7 @@ impl ProfilesView {
                     .child(pin_line),
             )
             .child(self.render_mode(cx))
-            .child(self.render_controlled(cx))
+            .when(self.external.is_none(), |d| d.child(self.render_controlled(cx)))
     }
 
     pub(super) fn render_table(&self, cx: &mut Context<Self>) -> impl IntoElement {

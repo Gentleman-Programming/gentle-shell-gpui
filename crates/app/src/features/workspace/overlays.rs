@@ -218,6 +218,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.external_space().is_some() && matches!(action, PaletteAction::Agents) {
+            self.reveal_right_tool(LayoutTool::Agents, window, cx);
+            return;
+        }
         let needs_agent = matches!(
             action,
             PaletteAction::Agents | PaletteAction::Command(_) | PaletteAction::Screen(_)
@@ -973,6 +977,10 @@ impl Workspace {
     }
 
     pub(super) fn open_usage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.external_space().is_some() {
+            window.push_notification(Notification::info("Original agent usage and plan limits are shown in the remote chat's composer."), cx);
+            return;
+        }
         // The Subscription tab reads through the active agent's RPC slice, so
         // its backend must be started (probe included) before it is opened.
         self.start_active_session(window, cx);
