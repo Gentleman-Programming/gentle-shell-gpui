@@ -1,0 +1,51 @@
+{
+  "name": "gentle-session-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Multi-client session bridge extension for Pi and Gentle Shell",
+  "type": "module",
+  "bin": {
+    "gentle-session-bridge": "./src/bin.mjs"
+  },
+  "keywords": [
+    "pi-package",
+    "pi",
+    "gentle-shell"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "files": [
+    "src/",
+    "dist/",
+    "docs/",
+    "README.md"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "prepare": "npm run build",
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "sessions": "node --experimental-strip-types src/cli.ts list",
+    "bridge": "node --experimental-strip-types src/cli.ts",
+    "validate": "node --experimental-strip-types scripts/validate.ts"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.2.0",
+    "@types/node": "24.13.3",
+    "typescript": "5.9.3"
+  }
+}

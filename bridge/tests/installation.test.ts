@@ -1,0 +1,51 @@
+import assert from "node:assert/strict";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { isAbsolute, join } from "node:path";
+import { test } from "node:test";
+import { describeInstallation, installationPath, readInstallation, writeInstallation } from "../src/installation.ts";
+
+test("installation locator is versioned, private and atomically replaceable", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "gsb-installation-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "locator", "installation.json");
+  assert.equal(readInstallation(path), null);
+  assert.equal(existsSync(join(root, "locator")), false);
+  const info = describeInstallation(join(root, "sessions"));
+  assert.equal(info.schemaVersion, 1);
+  assert.equal(info.protocolVersion, 1);
+  assert.equal(info.platform, process.platform);
+  assert.equal(info.arch, process.arch);
+  assert.ok(isAbsolute(info.cli) && existsSync(info.cli));
+  assert.ok(isAbsolute(info.node));
+  assert.ok(isAbsolute(installationPath()));
+  writeInstallation(info, path);
+  assert.deepEqual(readInstallation(path), info);
+  const updated = { ...info, registry: join(root, "new-sessions") };
+  writeInstallation(updated, path);
+  assert.deepEqual(readInstallation(path), updated);
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), updated);
+  assert.throws(() => writeInstallation({ ...info, cli: "relative.ts" }, path));
+  assert.deepEqual(readInstallation(path), updated);
+  writeFileSync(path, JSON.stringify({ ...info, protocolVersion: 99 }));
+  assert.throws(() => readInstallation(path), /incompatible/);
+  writeFileSync(path, "x".repeat(17 * 1024));
+  assert.throws(() => readInstallation(path), /oversized/);
+});
+
+test("locator rejects unsafe permissions and symlinks", { skip: process.platform === "win32" }, (t) => {
+  const root = mkdtempSync(join(tmpdir(), "gsb-installation-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "installation.json");
+  const info = describeInstallation(join(root, "sessions"));
+  writeInstallation(info, path);
+  chmodSync(path, 0o644);
+  assert.throws(() => readInstallation(path), /Unsafe/);
+  assert.throws(() => writeInstallation(info, path), /Unsafe/);
+  chmodSync(path, 0o600);
+  const alias = join(root, "alias.json");
+  symlinkSync(path, alias);
+  assert.throws(() => readInstallation(alias), /Unsafe/);
+  assert.throws(() => writeInstallation(info, alias), /Unsafe/);
+  assert.deepEqual(readInstallation(path), info);
+});
