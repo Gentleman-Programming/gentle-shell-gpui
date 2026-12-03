@@ -173,16 +173,20 @@ async fn unix_host(host: &str, password: Option<&Arc<Secret>>) -> Result<bool, S
 
 pub(super) async fn install_command(
     host: &str, source: &str, password: Option<&Arc<Secret>>,
-) -> Result<PreparedCommand, String> {
+) -> Result<(PreparedCommand, bool), String> {
     if !super::installer::valid_source(source) {
         return Err("Invalid pinned bridge package source".into());
     }
-    let command = if unix_host(host, password).await? {
+    let unix = unix_host(host, password).await?;
+    let command = if super::installer::is_bundled(source) {
+        if unix { format!("sh -c {}", quote(super::installer::bundled_unix_command())) }
+        else { super::installer::bundled_windows_command() }
+    } else if unix {
         format!("cd \"$HOME\" && GIT_TERMINAL_PROMPT=0 npm_config_include=dev gentle-shell install {}", quote(source))
     } else {
         super::installer::windows_ssh_install_command(source)
     };
-    ssh(host, &command, password)
+    Ok((ssh(host, &command, password)?, !unix))
 }
 
 async fn resolve(host: &str, password: Option<&Arc<Secret>>) -> Result<Locator, String> {

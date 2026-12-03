@@ -2,11 +2,18 @@
 //! elevated privileges or changes to unrelated packages.
 use std::{process::Stdio, sync::Arc, time::Duration};
 
-use smol::{Timer, future, io::AsyncReadExt as _};
+use smol::{Timer, future, io::{AsyncReadExt as _, AsyncWriteExt as _}};
 
 use super::{Remote, askpass::Secret, ssh_auto};
 
-pub(super) const DEFAULT_SOURCE: &str = "git:github.com/javijec/gentle-session-bridge@ad35a4350d374d4718bb9ee18bb69fd18bcb147c";
+#[path = "bundled_bridge.rs"]
+mod bundled_bridge;
+use bundled_bridge as bundled;
+
+pub(super) const DEFAULT_SOURCE: &str = "git:github.com/javijec/gentle-session-bridge@0b3adf17f60e38d40832c4d203ae5d24afedf793";
+pub(super) fn is_bundled(source: &str) -> bool { source == DEFAULT_SOURCE }
+pub(super) fn bundled_unix_command() -> &'static str { bundled::UNIX_BOOTSTRAP }
+pub(super) fn bundled_windows_command() -> String { bundled::windows_command() }
 
 const LIMIT: u64 = 1024 * 1024;
 
@@ -113,11 +120,15 @@ pub(super) async fn install(
     if !valid_source(&source) {
         return Err("Enter a pinned Git source for gentle-session-bridge (40-character commit SHA).".into());
     }
+    let bundled_install = is_bundled(&source);
+    let mut target_windows = cfg!(windows);
     let mut command = if let Some(remote) = remote {
         let password = if remote.password_auth {
             Some(password.as_ref().ok_or("Enter and save the machine password before installing.")?)
         } else { None };
-        ssh_auto::install_command(&remote.host, &source, password).await?
+        let (command, windows) = ssh_auto::install_command(&remote.host, &source, password).await?;
+        target_windows = windows;
+        command
     } else {
         #[cfg(windows)]
         let mut native = {
@@ -130,25 +141,39 @@ pub(super) async fn install(
                 system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
             );
             native.creation_flags(0x08000000);
-            let bytes: Vec<u8> = windows_install_script(&source)
+            let script = if bundled_install { bundled::WINDOWS_BOOTSTRAP.to_owned() } else { windows_install_script(&source) };
+            let bytes: Vec<u8> = script
                 .encode_utf16().flat_map(u16::to_le_bytes).collect();
             native.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", &STANDARD.encode(bytes)]);
             native
         };
         #[cfg(not(windows))]
         let mut native = {
-            let mut native = std::process::Command::new("gentle-shell");
-            native.args(["install", &source]);
+            let mut native = if bundled_install {
+                let mut native = std::process::Command::new("/bin/sh");
+                native.args(["-c", bundled::UNIX_BOOTSTRAP]);
+                native
+            } else {
+                let mut native = std::process::Command::new("gentle-shell");
+                native.args(["install", &source]);
+                native
+            };
             native.env("GIT_TERMINAL_PROMPT", "0").env("npm_config_include", "dev");
             native
         };
         if let Some(home) = dirs::home_dir() { native.current_dir(home); }
         smol::process::Command::from(native).into()
     };
-    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+    let payload = if bundled_install { Some(bundled::payload(target_windows)?) } else { None };
+    command.stdin(if payload.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
     future::race(
         async {
             let mut child = command.spawn().map_err(|e| format!("Could not start package installer: {e}"))?;
+            if let Some(payload) = payload {
+                let mut stdin = child.stdin.take().ok_or("Missing installer input")?;
+                stdin.write_all(&payload).await.map_err(|_| "Bridge upload failed")?;
+                stdin.flush().await.map_err(|_| "Bridge upload failed")?;
+            }
             let mut bytes = Vec::new();
             child.stdout.take().ok_or("Missing installer output")?.take(LIMIT + 1)
                 .read_to_end(&mut bytes).await.map_err(|e| e.to_string())?;
@@ -158,11 +183,11 @@ pub(super) async fn install(
             let status = child.status().await.map_err(|e| e.to_string())?;
             if !status.success() {
                 return Err(match status.code() {
-                    Some(21) => "Unsupported Windows Gentle Shell layout. Start a supported installation first; no npm fallback was run.".into(),
-                    Some(22) => "The protected Gentle Shell runtime is incomplete. Repair Gentle Shell before installing the bridge.".into(),
-                    Some(23) => "Conflicting bridge registration or unsafe extension path. Resolve it manually; no existing package was removed.".into(),
+                    Some(21) => "Unsupported or ambiguous Gentle Shell layout. Start a supported installation first; no fallback was run.".into(),
+                    Some(22) => "Gentle Shell runtime incomplete or Node 24+ unavailable. Repair the runtime before installing the bridge.".into(),
+                    Some(23) => "Conflicting, modified or legacy bridge installation. Resolve or migrate it manually; no existing package was removed.".into(),
                     Some(24) => "The selected revision is not a supported dependency-free bridge package.".into(),
-                    _ => format!("Package install exited with {status}. Check Gentle Shell and Git access on the target."),
+                    _ => format!("Package install exited with {status}. Check the target Gentle Shell layout and runtime."),
                 });
             }
             Ok(())

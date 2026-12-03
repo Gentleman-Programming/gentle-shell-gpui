@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/core", "crates/pi-rpc", "crates/app"]
+exclude = ["bridge/rust-client"]
 
 [workspace.package]
 version = "0.1.30"
