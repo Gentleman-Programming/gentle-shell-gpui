@@ -120,7 +120,7 @@ impl SessionView {
     }
 }
 
-type EffortChoose = std::rc::Rc<dyn Fn(String, &mut Window, &mut App)>;
+pub(crate) type EffortChoose = std::rc::Rc<dyn Fn(String, &mut Window, &mut App)>;
 
 pub(crate) fn shared_effort_content(levels: &[String], current: &str, from: f32, moves: u64, choose: EffortChoose, window: &mut Window, cx: &mut Context<gpui_kit::component::popover::PopoverState>) -> AnyElement {
     let index = effort_index(levels,current);

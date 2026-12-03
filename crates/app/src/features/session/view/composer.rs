@@ -247,8 +247,6 @@ pub(crate) fn shared_attach_button(style: InputStyle, enabled: bool) -> Button {
         .disabled(!enabled)
 }
 
-/// Remote controls use the original agent's reported capabilities and metrics.
-/// Keep the native control slots, but never invent a value or open a picker.
 /// Build remote statistics with the same native chip/popover primitive.
 pub(crate) fn external_stat_chip(
     id: &'static str, icon: IconName, title: &'static str,
@@ -280,6 +278,7 @@ pub(crate) fn external_composer_controls(
     (controls, ring, usage)
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn shared_context_rows(
     ring_rows: &[(&'static str, &'static str, Option<String>); 3], percent: f64, color: Hsla,
     compacting: bool, ready: bool, auto: Option<bool>, expanded: bool,

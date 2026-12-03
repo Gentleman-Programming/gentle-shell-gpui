@@ -204,6 +204,7 @@ impl SessionView {
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn shared_model_picker_content(
     models: &[ModelInfo], current: Option<&ModelInfo>, cursor: usize,
     search: &Entity<gpui_kit::component::input::InputState>, scroll: &ScrollHandle,

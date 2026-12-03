@@ -724,7 +724,7 @@ fn render_memory_button(
 /// otherwise sits): it is rebuilt with the card, so it can carry a listener
 /// on the popover's own state — `cx.listener` + `state.dismiss` — to act and
 /// close in one click.
-pub(super) type ChipHeaderAction =
+pub(crate) type ChipHeaderAction =
     Box<dyn Fn(&mut Window, &mut Context<PopoverState>) -> AnyElement>;
 
 /// An extra control at the bottom of a chip card's scrollable body. Like

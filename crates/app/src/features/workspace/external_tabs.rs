@@ -205,6 +205,12 @@ impl Workspace {
                 this.reveal_external_project(event.0, cx);
             }
         });
+        let providers_subscription = cx.subscribe_in(&view,window,|this,agent,_: &crate::features::external_discovery::OpenRemoteProviders,window,cx| {
+            if this.active_external_agent().as_ref() == Some(agent) { this.open_providers(window,cx); }
+        });
+        let usage_subscription = cx.subscribe_in(&view,window,|this,agent,_: &crate::features::external_discovery::OpenRemoteUsage,window,cx| {
+            if this.active_external_agent().as_ref() == Some(agent) { this.open_usage(window,cx); }
+        });
         let close_project_subscription = cx.subscribe_in(&view, window, |this, agent, _: &crate::features::external_discovery::CloseRemoteProject, _, cx| {
             if this.active_external_agent().as_ref() == Some(agent) && this.sidebar_visible { this.toggle_sidebar(cx); }
         });
@@ -249,7 +255,7 @@ impl Workspace {
             title,
             running: false,
             needs_you: false,
-            _subscriptions: vec![project_subscription, close_project_subscription, remote_diff_subscription, local_changes_subscription, history_subscription, file_subscription],
+            _subscriptions: vec![project_subscription, providers_subscription, usage_subscription, close_project_subscription, remote_diff_subscription, local_changes_subscription, history_subscription, file_subscription],
         });
         // Build directly in the destination group. Unlike a native agent
         // pane it has no local backend to start on activation.

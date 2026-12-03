@@ -23,6 +23,7 @@ pub(super) struct ModelChoice {
     pub id: String,
     pub name: String,
     pub reasoning: bool,
+    #[serde(default, rename = "contextWindow")] pub context_window: Option<u64>,
 }
 impl ModelChoice {
     pub(super) fn key(&self) -> String { format!("{}/{}", self.provider, self.id) }
@@ -51,7 +52,18 @@ pub(super) struct ContextUsage {
 pub(super) struct Usage { pub input: u64, pub output: u64, pub cache_read: u64, pub cache_write: u64, pub cost: Option<f64> }
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct PlanLimit { pub provider: String, pub label: String, pub percent: f32, pub reset_at: Option<u64> }
+pub(crate) struct PlanLimit {
+    pub provider: String, pub label: String, pub percent: f32, pub reset_at: Option<u64>,
+    pub plan: Option<String>, pub fetched_at: Option<u64>, pub window_seconds: Option<f64>, pub status: Option<String>,
+}
+impl PlanLimit {
+    pub(crate) fn window(&self) -> gentle_core::usage::subscription::UsageWindow {
+        gentle_core::usage::subscription::UsageWindow {
+            label: self.label.clone(), used_percent: f64::from(self.percent), window_seconds: self.window_seconds.unwrap_or(0.),
+            reset_at: self.reset_at.and_then(|at| i64::try_from(at).ok()), used: None, budget: None,
+        }
+    }
+}
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct PendingDialog { pub id: String, pub kind: String, pub title: String, pub message: String, pub options: Vec<String> }
 #[derive(Clone, Debug, Deserialize)]

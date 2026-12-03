@@ -26,9 +26,10 @@ mod lifecycle;
 mod reads;
 mod rpc;
 mod state;
+pub(crate) use state::ModelInfo;
 mod submit;
 mod view;
-pub(crate) use view::{ChatFoldAction, ComposerLayout, RemoteChatList, chat_is_narrow, chat_is_tiny, external_composer_controls, external_effort_button, external_model_button, external_stat_chip, remote_chat_row, render_remote_chat_item, shared_action_ring, shared_attach_button, shared_composer_dock, shared_composer_layout, shared_composer_shell, shared_jump_down, shared_run_line, shared_style_action};
+pub(crate) use view::{ChatFoldAction, ComposerLayout, RemoteChatList, chat_is_narrow, chat_is_tiny, external_composer_controls, shared_effort_button, shared_model_button, shared_model_picker_content, shared_effort_content, effort_motion_fraction, effort_motion_duration, effort_picker_width, shared_plan_limits, PlanChip, PlanRow, shared_context_rows, shared_external_context_popover, external_stat_chip, remote_chat_row, render_remote_chat_item, shared_action_ring, shared_attach_button, shared_composer_dock, shared_composer_layout, shared_composer_shell, shared_jump_down, shared_run_line, shared_style_action};
 #[cfg(test)]
 mod view_tests;
 

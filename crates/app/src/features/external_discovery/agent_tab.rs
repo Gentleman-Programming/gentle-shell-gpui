@@ -15,7 +15,7 @@ use crate::features::workspaces::LayoutTool;
 use crate::features::files::{ChangesEvent, ChangesView, RefsEvent, RefsView, RemoteDiff};
 use crate::features::git::RepositoryTarget;
 use crate::features::history::HistoryView;
-use crate::features::session::{ChatFoldAction, ComposerLayout, RemoteChatList, chat_is_narrow, chat_is_tiny, external_composer_controls, external_effort_button, external_model_button, external_stat_chip, input_style, shared_action_ring, shared_attach_button, shared_composer_dock, shared_composer_layout, shared_composer_shell, shared_jump_down, shared_run_line, shared_style_action};
+use crate::features::session::{ChatFoldAction, ComposerLayout, RemoteChatList, chat_is_narrow, chat_is_tiny, external_composer_controls, shared_effort_button, shared_model_button, shared_model_picker_content, shared_effort_content, effort_motion_fraction, effort_motion_duration, effort_picker_width, shared_plan_limits, PlanChip, PlanRow, ModelInfo, shared_context_rows, shared_external_context_popover, external_stat_chip, input_style, shared_action_ring, shared_attach_button, shared_composer_dock, shared_composer_layout, shared_composer_shell, shared_jump_down, shared_run_line, shared_style_action};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExternalAgentRequest {
@@ -127,6 +127,18 @@ pub struct ExternalAgentView {
     list_epoch: Option<(u64, u64)>,
     list_seq: Option<u64>,
     list_live: bool,
+    model_search: Entity<InputState>,
+    model_picker_open: bool,
+    model_cursor: usize,
+    model_scroll: ScrollHandle,
+    _model_search_subscription: Subscription,
+    _model_keys: Subscription,
+    effort_picker_open: bool,
+    effort_from: f32,
+    effort_moved_at: Option<Instant>,
+    effort_moves: u64,
+    context_expanded: bool,
+    compacting: bool,
     advanced: Option<advanced::State>,
     advanced_busy: bool,
     advanced_loading: bool,
@@ -166,6 +178,10 @@ pub struct ExternalAgentView {
 
 pub(crate) struct OpenRemoteProject(pub LayoutTool);
 impl EventEmitter<OpenRemoteProject> for ExternalAgentView {}
+pub(crate) struct OpenRemoteProviders;
+impl EventEmitter<OpenRemoteProviders> for ExternalAgentView {}
+pub(crate) struct OpenRemoteUsage;
+impl EventEmitter<OpenRemoteUsage> for ExternalAgentView {}
 pub(crate) struct CloseRemoteProject;
 impl EventEmitter<CloseRemoteProject> for ExternalAgentView {}
 impl EventEmitter<RemoteDiff> for ExternalAgentView {}
@@ -367,6 +383,15 @@ impl ExternalAgentView {
         });
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search conversation…"));
         let search_subscription = cx.subscribe_in(&search, window, |_, _, _: &InputEvent, _, cx| cx.notify());
+        let model_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search models…"));
+        let model_search_subscription = cx.subscribe(&model_search, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) { this.model_cursor = 0; this.model_scroll.scroll_to_item(0); cx.notify(); }
+        });
+        let weak = cx.entity().downgrade();
+        let model_keys = cx.intercept_keystrokes(move |event, window, cx| {
+            let consumed = weak.update(cx, |this,cx| this.model_picker_key(&event.keystroke, window,cx)).unwrap_or(false);
+            if consumed { cx.stop_propagation(); }
+        });
         let advanced_name = cx.new(|cx| InputState::new(window, cx).placeholder("Conversation name"));
         let advanced_name_subscription = cx.subscribe_in(&advanced_name, window, |_, _, _: &InputEvent, _, cx| cx.notify());
         let project_editor = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 10).placeholder("File contents"));
@@ -404,6 +429,18 @@ impl ExternalAgentView {
             list_epoch: None,
             list_seq: None,
             list_live: false,
+            model_search,
+            model_picker_open: false,
+            model_cursor: 0,
+            model_scroll: ScrollHandle::new(),
+            _model_search_subscription: model_search_subscription,
+            _model_keys: model_keys,
+            effort_picker_open: false,
+            effort_from: 0.,
+            effort_moved_at: None,
+            effort_moves: 0,
+            context_expanded: false,
+            compacting: false,
             advanced: None,
             advanced_busy: false,
             advanced_loading: false,
@@ -733,7 +770,7 @@ impl ExternalAgentView {
             let _ = this.update(cx, |this, cx| {
                 this.advanced_loading = false;
                 match result.and_then(|value| serde_json::from_value(value).map_err(|error| format!("Invalid remote state: {error}"))) {
-                    Ok(state) => { this.advanced = Some(state); this.advanced_error = None; }
+                    Ok(state) => { this.adopt_advanced(state); }
                     Err(error) => this.advanced_error = Some(error),
                 }
                 cx.notify();
@@ -746,6 +783,7 @@ impl ExternalAgentView {
         let key = self.descriptor.request.key();
         let Some(source) = cx.global::<ExternalDiscovery>().target(&key) else { return; };
         self.advanced_busy = true;
+        self.compacting = action == Action::Compact;
         self.advanced_notice = Some("Requesting operation on original host…".into());
         self.confirm_launch = false;
         self.confirm_compact = false;
@@ -761,8 +799,9 @@ impl ExternalAgentView {
             let (result, state) = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.advanced_busy = false;
+                this.compacting = false;
                 if action.mutates() {
-                    if let Some(state) = state { this.advanced = Some(state); this.advanced_error = None; }
+                    if let Some(state) = state { this.adopt_advanced(state); }
                     else { this.advanced_error = Some("Could not refresh original agent state".into()); }
                     this.advanced_checked = Some(Instant::now());
                 }
@@ -904,51 +943,195 @@ impl ExternalAgentView {
         Some(div().child(panel))
     }
 
+    fn adopt_advanced(&mut self, state: advanced::State) {
+        if let Some(previous) = &self.advanced
+            && previous.model == state.model && previous.effort != state.effort {
+            self.effort_from = effort_motion_fraction(&previous.levels, previous.effort.as_deref().unwrap_or("off"));
+            self.effort_moved_at = Some(Instant::now());
+            self.effort_moves += 1;
+        }
+        self.advanced = Some(state);
+        self.advanced_error = None;
+    }
+
+    fn ordered_remote_models(&self) -> Vec<ModelInfo> {
+        let Some(state) = &self.advanced else { return Vec::new(); };
+        let mut models = state.models.iter().map(|m| ModelInfo {
+            provider: m.provider.clone(), id: m.id.clone(), name: m.name.clone(), reasoning: m.reasoning,
+            context_window: m.context_window.unwrap_or_else(|| if state.model.as_deref() == Some(m.key().as_str()) {
+                state.context.as_ref().and_then(|c| c.context_window).unwrap_or(0)
+            } else { 0 }), images: false,
+        }).collect::<Vec<_>>();
+        gentle_core::profiles::sort_like_shell(&mut models, |m| (m.provider.clone(),m.id.clone()), state.model.as_deref(), None);
+        models
+    }
+
+    fn filtered_remote_models(&self, cx: &App) -> Vec<ModelInfo> {
+        let query = self.model_search.read(cx).value().trim().to_lowercase();
+        self.ordered_remote_models().into_iter().filter(|m| query.is_empty() || m.name.to_lowercase().contains(&query)
+            || m.id.to_lowercase().contains(&query) || m.provider.to_lowercase().contains(&query)).collect()
+    }
+
+    fn set_model_picker(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model_picker_open == open { return; }
+        self.model_picker_open = open;
+        if open {
+            self.effort_picker_open = false;
+            self.context_expanded = false;
+            self.model_cursor = 0;
+            self.model_scroll.scroll_to_item(0);
+            self.model_search.update(cx, |state,cx| { state.set_value("",window,cx); state.focus(window,cx); });
+        } else {
+            self.composer.update(cx, |state,cx| state.focus(window,cx));
+        }
+        cx.notify();
+    }
+
+    fn pick_remote_model(&mut self, model: ModelInfo, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_model_picker(false,window,cx);
+        let key = format!("{}/{}", model.provider, model.id);
+        if self.advanced.as_ref().and_then(|s| s.model.as_deref()) != Some(key.as_str()) {
+            self.run_advanced(Action::SetModel,Some(key),window,cx);
+        }
+    }
+
+    fn model_picker_key(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.model_picker_open || key.modifiers.platform || key.modifiers.control || key.modifiers.alt { return false; }
+        let models = self.filtered_remote_models(cx);
+        let n = models.len();
+        let cursor = self.model_cursor.min(n.saturating_sub(1));
+        match key.key.as_str() {
+            "up" | "down" if n > 0 => {
+                let next = if key.key == "up" { (cursor + n - 1) % n } else { (cursor + 1) % n };
+                self.model_cursor = next;
+                let headers = 1 + models[1..=next].iter().zip(&models[..next]).filter(|(a,b)| a.provider != b.provider).count();
+                self.model_scroll.scroll_to_item(next + headers);
+            }
+            "enter" => { if let Some(model) = models.get(cursor) { self.pick_remote_model(model.clone(),window,cx); } }
+            "escape" => self.set_model_picker(false,window,cx),
+            _ => return false,
+        }
+        cx.notify();
+        true
+    }
+
     fn model_control(&self, narrow: bool, cx: &Context<Self>) -> AnyElement {
         let state = self.advanced.as_ref();
         let selected = state.and_then(|s| s.model.as_deref()).unwrap_or(&self.descriptor.title);
-        let label = state.and_then(|s| s.models.iter().find(|m| m.key() == selected))
-            .map_or_else(|| selected.to_owned(), |m| m.name.clone());
-        let enabled = self.advanced_allowed(Action::SetModel, cx) && state.is_some_and(|s| !s.models.is_empty());
-        let button = external_model_button(label, narrow, enabled);
+        let all = self.ordered_remote_models();
+        let current = all.iter().find(|m| format!("{}/{}",m.provider,m.id) == selected).cloned();
+        let label = current.as_ref().map_or_else(|| selected.to_owned(), |m| m.name.clone());
+        let dot = current.as_ref().map_or(ui::faint(), |m| ui::provider_color(&m.provider));
+        let enabled = self.advanced_allowed(Action::SetModel, cx) || (self.model_picker_open && self.advanced_loading && !self.advanced_busy);
+        let button = shared_model_button(label,dot,narrow,enabled);
         if !enabled { return button.into_any_element(); }
-        let models = state.map(|s| s.models.clone()).unwrap_or_default();
+        let models = self.filtered_remote_models(cx);
+        let cursor = self.model_cursor.min(models.len().saturating_sub(1));
+        let search = self.model_search.clone();
+        let scroll = self.model_scroll.clone();
         let weak = cx.entity().downgrade();
-        Popover::new("external-model-picker").anchor(Anchor::BottomLeft).trigger(button)
+        let toggle = weak.clone();
+        let has_any = !all.is_empty();
+        Popover::new("model-picker").anchor(Anchor::BottomLeft).trigger(button)
+            .open(self.model_picker_open).track_focus(&self.model_search.focus_handle(cx))
+            .on_open_change(move |open,window,cx| { let _ = toggle.update(cx, |this,cx| this.set_model_picker(*open,window,cx)); })
             .w(rems(380. / 16.)).appearance(false)
-            .content(move |_, _, cx| {
-                let mut column = v_flex().id("external-model-list").max_h(rems(340. / 16.)).overflow_y_scroll().p_2().gap_1();
-                for model in &models {
-                    let key = model.key();
-                    let weak = weak.clone();
-                    column = column.child(Button::new(SharedString::from(format!("remote-model-{key}")))
-                        .ghost().small().w_full().label(format!("{} · {}", model.provider, model.name))
-                        .when(model.reasoning, |b| b.icon(Icon::new(IconName::Zap)))
-                        .on_click(move |_, window, cx| { let _ = weak.update(cx, |this, cx| this.run_advanced(Action::SetModel, Some(key.clone()), window, cx)); }));
-                }
-                ui::island(cx).w_full().child(column).into_any_element()
+            .content(move |_,_,cx| {
+                let choose = weak.clone(); let sign_in = weak.clone();
+                shared_model_picker_content(&models,current.as_ref(),cursor,&search,&scroll,if has_any {"No models match."} else {"No models reported by the original agent."},has_any,true,
+                    Rc::new(move |pick,window,cx| { let _ = choose.update(cx, |this,cx| this.pick_remote_model(pick,window,cx)); }),
+                    Rc::new(move |window,cx| { let _ = sign_in.update(cx, |this,cx| { this.set_model_picker(false,window,cx); cx.emit(OpenRemoteProviders); }); }),cx)
             }).into_any_element()
     }
 
     fn effort_control(&self, tiny: bool, cx: &Context<Self>) -> AnyElement {
-        let state = self.advanced.as_ref();
-        let current = state.and_then(|s| s.effort.as_deref()).unwrap_or("Effort");
-        let enabled = self.advanced_allowed(Action::SetEffort, cx) && state.is_some_and(|s| s.levels.len() > 1);
-        let button = external_effort_button(current, tiny, enabled);
-        if !enabled { return button.into_any_element(); }
-        let levels = state.map(|s| s.levels.clone()).unwrap_or_default();
-        let weak = cx.entity().downgrade();
-        Popover::new("external-effort-picker").anchor(Anchor::BottomLeft).trigger(button)
-            .w(rems(180. / 16.)).appearance(false)
-            .content(move |_, _, cx| {
-                let column = v_flex().p_2().gap_1().children(levels.iter().map(|level| {
-                    let level = level.clone();
-                    let weak = weak.clone();
-                    Button::new(SharedString::from(format!("remote-effort-{level}"))).ghost().small().label(level.clone())
-                        .on_click(move |_, window, cx| { let _ = weak.update(cx, |this, cx| this.run_advanced(Action::SetEffort, Some(level.clone()), window, cx)); })
-                }));
-                ui::island(cx).w_full().child(column).into_any_element()
+        let current = self.advanced.as_ref().and_then(|s| s.effort.clone()).unwrap_or_else(|| "off".into());
+        let levels = self.advanced.as_ref().map(|s| s.levels.clone()).unwrap_or_default();
+        let enabled = self.advanced_allowed(Action::SetEffort,cx) && levels.len() > 1;
+        // Keep the card mounted through the request so the confirmed change can glide.
+        let button = shared_effort_button(&current,tiny,enabled || self.effort_picker_open);
+        if !enabled && !self.effort_picker_open { return button.into_any_element(); }
+        let fraction = effort_motion_fraction(&levels,&current);
+        let from = if self.effort_moved_at.is_some_and(|at| at.elapsed() < effort_motion_duration()) { self.effort_from } else { fraction };
+        let moves = self.effort_moves;
+        let weak = cx.entity().downgrade(); let toggle = weak.clone();
+        Popover::new("effort-popover").anchor(Anchor::BottomLeft).trigger(button)
+            .open(self.effort_picker_open)
+            .on_open_change(move |open,window,cx| { let _ = toggle.update(cx, |this,cx| {
+                this.effort_picker_open = *open;
+                if *open { this.set_model_picker(false,window,cx); this.context_expanded = false; }
+                cx.notify();
+            }); })
+            .w(rems(effort_picker_width() / 16.)).appearance(false)
+            .content(move |_,window,cx| {
+                let weak = weak.clone();
+                shared_effort_content(&levels,&current,from,moves,Rc::new(move |level,window,cx| {
+                    let _ = weak.update(cx, |this,cx| {
+                        if this.advanced.as_ref().and_then(|s| s.effort.as_deref()) != Some(level.as_str()) {
+                            this.run_advanced(Action::SetEffort,Some(level),window,cx);
+                        }
+                    });
+                }),window,cx)
             }).into_any_element()
+    }
+
+    fn plan_control(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        use gentle_core::usage::subscription::{provider_alias, reset_clock_label, window_display_label};
+        let state = self.advanced.as_ref()?;
+        let provider = state.model.as_deref()?.split('/').next()?;
+        let mut limits = state.plan_limits.iter().filter(|l| l.provider == provider ||
+            provider_alias(provider).is_some_and(|alias| provider_alias(&l.provider) == Some(alias))).collect::<Vec<_>>();
+        if limits.is_empty() { return None; }
+        limits.sort_by_key(|l| l.window_seconds.map(|s| s as u64).unwrap_or_else(|| match l.label.as_str() {"5h"=>18000,"week"|"7d"=>604800,_=>u64::MAX}));
+        let now = crate::features::usage::now_ms();
+        let rows = limits.iter().map(|l| PlanRow {
+            label: window_display_label(&l.window()),
+            reset: reset_clock_label(l.reset_at.and_then(|at| i64::try_from(at).ok()),now,crate::features::usage::local_offset_secs()),
+            percent: l.percent.round().clamp(0.,100.) as i64,
+        }).collect::<Vec<_>>();
+        let percent = rows.iter().map(|row| row.percent).max().unwrap_or(0);
+        let plan = limits.iter().find_map(|l| l.plan.clone());
+        let status_line = limits.iter().find_map(|l| l.status.as_deref().filter(|s| *s != "ok")).map(str::to_owned)
+            .or_else(|| limits.iter().filter_map(|l| l.fetched_at).max().and_then(|at| i64::try_from(at).ok()).map(|at| crate::features::usage::updated_ago(at,now)));
+        let weak = cx.entity().downgrade();
+        let see_all = Box::new(move |_: &mut Window, cx: &mut Context<gpui_kit::component::popover::PopoverState>| {
+            let weak = weak.clone();
+            Button::new("plan-see-all").ghost().xsmall().label("See all →")
+                .on_click(cx.listener(move |state,_,window,cx| { state.dismiss(window,cx); let _ = weak.update(cx, |_,cx| cx.emit(OpenRemoteUsage)); })).into_any_element()
+        });
+        Some(shared_plan_limits(PlanChip {percent,plan,rows,status_line,fallback_line:None},Some(see_all)).into_any_element())
+    }
+
+    fn context_control(&self, percent: Option<f32>, cx: &Context<Self>) -> AnyElement {
+        use gentle_core::transcript::format_tokens;
+        let metrics = self.advanced.as_ref().and_then(|state| state.context.as_ref());
+        let ring_rows = [
+            ("used-tokens","Used tokens",metrics.and_then(|c| c.tokens).map(format_tokens)),
+            ("context-window","Context window",metrics.and_then(|c| c.context_window).map(format_tokens)),
+            ("usage","Usage",percent.map(|p| format!("{p:.0}%"))),
+        ];
+        let value = f64::from(percent.unwrap_or(0.));
+        let color = if value >= 90. { ui::danger() } else if value >= 70. { ui::warning() } else if percent.is_some() { ui::success() } else { ui::muted() };
+        let expanded = self.context_expanded;
+        let compacting = self.compacting;
+        let ready = self.advanced_allowed(Action::Compact,cx);
+        let mut details = vec![("Conversation",self.descriptor.title.clone()),("Project",self.descriptor.request.workspace.cwd.clone()),("Backend",self.descriptor.machine.clone())];
+        if let Some(state) = &self.advanced {
+            if let Some(model) = &state.model { details.push(("Model",model.clone())); }
+            if let Some(effort) = &state.effort { details.push(("Reasoning effort",effort.clone())); }
+        }
+        let stats = self.advanced.as_ref().and_then(|s| s.usage.as_ref()).map(|u| {
+            let mut rows = vec![("Input tokens",format_tokens(u.input)),("Output tokens",format_tokens(u.output)),("Cache read",format_tokens(u.cache_read)),("Cache write",format_tokens(u.cache_write))];
+            if let Some(cost) = u.cost { rows.push(("Reported cost (USD)",format!("${cost:.4}"))); } rows
+        });
+        let weak = cx.entity().downgrade(); let close = weak.clone();
+        shared_external_context_popover(percent,color,compacting,cx,move || {
+            let compact = weak.clone(); let toggle = weak.clone();
+            shared_context_rows(&ring_rows,value,color,compacting,ready,None,expanded,&details,stats.as_deref(),stats.is_none(),
+                Rc::new(move |window,cx| { let _ = compact.update(cx, |this,cx| this.run_advanced(Action::Compact,None,window,cx)); }),
+                Rc::new(|_,_,_| {}),
+                Rc::new(move |_,cx| { let _ = toggle.update(cx, |this,cx| { this.context_expanded = !this.context_expanded; cx.notify(); }); }))
+        }).on_open_change(move |open,_,cx| { if !*open { let _ = close.update(cx, |this,cx| { this.context_expanded = false; cx.notify(); }); } }).into_any_element()
     }
 
     fn advanced_panel(&self, cx: &Context<Self>) -> Div {
@@ -1355,17 +1538,9 @@ impl Render for ExternalAgentView {
             external_stat_chip("remote-usage", IconName::ChartPie, "Session usage",
                 usage.cost.map_or_else(|| format!("out {}", gentle_core::transcript::format_tokens(usage.output)), |cost| format!("${cost:.2}")), rows)
         });
-        let plan = self.advanced.as_ref().filter(|s| !s.plan_limits.is_empty()).map(|s| {
-            let rows = s.plan_limits.iter().map(|limit| (format!("{} · {}", limit.provider, limit.label),
-                limit.reset_at.map_or_else(|| format!("{:.0}%", limit.percent), |at| {
-                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-                    let minutes = at.saturating_sub(now).div_ceil(60_000);
-                    format!("{:.0}% · resets in {}h {}m", limit.percent, minutes / 60, minutes % 60)
-                }))).collect();
-            let percent = s.plan_limits.iter().map(|limit| limit.percent).fold(0_f32, f32::max);
-            external_stat_chip("remote-plan", IconName::Gauge, "Reported plan limits", format!("{percent:.0}%"), rows)
-        });
-        let (controls, ring, usage) = external_composer_controls(model_control, effort_control, narrow, context, plan, statistics);
+        let plan = self.plan_control(cx);
+        let context_control = self.context_control(context,cx);
+        let (controls, ring, usage) = external_composer_controls(model_control, effort_control, narrow, context_control, plan, statistics);
         let (composer, prompt_strip) = shared_composer_layout(ComposerLayout {
             style, shell: shared_composer_shell(self.composer_focused, px(0.)),
             attachments: None, text, attach: shared_attach_button(style, false),
