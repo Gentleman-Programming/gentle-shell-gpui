@@ -12,7 +12,9 @@ use gpui_kit::*;
 use super::{ExternalDiscovery, WorkspaceKey, attachment::Key, advanced::{self, Action}, chat_stream, prompt, transcript_view};
 use crate::shared::{overlay::{LiveLayer, LiveSlots}, ui};
 use crate::features::workspaces::LayoutTool;
-use crate::features::files::{ChangesEvent, ChangesView, RemoteDiff};
+use crate::features::files::{ChangesEvent, ChangesView, RefsEvent, RefsView, RemoteDiff};
+use crate::features::git::RepositoryTarget;
+use crate::features::history::HistoryView;
 use crate::features::session::{ChatFoldAction, ComposerLayout, RemoteChatList, chat_is_narrow, chat_is_tiny, external_composer_controls, external_effort_button, external_model_button, external_stat_chip, input_style, shared_action_ring, shared_attach_button, shared_composer_dock, shared_composer_layout, shared_composer_shell, shared_jump_down, shared_run_line, shared_style_action};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -148,7 +150,11 @@ pub struct ExternalAgentView {
     project_section: LayoutTool,
     project_dock: Option<Entity<RemoteProjectDock>>,
     native_changes: Option<Entity<ChangesView>>,
+    native_refs: Option<Entity<RefsView>>,
+    native_history: Option<Entity<HistoryView>>,
+    native_branches_selected: bool,
     native_changes_visible: bool,
+    native_refs_visible: bool,
     project_query: Entity<InputState>,
     _project_query_subscription: Subscription,
 }
@@ -193,54 +199,109 @@ impl ExternalAgentView {
 
     pub(crate) fn project_section(&self) -> LayoutTool { self.project_section }
 
-    /// The shared Changes view runs Git against an explicit machine and path.
-    /// Keep the existing Bridge project panel for unsupported targets.
+    /// All native Git panels use the same explicit target. Unsupported
+    /// targets keep the existing Bridge project controls.
+    fn native_git_target(&self, cx: &App) -> Option<RepositoryTarget> {
+        let key = &self.descriptor.request.workspace;
+        if let Some(path) = key.local_project_path() {
+            return matches!(crate::features::backend::for_tab(&path), gentle_core::backend::Backend::Local)
+                .then_some(RepositoryTarget::Local(path));
+        }
+        cx.try_global::<ExternalDiscovery>()?.remote_git_target(key).ok().map(RepositoryTarget::Remote)
+    }
+
     fn ensure_native_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.native_changes.is_some() { return; }
-        let key = &self.descriptor.request.workspace;
-        let view = if let Some(path) = key.local_project_path() {
-            if !matches!(crate::features::backend::for_tab(&path), gentle_core::backend::Backend::Local) { return; }
-            cx.new(|cx| ChangesView::new(path, window, cx))
-        } else {
-            let Some(target) = cx.try_global::<ExternalDiscovery>().and_then(|catalog| catalog.remote_git_target(key).ok()) else { return; };
-            cx.new(|cx| ChangesView::new_remote(target, window, cx))
-        };
-        view.update(cx, |view, cx| view.set_visible(false, cx));
-        cx.subscribe_in(&view, window, |_, _, event: &RemoteDiff, _, cx| {
-            cx.emit(RemoteDiff { target: event.target.clone(), rel: event.rel.clone() });
-        }).detach();
-        cx.subscribe_in(&view, window, |_, _, event: &ChangesEvent, _, cx| {
-            if matches!(event, ChangesEvent::OpenDiff(_) | ChangesEvent::OpenFile(_)) {
-                cx.emit(event.clone());
+        let Some(target) = self.native_git_target(cx) else { return; };
+        let view = cx.new(|cx| ChangesView::new_target(target, window, cx));
+        view.update(cx, |view, cx| { view.offer_stashes(); view.set_visible(false, cx); });
+        cx.subscribe_in(&view, window, |_, _, event: &RemoteDiff, _, cx| cx.emit(event.clone())).detach();
+        cx.subscribe_in(&view, window, |this, _, event: &ChangesEvent, window, cx| {
+            match event {
+                ChangesEvent::ShowStashes => {
+                    this.select_native_branches(window, cx);
+                    if let Some(view) = &this.native_refs {
+                        view.update(cx, |view, cx| view.show_stashes(window, cx));
+                    }
+                }
+                ChangesEvent::Changed => {
+                    if let Some(view) = &this.native_refs { view.update(cx, |view, cx| view.refresh(cx)); }
+                }
+                _ => cx.emit(event.clone()),
             }
         }).detach();
         self.native_changes = Some(view);
     }
 
+    fn select_native_branches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.native_refs.is_none() {
+            let Some(target) = self.native_git_target(cx) else { return; };
+            let view = cx.new(|cx| RefsView::new_target(target, window, cx));
+            view.update(cx, |view, cx| view.set_visible(false, cx));
+            cx.subscribe_in(&view, window, |this, _, event: &RefsEvent, window, cx| {
+                match event {
+                    RefsEvent::Changed => {
+                        if let Some(changes) = &this.native_changes { changes.update(cx, |view, cx| view.refresh(cx)); }
+                    }
+                    RefsEvent::OpenHistory(_) => {
+                        this.select_project_tool(LayoutTool::History, window, cx);
+                        cx.emit(OpenRemoteProject(LayoutTool::History));
+                    }
+                    RefsEvent::OpenAgent(_) => {}
+                }
+            }).detach();
+            self.native_refs = Some(view);
+        }
+        self.project_section = LayoutTool::Git;
+        self.native_branches_selected = true;
+        cx.notify();
+    }
+
+    fn ensure_native_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = &self.native_history {
+            view.update(cx, |view, cx| view.reload(cx));
+            return;
+        }
+        let Some(target) = self.native_git_target(cx) else { return; };
+        let view = cx.new(|cx| HistoryView::new_target(target, window, cx));
+        cx.subscribe_in(&view, window, |_, _, event: &RemoteDiff, _, cx| cx.emit(event.clone())).detach();
+        self.native_history = Some(view);
+    }
+
     pub(crate) fn native_changes_visibility_needs_update(&self, dock_visible: bool) -> bool {
-        let visible = dock_visible && self.project_section == LayoutTool::Git && self.native_changes.is_some();
-        visible != self.native_changes_visible
+        let git = dock_visible && self.project_section == LayoutTool::Git;
+        let changes = git && !self.native_branches_selected && self.native_changes.is_some();
+        let refs = git && self.native_branches_selected && self.native_refs.is_some();
+        changes != self.native_changes_visible || refs != self.native_refs_visible
     }
 
     pub(crate) fn set_native_changes_visibility(&mut self, dock_visible: bool, cx: &mut Context<Self>) {
-        let visible = dock_visible && self.project_section == LayoutTool::Git && self.native_changes.is_some();
-        if visible == self.native_changes_visible { return; }
-        self.native_changes_visible = visible;
-        if let Some(view) = &self.native_changes {
-            view.update(cx, |view, cx| view.set_visible(visible, cx));
+        let git = dock_visible && self.project_section == LayoutTool::Git;
+        let changes = git && !self.native_branches_selected && self.native_changes.is_some();
+        let refs = git && self.native_branches_selected && self.native_refs.is_some();
+        if changes != self.native_changes_visible {
+            self.native_changes_visible = changes;
+            if let Some(view) = &self.native_changes { view.update(cx, |view, cx| view.set_visible(changes, cx)); }
+        }
+        if refs != self.native_refs_visible {
+            self.native_refs_visible = refs;
+            if let Some(view) = &self.native_refs { view.update(cx, |view, cx| view.set_visible(refs, cx)); }
         }
     }
 
     pub(crate) fn select_project_tool(&mut self, tool: LayoutTool, window: &mut Window, cx: &mut Context<Self>) {
         self.project_section = tool;
         if tool == LayoutTool::Git {
+            self.native_branches_selected = false;
             self.ensure_native_changes(window, cx);
             if self.native_changes.is_some() { self.project_text = None; }
+        } else if tool == LayoutTool::History {
+            self.ensure_native_history(window, cx);
         }
         match tool {
             LayoutTool::Files if self.project_directory.is_none() => self.run_advanced(Action::Files, Some(String::new()), window, cx),
             LayoutTool::Git if self.native_changes.is_none() => self.run_advanced(Action::GitStatus, None, window, cx),
-            LayoutTool::History => self.run_advanced(Action::GitLog, None, window, cx),
+            LayoutTool::History if self.native_history.is_none() => self.run_advanced(Action::GitLog, None, window, cx),
             _ => {}
         }
         self.refresh_advanced(false, cx);
@@ -323,7 +384,11 @@ impl ExternalAgentView {
             project_section: LayoutTool::Files,
             project_dock: None,
             native_changes: None,
+            native_refs: None,
+            native_history: None,
+            native_branches_selected: false,
             native_changes_visible: false,
+            native_refs_visible: false,
             project_query,
             _project_query_subscription: project_query_subscription,
         }
@@ -881,6 +946,9 @@ impl ExternalAgentView {
         let tool = self.project_section;
         let show_files = tool == LayoutTool::Files;
         let native_changes = self.native_changes.clone().filter(|_| tool == LayoutTool::Git);
+        let native_refs = self.native_refs.clone().filter(|_| tool == LayoutTool::Git && self.native_branches_selected);
+        let native_history = self.native_history.clone().filter(|_| tool == LayoutTool::History);
+        let native_git = native_changes.is_some() || native_refs.is_some() || native_history.is_some();
         let dir = self.project_directory.as_ref();
         let title = self.descriptor.request.workspace.cwd.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or("Project").to_owned();
         let mut panel = v_flex().id("remote-project-dock").size_full().min_h_0().min_w_0().gap_2()
@@ -894,7 +962,10 @@ impl ExternalAgentView {
                             let path = this.project_directory.as_ref().map(|dir| dir.path.clone()).unwrap_or_default();
                             this.run_advanced(Action::Files, Some(path), window, cx);
                         } else if this.project_section == LayoutTool::History {
-                            this.run_advanced(Action::GitLog, None, window, cx);
+                            if let Some(view) = &this.native_history { view.update(cx, |view, cx| view.reload(cx)); }
+                            else { this.run_advanced(Action::GitLog, None, window, cx); }
+                        } else if this.native_branches_selected {
+                            if let Some(view) = &this.native_refs { view.update(cx, |view, cx| view.refresh(cx)); }
                         } else if this.native_changes.is_none() { this.run_advanced(Action::GitStatus, None, window, cx); }
                         else if let Some(view) = &this.native_changes { view.update(cx, |view, cx| view.refresh(cx)); }
                         this.refresh_advanced(true, cx);
@@ -912,7 +983,7 @@ impl ExternalAgentView {
                 .child(div().flex_1().min_w_0().child(Input::new(&self.project_query).small()))
                 .child(Button::new("remote-new-file").ghost().xsmall().icon(Icon::new(IconName::FilePlus)).disabled(true).tooltip("New file unavailable"))
                 .child(Button::new("remote-new-folder").ghost().xsmall().icon(Icon::new(IconName::FolderPlus)).disabled(true).tooltip("New folder unavailable"))))
-            .when(!show_files && native_changes.is_none(), |d| d.child(h_flex().px_2().gap_1().flex_wrap()
+            .when(!show_files && !native_git, |d| d.child(h_flex().px_2().gap_1().flex_wrap()
                 .children([(Action::GitStatus, "Status"), (Action::GitLog, "History"), (Action::GitDiff, "Diff")].into_iter().map(|(action,label)| {
                     Button::new(SharedString::from(format!("remote-git-{label}"))).ghost().small().label(label).disabled(!git)
                         .on_click(cx.listener(move |this, _, window, cx| this.run_advanced(action, None, window, cx)))
@@ -920,16 +991,18 @@ impl ExternalAgentView {
                 .child(Button::new("remote-commit").ghost().small().label("Commit").disabled(true))
                 .child(Button::new("remote-branches").ghost().small().label("Branches").disabled(!git)
                     .on_click(cx.listener(|this, _, window, cx| this.run_advanced(Action::GitBranches, None, window, cx))))))
-            .when(self.advanced.is_none() && native_changes.is_none(), |d| d.child(div().px_3().text_xs().text_color(ui::muted()).child("Connect and update the bridge to load remote project data.")));
-        if let Some(view) = native_changes {
+            .when(self.advanced.is_none() && !native_git, |d| d.child(div().px_3().text_xs().text_color(ui::muted()).child("Connect and update the bridge to load remote project data.")));
+        if let Some(history) = native_history {
+            return div().size_full().min_h_0().child(panel.child(div().flex_1().min_h_0().child(history)));
+        }
+        if let Some(changes) = native_changes {
+            let branches = self.native_branches_selected;
             panel = panel.child(h_flex().px_2().gap_1().items_center()
-                .child(div().flex_1().text_xs().text_color(ui::muted()).child("Git · project machine"))
-                .child(Button::new("remote-native-branches").ghost().small().label("Branches").disabled(!git)
-                    .on_click(cx.listener(|this, _, window, cx| this.run_advanced(Action::GitBranches, None, window, cx)))));
-            if let Some(text) = &self.project_text {
-                panel = panel.child(div().id("remote-native-branch-output").max_h(rems(100. / 16.)).overflow_y_scroll()
-                    .font_family(ui::mono()).text_xs().whitespace_normal().child(text.clone()));
-            }
+                .child(ui::sidebar_section_tab(IconName::GitBranch, "Changes", 0, !branches)
+                    .on_click(cx.listener(|this, _, window, cx| this.select_project_tool(LayoutTool::Git, window, cx))))
+                .child(ui::sidebar_section_tab(IconName::GitGraph, "Branches", 0, branches)
+                    .on_click(cx.listener(|this, _, window, cx| this.select_native_branches(window, cx)))));
+            let view: AnyView = match native_refs { Some(refs) => refs.into(), None => changes.into() };
             return div().size_full().min_h_0().child(panel.child(div().flex_1().min_h_0().child(view)));
         }
         if show_files && let Some(dir) = dir {

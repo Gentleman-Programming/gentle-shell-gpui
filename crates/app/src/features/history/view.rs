@@ -181,11 +181,7 @@ impl HistoryView {
     fn render_header(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let fit = self.fit(window);
         let history = self.read();
-        let folder = self
-            .toplevel
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let folder = self.folder_name();
         if self.integrated_git {
             return self.render_integrated_header(folder, cx);
         }
@@ -345,7 +341,7 @@ impl HistoryView {
                     }),
             )
             .child(div().flex_1())
-            .when(self.docked, |d| {
+            .when(self.docked && !self.is_remote(), |d| {
                 d.child(
                     Button::new("git-open-full")
                         .ghost()
@@ -353,7 +349,7 @@ impl HistoryView {
                         .icon(Icon::new(IconName::Maximize2))
                         .tooltip("Open full Git history in a tab")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            cx.emit(OpenFullHistory(this.toplevel.clone(), this.scope.clone()));
+                            if let Some(path) = this.toplevel.local_path() { cx.emit(OpenFullHistory(path.to_path_buf(), this.scope.clone())); }
                         })),
                 )
             })
@@ -560,7 +556,8 @@ impl HistoryView {
             let weak = weak.clone();
             let lfs = self.lfs;
             let ides = self.ides.clone();
-            let root = self.toplevel.clone();
+            let root = self.toplevel.local_path().map(std::path::Path::to_path_buf);
+            let local = root.is_some();
             Button::new("git-more")
                 .ghost()
                 .xsmall()
@@ -613,7 +610,7 @@ impl HistoryView {
                     menu = menu.separator().item(item(
                         "Open terminal here",
                         IconName::SquareTerminal,
-                        true,
+                        local,
                         |this, window, cx| this.open_terminal(window, cx),
                     ));
                     for ide in ides.iter() {
@@ -622,7 +619,8 @@ impl HistoryView {
                             PopupMenuItem::new(format!("Open in {}", ide.name))
                                 .icon(Icon::new(IconName::CodeXml))
                                 .on_click(move |_, window, cx| {
-                                    if let Err(err) = ides::open(&ide, &root) {
+                                    let Some(root) = &root else { return; };
+                                    if let Err(err) = ides::open(&ide, root) {
                                         window.push_notification(
                                             Notification::error(format!(
                                                 "Couldn't open {}: {err}",
@@ -1925,7 +1923,7 @@ impl HistoryView {
                     .text_color(ui::fg())
                     .child(heading),
             )
-            .child(ui::segmented(
+            .when(!self.is_remote(), |d| d.child(ui::segmented(
                 "git-activity-source",
                 &["This repo", "GitHub"],
                 Some(usize::from(source == Source::GitHub)),
@@ -1937,7 +1935,7 @@ impl HistoryView {
                     };
                     let _ = view.update(cx, |this, cx| this.set_activity_source(source, cx));
                 },
-            ));
+            )));
         let legend = h_flex()
             .gap(px(ACTIVITY_GAP))
             .text_size(px(10.))

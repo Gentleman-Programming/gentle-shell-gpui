@@ -203,7 +203,6 @@ pub fn in_progress(toplevel: &(impl GitCommandTarget + ?Sized)) -> Option<InProg
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
     use std::path::PathBuf;
 
     use gentle_core::git::log::{append_page, layout};

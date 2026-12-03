@@ -434,6 +434,7 @@ impl FileView {
     pub(crate) fn remote_diff(
         target: crate::features::external_discovery::RemoteGitTarget,
         rel: String,
+        commit: Option<(String, Option<String>)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -441,13 +442,14 @@ impl FileView {
             Some((dir, leaf)) => (format!("{dir}/"), leaf.to_string()),
             None => (String::new(), rel.clone()),
         };
+        let short = commit.as_ref().map(|(hash, _)| hash.get(..7).unwrap_or(hash).to_string());
         let mut this = Self {
             meta: Meta { language: language(Path::new(&rel)).1, ..Meta::default() },
             path: PathBuf::new(),
             crumbs,
             diff: true,
-            patch: Some(PatchSource { root: PathBuf::new(), remote: Some(target), rel, commit: None }),
-            commit: None,
+            patch: Some(PatchSource { root: PathBuf::new(), remote: Some(target), rel, commit }),
+            commit: short,
             body: Body::Loading,
             edit: None,
             markdown: None,
@@ -478,7 +480,10 @@ impl FileView {
                 .spawn(async move {
                     let PatchSource { root, remote, rel, commit } = source;
                     let patch = if let Some(target) = remote {
-                        let patch = target.worktree_patch(&rel).await.map_err(|e| Notice::new(IconName::TriangleAlert, "Remote Git diff failed", e))?;
+                        let patch = match commit {
+                            Some((hash, parent)) => target.commit_patch(&rel, &hash, parent.as_deref()).await,
+                            None => target.worktree_patch(&rel).await,
+                        }.map_err(|e| Notice::new(IconName::TriangleAlert, "Remote Git diff failed", e))?;
                         patch_fits(patch.len() as u64, asked)?;
                         patch
                     } else { match commit {

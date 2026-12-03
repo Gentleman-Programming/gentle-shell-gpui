@@ -177,9 +177,11 @@ pub struct ChangesView {
     _vim_keys: Subscription,
 }
 
+#[derive(Clone)]
 pub(crate) struct RemoteDiff {
     pub(crate) target: RemoteGitTarget,
     pub(crate) rel: String,
+    pub(crate) commit: Option<(String, Option<String>)>,
 }
 
 impl EventEmitter<RemoteDiff> for ChangesView {}
@@ -196,11 +198,7 @@ impl ChangesView {
         Self::new_target(RepositoryTarget::Local(root), window, cx)
     }
 
-    pub(crate) fn new_remote(target: RemoteGitTarget, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::new_target(RepositoryTarget::Remote(target), window, cx)
-    }
-
-    fn new_target(root: RepositoryTarget, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new_target(root: RepositoryTarget, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let summary = cx.new(|cx| InputState::new(window, cx).placeholder("Summary"));
         let description = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -265,6 +263,8 @@ impl ChangesView {
         });
         this
     }
+
+    pub(crate) fn offer_stashes(&mut self) { self.offers_stashes = true; }
 
     /// Pause polling while hidden; showing the tab re-reads status.
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
@@ -489,7 +489,7 @@ impl ChangesView {
         self.selected = Some((group, path.to_string()));
         match toplevel {
             RepositoryTarget::Local(top) => cx.emit(ChangesEvent::OpenDiff(top.join(path))),
-            RepositoryTarget::Remote(target) => cx.emit(RemoteDiff { target, rel: path.to_string() }),
+            RepositoryTarget::Remote(target) => cx.emit(RemoteDiff { target, rel: path.to_string(), commit: None }),
         }
         cx.notify();
     }

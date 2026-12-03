@@ -23,7 +23,7 @@ use gentle_core::git::ops::{CommitFile, PullMode};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 
-use crate::features::git::{self, Commit, Graph, History, Scope};
+use crate::features::git::{self, Commit, GitCommandTarget as _, Graph, History, RepositoryTarget, Scope};
 use crate::platform::ides;
 
 /// Commits read at first, and how many more "Earlier history" adds.
@@ -96,7 +96,7 @@ pub(crate) enum GitSection {
 pub(crate) struct ChooseGitFolder;
 
 pub struct HistoryView {
-    toplevel: PathBuf,
+    toplevel: RepositoryTarget,
     scope: Scope,
     mode: GraphMode,
     docked: bool,
@@ -159,6 +159,7 @@ pub struct HistoryView {
 impl EventEmitter<OpenFullHistory> for HistoryView {}
 impl EventEmitter<GitSection> for HistoryView {}
 impl EventEmitter<ChooseGitFolder> for HistoryView {}
+impl EventEmitter<crate::features::files::RemoteDiff> for HistoryView {}
 
 impl Focusable for HistoryView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -169,11 +170,11 @@ impl Focusable for HistoryView {
 impl HistoryView {
     /// `cwd` is any folder inside the repository.
     pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::with_mode(cwd, false, window, cx)
+        Self::with_mode(RepositoryTarget::Local(cwd), false, window, cx)
     }
 
     pub fn new_docked(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::with_mode(cwd, true, window, cx)
+        Self::with_mode(RepositoryTarget::Local(cwd), true, window, cx)
     }
 
     pub(crate) fn set_integrated_git(&mut self, integrated: bool, cx: &mut Context<Self>) {
@@ -183,7 +184,11 @@ impl HistoryView {
         }
     }
 
-    fn with_mode(cwd: PathBuf, docked: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new_target(cwd: RepositoryTarget, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_mode(cwd, true, window, cx)
+    }
+
+    fn with_mode(cwd: RepositoryTarget, docked: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter commits"));
         let subscriptions = vec![
             cx.subscribe(&filter, |this, input, event, cx| {
@@ -245,8 +250,8 @@ impl HistoryView {
             let (lfs, ides) = cx
                 .background_executor()
                 .spawn(async move {
-                    let lfs = git::toplevel(&cwd).is_some_and(|top| git::ops::lfs_available(&top));
-                    (lfs, ides::detect())
+                    let lfs = cwd.resolve().is_some_and(|top| git::ops::lfs_available(&top));
+                    (lfs, if cwd.is_remote() { Vec::new() } else { ides::detect() })
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -261,17 +266,26 @@ impl HistoryView {
 
     /// The tab and pane label: `Git · <repository>`.
     pub fn title(&self) -> SharedString {
-        match self.toplevel.file_name() {
-            Some(name) => format!("Git · {}", name.to_string_lossy()).into(),
-            None => "Git".into(),
+        let name = self.folder_name();
+        if name.is_empty() { "Git".into() } else { format!("Git · {name}").into() }
+    }
+
+    fn folder_name(&self) -> String {
+        match &self.toplevel {
+            RepositoryTarget::Local(path) => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            RepositoryTarget::Remote(target) => target.cwd().rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or("").to_owned(),
         }
+    }
+
+    fn is_remote(&self) -> bool {
+        self.toplevel.is_remote()
     }
 
     fn read(&self) -> Option<&History> {
         self.history.as_ref().and_then(|h| h.as_ref())
     }
 
-    fn reload(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
         let cwd = self.toplevel.clone();
         let scope = self.scope.clone();
         let limit = self.limit;
@@ -282,7 +296,7 @@ impl HistoryView {
             let history = cx
                 .background_executor()
                 .spawn(async move {
-                    let toplevel = git::toplevel(&cwd)?;
+                    let toplevel = cwd.resolve()?;
                     git::history_mode(&toplevel, &scope, limit, first_parent).map(|h| (toplevel, h))
                 })
                 .await;
@@ -303,7 +317,7 @@ impl HistoryView {
             let (times, offset) = cx
                 .background_executor()
                 .spawn(async move {
-                    let times = git::toplevel(&cwd).map(|top| git::activity(&top));
+                    let times = cwd.resolve().map(|top| git::activity(&top));
                     (times, crate::features::usage::local_offset_secs())
                 })
                 .await;
@@ -321,7 +335,7 @@ impl HistoryView {
 
     /// Read the user's GitHub contribution calendar.
     fn read_github(&mut self, cx: &mut Context<Self>) {
-        let cwd = self.toplevel.clone();
+        let Some(cwd) = self.toplevel.local_path().map(std::path::Path::to_path_buf) else { return; };
         let github = self.read().and_then(|h| h.github.clone());
         self.github_loading = true;
         self._github = cx.spawn(async move |this, cx| {
@@ -358,7 +372,7 @@ impl HistoryView {
     }
 
     fn set_activity_source(&mut self, source: Source, cx: &mut Context<Self>) {
-        if self.activity_source == source {
+        if (self.is_remote() && source == Source::GitHub) || self.activity_source == source {
             return;
         }
         self.activity_source = source;
@@ -369,7 +383,7 @@ impl HistoryView {
         cx.notify();
     }
 
-    fn apply(&mut self, read: Option<(PathBuf, History)>, cx: &mut Context<Self>) {
+    fn apply(&mut self, read: Option<(RepositoryTarget, History)>, cx: &mut Context<Self>) {
         self.now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as i64);

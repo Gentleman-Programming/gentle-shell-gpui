@@ -2,8 +2,6 @@
 //! for a name or a message, and the confirmations before what can't be
 //! undone.
 
-use std::path::Path;
-
 use gentle_core::git::ops::{InProgress, PullMode, ResetMode, explain_prompt, replace_subject};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::ButtonVariant;
@@ -11,7 +9,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 
 use super::{HistoryView, Outcome};
-use crate::features::git;
+use crate::features::git::{self, RepositoryTarget};
 use crate::shared::pane::{AskAgent, OpenCommitDiff, OpenTerminalAt};
 
 /// What the inline prompt asks for.
@@ -65,7 +63,7 @@ impl HistoryView {
         &mut self,
         doing: &'static str,
         done: impl Into<String>,
-        job: impl FnOnce(&Path) -> Result<(), String> + Send + 'static,
+        job: impl FnOnce(&RepositoryTarget) -> Result<(), String> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
         if self.busy.is_some() {
@@ -328,9 +326,10 @@ impl HistoryView {
     }
 
     pub(super) fn explain(&self, short: &str, subject: &str, window: &mut Window, cx: &mut App) {
+        let Some(path) = self.toplevel.local_path() else { return; };
         window.dispatch_action(
             Box::new(AskAgent {
-                cwd: self.toplevel.clone(),
+                cwd: path.to_path_buf(),
                 prompt: explain_prompt(short, subject),
             }),
             cx,
@@ -338,21 +337,27 @@ impl HistoryView {
     }
 
     pub(super) fn open_terminal(&self, window: &mut Window, cx: &mut App) {
+        let Some(path) = self.toplevel.local_path() else { return; };
         window.dispatch_action(
             Box::new(OpenTerminalAt {
-                cwd: self.toplevel.clone(),
+                cwd: path.to_path_buf(),
             }),
             cx,
         );
     }
 
-    pub(super) fn open_file_diff(&self, path: String, window: &mut Window, cx: &mut App) {
+    pub(super) fn open_file_diff(&self, path: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(commit) = self.selected_commit() else {
             return;
         };
+        if let RepositoryTarget::Remote(target) = &self.toplevel {
+            cx.emit(crate::features::files::RemoteDiff { target: target.clone(), rel: path, commit: Some((commit.hash.clone(), commit.parents.first().cloned())) });
+            return;
+        }
+        let Some(root) = self.toplevel.local_path() else { return; };
         window.dispatch_action(
             Box::new(OpenCommitDiff {
-                root: self.toplevel.clone(),
+                root: root.to_path_buf(),
                 path: path.into(),
                 commit: commit.hash.clone(),
                 parent: commit.parents.first().cloned(),

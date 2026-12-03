@@ -25,7 +25,7 @@ impl Workspace {
     }
 
     pub(super) fn open_remote_diff(&mut self, event: &crate::features::files::RemoteDiff, window: &mut Window, cx: &mut Context<Self>) {
-        let view = cx.new(|cx| crate::features::files::FileView::remote_diff(event.target.clone(), event.rel.clone(), window, cx));
+        let view = cx.new(|cx| crate::features::files::FileView::remote_diff(event.target.clone(), event.rel.clone(), event.commit.clone(), window, cx));
         let focus = view.read(cx).focus_handle(cx);
         let title = view.read(cx).title();
         let id = self.alloc_id();

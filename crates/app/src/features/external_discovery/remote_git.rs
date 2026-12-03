@@ -50,9 +50,23 @@ impl RemoteGitTarget {
         Ok(Self { cwd: path.to_owned(), ..self.clone() })
     }
 
+    pub(crate) async fn commit_patch(&self, rel: &str, hash: &str, parent: Option<&str>) -> Result<String, String> {
+        let valid_hash = |s: &str| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit());
+        if !valid_relative(rel) || !valid_hash(hash) || parent.is_some_and(|p| !valid_hash(p)) {
+            return Err("Invalid Git commit or repository-relative path".into());
+        }
+        let mut args = vec!["--literal-pathspecs", "diff-tree", "-r", "-p", "-M", "--no-color", "--no-ext-diff", "--no-commit-id"];
+        match parent {
+            Some(parent) => args.extend([parent, hash]),
+            None => args.extend(["--root", hash]),
+        }
+        args.extend(["--", rel]);
+        self.run(&args).await
+    }
+
     /// Read a working-tree diff without resolving a path on the desktop.
     pub async fn worktree_patch(&self, rel: &str) -> Result<String, String> {
-        if rel.contains('\0') || rel.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
+        if !valid_relative(rel) {
             return Err("Invalid repository-relative path".into());
         }
         let status = self.run(&["--literal-pathspecs", "--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--", rel]).await?;
@@ -86,6 +100,10 @@ impl RemoteGitTarget {
         tree.apply_numstat(&staged, &unstaged);
         Ok(tree)
     }
+}
+
+fn valid_relative(rel: &str) -> bool {
+    !rel.contains('\0') && !ssh_auto::windows_git_path(rel) && !rel.split('/').any(|p| p.is_empty() || p == "." || p == "..")
 }
 
 fn valid_path(path: &str) -> bool {

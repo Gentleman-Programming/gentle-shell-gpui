@@ -30,6 +30,7 @@ pub use refs::{
     StashAction, add_worktree, checkout_remote, folder_contents, refs_snapshot, remove_worktree,
     stash, unlock_worktree,
 };
+pub(crate) use refs::refs_snapshot_target;
 pub use snapshot::snapshot;
 
 /// Explicit command target shared by native Git operations and SSH.
