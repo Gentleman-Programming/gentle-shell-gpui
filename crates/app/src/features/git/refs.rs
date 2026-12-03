@@ -114,8 +114,9 @@ pub(crate) fn refs_snapshot_target(toplevel: &RepositoryTarget) -> Option<RefsSn
                 trees
             }).unwrap_or_default()
     } else { Vec::new() };
-    let submodules = toplevel.read_git(&["submodule", "status"])
-        .map(|raw| parse_submodules(&raw)).unwrap_or_default();
+    let submodules = if toplevel.local_path().is_none_or(|path| path.join(".gitmodules").exists()) {
+        toplevel.read_git(&["submodule", "status"]).map(|raw| parse_submodules(&raw)).unwrap_or_default()
+    } else { Vec::new() };
     Some(RefsSnapshot {
         head,
         branches,

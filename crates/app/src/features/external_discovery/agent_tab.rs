@@ -162,6 +162,7 @@ pub struct ExternalAgentView {
 pub(crate) struct OpenRemoteProject(pub LayoutTool);
 impl EventEmitter<OpenRemoteProject> for ExternalAgentView {}
 impl EventEmitter<RemoteDiff> for ExternalAgentView {}
+impl EventEmitter<crate::features::history::OpenTargetHistory> for ExternalAgentView {}
 impl EventEmitter<ChangesEvent> for ExternalAgentView {}
 
 /// The right workspace dock is a second view over the selected remote agent's
@@ -267,6 +268,7 @@ impl ExternalAgentView {
         let Some(target) = self.native_git_target(cx) else { return; };
         let view = cx.new(|cx| HistoryView::new_target(target, window, cx));
         cx.subscribe_in(&view, window, |_, _, event: &RemoteDiff, _, cx| cx.emit(event.clone())).detach();
+        cx.subscribe_in(&view, window, |_, _, event: &crate::features::history::OpenTargetHistory, _, cx| cx.emit(event.clone())).detach();
         self.native_history = Some(view);
     }
 

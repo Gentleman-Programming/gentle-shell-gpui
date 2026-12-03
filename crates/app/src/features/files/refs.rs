@@ -89,6 +89,7 @@ fn matching<T>(items: &[T], hit: impl Fn(&T) -> bool) -> Vec<usize> {
 
 pub struct RefsView {
     root: RepositoryTarget,
+    external: bool,
     /// `None` until the first read, `Some(None)` outside a git work tree.
     repo: Option<Option<Repo>>,
     filter: Entity<InputState>,
@@ -112,7 +113,9 @@ impl EventEmitter<RefsEvent> for RefsView {}
 
 impl RefsView {
     pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::new_target(RepositoryTarget::Local(root), window, cx)
+        let mut view = Self::new_target(RepositoryTarget::Local(root), window, cx);
+        view.external = false;
+        view
     }
 
     pub(crate) fn new_target(root: RepositoryTarget, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -125,6 +128,7 @@ impl RefsView {
         })];
         let mut this = Self {
             root,
+            external: true,
             repo: None,
             filter,
             collapsed: HashSet::new(),
@@ -183,9 +187,11 @@ impl RefsView {
     fn refs_job(&self) -> impl Future<Output = Option<Repo>> + Send + 'static + use<> {
         let root = self.root.clone();
         let known = self.snapshot().map(|repo| repo.toplevel.clone());
+        let external = self.external;
         async move {
             let toplevel = known.or_else(|| root.resolve())?;
-            let refs = read_refs(&toplevel)?;
+            let mut refs = read_refs(&toplevel)?;
+            if external { refs.worktrees.clear(); }
             Some(Repo { toplevel, refs })
         }
     }
@@ -226,7 +232,7 @@ impl RefsView {
             let query = typed.to_lowercase();
             let hit = |text: &str| query.is_empty() || text.to_lowercase().contains(&query);
             let refs = &repo.refs;
-            if !self.root.is_remote() && could_be_branch(typed) && !refs.branches.iter().any(|b| b.name == typed) {
+            if !self.external && could_be_branch(typed) && !refs.branches.iter().any(|b| b.name == typed) {
                 lines.push(Line::NewWorktree);
             }
             let sections = [
@@ -316,6 +322,7 @@ impl RefsView {
         job: impl FnOnce(&RepositoryTarget) -> Result<Option<PathBuf>, String> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
+        let external = self.external;
         let Some(toplevel) = self.snapshot().map(|repo| repo.toplevel.clone()) else {
             return;
         };
@@ -328,7 +335,7 @@ impl RefsView {
                 .background_executor()
                 .spawn(async move {
                     let result = job(&toplevel);
-                    let repo = read_refs(&toplevel).map(|refs| Repo { toplevel, refs });
+                    let repo = read_refs(&toplevel).map(|mut refs| { if external { refs.worktrees.clear(); } Repo { toplevel, refs } });
                     (result, repo)
                 })
                 .await;
@@ -971,7 +978,7 @@ impl RefsView {
         let name = branch.name.clone();
         let menu_name = branch.name.clone();
         let current = branch.current;
-        let remote = self.root.is_remote();
+        let remote = self.external;
         let weak = cx.entity().downgrade();
         row(
             SharedString::from(format!("refs-branch-{}", branch.name)),
