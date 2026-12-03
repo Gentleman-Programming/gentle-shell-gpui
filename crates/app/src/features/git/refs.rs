@@ -10,7 +10,7 @@ use gentle_core::git::refs::{
 };
 use gentle_core::git::status::parse_status_v2;
 
-use super::{git, run};
+use super::{GitCommandTarget, RepositoryTarget, git, run};
 use crate::features::backend;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,20 +20,23 @@ pub enum StashAction {
     Drop,
 }
 
-pub fn stash(toplevel: &Path, action: StashAction, name: &str) -> Result<(), String> {
+pub fn stash(toplevel: &(impl GitCommandTarget + ?Sized), action: StashAction, name: &str) -> Result<(), String> {
     let verb = match action {
         StashAction::Apply => "apply",
         StashAction::Pop => "pop",
         StashAction::Drop => "drop",
     };
-    run(toplevel, &["stash", verb, "-q", name]).map(drop)
+    if !name.starts_with("stash@{") || !name.ends_with('}') || !name[7..name.len()-1].bytes().all(|b| b.is_ascii_digit()) { return Err("Invalid stash reference".into()); }
+    toplevel.run_git(&["stash", verb, "-q", name]).map(drop)
 }
 
 /// Everything the Branches tab lists; `None` outside a repository.
 pub fn refs_snapshot(toplevel: &Path) -> Option<RefsSnapshot> {
-    let status = git(
-        toplevel,
-        &[
+    refs_snapshot_target(&RepositoryTarget::Local(toplevel.to_path_buf()))
+}
+
+pub(crate) fn refs_snapshot_target(toplevel: &RepositoryTarget) -> Option<RefsSnapshot> {
+    let status = toplevel.read_git(&[
             "--no-optional-locks",
             "status",
             "--porcelain=v2",
@@ -43,9 +46,7 @@ pub fn refs_snapshot(toplevel: &Path) -> Option<RefsSnapshot> {
         ],
     )?;
     let status = parse_status_v2(&status);
-    let refs = git(
-        toplevel,
-        &[
+    let refs = toplevel.read_git(&[
             "for-each-ref",
             "--sort=-committerdate",
             REF_FORMAT,
@@ -69,9 +70,7 @@ pub fn refs_snapshot(toplevel: &Path) -> Option<RefsSnapshot> {
         .upstream
         .as_ref()
         .and_then(|_| {
-            git(
-                toplevel,
-                &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
+            toplevel.read_git(&["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
             )
         })
         .and_then(|raw| parse_left_right(&raw))
@@ -80,7 +79,7 @@ pub fn refs_snapshot(toplevel: &Path) -> Option<RefsSnapshot> {
         .branch
         .oid
         .as_ref()
-        .and_then(|_| git(toplevel, &["rev-list", "--count", "HEAD"]))
+        .and_then(|_| toplevel.read_git(&["rev-list", "--count", "HEAD"]))
         .and_then(|raw| raw.trim().parse().ok())
         .unwrap_or(0);
     let head = HeadInfo {
@@ -96,32 +95,24 @@ pub fn refs_snapshot(toplevel: &Path) -> Option<RefsSnapshot> {
         commits,
         dirty: !status.entries.is_empty(),
     };
-    let stashes = git(toplevel, &["stash", "list", "--format=%gd%x00%gs"])
+    let stashes = toplevel.read_git(&["stash", "list", "--format=%gd%x00%gs"])
         .map(|raw| parse_stashes(&raw))
         .unwrap_or_default();
-    let worktrees = git(toplevel, &["worktree", "list", "--porcelain"])
-        .map(|raw| {
-            let all = parse_worktrees(&raw)
-                .into_iter()
-                .map(|mut tree| {
-                    tree.path = backend::host_path(toplevel, &tree.path.to_string_lossy());
+    // Remote worktree paths are never inspected or opened on the desktop.
+    let worktrees = if let Some(local) = toplevel.local_path() {
+        toplevel.read_git(&["worktree", "list", "--porcelain"])
+            .map(|raw| {
+                let all = parse_worktrees(&raw).into_iter().map(|mut tree| {
+                    tree.path = backend::host_path(local, &tree.path.to_string_lossy());
                     tree
-                })
-                .collect();
-            let mut trees = other_worktrees(all, toplevel, &common_dir(toplevel));
-            for tree in &mut trees {
-                tree.missing = !tree.path.exists();
-            }
-            trees
-        })
-        .unwrap_or_default();
-    let submodules = if toplevel.join(".gitmodules").exists() {
-        git(toplevel, &["submodule", "status"])
-            .map(|raw| parse_submodules(&raw))
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+                }).collect();
+                let mut trees = other_worktrees(all, local, &common_dir(local));
+                for tree in &mut trees { tree.missing = !tree.path.exists(); }
+                trees
+            }).unwrap_or_default()
+    } else { Vec::new() };
+    let submodules = toplevel.read_git(&["submodule", "status"])
+        .map(|raw| parse_submodules(&raw)).unwrap_or_default();
     Some(RefsSnapshot {
         head,
         branches,
@@ -134,8 +125,8 @@ pub fn refs_snapshot(toplevel: &Path) -> Option<RefsSnapshot> {
 }
 
 /// Check out a remote branch as a new local branch tracking it.
-pub fn checkout_remote(toplevel: &Path, remote_branch: &str) -> Result<(), String> {
-    run(toplevel, &["switch", "--track", remote_branch]).map(drop)
+pub fn checkout_remote(toplevel: &(impl GitCommandTarget + ?Sized), remote_branch: &str) -> Result<(), String> {
+    toplevel.run_git(&["switch", "--track", "--", remote_branch]).map(drop)
 }
 
 /// A linked worktree for `branch`, beside the main one

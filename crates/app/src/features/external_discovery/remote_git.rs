@@ -35,11 +35,16 @@ impl RemoteGitTarget {
         ssh_auto::git_output(&self.host, &self.cwd, args, self.password.as_ref()).await
     }
 
+    pub(crate) fn in_progress(&self) -> Option<gentle_core::git::ops::InProgress> {
+        let markers = smol::block_on(ssh_auto::git_markers(&self.host, &self.cwd, self.password.as_ref())).ok()?;
+        gentle_core::git::ops::InProgress::detect(|name| markers.iter().any(|marker| marker == name))
+    }
+
     /// Resolve the repository's top level on the same remote machine.
     pub async fn repository(&self) -> Result<Self, String> {
         let output = self.run(&["rev-parse", "--show-toplevel"]).await?;
         let path = output.trim_end_matches(['\r', '\n']);
-        if !valid_path(path) {
+        if !valid_path(path) || ssh_auto::windows_git_path(path) != ssh_auto::windows_git_path(&self.cwd) {
             return Err("Invalid remote Git repository root".into());
         }
         Ok(Self { cwd: path.to_owned(), ..self.clone() })
@@ -84,7 +89,7 @@ impl RemoteGitTarget {
 }
 
 fn valid_path(path: &str) -> bool {
-    path.starts_with('/') && !path.chars().any(char::is_control)
+    (path.starts_with('/') || ssh_auto::windows_git_path(path)) && !path.chars().any(char::is_control)
 }
 
 impl ExternalDiscovery {
@@ -93,7 +98,7 @@ impl ExternalDiscovery {
     /// remote paths fail closed. An existing target keeps its own identity.
     pub fn remote_git_target(&self, key: &WorkspaceKey) -> Result<RemoteGitTarget, String> {
         if !self.config.enabled || key.source == "local" || !valid_path(&key.cwd) {
-            return Err("Remote Git requires an enabled Unix SSH workspace".into());
+            return Err("Remote Git requires an enabled SSH workspace with an absolute path".into());
         }
         let snapshot = self.sources.get(&key.source).ok_or("Unknown external machine")?;
         if snapshot.state != State::Ready || !snapshot.sessions.iter().any(|row| row.cwd == key.cwd) {
@@ -125,7 +130,9 @@ mod tests {
         assert!(valid_path("/home/user/project"));
         assert!(valid_path("/home/user's project"));
         assert!(!valid_path("relative/project"));
-        assert!(!valid_path("C:\\project"));
+        assert!(valid_path("C:\\project"));
+        assert!(valid_path("D:/project"));
+        assert!(!valid_path("C:project"));
         assert!(!valid_path("/project\nother"));
     }
 

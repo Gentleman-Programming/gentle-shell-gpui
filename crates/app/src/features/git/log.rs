@@ -2,15 +2,12 @@
 //! are in all, the local branches to pick from, and the repository's state
 //! around HEAD: changes, upstream, remotes and a command stopped midway.
 
-use std::path::Path;
-
 use gentle_core::git::avatar::github_repo;
 use gentle_core::git::log::{Commit, LOG_ARGS, parse_log};
 use gentle_core::git::ops::InProgress;
 use gentle_core::git::refs::parse_left_right;
 
-use super::git;
-use crate::features::backend;
+use super::GitCommandTarget;
 
 /// Which commits the pane lists.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -63,22 +60,20 @@ impl History {
 
 /// The newest `limit` commits `scope` reaches. `None` outside a repository;
 /// a repository without commits reads as an empty history.
-pub fn history(toplevel: &Path, scope: &Scope, limit: usize) -> Option<History> {
+pub fn history(toplevel: &(impl GitCommandTarget + ?Sized), scope: &Scope, limit: usize) -> Option<History> {
     history_mode(toplevel, scope, limit, false)
 }
 
 pub fn history_mode(
-    toplevel: &Path,
+    toplevel: &(impl GitCommandTarget + ?Sized),
     scope: &Scope,
     limit: usize,
     first_parent: bool,
 ) -> Option<History> {
-    let current = git(toplevel, &["symbolic-ref", "--short", "-q", "HEAD"])
+    let current = toplevel.read_git(&["symbolic-ref", "--short", "-q", "HEAD"])
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let branches: Vec<String> = git(
-        toplevel,
-        &[
+    let branches: Vec<String> = toplevel.read_git(&[
             "for-each-ref",
             "--sort=-committerdate",
             "--format=%(refname:short)",
@@ -108,7 +103,7 @@ pub fn history_mode(
     args.push(limit.as_str());
     args.extend(&revs);
     args.push("--");
-    let commits = git(toplevel, &args)
+    let commits = toplevel.read_git(&args)
         .map(|raw| parse_log(&raw))
         .unwrap_or_default();
     let mut count = vec!["rev-list", "--count"];
@@ -117,13 +112,11 @@ pub fn history_mode(
     }
     count.extend(&revs);
     count.push("--");
-    let total = git(toplevel, &count)
+    let total = toplevel.read_git(&count)
         .and_then(|n| n.trim().parse().ok())
         .unwrap_or(commits.len());
     let dirty = !matches!(scope, Scope::Branch(_))
-        && git(
-            toplevel,
-            &[
+        && toplevel.read_git(&[
                 "--no-optional-locks",
                 "status",
                 "--porcelain",
@@ -131,9 +124,7 @@ pub fn history_mode(
             ],
         )
         .is_some_and(|s| !s.trim().is_empty());
-    let upstream = git(
-        toplevel,
-        &[
+    let upstream = toplevel.read_git(&[
             "rev-parse",
             "--abbrev-ref",
             "--symbolic-full-name",
@@ -143,22 +134,20 @@ pub fn history_mode(
     .map(|s| s.trim().to_string())
     .filter(|s| !s.is_empty())
     .map(|name| {
-        let (ahead, behind) = git(
-            toplevel,
-            &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
+        let (ahead, behind) = toplevel.read_git(&["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
         )
         .and_then(|raw| parse_left_right(&raw))
         .unwrap_or((0, 0));
         (name, ahead, behind)
     });
-    let remotes: Vec<String> = git(toplevel, &["remote"])
+    let remotes: Vec<String> = toplevel.read_git(&["remote"])
         .map(|raw| raw.lines().map(str::to_string).collect())
         .unwrap_or_default();
     let github = remotes
         .iter()
         .find(|r| *r == "origin")
         .or(remotes.first())
-        .and_then(|remote| git(toplevel, &["remote", "get-url", remote]))
+        .and_then(|remote| toplevel.read_git(&["remote", "get-url", remote]))
         .and_then(|url| github_repo(&url));
     Some(History {
         commits,
@@ -180,7 +169,7 @@ pub fn history_mode(
 /// ref) or it no longer starts at `tip` (a new or amended commit, a deleted
 /// branch): the page would not continue that read.
 pub fn earlier(
-    toplevel: &Path,
+    toplevel: &(impl GitCommandTarget + ?Sized),
     scope: &Scope,
     tip: &str,
     skip: usize,
@@ -192,9 +181,7 @@ pub fn earlier(
         Scope::Branch(name) => name.as_str(),
         Scope::All => return None,
     };
-    let now = git(
-        toplevel,
-        &["rev-parse", "--verify", "-q", &format!("{rev}^{{commit}}")],
+    let now = toplevel.read_git(&["rev-parse", "--verify", "-q", &format!("{rev}^{{commit}}")],
     )?;
     if now.trim() != tip {
         return None;
@@ -206,18 +193,17 @@ pub fn earlier(
         args.push("--first-parent");
     }
     args.extend([skip.as_str(), limit.as_str(), tip, "--"]);
-    git(toplevel, &args).map(|raw| parse_log(&raw))
+    toplevel.read_git(&args).map(|raw| parse_log(&raw))
 }
 
 /// The command git stopped in, from what its directory holds.
-pub fn in_progress(toplevel: &Path) -> Option<InProgress> {
-    let dir = git(toplevel, &["rev-parse", "--absolute-git-dir"])?;
-    let dir = backend::host_path(toplevel, dir.trim());
-    InProgress::detect(|name| dir.join(name).exists())
+pub fn in_progress(toplevel: &(impl GitCommandTarget + ?Sized)) -> Option<InProgress> {
+    toplevel.in_progress()
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::path::PathBuf;
 
     use gentle_core::git::log::{append_page, layout};

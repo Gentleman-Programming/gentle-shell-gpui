@@ -17,7 +17,7 @@ use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::features::git::{self, RefEntry, RefsSnapshot, StashAction, Worktree};
+use crate::features::git::{self, GitCommandTarget as _, RefEntry, RefsSnapshot, RepositoryTarget, StashAction, Worktree};
 use crate::features::workspace::Workspace;
 use crate::shared::ui;
 
@@ -59,7 +59,7 @@ impl Section {
 
 #[derive(Clone, PartialEq)]
 struct Repo {
-    toplevel: PathBuf,
+    toplevel: RepositoryTarget,
     refs: RefsSnapshot,
 }
 
@@ -88,7 +88,7 @@ fn matching<T>(items: &[T], hit: impl Fn(&T) -> bool) -> Vec<usize> {
 }
 
 pub struct RefsView {
-    root: PathBuf,
+    root: RepositoryTarget,
     /// `None` until the first read, `Some(None)` outside a git work tree.
     repo: Option<Option<Repo>>,
     filter: Entity<InputState>,
@@ -112,6 +112,10 @@ impl EventEmitter<RefsEvent> for RefsView {}
 
 impl RefsView {
     pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_target(RepositoryTarget::Local(root), window, cx)
+    }
+
+    pub(crate) fn new_target(root: RepositoryTarget, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter refs"));
         let subscriptions = vec![cx.subscribe(&filter, |this, _, event: &InputEvent, cx| {
             if let InputEvent::Change = event {
@@ -167,7 +171,7 @@ impl RefsView {
         self.repo.as_ref()?.as_ref()
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
         let job = self.refs_job();
         cx.spawn(async move |this, cx| {
             let repo = cx.background_executor().spawn(job).await;
@@ -180,8 +184,8 @@ impl RefsView {
         let root = self.root.clone();
         let known = self.snapshot().map(|repo| repo.toplevel.clone());
         async move {
-            let toplevel = known.or_else(|| git::toplevel(&root))?;
-            let refs = git::refs_snapshot(&toplevel)?;
+            let toplevel = known.or_else(|| root.resolve())?;
+            let refs = read_refs(&toplevel)?;
             Some(Repo { toplevel, refs })
         }
     }
@@ -222,7 +226,7 @@ impl RefsView {
             let query = typed.to_lowercase();
             let hit = |text: &str| query.is_empty() || text.to_lowercase().contains(&query);
             let refs = &repo.refs;
-            if could_be_branch(typed) && !refs.branches.iter().any(|b| b.name == typed) {
+            if !self.root.is_remote() && could_be_branch(typed) && !refs.branches.iter().any(|b| b.name == typed) {
                 lines.push(Line::NewWorktree);
             }
             let sections = [
@@ -299,7 +303,7 @@ impl RefsView {
     /// Run a git operation in the background, then re-read the refs.
     fn git_op(
         &mut self,
-        job: impl FnOnce(&Path) -> Result<(), String> + Send + 'static,
+        job: impl FnOnce(&RepositoryTarget) -> Result<(), String> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
         self.git_op_then_open(move |top| job(top).map(|()| None), cx);
@@ -309,12 +313,13 @@ impl RefsView {
     /// worktree) to open an agent tab in once it succeeds.
     fn git_op_then_open(
         &mut self,
-        job: impl FnOnce(&Path) -> Result<Option<PathBuf>, String> + Send + 'static,
+        job: impl FnOnce(&RepositoryTarget) -> Result<Option<PathBuf>, String> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
         let Some(toplevel) = self.snapshot().map(|repo| repo.toplevel.clone()) else {
             return;
         };
+        if self.busy { return; }
         self.busy = true;
         self.error = None;
         cx.notify();
@@ -323,7 +328,7 @@ impl RefsView {
                 .background_executor()
                 .spawn(async move {
                     let result = job(&toplevel);
-                    let repo = git::refs_snapshot(&toplevel).map(|refs| Repo { toplevel, refs });
+                    let repo = read_refs(&toplevel).map(|refs| Repo { toplevel, refs });
                     (result, repo)
                 })
                 .await;
@@ -358,7 +363,7 @@ impl RefsView {
                 .update(cx, |state, cx| state.set_value("", window, cx));
         }
         self.git_op_then_open(
-            move |top| git::add_worktree(top, &branch, new).map(Some),
+            move |top| git::add_worktree(top.local_path().ok_or("Worktrees require a local repository")?, &branch, new).map(Some),
             cx,
         );
     }
@@ -452,7 +457,7 @@ impl RefsView {
                                 let (this, path) = (this.clone(), path.clone());
                                 move |_: &mut Window, cx: &mut App| {
                                     let _ = this.update(cx, |this, cx| {
-                                        this.git_op(move |top| git::remove_worktree(top, &path), cx)
+                                        this.git_op(move |top| git::remove_worktree(top.local_path().ok_or("Worktrees require a local repository")?, &path), cx)
                                     });
                                 }
                             };
@@ -488,7 +493,10 @@ impl RefsView {
         }
         if !repo.refs.head.dirty {
             self.git_op(
-                move |top| crate::features::palette::switch_branch(top, &branch),
+                move |top| match top.local_path() {
+                                Some(path) => crate::features::palette::switch_branch(path, &branch),
+                                None => git::ops::switch(top, &branch),
+                            },
                 cx,
             );
             return;
@@ -509,7 +517,10 @@ impl RefsView {
                     let branch = branch.clone();
                     let _ = this.update(cx, |this, cx| {
                         this.git_op(
-                            move |top| crate::features::palette::switch_branch(top, &branch),
+                            move |top| match top.local_path() {
+                                Some(path) => crate::features::palette::switch_branch(path, &branch),
+                                None => git::ops::switch(top, &branch),
+                            },
                             cx,
                         )
                     });
@@ -800,7 +811,7 @@ impl RefsView {
                 let (weak, path) = (weak.clone(), tree.path.clone());
                 move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                     let path = path.clone();
-                    let _ = weak.update(cx, |this, cx| this.git_op(move |top| op(top, &path), cx));
+                    let _ = weak.update(cx, |this, cx| this.git_op(move |top| op(top.local_path().ok_or("Worktrees require a local repository")?, &path), cx));
                 }
             };
             let remove = {
@@ -897,7 +908,7 @@ impl RefsView {
     fn render_body(&self, cx: &mut Context<Self>) -> AnyElement {
         match &self.repo {
             None => return note("Reading refs…").into_any_element(),
-            Some(None) => return note("Not a git repository").into_any_element(),
+            Some(None) => return note(if self.root.is_remote() { "Remote Git unavailable or not a repository" } else { "Not a git repository" }).into_any_element(),
             Some(Some(_)) => {}
         }
         // Unfiltered, Stashes always has a header: only a filter empties the list.
@@ -960,6 +971,7 @@ impl RefsView {
         let name = branch.name.clone();
         let menu_name = branch.name.clone();
         let current = branch.current;
+        let remote = self.root.is_remote();
         let weak = cx.entity().downgrade();
         row(
             SharedString::from(format!("refs-branch-{}", branch.name)),
@@ -1000,7 +1012,7 @@ impl RefsView {
             .item(
                 PopupMenuItem::new("New worktree")
                     .icon(Icon::new(IconName::FolderPlus))
-                    .disabled(current)
+                    .disabled(current || remote)
                     .on_click(worktree),
             )
         })
@@ -1067,7 +1079,7 @@ impl RefsView {
     fn render_footer(&self, cx: &mut Context<Self>) -> Option<Div> {
         let repo = self.snapshot()?;
         let head = &repo.refs.head;
-        let toplevel = repo.toplevel.clone();
+        let toplevel = repo.toplevel.local_path().map(Path::to_path_buf);
         let title = match (&head.branch, &head.sha) {
             (Some(branch), _) => branch.clone(),
             (None, Some(sha)) => format!("Detached at {sha}"),
@@ -1116,9 +1128,10 @@ impl RefsView {
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::GitGraph))
+                                .disabled(toplevel.is_none())
                                 .tooltip("Open in the Git pane")
                                 .on_click(cx.listener(move |_, _, _, cx| {
-                                    cx.emit(RefsEvent::OpenHistory(toplevel.clone()))
+                                    if let Some(path) = &toplevel { cx.emit(RefsEvent::OpenHistory(path.clone())); }
                                 })),
                         ),
                 )
@@ -1131,6 +1144,13 @@ impl RefsView {
                         .child(format!("{upstream} \u{b7} {commits}")),
                 ),
         )
+    }
+}
+
+fn read_refs(top: &RepositoryTarget) -> Option<RefsSnapshot> {
+    match top.local_path() {
+        Some(path) => git::refs_snapshot(path),
+        None => git::refs_snapshot_target(top),
     }
 }
 

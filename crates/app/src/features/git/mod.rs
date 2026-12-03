@@ -44,6 +44,10 @@ pub trait GitCommandTarget {
     fn is_remote(&self) -> bool {
         false
     }
+
+    fn in_progress(&self) -> Option<gentle_core::git::ops::InProgress> {
+        gentle_core::git::ops::InProgress::detect(|name| self.read_git(&["rev-parse", "--verify", "-q", name]).is_some())
+    }
 }
 
 impl GitCommandTarget for Path {
@@ -54,6 +58,12 @@ impl GitCommandTarget for Path {
     fn run_git(&self, args: &[&str]) -> Result<String, String> {
         run(self, args)
     }
+
+    fn in_progress(&self) -> Option<gentle_core::git::ops::InProgress> {
+        let dir = self.read_git(&["rev-parse", "--absolute-git-dir"])?;
+        let dir = crate::features::backend::host_path(self, dir.trim());
+        gentle_core::git::ops::InProgress::detect(|name| dir.join(name).exists())
+    }
 }
 
 impl GitCommandTarget for PathBuf {
@@ -63,6 +73,10 @@ impl GitCommandTarget for PathBuf {
 
     fn run_git(&self, args: &[&str]) -> Result<String, String> {
         self.as_path().run_git(args)
+    }
+
+    fn in_progress(&self) -> Option<gentle_core::git::ops::InProgress> {
+        self.as_path().in_progress()
     }
 }
 
@@ -122,6 +136,13 @@ impl GitCommandTarget for RepositoryTarget {
     fn is_remote(&self) -> bool {
         matches!(self, Self::Remote(_))
     }
+
+    fn in_progress(&self) -> Option<gentle_core::git::ops::InProgress> {
+        match self {
+            Self::Local(path) => path.in_progress(),
+            Self::Remote(target) => target.in_progress(),
+        }
+    }
 }
 
 fn git(cwd: &Path, args: &[&str]) -> Option<String> {
@@ -145,13 +166,13 @@ pub fn toplevel(cwd: &Path) -> Option<PathBuf> {
 
 /// The last year's commit times (Unix seconds) on every ref, merges aside,
 /// for the Git pane's activity strip.
-pub fn activity(toplevel: &Path) -> Vec<i64> {
+pub fn activity(toplevel: &(impl GitCommandTarget + ?Sized)) -> Vec<i64> {
     use gentle_core::git::activity::{LOG_ARGS, WEEKS, parse_times};
     // A week of slack: the grid starts on a Sunday up to a week before.
     let since = format!("--since={} days ago", WEEKS * 7 + 7);
     let mut args = LOG_ARGS.to_vec();
     args.push(&since);
-    git(toplevel, &args)
+    toplevel.read_git(&args)
         .map(|raw| parse_times(&raw))
         .unwrap_or_default()
 }

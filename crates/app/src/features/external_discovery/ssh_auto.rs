@@ -298,6 +298,50 @@ pub(super) async fn command(
     ssh(host, &invocation(&locator, operation, id)?, password)
 }
 
+/// Classify paths on the remote host independently of the desktop OS.
+pub(super) fn windows_git_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
+}
+
+/// Quote a Windows argv element for ProcessStartInfo.Arguments. Quotes
+/// and backslashes are encoded for the child CRT, not the command shell.
+fn windows_arg(value: &str) -> String {
+    let mut out = String::from("\"");
+    let mut slashes = 0;
+    for ch in value.chars() {
+        if ch == '\\' { slashes += 1; continue; }
+        if ch == '"' {
+            out.extend(std::iter::repeat_n('\\', slashes * 2 + 1));
+        } else {
+            out.extend(std::iter::repeat_n('\\', slashes));
+        }
+        slashes = 0;
+        out.push(ch);
+    }
+    out.extend(std::iter::repeat_n('\\', slashes * 2));
+    out.push('"');
+    out
+}
+
+fn git_remote_command(cwd: &str, args: &[&str]) -> Result<String, String> {
+    if windows_git_path(cwd) {
+        if cwd.chars().any(char::is_control) || args.is_empty() || args.iter().any(|arg| arg.contains('\0')) {
+            return Err("Invalid remote Git path or arguments".into());
+        }
+        let arguments = ["--no-pager", "-C", cwd].into_iter().chain(args.iter().copied())
+            .map(windows_arg).collect::<Vec<_>>().join(" ");
+        return Ok(powershell(&format!(
+            "$ErrorActionPreference='Stop'; $env:GIT_TERMINAL_PROMPT='0'; \
+             $i=New-Object System.Diagnostics.ProcessStartInfo; \
+             $i.FileName='git.exe'; $i.Arguments={}; $i.UseShellExecute=$false; \
+             $p=[System.Diagnostics.Process]::Start($i); $p.WaitForExit(); exit $p.ExitCode",
+            ps_quote(&arguments)
+        )));
+    }
+    Ok(format!("sh -c {}", quote(&git_script(cwd, args)?)))
+}
+
 /// Git paths belong to the SSH host, not to the desktop's filesystem.
 fn git_script(cwd: &str, args: &[&str]) -> Result<String, String> {
     if !cwd.starts_with('/') || cwd.chars().any(char::is_control) {
@@ -327,8 +371,8 @@ pub(super) async fn git_output(
     password: Option<&Arc<Secret>>,
 ) -> Result<String, String> {
     const GIT_LIMIT: u64 = 16 * 1024 * 1024;
-    let script = git_script(cwd, args)?;
-    let mut command = ssh(host, &format!("sh -c {}", quote(&script)), password)?;
+    let script = git_remote_command(cwd, args)?;
+    let mut command = ssh(host, &script, password)?;
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -369,9 +413,37 @@ pub(super) async fn git_output(
     ).await
 }
 
+/// Probe Git's own marker paths on the remote filesystem, including
+/// linked worktrees. No remote path is ever used as a desktop path.
+pub(super) async fn git_markers(host: &str, cwd: &str, password: Option<&Arc<Secret>>) -> Result<Vec<String>, String> {
+    let names = ["rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"];
+    let script = if windows_git_path(cwd) {
+        powershell(&format!("$ErrorActionPreference='Stop'; foreach ($n in @({})) {{ $p = & git.exe -C {} rev-parse --path-format=absolute --git-path $n; if ($LASTEXITCODE -ne 0) {{ exit 1 }}; if (Test-Path -LiteralPath $p) {{ [Console]::WriteLine($n) }} }}", names.iter().map(|n| ps_quote(n)).collect::<Vec<_>>().join(","), ps_quote(cwd)))
+    } else {
+        let script = format!("set -e; for n in {}; do p=$(git -C {} rev-parse --path-format=absolute --git-path \"$n\"); if [ -e \"$p\" ]; then printf '%s\\n' \"$n\"; fi; done", names.join(" "), quote(cwd));
+        format!("sh -c {}", quote(&script))
+    };
+    let (code, bytes) = probe(host, &script, password).await?;
+    if code != Some(0) { return Err("Cannot read remote Git operation state".into()); }
+    let raw = String::from_utf8(bytes).map_err(|_| "Invalid Git marker response")?;
+    Ok(raw.lines().filter(|line| names.contains(line)).map(str::to_owned).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_git_arguments_preserve_shell_metacharacters_and_trailing_slashes() {
+        assert!(windows_git_path("C:\\repo"));
+        assert!(windows_git_path("D:/repo"));
+        assert!(!windows_git_path("D:repo"));
+        assert_eq!(windows_arg("a b"), "\"a b\"");
+        assert_eq!(windows_arg("a\"b"), "\"a\\\"b\"");
+        assert_eq!(windows_arg("a\\"), "\"a\\\\\"");
+        assert!(git_remote_command("C:\\repo", &["commit", "-m", "a'\"; & b"]).unwrap().starts_with("powershell.exe "));
+        assert!(git_remote_command("C:\\repo", &["a\0b"]).is_err());
+    }
 
     #[test]
     fn git_arguments_are_quoted_and_never_use_a_desktop_path() {
