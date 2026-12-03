@@ -2076,11 +2076,11 @@ mod tests {
 
 #[cfg(test)]
 mod remote_form_tests {
-    use super::*;
+    use super::{advanced, FormDraft, FormPick};
     fn question(multi: bool) -> advanced::FormQuestion {
         advanced::FormQuestion { title:"Question".into(), options:vec!["A".into(),"B".into()], descriptions:vec![], multi, custom:true }
     }
-    #[test]
+    #[::core::prelude::v1::test]
     fn multi_toggles_are_sorted_and_preserve_custom() {
         let q=question(true);
         let mut pick=FormPick { options:vec![],text:Some("extra".into()) };
@@ -2091,7 +2091,7 @@ mod remote_form_tests {
         assert!(pick.valid(&q));
         assert_eq!(pick.text.as_deref(),Some("extra"));
     }
-    #[test]
+    #[::core::prelude::v1::test]
     fn single_select_replaces_text_and_requires_an_answer() {
         let q=question(false);
         let mut pick=FormPick::default();
@@ -2102,7 +2102,7 @@ mod remote_form_tests {
         assert!(pick.text.is_none());
         assert_eq!(serde_json::to_value(pick).unwrap(),serde_json::json!({"options":[1]}));
     }
-    #[test]
+    #[::core::prelude::v1::test]
     fn drafts_are_isolated_by_dialog_and_question() {
         let mut draft=FormDraft::new("one".into(),2);
         draft.answers[0].toggle(&question(false),0);
