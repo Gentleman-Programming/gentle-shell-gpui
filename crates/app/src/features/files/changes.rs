@@ -295,7 +295,7 @@ impl ChangesView {
             .map(|repo| repo.toplevel.clone())
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
         let job = self.status_job();
         cx.spawn(async move |this, cx| {
             let repo = cx.background_executor().spawn(job).await;

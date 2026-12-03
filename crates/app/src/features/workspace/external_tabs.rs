@@ -79,37 +79,60 @@ impl Workspace {
             return false;
         }
         let Some(descriptor) = catalog.describe_agent(&request) else { return false; };
-        // Cap the native panes too: a disappeared runtime can lose its stream
-        // entry but its disconnected tab still occupies one viewer slot.
-        if self.panes.values().filter(|pane| pane.item.kind == PaneKind::ExternalAgent).count() >= 4 {
-            window.push_notification(Notification::warning("Close an external agent tab before opening another (maximum four)."), cx);
-            return false;
-        }
         if self.overlay.is_some() { self.close_overlay(window, cx); }
 
-        let view = self.place_external_agent(descriptor, window, cx);
-        view.update(cx, |view, cx| view.connect(cx));
+        self.place_external_agent(descriptor, window, cx);
         cx.notify();
         true
     }
 
-    /// Place the view without starting any transport. This also lets the
-    /// headless workspace tests exercise the real native tab lifecycle.
+    /// Open from Machines, using the same shared tab model as discovery.
     fn place_external_agent(
         &mut self, descriptor: ExternalAgentDescriptor, window: &mut Window, cx: &mut Context<Self>,
-    ) -> Entity<ExternalAgentView> {
+    ) {
+        let (space, tab) = self.add_external_agent(descriptor, window, cx);
+        if space == self.current {
+            self.activate(tab, window, cx);
+        } else {
+            self.spaces[space].active = tab;
+            self.switch_workspace(space, window, cx);
+        }
+    }
+
+    /// Catalog-only entry: never activates, connects or starts a backend.
+    fn add_external_agent(
+        &mut self, descriptor: ExternalAgentDescriptor, window: &mut Window, cx: &mut Context<Self>,
+    ) -> (usize, usize) {
         let request = descriptor.request.clone();
-        let first_workspace = self.spaces.is_empty();
         let index = self.spaces.iter().position(|space| space.external.as_ref() == Some(&request.workspace))
             .unwrap_or_else(|| {
                 let folder = request.workspace.cwd.rsplit(['/', '\\']).find(|part| !part.is_empty())
                     .unwrap_or(&request.workspace.cwd);
-                let name = format!("External · {} · {folder}", request.workspace.source);
+                let name = format!("{folder} · {} · External", descriptor.machine);
                 let index = self.push_space(Some(name), PathBuf::new());
                 self.spaces[index].external = Some(request.workspace.clone());
                 index
             });
         let view = cx.new(|cx| ExternalAgentView::new(descriptor, window, cx));
+        view.update(cx, |view, cx| view.init_project_dock(cx));
+        let project_subscription = cx.subscribe_in(&view, window, |this, agent, event: &crate::features::external_discovery::OpenRemoteProject, _, cx| {
+            if this.active_external_agent().as_ref() == Some(agent) {
+                this.reveal_external_project(event.0, cx);
+            }
+        });
+        let remote_diff_subscription = cx.subscribe_in(&view, window, |this, agent, event: &crate::features::files::RemoteDiff, window, cx| {
+            if this.active_external_agent().as_ref() == Some(agent) {
+                this.open_remote_diff(event, window, cx);
+            }
+        });
+        let local_changes_subscription = cx.subscribe_in(&view, window, |this, agent, event: &crate::features::files::ChangesEvent, window, cx| {
+            if this.active_external_agent().as_ref() != Some(agent) || this.project_tools_root().is_none() { return; }
+            match event {
+                crate::features::files::ChangesEvent::OpenDiff(path) => this.open_diff(path.clone(), window, cx),
+                crate::features::files::ChangesEvent::OpenFile(path) => this.open_file(path.clone(), window, cx),
+                _ => {}
+            }
+        });
         let focus = view.read(cx).focus_handle();
         let title = view.read(cx).title();
         let pane_id = self.alloc_id();
@@ -119,8 +142,8 @@ impl Workspace {
                 view: view.clone().into(),
                 focus,
                 title: Rc::new({
-                    let title = title.clone();
-                    move |_| title.clone()
+                    let view = view.clone();
+                    move |cx| view.read(cx).navigation_title(cx)
                 }),
                 unsaved: None,
             },
@@ -132,36 +155,89 @@ impl Workspace {
             title,
             running: false,
             needs_you: false,
-            _subscriptions: Vec::new(),
+            _subscriptions: vec![project_subscription, remote_diff_subscription, local_changes_subscription],
         });
         // Build directly in the destination group. Unlike a native agent
         // pane it has no local backend to start on activation.
         let tab_id = self.alloc_id();
         let space = &mut self.spaces[index];
-        space.sidebar_expanded = true;
+        // Preserve a user's collapsed workspace across subsequent discovery.
         space.tabs.push(Tab {
             id: tab_id,
             pinned: false,
             state: TabState::Built { tree: PaneTree::Leaf(pane_id), focused: pane_id },
         });
-        let tab_index = space.tabs.len() - 1;
-        if index == self.current {
-            self.activate(tab_index, window, cx);
-            if first_workspace {
-                if let Some(root) = self.project_tools_root() {
-                    cx.emit(WorkspaceEvent::RootChanged(root));
-                } else {
-                    cx.emit(WorkspaceEvent::FilesVisibilityChanged(false));
-                    if self.sidebar_visible {
-                        let _ = self.ensure_remote_changes(window, cx);
-                    }
+        (index, space.tabs.len() - 1)
+    }
+
+    /// Reconcile the shared navigation model, without opening chats or
+    /// switching the active workspace. Previously selected viewers keep
+    /// their offline history; catalog-only entries follow discovery.
+    pub(super) fn sync_external_navigation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(catalog) = cx.try_global::<ExternalDiscovery>() else { return; };
+        self.reconcile_external_agents(catalog.navigation_agents(), window, cx);
+    }
+
+    fn reconcile_external_agents(
+        &mut self, agents: Vec<ExternalAgentDescriptor>, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        use std::collections::BTreeSet;
+        let identity = |request: &ExternalAgentRequest| (request.workspace.source.clone(), request.instance.clone());
+        let discovered: BTreeSet<_> = agents.iter().map(|agent| identity(&agent.request)).collect();
+        let mut existing = BTreeSet::new();
+        let mut obsolete = BTreeSet::new();
+        for (id, pane) in &self.panes {
+            let Ok(view) = pane.item.view.clone().downcast::<ExternalAgentView>() else { continue; };
+            let view = view.read(cx);
+            let key = identity(view.request());
+            if !discovered.contains(&key) && !view.was_selected() && Some(*id) != self.focused_pane() {
+                obsolete.insert(*id);
+            } else {
+                existing.insert(key);
+            }
+        }
+        let mut changed = false;
+        // Remove only catalog-only panes that disappeared. An active viewer
+        // must retain its transcript and must never be switched by a poll.
+        for space in &mut self.spaces {
+            for index in (0..space.tabs.len()).rev() {
+                if space.tabs[index].focused().is_some_and(|id| obsolete.contains(&id)) {
+                    space.tabs.remove(index);
+                    tab_panel::after_removal(space, index);
+                    changed = true;
                 }
             }
-        } else {
-            self.spaces[index].active = tab_index;
-            self.switch_workspace(index, window, cx);
         }
-        view
+        for id in obsolete {
+            // These panes never acquired a reader. Do not emit a discovery
+            // notification while reconciling the catalog itself.
+            self.panes.remove(&id);
+        }
+        for agent in agents {
+            if existing.insert(identity(&agent.request)) {
+                self.add_external_agent(agent, window, cx);
+                changed = true;
+            }
+        }
+        // Use the ordinary workspace-index bookkeeping for empty inactive
+        // external groups; leave the current selection and open popups alone.
+        if self.overlay.is_none() && self.open_menu.is_none() && self.badge_picker.is_none()
+            && self.workspace_rename.is_none()
+        {
+            for index in (0..self.spaces.len()).rev() {
+                if index != self.current && self.spaces[index].external.is_some()
+                    && self.spaces[index].tabs.is_empty()
+                {
+                    self.delete_workspace(index, window, cx);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.prune_tab_selection(cx);
+            self.refresh_titles(cx);
+            cx.notify();
+        }
     }
 
     /// All tab/pane/workspace close paths use this method. A viewer releases
@@ -191,6 +267,64 @@ mod tests {
             title: "test model".into(),
             machine: source.into(),
         }
+    }
+
+    #[gpui::test]
+    fn discovery_populates_both_tab_layouts_without_activating_or_connecting(cx: &mut TestAppContext) {
+        let local = Space::new("Desktop".into(), std::env::temp_dir());
+        with_workspace(cx, vec![local], 0, |ws, window, cx| {
+            cx.set_global(ExternalDiscovery::default());
+            let agents = || (0..6).map(|i| descriptor("remote-a", "/project", &format!("agent-{i}")))
+                .chain([descriptor("remote-b", "/project", "agent-0")]).collect::<Vec<_>>();
+            ws.reconcile_external_agents(agents(), window, cx);
+            assert_eq!(ws.current, 0);
+            assert_eq!(ws.spaces.len(), 3);
+            assert_eq!(ws.spaces[1].tabs.len(), 6);
+            assert_eq!(ws.spaces[2].tabs.len(), 1);
+            assert!(ws.panes.values().all(|pane| {
+                !pane.item.view.clone().downcast::<super::ExternalAgentView>().unwrap().read(cx).was_selected()
+            }));
+            let ids: Vec<_> = ws.spaces[1].tabs.iter().map(|tab| tab.id).collect();
+            ws.reconcile_external_agents(agents(), window, cx);
+            assert_eq!(ids, ws.spaces[1].tabs.iter().map(|tab| tab.id).collect::<Vec<_>>());
+            ws.switch_workspace(1, window, cx);
+            assert_eq!(ws.agent_tabs(), vec![true; 6]);
+            let active = ws.focused_pane().unwrap();
+            ws.set_tab_layout(super::TabLayout::Vertical, cx);
+            assert_eq!(ws.focused_pane(), Some(active));
+            ws.set_tab_layout(super::TabLayout::Horizontal, cx);
+            assert_eq!(ws.focused_pane(), Some(active));
+            assert!(ws.sessions().is_empty());
+            assert_eq!(ws.snapshot(cx).workspaces.len(), 1);
+            // A selected runtime remains offline; unselected stale entries
+            // disappear, including the now-empty second remote workspace.
+            ws.reconcile_external_agents(Vec::new(), window, cx);
+            assert_eq!(ws.focused_pane(), Some(active));
+            assert_eq!(ws.spaces.len(), 2);
+            assert_eq!(ws.space().unwrap().tabs.len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn closing_external_chat_leaves_running_agent_discoverable(cx: &mut TestAppContext) {
+        let local = Space::new("Desktop".into(), std::env::temp_dir());
+        with_workspace(cx, vec![local], 0, |ws, window, cx| {
+            cx.set_global(ExternalDiscovery::default());
+            let agent = descriptor("remote", "/project", "one");
+            let request = agent.request.clone();
+            ws.reconcile_external_agents(vec![agent.clone()], window, cx);
+            assert!(ws.open_external_agent(request.clone(), window, cx));
+            let pane = ws.focused_pane().unwrap();
+            ws.close_tab_now(0, window, cx);
+            assert!(!ws.panes.contains_key(&pane));
+            assert_eq!(ws.current, 0);
+            ws.reconcile_external_agents(vec![agent], window, cx);
+            assert_eq!(ws.current, 0);
+            let rediscovered = ws.external_pane(&request, cx).unwrap();
+            let view = ws.panes[&rediscovered].item.view.clone().downcast::<super::ExternalAgentView>().unwrap();
+            assert!(!view.read(cx).was_selected());
+            assert!(ws.sessions().is_empty());
+        });
     }
 
     #[gpui::test]

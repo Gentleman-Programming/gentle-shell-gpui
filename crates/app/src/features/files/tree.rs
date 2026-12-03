@@ -1766,7 +1766,7 @@ impl Render for FileTreeView {
 }
 
 /// The frame every tree row shares: height, indent, hover and selection.
-fn row_shell(id: SharedString, depth: usize, highlighted: bool) -> Stateful<Div> {
+pub(crate) fn row_shell(id: SharedString, depth: usize, highlighted: bool) -> Stateful<Div> {
     h_flex()
         .id(id)
         .h(rems(ROW_HEIGHT / 16.))

@@ -70,7 +70,8 @@ impl Workspace {
         let query = self.tab_search.read(cx).value().trim().to_lowercase();
         let mut tabs = self.sidebar_tabs(index);
         if !query.is_empty() {
-            let workspace_matches = self.spaces[index].name.to_lowercase().contains(&query);
+            let workspace_matches = self.spaces[index].name.to_lowercase().contains(&query)
+                || self.workspace_machine_label(self.workspace_machine_source(index), cx).to_lowercase().contains(&query);
             tabs.retain(|tab| {
                 workspace_matches
                     || tab.title.to_lowercase().contains(&query)

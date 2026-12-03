@@ -8,10 +8,36 @@ pub(super) const ACTIVITY_BAR_WIDTH: f32 = 42.;
 struct ShortcutDrag(LayoutTool);
 
 impl Workspace {
-    pub(super) fn active_right_tool(&self, cx: &App) -> LayoutTool {
-        if self.external_space().is_some() && self.project_tools_root().is_none() {
-            return LayoutTool::Git;
+    pub(super) fn active_external_agent(&self) -> Option<Entity<crate::features::external_discovery::ExternalAgentView>> {
+        self.external_space()?;
+        let agent_at = |id| self.panes.get(&id)
+            .and_then(|pane| pane.item.view.clone().downcast::<crate::features::external_discovery::ExternalAgentView>().ok());
+        self.focused_pane().and_then(&agent_at)
+            .or_else(|| self.tab()?.leaves().into_iter().find_map(agent_at))
+    }
+
+    /// Only the selected and visible external Git panel polls its repository.
+    pub(super) fn sync_external_changes_visibility(&self, cx: &mut Context<Self>) {
+        let active = self.active_external_agent().filter(|_| self.sidebar_visible);
+        for pane in self.panes.values() {
+            let Ok(agent) = pane.item.view.clone().downcast::<crate::features::external_discovery::ExternalAgentView>() else { continue; };
+            let visible = active.as_ref() == Some(&agent);
+            if agent.read(cx).native_changes_visibility_needs_update(visible) {
+                agent.update(cx, |agent, cx| agent.set_native_changes_visibility(visible, cx));
+            }
         }
+    }
+
+    pub(super) fn reveal_external_project(&mut self, _tool: LayoutTool, cx: &mut Context<Self>) {
+        if self.external_space().is_none() { return; }
+        self.files_sidebar_motion.requested_at = Some(std::time::Instant::now());
+        if !self.sidebar_visible { self.toggle_sidebar(cx); }
+        cx.emit(WorkspaceEvent::FilesVisibilityChanged(false));
+        cx.notify();
+    }
+
+    pub(super) fn active_right_tool(&self, cx: &App) -> LayoutTool {
+        if let Some(agent) = self.active_external_agent() { return agent.read(cx).project_section(); }
         if self.sidebar_history_active {
             LayoutTool::History
         } else if self.sidebar_memory_active {
@@ -31,15 +57,24 @@ impl Workspace {
         }
     }
 
-    pub(super) fn right_sidebar_view(&self) -> Option<AnyView> {
-        if let Some(key) = self.external_space()
-            && self.project_tools_root().is_none()
-        {
-            return self.sidebar_remote_changes.as_ref()
-                .filter(|(owner, _)| owner == key)
-                .map(|(_, view)| view.clone().into());
+    /// Geometry only needs to know whether a panel exists, without reading
+    /// its entity. External agent panes initialize their dock when created.
+    pub(super) fn has_right_sidebar(&self) -> bool {
+        if self.external_space().is_some() {
+            self.active_external_agent().is_some()
+        } else if self.sidebar_history_active {
+            self.sidebar_history.is_some()
+        } else if self.sidebar_memory_active {
+            self.sidebar_memory.is_some()
+        } else if self.sidebar_agents_active {
+            self.sidebar_agents.is_some()
+        } else {
+            self.sidebar.is_some()
         }
-        self.project_tools_root()?;
+    }
+
+    pub(super) fn right_sidebar_view(&self, cx: &App) -> Option<AnyView> {
+        if self.external_space().is_some() { return self.active_external_agent().and_then(|agent| agent.read(cx).project_dock()); }
         if self.sidebar_history_active {
             self.sidebar_history
                 .as_ref()
@@ -55,33 +90,6 @@ impl Workspace {
         } else {
             self.sidebar.clone().map(Into::into)
         }
-    }
-
-    /// Mount the same ChangesView used by the native Git sidebar.
-    pub(super) fn ensure_remote_changes(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<(), String> {
-        let key = self.external_space().cloned().ok_or("No external workspace")?;
-        if self.sidebar_remote_changes.as_ref().is_some_and(|(owner, _)| owner == &key) {
-            return Ok(());
-        }
-        let target = cx.try_global::<crate::features::external_discovery::ExternalDiscovery>()
-            .ok_or("External discovery unavailable")?
-            .remote_git_target(&key)?;
-        let view = cx.new(|cx| crate::features::files::ChangesView::new_remote(target, window, cx));
-        let visible = self.sidebar_visible;
-        view.update(cx, |view, cx| view.set_visible(visible, cx));
-        let owner = key.clone();
-        cx.subscribe_in(&view, window, move |this, _, event: &crate::features::files::RemoteDiff, window, cx| {
-            if this.external_space() == Some(&owner) {
-                this.open_remote_diff(event, window, cx);
-            }
-        }).detach();
-        self.sidebar_remote_changes = Some((key, view));
-        cx.notify();
-        Ok(())
     }
 
     pub(super) fn ensure_sidebar_memory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -222,7 +230,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.project_tools_root().is_none() { return; }
+        if self.external_space().is_some() { self.select_right_tool(LayoutTool::History, window, cx); return; }
         self.ensure_sidebar_history(cwd, window, cx);
         self.files_sidebar_motion.requested_at = Some(std::time::Instant::now());
         self.sidebar_history_active = true;
@@ -288,32 +296,19 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.external_space().is_some() && self.project_tools_root().is_none() && tool == LayoutTool::Git {
-            if self.sidebar_visible && self.sidebar_remote_changes.is_some() {
-                self.toggle_sidebar(cx);
+        if self.external_space().is_some() {
+            if !matches!(tool, LayoutTool::Files | LayoutTool::Git | LayoutTool::History) {
+                window.push_notification(Notification::info("This tool is not available in the external workspace."), cx);
                 return;
             }
-            if let Err(error) = self.ensure_remote_changes(window, cx) {
-                window.push_notification(Notification::warning(error), cx);
-                return;
+            if let Some(agent) = self.active_external_agent() {
+                if self.sidebar_visible && agent.read(cx).project_section() == tool {
+                    self.request_sidebar(cx);
+                } else {
+                    agent.update(cx, |agent, cx| agent.select_project_tool(tool, window, cx));
+                    self.reveal_external_project(tool, cx);
+                }
             }
-            self.sidebar_history_active = false;
-            self.sidebar_memory_active = false;
-            self.sidebar_agents_active = false;
-            self.layout_profiles.current_mut().dock = LayoutTool::Git;
-            if !self.sidebar_visible {
-                self.toggle_sidebar(cx);
-            } else {
-                cx.notify();
-            }
-            self.schedule_save(cx);
-            return;
-        }
-        if self.external_space().is_some()
-            && (self.project_tools_root().is_none()
-                || !matches!(tool, LayoutTool::Files | LayoutTool::Git | LayoutTool::History))
-        {
-            window.push_notification(Notification::info("This project tool is not available for the selected external machine."), cx);
             return;
         }
         // History is a section of Git in Expanded, including when the dock
@@ -331,7 +326,7 @@ impl Workspace {
         }
         self.files_sidebar_motion.requested_at = Some(std::time::Instant::now());
         if tool == LayoutTool::History {
-            let Some(cwd) = self.project_tools_root() else { return; };
+            let cwd = self.root();
             self.show_sidebar_history(cwd, window, cx);
             return;
         }

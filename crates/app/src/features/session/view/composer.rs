@@ -29,13 +29,113 @@ use crate::shared::ui;
 use gentle_core::input_style::InputStyle;
 use gentle_core::transcript::format_tokens;
 
-impl SessionView {
-    /// While the agent works a light runs round the composer's action
-    /// button (stop, or send while you steer), just outside it, on the live
-    /// overlay. Round buttons get a round lap (the orbit's corner radius
-    /// clamps to a circle); Bar's framed Stop follows its corners; Prompt's
-    /// words get none.
-    fn action_ring(&self, style: InputStyle) -> Option<Div> {
+/// Shared native Card composer frame. Controls are supplied by the owner,
+/// so the view never assumes a local RPC process or available capabilities.
+pub(crate) fn shared_composer_card(
+    shell: Div,
+    attachments: Option<Div>,
+    text: Div,
+    controls: Div,
+    narrow: bool,
+) -> Div {
+    v_flex().w_full().min_w_0().gap_1p5().child(
+        div().relative().w_full().min_w_0().child(shell).child(
+            v_flex().map(|d| if narrow { d.px_3() } else { d.px_4() })
+                .relative().w_full().min_w_0().overflow_hidden().gap_2().pt_4().pb_2p5()
+                .children(attachments).child(text).child(controls),
+        ),
+    )
+}
+
+pub(crate) fn shared_composer_shell(focused: bool, out: Pixels) -> Div {
+    div().absolute().top(out).bottom(out).left(out).right(out)
+        .rounded_2xl().border_1()
+        .border_color(if focused { ui::petal().opacity(0.45) } else { ui::border() })
+        .bg(ui::surface()).shadow_lg()
+}
+
+pub(crate) fn shared_send_button(id: impl Into<ElementId>, blocked: bool, tip: &'static str) -> Button {
+    Button::new(id).small().primary().rounded(px(999.))
+        .icon(Icon::new(IconName::ArrowUp)).tooltip(tip).disabled(blocked)
+}
+
+pub(crate) fn shared_stop_button(id: impl Into<ElementId>, blocked: bool) -> Button {
+    Button::new(id).small().danger().rounded(px(999.))
+        .child(div().size(rems(9. / 16.)).rounded_sm().bg(ui::well()))
+        .tooltip(format!("Stop ({})", ui::shortcut("."))).disabled(blocked)
+}
+
+/// Other native composer variants share their structural layout too.
+/// The owner provides its own available actions, never local-only controls.
+pub(crate) fn shared_composer_bar(attachments: Option<Div>, text: Div, controls: Div) -> Div {
+    v_flex().w_full().min_w_0().gap_2().children(attachments)
+        .child(div().px_1().min_h(rems(28. / 16.)).child(text))
+        .child(controls)
+}
+
+pub(crate) fn shared_composer_prompt(attachments: Option<Div>, text: Div, focused: bool) -> Div {
+    h_flex().w_full().min_w_0().items_start().pl_3().pr_1()
+        .py(rems(2. / 16.)).relative().rounded_md().border_1()
+        .border_color(if focused { ui::petal().opacity(0.45) } else { ui::border_strong() })
+        .bg(ui::well()).font_family(ui::mono())
+        .child(div().flex_none().pt(TEXT_PAD).text_size(rems(14. / 16.))
+            .line_height(relative(TEXT_LINE)).text_color(ui::accent()).child("❯"))
+        .child(v_flex().flex_1().min_w_0().gap_2().children(attachments).child(text))
+}
+
+/// Edge-to-edge Prompt status line. Missing capabilities do not leave
+/// empty segments or imply local attachment/model actions.
+pub(crate) fn shared_prompt_strip(
+    controls: Div, attach: Option<AnyElement>, ring: Option<Stateful<Div>>,
+    usage: Option<Div>, action: Div,
+) -> Div {
+    let segment = |d: Div| d.h_full().flex().items_center().flex_none()
+        .px_2p5().border_r_1().border_color(ui::border());
+    h_flex().w_full().min_w_0().h(rems(26. / 16.)).flex_none()
+        .border_t_1().border_color(ui::border()).bg(ui::well()).rounded_b_xl()
+        .font_family(ui::mono()).text_size(ui::code_rems(12.)).text_color(ui::faint())
+        .overflow_hidden()
+        .child(segment(div()).rounded_bl_xl().bg(ui::accent().opacity(0.16))
+            .text_color(ui::accent()).child("❀"))
+        .child(segment(div()).min_w_0().flex_shrink(1.).child(controls))
+        .when_some(attach, |d, attach| d.child(segment(div()).px_1().child(attach)))
+        .child(div().flex_1().min_w_0())
+        .children(ring)
+        .children(usage.map(|usage| segment(div()).px_1().border_r_0().border_l_1().child(usage)))
+        .child(segment(div()).border_r_0().border_l_1().child(action))
+}
+
+pub(crate) fn shared_composer_pill(
+    attachments: Option<Div>, text: Div, leading: Option<Div>,
+    action: Div, controls: Div, focused: bool,
+) -> Div {
+    v_flex().w_full().min_w_0().gap_1p5()
+        .child(h_flex().w_full().min_w_0().items_end().gap_1().px_1p5()
+            .relative().rounded(rems(22. / 16.)).border_1()
+            .border_color(if focused { ui::petal().opacity(0.45) } else { ui::border() })
+            .bg(ui::surface())
+            .children(leading)
+            .child(v_flex().flex_1().min_w_0().gap_2()
+                .children(attachments.map(|a| div().pt_2().child(a))).child(text))
+            .child(on_text_line(action)))
+        .child(controls)
+}
+
+pub(crate) fn shared_composer_soft(
+    attachments: Option<Div>, text: Div, controls: Div, focused: bool,
+) -> Div {
+    v_flex().w_full().min_w_0().gap_1p5()
+        .child(v_flex().w_full().min_w_0().px_2().pt_1p5().pb_2().gap_1()
+            .relative().rounded(rems(20. / 16.)).border_1()
+            .border_color(if focused { ui::petal().opacity(0.45) } else { ui::border() })
+            .bg(ui::surface())
+            .children(attachments.map(|a| div().px_2p5().pt_2().child(a)))
+            .child(div().min_h(rems(56. / 16.)).child(text))
+            .child(controls))
+}
+
+/// The same live-layer orbit, without any backend-specific state.
+pub(crate) fn shared_action_ring(slots: &crate::shared::overlay::LiveSlots, style: InputStyle, busy: bool) -> Option<Div> {
         /// How far outside the button the light runs.
         const GAP: f32 = 3.;
         let radius = match style {
@@ -43,8 +143,8 @@ impl SessionView {
             InputStyle::Bar => rems((6. + GAP) / 16.),
             _ => rems(99.),
         };
-        self.busy().then(|| {
-            self.live_slots
+        busy.then(|| {
+            slots
                 .slot("action-ring", move || {
                     ui::orbit(ui::petal(), radius).into_any_element()
                 })
@@ -54,6 +154,152 @@ impl SessionView {
                 .right(px(-GAP))
                 .bottom(px(-GAP))
         })
+}
+
+/// One composer layout for both transports. Owners supply capability-aware
+/// controls; this function is the only place that decides their positions.
+pub(crate) struct ComposerLayout {
+    pub style: InputStyle,
+    pub shell: Div,
+    pub attachments: Option<Div>,
+    pub text: Div,
+    pub attach: Button,
+    pub controls: Div,
+    pub ring: Option<Stateful<Div>>,
+    pub usage: Option<Div>,
+    pub action: Div,
+    pub narrow: bool,
+    pub focused: bool,
+}
+
+pub(crate) fn shared_composer_layout(parts: ComposerLayout) -> (Div, Option<AnyElement>) {
+    let ComposerLayout { style, shell, attachments, text, attach, controls, ring, usage, action, narrow, focused } = parts;
+    let spacer = || div().flex_1().min_w_0();
+    let row = || h_flex().w_full().min_w_0().gap_1p5().items_center();
+        let mut strip = None;
+        let composer = match style {
+            // A floating card, its controls inside.
+            InputStyle::Card => shared_composer_card(
+                shell,
+                attachments,
+                text,
+                row()
+                    .child(attach)
+                    .child(controls)
+                    .child(spacer())
+                    .children(ring)
+                    .children(usage)
+                    .child(action),
+                narrow,
+            ),
+            // Spine: the pane's dock draws the strip and its hairline (see
+            // `Render for SessionView`); here the plain text, then one row:
+            // flat model and effort chips, a divider, attach, and a
+            // keycap send or a Stop · esc button at the end.
+            InputStyle::Bar => shared_composer_bar(attachments, text,
+                row().gap_1()
+                    .child(controls)
+                    .child(div().flex_none().w(px(1.)).h(rems(14. / 16.)).mx_1().bg(ui::border()))
+                    .child(attach).child(spacer()).children(ring).children(usage).child(action),
+            ),
+            // Console: a framed `❯` line in the code font; the model,
+            // spend and keys move to a status strip along the pane's
+            // bottom edge, as a terminal's status line.
+            InputStyle::Prompt => {
+                strip = Some(shared_prompt_strip(controls, Some(attach.into_any_element()), ring, usage, action).into_any_element());
+                shared_composer_prompt(attachments, text, focused)
+            }
+            // One rounded pill: attach, text and send on a line; the
+            // model and spend in a quiet row below.
+            InputStyle::Pill => shared_composer_pill(
+                attachments, text, Some(on_text_line(attach)), action,
+                row().px_2().child(controls).child(spacer()).children(ring).children(usage),
+                focused,
+            ),
+            // Soft (after Devin's): a rounded box, the text on top and a
+            // row of quiet round controls under it, the spend, the model
+            // and a filled send at its end.
+            InputStyle::Soft => shared_composer_soft(attachments, text,
+                row().px_0p5().child(attach).child(spacer()).children(ring).children(usage).child(controls).child(action),
+                focused,
+            ),
+        };
+
+    (composer, strip)
+}
+
+pub(crate) fn shared_composer_dock(style: InputStyle, narrow: bool, content: impl IntoElement) -> Div {
+    h_flex().w_full().justify_center()
+        .map(|d| if narrow { d.px_3() } else { d.px_6() })
+        .when(style == InputStyle::Bar, |d| d.pt_3().border_t_1()
+            .border_color(ui::border()).bg(ui::surface().opacity(0.35)).rounded_b_xl())
+        .pb_2()
+        .child(v_flex().flex_1().min_w_0().max_w(rems(720. / 16.)).gap_1p5().child(content))
+}
+
+/// A disabled control uses the same component as an enabled control, but
+/// never installs a click handler or exposes a native popover.
+pub(crate) fn shared_attach_button(style: InputStyle, enabled: bool) -> Button {
+    Button::new("attach").debug_selector(|| "composer-attach".into()).ghost().xsmall()
+        .text_color(if enabled { ui::muted() } else { ui::faint() })
+        .icon(Icon::new(if style == InputStyle::Soft { IconName::Plus } else { IconName::Paperclip }))
+        .tooltip(if enabled { "Attach files or images (or paste / drop them)" } else { "Attachments unavailable for this agent" })
+        .disabled(!enabled)
+}
+
+/// The bridge does not yet report effort, usage, plan or context metrics.
+/// Keep the native control slots, but never invent a value or open a picker.
+pub(crate) fn external_model_button(model: String, narrow: bool, enabled: bool) -> Button {
+    super::model_picker::shared_model_button(model, ui::info(), narrow, enabled)
+}
+pub(crate) fn external_effort_button(effort: &str, tiny: bool, enabled: bool) -> Button {
+    super::effort::shared_effort_button(effort, tiny, enabled)
+}
+
+/// Build remote statistics with the same native chip/popover primitive.
+pub(crate) fn external_stat_chip(
+    id: &'static str, icon: IconName, title: &'static str,
+    label: String, rows: Vec<(String, String)>,
+) -> AnyElement {
+    chip_popover(ChipPopoverOptions::new(id, icon, ui::muted(), label).title(title).mono(), move || {
+        rows.iter().map(|(label, value)| h_flex().gap_2().text_size(rems(12. / 16.))
+            .child(div().flex_1().text_color(ui::muted()).child(label.clone()))
+            .child(div().font_family(ui::mono()).text_color(ui::fg()).child(value.clone()))
+            .into_any_element()).collect()
+    }).into_any_element()
+}
+
+pub(crate) fn external_composer_controls(
+    model: AnyElement, effort: AnyElement, narrow: bool, context: Option<f32>,
+    plan: Option<AnyElement>, statistics: Option<AnyElement>,
+) -> (Div, Option<Stateful<Div>>, Option<Div>) {
+    let disabled_chip = |id, icon, label, tip| Button::new(id)
+        .ghost().xsmall().text_color(ui::faint()).icon(Icon::new(icon))
+        .label(label).tooltip(tip).disabled(true);
+    let controls = h_flex().debug_selector(|| "external-disabled-controls".into()).min_w_0().flex_shrink(1.).gap_1p5().items_center()
+        .child(div().min_w_0().flex_shrink(1.).overflow_hidden()
+            .child(model))
+        .child(effort)
+        .child(div().flex_shrink_0().child(plan.unwrap_or_else(|| disabled_chip("plan-limits", IconName::Gauge, "—", "Plan limits not reported by the remote host").into_any_element())));
+    let ring = Some(div().id("context-ring").relative().flex_shrink_0()
+        .child(Button::new("context-ring-trigger").ghost().xsmall().size(rems(25. / 16.)).p_0()
+            .rounded_full().text_color(ui::faint())
+            .child(super::activity::context_ring(context.unwrap_or(f32::NAN),
+                if context.is_some() { ui::muted() } else { ui::faint() }, false))
+            .tooltip(context.map_or_else(|| "Context usage unavailable".into(), |p| format!("Context usage: {p:.0}% · see remote actions for compaction"))).disabled(true)));
+    let usage = (!narrow).then(|| div().flex_shrink_0()
+        .child(statistics.unwrap_or_else(|| disabled_chip("last-usage-chip", IconName::ChartPie, "—", "Usage and cost unavailable for external agents").into_any_element())));
+    (controls, ring, usage)
+}
+
+impl SessionView {
+    /// While the agent works a light runs round the composer's action
+    /// button (stop, or send while you steer), just outside it, on the live
+    /// overlay. Round buttons get a round lap (the orbit's corner radius
+    /// clamps to a circle); Bar's framed Stop follows its corners; Prompt's
+    /// words get none.
+    fn action_ring(&self, style: InputStyle) -> Option<Div> {
+        shared_action_ring(&self.live_slots, style, self.busy())
     }
 
     /// Prefer the session feed's window, falling back to the current model.
@@ -534,21 +780,7 @@ impl SessionView {
             .map(|at| (at.elapsed().as_secs_f32() / PULSE.as_secs_f32()).min(1.))
             .unwrap_or(1.);
         let out = px(-REACH * (std::f32::consts::PI * ease_in_out(t)).sin());
-        div()
-            .absolute()
-            .top(out)
-            .bottom(out)
-            .left(out)
-            .right(out)
-            .rounded_2xl()
-            .border_1()
-            .border_color(if self.composer_focused {
-                ui::petal().opacity(0.45)
-            } else {
-                ui::border()
-            })
-            .bg(ui::surface())
-            .shadow_lg()
+        shared_composer_shell(self.composer_focused, out)
     }
 
     /// The composer in the chosen input style, and for Prompt the status
@@ -575,21 +807,10 @@ impl SessionView {
             InputStyle::Bar => self.bar_action(stop_now, empty || !ready, send_tip, cx),
             InputStyle::Prompt => self.console_action(stop_now, empty || !ready, send_tip, cx),
             InputStyle::Soft => self.soft_action(stop_now, empty || !ready, send_tip, cx),
-            _ if stop_now => Button::new("stop")
-                .small()
-                .danger()
-                .rounded(px(999.))
-                .child(div().size(rems(9. / 16.)).rounded_sm().bg(ui::well()))
-                .tooltip(format!("Stop ({})", ui::shortcut(".")))
+            _ if stop_now => shared_stop_button("stop", false)
                 .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
                 .into_any_element(),
-            _ => Button::new("send")
-                .small()
-                .primary()
-                .rounded(px(999.))
-                .icon(Icon::new(IconName::ArrowUp))
-                .tooltip(send_tip)
-                .disabled(empty || !ready)
+            _ => shared_send_button("send", empty || !ready, send_tip)
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
                 .into_any_element(),
         };
@@ -602,18 +823,7 @@ impl SessionView {
         // When the legacy limit chips are on the activity line, the plan
         // chip has nothing to add: one number, never the same percent twice.
         let legacy_chips_shown = !collapse && !self.extension.rate_limits.is_empty();
-        let attach = Button::new("attach")
-            .ghost()
-            .xsmall()
-            .text_color(ui::muted())
-            // Soft opens with a +, as its round controls do.
-            .icon(Icon::new(if style == InputStyle::Soft {
-                IconName::Plus
-            } else {
-                IconName::Paperclip
-            }))
-            .tooltip("Attach files or images (or paste / drop them)")
-            .disabled(!ready)
+        let attach = shared_attach_button(style, ready)
             .on_click(cx.listener(|this, _, window, cx| this.pick_attachments(window, cx)));
         // The model, effort and plan chips every style keeps together.
         let controls = h_flex()
@@ -679,227 +889,13 @@ impl SessionView {
             .flex_shrink_0()
             .child(action_button)
             .children(self.action_ring(style));
-        let spacer = || div().flex_1().min_w_0();
-        let row = || h_flex().w_full().min_w_0().gap_1p5().items_center();
-        // The line or frame a focused composer lights up.
-        let edge = |rest: Hsla| {
-            if self.composer_focused {
-                ui::petal().opacity(0.45)
-            } else {
-                rest
-            }
-        };
         let attachments = self.render_attachments(cx);
         let text = self.render_text_field(ready, cx);
-        let pad = |d: Div| if narrow { d.px_3() } else { d.px_4() };
 
-        let mut strip = None;
-        let composer = match style {
-            // A floating card, its controls inside.
-            InputStyle::Card => v_flex().w_full().min_w_0().gap_1p5().child(
-                div()
-                    .relative()
-                    .w_full()
-                    .min_w_0()
-                    .child(self.composer_shell())
-                    .child(
-                        pad(v_flex())
-                            .relative()
-                            .w_full()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .gap_2()
-                            .pt_4()
-                            .pb_2p5()
-                            .children(attachments)
-                            .child(text)
-                            .child(
-                                row()
-                                    .child(attach)
-                                    .child(controls)
-                                    .child(spacer())
-                                    .children(ring)
-                                    .children(usage)
-                                    .child(action),
-                            ),
-                    ),
-            ),
-            // Spine: the pane's dock draws the strip and its hairline (see
-            // `Render for SessionView`); here the plain text, then one row:
-            // flat model and effort chips, a divider, attach, and a
-            // keycap send or a Stop · esc button at the end.
-            InputStyle::Bar => v_flex()
-                .w_full()
-                .min_w_0()
-                .gap_2()
-                .children(attachments)
-                .child(div().px_1().min_h(rems(28. / 16.)).child(text))
-                .child(
-                    row()
-                        .gap_1()
-                        .child(controls)
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(px(1.))
-                                .h(rems(14. / 16.))
-                                .mx_1()
-                                .bg(ui::border()),
-                        )
-                        .child(attach)
-                        .child(spacer())
-                        .children(ring)
-                        .children(usage)
-                        .child(action),
-                ),
-            // Console: a framed `❯` line in the code font; the model,
-            // spend and keys move to a status strip along the pane's
-            // bottom edge, as a terminal's status line.
-            InputStyle::Prompt => {
-                let segment = |d: Div| {
-                    d.h_full()
-                        .flex()
-                        .items_center()
-                        .flex_none()
-                        .px_2p5()
-                        .border_r_1()
-                        .border_color(ui::border())
-                };
-                strip = Some(
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .h(rems(26. / 16.))
-                        .flex_none()
-                        .border_t_1()
-                        .border_color(ui::border())
-                        .bg(ui::well())
-                        // Its bottom corners follow the pane's.
-                        .rounded_b_xl()
-                        .font_family(ui::mono())
-                        .text_size(ui::code_rems(12.))
-                        .text_color(ui::faint())
-                        .overflow_hidden()
-                        .child(
-                            segment(div())
-                                .rounded_bl_xl()
-                                .bg(ui::accent().opacity(0.16))
-                                .text_color(ui::accent())
-                                .child("❀"),
-                        )
-                        .child(segment(div()).min_w_0().flex_shrink(1.).child(controls))
-                        .child(segment(div()).px_1().child(attach))
-                        .child(spacer())
-                        .children(ring)
-                        .children(usage.map(|usage| {
-                            segment(div()).px_1().border_r_0().border_l_1().child(usage)
-                        }))
-                        .child(segment(div()).border_r_0().border_l_1().child(action))
-                        .into_any_element(),
-                );
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .items_start()
-                    .pl_3()
-                    .pr_1()
-                    .py(rems(2. / 16.))
-                    .relative()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(edge(ui::border_strong()))
-                    .bg(ui::well())
-                    .font_family(ui::mono())
-                    // On the text's first line: the text area's own top
-                    // padding, then a line as tall as its lines.
-                    .child(
-                        div()
-                            .flex_none()
-                            .pt(TEXT_PAD)
-                            .text_size(rems(14. / 16.))
-                            .line_height(relative(TEXT_LINE))
-                            .text_color(ui::accent())
-                            .child("❯"),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_2()
-                            .children(attachments)
-                            .child(text),
-                    )
-            }
-            // One rounded pill: attach, text and send on a line; the
-            // model and spend in a quiet row below.
-            InputStyle::Pill => v_flex()
-                .w_full()
-                .min_w_0()
-                .gap_1p5()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .items_end()
-                        .gap_1()
-                        .px_1p5()
-                        .relative()
-                        .rounded(rems(22. / 16.))
-                        .border_1()
-                        .border_color(edge(ui::border()))
-                        .bg(ui::surface())
-                        // Attach and send sit centered on the last line of
-                        // text: each in a box as tall as one line with the
-                        // text area's padding.
-                        .child(on_text_line(attach))
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_2()
-                                .children(attachments.map(|a| div().pt_2().child(a)))
-                                .child(text),
-                        )
-                        .child(on_text_line(action)),
-                )
-                .child(
-                    row()
-                        .px_2()
-                        .child(controls)
-                        .child(spacer())
-                        .children(ring)
-                        .children(usage),
-                ),
-            // Soft (after Devin's): a rounded box, the text on top and a
-            // row of quiet round controls under it, the spend, the model
-            // and a filled send at its end.
-            InputStyle::Soft => v_flex().w_full().min_w_0().gap_1p5().child(
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .px_2()
-                    .pt_1p5()
-                    .pb_2()
-                    .gap_1()
-                    .relative()
-                    .rounded(rems(20. / 16.))
-                    .border_1()
-                    .border_color(edge(ui::border()))
-                    .bg(ui::surface())
-                    .children(attachments.map(|a| div().px_2p5().pt_2().child(a)))
-                    .child(div().min_h(rems(56. / 16.)).child(text))
-                    .child(
-                        row()
-                            .px_0p5()
-                            .child(attach)
-                            .child(spacer())
-                            .children(ring)
-                            .children(usage)
-                            .child(controls)
-                            .child(action),
-                    ),
-            ),
-        };
+        let (composer, strip) = shared_composer_layout(ComposerLayout {
+            style, shell: self.composer_shell(), attachments, text, attach,
+            controls, ring, usage, action, narrow, focused: self.composer_focused,
+        });
 
         let main = v_flex()
             .w_full()
@@ -918,155 +914,77 @@ impl SessionView {
 
     /// Spine's keys: Stop as a framed button that names its key, send as a
     /// small ↵ keycap.
-    fn bar_action(
-        &self,
-        stop: bool,
-        blocked: bool,
-        send_tip: &'static str,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        if stop {
-            return h_flex()
-                .id("stop")
-                .h(rems(28. / 16.))
-                .px_2p5()
-                .gap_1p5()
-                .rounded_md()
-                .bg(ui::surface())
-                .border_1()
-                .border_color(ui::border_strong())
-                .cursor_pointer()
-                .hover(|s| s.bg(ui::surface_hover()))
-                .tooltip(move |window, cx| {
-                    Tooltip::new(format!("Stop (esc esc · {})", ui::shortcut(".")))
-                        .build(window, cx)
-                })
-                .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
-                .child(div().size(rems(8. / 16.)).rounded_sm().bg(ui::fg()))
-                .child(
-                    div()
-                        .text_size(rems(12. / 16.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ui::fg())
-                        .child("Stop"),
-                )
-                .child(
-                    div()
-                        .font_family(ui::mono())
-                        .text_size(ui::code_rems(11.))
-                        .text_color(ui::faint())
-                        .child("esc"),
-                )
-                .into_any_element();
-        }
-        h_flex()
-            .id("send")
-            .h(rems(26. / 16.))
-            .min_w(rems(30. / 16.))
-            .px_2()
-            .justify_center()
-            .rounded_md()
-            .bg(ui::surface())
-            .border_1()
-            .border_color(ui::border_strong())
-            .text_size(rems(12. / 16.))
-            .tooltip(move |window, cx| Tooltip::new(send_tip).build(window, cx))
-            .map(|d| {
-                if blocked {
-                    d.text_color(ui::faint())
-                } else {
-                    d.text_color(ui::muted())
-                        .cursor_pointer()
-                        .hover(|s| s.bg(ui::surface_hover()).text_color(ui::fg()))
-                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
-                }
-            })
-            .child("↵")
-            .into_any_element()
+    fn bar_action(&self, stop: bool, blocked: bool, send_tip: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        shared_style_action(InputStyle::Bar, stop, !stop && blocked, send_tip, true,
+            cx.listener(move |this, _, window, cx| {
+                if stop { this.stop(cx); } else { this.submit(window, cx); }
+            }))
     }
 
-    /// Console's keys, as a terminal's status line names them: `esc stop`
-    /// while the agent runs, else `↵ send`.
-    fn console_action(
-        &self,
-        stop: bool,
-        blocked: bool,
-        send_tip: &'static str,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let (key, word) = if stop {
-            ("esc", "stop")
-        } else {
-            ("↵", "send")
-        };
-        h_flex()
-            .id(if stop { "stop" } else { "send" })
-            .gap_1()
-            .child(div().text_color(ui::muted()).child(key))
-            .child(word)
-            .map(|d| {
-                if stop {
-                    d.cursor_pointer()
-                        .hover(|s| s.text_color(ui::danger()))
-                        .tooltip(|window, cx| Tooltip::new("Stop the agent").build(window, cx))
-                        .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
-                } else if blocked {
-                    d.opacity(0.6)
-                } else {
-                    d.cursor_pointer()
-                        .hover(|s| s.text_color(ui::fg()))
-                        .tooltip(move |window, cx| Tooltip::new(send_tip).build(window, cx))
-                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
-                }
-            })
-            .into_any_element()
+    fn console_action(&self, stop: bool, blocked: bool, send_tip: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        shared_style_action(InputStyle::Prompt, stop, !stop && blocked, send_tip, true,
+            cx.listener(move |this, _, window, cx| {
+                if stop { this.stop(cx); } else { this.submit(window, cx); }
+            }))
     }
 
-    /// Soft's send: a filled round button in the text color (the page
-    /// color for its arrow), dimmed until there's something to send; a
-    /// square while the agent runs stops it.
-    fn soft_action(
-        &self,
-        stop: bool,
-        blocked: bool,
-        send_tip: &'static str,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let button = h_flex()
-            .id(if stop { "stop" } else { "send" })
-            .size(rems(28. / 16.))
-            .flex_none()
-            .justify_center()
-            .rounded_full()
-            .bg(ui::fg());
-        if stop {
-            return button
-                .cursor_pointer()
-                .hover(|s| s.opacity(0.85))
-                .tooltip(move |window, cx| {
-                    Tooltip::new(format!("Stop ({})", ui::shortcut("."))).build(window, cx)
-                })
-                .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
-                .child(div().size(rems(9. / 16.)).rounded_sm().bg(ui::screen_bg()))
-                .into_any_element();
-        }
-        button
-            .tooltip(move |window, cx| Tooltip::new(send_tip).build(window, cx))
-            .map(|d| {
-                if blocked {
-                    d.opacity(0.3)
-                } else {
-                    d.cursor_pointer()
-                        .hover(|s| s.opacity(0.85))
-                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
-                }
+    fn soft_action(&self, stop: bool, blocked: bool, send_tip: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        shared_style_action(InputStyle::Soft, stop, !stop && blocked, send_tip, true,
+            cx.listener(move |this, _, window, cx| {
+                if stop { this.stop(cx); } else { this.submit(window, cx); }
+            }))
+    }
+}
+
+/// Action appearance is selected by the shared preference. An external
+/// owner can omit unsupported shortcuts and disable Stop while awaiting ack.
+pub(crate) fn shared_style_action(
+    style: InputStyle, stop: bool, blocked: bool, send_tip: &'static str,
+    local_shortcuts: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let id = if stop { "stop" } else { "send" };
+    match style {
+        InputStyle::Bar if stop => h_flex().id(id).h(rems(28. / 16.)).px_2p5().gap_1p5()
+            .rounded_md().bg(ui::surface()).border_1().border_color(ui::border_strong())
+            .when(!blocked, |d| d.cursor_pointer().hover(|s| s.bg(ui::surface_hover())).on_click(on_click))
+            .when(blocked, |d| d.opacity(0.6))
+            .tooltip(move |window, cx| Tooltip::new(if local_shortcuts {
+                format!("Stop (esc esc · {})", ui::shortcut("."))
+            } else { "Stop external agent".to_owned() }).build(window, cx))
+            .child(div().size(rems(8. / 16.)).rounded_sm().bg(ui::fg()))
+            .child(div().text_size(rems(12. / 16.)).font_weight(FontWeight::MEDIUM).text_color(ui::fg()).child("Stop"))
+            .when(local_shortcuts, |d| d.child(div().font_family(ui::mono()).text_size(ui::code_rems(11.)).text_color(ui::faint()).child("esc")))
+            .into_any_element(),
+        InputStyle::Bar => h_flex().id(id).h(rems(26. / 16.)).min_w(rems(30. / 16.)).px_2()
+            .justify_center().rounded_md().bg(ui::surface()).border_1().border_color(ui::border_strong())
+            .text_size(rems(12. / 16.)).tooltip(move |window, cx| Tooltip::new(send_tip).build(window, cx))
+            .map(|d| if blocked { d.text_color(ui::faint()) } else {
+                d.text_color(ui::muted()).cursor_pointer().hover(|s| s.bg(ui::surface_hover()).text_color(ui::fg())).on_click(on_click)
+            }).child("↵").into_any_element(),
+        InputStyle::Prompt => h_flex().id(id).gap_1()
+            .when(!stop || local_shortcuts, |d| d.child(div().text_color(ui::muted()).child(if stop { "esc" } else { "↵" })))
+            .child(if stop { "stop" } else { "send" })
+            .map(|d| if blocked { d.opacity(0.6) } else {
+                d.cursor_pointer().hover(move |s| s.text_color(if stop { ui::danger() } else { ui::fg() }))
+                    .tooltip(move |window, cx| Tooltip::new(if stop { "Stop the agent" } else { send_tip }).build(window, cx))
+                    .on_click(on_click)
+            }).into_any_element(),
+        InputStyle::Soft => h_flex().id(id).size(rems(28. / 16.)).flex_none().justify_center()
+            .rounded_full().bg(ui::fg())
+            .map(|d| if blocked { d.opacity(0.3) } else {
+                d.cursor_pointer().hover(|s| s.opacity(0.85)).on_click(on_click)
             })
-            .child(
-                Icon::new(IconName::ArrowUp)
-                    .small()
-                    .text_color(ui::screen_bg()),
-            )
-            .into_any_element()
+            .tooltip(move |window, cx| Tooltip::new(if stop && local_shortcuts {
+                format!("Stop ({})", ui::shortcut("."))
+            } else if stop { "Stop external agent".to_owned() } else { send_tip.to_owned() }).build(window, cx))
+            .when(stop, |d| d.child(div().size(rems(9. / 16.)).rounded_sm().bg(ui::screen_bg())))
+            .when(!stop, |d| d.child(Icon::new(IconName::ArrowUp).small().text_color(ui::screen_bg())))
+            .into_any_element(),
+        _ if stop => shared_stop_button(id, blocked)
+            .tooltip(if local_shortcuts { format!("Stop ({})", ui::shortcut(".")) } else { "Stop external agent".into() })
+            .on_click(on_click).into_any_element(),
+        _ => shared_send_button(id, blocked, send_tip).on_click(on_click).into_any_element(),
     }
 }
 

@@ -123,18 +123,7 @@ impl Workspace {
         // A rename left by switching keeps its name, like a blur.
         self.finish_workspace_rename(true, window, cx);
         let changed = index != self.current;
-        let was_external = self.external_space().is_some();
         self.current = index;
-        if changed && (was_external || self.external_space().is_some()) {
-            // Dock state from another machine must not be reused.
-            self.sidebar_remote_changes = None;
-            self.sidebar_history = None;
-            self.sidebar_memory = None;
-            self.sidebar_agents = None;
-            self.sidebar_history_active = false;
-            self.sidebar_memory_active = false;
-            self.sidebar_agents_active = false;
-        }
         if !self.spaces[index].tabs.is_empty() {
             let active = self.spaces[index].active;
             self.activate(active, window, cx);
@@ -145,17 +134,11 @@ impl Workspace {
             self.focus_active(window, cx);
         }
         self.spaces[index].last_active = workspaces::now();
+        if changed { cx.emit(WorkspaceEvent::FilesVisibilityChanged(self.files_sidebar_visible())); }
         if self.spaces[index].external.is_none() {
             self.remember_folder(self.spaces[index].root.clone());
-        }
-        if changed {
-            if let Some(root) = self.project_tools_root() {
-                cx.emit(WorkspaceEvent::RootChanged(root));
-            } else {
-                cx.emit(WorkspaceEvent::FilesVisibilityChanged(false));
-                if self.sidebar_visible {
-                    let _ = self.ensure_remote_changes(window, cx);
-                }
+            if changed {
+                cx.emit(WorkspaceEvent::RootChanged(self.spaces[index].root.clone()));
             }
         }
         self.schedule_save(cx);
@@ -506,7 +489,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(root) = self.project_tools_root() else { return; };
+        if self.external_space().is_some() { return; }
+        let root = self.root();
         let title = format!("Switch to \u{201c}{branch}\u{201d}?");
         let description = format!(
             "Runs git switch {branch} in {}. Uncommitted changes that conflict make git refuse.",

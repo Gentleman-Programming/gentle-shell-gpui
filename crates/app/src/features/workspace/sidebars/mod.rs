@@ -95,6 +95,27 @@ pub(super) struct SpaceEntry {
     pub tabs: usize,
 }
 
+/// One machine's workspaces. The source ID, not its display name, is
+/// the grouping key; native and external-local workspaces share "local".
+pub(super) struct MachineSpaces {
+    pub source: String,
+    pub label: String,
+    pub spaces: Vec<SpaceEntry>,
+}
+
+fn group_machine_indices(sources: impl IntoIterator<Item = (usize, String)>) -> Vec<(String, Vec<usize>)> {
+    let mut groups = std::collections::BTreeMap::<String, Vec<usize>>::new();
+    for (index, source) in sources {
+        groups.entry(source).or_default().push(index);
+    }
+    let mut ordered = Vec::new();
+    if let Some(local) = groups.remove("local") {
+        ordered.push(("local".to_owned(), local));
+    }
+    ordered.extend(groups);
+    ordered
+}
+
 impl SpaceEntry {
     /// The workspace switcher's dot: amber when an agent needs you, the
     /// accent while one works.
@@ -171,6 +192,43 @@ impl Workspace {
                 tabs: space.tabs.len(),
             })
             .collect()
+    }
+
+    pub(super) fn workspace_machine_source(&self, index: usize) -> &str {
+        self.spaces[index].external.as_ref().map_or("local", |key| key.source.as_str())
+    }
+
+    pub(super) fn workspace_machine_label(&self, source: &str, cx: &App) -> String {
+        if source == "local" { return "This computer".into(); }
+        cx.try_global::<crate::features::external_discovery::ExternalDiscovery>()
+            .and_then(|catalog| catalog.machine_label(source))
+            .unwrap_or(source).to_owned()
+    }
+
+    /// Keep model indices intact for navigation, drag/drop and selection.
+    /// Only the visual order is grouped, always local first.
+    pub(super) fn sidebar_machine_groups(&self, cx: &App) -> Vec<MachineSpaces> {
+        let mut entries: Vec<_> = self.sidebar_spaces().into_iter().map(Some).collect();
+        group_machine_indices(self.spaces.iter().enumerate().map(|(index, _)| {
+            (index, self.workspace_machine_source(index).to_owned())
+        })).into_iter().map(|(source, indices)| {
+            let label = self.workspace_machine_label(&source, cx);
+            let spaces = indices.into_iter().filter_map(|index| {
+                let mut entry = entries[index].take()?;
+                if let Some(key) = &self.spaces[index].external {
+                    let folder = key.cwd.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or(&key.cwd);
+                    let generated = format!("{folder} · {label} · External");
+                    // Preserve user-chosen names. Remove only the redundant
+                    // generated machine suffix; the heading now supplies it.
+                    let name: &str = entry.name.as_ref();
+                    if name == generated.as_str() {
+                        entry.name = folder.to_owned().into();
+                    }
+                }
+                Some(entry)
+            }).collect();
+            MachineSpaces { source, label, spaces }
+        }).collect()
     }
 
     /// The tabs of workspace `index`: built ones with their panes' titles and
@@ -414,5 +472,24 @@ impl Workspace {
                     this.on_new_terminal_tab(&NewTerminalTab, window, cx)
                 }),
             ))
+    }
+}
+
+
+#[cfg(test)]
+mod machine_group_tests {
+    use super::group_machine_indices;
+
+    #[::core::prelude::v1::test]
+    fn local_is_first_and_remote_groups_preserve_model_indices() {
+        let groups = group_machine_indices([
+            (0, "remote-b".into()), (1, "local".into()), (2, "remote-a".into()),
+            (3, "local".into()), (4, "remote-b".into()),
+        ]);
+        assert_eq!(groups, vec![
+            ("local".into(), vec![1, 3]),
+            ("remote-a".into(), vec![2]),
+            ("remote-b".into(), vec![0, 4]),
+        ]);
     }
 }

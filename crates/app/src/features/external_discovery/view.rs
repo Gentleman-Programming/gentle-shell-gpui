@@ -25,10 +25,28 @@ struct MachineRow {
     enabled: bool,
     sessions: usize,
     installing: bool,
+    bridge_status: Option<super::diagnostics::BridgeStatus>,
 }
 
 #[derive(Clone, Debug)]
 pub struct OpenAgent(pub super::ExternalAgentRequest);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InstallReview {
+    target: String,
+    source: String,
+}
+
+impl InstallReview {
+    fn prepare(config: &Config, target: &str, source: String) -> Option<Self> {
+        (saved_machine(config, target) && super::installer::valid_source(&source))
+            .then(|| Self { target: target.to_owned(), source })
+    }
+
+    fn matches(&self, saved: &Config, current: &Config, target: &str) -> bool {
+        saved == current && self.target == target && saved_machine(current, target)
+    }
+}
 
 pub struct ExternalSessionsView {
     source: Option<String>,
@@ -44,27 +62,19 @@ pub struct ExternalSessionsView {
     suggested_source: Option<String>,
     suggesting_source: bool,
     install_target: String,
-    install_confirm: bool,
+    install_review: Option<InstallReview>,
     enabled: bool,
-    automatic_local: bool,
     show_advanced: bool,
     show_add_machine: bool,
     remove_candidate: Option<String>,
     editing_machine: bool,
-    advanced_local: bool,
-    advanced_remote: bool,
     password_auth: bool,
     remember_password: bool,
     password: Entity<InputState>,
     pending_passwords: BTreeMap<String, Arc<super::askpass::Secret>>,
     saving: bool,
-    bin: Entity<InputState>,
-    cli: Entity<InputState>,
-    node: Entity<InputState>,
     remote_id: Entity<InputState>,
     remote_host: Entity<InputState>,
-    remote_cli: Entity<InputState>,
-    remote_node: Entity<InputState>,
     remotes: Vec<Remote>,
     notice: Option<String>,
     _subscription: Subscription,
@@ -75,6 +85,7 @@ impl EventEmitter<OpenAgent> for ExternalSessionsView {}
 impl ExternalSessionsView {
     pub fn show_sessions(&mut self, cx: &mut Context<Self>) {
         self.editing = false;
+        self.install_review = None;
         cx.notify();
     }
 
@@ -119,39 +130,19 @@ impl ExternalSessionsView {
             suggested_source: None,
             suggesting_source: false,
             install_target: "local".into(),
-            install_confirm: false,
+            install_review: None,
             enabled: config.enabled,
-            automatic_local: config.automatic_local,
             show_advanced: false,
             show_add_machine: false,
             remove_candidate: None,
             editing_machine: false,
-            advanced_local: !config.automatic_local || config.remotes.iter().any(|r| !r.cli.is_empty()),
-            advanced_remote: false,
             password_auth: false,
             remember_password: false,
             password,
             pending_passwords: BTreeMap::new(),
             saving: false,
-            bin: input(
-                "Absolute path to gentle-bridge-discovery",
-                config.bin.to_string_lossy().into_owned(),
-            ),
-            cli: input(
-                "Absolute path to src/cli.ts",
-                config.cli.to_string_lossy().into_owned(),
-            ),
-            node: input(
-                "Optional Node executable",
-                config
-                    .node
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-            ),
             remote_id: input("Machine ID (e.g. linux)", String::new()),
             remote_host: input("SSH alias or user@host", String::new()),
-            remote_cli: input("Absolute remote path to src/cli.ts", String::new()),
-            remote_node: input("Optional remote Node executable", String::new()),
             remotes: config.remotes,
             notice,
             _subscription: cx.observe_global::<ExternalDiscovery>(|_, cx| cx.notify()),
@@ -171,8 +162,6 @@ impl ExternalSessionsView {
             return;
         }
         let mut id = Self::value(&self.remote_id, cx);
-        let cli = if self.advanced_remote { Self::value(&self.remote_cli, cx) } else { String::new() };
-        let node = if self.advanced_remote { Self::value(&self.remote_node, cx) } else { String::new() };
         if id.is_empty() {
             if let Some(existing) = self.remotes.iter().find(|r| r.host == host) {
                 id = existing.id.clone();
@@ -182,9 +171,8 @@ impl ExternalSessionsView {
         }
         if id == "local"
             || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            || (cli.is_empty() && !node.is_empty())
         {
-            self.notice = Some("Invalid machine ID or manual CLI settings.".into());
+            self.notice = Some("Invalid machine ID.".into());
             cx.notify();
             return;
         }
@@ -193,7 +181,7 @@ impl ExternalSessionsView {
             cx.notify();
             return;
         }
-        if self.password_auth && (!host.contains('@') || !cli.is_empty()) {
+        if self.password_auth && !host.contains('@') {
             self.notice = Some("Password authentication requires direct username@host and automatic discovery.".into());
             cx.notify();
             return;
@@ -234,8 +222,8 @@ impl ExternalSessionsView {
         let remote = Remote {
             id,
             host,
-            cli,
-            node: (!node.is_empty()).then_some(node),
+            cli: String::new(),
+            node: None,
             password_auth: self.password_auth,
             remember_password: self.password_auth && self.remember_password,
         };
@@ -251,14 +239,11 @@ impl ExternalSessionsView {
         for field in [
             &self.remote_id,
             &self.remote_host,
-            &self.remote_cli,
-            &self.remote_node,
             &self.password,
         ] {
             field.update(cx, |state, cx| state.set_value("", window, cx));
         }
         self.notice = None;
-        self.advanced_remote = false;
         self.password_auth = false;
         self.remember_password = false;
         cx.notify();
@@ -277,8 +262,6 @@ impl ExternalSessionsView {
         if [
             &self.remote_id,
             &self.remote_host,
-            &self.remote_cli,
-            &self.remote_node,
         ]
         .iter()
         .any(|field| !Self::value(field, cx).is_empty())
@@ -288,14 +271,10 @@ impl ExternalSessionsView {
             cx.notify();
             return;
         }
-        let node = Self::value(&self.node, cx);
         let config = Config {
             enabled: self.enabled,
-            automatic_local: self.automatic_local,
-            bin: Self::value(&self.bin, cx).into(),
-            cli: Self::value(&self.cli, cx).into(),
-            node: (!node.is_empty()).then(|| node.into()),
             remotes: self.remotes.clone(),
+            ..Config::default()
         };
         if let Err(error) = config.sources() {
             self.notice = Some(error);
@@ -384,25 +363,18 @@ impl ExternalSessionsView {
         if self.saving { return; }
         let config = cx.global::<ExternalDiscovery>().config.clone();
         self.enabled = config.enabled;
-        self.automatic_local = config.automatic_local;
-        self.advanced_local = !config.automatic_local || config.remotes.iter().any(|r| !r.cli.is_empty());
         self.show_add_machine = false;
         self.editing_machine = false;
         self.remove_candidate = None;
-        self.advanced_remote = false;
         self.password_auth = false;
         self.remember_password = false;
         self.remotes = config.remotes.clone();
         self.base_config = config.clone();
         self.pending_passwords.clear();
         self.ssh_selected.clear();
-        self.install_confirm = false;
+        self.install_review = None;
         for (field, value) in [
-            (&self.bin, config.bin.to_string_lossy().into_owned()),
-            (&self.cli, config.cli.to_string_lossy().into_owned()),
-            (&self.node, config.node.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()),
             (&self.remote_id, String::new()), (&self.remote_host, String::new()),
-            (&self.remote_cli, String::new()), (&self.remote_node, String::new()),
             (&self.password, String::new()),
         ] {
             field.update(cx, |s, cx| s.set_value(value, window, cx));
@@ -454,14 +426,14 @@ impl ExternalSessionsView {
     fn suggest_install_source(&mut self, cx: &mut Context<Self>) {
         if self.suggesting_source || self.saving { return; }
         self.suggesting_source = true;
-        self.install_confirm = false;
+        self.install_review = None;
         self.suggested_source = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(super::installer::suggested_source()).await;
             let _ = this.update(cx, |this, cx| {
                 this.suggesting_source = false;
-                this.install_confirm = false;
+                this.install_review = None;
                 match result {
                     Ok(source) => { this.suggested_source = Some(source); this.notice = None; }
                     Err(error) => { this.notice = Some(error); }
@@ -471,8 +443,9 @@ impl ExternalSessionsView {
         }).detach();
     }
 
-    fn start_install(&mut self, cx: &mut Context<Self>, advanced: bool) {
-        if self.saving || !self.install_confirm { return; }
+    fn review_install(&mut self, cx: &mut Context<Self>, advanced: bool) {
+        if self.saving || self.show_add_machine || cx.global::<ExternalDiscovery>().installing { return; }
+        self.install_review = None;
         let mut source = if advanced { Self::value(&self.install_source, cx) } else { String::new() };
         if source.is_empty() {
             source = if advanced { self.suggested_source.clone() } else { None }
@@ -484,16 +457,40 @@ impl ExternalSessionsView {
             return;
         }
         let catalog = cx.global::<ExternalDiscovery>();
-        if catalog.installing { return; }
-        if catalog.config != self.base_config {
+        if catalog.config != self.base_config || !saved_machine(&catalog.config, &self.install_target) {
+            self.notice = Some("Save or reload the selected machine before installing.".into());
+            cx.notify();
+            return;
+        }
+        if let Some(error) = catalog.bridge_status.get(&self.install_target).and_then(|status| status.install_conflict(&source)) {
+            self.notice = Some(error);
+            cx.notify();
+            return;
+        }
+        self.install_review = InstallReview::prepare(&catalog.config, &self.install_target, source);
+        self.notice = None;
+        cx.notify();
+    }
+
+    fn start_install(&mut self, cx: &mut Context<Self>) {
+        if self.saving || self.show_add_machine { return; }
+        let Some(review) = self.install_review.take() else { return; };
+        let catalog = cx.global::<ExternalDiscovery>();
+        if catalog.installing { cx.notify(); return; }
+        if !review.matches(&self.base_config, &catalog.config, &self.install_target) {
             self.notice = Some("Reload saved machine settings before installing.".into());
             cx.notify();
             return;
         }
-        let remote = if self.install_target == "local" {
+        if let Some(error) = catalog.bridge_status.get(&review.target).and_then(|status| status.install_conflict(&review.source)) {
+            self.notice = Some(error);
+            cx.notify();
+            return;
+        }
+        let remote = if review.target == "local" {
             None
         } else {
-            let Some(remote) = catalog.config.remotes.iter().find(|r| r.id == self.install_target) else {
+            let Some(remote) = catalog.config.remotes.iter().find(|r| r.id == review.target) else {
                 self.notice = Some("Save the selected machine before installing.".into());
                 cx.notify();
                 return;
@@ -501,26 +498,86 @@ impl ExternalSessionsView {
             Some(remote.clone())
         };
         let password = remote.as_ref().and_then(|r| catalog.passwords.get(&r.host).cloned());
-        self.install_confirm = false;
+        let source = review.source;
+        let target = review.target;
+        let generation = catalog.generation;
+        let inspection = catalog.config.sources().ok().and_then(|sources| sources.into_iter().find(|candidate| candidate.id() == target))
+            .map(|mut candidate| { candidate.password = password.clone(); candidate });
         self.notice = None;
         let label = remote.as_ref().map_or_else(|| "Local machine".to_owned(), |r| r.host.clone());
         cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
             catalog.installing = true;
+            catalog.bridge_checks.remove(&target);
+            catalog.bridge_check_tokens.remove(&target);
+            catalog.bridge_status.insert(target.clone(), super::diagnostics::BridgeStatus::Checking);
             catalog.install_notice = Some(format!("Installing bridge on {label}…"));
         });
         cx.notify();
         cx.spawn(async move |_, cx| {
-            let result = cx.background_executor().spawn(async move {
-                super::installer::install(remote, password, source).await
+            let requested = source.clone();
+            let (result, checked) = cx.background_executor().spawn(async move {
+                // Re-inspect on the target before modifying a checkout; the
+                // status displayed during review may have become stale.
+                if let Some(candidate) = inspection.as_ref() {
+                    let before = super::diagnostics::inspect(candidate).await;
+                    if let Some(error) = before.install_conflict(&source) {
+                        return (Err(error), Some(before));
+                    }
+                }
+                let result = super::installer::install(remote, password, source).await;
+                let checked = if result.is_ok() {
+                    match inspection {
+                        Some(candidate) => Some(super::diagnostics::inspect(&candidate).await),
+                        None => None,
+                    }
+                } else { None };
+                (result, checked)
             }).await;
             cx.update(|cx| cx.update_global::<ExternalDiscovery, _>(|catalog, _| {
                 catalog.installing = false;
+                if catalog.generation == generation {
+                    if let Some(status) = checked.as_ref() {
+                        catalog.bridge_status.insert(target.clone(), status.clone());
+                    } else {
+                        catalog.bridge_status.remove(&target);
+                    }
+                }
+                let verified = matches!(&checked, Some(super::diagnostics::BridgeStatus::Installed { source: Some(installed), .. })
+                    if super::diagnostics::same_source(installed, &requested));
                 catalog.install_notice = Some(match result {
-                    Ok(()) => format!("Bridge installed on {label}. Start a new Gentle Shell agent with the extension to register it. Existing agents are untouched."),
-                    Err(error) => error,
+                    Ok(()) if verified => format!("Requested bridge revision verified on {label}. Start a new Gentle Shell agent to load/register it. Existing agents are untouched."),
+                    Ok(()) => format!("Installer completed on {label}, but the requested revision could not be verified. Start a new agent and check the bridge again."),
+                    Err(error) => format!("Bridge installation on {label} failed: {error}"),
                 });
             }));
         }).detach();
+    }
+
+    fn install_review_panel(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let review = self.install_review.as_ref()?;
+        let catalog = cx.try_global::<ExternalDiscovery>()?;
+        let label = if review.target == "local" {
+            "This computer".to_owned()
+        } else {
+            catalog.config.remotes.iter().find(|remote| remote.id == review.target)?.host.clone()
+        };
+        let available = !catalog.installing && !self.saving && !self.show_add_machine
+            && review.matches(&self.base_config, &catalog.config, &self.install_target);
+        let installed = catalog.bridge_status.get(&review.target).map(super::diagnostics::BridgeStatus::summary);
+        Some(v_flex().gap_2().p_3().rounded_md().border_1().border_color(ui::border())
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Confirm bridge install / update"))
+            .when_some(installed, |d, status| d.child(div().text_xs().text_color(ui::muted()).child(status)))
+            .child(div().text_sm().child(format!("Target: {label}")))
+            .child(div().text_xs().text_color(ui::muted()).child(format!("Source: {}", review.source)))
+            .child(div().text_xs().text_color(ui::muted()).child("Installs the displayed revision (which may be older than the current checkout). Running agents are not restarted; start a new agent to load/register it."))
+            .child(h_flex().gap_2().justify_end()
+                .child(Button::new("bridge-review-cancel").small().ghost().label("Cancel")
+                    .on_click(cx.listener(|this, _, _, cx| { this.install_review = None; cx.notify(); })))
+                .child(Button::new("bridge-review-confirm").small().primary()
+                    .label(if available { "Confirm install / update" } else { "Unavailable" })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if available { this.start_install(cx); }
+                    })))))
     }
 
     fn field(label: &'static str, input: &Entity<InputState>) -> Div {
@@ -531,12 +588,11 @@ impl ExternalSessionsView {
     }
 
     fn clear_machine_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for field in [&self.remote_id, &self.remote_host, &self.remote_cli, &self.remote_node, &self.password] {
+        for field in [&self.remote_id, &self.remote_host, &self.password] {
             field.update(cx, |s, cx| s.set_value("", window, cx));
         }
         self.password_auth = false;
         self.remember_password = false;
-        self.advanced_remote = false;
         self.editing_machine = false;
         self.ssh_selected.clear();
         self.ssh_notice = None;
@@ -548,13 +604,10 @@ impl ExternalSessionsView {
         self.show_add_machine = true;
         self.editing_machine = true;
         self.remove_candidate = None;
-        self.advanced_remote = !remote.cli.is_empty();
         self.password_auth = remote.password_auth;
         self.remember_password = remote.remember_password;
         self.remote_id.update(cx, |s, cx| s.set_value(remote.id, window, cx));
         self.remote_host.update(cx, |s, cx| s.set_value(remote.host, window, cx));
-        self.remote_cli.update(cx, |s, cx| s.set_value(remote.cli, window, cx));
-        self.remote_node.update(cx, |s, cx| s.set_value(remote.node.unwrap_or_default(), window, cx));
         self.notice = None;
         cx.notify();
     }
@@ -565,7 +618,7 @@ impl ExternalSessionsView {
         machine: MachineRow,
         cx: &mut Context<Self>,
     ) -> Div {
-        let MachineRow { id, name, remote, state, enabled, sessions, installing } = machine;
+        let MachineRow { id, name, remote, state, enabled, sessions, installing, bridge_status } = machine;
         let (status, tone) = if !enabled {
             ("Discovery off".to_owned(), ui::muted())
         } else {
@@ -581,13 +634,17 @@ impl ExternalSessionsView {
             State::Unavailable(error) if enabled => Some(error.clone()),
             _ => None,
         });
-        let needs_bridge = enabled && matches!(state.as_ref(), Some(State::Unavailable(error)) if bridge_not_registered(error));
+        let needs_bridge = enabled && matches!(bridge_status.as_ref(), Some(super::diagnostics::BridgeStatus::NotFound));
+        let update_available = enabled && bridge_status.as_ref().is_some_and(super::diagnostics::BridgeStatus::can_update);
+        let bridge_summary = bridge_status.as_ref().map(super::diagnostics::BridgeStatus::summary);
+        let checking = matches!(bridge_status, Some(super::diagnostics::BridgeStatus::Checking));
         let weak = cx.entity().downgrade();
         let busy = self.saving || self.show_add_machine;
         let install_id = id.clone();
         let menu_id = id.clone();
         let remove_id = id.clone();
-        let can_install = !installing && !busy;
+        let can_install = !installing && !busy && !checking;
+        let can_check = enabled && !installing && !busy && !checking;
         let can_reconnect = enabled && !busy && saved_machine(&self.base_config, &id) && !matches!(state, Some(State::Loading));
         let can_view = enabled;
         let saved = saved_machine(&self.base_config, &id);
@@ -600,12 +657,11 @@ impl ExternalSessionsView {
                 .child(h_flex().gap_2().items_center()
                     .child(div().size(rems(6. / 16.)).rounded_full().bg(tone))
                     .child(div().text_xs().text_color(ui::muted()).child(status))))
-            .when(needs_bridge && saved && can_install, |d| d.child(
-                Button::new(("machine-install-missing", ix)).small().ghost().label("Install bridge")
+            .when((needs_bridge || update_available) && saved && can_install, |d| d.child(
+                Button::new(("machine-install-missing", ix)).small().ghost().label(if update_available { "Review update" } else { "Install bridge" })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.install_target = install_id.clone();
-                        this.install_confirm = true;
-                        this.start_install(cx, false);
+                        this.review_install(cx, false);
                     }))))
             .child(Button::new(("machine-actions", ix)).ghost().xsmall()
                 .icon(Icon::new(IconName::Ellipsis))
@@ -617,6 +673,17 @@ impl ExternalSessionsView {
                             let _ = weak.update(cx, |this, cx| {
                                 this.source = Some(id.clone());
                                 this.editing = false;
+                                this.install_review = None;
+                                cx.notify();
+                            });
+                        }));
+                    }
+                    if saved && can_check {
+                        let weak = weak.clone();
+                        let id = menu_id.clone();
+                        menu = menu.item(PopupMenuItem::new("Check bridge").on_click(move |_, _, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.notice = super::check_bridge(&id, cx).err();
                                 cx.notify();
                             });
                         }));
@@ -645,8 +712,7 @@ impl ExternalSessionsView {
                         menu = menu.item(PopupMenuItem::new("Install / update bridge").on_click(move |_, _, cx| {
                             let _ = weak.update(cx, |this, cx| {
                                 this.install_target = id.clone();
-                                this.install_confirm = true;
-                                this.start_install(cx, false);
+                                this.review_install(cx, false);
                             });
                         }));
                     }
@@ -662,6 +728,7 @@ impl ExternalSessionsView {
                     }
                     menu
                 })))
+            .when_some(bridge_summary, |d, summary| d.child(div().text_xs().text_color(if update_available { ui::warning() } else { ui::muted() }).child(summary)))
             .when_some(detail, |d, detail| d.child(div().text_xs().text_color(ui::warning()).child(detail)))
             .when(self.remove_candidate.as_ref() == Some(&id), |d| {
                 let id = id.clone();
@@ -714,7 +781,8 @@ impl ExternalSessionsView {
         let machine_data: Vec<_> = machines.into_iter().map(|(id, name, remote)| {
             let sessions = workspaces.iter().filter(|g| g.key.source == id && g.live).map(|g| g.sessions).sum();
             let state = catalog.sources.get(&id).map(|snapshot| snapshot.state.clone());
-            MachineRow { id, name, remote, state, enabled: discovery_enabled, sessions, installing }
+            let bridge_status = catalog.bridge_status.get(&id).cloned();
+            MachineRow { id, name, remote, state, enabled: discovery_enabled, sessions, installing, bridge_status }
         }).collect();
         let rows: Vec<_> = machine_data.into_iter().enumerate().map(|(ix, machine)| {
             self.machine_row(ix, machine, cx)
@@ -724,7 +792,7 @@ impl ExternalSessionsView {
                 .selected(self.install_target == id).label(name)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.install_target = id.clone();
-                    this.install_confirm = false;
+                    this.install_review = None;
                     cx.notify();
                 }))
         }).collect();
@@ -753,6 +821,7 @@ impl ExternalSessionsView {
                         this.clear_machine_form(window, cx);
                         this.show_add_machine = !this.show_add_machine;
                         this.remove_candidate = None;
+                        this.install_review = None;
                         this.notice = None;
                         cx.notify();
                     }))))
@@ -777,11 +846,6 @@ impl ExternalSessionsView {
                         this.password_auth = !this.password_auth;
                         this.remember_password = false;
                         this.password.update(cx, |s, cx| s.set_value("", window, cx));
-                        if this.password_auth {
-                            this.advanced_remote = false;
-                            this.remote_cli.update(cx, |s, cx| s.set_value("", window, cx));
-                            this.remote_node.update(cx, |s, cx| s.set_value("", window, cx));
-                        }
                         cx.notify();
                     }))))
             .when(self.password_auth, |d| d
@@ -798,21 +862,6 @@ impl ExternalSessionsView {
                             }
                         }))))
                 .child(div().text_xs().text_color(ui::muted()).child("Direct SSH requires a trusted host. Without Remember, the password stays in memory until GPUI exits.")))
-            .when((self.show_advanced || self.advanced_remote) && !self.password_auth, |d| d.child(Button::new("external-advanced-remote").small().ghost()
-                .label(if self.advanced_remote { "Use automatic discovery" } else { "Advanced remote settings" })
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if this.saving { return; }
-                    this.advanced_remote = !this.advanced_remote;
-                    if !this.advanced_remote {
-                        this.remote_cli.update(cx, |s, cx| s.set_value("", window, cx));
-                        this.remote_node.update(cx, |s, cx| s.set_value("", window, cx));
-                    }
-                    cx.notify();
-                }))))
-            .when(!self.password_auth && self.advanced_remote, |d| d
-                .child(Self::field("Machine ID (optional)", &self.remote_id))
-                .child(Self::field("Remote CLI (manual)", &self.remote_cli))
-                .child(Self::field("Remote Node (optional)", &self.remote_node)))
             .child(h_flex().gap_2().justify_end()
                 .child(Button::new("machines-cancel-add").small().ghost().label("Cancel")
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -832,41 +881,16 @@ impl ExternalSessionsView {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.source = None;
                         this.editing = false;
+                        this.install_review = None;
                         cx.notify();
                     }))))
             .child(h_flex().gap_2().items_center().border_t_1().border_color(ui::border()).pt_2()
                 .child(div().flex_1().text_sm().child("Advanced settings"))
                 .child(Button::new("machines-advanced-toggle").small().ghost().label(if self.show_advanced { "Hide" } else { "Show" })
                     .on_click(cx.listener(|this, _, _, cx| { this.show_advanced = !this.show_advanced; cx.notify(); }))))
-            .when(self.show_advanced, |d| d.child(h_flex().gap_2()
-                .child(div().flex_1().text_sm().child("Local discovery"))
-                .child(ui::segmented(
-                    "external-local-mode",
-                    &["Automatic", "Manual"],
-                    Some(usize::from(!self.automatic_local)),
-                    cx.listener(|this, index: &usize, _, cx| {
-                        this.automatic_local = *index == 0;
-                        if !this.automatic_local { this.advanced_local = true; }
-                        cx.notify();
-                    }),
-                ))))
-            .when(self.show_advanced && self.automatic_local, |d| d.child(
-                div().text_xs().text_color(ui::muted()).child("Start Gentle Shell with the updated bridge extension once. The local machine will be discovered without paths.")
+            .when(self.show_advanced, |d| d.child(
+                div().text_xs().text_color(ui::muted()).child("Automatic discovery uses the bridge registered by Gentle Shell on each machine. No executable paths are required.")
             ))
-            .when(self.show_advanced && self.automatic_local, |d| d.child(
-                Button::new("external-advanced-local").small().ghost()
-                    .label(if self.advanced_local { "Hide advanced paths" } else { "Advanced paths (legacy SSH)" })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.advanced_local = !this.advanced_local;
-                        cx.notify();
-                    }))
-            ))
-            .when(self.show_advanced && (!self.automatic_local || self.advanced_local), |d| d
-                .child(Self::field("Discovery executable", &self.bin))
-                .child(Self::field("Local CLI", &self.cli))
-                .child(Self::field("Local Node (optional)", &self.node)))
-            .when(self.show_advanced, |d| d.child(Button::new("external-save-config").primary().label(if self.saving { "Applying…" } else { "Save advanced settings" })
-                .on_click(cx.listener(|this, _, _, cx| this.apply(cx)))))
             .when(self.show_advanced, |d| d.child(v_flex().gap_2()
             .child(div().pt_3().font_weight(FontWeight::SEMIBOLD).child("Install / update session bridge"))
             .child(div().text_xs().text_color(ui::muted()).child("Choose a computer and install the compatible bridge. Existing agents are not stopped."))
@@ -877,12 +901,12 @@ impl ExternalSessionsView {
             .when_some(self.suggested_source.clone(), |d, source| d.child(div().text_xs().text_color(ui::muted()).child(format!("Suggested source: {source}"))))
             .when(self.show_advanced, |d| d.child(Self::field("Pinned bridge Git source (optional override)", &self.install_source)))
             .child(Button::new("bridge-install-run").small().ghost()
-                .label(if installing { "Installing…" } else { "Install & connect" })
+                .label(if installing { "Installing…" } else { "Review installation" })
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.install_confirm = true;
-                    this.start_install(cx, true);
+                    this.review_install(cx, true);
                 })))
             ))
+            .children(self.install_review_panel(cx))
             .when_some(install_notice, |d, note| d.child(div().text_xs().text_color(ui::muted()).child(note)))
     }
 }
@@ -1208,13 +1232,12 @@ impl Render for ExternalSessionsView {
                 .child(div().text_sm().child(format!("Enable sessions on {name}")))
                 .child(div().text_xs().text_color(ui::muted()).child("Install the session bridge, then start an agent to register it."))
                 .child(Button::new(("machines-quick-install", ix)).small().primary()
-                    .label(if installing { "Installing…" } else { "Install & connect" })
+                    .label(if installing { "Installing…" } else { "Review installation" })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !installing {
                             this.install_target = id.clone();
                             this.show_advanced = false;
-                            this.install_confirm = true;
-                            this.start_install(cx, false);
+                            this.review_install(cx, false);
                         }
                     })))
         }).collect();
@@ -1222,12 +1245,14 @@ impl Render for ExternalSessionsView {
             .child(h_flex().gap_2()
                 .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child("Sessions"))
                 .child(Button::new("machines-back-settings").small().ghost().label("Back to machines")
-                    .on_click(cx.listener(|this, _, _, cx| { this.editing = true; cx.notify(); }))))
+                    .on_click(cx.listener(|this, _, _, cx| { this.editing = true; this.install_review = None; cx.notify(); }))))
             .child(h_flex().flex_wrap().gap_1().children(filters))
             .child(Input::new(&self.workspace_search).small())
             .when_some(error, |d, error| d.child(div().text_sm().text_color(ui::warning()).child(error)))
             .when(sections.is_empty(), |d| d.child(div().py_4().text_sm().text_color(ui::muted()).child("No machines connected.")))
             .children(install_actions)
+            .when_some(self.notice.clone(), |d, note| d.child(div().text_xs().text_color(ui::warning()).child(note)))
+            .children(self.install_review_panel(cx))
             .when_some(install_notice, |d, note| d.child(div().text_xs().text_color(ui::muted()).child(note)))
             .children(sections)
             .child(div().text_xs().text_color(ui::muted()).child("Closing a session view does not stop the original agent."))
@@ -1240,6 +1265,22 @@ mod tests {
     // Do not import GPUI's glob re-exports: this is a plain Rust unit test,
     // not a GPUI application test.
     use super::{AgentStatus, ProcessState, RowStatus, Session, State, row_status};
+
+    #[::core::prelude::v1::test]
+    fn install_review_binds_target_revision_and_saved_configuration() {
+        use super::{Config, InstallReview};
+        let saved = Config::default();
+        let source = super::super::installer::DEFAULT_SOURCE.to_owned();
+        let review = InstallReview::prepare(&saved, "local", source.clone()).unwrap();
+        assert_eq!(review.source, source);
+        assert!(review.matches(&saved, &saved, "local"));
+        assert!(!review.matches(&saved, &saved, "other"));
+        let mut changed = saved.clone();
+        changed.enabled = !saved.enabled;
+        assert!(!review.matches(&saved, &changed, "local"));
+        assert!(InstallReview::prepare(&saved, "unknown", source).is_none());
+        assert!(InstallReview::prepare(&saved, "local", "git:github.com/owner/gentle-session-bridge@main".into()).is_none());
+    }
 
     #[::core::prelude::v1::test]
     fn unavailable_rows_never_show_live_working_status() {

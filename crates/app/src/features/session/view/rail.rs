@@ -375,29 +375,8 @@ impl SessionView {
             let mark = rail_marks[at];
             let (ix, text) = marks.get(mark.last)?.clone();
             let is_active = Some(at) == active;
-            Some(
-                div()
-                    .id(("rail-mark", ix))
-                    .absolute()
-                    .top(px(mark.y))
-                    .right(px(2.))
-                    .w(px(16.))
-                    .h(px(9.))
-                    .mt(px(-4.))
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .cursor_pointer()
-                    .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
-                    .on_click(cx.listener(move |this, _, _, cx| this.glide_to_item(ix, cx)))
-                    .child(
-                        div()
-                            .h(px(3.))
-                            .w(px(if is_active { 12. } else { 9. }))
-                            .rounded_full()
-                            .bg(if is_active { ui::accent() } else { ui::fg() }),
-                    ),
-            )
+            Some(shared_rail_mark(("rail-mark", ix), mark.y, text, is_active,
+                cx.listener(move |this, _, _, cx| this.glide_to_item(ix, cx))))
         });
         Some(
             div()
@@ -421,8 +400,43 @@ impl SessionView {
         if state.max_offset_for_scrollbar().y <= px(0.) || self.list.at_bottom() {
             return None;
         }
-        Some(
-            h_flex()
+        Some(shared_jump_down(cx.listener(|this, _, _, cx| this.start_glide(Target::End, cx))).into_any_element())
+    }
+}
+
+
+/// Native rail mark appearance with an owner-supplied navigation action.
+pub(super) fn shared_rail_mark(
+    id: impl Into<ElementId>, y: f32, text: SharedString, is_active: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+                    .id(id)
+                    .absolute()
+                    .top(px(y))
+                    .right(px(2.))
+                    .w(px(16.))
+                    .h(px(9.))
+                    .mt(px(-4.))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .cursor_pointer()
+                    .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+                    .on_click(on_click)
+                    .child(
+                        div()
+                            .h(px(3.))
+                            .w(px(if is_active { 12. } else { 9. }))
+                            .rounded_full()
+                            .bg(if is_active { ui::accent() } else { ui::fg() }),
+                    )
+}
+
+pub(crate) fn shared_jump_down(
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    h_flex()
                 .absolute()
                 .bottom(rems(12. / 16.))
                 .left_0()
@@ -443,10 +457,7 @@ impl SessionView {
                         .cursor_pointer()
                         .hover(|s| s.text_color(ui::fg()).bg(ui::surface_hover()))
                         .tooltip(|window, cx| Tooltip::new("Latest output").build(window, cx))
-                        .on_click(cx.listener(|this, _, _, cx| this.start_glide(Target::End, cx)))
+                        .on_click(on_click)
                         .child(Icon::new(IconName::ArrowDown).small()),
                 )
-                .into_any_element(),
-        )
-    }
 }

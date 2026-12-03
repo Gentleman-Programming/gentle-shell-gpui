@@ -1,0 +1,2 @@
+# POSIX scripts are also embedded and executed over SSH from Windows.
+*.sh text eol=lf

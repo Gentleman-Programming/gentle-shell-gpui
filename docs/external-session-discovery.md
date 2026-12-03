@@ -315,10 +315,22 @@ command or inline access token is rejected. Review the target and source,
 authorize the operation, and click Install / update bridge. Only the chosen
 machine is affected. Installation is never a side effect of discovery/import.
 
-The installer calls Gentle Shell's own per-user package installer
+On Linux/macOS the installer calls Gentle Shell's per-user package installer
 (`gentle-shell install <source>`), with Git terminal prompting disabled and
-npm dev dependencies included for the bridge build. Local and remote targets
-require Gentle Shell, Git and a working Node/npm environment on PATH.
+npm dev dependencies included for the bridge build. On Windows (local or SSH),
+Desktop instead fetches the exact approved Git commit into a staging directory
+under the agent home and deploys its dependency-free Pi package manifest to
+`agent/extensions/gentle-session-bridge`. It does not run npm, package lifecycle
+scripts or `gentle-shell install`. It verifies the commit and required entry
+points, rejects runtime dependencies and conflicting existing registrations,
+and keeps the prior Desktop-managed checkout outside the auto-discovery folder
+as a backup on update. If publishing fails, it attempts to restore that checkout.
+Windows support is limited to the default Separate launcher and the standard
+per-user npm launcher with the default agent directory; unknown layouts are
+rejected without falling back to npm. A damaged Separate runtime must first be
+repaired using Gentle AI. Existing manual/package-manager registrations are not
+silently removed. All targets require Gentle Shell and Git; the Unix installer
+also requires a working npm environment.
 A private source additionally requires Git access on the target account.
 The desktop does not transfer GitHub credentials, publish a package, run sudo,
 or update all extensions. It requests a new pinned source for updates instead
@@ -327,6 +339,11 @@ behavior and the installation from a private repository must be tested on
 the target; installer exit success is not proof that an extension is loaded.
 A new UI-enabled agent (or an appropriate reload) must register the new
 installation. Existing running agents are not terminated or restarted by GPUI.
+For Windows regression testing, compare the protected `prefix` files before and
+after both install and update; confirm `gentle-shell --version` still works,
+restart an agent and verify discovery. Also test a failed fetch, a damaged
+runtime, a conflicting registration and both local and Windows SSH installation.
+These live Windows tests are required before marking the fix validated.
 Do not load the same extension both manually and as an installed package in
 the test session. After an explicit install, use Save and apply to retry if
 a password-authenticated discovery poll paused.
@@ -489,7 +506,7 @@ This cumulative branch preserves the 9A machine configuration and incorporates n
 
 The conversation uses the native GPUI Markdown renderer and prose styles, with user/assistant messages, tool calls/results, thinking and selectable text. The view pages through 40 transcript rows at a time. Follow live scrolls toward the newest output; pause it or navigate older pages to inspect history. Images from external content are placeholders, not loaded from the desktop filesystem or network. Full parity with local chat's specialized cards, attachment previews and path integrations is not part of this pass.
 
-Enable sending in the external pane and explicitly enable control on the original terminal with /gentle-session-bridge enable. Sending stays disabled until a live idle transcript is available. The runtime independently enforces opt-in, idempotency and its actual busy state. Plain-text prompts are sent as one bounded JSON frame over stdin; no prompt is interpolated into SSH arguments. Accepted prompts clear the draft and appear only via the authoritative transcript. Definite refusals keep the draft. Ambiguous transport/host errors block further sends until the operator checks the original conversation and acknowledges the uncertainty. No retries, automatic control enablement, abort or agent restart are performed. Pending/uncertain state is in memory across tab closure; it is not persisted across GPUI restarts. Closing a viewer does not retract a prompt already submitted.
+Sending defaults to enabled in the external pane and in the updated bridge. Sending stays disabled until a live idle transcript is available. The runtime independently enforces its control state, idempotency and its actual busy state. Either the Desktop read-only toggle or /gentle-session-bridge disable on the original terminal can revoke control. Plain-text prompts are sent as one bounded JSON frame over stdin; no prompt is interpolated into SSH arguments. Accepted prompts clear the draft and appear only via the authoritative transcript. Definite refusals keep the draft. Ambiguous transport/host errors block further sends until the operator checks the original conversation and acknowledges the uncertainty. No automatic prompt dispatch, retries, abort or agent restart are performed. Pending/uncertain state is in memory across tab closure; it is not persisted across GPUI restarts. Closing a viewer does not retract a prompt already submitted.
 
 Build the bridge on every agent host from feat/09d-external-prompt; use GPUI feat/09b-09d-external-chat. Run cargo test -p gentle-shell-gpui --locked external_discovery, cargo test -p gentle-shell-gpui --locked external_tabs, cargo clippy --workspace --all-targets --locked -- -D warnings and cargo run -p gentle-shell-gpui --locked. Bridge: npm run validate; npm run build.
 
@@ -497,7 +514,7 @@ Manual gate: open two agents on one host/project and one on a different host; sw
 
 ## Stages 9E–9F — Stop and recovery
 
-The external pane must have sending enabled, a live transcript, a running source and a known positive turn identifier before Stop becomes available. The original agent must also have explicitly enabled control. Stop submits a single guarded abort_turn request over stdin, bound to the exact turn rendered in the pane. The server rejects stale turns and deduplicates both identical request IDs and multiple clients stopping the same turn. A receipt indicates the request, not completion; the composer remains blocked until an authoritative idle status or a subsequent turn arrives. An ambiguous receipt is never retried automatically. If the selected turn is still active, inspect the original terminal before acknowledging the uncertainty.
+The external pane must have sending enabled, a live transcript, a running source and a known positive turn identifier before Stop becomes available. The original agent must have control enabled (the default for the updated bridge). Stop submits a single guarded abort_turn request over stdin, bound to the exact turn rendered in the pane. The server rejects stale turns and deduplicates both identical request IDs and multiple clients stopping the same turn. A receipt indicates the request, not completion; the composer remains blocked until an authoritative idle status or a subsequent turn arrives. An ambiguous receipt is never retried automatically. If the selected turn is still active, inspect the original terminal before acknowledging the uncertainty.
 
 Updated GPUI uses desktop-watch-live. The helper pings the original IPC runtime every five seconds once subscribed and emits a non-sequenced heartbeat; a live stream with no frames for 25 seconds is considered offline. Snapshot frames use a separate 120-second per-frame timeout. Old desktop-watch remains available for old desktop clients. Discovery may retry a failed reader at most twice for automatic local/key-authenticated sources, always for the same runtime UUID and with a fresh atomic snapshot. Password authentication requires explicit reconnect. A disappeared runtime retains its last known transcript marked offline. Reapplying machine configuration clears reader entries; reopen/reconnect manually. No prompt, abort or agent creation is retried. Existing four-viewer cap remains.
 
@@ -511,3 +528,439 @@ Use the current heads of feat/09b-09d-external-chat (GPUI) and feat/09d-external
 - For password SSH, reconnect explicitly after discovery failure and reopen the reader. For key authentication, verify at most two recovery attempts and manual reconnect thereafter.
 - Test independent local/remote workspaces, both tab layouts, closing a busy external tab, application restart, original agent termination, and session switch to a new runtime UUID. Never silently attach to the replacement.
 - Repeat on Windows desktop, Linux desktop/host, Windows SSH host and macOS where available. Record actual results; mark unavailable platforms untested.
+
+
+## Stage 10A — machine installer review and compatible bridge revision
+
+The cumulative Desktop development branch is `fix/windows-bridge-install`,
+based on stages 9A–9F. No upstream merge is implied. The final stage 9
+validation gate above remains open until real-host checks pass.
+
+The default bridge source is pinned to
+`f67fd1490cbe633a5704052b2e0112a76430ed67`, which includes the stage 9E
+abort and 9F live-watch commands. Windows source deployments use Node's
+TypeScript CLI fallback when no compiled distribution exists. The Git
+checkout retains its approved origin for subsequent source suggestions.
+
+Every install entry point (machine row, action menu, Sessions missing-bridge
+action, and advanced settings) now opens an inline review before starting
+the installer. The review freezes the saved machine ID and exact Git source.
+Cancel performs no installation. Confirm uses the displayed source, not an
+edited input or newly suggested revision. A changed saved configuration or
+target invalidates confirmation. Installation remains single-flight across
+views. The result identifies the selected host and does not claim that an
+agent has started or registered the extension.
+
+Validation:
+- Run the stage 9 automated gate and Windows installation regression checks.
+- Review and cancel each entry point; verify no Git, SSH or npm installation
+  starts. Review a custom pinned source and confirm only the displayed target
+  and revision. Change target or saved configuration before confirming.
+- Install on a disposable local Windows machine and a Windows SSH host,
+  restart a new agent, verify discovery, live watch, prompt and Stop.
+- Repeat on Linux/macOS with their existing package-manager path.
+- Check the advanced source suggestion after a successful Windows install.
+- Verify the success and failure messages identify the selected host.
+
+Remaining stage 10 work: independent bridge installation/version diagnostics,
+explicit upgrade state and cross-platform end-to-end validation. Stage 11
+covers advanced Gentle Shell actions, permissions and modal compatibility.
+
+
+## Stage 9G — automatic external workspace navigation
+
+This extends 9B and is included in the cumulative `fix/windows-bridge-install`
+branch. Machines remains a configuration page; no new Machines/Externals
+sidebar entry is added. The regular workspace model includes discovered
+automatic-source agents even before opening their conversations. Both the
+vertical navigator (including compact navigation) and the horizontal workspace
+selector/tab strip read the same model. Groups are keyed by machine ID and
+exact cwd; runtime identity is machine ID plus instance UUID. Tab titles show
+the model and short runtime ID, and offline/disconnected state when applicable.
+
+Catalog reconciliation occurs on the existing one-second workspace title
+poll, following the discovery snapshots (the discovery interval is ten
+seconds). Discovery does not switch the active workspace or start a reader or
+a backend. Selecting an external tab opens its chat; the four-reader bound
+applies only to connected/failed chat readers, not the number of visible
+catalog entries. Existing failed readers require explicit reconnect or the
+bounded stage 9F recovery. Closing a chat releases its reader without stopping
+the original agent; if it is still discovered, its catalog tab reappears
+without reopening the reader. Previously selected viewers remain available
+offline until closed; unselected missing runtimes are removed. The current
+empty workspace is retained to avoid stealing focus. External groups are
+never persisted as local workspaces. Legacy/manual discovery sources still
+require their previous attachment flow.
+
+Tests added for more than four discovered agents, independent groups with
+identical cwd, stable IDs across repeated discovery, changing layout without
+losing the selected pane, stale unselected entries and closing/rediscovering
+a runtime. They are not a record of executed tests.
+
+Manual validation: enable discovery, run agents on local and SSH machines,
+verify they appear without opening Machines, click each in vertical and
+horizontal layouts, switch orientation mid-stream, verify no duplicate
+view/backend, close and reopen a running agent, disconnect SSH, terminate an
+unselected agent, verify offline selected history and local workspace
+persistence. Check that adding agents does not expand an intentionally
+collapsed group or switch the current workspace.
+
+
+### Automatic discovery only (9G follow-up)
+
+This supersedes earlier manual/legacy discovery instructions in this document.
+All configured local and SSH machines use the installation locator and the
+versioned desktop chat contract. Existing saved configurations and environment-
+seeded remote entries are normalized at load: preserve discovery enabled/disabled,
+machine IDs, host aliases, authentication mode and password-store preferences;
+ignore obsolete helper, CLI and Node paths. The normalized configuration is
+written on the next explicit settings save. No automatic install, agent restart,
+password transfer or host-key trust change occurs during migration.
+
+Machines no longer exposes a manual/automatic selector or executable path
+inputs. SSH key/alias and direct password authentication remain available.
+A previously manual host must have a compatible bridge registered by a running
+Gentle Shell agent; if not, the normal installation/registration diagnostics
+apply. There is no fallback to the legacy helper. The older Rust helper remains
+in the source for compatibility tests, not as a selectable Desktop mode.
+
+Regression checks: load a legacy configuration with a remote CLI path and
+confirm the machine ID and SSH authentication survive, the source becomes
+automatic, and the discovered runtime appears in both workspace layouts.
+Check that disabled discovery remains disabled and that a missing locator
+reports its normal error rather than invoking the manual helper.
+
+
+### Workspace navigation by machine
+
+The expanded and compact vertical navigation and the horizontal workspace
+selector now group workspaces by stable machine ID. Native Desktop workspaces
+and external local sessions are under This computer, followed by separate
+groups for remote SSH machines. Remote headings use the configured host label,
+and generated workspace names omit the redundant machine suffix inside the
+group. The original model indices, tab IDs, workspace collapse state,
+activation, and external runtime identity are unchanged. Machine headings are
+navigation labels, not management controls; connection settings remain under
+Settings > Machines. The horizontal quick selector retains its existing
+recent-workspace limit; the full workspace search remains available.
+
+Verify interleaved local and remote workspaces, identical paths on two hosts,
+search by machine name, compact navigation, and orientation switching with an
+active external chat. Group ordering has a unit regression test; visual
+and platform validation remain manual.
+
+
+## Stage 10B — installed bridge diagnostics
+
+Machines has a per-host read-only **Check bridge** action and a diagnostic
+after the first successful discovery or missing-locator result. Checks use
+the same SSH authentication/host-key policy as discovery and do not start
+an agent. Reconnect refreshes the result; a successful transition from an
+unregistered source to Ready refreshes it as well. The bridge version and
+exact clean Git source are derived from package metadata and Git, not from
+the number of live sessions. The checked source is the installed checkout,
+not evidence that already-running agents loaded that revision.
+
+When a valid private locator exists, inspect its package root. Without a
+locator, inspect only the documented conventional user-owned Gentle Shell
+package paths. No search of arbitrary directories or implicit installation
+occurs. A negative result means not found in supported locations, not proof
+of absence everywhere. Multiple candidates, unsafe locators, incompatible
+protocol metadata, and failed probes are reported as unverified. A package
+can be installed but not registered; starting a new Gentle Shell agent
+registers it. A non-Git or modified checkout has an unknown revision.
+
+## Stage 10C — reviewed, pinned bridge updates
+
+A clean, supported managed checkout of the same repository at a different
+revision offers **Review update**. The target is Desktop's pinned compatible
+commit, not an unverified "latest" release, and can be older than the
+installed checkout. The review displays both current status and exact
+requested source. Custom, dirty, other-origin and ambiguous installations
+are rejected rather than overwritten; manual migration is required for
+unsupported layouts. Windows supports Desktop-owned direct extensions;
+old package-manager registrations are not automatically migrated. Windows
+replacement retains its previous checkout and checks the ownership marker,
+HEAD and dirty files before publishing. Unix retains the existing pinned
+Gentle Shell package-manager installer, which is not a transactional rollback
+implementation. The target is re-inspected before installation and after
+a successful installer exit when discovery is enabled. An exit code alone
+does not establish that the requested revision was installed. Existing
+agent processes are not restarted; new agents must load the new code.
+No background upgrades are performed.
+
+Validation pending: Rust formatting, clippy and tests; Windows local and
+SSH installation/upgrade, Unix local and SSH package-manager update, missing
+locator with installed package, no active sessions, old locator, dirty
+checkout, unsupported legacy layout, changed config during review, failed
+fetch and confirmation cancellation. Test the four-reader limit and verify
+other machines' active chats are not disconnected by diagnostics or updates.
+
+
+## Stage 10E — shared native and external chat presentation (in progress)
+
+Scheduled before stage 11; implementation has begun before the pending real-host
+10D validation at the user's request. The goal is one shared presentation layer,
+not a second imitation of the native UI. The initial implementation below still
+requires compile, test and real-host validation.
+
+Current boundary: native `SessionView` owns a `gentle_core::transcript::Transcript`,
+native transcript list and composer, plus a backend tied to `PiProcess`.
+External `ExternalAgentView` owns a separate textarea and renders the bridge's
+bounded row-based transcript through `transcript_view.rs`. Both already use
+native prose styles/Markdown components, but their remaining presentation,
+actions and lifecycle are separate.
+
+Target: shared transcript presentation model, row renderers, virtualized
+scrolling, composer and interaction chrome, with separate local RPC and
+external IPC/SSH adapters. Reuse the native components incrementally; do not
+blindly instantiate SessionView for an external runtime or start a PiProcess
+to view it. Keep ownership, capability availability and host trust explicit.
+Whether to extract a shared view entity or eventually consolidate SessionView
+is a design decision to settle after the dependency inventory.
+
+- 10E.1 — inventory native rendering, event and composer dependencies;
+  define the shared presentation contract and capability flags, preserving
+  the native path and testing it before migrating external rendering.
+- 10E.2 — adapt validated bridge snapshot/delta rows into shared transcript
+  items. Preserve source/instance identity, ordering, stable message IDs,
+  incremental streaming, reset/reconnect and truncation/unsupported-content
+  markers. Cover tool calls/results, thinking, Markdown and fenced code;
+  never fabricate missing information or tool state.
+- 10E.3 — share the native message renderers and transcript list, including
+  bubbles, spacing, fonts, theme, code copy, safe selection/search, folding,
+  scrolling and streaming indicators. Preserve native performance and
+  external transcript memory bounds.
+- 10E.4 — share composer chrome and supported behavior (send, Stop, draft,
+  keyboard shortcuts and status), routing only supported actions through
+  the correct adapter. Unsupported model/effort, attachments, permissions,
+  slash commands, session operations and modal actions remain hidden or
+  clearly disabled until the bridge supports them. Stage 11 extends
+  capabilities, rather than introducing a second presentation.
+- 10E.5 — retire duplicated external-only presentation once equivalent
+  behavior is covered. Validate native/external, local/SSH, Windows/Linux/
+  macOS and both tab layouts. Compare equivalent transcript fixtures at
+  the same theme, font scale and viewport; exercise streaming, reconnect,
+  copy, folding, draft preservation and Stop. Closing an external view
+  must only release its reader, never terminate or spawn the original agent.
+
+Security boundary: do not inherit native local-file reads, image/URL loading,
+path actions, shell execution or repository operations for remote content.
+Such actions require host-aware capabilities and separate explicit design.
+The bridge remains the source of truth for remote session state. Retain
+offline history and draft, prevent duplicate messages/readers, and do not
+regress native chats, workspace grouping, or the existing reader limit.
+
+Acceptance: equivalent supported content and actions use the same shared
+renderer and composer components with the same visual result. Differences
+are limited to connection identity/status and genuinely unsupported
+capabilities. Add automated adapter, UI regression and lifecycle tests,
+plus real-host visual verification before closing the stage.
+
+
+### Stage 10E implementation — first shared presentation pass
+
+The external adapter converts validated bridge rows into
+`gentle_core::transcript::Item` only for presentation, with separate transport
+ownership and stable row IDs. It preserves known text, thoughts, tool
+completion/error state and explicit unsupported/truncated content. Remote
+images are not loaded; missing tool facts are not invented. The native and
+external renderers now share the user-bubble frame, long-message folding,
+answer typography, code-copy header, notice cards, thinking header and
+tool-step header/summary, and responsive centered conversation width.
+External tool bodies remain plain display-only output.
+
+External views reuse the native TranscriptList's virtual list state with
+incremental row remeasurement and tail following, replacing 40-row pages.
+Snapshot epochs and per-row revisions invalidate stale row measurements;
+fold controls identify rows by stable bridge IDs. A disconnected partial
+answer remains visible with a warning. Existing bridge row/byte/reader
+bounds remain unchanged.
+
+The five native Appearance composer layouts (Card, Bar, Prompt, Pill,
+Soft) and the send/stop action styles are shared. The native owner still
+supplies RPC-specific model, attachment, usage and modal controls. The
+external owner retains its read-only override, draft, pending/uncertain
+submission state and turn-checked Stop. It uses the same Appearance setting
+and does not spawn or terminate a local backend.
+
+Still pending before calling 10E complete: compile and execute regression
+tests, compare native/external screenshots and live streaming; share the
+remaining full message rendering orchestration, advanced Markdown/code
+preview layout, tool body and grouped-step rendering, live animations,
+scroll rail/search and native Prompt status strip. Do not enable local
+file/remote path actions, GenUI/modals, model/effort or unsupported
+shortcuts simply for appearance parity. The two view owners still exist;
+this pass shares substantial presentation primitives, not a fully unified
+SessionView/backend abstraction. Tests added cover adapter semantics,
+remote image placeholders, row revisions and changed-suffix detection.
+No test execution is claimed.
+
+
+### Stage 10E.5 — shared advanced presentation (implementation pass)
+
+The native and external owners share assistant block ordering and visibility,
+answer and bubble layout, code cards and preview folding (copy uses the full
+source), copy controls, tool input/diff and output bodies, tool-run headings,
+the five composer frames and action styles, and Prompt's edge-to-edge status
+strip. External tool calls and persisted results are paired only by unique
+protocol ID and matching name; unmatched calls remain visible. Completed
+text-only tool runs fold across invisible matched call rows. Failed, unknown,
+truncated and unsupported results remain outside runs. Search and navigation
+expand collapsed runs as needed. The external virtual list uses native
+row weight estimates, message marks and the latest-output button; all list
+state access occurs outside virtual row callbacks. The animation overlay uses
+native working indicators, live answer petal and composer orbit, with the
+live layer drawn outside the cached workspace pane.
+
+Native local-only file/URL loading, diagram execution, GenUI, permissions,
+attachments, model/effort selection and slash actions are not inherited by
+the external owner. The remote-send toggle and original agent
+ownership remain unchanged. No bridge protocol changes or reinstall are
+required for these presentation changes.
+
+Regression tests cover tool pairing/summary grouping, search, and headless
+GPUI expansion of a grouped external run, in addition to populated virtual
+row rendering from the prior fix. Compilation and actual test execution on
+the target remain pending. The remaining parity limitations are the native
+rail's drag thumb/glide behavior, identical post-stream fade/elapsed timing,
+native specialized surfaces, and consolidation of the transport-specific
+view owners. External search is row-based and does not highlight individual
+matches. The native chat still uses its own RPC lifecycle and the external
+chat its own bridge lifecycle. These owners should not be merged by
+constructing a local PiProcess for a remote agent. Treat the presentation
+work as implemented to the scope above, not as proof of complete visual
+parity or a closed validation gate.
+
+
+### Shared composer layout and unavailable controls
+
+Native and external chats now use the same composer layout and bottom dock
+for Card, Bar, Prompt, Pill and Soft. External chat always shows the composer,
+even in read-only mode; the text field and send action respect connection and
+the local read-only override. Model and effort selectors, attachments, context
+and compaction, usage/cost and plan limits occupy native control positions
+but are grey, disabled and have no local picker/action handlers. Unknown
+metrics are not displayed as zero or substituted from the local machine.
+Responsive layout retains the native narrow-pane rules. Remote identity,
+reconnect, search and send authorization remain compact additional chrome.
+The updated bridge enables control by default; the original terminal can revoke it.
+The view owners and remaining specialized native surfaces are not merged
+by this change. Compile, clippy and actual GPUI visual testing are pending.
+
+
+### Default external communication
+
+Desktop's newly opened external chats now start with sending enabled. The
+recommended bridge revision is `64af0b1cd29330d5ecb548c1be535937ebedda85`,
+which enables control for each newly created UI-enabled runtime. Existing
+machines need the updated extension and a fresh runtime to load the code.
+The Desktop read-only switch and the original TUI's disable/enable commands
+remain available. Both overrides are scoped to their current view/runtime;
+new views and new runtimes default to enabled. Saved discovery settings and
+SSH authentication are unchanged. This authorizes clients already able to
+access the private same-user socket or authenticated Windows pipe; there is
+no separate per-client grant. No prompt or Stop is dispatched just by opening
+a chat. Host busy/turn guards, request deduplication, local permissions and
+uncertain-outcome handling remain in force. Verification requires Desktop
+build/tests and updated real-host smoke tests.
+
+
+### Stage 10 checkpoint — 2026-12-02
+
+The project operator reports the current implementation working on their
+Windows PC and explicitly chooses to proceed without the separate stage 10D
+multiplatform validation pass. Stage 10E is accepted for continued development
+within its documented implementation scope. Stage 10D is deferred, not
+passed; no additional test execution, Linux/macOS certification, or full
+visual parity is claimed. Existing limitations remain tracked for hardening
+before release. Next development stage: 11A, remote model and reasoning effort
+selection, through the bridge and existing shared composer controls. Keep
+normal regression tests for new changes and the original runtime as the
+authority for capabilities and selected values.
+
+
+## Stage 11 — advanced external capabilities (implementation pass)
+
+Desktop is pinned to bridge revision `ec94aa8be6bada77b83c7e27a3833e3ba1080fe9`.
+Update the bridge on each machine and start a fresh runtime. The older bridge
+continues to support the stage 9 chat but advanced controls remain disabled.
+
+- 11A: native-styled composer selectors use the original runtime model catalog
+  and supported reasoning levels, with capability and idle guards. Selected
+  views refresh state during discovery updates (throttled to 15 seconds),
+  and after mutations. Current values are host-authoritative, not local
+  defaults; the existing private IPC and SSH locator are reused.
+- 11B: Actions → New agent (or the workspace New Agent action) opens an
+  explicit confirmation. A trusted Unix project with tmux and gentle-shell
+  on PATH can launch an independent persistent TUI in that project. The
+  new agent appears only when discovery observes its bridge registration.
+  The launch receipt contains the tmux session name. No local fallback and
+  no Windows launcher yet.
+- 11C: Actions includes the available host command names, typed rename and
+  compaction, plus a read-only context metric when reported. Generic slash
+  commands, third-party permission events and extension modals are not
+  forwarded: those still require the original terminal. Never bypass the
+  original runtime's approval policy.
+- 11D: Actions includes a bounded project browser and UTF-8 preview/editor,
+  revision-checked saves of complete files up to 12,000 bytes, and Git
+  status, history, diff and explicit stage/unstage of selected files.
+  Git requires the workspace to be the repository root. Symlinks, traversal,
+  Git metadata and untrusted projects are rejected. Unsaved file drafts
+  block file navigation until saved or discarded. No arbitrary Git arguments,
+  commit, checkout, push, full native editor integration or new-file creation.
+  The optimistic revision guard does not provide a transaction against all
+  concurrent changes.
+
+New operations are capability-aware and require a live target; mutations
+require idle host admission and remain deduplicated within the original
+runtime. No automatic retries. File/Git actions do not invoke desktop-local
+filesystem tools. Normal host permissions, explicit remote disable and
+transport authentication are unchanged. The user deferred the separate
+stage 10D multiplatform validation, but regression and real-host tests for
+stage 11 still need execution. This is an initial implementation across
+all four sub-stages, not full feature parity or a passed validation gate.
+
+
+### Stage 11E/G/H/K — workspace integration follow-up
+
+The remote footer no longer displays "text only" or an ambiguous "Read only"
+button. Read-only is a toggle in Actions, off by default; a warning is visible
+only while read-only is enabled. Attachment controls remain disabled.
+
+11E: Files, Changes and History are routed from the existing workspace
+right-side rail to a dock tied to the selected external agent, never the
+local tree. It shares native sidebar tabs, file row shell and file icons,
+supports directory filtering, bounded remote file preview/edit and revision
+checks, Git status/log/diff, branch listing and per-file stage/unstage.
+Unsupported new-file, new-folder and commit controls are disabled. The full
+native editor, Git graph, per-commit diff and recursive file search still
+need a provider abstraction; the current project content remains a distinct
+remote renderer inside the native dock.
+
+11G: submit typed slash commands directly in the external composer:
+ /model provider/model, /thinking level, /name or /rename title, /compact,
+ /files [relative-folder], /git, /git-status, /git-history, /git-diff,
+ /git-branches, /session and /help. Unsupported commands remain refused and
+ drafts are retained. No arbitrary host command or shell forwarding.
+
+11H: compatible extensions can delegate confirm/select/input dialogs through
+the bridge's explicit event contract. Desktop displays only the actual
+pending dialog and checks the runtime identity and dialog ID on response.
+No automatic approval; denial, cancellation and expiry are distinct.
+Ordinary host UI prompts are shown as waiting on the original terminal;
+responding to those requires a host-side API or integration in the
+permission extension. Do not intercept or bypass local permission policy.
+
+11K: composer chips reuse native popovers for actual session tokens,
+cache usage, reported costs and available context metrics. Plan windows
+are populated from observed Codex/Anthropic response headers or a cooperating
+provider extension; absent, expired or stale values remain unavailable.
+These are observed usage estimates, not billing records or live account
+polls. Other provider integrations remain pending.
+
+Recommended bridge revision: `ad35a4350d374d4718bb9ee18bb69fd18bcb147c`. Install/update on each machine
+and start a fresh agent runtime. Added tests but no full build or real-host
+validation has been run in this environment. These are partial implementations
+of 11E and 11H, and supported-subset implementations of 11G/K; do not claim
+full native parity or unrestricted remote permissions.

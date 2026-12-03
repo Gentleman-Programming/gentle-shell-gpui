@@ -3,7 +3,8 @@
 //! composer, its pickers, dialogs and overlays live in the child modules.
 
 use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,7 +21,6 @@ use super::state::BackendStatus;
 use super::{CONTEXT, SessionView};
 use crate::shared::overlay::LiveSlots;
 use crate::shared::ui;
-use gentle_core::input_style::InputStyle;
 use gentle_core::tools;
 use gentle_core::transcript::steps::{self, StepKind};
 use gentle_core::transcript::{Block, Item, NoticeLevel, ToolStatus, assistant_visible};
@@ -28,6 +28,7 @@ use gentle_core::transcript::{Block, Item, NoticeLevel, ToolStatus, assistant_vi
 mod activity;
 mod cards;
 mod composer;
+pub(crate) use composer::{ComposerLayout, external_composer_controls, external_effort_button, external_model_button, external_stat_chip, shared_action_ring, shared_attach_button, shared_composer_dock, shared_composer_layout, shared_composer_shell, shared_style_action};
 mod dialogs;
 mod effort;
 mod history_picker;
@@ -38,6 +39,7 @@ mod paths;
 mod permissions;
 mod plan_limits;
 mod rail;
+pub(crate) use rail::shared_jump_down;
 mod review;
 mod session_details;
 mod slash_menu;
@@ -479,18 +481,10 @@ impl SessionView {
                     column = if code {
                         if let Some(block) = block {
                             column.child(
-                                div()
-                                    .id(SharedString::from(format!(
+                                shared_code_card(SharedString::from(format!(
                                         "answer-code-card-{}-{}-{}",
                                         segment_key.0, segment_key.1, segment.range.start
                                     )))
-                                    .w_full()
-                                    .min_w_0()
-                                    .rounded_lg()
-                                    .border_1()
-                                    .border_color(ui::border())
-                                    .p(rems(10. / 16.))
-                                    .bg(ui::surface())
                                     .child(code_block_header(&block, cx))
                                     .child(
                                         div()
@@ -502,15 +496,7 @@ impl SessionView {
                                             })
                                             .child(
                                                 view.style(
-                                                    ui::prose_style().code_block(
-                                                        StyleRefinement::default()
-                                                            .rounded_md()
-                                                            .bg(ui::well())
-                                                            .border_1()
-                                                            .border_color(ui::border())
-                                                            .pt(rems(14. / 16.))
-                                                            .line_height(relative(1.7)),
-                                                    ),
+                                                    ui::prose_style().code_block(shared_code_style()),
                                                 )
                                                 .code_block_actions(|_, _, _| div()),
                                             ),
@@ -1223,56 +1209,18 @@ impl SessionView {
                 streaming,
                 error,
             } => {
-                let mut column = v_flex().w_full().gap_3();
-                // The answer shows whole once the message ends, not as it
-                // streams in: half-built tables and lists jump around.
-                let has_text = !*streaming
-                    && blocks
-                        .iter()
-                        .any(|b| matches!(b, Block::Text(t) if !t.is_empty()));
-                // While the agent writes, the petal line beside the answer
-                // marks it live (the composer's orbit is the turn's one
-                // moving indicator); when it's done, the line fades and the
-                // text, shown whole at once, fades in along it.
+                let has_text = !*streaming && blocks.iter().any(|b| matches!(b, Block::Text(t) if !t.is_empty()));
                 let settle = self.answer_settle(ix, *streaming);
                 let text_alpha = settle.map_or(1., |k| k * k * (3. - 2. * k));
-                let mut thinking_live = false;
-                // The answer starts a step away from the thought before it,
-                // so the eye finds where to begin reading.
-                let mut after_thought = false;
-                for (block_ix, block) in blocks.iter().enumerate() {
-                    match block {
-                        Block::Text(_) if *streaming => {}
-                        Block::Text(text) => {
-                            if let Some((state, ..)) = self.markdown.get(&(ix, block_ix)) {
-                                column = column.child(
-                                    div()
-                                        .opacity(text_alpha)
-                                        .when(std::mem::take(&mut after_thought), |d| {
-                                            d.pt(rems(8. / 16.))
-                                        })
-                                        .text_size(rems(14. / 16.))
-                                        .text_color(ui::fg())
-                                        .child(self.markdown_view(
-                                            state,
-                                            text,
-                                            ("mermaid-install", ix * 64 + block_ix),
-                                            (ix, block_ix),
-                                            cx,
-                                        )),
-                                );
-                            }
-                        }
-                        Block::Thinking(text) if !text.trim().is_empty() => {
-                            let live = *streaming && block_ix + 1 == blocks.len();
-                            thinking_live |= live;
-                            after_thought = true;
-                            column =
-                                column.child(self.render_thinking(ix, block_ix, text, live, cx));
-                        }
-                        _ => {}
-                    }
-                }
+                let (mut column, thinking_live) = shared_assistant_blocks(
+                    blocks, *streaming, text_alpha, cx,
+                    |block_ix, text, cx| {
+                        self.markdown.get(&(ix, block_ix)).map(|(state, ..)| {
+                            self.markdown_view(state, text, ("mermaid-install", ix * 64 + block_ix), (ix, block_ix), cx)
+                        })
+                    },
+                    |block_ix, text, live, cx| self.render_thinking(ix, block_ix, text, live, cx),
+                );
                 if *streaming && !thinking_live {
                     let since = self.live.turn.map(|t| t.elapsed());
                     column = column.child(working_indicator(
@@ -1365,18 +1313,7 @@ impl SessionView {
     /// text while the agent writes; once the answer is done it draws back
     /// up and fades out, and finished answers have none.
     fn petal_line(&self, settle: Option<f32>, narrow: bool) -> Option<Div> {
-        let settle = settle.filter(|k| *k < 1.)?;
-        let k = ease_out_quint()(settle);
-        Some(
-            div()
-                .absolute()
-                .top(px(2.))
-                .h(relative(1. - k))
-                .left(rems((if narrow { -8. } else { -14. }) / 16.))
-                .w(px(2.))
-                .rounded_full()
-                .bg(ui::petal().opacity(0.75 * (1. - k))),
-        )
+        shared_petal_line(settle, narrow)
     }
 
     /// Answer `ix` just finished: fade its petal line (frames are asked
@@ -1414,45 +1351,10 @@ impl SessionView {
         // Live thoughts read along; finished ones fold away. A click flips either.
         let open = live != self.expanded.contains(&key);
         let elapsed = self.live.thinking.get(&(ix, block_ix)).map(Span::elapsed);
-        let star = div()
-            .text_color(if live { ui::info() } else { ui::faint() })
-            .child("✳");
-        v_flex()
-            .w_full()
-            .gap_1p5()
-            .child(
-                h_flex()
-                    .id(("thinking", key))
-                    .gap_1p5()
-                    .cursor_pointer()
-                    .text_size(rems(13. / 16.))
-                    .italic()
-                    .text_color(ui::muted())
-                    .hover(|s| s.text_color(ui::fg()))
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(key, cx)))
-                    .child(star)
-                    // Live, its time counts up once a second.
-                    .when(live, |this| this.child(ui::each_second()))
-                    .child(if live { "Thinking…" } else { "Thought" })
-                    .when_some(elapsed, |this, d| {
-                        this.child(
-                            div()
-                                .font_family(ui::mono())
-                                .text_size(ui::code_rems(11.))
-                                .text_color(ui::faint())
-                                .child(ui::format_duration(d.as_millis() as u64)),
-                        )
-                    })
-                    .child(
-                        Icon::new(if open {
-                            IconName::ChevronUp
-                        } else {
-                            IconName::ChevronDown
-                        })
-                        .xsmall()
-                        .text_color(ui::faint()),
-                    ),
-            )
+        v_flex().w_full().gap_1p5().child(
+            shared_thought_header(("thinking", key), live, open, elapsed)
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle(key, cx))),
+        )
             .when(open, |this| {
                 // Trimmed once per change of the item, not per frame.
                 let shown = match self.list.prepared(ix) {
@@ -1576,19 +1478,7 @@ impl SessionView {
 
     /// Under a finished answer, shown on hover: copy it.
     fn render_answer_actions(&self, ix: usize, cx: &mut Context<Self>) -> Div {
-        h_flex()
-            .h(rems(20. / 16.))
-            .mt(rems(-4. / 16.))
-            .invisible()
-            .group_hover("assistant", |s| s.visible())
-            .child(
-                Button::new(("copy-answer", ix))
-                    .ghost()
-                    .xsmall()
-                    .text_color(ui::faint())
-                    .icon(Icon::new(IconName::Copy))
-                    .tooltip("Copy answer")
-                    .on_click(cx.listener(move |this, _, _, cx| {
+        shared_copy_action(("copy-answer", ix), false, None, cx.listener(move |this, _, _, cx| {
                         let Some(Item::Assistant { blocks, .. }) = this.transcript.items.get(ix)
                         else {
                             return;
@@ -1602,30 +1492,12 @@ impl SessionView {
                             .collect::<Vec<_>>()
                             .join("\n\n");
                         this.copy_text(text, cx);
-                    })),
-            )
+                    }))
     }
 
     /// Under a message you sent, shown on hover: copy its text.
     fn render_message_actions(&self, ix: usize, cx: &mut Context<Self>) -> Div {
-        h_flex()
-            .w_full()
-            .justify_end()
-            .h(rems(20. / 16.))
-            .mt(px(2.))
-            .invisible()
-            .group_hover("user", |s| s.visible())
-            .child(
-                div()
-                    .debug_selector(move || format!("copy-message-{ix}"))
-                    .child(
-                        Button::new(("copy-message", ix))
-                            .ghost()
-                            .xsmall()
-                            .text_color(ui::faint())
-                            .icon(Icon::new(IconName::Copy))
-                            .tooltip("Copy message")
-                            .on_click(cx.listener(move |this, _, _, cx| {
+        shared_copy_action(("copy-message", ix), true, Some(format!("copy-message-{ix}")), cx.listener(move |this, _, _, cx| {
                                 let Some(item @ Item::User { text, images }) =
                                     this.transcript.items.get(ix)
                                 else {
@@ -1641,9 +1513,7 @@ impl SessionView {
                                     ),
                                 };
                                 this.copy_text(copied.to_string(), cx);
-                            })),
-                    ),
-            )
+                            }))
     }
 
     fn render_card(
@@ -1838,90 +1708,11 @@ impl SessionView {
         fold: Option<(usize, bool)>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let (title_color, title_weight, subject_color) = match style {
-            StepRowStyle::Quiet => (ui::muted(), FontWeight::NORMAL, ui::faint()),
-            StepRowStyle::Card => (ui::champagne(), FontWeight::SEMIBOLD, ui::muted()),
-        };
-        h_flex()
-            .id(id)
-            .debug_selector(|| format!("step-row:{}:{}", spec.title, spec.subject))
-            .px_3()
-            .py_2()
-            .gap_2()
-            .min_w_0()
-            .when_some(fold, |this, (key, _)| {
-                this.cursor_pointer()
-                    .rounded_lg()
-                    .hover(|s| s.bg(ui::surface_hover()))
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(key, cx)))
-            })
-            .child(icon)
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_shrink(1.)
-                    .max_w(rems(420. / 16.))
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .text_size(rems(13. / 16.))
-                    .font_weight(title_weight)
-                    .text_color(title_color)
-                    .child(spec.title.clone()),
-            )
-            .when_some(spec.chip.clone(), |this, chip| {
-                this.child(ui::chip(chip, ui::info()).flex_shrink_0())
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .font_family(ui::mono())
-                    .text_size(ui::code_rems(12.))
-                    .text_color(subject_color)
-                    .child(spec.subject.clone()),
-            )
-            .when_some(spec.added, |this, n| {
-                this.child(
-                    div()
-                        .font_family(ui::mono())
-                        .text_size(ui::code_rems(12.))
-                        .text_color(ui::success())
-                        .child(format!("+{n}")),
-                )
-            })
-            .when_some(spec.removed, |this, n| {
-                this.child(
-                    div()
-                        .font_family(ui::mono())
-                        .text_size(ui::code_rems(12.))
-                        .text_color(ui::danger())
-                        .child(format!("−{n}")),
-                )
-            })
-            .when_some(duration, |this, d| {
-                this.child(
-                    div()
-                        .font_family(ui::mono())
-                        .text_size(ui::code_rems(11.))
-                        .text_color(ui::faint())
-                        .child(ui::format_duration(d.as_millis() as u64)),
-                )
-            })
-            .when_some(fold, |this, (_, up)| {
-                this.child(
-                    Icon::new(if up {
-                        IconName::ChevronUp
-                    } else {
-                        IconName::ChevronDown
-                    })
-                    .xsmall()
-                    .text_color(ui::faint()),
-                )
-            })
+        shared_step_header(id, spec, icon, style, duration, fold.map(|(_, open)| open))
+            .when_some(fold, |this, (key, _)| this.cursor_pointer().rounded_lg()
+                .hover(|s| s.bg(ui::surface_hover()))
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle(key, cx))))
+
     }
 
     /// A command, file body or diff (`lines` long), clipped from the bottom with a fade.
@@ -1934,82 +1725,9 @@ impl SessionView {
         rows: &BodyLines,
         cx: &mut Context<Self>,
     ) -> Div {
-        let max = if diff { DIFF_LINES } else { INPUT_LINES };
-        let open = self.expanded.contains(&key);
-        let shown_max = if open { 400 } else { max };
-        let hidden = lines.saturating_sub(shown_max);
-        let shown = rows.get(open, || {
-            let (shown, _) = head_slice(text, lines, shown_max);
-            shown
-                .lines()
-                .map(|line| {
-                    if diff {
-                        CodeLine::diff(line)
-                    } else {
-                        CodeLine::plain(line)
-                    }
-                })
-                .collect()
-        });
-        let more = lines.saturating_sub(max);
-        let clipped = !open && hidden > 0;
-        let lines = v_flex()
-            .relative()
-            .py_2()
-            .overflow_hidden()
-            .children(shown.iter().map(|line| {
-                if diff {
-                    diff_row(line)
-                } else {
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .px_3()
-                        .whitespace_normal()
-                        .text_color(ui::fg())
-                        .child(line.text.clone())
-                }
-            }))
-            .when(clipped, |this| {
-                this.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .h(rems(28. / 16.))
-                        .bg(linear_gradient(
-                            180.,
-                            linear_color_stop(ui::well().opacity(0.), 0.),
-                            linear_color_stop(ui::well(), 1.),
-                        )),
-                )
-            });
-        ui::well_box()
-            .w_full()
-            .overflow_hidden()
-            .child(lines)
-            .when(open && hidden > 0, |this| {
-                this.child(
-                    div()
-                        .px_3()
-                        .pb_1()
-                        .text_color(ui::faint())
-                        .child(format!("… {hidden} more lines not shown")),
-                )
-            })
-            .when(more > 0, |this| {
-                this.child(div().pb_1().child(self.fold_toggle(
-                    key,
-                    if open {
-                        "Show less".into()
-                    } else {
-                        format!("{more} more lines")
-                    },
-                    open,
-                    cx,
-                )))
-            })
+        shared_code_well(text, lines, diff, rows, self.expanded.contains(&key),
+            |label, up| self.fold_toggle(key, label, up, cx))
+
     }
 
     /// Command output (`lines` long), clipped from the top so the latest lines show.
@@ -2021,54 +1739,9 @@ impl SessionView {
         rows: &BodyLines,
         cx: &mut Context<Self>,
     ) -> Div {
-        let open = self.expanded.contains(&key);
-        let shown_max = if open { 200 } else { OUTPUT_LINES };
-        let hidden = lines.saturating_sub(shown_max);
-        let shown = rows.get(open, || {
-            let (shown, _) = tail_slice(body, lines, shown_max);
-            shown.lines().map(CodeLine::plain).collect()
-        });
-        let more = lines.saturating_sub(OUTPUT_LINES);
-        v_flex()
-            .w_full()
-            .pt_1p5()
-            .pb_1()
-            .when(more > 0, |this| {
-                this.child(self.fold_toggle(
-                    key,
-                    if open {
-                        "Show fewer lines".into()
-                    } else {
-                        format!("{more} earlier lines")
-                    },
-                    !open,
-                    cx,
-                ))
-            })
-            .child(
-                v_flex()
-                    .px_3()
-                    .py_1()
-                    .overflow_hidden()
-                    .font_family(ui::mono())
-                    .text_size(ui::code_rems(12.))
-                    .text_color(ui::muted())
-                    .when(open && hidden > 0, |this| {
-                        this.child(
-                            div()
-                                .text_color(ui::faint())
-                                .child(format!("… {hidden} earlier lines not shown")),
-                        )
-                    })
-                    .children(shown.iter().map(|line| {
-                        div()
-                            .debug_selector(|| "output-wrap-padding-row".into())
-                            .w_full()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .child(line.text.clone())
-                    })),
-            )
+        shared_output_block(body, lines, rows, self.expanded.contains(&key),
+            |label, up| self.fold_toggle(key, label, up, cx))
+
     }
 
     /// A folded message's "N more lines" / "Show less", if it folds.
@@ -2113,27 +1786,8 @@ impl SessionView {
         up: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        h_flex()
-            .id(("fold", key))
-            .gap_1()
-            .px_3()
-            .py_0p5()
-            .font_family(cx.theme().font_family.clone())
-            .text_size(rems(11. / 16.))
-            .text_color(ui::muted())
-            .cursor_pointer()
-            .hover(|s| s.text_color(ui::fg()))
+        shared_fold_toggle(("fold", key), label, up, cx)
             .on_click(cx.listener(move |this, _, _, cx| this.toggle(key, cx)))
-            .debug_selector(|| format!("fold:{label}"))
-            .child(label)
-            .child(
-                Icon::new(if up {
-                    IconName::ChevronUp
-                } else {
-                    IconName::ChevronDown
-                })
-                .xsmall(),
-            )
     }
 }
 
@@ -2161,59 +1815,9 @@ impl SessionView {
                 _ => None,
             })
             .sum();
-        let parts = steps::run_summary(items, run)
-            .into_iter()
-            .enumerate()
-            .flat_map(|(n, (kind, count))| {
-                let icon = kind_icon(kind);
-                let separator =
-                    (n > 0).then(|| div().text_color(ui::faint()).child("·").into_any_element());
-                separator.into_iter().chain([h_flex()
-                    .gap_2()
-                    .flex_shrink_0()
-                    .child(Icon::new(icon).small().text_color(step_tone(icon)))
-                    .child(div().text_color(ui::muted()).child(kind.label(count)))
-                    .into_any_element()])
-            });
-        h_flex()
-            .id(("run", start))
-            .w_full()
-            .px_3()
-            .py_2()
-            .gap_2()
-            .min_w_0()
-            .cursor_pointer()
-            .rounded_lg()
-            .hover(|s| s.bg(ui::surface_hover()))
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(start, cx)))
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .gap_2()
-                    .whitespace_nowrap()
-                    .text_size(rems(13. / 16.))
-                    .children(parts),
-            )
-            .when(!took.is_zero(), |this| {
-                this.child(
-                    div()
-                        .font_family(ui::mono())
-                        .text_size(ui::code_rems(11.))
-                        .text_color(ui::faint())
-                        .child(ui::format_duration(took.as_millis() as u64)),
-                )
-            })
-            .child(
-                Icon::new(if open {
-                    IconName::ChevronUp
-                } else {
-                    IconName::ChevronDown
-                })
-                .xsmall()
-                .text_color(ui::faint()),
-            )
+        shared_run_line(("run", start), steps::run_summary(items, run), took, open,
+            cx.listener(move |this, _, _, cx| this.toggle_group(start, cx)))
+
     }
 
     /// One row of the transcript list; `cx.processor` calls it for the
@@ -2222,8 +1826,7 @@ impl SessionView {
         let Some(row) = self.list.row(ix) else {
             return div().into_any_element();
         };
-        let narrow =
-            self.pane_width.get() < f32::from(rems(NARROW / 16.).to_pixels(window.rem_size()));
+        let narrow = chat_is_narrow(self.pane_width.get(), window.rem_size());
         let hero = self.hero_shown();
         // `render_backend_state` shows something unless the backend is ready.
         let header = hero || !self.backend.is_ready();
@@ -2336,21 +1939,7 @@ impl SessionView {
             }
             _ => false,
         };
-        h_flex()
-            .w_full()
-            .justify_center()
-            .child(
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .max_w(rems(760. / 16.))
-                    .map(|d| if narrow { d.px_3() } else { d.px_6() })
-                    // The column's top padding before each row.
-                    .when(!tight, |d| d.pt(rems(24. / 16.)))
-                    .when(card_gap, |d| d.pt(rems(8. / 16.)))
-                    .child(content),
-            )
-            .into_any_element()
+        shared_chat_row(content, narrow, tight, card_gap).into_any_element()
     }
 }
 
@@ -2387,7 +1976,7 @@ impl Render for SessionView {
         let scroll = self.scroll_estimate();
         let width = self.pane_width.clone();
         let view = cx.entity_id();
-        let narrow = self.pane_width.get() < f32::from(rems(NARROW / 16.).to_pixels(rem_size));
+        let narrow = chat_is_narrow(self.pane_width.get(), rem_size);
         // An expanded generative UI surface takes the conversation's place;
         // the composer stays, to talk about it. A web view there hides while
         // the `/` menu, which opens over it, is up, or the tab isn't shown.
@@ -2515,32 +2104,11 @@ impl Render for SessionView {
                 let (composer, strip) = self.render_composer(rem_size, cx);
                 // Bar docks the composer in a strip across the pane, on a
                 // hairline; Prompt adds its status strip along the bottom.
-                let dock = super::input_style::style(cx) == InputStyle::Bar;
-                main.child(
-                    h_flex()
-                        .w_full()
-                        .justify_center()
-                        .map(|d| if narrow { d.px_3() } else { d.px_6() })
-                        .when(dock, |d| {
-                            d.pt_3()
-                                .border_t_1()
-                                .border_color(ui::border())
-                                .bg(ui::surface().opacity(0.35))
-                                // Its bottom corners follow the pane's.
-                                .rounded_b_xl()
-                        })
-                        .pb_2()
-                        .child(
-                            // The `@` menu opens over the composer, above it.
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .max_w(rems(720. / 16.))
-                                .gap_1p5()
-                                .children(self.render_path_menu(cx))
-                                .child(composer),
-                        ),
-                )
+                main.child(shared_composer_dock(
+                    super::input_style::style(cx), narrow,
+                    v_flex().w_full().min_w_0().gap_1p5()
+                        .children(self.render_path_menu(cx)).child(composer),
+                ))
                 .children(strip)
             })
             // The Todos island floats over the top of the conversation, where
@@ -2780,6 +2348,15 @@ struct SkillText {
     body: SharedString,
 }
 
+fn folded_user_markdown(markdown: &str) -> Option<(SharedString, usize)> {
+    let lines = line_count(markdown);
+    (lines > USER_LINES + USER_SLACK).then(|| {
+        let (head, _) = head_slice(markdown, lines, USER_LINES);
+        let head = gentle_core::markdown::trim_folded(head);
+        (SharedString::from(head.to_string()), lines - line_count(head))
+    })
+}
+
 impl BubbleText {
     fn new(text: &str) -> Self {
         Self::from_prompt(text, "")
@@ -2794,16 +2371,7 @@ impl BubbleText {
         let text = block.map_or(text, |block| block.args.unwrap_or_default());
         let (body, files) = attachments::split_files(text);
         let markdown = gentle_core::markdown::sent_message(&attachments::chip_text(body));
-        let lines = line_count(&markdown);
-        let folded = (lines > USER_LINES + USER_SLACK).then(|| {
-            let (head, _) = head_slice(&markdown, lines, USER_LINES);
-            let head = gentle_core::markdown::trim_folded(head);
-            // The blank lines trimmed off its end are hidden too.
-            (
-                SharedString::from(head.to_string()),
-                lines - line_count(head),
-            )
-        });
+        let folded = folded_user_markdown(&markdown);
         Self {
             markdown: markdown.into(),
             files: files.into_iter().map(SharedString::from).collect(),
@@ -3227,6 +2795,19 @@ fn message_body(text: &str) -> &str {
 /// shows load only from `data:` URLs (decoded into `embedded`) and local
 /// files: one linked on the network shows nothing, so a message fetches
 /// nothing.
+fn shared_user_bubble_body() -> Div {
+    v_flex()
+        .min_w_0()
+        .max_w(rems(560. / 16.))
+        .gap_2()
+        .px_4()
+        .py_2p5()
+        .rounded_2xl()
+        .bg(ui::raised())
+        .text_size(rems(14. / 16.))
+        .text_color(ui::fg())
+}
+
 fn user_bubble(
     ix: usize,
     shown: &BubbleText,
@@ -3246,16 +2827,7 @@ fn user_bubble(
     // min_w_0 on both levels: without it the bubble's minimum width is its
     // unwrapped text, so in a narrow pane it overflows (clipped on the left).
     h_flex().w_full().min_w_0().justify_end().child(
-        v_flex()
-            .min_w_0()
-            .max_w(rems(560. / 16.))
-            .gap_2()
-            .px_4()
-            .py_2p5()
-            .rounded_2xl()
-            .bg(ui::raised())
-            .text_size(rems(14. / 16.))
-            .text_color(ui::fg())
+        shared_user_bubble_body()
             .when_some(skill.map(|(_, row)| row), |this, row| {
                 this.child(
                     // The row's own padding, undone so its label lines up
@@ -3503,6 +3075,56 @@ fn folder_missing_action(id: &'static str, style: impl FnOnce(Button) -> Button)
         .child(style(Button::new(id).small()).min_w_0().flex_shrink(1.))
 }
 
+/// Both transports use the same ordering, spacing and visibility rules.
+/// Only Markdown resolution and fold state are supplied by the owner.
+fn shared_assistant_blocks<C>(
+    blocks: &[Block], streaming: bool, text_alpha: f32, cx: &mut C,
+    mut markdown: impl FnMut(usize, &str, &mut C) -> Option<Div>,
+    mut thought: impl FnMut(usize, &str, bool, &mut C) -> Div,
+) -> (Div, bool) {
+    let mut column = v_flex().w_full().gap_3();
+    let mut after_thought = false;
+    let mut thinking_live = false;
+    for (index, block) in blocks.iter().enumerate() {
+        match block {
+            Block::Text(text) if !streaming => {
+                if let Some(body) = markdown(index, text, cx) {
+                    column = column.child(shared_answer_body().opacity(text_alpha)
+                        .when(std::mem::take(&mut after_thought), |d| d.pt(rems(8. / 16.)))
+                        .child(body));
+                }
+            }
+            Block::Thinking(text) if !text.trim().is_empty() => {
+                let live = streaming && index + 1 == blocks.len();
+                thinking_live |= live;
+                after_thought = true;
+                column = column.child(thought(index, text, live, cx));
+            }
+            _ => {}
+        }
+    }
+    (column, thinking_live)
+}
+
+fn shared_petal_line(settle: Option<f32>, narrow: bool) -> Option<Div> {
+        let settle = settle.filter(|k| *k < 1.)?;
+        let k = ease_out_quint()(settle);
+        Some(
+            div()
+                .absolute()
+                .top(px(2.))
+                .h(relative(1. - k))
+                .left(rems((if narrow { -8. } else { -14. }) / 16.))
+                .w(px(2.))
+                .rounded_full()
+                .bg(ui::petal().opacity(0.75 * (1. - k))),
+        )
+}
+
+fn shared_answer_body() -> Div {
+    div().text_size(rems(14. / 16.)).text_color(ui::fg())
+}
+
 fn notice_card(level: NoticeLevel, text: &str) -> Div {
     let (icon, color) = match level {
         NoticeLevel::Info => (IconName::Info, ui::muted()),
@@ -3601,6 +3223,63 @@ fn code_preview(code: &str, language: Option<&str>) -> Option<(String, usize)> {
     ))
 }
 
+fn shared_fold_toggle(id: impl Into<ElementId>, label: String, up: bool, cx: &App) -> Stateful<Div> {
+        h_flex()
+            .id(id)
+            .gap_1()
+            .px_3()
+            .py_0p5()
+            .font_family(cx.theme().font_family.clone())
+            .text_size(rems(11. / 16.))
+            .text_color(ui::muted())
+            .cursor_pointer()
+            .hover(|s| s.text_color(ui::fg()))
+            .debug_selector(|| format!("fold:{label}"))
+            .child(label)
+            .child(
+                Icon::new(if up {
+                    IconName::ChevronUp
+                } else {
+                    IconName::ChevronDown
+                })
+                .xsmall(),
+            )
+}
+
+fn shared_thought_header(id: impl Into<ElementId>, live: bool, open: bool, elapsed: Option<Duration>) -> Stateful<Div> {
+    let star = div().text_color(if live { ui::info() } else { ui::faint() }).child("✳");
+    h_flex()
+                    .id(id)
+                    .gap_1p5()
+                    .cursor_pointer()
+                    .text_size(rems(13. / 16.))
+                    .italic()
+                    .text_color(ui::muted())
+                    .hover(|s| s.text_color(ui::fg()))
+                    .child(star)
+                    // Live, its time counts up once a second.
+                    .when(live, |this| this.child(ui::each_second()))
+                    .child(if live { "Thinking…" } else { "Thought" })
+                    .when_some(elapsed, |this, d| {
+                        this.child(
+                            div()
+                                .font_family(ui::mono())
+                                .text_size(ui::code_rems(11.))
+                                .text_color(ui::faint())
+                                .child(ui::format_duration(d.as_millis() as u64)),
+                        )
+                    })
+                    .child(
+                        Icon::new(if open {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .xsmall()
+                        .text_color(ui::faint()),
+                    )
+}
+
 /// A thought's text as the conversation shows it: plain, set in under its
 /// header, italic and muted.
 pub(super) fn thought_text(text: SharedString) -> Div {
@@ -3666,6 +3345,577 @@ fn code_block_header(block: &gpui_kit::base::text::CodeBlock, cx: &App) -> Div {
                     }),
             ),
         )
+}
+
+pub(crate) fn shared_run_line(
+    id: impl Into<ElementId>, summary: Vec<(StepKind, usize)>, took: Duration, open: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+        let parts = summary
+            .into_iter()
+            .enumerate()
+            .flat_map(|(n, (kind, count))| {
+                let icon = kind_icon(kind);
+                let separator =
+                    (n > 0).then(|| div().text_color(ui::faint()).child("·").into_any_element());
+                separator.into_iter().chain([h_flex()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .child(Icon::new(icon).small().text_color(step_tone(icon)))
+                    .child(div().text_color(ui::muted()).child(kind.label(count)))
+                    .into_any_element()])
+            });
+        h_flex()
+            .id(id)
+            .w_full()
+            .px_3()
+            .py_2()
+            .gap_2()
+            .min_w_0()
+            .cursor_pointer()
+            .rounded_lg()
+            .hover(|s| s.bg(ui::surface_hover()))
+            .on_click(on_click)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .gap_2()
+                    .whitespace_nowrap()
+                    .text_size(rems(13. / 16.))
+                    .children(parts),
+            )
+            .when(!took.is_zero(), |this| {
+                this.child(
+                    div()
+                        .font_family(ui::mono())
+                        .text_size(ui::code_rems(11.))
+                        .text_color(ui::faint())
+                        .child(ui::format_duration(took.as_millis() as u64)),
+                )
+            })
+            .child(
+                Icon::new(if open {
+                    IconName::ChevronUp
+                } else {
+                    IconName::ChevronDown
+                })
+                .xsmall()
+                .text_color(ui::faint()),
+            )
+}
+
+fn shared_code_well(
+    text: &str, lines: usize, diff: bool, rows: &BodyLines, open: bool,
+    fold: impl FnOnce(String, bool) -> Stateful<Div>,
+) -> Div {
+        let max = if diff { DIFF_LINES } else { INPUT_LINES };
+        let shown_max = if open { 400 } else { max };
+        let hidden = lines.saturating_sub(shown_max);
+        let shown = rows.get(open, || {
+            let (shown, _) = head_slice(text, lines, shown_max);
+            shown
+                .lines()
+                .map(|line| {
+                    if diff {
+                        CodeLine::diff(line)
+                    } else {
+                        CodeLine::plain(line)
+                    }
+                })
+                .collect()
+        });
+        let more = lines.saturating_sub(max);
+        let clipped = !open && hidden > 0;
+        let lines = v_flex()
+            .relative()
+            .py_2()
+            .overflow_hidden()
+            .children(shown.iter().map(|line| {
+                if diff {
+                    diff_row(line)
+                } else {
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px_3()
+                        .whitespace_normal()
+                        .text_color(ui::fg())
+                        .child(line.text.clone())
+                }
+            }))
+            .when(clipped, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .h(rems(28. / 16.))
+                        .bg(linear_gradient(
+                            180.,
+                            linear_color_stop(ui::well().opacity(0.), 0.),
+                            linear_color_stop(ui::well(), 1.),
+                        )),
+                )
+            });
+        ui::well_box()
+            .w_full()
+            .overflow_hidden()
+            .child(lines)
+            .when(open && hidden > 0, |this| {
+                this.child(
+                    div()
+                        .px_3()
+                        .pb_1()
+                        .text_color(ui::faint())
+                        .child(format!("… {hidden} more lines not shown")),
+                )
+            })
+            .when(more > 0, |this| {
+                this.child(div().pb_1().child(fold(
+                    if open {
+                        "Show less".into()
+                    } else {
+                        format!("{more} more lines")
+                    },
+                    open,
+                )))
+            })
+}
+
+fn shared_output_block(
+    body: &str, lines: usize, rows: &BodyLines, open: bool,
+    fold: impl FnOnce(String, bool) -> Stateful<Div>,
+) -> Div {
+        let shown_max = if open { 200 } else { OUTPUT_LINES };
+        let hidden = lines.saturating_sub(shown_max);
+        let shown = rows.get(open, || {
+            let (shown, _) = tail_slice(body, lines, shown_max);
+            shown.lines().map(CodeLine::plain).collect()
+        });
+        let more = lines.saturating_sub(OUTPUT_LINES);
+        v_flex()
+            .w_full()
+            .pt_1p5()
+            .pb_1()
+            .when(more > 0, |this| {
+                this.child(fold(
+                    if open {
+                        "Show fewer lines".into()
+                    } else {
+                        format!("{more} earlier lines")
+                    },
+                    !open,
+                ))
+            })
+            .child(
+                v_flex()
+                    .px_3()
+                    .py_1()
+                    .overflow_hidden()
+                    .font_family(ui::mono())
+                    .text_size(ui::code_rems(12.))
+                    .text_color(ui::muted())
+                    .when(open && hidden > 0, |this| {
+                        this.child(
+                            div()
+                                .text_color(ui::faint())
+                                .child(format!("… {hidden} earlier lines not shown")),
+                        )
+                    })
+                    .children(shown.iter().map(|line| {
+                        div()
+                            .debug_selector(|| "output-wrap-padding-row".into())
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .child(line.text.clone())
+                    })),
+            )
+}
+
+fn remote_fold(key: String, label: String, up: bool, action: &ChatFoldAction, cx: &App) -> Stateful<Div> {
+    let action = action.clone();
+    shared_fold_toggle(SharedString::from(key.clone()), label, up, cx)
+        .on_click(move |_, _, cx| action(key.clone(), cx))
+}
+
+fn shared_step_header(
+    id: impl Into<ElementId>, spec: &CardSpec, icon: AnyElement,
+    style: StepRowStyle, duration: Option<Duration>, fold: Option<bool>,
+) -> Stateful<Div> {
+        let (title_color, title_weight, subject_color) = match style {
+            StepRowStyle::Quiet => (ui::muted(), FontWeight::NORMAL, ui::faint()),
+            StepRowStyle::Card => (ui::champagne(), FontWeight::SEMIBOLD, ui::muted()),
+        };
+        h_flex()
+            .id(id)
+            .debug_selector(|| format!("step-row:{}:{}", spec.title, spec.subject))
+            .px_3()
+            .py_2()
+            .gap_2()
+            .min_w_0()
+
+            .child(icon)
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_shrink(1.)
+                    .max_w(rems(420. / 16.))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .text_size(rems(13. / 16.))
+                    .font_weight(title_weight)
+                    .text_color(title_color)
+                    .child(spec.title.clone()),
+            )
+            .when_some(spec.chip.clone(), |this, chip| {
+                this.child(ui::chip(chip, ui::info()).flex_shrink_0())
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .font_family(ui::mono())
+                    .text_size(ui::code_rems(12.))
+                    .text_color(subject_color)
+                    .child(spec.subject.clone()),
+            )
+            .when_some(spec.added, |this, n| {
+                this.child(
+                    div()
+                        .font_family(ui::mono())
+                        .text_size(ui::code_rems(12.))
+                        .text_color(ui::success())
+                        .child(format!("+{n}")),
+                )
+            })
+            .when_some(spec.removed, |this, n| {
+                this.child(
+                    div()
+                        .font_family(ui::mono())
+                        .text_size(ui::code_rems(12.))
+                        .text_color(ui::danger())
+                        .child(format!("−{n}")),
+                )
+            })
+            .when_some(duration, |this, d| {
+                this.child(
+                    div()
+                        .font_family(ui::mono())
+                        .text_size(ui::code_rems(11.))
+                        .text_color(ui::faint())
+                        .child(ui::format_duration(d.as_millis() as u64)),
+                )
+            })
+            .when_some(fold, |this, up| {
+                this.child(
+                    Icon::new(if up {
+                        IconName::ChevronUp
+                    } else {
+                        IconName::ChevronDown
+                    })
+                    .xsmall()
+                    .text_color(ui::faint()),
+                )
+            })
+}
+
+/// Presentation-only native components for a remote transcript. Never
+/// instantiate SessionView or resolve local paths from remote content.
+fn shared_code_card(id: impl Into<ElementId>) -> Stateful<Div> {
+    div().id(id).w_full().min_w_0().rounded_lg().border_1()
+        .border_color(ui::border()).p(rems(10. / 16.)).bg(ui::surface())
+}
+
+fn shared_code_style() -> StyleRefinement {
+    StyleRefinement::default().rounded_md().bg(ui::well()).border_1()
+        .border_color(ui::border()).pt(rems(14. / 16.)).line_height(relative(1.7))
+}
+
+fn remote_answer_markdown(
+    key: SharedString, text: &str, toggled: &HashSet<String>,
+    on_toggle: &ChatFoldAction, cx: &App,
+) -> Div {
+    use gentle_core::markdown::{MarkdownPlan, SegmentKind};
+    use gpui_kit::base::text::editor_host::{BlockNode, parse_markdown};
+    let MarkdownPlan::Segmented(segments) = gentle_core::markdown::segment_source(text) else {
+        return div().child(remote_markdown(key, text.to_owned()));
+    };
+    if !segments.iter().any(|s| s.kind == SegmentKind::Code) {
+        return div().child(remote_markdown(key, text.to_owned()));
+    }
+    let mut column = v_flex().gap_2();
+    for segment in segments {
+        let source = &text[segment.range.clone()];
+        let segment_id = format!("{key}-{}", segment.range.start);
+        let block = if segment.kind == SegmentKind::Code {
+            parse_markdown(source, Arc::default()).ok().and_then(|nodes| {
+                nodes.into_iter().find_map(|node| match node {
+                    BlockNode::CodeBlock(block) => Some(block),
+                    _ => None,
+                })
+            })
+        } else { None };
+        let Some(block) = block else {
+            column = column.child(remote_markdown(segment_id.into(), source.to_owned()));
+            continue;
+        };
+        let fold = format!("{segment_id}-code");
+        let open = toggled.contains(&fold);
+        let preview = code_preview(&block.code(), block.lang().as_deref());
+        let displayed = if open { None } else { preview.as_ref().map(|(s, _)| s.clone()) }
+            .unwrap_or_else(|| source.to_owned());
+        let mut card = shared_code_card(SharedString::from(segment_id.clone()))
+            .child(code_block_header(&block, cx))
+            .child(TextView::markdown(SharedString::from(format!("{segment_id}-{open}")), displayed)
+                .selectable(true)
+                .style(ui::prose_style().code_block(shared_code_style()))
+                .list_style(ui::prose_list_style())
+                .image_source(|_| no_image())
+                .code_block_actions(|_, _, _| div()));
+        if let Some((_, count)) = preview {
+            let count_label = if open { format!("{count} lines") } else { format!("12 of {count} lines") };
+            card = card.child(h_flex().w_full().justify_between().pt_2().text_size(rems(12. / 16.))
+                .text_color(ui::muted())
+                .child(remote_fold(fold, if open { "Show less".into() } else { "Show more".into() }, open, on_toggle, cx))
+                .child(div().child(count_label)));
+        }
+        column = column.child(card);
+    }
+    column
+}
+
+fn remote_markdown(key: SharedString, text: String) -> impl IntoElement {
+    TextView::markdown(key, text)
+        .selectable(true)
+        .style(ui::prose_style())
+        .list_style(ui::prose_list_style())
+        .image_source(|_| no_image())
+        .code_block_actions(|block, _, cx| code_block_header(block, cx))
+}
+
+fn shared_copy_action(
+    id: impl Into<ElementId>, user: bool, selector: Option<String>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    let button = Button::new(id).ghost().xsmall().text_color(ui::faint())
+        .icon(Icon::new(IconName::Copy))
+        .tooltip(if user { "Copy message" } else { "Copy answer" })
+        .on_click(on_click);
+    h_flex()
+        .when(user, |d| d.w_full().justify_end().mt(px(2.)))
+        .when(!user, |d| d.mt(rems(-4. / 16.)))
+        .h(rems(20. / 16.))
+        .invisible()
+        .group_hover(if user { "user" } else { "assistant" }, |s| s.visible())
+        .child(div().when_some(selector, |d, selector| d.debug_selector(move || selector.clone())).child(button))
+}
+
+fn remote_copy(key: SharedString, text: String, user: bool) -> Div {
+    shared_copy_action(key, user, None, move |_, _, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+    })
+}
+
+/// Native visual primitives over a shared transcript Item. Remote tools are
+/// display-only: no local file, subagent, GenUI, or command actions.
+pub(crate) type ChatFoldAction = Rc<dyn Fn(String, &mut App)>;
+
+pub(crate) fn render_remote_chat_item(
+    key: SharedString, item: &Item, toggled: &HashSet<String>,
+    on_toggle: &ChatFoldAction,
+    cx: &App,
+    slots: &LiveSlots,
+    narrow: bool,
+) -> Div {
+    let subkey = |suffix: &str| SharedString::from(format!("{key}-{suffix}"));
+    match item {
+        Item::User { text, .. } => {
+            let shown = gentle_core::markdown::sent_message(text);
+            let folded = folded_user_markdown(&shown);
+            let fold = format!("{key}-user");
+            let open = toggled.contains(&fold);
+            let visible = folded.as_ref().filter(|_| !open)
+                .map_or_else(|| shown.to_string(), |(head, _)| head.to_string());
+            let mut body = shared_user_bubble_body().child(remote_markdown(subkey("body"), visible));
+            if let Some((_, hidden)) = folded {
+                let label = if open { "Show less".into() } else { format!("{hidden} more lines") };
+                let toggle = on_toggle.clone();
+                body = body.child(div().ml(rems(-12. / 16.)).mt(rems(-4. / 16.)).child(
+                    shared_fold_toggle(SharedString::from(fold.clone()), label, open, cx)
+                        .on_click(move |_, _, cx| toggle(fold.clone(), cx))));
+            }
+            v_flex().w_full().group("user")
+                .child(h_flex().w_full().min_w_0().justify_end().child(body))
+                .child(remote_copy(subkey("copy"), text.clone(), true))
+        }
+        Item::Assistant { blocks, streaming, error } => {
+            let mut context = cx;
+            let (mut column, thinking_live) = shared_assistant_blocks(
+                blocks, *streaming, 1., &mut context,
+                |index, text, cx| Some(remote_answer_markdown(subkey(&format!("text-{index}")), text, toggled, on_toggle, cx)),
+                |index, text, live, _| {
+                    let fold = format!("{key}-thought-{index}");
+                    let open = live != toggled.contains(&fold);
+                    let toggle = on_toggle.clone();
+                    v_flex().w_full().gap_1p5()
+                        .child(shared_thought_header(SharedString::from(fold.clone()), live, open, None)
+                            .on_click(move |_, _, cx| toggle(fold.clone(), cx)))
+                        .when(open, |d| d.child(thought_text(text.trim().to_owned().into())))
+                },
+            );
+            column = column.group("assistant");
+            let answers: Vec<_> = if *streaming { Vec::new() } else {
+                blocks.iter().filter_map(|block| match block {
+                    Block::Text(text) if !text.trim().is_empty() => Some(text.trim()),
+                    _ => None,
+                }).collect()
+            };
+            if *streaming && !thinking_live {
+                column = column.child(working_indicator(slots, subkey("working"), "Working…", None));
+            }
+            if let Some(error) = error { column = column.child(notice_card(NoticeLevel::Error, error)); }
+            if !answers.is_empty() {
+                column = column.child(remote_copy(subkey("copy"), answers.join("\n\n"), false));
+            }
+            if let Some(line) = shared_petal_line(streaming.then_some(0.), narrow) {
+                div().relative().w_full().child(line).child(column)
+            } else { column }
+        }
+        Item::Tool { status, output, duration_ms, args, .. } => {
+            let Some(spec) = card_spec(item) else { return div(); };
+            let (input, _) = card_texts(item);
+            let fallback = (input.is_none() && !args.is_null()).then(|| serde_json::to_string_pretty(args).unwrap_or_default());
+            let input = input.or_else(|| fallback.as_deref().map(|text| (text, false)));
+            let fold = format!("{key}-tool");
+            let open = gentle_core::transcript::step_open_by_default(item).unwrap_or(false) != toggled.contains(&fold);
+            let toggle = on_toggle.clone();
+            let failed = *status == ToolStatus::Failed;
+            let icon = Icon::new(if failed { IconName::CircleX } else { spec.icon }).small()
+                .text_color(if failed { ui::danger() } else { step_tone(spec.icon) }).into_any_element();
+            let duration = duration_ms.map(Duration::from_millis);
+            let header = shared_step_header(SharedString::from(fold.clone()), &spec, icon,
+                StepRowStyle::Quiet, duration, Some(open)).w_full()
+                .cursor_pointer().rounded_lg().hover(|s| s.bg(ui::surface_hover()))
+                .on_click(move |_, _, cx| toggle(fold.clone(), cx));
+            if !open { return div().w_full().child(header); }
+            ui::card().w_full().overflow_hidden()
+                .child(header)
+                .when_some(input, |d, (text, diff)| {
+                    let fold = format!("{key}-input");
+                    d.child(div().px_3().pb_2().child(shared_code_well(
+                        text, line_count(text), diff, &spec.input_rows, toggled.contains(&fold),
+                        |label, up| remote_fold(fold, label, up, on_toggle, cx),
+                    )))
+                })
+                .when(!output.is_empty(), |d| {
+                    let fold = format!("{key}-output");
+                    d.child(shared_output_block(
+                        output, line_count(output), &spec.output_rows, toggled.contains(&fold),
+                        |label, up| remote_fold(fold, label, up, on_toggle, cx),
+                    ))
+                })
+                .child(status_footer(*status, duration_ms.map(Duration::from_millis)))
+        }
+        Item::Notice { level, text } => notice_card(*level, text),
+        _ => notice_card(NoticeLevel::Info, "Unsupported remote item"),
+    }
+}
+
+/// The native transcript's virtual list, with its tail-following and
+/// incremental remeasurement, without native backend-derived rail/actions.
+pub(crate) struct RemoteChatList(TranscriptList);
+
+impl RemoteChatList {
+    pub(crate) fn new() -> Self { Self(TranscriptList::new()) }
+
+    pub(crate) fn sync(&mut self, count: usize, dirty_from: Option<usize>, reset: bool, rem_size: Pixels) {
+        self.0.follow_rem_size(rem_size);
+        let dirty = dirty_from.map(|from| gentle_core::transcript::Dirty { from, reset });
+        self.0.sync(count, Vec::new(), HeaderKey { hero: false, backend: 0 }, dirty);
+    }
+
+    pub(crate) fn prepare_navigation(&mut self, from: usize, rows: impl IntoIterator<Item = (f32, Option<SharedString>)>) {
+        self.0.prepare_external(from, rows);
+    }
+
+    pub(crate) fn set_run_row(&mut self, index: usize, first: bool, open: bool) {
+        let group = if first {
+            if open { GroupRow::Open } else { GroupRow::Summary }
+        } else if open { self.0.set_group(index, None); return; } else { GroupRow::Hidden };
+        self.0.set_group(index, Some(group));
+    }
+
+    pub(crate) fn remeasure_range(&mut self, range: Range<usize>) {
+        self.0.remeasure_items(range);
+    }
+
+    pub(crate) fn scroll_to_row(&self, index: usize) {
+        self.0.state().scroll_to(ListOffset { item_ix: index + 1, offset_in_item: px(0.) });
+    }
+
+    /// Called by the owner before list layout, never from its row processor.
+    pub(crate) fn navigation(&mut self, navigate: impl Fn(usize, &mut App) + Clone + 'static) -> Option<Div> {
+        self.0.record_heights();
+        let (estimate, viewport) = self.0.estimate();
+        let content = estimate.content;
+        let offset = estimate.offset;
+        if viewport <= 26. || content <= viewport + 1. { return None; }
+        self.0.lay_rail((viewport - 26.).max(1.), content, false);
+        let marks = self.0.marks();
+        let tops = &self.0.last_estimate().tops;
+        let reading = offset + viewport / 3.;
+        let read = marks.partition_point(|(ix, _)| tops.get(ix + 1).is_some_and(|top| *top <= reading));
+        let current = read.checked_sub(1).or((!marks.is_empty()).then_some(0));
+        let elements = self.0.rail().iter().filter_map(|mark| {
+            let (ix, text) = marks.get(mark.last)?.clone();
+            let active = current.is_some_and(|at| mark.first <= at && at <= mark.last);
+            let navigate = navigate.clone();
+            Some(rail::shared_rail_mark(("remote-rail-mark", ix), mark.y, text, active,
+                move |_, _, cx| navigate(ix, cx)))
+        }).collect::<Vec<_>>();
+        Some(div().absolute().top(px(10.)).bottom(px(16.)).right(px(2.)).w(px(16.)).children(elements))
+    }
+
+    pub(crate) fn show_jump(&self) -> bool {
+        self.0.state().max_offset_for_scrollbar().y > px(0.) && !self.0.at_bottom()
+    }
+
+    pub(crate) fn state(&self) -> ListState { self.0.state() }
+    pub(crate) fn scroll_to_end(&self) { self.0.scroll_to_end(); }
+    pub(crate) fn remeasure(&mut self, index: usize) { self.0.remeasure_items(index..index + 1); }
+
+}
+
+/// Same centering, text column width and padding as the local transcript.
+fn shared_chat_row(content: impl IntoElement, narrow: bool, tight: bool, card_gap: bool) -> Div {
+    h_flex().w_full().justify_center().child(
+        v_flex().w_full().min_w_0().max_w(rems(760. / 16.))
+            .map(|d| if narrow { d.px_3() } else { d.px_6() })
+            .when(!tight, |d| d.pt(rems(24. / 16.)))
+            .when(card_gap, |d| d.pt(rems(8. / 16.)))
+            .child(content))
+}
+
+/// Width is supplied by a pane measurement, never borrowed from ListState
+/// during a virtual row callback (GPUI is already laying out that state).
+pub(crate) fn chat_is_tiny(width: f32, rem_size: Pixels) -> bool {
+    width < f32::from(rems(TINY / 16.).to_pixels(rem_size))
+}
+
+pub(crate) fn chat_is_narrow(width: f32, rem_size: Pixels) -> bool {
+    width < f32::from(rems(NARROW / 16.).to_pixels(rem_size))
+}
+
+pub(crate) fn remote_chat_row(content: Div, narrow: bool) -> Div {
+    shared_chat_row(content, narrow, false, false)
 }
 
 /// The petal-and-shimmer "agent is on it" row, its clock counting up once

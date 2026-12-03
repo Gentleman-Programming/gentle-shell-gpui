@@ -1021,7 +1021,7 @@ pub(super) fn chip_popover(
         })
 }
 
-fn context_ring(percent: f32, color: Hsla, hovered: bool) -> impl IntoElement {
+pub(super) fn context_ring(percent: f32, color: Hsla, hovered: bool) -> impl IntoElement {
     let fraction = if percent.is_finite() {
         percent.clamp(0., 100.) / 100.
     } else {

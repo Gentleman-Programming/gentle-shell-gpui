@@ -357,6 +357,24 @@ impl TranscriptList {
         &self.rail
     }
 
+    /// The bridge can emit several native items in one transport row. Store
+    /// one combined weight and optional user mark per *virtual* row, rather
+    /// than treating flattened item indices as transport row indices.
+    pub(super) fn prepare_external(&mut self, from: usize, rows: impl IntoIterator<Item = (f32, Option<SharedString>)>) {
+        self.stale = true;
+        self.weights.truncate(from);
+        self.prepared.clear();
+        self.groups.retain(|&ix, _| ix < from);
+        let kept = self.marks.partition_point(|(ix, _)| *ix < from);
+        self.marks.truncate(kept);
+        for (ix, (weight, text)) in (from..).zip(rows) {
+            self.weights.push(weight.max(1.));
+            if let Some(text) = text {
+                self.marks.push((ix, preview(text.as_ref())));
+            }
+        }
+    }
+
     /// Derive display data for items `from..`.
     pub(super) fn prepare(&mut self, items: &[Item], from: usize) {
         self.stale = true;

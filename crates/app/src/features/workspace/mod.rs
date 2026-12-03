@@ -218,7 +218,7 @@ impl Pane {
             let session = session.read(cx);
             (session.is_running(), session.needs_you())
         } else if let Ok(view) = self.item.view.clone().downcast::<crate::features::external_discovery::ExternalAgentView>() {
-            (view.read(cx).working(cx), false)
+            (view.read(cx).navigation_working(cx), false)
         } else {
             (false, false)
         };
@@ -507,10 +507,6 @@ pub struct Workspace {
     /// `sync_web_views`).
     web_shown: std::collections::HashSet<PaneId>,
     sidebar: Option<Entity<FileTreeView>>,
-    sidebar_remote_changes: Option<(
-        crate::features::external_discovery::WorkspaceKey,
-        Entity<crate::features::files::ChangesView>,
-    )>,
     sidebar_memory_active: bool,
     sidebar_memory: Option<(Entity<MemoryView>, Subscription)>,
     /// The right sidebar shows the docked Agents panel.
@@ -712,7 +708,6 @@ impl Workspace {
             overlay: None,
             web_shown: Default::default(),
             sidebar: None,
-            sidebar_remote_changes: None,
             sidebar_memory_active: presentation.dock == LayoutTool::Engram,
             sidebar_memory: None,
             sidebar_agents_active: presentation.dock == LayoutTool::Agents,
@@ -760,11 +755,14 @@ impl Workspace {
             focus: cx.focus_handle(),
             shell_check: Default::default(),
             _surge_end: None,
-            _title_poll: cx.spawn(async move |this, cx| {
+            _title_poll: cx.spawn_in(window, async move |this, cx| {
                 loop {
                     cx.background_executor().timer(Duration::from_secs(1)).await;
                     crate::shared::diagnostics::tick();
-                    let Ok(()) = this.update(cx, |this, cx| this.refresh_titles(cx)) else {
+                    let Ok(()) = this.update_in(cx, |this, window, cx| {
+                        this.sync_external_navigation(window, cx);
+                        this.refresh_titles(cx);
+                    }) else {
                         break;
                     };
                 }
@@ -788,6 +786,7 @@ impl Workspace {
             space.tabs = tabs;
         }
         this.show_launch(folder, prompt, window, cx);
+        this.sync_external_navigation(window, cx);
         if let Some(url) = url {
             this.open_agent_page(url, None, false, window, cx);
         }
@@ -900,7 +899,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let git = self.external_space().is_some() || self.sidebar.as_ref().map_or(
+        let git = self.sidebar.as_ref().map_or(
             self.layout_profiles.current().dock == LayoutTool::Git,
             |tree| tree.read(cx).is_git_tab(),
         );
@@ -919,9 +918,7 @@ impl Workspace {
         if self.sidebar_memory_active {
             self.ensure_sidebar_memory(window, cx);
         } else if self.sidebar_history_active {
-            if let Some(root) = self.project_tools_root() {
-                self.ensure_sidebar_history(root, window, cx);
-            }
+            self.ensure_sidebar_history(self.root(), window, cx);
         } else if self.sidebar_agents_active {
             self.ensure_sidebar_agents(window, cx);
         }
@@ -987,6 +984,7 @@ impl Workspace {
 
     /// Expanded keeps Git history inside Git; Minimal opens the original preview.
     pub fn open_history(&mut self, cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.external_space().is_some() { self.reveal_right_tool(LayoutTool::History, window, cx); return; }
         if self.layout_profiles.active == LayoutPreset::Minimal {
             if let Some(id) = self.new_factory_pane(PaneKind::History, cwd, window, cx) {
                 self.place_preview(id, window, cx);

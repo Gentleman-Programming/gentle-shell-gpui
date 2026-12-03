@@ -1,14 +1,19 @@
 //! A native pane backed by the external runtime's transcript and explicit prompt control.
 //! This view never constructs a SessionView or a PiProcess.
+use std::{cell::Cell, collections::HashSet, rc::Rc, time::{Duration, Instant}};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{ExternalDiscovery, WorkspaceKey, attachment::Key, chat_stream, prompt, transcript_view};
-use crate::shared::ui;
+use super::{ExternalDiscovery, WorkspaceKey, attachment::Key, advanced::{self, Action}, chat_stream, prompt, transcript_view};
+use crate::shared::{overlay::{LiveLayer, LiveSlots}, ui};
+use crate::features::workspaces::LayoutTool;
+use crate::features::files::{ChangesEvent, ChangesView, RemoteDiff};
+use crate::features::session::{ChatFoldAction, ComposerLayout, RemoteChatList, chat_is_narrow, chat_is_tiny, external_composer_controls, external_effort_button, external_model_button, external_stat_chip, input_style, shared_action_ring, shared_attach_button, shared_composer_dock, shared_composer_layout, shared_composer_shell, shared_jump_down, shared_run_line, shared_style_action};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExternalAgentRequest {
@@ -30,7 +35,7 @@ pub struct ExternalAgentDescriptor {
 }
 
 impl ExternalDiscovery {
-    /// Only automatic sources support the versioned desktop-watch contract.
+    /// All configured sources now use the versioned desktop-watch contract.
     pub fn describe_agent(&self, request: &ExternalAgentRequest) -> Option<ExternalAgentDescriptor> {
         let key = request.key();
         if !self.target(&key)?.automatic { return None; }
@@ -50,12 +55,46 @@ impl ExternalDiscovery {
             && (self.chats.contains_key(&request.key()) || self.chats.len() < chat_stream::MAX_STREAMS)
     }
 
+    /// Catalog entries do not reserve a reader. Keep last-known rows during
+    /// outages, but exclude removed sources and disabled discovery.
+    pub fn navigation_agents(&self) -> Vec<ExternalAgentDescriptor> {
+        if !self.enabled() { return Vec::new(); }
+        self.sources.iter().filter(|(source, _)| self.supports_agent_tabs(source))
+            .flat_map(|(source, snapshot)| snapshot.sessions.iter().map(move |row| {
+                ExternalAgentDescriptor {
+                    request: ExternalAgentRequest {
+                        workspace: WorkspaceKey { source: source.clone(), cwd: row.cwd.clone() },
+                        instance: row.instance_id.clone(),
+                    },
+                    title: row.model.clone().unwrap_or_else(|| "External agent".into()),
+                    machine: snapshot.label.clone(),
+                }
+            }))
+            .collect()
+    }
+
+    fn navigation_working(&self, request: &ExternalAgentRequest) -> bool {
+        self.enabled() && self.supports_agent_tabs(&request.workspace.source)
+            && self.sources.get(&request.workspace.source).is_some_and(|snapshot| {
+                snapshot.state == super::State::Ready && snapshot.sessions.iter().any(|row| {
+                    row.instance_id == request.instance && row.status == super::AgentStatus::Working
+                        && row.process_state == super::ProcessState::Running
+                })
+            })
+    }
+
+    /// Display label for grouping workspaces. The stable source ID is
+    /// intentionally separate from the human-readable SSH host.
+    pub fn machine_label(&self, source: &str) -> Option<&str> {
+        if source == "local" { return Some("This computer"); }
+        self.config.remotes.iter().find(|remote| remote.id == source)
+            .map(|remote| remote.host.as_str())
+            .or_else(|| self.sources.get(source).map(|snapshot| snapshot.label.as_str()))
+    }
+
     pub fn supports_agent_tabs(&self, source: &str) -> bool {
-        if source == "local" {
-            self.config.automatic_local
-        } else {
-            self.config.remotes.iter().any(|remote| remote.id == source && remote.cli.is_empty())
-        }
+        self.enabled() && (source == "local"
+            || self.config.remotes.iter().any(|remote| remote.id == source))
     }
 }
 
@@ -64,41 +103,236 @@ pub struct ExternalAgentView {
     focus: FocusHandle,
     _subscription: Subscription,
     _composer_subscription: Subscription,
+    _style_subscription: Subscription,
+    _search_subscription: Subscription,
+    search: Entity<InputState>,
+    search_open: bool,
+    search_key: String,
+    search_hits: Vec<usize>,
+    search_cursor: Option<usize>,
     composer: Entity<TextareaState>,
     sending_enabled: bool,
-    history_offset: usize,
-    follow_live: bool,
-    last_rendered_seq: Option<u64>,
-    scroll: ScrollHandle,
+    composer_focused: bool,
+    selected: bool,
+    list: RemoteChatList,
+    live_slots: LiveSlots,
+    live_layer: Entity<LiveLayer>,
+    tool_index: transcript_view::ToolIndex,
+    tool_runs: Vec<transcript_view::ToolRun>,
+    pane_width: Rc<Cell<f32>>,
+    toggled: HashSet<String>,
+    list_rows: Vec<(bool, String, u64)>,
+    list_epoch: Option<(u64, u64)>,
+    list_seq: Option<u64>,
+    list_live: bool,
+    advanced: Option<advanced::State>,
+    advanced_busy: bool,
+    advanced_loading: bool,
+    advanced_checked: Option<Instant>,
+    advanced_notice: Option<String>,
+    advanced_panel: bool,
+    advanced_name: Entity<InputState>,
+    _advanced_name_subscription: Subscription,
+    project_directory: Option<advanced::Directory>,
+    project_file: Option<advanced::FileText>,
+    project_editor: Entity<TextareaState>,
+    _project_editor_subscription: Subscription,
+    project_text: Option<String>,
+    confirm_launch: bool,
+    confirm_compact: bool,
+    slash_inflight: Option<String>,
+    dialog_input: Entity<InputState>,
+    _dialog_input_subscription: Subscription,
+    dialog_responding: bool,
+    dialog_input_id: Option<String>,
+    project_section: LayoutTool,
+    project_dock: Option<Entity<RemoteProjectDock>>,
+    native_changes: Option<Entity<ChangesView>>,
+    native_changes_visible: bool,
+    project_query: Entity<InputState>,
+    _project_query_subscription: Subscription,
+}
+
+pub(crate) struct OpenRemoteProject(pub LayoutTool);
+impl EventEmitter<OpenRemoteProject> for ExternalAgentView {}
+impl EventEmitter<RemoteDiff> for ExternalAgentView {}
+impl EventEmitter<ChangesEvent> for ExternalAgentView {}
+
+/// The right workspace dock is a second view over the selected remote agent's
+/// project state. It does not own a local filesystem root or a second reader.
+struct RemoteProjectDock {
+    agent: WeakEntity<ExternalAgentView>,
+    _subscription: Subscription,
+}
+
+impl RemoteProjectDock {
+    fn new(agent: Entity<ExternalAgentView>, cx: &mut Context<Self>) -> Self {
+        let subscription = cx.observe(&agent, |_, _, cx| cx.notify());
+        Self { agent: agent.downgrade(), _subscription: subscription }
+    }
+}
+
+impl Render for RemoteProjectDock {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let panel = self.agent.update(cx, |agent, cx| agent.project_panel(cx)).ok();
+        div().size_full().min_w_0().min_h_0().children(panel)
+    }
 }
 
 impl ExternalAgentView {
+    pub(crate) fn init_project_dock(&mut self, cx: &mut Context<Self>) {
+        if self.project_dock.is_none() {
+            let agent = cx.entity();
+            self.project_dock = Some(cx.new(|cx| RemoteProjectDock::new(agent, cx)));
+        }
+    }
+
+    pub(crate) fn project_dock(&self) -> Option<AnyView> {
+        self.project_dock.clone().map(Into::into)
+    }
+
+    pub(crate) fn project_section(&self) -> LayoutTool { self.project_section }
+
+    /// The shared Changes view runs Git against an explicit machine and path.
+    /// Keep the existing Bridge project panel for unsupported targets.
+    fn ensure_native_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.native_changes.is_some() { return; }
+        let key = &self.descriptor.request.workspace;
+        let view = if let Some(path) = key.local_project_path() {
+            if !matches!(crate::features::backend::for_tab(&path), gentle_core::backend::Backend::Local) { return; }
+            cx.new(|cx| ChangesView::new(path, window, cx))
+        } else {
+            let Some(target) = cx.try_global::<ExternalDiscovery>().and_then(|catalog| catalog.remote_git_target(key).ok()) else { return; };
+            cx.new(|cx| ChangesView::new_remote(target, window, cx))
+        };
+        view.update(cx, |view, cx| view.set_visible(false, cx));
+        cx.subscribe_in(&view, window, |_, _, event: &RemoteDiff, _, cx| {
+            cx.emit(RemoteDiff { target: event.target.clone(), rel: event.rel.clone() });
+        }).detach();
+        cx.subscribe_in(&view, window, |_, _, event: &ChangesEvent, _, cx| {
+            if matches!(event, ChangesEvent::OpenDiff(_) | ChangesEvent::OpenFile(_)) {
+                cx.emit(event.clone());
+            }
+        }).detach();
+        self.native_changes = Some(view);
+    }
+
+    pub(crate) fn native_changes_visibility_needs_update(&self, dock_visible: bool) -> bool {
+        let visible = dock_visible && self.project_section == LayoutTool::Git && self.native_changes.is_some();
+        visible != self.native_changes_visible
+    }
+
+    pub(crate) fn set_native_changes_visibility(&mut self, dock_visible: bool, cx: &mut Context<Self>) {
+        let visible = dock_visible && self.project_section == LayoutTool::Git && self.native_changes.is_some();
+        if visible == self.native_changes_visible { return; }
+        self.native_changes_visible = visible;
+        if let Some(view) = &self.native_changes {
+            view.update(cx, |view, cx| view.set_visible(visible, cx));
+        }
+    }
+
+    pub(crate) fn select_project_tool(&mut self, tool: LayoutTool, window: &mut Window, cx: &mut Context<Self>) {
+        self.project_section = tool;
+        if tool == LayoutTool::Git {
+            self.ensure_native_changes(window, cx);
+            if self.native_changes.is_some() { self.project_text = None; }
+        }
+        match tool {
+            LayoutTool::Files if self.project_directory.is_none() => self.run_advanced(Action::Files, Some(String::new()), window, cx),
+            LayoutTool::Git if self.native_changes.is_none() => self.run_advanced(Action::GitStatus, None, window, cx),
+            LayoutTool::History => self.run_advanced(Action::GitLog, None, window, cx),
+            _ => {}
+        }
+        self.refresh_advanced(false, cx);
+        cx.notify();
+    }
+
     pub fn new(descriptor: ExternalAgentDescriptor, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let composer = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8)
-            .submit_on_enter(true).placeholder("Message the external agent"));
+        let composer = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 10)
+            .submit_on_enter(true).placeholder("Message the agent"));
         let composer_subscription = cx.subscribe_in(&composer, window, |this, _, event: &InputEvent, window, cx| {
             match event {
                 InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
                 InputEvent::Change => cx.notify(),
+                InputEvent::Focus | InputEvent::Blur => {
+                    this.composer_focused = matches!(event, InputEvent::Focus);
+                    cx.notify();
+                }
                 _ => {}
             }
         });
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search conversation…"));
+        let search_subscription = cx.subscribe_in(&search, window, |_, _, _: &InputEvent, _, cx| cx.notify());
+        let advanced_name = cx.new(|cx| InputState::new(window, cx).placeholder("Conversation name"));
+        let advanced_name_subscription = cx.subscribe_in(&advanced_name, window, |_, _, _: &InputEvent, _, cx| cx.notify());
+        let project_editor = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 10).placeholder("File contents"));
+        let project_editor_subscription = cx.subscribe_in(&project_editor, window, |_, _, _: &InputEvent, _, cx| cx.notify());
+        let dialog_input = cx.new(|cx| InputState::new(window, cx).placeholder("Response"));
+        let dialog_input_subscription = cx.subscribe_in(&dialog_input, window, |_, _, _: &InputEvent, _, cx| cx.notify());
+        let project_query = cx.new(|cx| InputState::new(window, cx).placeholder("Filter files"));
+        let project_query_subscription = cx.subscribe_in(&project_query, window, |_, _, _: &InputEvent, _, cx| cx.notify());
+        let live_slots = LiveSlots::default();
+        let live_layer = cx.new(|_| LiveLayer::new(live_slots.clone()));
         Self {
             descriptor,
             focus: cx.focus_handle(),
-            _subscription: cx.observe_global::<ExternalDiscovery>(|_, cx| cx.notify()),
+            _subscription: cx.observe_global::<ExternalDiscovery>(|this, cx| { this.refresh_advanced(false, cx); cx.notify(); }),
             _composer_subscription: composer_subscription,
+            _style_subscription: input_style::follow(cx),
+            _search_subscription: search_subscription,
+            search,
+            search_open: false,
+            search_key: String::new(),
+            search_hits: Vec::new(),
+            search_cursor: None,
             composer,
-            sending_enabled: false,
-            history_offset: 0,
-            follow_live: true,
-            last_rendered_seq: None,
-            scroll: ScrollHandle::new(),
+            sending_enabled: true,
+            composer_focused: false,
+            selected: false,
+            list: RemoteChatList::new(),
+            live_slots,
+            live_layer,
+            tool_index: transcript_view::ToolIndex::default(),
+            tool_runs: Vec::new(),
+            pane_width: Rc::new(Cell::new(10_000.)),
+            toggled: HashSet::new(),
+            list_rows: Vec::new(),
+            list_epoch: None,
+            list_seq: None,
+            list_live: false,
+            advanced: None,
+            advanced_busy: false,
+            advanced_loading: false,
+            advanced_checked: None,
+            advanced_notice: None,
+            advanced_panel: false,
+            advanced_name,
+            _advanced_name_subscription: advanced_name_subscription,
+            project_directory: None,
+            project_file: None,
+            project_editor,
+            _project_editor_subscription: project_editor_subscription,
+            project_text: None,
+            confirm_launch: false,
+            confirm_compact: false,
+            slash_inflight: None,
+            dialog_input,
+            _dialog_input_subscription: dialog_input_subscription,
+            dialog_responding: false,
+            dialog_input_id: None,
+            project_section: LayoutTool::Files,
+            project_dock: None,
+            native_changes: None,
+            native_changes_visible: false,
+            project_query,
+            _project_query_subscription: project_query_subscription,
         }
     }
 
+    pub(crate) fn live_layer(&self) -> Entity<LiveLayer> { self.live_layer.clone() }
+
     fn can_send(&self, cx: &App) -> bool {
-        if !self.sending_enabled { return false; }
+        if !self.sending_enabled || self.advanced_busy || self.advanced.as_ref().is_some_and(|state| !state.enabled || state.dialog.is_some() || state.host_prompt.is_some()) { return false; }
         let key = self.descriptor.request.key();
         let Some(catalog) = cx.try_global::<ExternalDiscovery>() else { return false; };
         catalog.target(&key).is_some()
@@ -111,7 +345,7 @@ impl ExternalAgentView {
     }
 
     fn stoppable_turn(&self, cx: &App) -> Option<u64> {
-        if !self.sending_enabled { return None; }
+        if !self.sending_enabled || self.advanced_busy || self.advanced.as_ref().is_some_and(|state| !state.enabled) { return None; }
         let key = self.descriptor.request.key();
         let catalog = cx.try_global::<ExternalDiscovery>()?;
         catalog.target(&key)?;
@@ -170,6 +404,34 @@ impl ExternalAgentView {
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_send(cx) { return; }
         let text = self.composer.read(cx).value().to_string();
+        if let Some(command) = advanced::slash(&text) {
+            match command {
+                Ok((Action::State, _)) => {
+                    self.advanced_panel = true;
+                    self.refresh_advanced(true, cx);
+                    self.composer.update(cx, |editor, cx| editor.set_value("", window, cx));
+                    self.advanced_notice = Some("Remote commands: /model provider/model · /thinking level · /name title · /compact · /files [folder] · /git · /git-history · /git-diff · /git-branches · /session".into());
+                }
+                Ok((action, value)) if self.advanced_allowed(action, cx) => {
+                    self.slash_inflight = Some(text);
+                    let project_tool = match action {
+                        Action::Files => Some(LayoutTool::Files),
+                        Action::GitLog => Some(LayoutTool::History),
+                        Action::GitStatus | Action::GitDiff | Action::GitBranches => Some(LayoutTool::Git),
+                        _ => None,
+                    };
+                    if let Some(tool) = project_tool {
+                        self.project_section = tool;
+                        cx.emit(OpenRemoteProject(tool));
+                    }
+                    self.run_advanced(action, value, window, cx);
+                }
+                Ok(_) => self.advanced_notice = Some("Command unavailable for this agent right now".into()),
+                Err(error) => self.advanced_notice = Some(error.into()),
+            }
+            cx.notify();
+            return;
+        }
         if !prompt::valid_prompt(&text) { return; }
         let key = self.descriptor.request.key();
         let Some(source) = cx.global::<ExternalDiscovery>().target(&key) else { return; };
@@ -221,7 +483,28 @@ impl ExternalAgentView {
     }
 
     pub fn title(&self) -> SharedString {
-        SharedString::from(format!("{} · {}", self.descriptor.title, self.descriptor.request.workspace.source))
+        let instance = &self.descriptor.request.instance;
+        let short = instance.chars().take(8).collect::<String>();
+        SharedString::from(format!("{} · {short}", self.descriptor.title))
+    }
+
+    /// Sidebar and horizontal tabs use the same title and source state.
+    /// A failed stream must not masquerade as a connected idle agent.
+    pub fn navigation_title(&self, cx: &App) -> SharedString {
+        let request = &self.descriptor.request;
+        let Some(catalog) = cx.try_global::<ExternalDiscovery>() else { return self.title(); };
+        let snapshot = catalog.sources.get(&request.workspace.source);
+        let row = snapshot.and_then(|snapshot| snapshot.sessions.iter().find(|row| {
+            row.instance_id == request.instance
+        }));
+        let model = row.and_then(|row| row.model.as_deref()).unwrap_or(&self.descriptor.title);
+        let short = request.instance.chars().take(8).collect::<String>();
+        let available = catalog.enabled() && catalog.supports_agent_tabs(&request.workspace.source)
+            && snapshot.is_some_and(|snapshot| snapshot.state == super::State::Ready)
+            && row.is_some_and(|row| row.process_state == super::ProcessState::Running);
+        let failed = catalog.chats.get(&request.key()).is_some_and(|entry| matches!(entry.phase, chat_stream::Phase::Failed(_)));
+        let suffix = if !available { " · Offline" } else if failed { " · Disconnected" } else { "" };
+        SharedString::from(format!("{model} · {short}{suffix}"))
     }
 
     pub fn focus_handle(&self) -> FocusHandle {
@@ -229,11 +512,40 @@ impl ExternalAgentView {
     }
 
     pub fn connect(&self, cx: &mut App) {
-        chat_stream::open(self.descriptor.request.key(), cx);
+        if cx.try_global::<ExternalDiscovery>().is_some() {
+            chat_stream::open(self.descriptor.request.key(), cx);
+        }
+    }
+
+    /// Called on tab activation, never from discovery. Existing failed
+    /// readers retain explicit reconnect semantics and their last transcript.
+    pub fn activate(&mut self, cx: &mut Context<Self>) {
+        self.selected = true;
+        let key = self.descriptor.request.key();
+        if cx.try_global::<ExternalDiscovery>().is_some_and(|catalog| {
+            !catalog.chats.contains_key(&key) && catalog.can_open_agent(&self.descriptor.request)
+        }) {
+            self.connect(cx);
+        }
+        self.refresh_advanced(false, cx);
+    }
+
+    pub fn was_selected(&self) -> bool { self.selected }
+
+    pub fn navigation_working(&self, cx: &App) -> bool {
+        cx.try_global::<ExternalDiscovery>().is_some_and(|catalog| {
+            if let Some(entry) = catalog.chats.get(&self.descriptor.request.key())
+                && entry.phase == chat_stream::Phase::Live
+            {
+                return self.working(cx);
+            }
+            catalog.navigation_working(&self.descriptor.request)
+        })
     }
 
     pub fn disconnect(&self, cx: &mut App) {
         let key = self.descriptor.request.key();
+        if cx.try_global::<ExternalDiscovery>().is_none() { return; }
         chat_stream::close(&key, cx);
         // Closing a viewer does not cancel a prompt already submitted.
         // Retain pending and uncertain requests across closing/reopening.
@@ -257,8 +569,521 @@ impl ExternalAgentView {
     }
 }
 
+impl ExternalAgentView {
+    fn project_dirty(&self, cx: &App) -> bool {
+        self.project_file.as_ref().is_some_and(|file| AsRef::<str>::as_ref(&self.project_editor.read(cx).value()) != file.text.as_str())
+    }
+
+    pub(crate) fn request_new_agent(&mut self, cx: &mut Context<Self>) {
+        self.advanced_panel = true;
+        self.confirm_launch = self.advanced_allowed(Action::Launch, cx);
+        self.refresh_advanced(false, cx);
+        cx.notify();
+    }
+
+    fn advanced_allowed(&self, action: Action, cx: &App) -> bool {
+        if self.advanced_busy || self.advanced_loading || !self.sending_enabled
+            || (matches!(action, Action::Files | Action::ReadFile) && self.project_dirty(cx)) { return false; }
+        let key = self.descriptor.request.key();
+        let Some(catalog) = cx.try_global::<ExternalDiscovery>() else { return false; };
+        let live = catalog.chats.get(&key).is_some_and(|entry| entry.phase == chat_stream::Phase::Live);
+        live && catalog.target(&key).is_some()
+            && self.advanced.as_ref().is_some_and(|state| state.permits(action))
+            && (!action.mutates() || self.can_send(cx))
+    }
+
+    /// Refresh only selected readers during the existing discovery poll.
+    fn refresh_advanced(&mut self, force: bool, cx: &mut Context<Self>) {
+        let interval = if self.working(cx) || self.advanced_busy || self.advanced.as_ref().is_some_and(|s| s.dialog.is_some() || s.host_prompt.is_some()) { 3 } else { 15 };
+        if !self.selected || self.advanced_loading || (!force && self.advanced_checked.is_some_and(|at| at.elapsed() < Duration::from_secs(interval))) {
+            return;
+        }
+        let key = self.descriptor.request.key();
+        let Some(catalog) = cx.try_global::<ExternalDiscovery>() else { return; };
+        if !catalog.chats.get(&key).is_some_and(|entry| entry.phase == chat_stream::Phase::Live) { return; }
+        let Some(source) = catalog.target(&key) else { return; };
+        self.advanced_checked = Some(Instant::now());
+        self.advanced_loading = true;
+        let task = cx.background_executor().spawn(async move { advanced::request(source, key.instance, Action::State, None).await });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.advanced_loading = false;
+                this.advanced = result.ok().and_then(|value| serde_json::from_value(value).ok());
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn run_advanced(&mut self, action: Action, value: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.advanced_allowed(action, cx) { return; }
+        let key = self.descriptor.request.key();
+        let Some(source) = cx.global::<ExternalDiscovery>().target(&key) else { return; };
+        self.advanced_busy = true;
+        self.advanced_notice = Some("Requesting operation on original host…".into());
+        self.confirm_launch = false;
+        self.confirm_compact = false;
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            let result = advanced::request(source.clone(), key.instance.clone(), action, value).await;
+            let state = if action.mutates() {
+                advanced::request(source, key.instance, Action::State, None).await.ok().and_then(|data| serde_json::from_value::<advanced::State>(data).ok())
+            } else { None };
+            (result, state)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (result, state) = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.advanced_busy = false;
+                if action.mutates() {
+                    this.advanced = state;
+                    this.advanced_checked = Some(Instant::now());
+                }
+                let slash = this.slash_inflight.take();
+                match result {
+                    Ok(data) => {
+                        if slash.as_ref().is_some_and(|sent| AsRef::<str>::as_ref(&this.composer.read(cx).value()) == sent.as_str()) {
+                            this.composer.update(cx, |editor, cx| editor.set_value("", window, cx));
+                        }
+                        this.advanced_notice = Some(match action {
+                            Action::Launch => format!("Persistent agent requested. It will appear when its bridge registers. Terminal: tmux attach -t {}", data.get("session").and_then(serde_json::Value::as_str).unwrap_or("unknown")),
+                            Action::Compact => "Compaction completed on the original agent.".into(),
+                            _ => "Operation completed on the original host.".into(),
+                        });
+                        match action {
+                            Action::Files => {
+                                this.project_directory = serde_json::from_value(data).ok();
+                                this.project_text = None;
+                                this.project_file = None;
+                            }
+                            Action::ReadFile | Action::WriteFile => {
+                                this.project_file = serde_json::from_value::<advanced::FileText>(data).ok();
+                                if let Some(file) = &this.project_file {
+                                    let text = file.text.clone();
+                                    this.project_editor.update(cx, |editor, cx| editor.set_value(text.as_str(), window, cx));
+                                }
+                                this.project_text = None;
+                            }
+                            Action::GitStatus | Action::GitLog | Action::GitDiff | Action::GitBranches | Action::GitStage | Action::GitUnstage => {
+                                this.project_text = serde_json::from_value::<advanced::TextResult>(data).ok().map(|result| result.text);
+                            }
+                            _ => {}
+                        }
+                    }
+                    Err(error) => {
+                        this.advanced_notice = Some(if action.mutates() {
+                            format!("{error}. Inspect the original agent before repeating a mutation.")
+                        } else { error });
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn reply_dialog(&mut self, id: String, value: Option<serde_json::Value>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_responding || !self.sending_enabled || !self.advanced.as_ref().is_some_and(|state|
+            state.enabled && state.dialog.as_ref().is_some_and(|dialog| dialog.id == id)) { return; }
+        let key = self.descriptor.request.key();
+        let Some(catalog) = cx.try_global::<ExternalDiscovery>() else { return; };
+        if !catalog.chats.get(&key).is_some_and(|entry| entry.phase == chat_stream::Phase::Live) { return; }
+        let Some(source) = catalog.target(&key) else { return; };
+        let payload = match value {
+            Some(value) => serde_json::json!({"id":id,"value":value}),
+            None => serde_json::json!({"id":id,"cancel":true}),
+        }.to_string();
+        self.dialog_responding = true;
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            advanced::request(source, key.instance, Action::DialogAnswer, Some(payload)).await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.dialog_responding = false;
+                match result {
+                    Ok(_) => {
+                        if let Some(state) = &mut this.advanced { state.dialog = None; }
+                        this.dialog_input_id = None;
+                        this.dialog_input.update(cx, |input, cx| input.set_value("", window, cx));
+                        this.advanced_notice = Some("Response accepted by the requesting extension".into());
+                    }
+                    Err(error) => this.advanced_notice = Some(error),
+                }
+                this.refresh_advanced(true, cx);
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn dialog_panel(&self, live: bool, cx: &Context<Self>) -> Option<Div> {
+        let state = self.advanced.as_ref()?;
+        let mut panel = v_flex().gap_1().mx_3().p_3().rounded_lg().border_1().border_color(ui::border()).bg(ui::surface());
+        if let Some(dialog) = &state.dialog {
+            let enabled = live && self.sending_enabled && state.enabled && !self.dialog_responding;
+            panel = panel.child(div().font_weight(FontWeight::MEDIUM).child(dialog.title.clone()))
+                .child(div().text_sm().child(dialog.message.clone()))
+                .child(div().text_xs().text_color(ui::muted()).child("Remote extension request · review before responding"));
+            let id = dialog.id.clone();
+            let mut buttons = h_flex().gap_1().flex_wrap();
+            match dialog.kind.as_str() {
+                "confirm" => {
+                    for (label, answer) in [("Allow", true), ("Deny", false)] {
+                        let id = id.clone();
+                        buttons = buttons.child(Button::new(SharedString::from(format!("dialog-{label}"))).small().ghost()
+                            .label(label).disabled(!enabled).on_click(cx.listener(move |this, _, window, cx| {
+                                this.reply_dialog(id.clone(), Some(answer.into()), window, cx);
+                            })));
+                    }
+                }
+                "select" => {
+                    for (index, option) in dialog.options.iter().enumerate() {
+                        let id = id.clone();
+                        let option = option.clone();
+                        buttons = buttons.child(Button::new(SharedString::from(format!("dialog-option-{index}"))).small().ghost()
+                            .label(option.clone()).disabled(!enabled).on_click(cx.listener(move |this, _, window, cx| {
+                                this.reply_dialog(id.clone(), Some(option.clone().into()), window, cx);
+                            })));
+                    }
+                }
+                "input" => {
+                    let started = self.dialog_input_id.as_deref() == Some(dialog.id.as_str());
+                    if started {
+                        panel = panel.child(Input::new(&self.dialog_input).small());
+                        let id = id.clone();
+                        buttons = buttons.child(Button::new("dialog-respond").small().ghost().label("Respond").disabled(!enabled)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let value = this.dialog_input.read(cx).value().to_string();
+                                this.reply_dialog(id.clone(), Some(value.into()), window, cx);
+                            })));
+                    } else {
+                        let id = id.clone();
+                        buttons = buttons.child(Button::new("dialog-start-input").small().ghost().label("Enter response").disabled(!enabled)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.dialog_input.update(cx, |input, cx| input.set_value("", window, cx));
+                                this.dialog_input_id = Some(id.clone());
+                                cx.notify();
+                            })));
+                    }
+                }
+                _ => {}
+            }
+            panel = panel.child(buttons.child(Button::new("dialog-cancel").small().ghost().label("Cancel").disabled(!enabled)
+                .on_click(cx.listener(move |this, _, window, cx| this.reply_dialog(id.clone(), None, window, cx)))));
+        } else if let Some(prompt) = &state.host_prompt {
+            panel = panel.child(div().text_sm().text_color(ui::warning()).child(format!("Original terminal is awaiting {}: {}", prompt.kind, prompt.title.as_deref().unwrap_or("User input"))))
+                .child(div().text_xs().text_color(ui::muted()).child("Respond in the original terminal. This host dialog does not expose remote replies."));
+        } else { return None; }
+        Some(div().child(panel))
+    }
+
+    fn model_control(&self, narrow: bool, cx: &Context<Self>) -> AnyElement {
+        let state = self.advanced.as_ref();
+        let selected = state.and_then(|s| s.model.as_deref()).unwrap_or(&self.descriptor.title);
+        let label = state.and_then(|s| s.models.iter().find(|m| m.key() == selected))
+            .map_or_else(|| selected.to_owned(), |m| m.name.clone());
+        let enabled = self.advanced_allowed(Action::SetModel, cx) && state.is_some_and(|s| !s.models.is_empty());
+        let button = external_model_button(label, narrow, enabled);
+        if !enabled { return button.into_any_element(); }
+        let models = state.map(|s| s.models.clone()).unwrap_or_default();
+        let weak = cx.entity().downgrade();
+        Popover::new("external-model-picker").anchor(Anchor::BottomLeft).trigger(button)
+            .w(rems(380. / 16.)).appearance(false)
+            .content(move |_, _, cx| {
+                let mut column = v_flex().id("external-model-list").max_h(rems(340. / 16.)).overflow_y_scroll().p_2().gap_1();
+                for model in &models {
+                    let key = model.key();
+                    let weak = weak.clone();
+                    column = column.child(Button::new(SharedString::from(format!("remote-model-{key}")))
+                        .ghost().small().w_full().label(format!("{} · {}", model.provider, model.name))
+                        .when(model.reasoning, |b| b.icon(Icon::new(IconName::Zap)))
+                        .on_click(move |_, window, cx| { let _ = weak.update(cx, |this, cx| this.run_advanced(Action::SetModel, Some(key.clone()), window, cx)); }));
+                }
+                ui::island(cx).w_full().child(column).into_any_element()
+            }).into_any_element()
+    }
+
+    fn effort_control(&self, tiny: bool, cx: &Context<Self>) -> AnyElement {
+        let state = self.advanced.as_ref();
+        let current = state.and_then(|s| s.effort.as_deref()).unwrap_or("Effort");
+        let enabled = self.advanced_allowed(Action::SetEffort, cx) && state.is_some_and(|s| s.levels.len() > 1);
+        let button = external_effort_button(current, tiny, enabled);
+        if !enabled { return button.into_any_element(); }
+        let levels = state.map(|s| s.levels.clone()).unwrap_or_default();
+        let weak = cx.entity().downgrade();
+        Popover::new("external-effort-picker").anchor(Anchor::BottomLeft).trigger(button)
+            .w(rems(180. / 16.)).appearance(false)
+            .content(move |_, _, cx| {
+                let column = v_flex().p_2().gap_1().children(levels.iter().map(|level| {
+                    let level = level.clone();
+                    let weak = weak.clone();
+                    Button::new(SharedString::from(format!("remote-effort-{level}"))).ghost().small().label(level.clone())
+                        .on_click(move |_, window, cx| { let _ = weak.update(cx, |this, cx| this.run_advanced(Action::SetEffort, Some(level.clone()), window, cx)); })
+                }));
+                ui::island(cx).w_full().child(column).into_any_element()
+            }).into_any_element()
+    }
+
+    fn advanced_panel(&self, cx: &Context<Self>) -> Div {
+        let can = |action| self.advanced_allowed(action, cx);
+        let rename = can(Action::Rename);
+        let compact = can(Action::Compact);
+        let launch = can(Action::Launch);
+        let command_summary = self.advanced.as_ref().map(|s| format!("Host commands: {}", s.commands.join(", "))).unwrap_or_else(|| "Advanced bridge unavailable · update the extension in Machines".into());
+        let panel = v_flex().id("remote-actions-panel").max_h(rems(300. / 16.)).overflow_y_scroll().gap_2().px_3().py_2().border_t_1().border_color(ui::border())
+            .child(h_flex().items_center().gap_2()
+                .child(div().flex_1().text_sm().font_weight(FontWeight::MEDIUM).child("Remote actions"))
+                .child(Button::new("advanced-refresh").ghost().xsmall().label("Refresh capabilities")
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_advanced(true, cx)))))
+            .child(h_flex().items_center().gap_2()
+                .child(div().flex_1().text_xs().child("Read-only mode"))
+                .child(Button::new("external-agent-enable-send").xsmall().ghost()
+                    .label(if self.sending_enabled { "Off" } else { "On" })
+                    .tooltip("Toggle read-only mode for this view")
+                    .on_click(cx.listener(|this, _, _, cx| { this.sending_enabled = !this.sending_enabled; cx.notify(); }))))
+            .child(h_flex().gap_1().items_center()
+                .child(div().flex_1().min_w_0().child(Input::new(&self.advanced_name).small()))
+                .child(Button::new("remote-rename").ghost().small().label("Rename").disabled(!rename)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let name = this.advanced_name.read(cx).value().to_string();
+                        this.run_advanced(Action::Rename, Some(name), window, cx);
+                    }))))
+            .child(h_flex().gap_1().flex_wrap().items_center()
+                .child(Button::new("remote-compact").ghost().small().label(if self.confirm_compact { "Confirm compact" } else { "Compact" }).disabled(!compact)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.confirm_compact { this.run_advanced(Action::Compact, None, window, cx); }
+                        else { this.confirm_compact = true; cx.notify(); }
+                    })))
+                .child(Button::new("remote-launch").ghost().small().label(if self.confirm_launch { "Confirm new agent" } else { "New agent" }).disabled(!launch)
+                    .tooltip("Start a separate persistent Gentle Shell TUI in this project (Unix + tmux)")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.confirm_launch { this.run_advanced(Action::Launch, None, window, cx); }
+                        else { this.confirm_launch = true; cx.notify(); }
+                    })))
+                .child(Button::new("remote-open-files").ghost().small().label("Files")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.select_project_tool(LayoutTool::Files, window, cx);
+                        cx.emit(OpenRemoteProject(LayoutTool::Files));
+                    })))
+                .child(Button::new("remote-open-git").ghost().small().label("Git")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.select_project_tool(LayoutTool::Git, window, cx);
+                        cx.emit(OpenRemoteProject(LayoutTool::Git));
+                    }))))
+            .child(div().text_xs().text_color(ui::muted()).child("Compatible remote dialogs appear in the chat. Other host prompts require the original terminal."))
+            .child(div().text_xs().text_color(ui::faint()).truncate().child(command_summary));
+        div().child(panel)
+    }
+
+    fn project_panel(&self, cx: &Context<Self>) -> Div {
+        let files = self.advanced_allowed(Action::Files, cx);
+        let git = self.advanced_allowed(Action::GitStatus, cx);
+        let tool = self.project_section;
+        let show_files = tool == LayoutTool::Files;
+        let native_changes = self.native_changes.clone().filter(|_| tool == LayoutTool::Git);
+        let dir = self.project_directory.as_ref();
+        let title = self.descriptor.request.workspace.cwd.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or("Project").to_owned();
+        let mut panel = v_flex().id("remote-project-dock").size_full().min_h_0().min_w_0().gap_2()
+            .child(h_flex().h(rems(40. / 16.)).px_3().gap_1()
+                .child(Icon::new(IconName::Folder).small().text_color(ui::muted()))
+                .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(Button::new("remote-dock-refresh").ghost().xsmall().icon(Icon::new(IconName::RefreshCw))
+                    .tooltip("Refresh remote project")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.project_section == LayoutTool::Files {
+                            let path = this.project_directory.as_ref().map(|dir| dir.path.clone()).unwrap_or_default();
+                            this.run_advanced(Action::Files, Some(path), window, cx);
+                        } else if this.project_section == LayoutTool::History {
+                            this.run_advanced(Action::GitLog, None, window, cx);
+                        } else if this.native_changes.is_none() { this.run_advanced(Action::GitStatus, None, window, cx); }
+                        else if let Some(view) = &this.native_changes { view.update(cx, |view, cx| view.refresh(cx)); }
+                        this.refresh_advanced(true, cx);
+                    }))))
+            .child(h_flex().px_2().gap_1().children([
+                (LayoutTool::Files, IconName::Folder, "Files"),
+                (LayoutTool::Git, IconName::GitBranch, "Changes"),
+                (LayoutTool::History, IconName::GitCommitHorizontal, "History"),
+            ].into_iter().map(|(section, icon, label)| ui::sidebar_section_tab(icon, label, 0, tool == section)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_project_tool(section, window, cx);
+                    cx.emit(OpenRemoteProject(section));
+                })))))
+            .when(show_files, |d| d.child(h_flex().px_2().gap_1()
+                .child(div().flex_1().min_w_0().child(Input::new(&self.project_query).small()))
+                .child(Button::new("remote-new-file").ghost().xsmall().icon(Icon::new(IconName::FilePlus)).disabled(true).tooltip("New file unavailable"))
+                .child(Button::new("remote-new-folder").ghost().xsmall().icon(Icon::new(IconName::FolderPlus)).disabled(true).tooltip("New folder unavailable"))))
+            .when(!show_files && native_changes.is_none(), |d| d.child(h_flex().px_2().gap_1().flex_wrap()
+                .children([(Action::GitStatus, "Status"), (Action::GitLog, "History"), (Action::GitDiff, "Diff")].into_iter().map(|(action,label)| {
+                    Button::new(SharedString::from(format!("remote-git-{label}"))).ghost().small().label(label).disabled(!git)
+                        .on_click(cx.listener(move |this, _, window, cx| this.run_advanced(action, None, window, cx)))
+                }))
+                .child(Button::new("remote-commit").ghost().small().label("Commit").disabled(true))
+                .child(Button::new("remote-branches").ghost().small().label("Branches").disabled(!git)
+                    .on_click(cx.listener(|this, _, window, cx| this.run_advanced(Action::GitBranches, None, window, cx))))))
+            .when(self.advanced.is_none() && native_changes.is_none(), |d| d.child(div().px_3().text_xs().text_color(ui::muted()).child("Connect and update the bridge to load remote project data.")));
+        if let Some(view) = native_changes {
+            panel = panel.child(h_flex().px_2().gap_1().items_center()
+                .child(div().flex_1().text_xs().text_color(ui::muted()).child("Git · project machine"))
+                .child(Button::new("remote-native-branches").ghost().small().label("Branches").disabled(!git)
+                    .on_click(cx.listener(|this, _, window, cx| this.run_advanced(Action::GitBranches, None, window, cx)))));
+            if let Some(text) = &self.project_text {
+                panel = panel.child(div().id("remote-native-branch-output").max_h(rems(100. / 16.)).overflow_y_scroll()
+                    .font_family(ui::mono()).text_xs().whitespace_normal().child(text.clone()));
+            }
+            return div().size_full().min_h_0().child(panel.child(div().flex_1().min_h_0().child(view)));
+        }
+        if show_files && let Some(dir) = dir {
+            let parent = dir.path.rsplit_once('/').map_or("", |(p, _)| p).to_owned();
+            let mut entries = v_flex().id("remote-file-list").max_h(rems(180. / 16.)).overflow_y_scroll().gap_1()
+                .child(div().text_xs().text_color(ui::muted()).child(format!("/{}", dir.path)))
+                .when(!dir.path.is_empty(), |d| d.child(Button::new("remote-parent").ghost().small().label("..").disabled(!files)
+                    .on_click(cx.listener(move |this, _, window, cx| this.run_advanced(Action::Files, Some(parent.clone()), window, cx)))));
+            let query = self.project_query.read(cx).value().to_string().to_lowercase();
+            for item in &dir.entries {
+                if !item.name.to_lowercase().contains(&query) { continue; }
+                let path = if dir.path.is_empty() { item.name.clone() } else { format!("{}/{}", dir.path, item.name) };
+                let action = if item.directory { Action::Files } else { Action::ReadFile };
+                let (icon, tint) = if item.directory { (IconName::Folder, ui::muted()) } else { crate::features::files::file_icon(&item.name) };
+                let selected = self.project_file.as_ref().is_some_and(|file| file.path == path);
+                entries = entries.child(crate::features::files::project_row_shell(SharedString::from(format!("remote-file-{path}")), 0, selected)
+                    .child(Icon::new(icon).small().text_color(tint))
+                    .child(div().flex_1().min_w_0().truncate().text_xs().text_color(if files { ui::fg() } else { ui::faint() }).child(item.name.clone()))
+                    .when(files, |d| d.cursor_pointer().on_click(cx.listener(move |this, _, window, cx| this.run_advanced(action, Some(path.clone()), window, cx)))));
+            }
+            panel = panel.child(entries).when(dir.truncated, |d| d.child(div().text_xs().text_color(ui::muted()).child("Directory listing truncated.")));
+        }
+        if let Some(file) = &self.project_file {
+            let edited = self.project_editor.read(cx).value().to_string();
+            let save = self.advanced_allowed(Action::WriteFile, cx) && file.revision.is_some()
+                && edited != file.text && edited.len() <= 12000;
+            let git_write = self.advanced_allowed(Action::GitStage, cx);
+            let stage_path = file.path.clone();
+            let unstage_path = file.path.clone();
+            panel = panel.child(v_flex().gap_1()
+                .child(div().text_xs().font_weight(FontWeight::MEDIUM).child(file.path.clone()))
+                .child(Textarea::new(&self.project_editor).disabled(self.advanced_busy || file.truncated || !self.advanced_allowed(Action::WriteFile, cx)))
+                .when(file.truncated, |d| d.child(div().text_xs().text_color(ui::muted()).child("Preview only · file exceeds editing limit")))
+                .child(h_flex().gap_1().flex_wrap()
+                    .child(Button::new("remote-save-file").small().primary().label("Save remote file").disabled(!save)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(file) = &this.project_file
+                                && let Some(revision) = &file.revision
+                            {
+                                let text = this.project_editor.read(cx).value().to_string();
+                                let payload = serde_json::json!({"path":file.path,"revision":revision,"text":text}).to_string();
+                                this.run_advanced(Action::WriteFile, Some(payload), window, cx);
+                            }
+                        })))
+                    .child(Button::new("remote-discard-file").small().ghost().label("Discard edits").disabled(!self.project_dirty(cx) || self.advanced_busy)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(file) = &this.project_file {
+                                let text = file.text.clone();
+                                this.project_editor.update(cx, |editor, cx| editor.set_value(text.as_str(), window, cx));
+                                cx.notify();
+                            }
+                        })))
+                    .child(Button::new("remote-stage-file").small().ghost().label("Stage saved file").disabled(!git_write || edited != file.text)
+                        .on_click(cx.listener(move |this, _, window, cx| this.run_advanced(Action::GitStage, Some(stage_path.clone()), window, cx))))
+                    .child(Button::new("remote-unstage-file").small().ghost().label("Unstage file").disabled(!git_write)
+                        .on_click(cx.listener(move |this, _, window, cx| this.run_advanced(Action::GitUnstage, Some(unstage_path.clone()), window, cx))))));
+        }
+        if !show_files && let Some(text) = &self.project_text {
+            panel = panel.child(div().id("remote-project-output").max_h(rems(220. / 16.)).overflow_y_scroll()
+                .font_family(ui::mono()).text_xs().whitespace_normal().bg(ui::well()).rounded_md().p_2().child(text.clone()));
+        }
+        div().size_full().min_h_0().child(panel.overflow_y_scroll())
+    }
+
+    fn jump_search(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let count = self.search_hits.len();
+        if count == 0 { return; }
+        let index = match self.search_cursor {
+            Some(ix) if forward => (ix + 1) % count,
+            Some(ix) => (ix + count - 1) % count,
+            None if forward => 0,
+            None => count - 1,
+        };
+        self.search_cursor = Some(index);
+        self.navigate_to(self.search_hits[index]);
+        cx.notify();
+    }
+
+    fn navigate_to(&mut self, index: usize) {
+        if let Some(run) = self.tool_runs.iter().find(|run| run.range.contains(&index))
+            && self.toggled.insert(run.key.clone())
+        {
+            self.list.remeasure_range(run.range.clone());
+        }
+        self.list.scroll_to_row(index);
+    }
+
+    fn render_history_row(&self, ix: usize, window: &Window, cx: &mut Context<Self>) -> Div {
+        if ix == 0 { return div().h(rems(4. / 16.)); }
+        let key = self.descriptor.request.key();
+        let Some(entry) = cx.try_global::<ExternalDiscovery>().and_then(|catalog| catalog.chats.get(&key)) else {
+            return div();
+        };
+        let Some(transcript) = &entry.transcript else { return div(); };
+        if ix == transcript.rows.len() + 1 { return div().h(rems(32. / 16.)); }
+        let Some(row) = transcript.rows.get(ix - 1) else { return div(); };
+        let run = self.tool_runs.iter().find(|run| run.range.contains(&(ix - 1)));
+        let narrow = chat_is_narrow(self.pane_width.get(), window.rem_size());
+        let mut summary = None;
+        if let Some(run) = run {
+            let open = self.toggled.contains(&run.key);
+            if ix - 1 == run.range.start {
+                let run_key = run.key.clone();
+                let weak = cx.entity().downgrade();
+                summary = Some(crate::features::session::remote_chat_row(
+                    div().child(shared_run_line(SharedString::from(run_key.clone()),
+                        run.summary.clone(), run.took, open, move |_, _, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                if !this.toggled.remove(&run_key) { this.toggled.insert(run_key.clone()); }
+                                if let Some(run) = this.tool_runs.iter().find(|run| run.key == run_key) {
+                                    this.list.remeasure_range(run.range.clone());
+                                }
+                                cx.notify();
+                            });
+                        })).debug_selector(move || format!("external-tool-run-{ix}")), narrow));
+            }
+            if !open {
+                return summary.unwrap_or_else(div);
+            }
+        }
+        let (tool, id) = row.key();
+        let id = id.to_owned();
+        let weak = cx.entity().downgrade();
+        let toggle: ChatFoldAction = Rc::new(move |key, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                if !this.toggled.remove(&key) {
+                    if this.toggled.len() >= 8192 {
+                        this.toggled.clear();
+                        this.list.remeasure_range(0..this.list_rows.len());
+                    }
+                    this.toggled.insert(key);
+                }
+                if let Some(index) = this.list_rows.iter().position(|(kind, row_id, _)| *kind == tool && row_id == &id) {
+                    this.list.remeasure(index);
+                }
+                cx.notify();
+            });
+        });
+        v_flex().w_full().children(summary)
+            .child(transcript_view::render_row(&transcript.rows, ix - 1, &self.tool_index,
+                self.list_live, narrow, &self.toggled, &toggle, cx, &self.live_slots))
+            .debug_selector(move || format!("external-history-row-{ix}"))
+    }
+}
+
+fn first_changed_row<T: PartialEq>(old: &[T], new: &[T]) -> Option<usize> {
+    let common = old.len().min(new.len());
+    (0..common).find(|&ix| old[ix] != new[ix])
+        .or_else(|| (old.len() != new.len()).then_some(common))
+}
+
 impl Render for ExternalAgentView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.live_slots.clear(cx.entity_id());
         let key = self.descriptor.request.key();
         let catalog = cx.try_global::<ExternalDiscovery>();
         let entry = catalog.and_then(|catalog| catalog.chats.get(&key));
@@ -268,19 +1093,63 @@ impl Render for ExternalAgentView {
             chat_stream::Phase::Refreshing => "Refreshing history…".to_owned(),
             chat_stream::Phase::Live => "Connected".to_owned(),
             chat_stream::Phase::Failed(error) => format!("Disconnected · {error}"),
-        }).unwrap_or_else(|| "Not connected".into());
+        }).unwrap_or_else(|| {
+            if catalog.is_some_and(|catalog| catalog.describe_agent(&self.descriptor.request).is_some()) {
+                if can_retry { "Available · open chat".into() } else { "Reader limit reached · close another external chat".into() }
+            } else { "Offline · runtime unavailable".into() }
+        });
         let disconnected = entry.is_none_or(|entry| matches!(entry.phase, chat_stream::Phase::Failed(_)));
         let transcript = entry.and_then(|entry| entry.transcript.as_ref());
         let total = transcript.map_or(0, |t| t.rows.len());
-        let offset = self.history_offset.min(total.saturating_sub(1) / 40 * 40);
-        let end = total.saturating_sub(offset);
-        let start = end.saturating_sub(40);
+        let epoch = entry.map(chat_stream::Entry::presentation_epoch);
+        let live = entry.is_some_and(|entry| entry.phase == chat_stream::Phase::Live);
         let seq = transcript.map(|t| t.seq);
-        if self.follow_live && offset == 0 && self.last_rendered_seq != seq {
-            self.scroll.scroll_to_bottom();
+        let epoch_changed = self.list_epoch != epoch;
+        let live_changed = self.list_live != live;
+        let reset = self.list_epoch.is_none() && epoch.is_some();
+        let mut dirty_from = if epoch_changed || self.list_seq != seq {
+            let rows = transcript.map(|t| t.rows.iter().zip(&t.row_revisions).map(|(row, rev)| {
+                let (tool, id) = row.key();
+                (tool, id.to_owned(), *rev)
+            }).collect::<Vec<_>>()).unwrap_or_default();
+            let dirty = if epoch_changed || live_changed { Some(0) } else { first_changed_row(&self.list_rows, &rows) };
+            self.list_rows = rows;
+            dirty
+        } else {
+            live_changed.then_some(0)
+        };
+        let bridge_rows = transcript.map(|t| t.rows.as_slice()).unwrap_or_default();
+        if dirty_from.is_some() {
+            let index = transcript_view::ToolIndex::new(bridge_rows);
+            let runs = transcript_view::tool_runs(bridge_rows, &index);
+            if self.tool_index != index || self.tool_runs != runs { dirty_from = Some(0); }
+            self.tool_index = index;
+            self.tool_runs = runs;
         }
-        self.last_rendered_seq = seq;
-        let rows = transcript.map(|t| t.rows[start..end].iter().map(transcript_view::render_row).collect::<Vec<_>>()).unwrap_or_default();
+        if let Some(from) = dirty_from {
+            self.list.prepare_navigation(from, (from..bridge_rows.len()).map(|ix|
+                transcript_view::navigation_row(bridge_rows, ix, &self.tool_index)));
+        }
+        self.list.sync(total, dirty_from, reset, window.rem_size());
+        for run in &self.tool_runs {
+            let open = self.toggled.contains(&run.key);
+            for index in run.range.clone() {
+                self.list.set_run_row(index, index == run.range.start, open);
+            }
+        }
+        let query = if self.search_open { self.search.read(cx).value().trim().to_lowercase() } else { String::new() };
+        if self.search_key != query || dirty_from.is_some() {
+            self.search_hits = if query.is_empty() { Vec::new() } else {
+                (0..bridge_rows.len()).filter(|&ix|
+                    transcript_view::matches_query(bridge_rows, ix, &self.tool_index, &query)).collect()
+            };
+            if self.search_key != query { self.search_cursor = None; }
+            self.search_cursor = self.search_cursor.filter(|&ix| ix < self.search_hits.len());
+            self.search_key = query;
+        }
+        self.list_epoch = epoch;
+        self.list_seq = seq;
+        self.list_live = live;
         let submission = catalog.and_then(|catalog| catalog.prompt_requests.get(&key)).cloned();
         let uncertain = matches!(submission, Some(prompt::Submission::Uncertain(_)));
         let pending = matches!(submission, Some(prompt::Submission::Pending(_)));
@@ -291,47 +1160,112 @@ impl Render for ExternalAgentView {
         let can_stop = stop_turn.is_some();
         let working = self.working(cx);
         let ready = self.can_send(cx);
-        let valid = prompt::valid_prompt(&self.composer.read(cx).value());
-        let status = if self.working(cx) { "Working" } else if disconnected { "Offline" } else { "External" };
-        v_flex().size_full().min_h_0().min_w_0().overflow_hidden().track_focus(&self.focus)
-            .child(h_flex().flex_shrink_0().gap_2().p_3().border_b_1().border_color(ui::border())
-                .child(Icon::new(IconName::Globe).small().text_color(ui::muted()))
-                .child(v_flex().flex_1().min_w_0().gap_1()
-                    .child(div().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(self.descriptor.title.clone()))
-                    .child(div().truncate().text_xs().text_color(ui::muted()).child(format!("{} · {}", self.descriptor.machine, self.descriptor.request.workspace.cwd)))
-                    .child(div().text_xs().text_color(ui::muted()).child(phase)))
+        let draft = self.composer.read(cx).value();
+        let valid = prompt::valid_prompt(&draft) || advanced::slash(AsRef::<str>::as_ref(&draft)).is_some();
+        let status = if self.working(cx) { "Working" } else if entry.is_none() && can_retry { "Available" } else if disconnected { "Offline" } else { "External" };
+        let style = input_style::style(cx);
+        let stop = working || stopping;
+        let action = div().relative().flex_shrink_0().child(shared_style_action(
+            style, stop, if stop { !can_stop } else { !ready || !valid }, "Send", false,
+            cx.listener(move |this, _, window, cx| {
+                if stop {
+                    if let Some(turn) = stop_turn { this.stop_turn(turn, cx); }
+                } else {
+                    this.submit(window, cx);
+                }
+            }),
+        )).children(shared_action_ring(&self.live_slots, style, live && working));
+        let text = div().min_w_0().text_size(rems(14. / 16.))
+            .child(Textarea::new(&self.composer).appearance(false).disabled(pending || !self.sending_enabled || !live));
+        let narrow = chat_is_narrow(self.pane_width.get(), window.rem_size());
+        let width = self.pane_width.clone();
+        let view = cx.entity_id();
+        let weak = cx.entity().downgrade();
+        let rail = self.list.navigation(move |ix, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                if ix < this.list_rows.len() { this.navigate_to(ix); cx.notify(); }
+            });
+        });
+        let jump = self.list.show_jump().then(|| shared_jump_down(cx.listener(|this, _, _, cx| {
+            this.list.scroll_to_end();
+            cx.notify();
+        })));
+        let tiny = chat_is_tiny(self.pane_width.get(), window.rem_size());
+        let model_control = self.model_control(narrow, cx);
+        let effort_control = self.effort_control(tiny, cx);
+        let context = self.advanced.as_ref().and_then(|s| s.context.as_ref()).and_then(|c| c.percent).filter(|p| p.is_finite());
+        let statistics = self.advanced.as_ref().and_then(|s| s.usage.as_ref()).map(|usage| {
+            let mut rows = vec![
+                ("Input".into(), gentle_core::transcript::format_tokens(usage.input)),
+                ("Output".into(), gentle_core::transcript::format_tokens(usage.output)),
+                ("Cache read".into(), gentle_core::transcript::format_tokens(usage.cache_read)),
+                ("Cache write".into(), gentle_core::transcript::format_tokens(usage.cache_write)),
+                ("Reported session cost".into(), usage.cost.map_or_else(|| "Unknown".into(), |cost| format!("${cost:.3}"))),
+            ];
+            if let Some(metrics) = self.advanced.as_ref().and_then(|s| s.context.as_ref()) {
+                if let Some(tokens) = metrics.tokens { rows.push(("Context tokens".into(), gentle_core::transcript::format_tokens(tokens))); }
+                if let Some(window) = metrics.context_window { rows.push(("Context window".into(), gentle_core::transcript::format_tokens(window))); }
+            }
+            external_stat_chip("remote-usage", IconName::ChartPie, "Session usage",
+                usage.cost.map_or_else(|| format!("out {}", gentle_core::transcript::format_tokens(usage.output)), |cost| format!("${cost:.2}")), rows)
+        });
+        let plan = self.advanced.as_ref().filter(|s| !s.plan_limits.is_empty()).map(|s| {
+            let rows = s.plan_limits.iter().map(|limit| (format!("{} · {}", limit.provider, limit.label),
+                limit.reset_at.map_or_else(|| format!("{:.0}%", limit.percent), |at| {
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+                    let minutes = at.saturating_sub(now).div_ceil(60_000);
+                    format!("{:.0}% · resets in {}h {}m", limit.percent, minutes / 60, minutes % 60)
+                }))).collect();
+            let percent = s.plan_limits.iter().map(|limit| limit.percent).fold(0_f32, f32::max);
+            external_stat_chip("remote-plan", IconName::Gauge, "Reported plan limits", format!("{percent:.0}%"), rows)
+        });
+        let (controls, ring, usage) = external_composer_controls(model_control, effort_control, narrow, context, plan, statistics);
+        let (composer, prompt_strip) = shared_composer_layout(ComposerLayout {
+            style, shell: shared_composer_shell(self.composer_focused, px(0.)),
+            attachments: None, text, attach: shared_attach_button(style, false),
+            controls, ring, usage, action, narrow, focused: self.composer_focused,
+        });
+        v_flex().size_full().min_h_0().min_w_0().relative().overflow_hidden().track_focus(&self.focus)
+            .child(canvas(
+                move |bounds, _, cx| {
+                    let w = f32::from(bounds.size.width);
+                    if (w - width.get()).abs() > 1. {
+                        width.set(w);
+                        cx.notify(view);
+                    }
+                },
+                |_, _, _, _| {},
+            ).absolute().size_full())
+            // Only remote identity and connection/authorization need extra
+            // chrome. The transcript and composer occupy their native slots.
+            .child(h_flex().flex_shrink_0().min_w_0().gap_2().px_3().py_1()
+                .child(Icon::new(IconName::Globe).xsmall().text_color(ui::muted()))
+                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(ui::muted())
+                    .child(format!("{} · {} · {phase}", self.descriptor.machine, self.descriptor.request.workspace.cwd)))
                 .child(ui::chip(status, ui::muted()))
-                .when(disconnected && can_retry, |d| d.child(Button::new("external-agent-connect").small().ghost().label("Reconnect")
-                    .on_click(cx.listener(|this, _, _, cx| this.connect(cx))))))
-            .child(h_flex().flex_shrink_0().gap_2().p_2()
-                .child(div().flex_1().text_xs().text_color(ui::muted()).child(if total == 0 { "No messages yet".into() } else { format!("Rows {}–{} of {total}", start+1, end) }))
-                .when(start > 0, |d| d.child(Button::new("external-history-older").small().ghost().label("Older")
-                    .on_click(cx.listener(move |this, _, _, cx| { this.follow_live = false; this.history_offset = offset + 40; this.scroll.scroll_to_item(0); cx.notify(); }))))
-                .when(offset > 0, |d| d.child(Button::new("external-history-newer").small().ghost().label("Newer")
-                    .on_click(cx.listener(move |this, _, _, cx| { this.follow_live = false; this.history_offset = offset.saturating_sub(40); this.scroll.scroll_to_item(0); cx.notify(); }))))
-                .child(Button::new("external-history-latest").small().ghost()
-                    .label(if self.follow_live && offset == 0 { "Pause follow" } else { "Follow live" })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.follow_live = !this.follow_live || offset > 0;
-                        if this.follow_live { this.history_offset = 0; this.scroll.scroll_to_bottom(); }
-                        cx.notify();
-                    }))))
-            .child(div().id("external-agent-transcript").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).p_4()
-                .children(rows))
-            .child(v_flex().flex_shrink_0().gap_2().p_3().border_t_1().border_color(ui::border())
-                .child(h_flex().gap_2()
-                    .child(div().flex_1().text_xs().text_color(ui::muted()).child("Closing this tab never stops the original agent."))
-                    .child(Button::new("external-agent-enable-send").small().ghost()
-                        .label(if self.sending_enabled { "Read only" } else { "Enable sending" })
-                        .on_click(cx.listener(|this, _, _, cx| { this.sending_enabled = !this.sending_enabled; cx.notify(); }))))
-                .when(self.sending_enabled, |d| d
-                    .child(div().text_xs().text_color(ui::muted()).child("Enable external control in the original terminal with /gentle-session-bridge enable. Only plain text prompts are supported."))
-                    .child(Textarea::new(&self.composer).disabled(pending))
-                    .when(working || stopping, |d| d.child(Button::new("external-agent-stop").small().primary()
-                        .label(if stopping { "Stopping…" } else { "Stop" }).disabled(!can_stop)
-                        .on_click(cx.listener(move |this, _, _, cx| { if let Some(turn) = stop_turn { this.stop_turn(turn, cx); } }))))
-                    .when(!working && !stopping, |d| d.child(Button::new("external-agent-send").small().primary().label("Send").disabled(!ready || !valid)
-                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))))))
+                .when(disconnected && can_retry, |d| d.child(Button::new("external-agent-connect").small().ghost().label(if entry.is_none() { "Open chat" } else { "Reconnect" })
+                    .on_click(cx.listener(|this, _, _, cx| { this.selected = true; this.connect(cx); }))))
+                .child(Button::new("external-history-search").xsmall().ghost().icon(Icon::new(IconName::Search))
+                    .tooltip(if self.search_open { "Close search" } else { "Search conversation" })
+                    .on_click(cx.listener(|this, _, _, cx| { this.search_open = !this.search_open; cx.notify(); })))
+                .child(Button::new("external-advanced").ghost().xsmall().label("Actions")
+                    .on_click(cx.listener(|this, _, _, cx| { this.advanced_panel = !this.advanced_panel; this.refresh_advanced(true, cx); cx.notify(); }))))
+            .when(self.search_open, |d| d.child(h_flex().gap_2().px_3().pb_2().items_center()
+                .child(div().flex_1().min_w_0().child(Input::new(&self.search).small()))
+                .child(div().text_xs().text_color(ui::muted()).child(if self.search_hits.is_empty() { "0 matches".into() } else { format!("{} / {}", self.search_cursor.map_or(0, |ix| ix + 1), self.search_hits.len()) }))
+                .child(Button::new("external-search-prev").small().ghost().icon(Icon::new(IconName::ChevronUp))
+                    .disabled(self.search_hits.is_empty()).on_click(cx.listener(|this, _, _, cx| this.jump_search(false, cx))))
+                .child(Button::new("external-search-next").small().ghost().icon(Icon::new(IconName::ChevronDown))
+                    .disabled(self.search_hits.is_empty()).on_click(cx.listener(|this, _, _, cx| this.jump_search(true, cx))))))
+            .child(div().id("external-agent-transcript").relative().flex_1().min_h_0()
+                .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                .child(list(self.list.state(), cx.processor(|this, ix, window, cx| {
+                    this.render_history_row(ix, window, cx).into_any_element()
+                })).size_full())
+                .children(rail)
+                .children(jump))
+            .child(v_flex().flex_shrink_0().gap_1().px_3().pb_1()
+                .when(!self.sending_enabled, |d| d.child(div().text_xs().text_color(ui::warning()).child("Read-only mode · sending disabled")))
                 .when_some(stop_state, |d, state| d.child(div().text_xs().text_color(if uncertain_stop { ui::warning() } else { ui::muted() }).child(state.message())))
                 .when(uncertain_stop, |d| d.child(Button::new("external-stop-acknowledge").small().ghost()
                     .label("I checked the original turn")
@@ -340,12 +1274,116 @@ impl Render for ExternalAgentView {
                 .when(uncertain, |d| d.child(Button::new("external-acknowledge").small().ghost()
                     .label("I checked the original conversation")
                     .on_click(cx.listener(|this, _, _, cx| this.acknowledge(cx))))))
+            .children(self.dialog_panel(live, cx))
+            .when(self.advanced_panel, |d| d.child(self.advanced_panel(cx)))
+            .when_some(self.advanced_notice.clone(), |d, notice| d.child(div().px_3().text_xs().text_color(ui::muted()).child(notice)))
+            .child(shared_composer_dock(style, narrow, composer))
+            .children(prompt_strip)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ExternalAgentRequest, ExternalDiscovery, WorkspaceKey};
+    #[::core::prelude::v1::test]
+    fn virtual_history_invalidates_only_changed_suffix() {
+        assert_eq!(super::first_changed_row(&[1, 2, 3], &[1, 2, 3]), None);
+        assert_eq!(super::first_changed_row(&[1, 2, 3], &[1, 4, 3]), Some(1));
+        assert_eq!(super::first_changed_row(&[1, 2], &[1, 2, 3]), Some(2));
+        assert_eq!(super::first_changed_row(&[1, 2, 3], &[1, 3]), Some(1));
+    }
+
+    use gpui_kit::TestAppContext;
+    use super::{ExternalAgentDescriptor, ExternalAgentRequest, ExternalAgentView, ExternalDiscovery, WorkspaceKey, chat_stream};
+
+    /// Render populated rows in a real GPUI list: its layout holds a mutable
+    /// RefCell borrow while invoking the row processor. No transport is started.
+    #[gpui::test]
+    fn external_chat_draws_populated_virtual_rows_without_reentrant_list_borrow(cx: &mut TestAppContext) {
+        let request = ExternalAgentRequest {
+            workspace: WorkspaceKey { source: "remote".into(), cwd: "/project".into() },
+            instance: "agent".into(),
+        };
+        let key = request.key();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            let mut catalog = ExternalDiscovery::default();
+            catalog.chats.insert(key, chat_stream::test_entry(vec![
+                chat_stream::Row::Message {
+                    id: "user".into(), phase: chat_stream::RowPhase::Complete,
+                    message: serde_json::json!({"role":"user","content":"Hello"}),
+                },
+                chat_stream::Row::Message {
+                    id: "assistant".into(), phase: chat_stream::RowPhase::Complete,
+                    message: serde_json::json!({"role":"assistant","content":"**Hello back**"}),
+                },
+            ]));
+            cx.set_global(catalog);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ExternalAgentView::new(ExternalAgentDescriptor {
+                request, title: "test model".into(), machine: "remote".into(),
+            }, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("external-history-row-1").is_some());
+        assert!(cx.debug_bounds("external-history-row-2").is_some());
+        // Sending defaults to enabled, but only a deliberate submission to
+        // a live eligible runtime can send. The read-only switch still works.
+        view.update(cx, |this, cx| {
+            assert!(this.sending_enabled);
+            this.sending_enabled = false;
+            assert!(!this.can_send(cx));
+            assert!(this.stoppable_turn(cx).is_none());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        // Read-only still reserves the native composer control slots.
+        assert!(cx.debug_bounds("external-disabled-controls").is_some());
+        assert!(cx.debug_bounds("composer-attach").is_some());
+    }
+
+
+    #[gpui::test]
+    fn external_tool_group_expands_for_search_navigation(cx: &mut TestAppContext) {
+        let request = ExternalAgentRequest {
+            workspace: WorkspaceKey { source: "remote".into(), cwd: "/project".into() },
+            instance: "agent".into(),
+        };
+        let key = request.key();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            let mut catalog = ExternalDiscovery::default();
+            catalog.chats.insert(key, chat_stream::test_entry(vec![
+                chat_stream::Row::Message {
+                    id: "first".into(), phase: chat_stream::RowPhase::Complete,
+                    message: serde_json::json!({"role":"toolResult","toolCallId":"one","toolName":"read","isError":false,"content":"first"}),
+                },
+                chat_stream::Row::Message {
+                    id: "second".into(), phase: chat_stream::RowPhase::Complete,
+                    message: serde_json::json!({"role":"toolResult","toolCallId":"two","toolName":"bash","isError":false,"content":"second"}),
+                },
+            ]));
+            cx.set_global(catalog);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ExternalAgentView::new(ExternalAgentDescriptor {
+                request, title: "test model".into(), machine: "remote".into(),
+            }, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("external-tool-run-1").is_some());
+        assert!(cx.debug_bounds("external-history-row-2").is_none());
+        view.update(cx, |this, cx| {
+            assert_eq!(this.tool_runs.len(), 1);
+            this.navigate_to(1);
+            assert!(this.toggled.contains(&this.tool_runs[0].key));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("external-history-row-2").is_some());
+    }
 
     #[test]
     fn descriptor_requires_matching_workspace_runtime_and_automatic_source() {
@@ -367,15 +1405,23 @@ mod tests {
             instance: "id".into(),
         };
         assert!(catalog.can_open_agent(&request));
+        assert_eq!(catalog.navigation_agents().len(), 1);
+        assert!(catalog.chats.is_empty());
         assert_eq!(catalog.describe_agent(&request).unwrap().title, "provider/model");
         request.workspace.cwd = "/other".into();
         assert!(!catalog.can_open_agent(&request));
         request.workspace.cwd = "/project".into();
         catalog.sources.get_mut("local").unwrap().state = State::Unavailable("offline".into());
         assert!(!catalog.can_open_agent(&request));
+        assert_eq!(catalog.navigation_agents().len(), 1);
         catalog.sources.get_mut("local").unwrap().state = State::Ready;
+        // Legacy path settings cannot suppress the normal navigation.
         catalog.config.automatic_local = false;
+        assert!(catalog.can_open_agent(&request));
+        assert_eq!(catalog.navigation_agents().len(), 1);
+        catalog.config.enabled = false;
         assert!(!catalog.can_open_agent(&request));
+        assert!(catalog.navigation_agents().is_empty());
     }
 
     #[test]

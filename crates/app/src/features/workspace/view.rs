@@ -818,7 +818,9 @@ impl Workspace {
             .children(
                 pane.session
                     .as_ref()
-                    .map(|session| session.read(cx).live_layer()),
+                    .map(|session| session.read(cx).live_layer())
+                    .or_else(|| pane.item.view.clone().downcast::<crate::features::external_discovery::ExternalAgentView>()
+                        .ok().map(|view| view.read(cx).live_layer())),
             )
             .children(
                 self.drop_hint
@@ -1111,7 +1113,6 @@ mod tests {
                         overlay: None,
                         web_shown: Default::default(),
                         sidebar: None,
-                        sidebar_remote_changes: None,
                         sidebar_memory_active: false,
                         sidebar_memory: None,
                         sidebar_agents_active: false,

@@ -5,12 +5,21 @@ use std::time::{Duration, Instant};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::features::session::SessionView;
 use crate::shared::ui;
+
+pub(super) fn shared_effort_button(current: &str, tiny: bool, enabled: bool) -> Button {
+    Button::new("thinking").ghost().xsmall()
+        .text_color(if enabled { ui::muted() } else { ui::faint() })
+        .icon(Icon::new(effort_icon(current)))
+        .tooltip(if enabled { format!("Effort: {current}. How long the model thinks") } else { "Reasoning effort is not supported by the bridge yet".to_owned() })
+        .when(!tiny, |b| b.label(current.to_owned()))
+        .disabled(!enabled)
+}
 
 impl SessionView {
     /// Open the same effort card as the composer's thinking button.
@@ -55,13 +64,7 @@ impl SessionView {
         };
         let moves = self.live.effort_moves;
         let weak = cx.entity().downgrade();
-        let trigger = Button::new("thinking")
-            .ghost()
-            .xsmall()
-            .text_color(ui::muted())
-            .icon(Icon::new(effort_icon(&current)))
-            .tooltip(format!("Effort: {current}. How long the model thinks"))
-            .when(!tiny, |b| b.label(current.clone()));
+        let trigger = shared_effort_button(&current, tiny, true);
         let toggle = weak.clone();
         Popover::new("effort-popover")
             .anchor(Anchor::BottomLeft)

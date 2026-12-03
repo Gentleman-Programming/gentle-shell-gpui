@@ -4,7 +4,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -12,6 +12,24 @@ use crate::features::session::SessionView;
 use crate::features::session::state::{BackendStatus, ModelInfo};
 use crate::shared::ui;
 use gentle_core::transcript::format_tokens;
+
+pub(super) fn shared_model_button(label: String, dot: Hsla, narrow: bool, enabled: bool) -> Button {
+    Button::new("model")
+            .ghost()
+            .xsmall()
+            .text_color(if enabled { ui::info() } else { ui::faint() })
+            .tooltip(if enabled { "Choose model" } else { "Model selection is not supported by the bridge yet" })
+            .child(div().size(rems(7. / 16.)).rounded_full().bg(if enabled { dot } else { ui::faint() }))
+            .child(
+                div()
+                    .min_w_0()
+                    .when(narrow, |d| d.max_w(rems(120. / 16.)))
+                    .truncate()
+                    .child(label),
+            )
+            .dropdown_caret(true)
+            .disabled(!enabled)
+}
 
 impl SessionView {
     fn filtered_models(&self, cx: &App) -> Vec<ModelInfo> {
@@ -141,20 +159,7 @@ impl SessionView {
             .current
             .as_ref()
             .map_or(ui::faint(), |m| ui::provider_color(&m.provider));
-        let trigger = Button::new("model")
-            .ghost()
-            .xsmall()
-            .text_color(ui::info())
-            .tooltip("Choose model")
-            .child(div().size(rems(7. / 16.)).rounded_full().bg(dot))
-            .child(
-                div()
-                    .min_w_0()
-                    .when(narrow, |d| d.max_w(rems(120. / 16.)))
-                    .truncate()
-                    .child(label),
-            )
-            .dropdown_caret(true);
+        let trigger = shared_model_button(label, dot, narrow, true);
 
         let models = self.filtered_models(cx);
         let cursor = self.live.model_cursor.min(models.len().saturating_sub(1));

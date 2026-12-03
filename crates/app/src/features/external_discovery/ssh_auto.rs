@@ -180,10 +180,7 @@ pub(super) async fn install_command(
     let command = if unix_host(host, password).await? {
         format!("cd \"$HOME\" && GIT_TERMINAL_PROMPT=0 npm_config_include=dev gentle-shell install {}", quote(source))
     } else {
-        powershell(&format!(
-            "$ErrorActionPreference='Stop'; Set-Location -LiteralPath $HOME; $env:GIT_TERMINAL_PROMPT='0'; $env:npm_config_include='dev'; & gentle-shell install {}; exit $LASTEXITCODE",
-            ps_quote(source)
-        ))
+        super::installer::windows_ssh_install_command(source)
     };
     ssh(host, &command, password)
 }
@@ -191,6 +188,10 @@ pub(super) async fn install_command(
 async fn resolve(host: &str, password: Option<&Arc<Secret>>) -> Result<Locator, String> {
     // Probe with a fixed, simple command first.
     let unix = unix_host(host, password).await?;
+    resolve_platform(host, password, unix).await
+}
+
+async fn resolve_platform(host: &str, password: Option<&Arc<Secret>>, unix: bool) -> Result<Locator, String> {
     let (code, bytes) = if unix {
         probe(host, &format!("sh -c {}", quote(UNIX_PROBE)), password).await?
     } else {
@@ -211,8 +212,43 @@ async fn resolve(host: &str, password: Option<&Arc<Secret>>) -> Result<Locator, 
     }
 }
 
+pub(super) async fn inspect_bridge(host: &str, password: Option<&Arc<Secret>>) -> super::diagnostics::BridgeStatus {
+    use super::diagnostics::{self, BridgeStatus};
+    let unix = match unix_host(host, password).await {
+        Ok(unix) => unix,
+        Err(error) => return BridgeStatus::Unverified(error),
+    };
+    let (root, registered) = match resolve_platform(host, password, unix).await {
+        Ok(locator) => {
+            // Remote paths must not be interpreted with the local OS's Path.
+            let Some((parent, _)) = locator.cli.rsplit_once(['/', '\\']) else {
+                return BridgeStatus::Unverified("Invalid remote package root".into());
+            };
+            let Some((root, _)) = parent.rsplit_once(['/', '\\']) else {
+                return BridgeStatus::Unverified("Invalid remote package root".into());
+            };
+            (root.to_owned(), true)
+        }
+        Err(error) if diagnostics::missing_locator(&error) => (String::new(), false),
+        Err(error) => return BridgeStatus::Unverified(error),
+    };
+    let script = if unix {
+        format!("sh -c {} bridge-probe {}", quote(&diagnostics::unix_probe_script()), quote(&root))
+    } else {
+        // UTF-8 avoids cmd.exe's 8191 character command limit.
+        let script = format!("$registeredRoot={}\n{}", ps_quote(&root), diagnostics::WINDOWS_SCRIPT);
+        let encoded = STANDARD.encode(script.as_bytes());
+        format!("powershell.exe -NoLogo -NoProfile -NonInteractive -Command \"& ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}'))))\"")
+    };
+    match probe(host, &script, password).await {
+        Ok((Some(255), _)) => BridgeStatus::Unverified("SSH connection failed".into()),
+        Ok((code, bytes)) => diagnostics::decode(code, &bytes, !unix, registered),
+        Err(error) => BridgeStatus::Unverified(error),
+    }
+}
+
 fn invocation(locator: &Locator, operation: &str, id: Option<&str>) -> Result<String, String> {
-    if !matches!((operation, id), ("list", None) | ("attach" | "watch" | "watch-live" | "prompt" | "abort", Some(_))) {
+    if !matches!((operation, id), ("list", None) | ("attach" | "watch" | "watch-live" | "prompt" | "abort" | "advanced", Some(_))) {
         return Err("Invalid remote desktop operation".into());
     }
     if let Some(id) = id
@@ -292,7 +328,7 @@ pub(super) async fn git_output(
 ) -> Result<String, String> {
     const GIT_LIMIT: u64 = 16 * 1024 * 1024;
     let script = git_script(cwd, args)?;
-    let mut command = ssh(host, &script, password)?;
+    let mut command = ssh(host, &format!("sh -c {}", quote(&script)), password)?;
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

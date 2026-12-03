@@ -45,6 +45,16 @@ impl Workspace {
     }
 
     pub(super) fn on_new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.external_space().is_some() {
+            let view = self.focused_pane().and_then(|id| self.panes.get(&id))
+                .and_then(|pane| pane.item.view.clone().downcast::<crate::features::external_discovery::ExternalAgentView>().ok());
+            if let Some(view) = view {
+                view.update(cx, |this, cx| this.request_new_agent(cx));
+            } else {
+                window.push_notification(Notification::warning("Select a connected external agent in this workspace to create another."), cx);
+            }
+            return;
+        }
         if self.ask_for_workspace(window, cx) {
             return;
         }
@@ -190,7 +200,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.project_tools_root().is_some() {
+        if self.external_space().is_some() { self.reveal_right_tool(LayoutTool::Files, window, cx); } else {
             self.reveal_right_tool(LayoutTool::Files, window, cx);
             cx.emit(WorkspaceEvent::FocusSidebar(SidebarFocus::Files));
         }
@@ -202,20 +212,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.project_tools_root().is_some() {
+        if self.external_space().is_some() { self.reveal_right_tool(LayoutTool::Git, window, cx); } else {
             self.reveal_right_tool(LayoutTool::Git, window, cx);
             cx.emit(WorkspaceEvent::FocusSidebar(SidebarFocus::Changes));
-        } else if self.external_space().is_some() {
-            if let Err(error) = self.ensure_remote_changes(window, cx) {
-                window.push_notification(Notification::warning(error), cx);
-                return;
-            }
-            if !self.sidebar_visible {
-                self.toggle_sidebar(cx);
-            }
-            if let Some((_, view)) = &self.sidebar_remote_changes {
-                view.read(cx).focus_handle(cx).focus(window, cx);
-            }
         }
     }
 
@@ -502,10 +501,6 @@ impl Workspace {
             self.files_sidebar_motion.requested_at = Some(std::time::Instant::now());
         }
         self.files_sidebar_motion.suspended = false;
-        if let Some((_, view)) = &self.sidebar_remote_changes {
-            let visible = self.sidebar_visible;
-            view.update(cx, |view, cx| view.set_visible(visible, cx));
-        }
         cx.emit(WorkspaceEvent::FilesVisibilityChanged(
             self.files_sidebar_visible(),
         ));
@@ -515,8 +510,7 @@ impl Workspace {
 
     /// Files and Git only poll while their shared view is visible.
     pub fn files_sidebar_visible(&self) -> bool {
-        self.sidebar_visible
-            && self.project_tools_root().is_some()
+        self.external_space().is_none() && self.sidebar_visible
             && !self.sidebar_memory_active
             && !self.sidebar_history_active
             && !self.sidebar_agents_active
