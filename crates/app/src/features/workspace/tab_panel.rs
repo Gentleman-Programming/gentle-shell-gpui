@@ -462,7 +462,7 @@ impl Workspace {
         }
 
         let unsaved = self.unsaved_titles(built_leaves.clone(), cx);
-        let busy = self.busy_titles(built_leaves);
+        let busy = self.busy_titles(built_leaves, cx);
 
         if unsaved.is_empty() && busy.is_empty() {
             self.close_tab_ids_now(space, &to_close, window, cx);
@@ -835,7 +835,7 @@ impl Workspace {
             .flat_map(Tab::leaves)
             .collect();
         let unsaved = self.unsaved_titles(leaves.clone(), cx);
-        let busy = self.busy_titles(leaves);
+        let busy = self.busy_titles(leaves, cx);
         let close = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
             for space in 0..this.spaces.len() {
                 let ids: Vec<usize> = tabs

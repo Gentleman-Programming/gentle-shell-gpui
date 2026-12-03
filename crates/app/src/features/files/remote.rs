@@ -173,8 +173,9 @@ impl Render for RemoteFilesView {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    #[test]
+    use super::{join, valid_name};
+
+    #[::core::prelude::v1::test]
     fn names_are_single_project_entries() {
         for name in ["", ".", "..", ".git", "a/b", "a\\b", "C:x", "a\nb"] { assert!(!valid_name(name)); }
         assert!(valid_name("my file.rs"));

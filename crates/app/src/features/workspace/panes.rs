@@ -1114,7 +1114,7 @@ impl Workspace {
     /// is working or waiting on you.
     pub(super) fn close_pane(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         let unsaved = self.unsaved_titles([pane], cx);
-        let busy = self.busy_titles([pane]);
+        let busy = self.busy_titles([pane], cx);
         if unsaved.is_empty() && busy.is_empty() {
             self.close_pane_now(pane, window, cx);
         } else {
@@ -1138,14 +1138,28 @@ impl Workspace {
             .collect()
     }
 
-    /// Titles of the agents among `panes` in the middle of something:
-    /// running a turn or waiting on a dialog. Closing one stops it.
-    pub(super) fn busy_titles(&self, panes: impl IntoIterator<Item = PaneId>) -> Vec<SharedString> {
+    /// Titles of busy agents or live SSH terminals that closing would stop.
+    /// External agent viewers only disconnect and do not stop their agent.
+    pub(super) fn busy_titles(
+        &self,
+        panes: impl IntoIterator<Item = PaneId>,
+        cx: &App,
+    ) -> Vec<SharedString> {
         panes
             .into_iter()
             .filter_map(|id| self.panes.get(&id))
-            .filter(|p| p.item.kind != PaneKind::ExternalAgent && (p.running || p.needs_you
-                || p.item.view.clone().downcast::<crate::features::terminal::TerminalView>().ok().is_some_and(|terminal| terminal.read(cx).is_ssh() && terminal.read(cx).running_command())))
+            .filter(|p| {
+                p.item.kind != PaneKind::ExternalAgent
+                    && (p.running
+                        || p.needs_you
+                        || p.item.view.clone()
+                            .downcast::<crate::features::terminal::TerminalView>()
+                            .ok()
+                            .is_some_and(|terminal| {
+                                let terminal = terminal.read(cx);
+                                terminal.is_ssh() && terminal.running_command()
+                            }))
+            })
             .map(|p| p.title.clone())
             .collect()
     }
@@ -1290,7 +1304,7 @@ impl Workspace {
         }
         let leaves = tab.leaves();
         let unsaved = self.unsaved_titles(leaves.clone(), cx);
-        let busy = self.busy_titles(leaves);
+        let busy = self.busy_titles(leaves, cx);
         if unsaved.is_empty() && busy.is_empty() {
             self.close_tab_now_in_space(space, index, window, cx);
         } else {
