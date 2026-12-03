@@ -19,7 +19,7 @@ use pi_rpc::desktop_rpc::{
 };
 use serde_json::Value;
 
-use super::layout::{or_dash, row, section};
+use super::layout::{aligned_control, or_dash, row, section};
 use super::snapshot::Snapshot;
 use super::{SettingsEvent, SettingsView};
 use crate::features::session::{ReadOutcome, ReadRequest, ReadSupport, ReadTicket};
@@ -410,23 +410,27 @@ impl SettingsView {
             _ => None,
         };
         v_flex()
+            .debug_selector(|| "settings-persona-controls".into())
             .gap_1p5()
             .when(writable && !pending, |d| {
-                d.child(ui::segmented(
-                    "persona-mode",
-                    &["Gentleman", "Neutral"],
-                    selected,
-                    cx.listener(|this, index: &usize, _, cx| {
-                        this.set_persona(
-                            if *index == 0 {
-                                PersonaMode::Gentleman
-                            } else {
-                                PersonaMode::Neutral
-                            },
-                            cx,
-                        );
-                    }),
-                ))
+                d.child(
+                    ui::segmented(
+                        "persona-mode",
+                        &["Gentleman", "Neutral"],
+                        selected,
+                        cx.listener(|this, index: &usize, _, cx| {
+                            this.set_persona(
+                                if *index == 0 {
+                                    PersonaMode::Gentleman
+                                } else {
+                                    PersonaMode::Neutral
+                                },
+                                cx,
+                            );
+                        }),
+                    )
+                    .debug_selector(|| "settings-persona-selector".into()),
+                )
             })
             .when(pending, |d| d.child(Spinner::new().xsmall()))
             .when(!writable && self.session.is_some(), |d| {
@@ -440,12 +444,13 @@ impl SettingsView {
                         ),
                 )
             })
-            .children(
-                self.shell_config
-                    .persona_note
-                    .as_ref()
-                    .map(|note| div().text_xs().text_color(ui::muted()).child(note.clone())),
-            )
+            .children(self.shell_config.persona_note.as_ref().map(|note| {
+                div()
+                    .debug_selector(|| "settings-persona-note".into())
+                    .text_xs()
+                    .text_color(ui::muted())
+                    .child(note.clone())
+            }))
     }
 
     /// Gentle Shell's agent behavior: permissions, persona and background
@@ -457,7 +462,7 @@ impl SettingsView {
                 or_dash(&s.permission_mode, "normal"),
             ))
             .child(row("Persona", or_dash(&s.persona, "gentleman")))
-            .child(self.persona_controls(s, cx))
+            .child(aligned_control("", self.persona_controls(s, cx)))
             .child(row(
                 "Background subagents",
                 s.background_subagents.describe(),
@@ -468,14 +473,8 @@ impl SettingsView {
                     .pb_1()
                     .gap_1p5()
                     .child(
-                        h_flex()
+                        aligned_control("Send helpers to the background", h_flex()
                             .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(ui::muted())
-                                    .child("Send helpers to the background"),
-                            )
                             .child(ui::segmented(
                                 "background-subagents",
                                 &["Off", "On"],
@@ -483,10 +482,10 @@ impl SettingsView {
                                 cx.listener(|this, index: &usize, _, cx| {
                                     this.set_background(*index == 1, cx)
                                 }),
-                            ))
+                            ).debug_selector(|| "settings-background-control".into()))
                             .when(self.background.pending, |d| {
                                 d.child(Spinner::new().xsmall())
-                            }),
+                            })),
                     )
                     .child(
                         div().text_xs().text_color(ui::faint()).child(

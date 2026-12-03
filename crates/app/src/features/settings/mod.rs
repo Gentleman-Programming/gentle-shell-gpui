@@ -50,6 +50,9 @@ mod upgrade;
 mod view;
 mod workspaces;
 
+#[cfg(test)]
+mod view_tests;
+
 pub use claude::forget_claude_auth;
 pub use events::SettingsEvent;
 pub use snapshot::npm_name;
