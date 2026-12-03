@@ -238,6 +238,9 @@ pub(super) fn slash(text: &str) -> Option<Result<(Action, Option<String>), &'sta
         "/compact" => empty(Action::Compact),
         "/session" | "/help" => empty(Action::State),
         "/resume" => empty(Action::SessionHistory),
+        "/new" => empty(Action::SessionNew),
+        "/export" => empty(Action::SessionExport),
+        "/quit" | "/exit" => empty(Action::SessionClose),
         "/tree" | "/fork" => empty(Action::SessionTree),
         "/files" => Ok((Action::Files, Some(arg.to_owned()))),
         "/git" | "/git-status" => empty(Action::GitStatus),
@@ -256,7 +259,9 @@ mod tests {
         assert_eq!(slash("/model provider/model"), Some(Ok((Action::SetModel, Some("provider/model".into())))));
         assert_eq!(slash("/compact"), Some(Ok((Action::Compact, None))));
         assert!(slash("/compact extra").unwrap().is_err());
-        assert!(slash("/quit").unwrap().is_err());
+        assert_eq!(slash("/quit"), Some(Ok((Action::SessionClose, None))));
+        assert_eq!(slash("/new"), Some(Ok((Action::SessionNew, None))));
+        assert!(slash("/export /arbitrary/path").unwrap().is_err());
         assert_eq!(slash("/resume"), Some(Ok((Action::SessionHistory, None))));
         assert_eq!(slash("/fork"), Some(Ok((Action::SessionTree, None))));
         assert!(slash("/resume /arbitrary/path").unwrap().is_err());

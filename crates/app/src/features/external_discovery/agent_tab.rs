@@ -612,7 +612,19 @@ impl ExternalAgentView {
                     self.advanced_panel = true;
                     self.refresh_advanced(true, cx);
                     self.composer.update(cx, |editor, cx| editor.set_value("", window, cx));
-                    self.advanced_notice = Some("Remote commands: /model provider/model · /thinking level · /name title · /compact · /files [folder] · /git · /git-history · /git-diff · /git-branches · /session · /resume · /tree · /fork".into());
+                    self.advanced_notice = Some("Remote commands: /model provider/model · /thinking level · /name title · /compact · /files [folder] · /git · /git-history · /git-diff · /git-branches · /session · /resume · /tree · /fork · /new · /export · /quit".into());
+                }
+                Ok((action @ (Action::SessionNew | Action::SessionExport | Action::SessionClose), _)) if self.advanced_allowed(action, cx) => {
+                    if let Some(id) = self.current_remote_session_id(cx) {
+                        self.advanced_panel = true;
+                        let label = match action {
+                            Action::SessionNew => "Start a new conversation in the original runtime?",
+                            Action::SessionExport => "Write a new Markdown export to the original project directory?",
+                            _ => "Gracefully close the original agent, not just this tab?",
+                        };
+                        self.prepare_session_action(action,id,None,label.to_owned(),cx);
+                        self.composer.update(cx, |editor, cx| editor.set_value("", window, cx));
+                    }
                 }
                 Ok((action, value)) if self.advanced_allowed(action, cx) => {
                     self.slash_inflight = Some(text);
@@ -869,6 +881,12 @@ impl ExternalAgentView {
                     Ok(data) => {
                         if slash.as_ref().is_some_and(|sent| AsRef::<str>::as_ref(&this.composer.read(cx).value()) == sent.as_str()) {
                             this.composer.update(cx, |editor, cx| editor.set_value("", window, cx));
+                        }
+                        if action.session_lifecycle() && let Some(state) = &mut this.advanced {
+                            // A lifecycle receipt confirms admission only; block another mutation until the host reports completion or retires the instance.
+                            if data.get("pending").and_then(serde_json::Value::as_bool) == Some(true) && (action.replaces_session() || state.session_operation.is_none()) {
+                                state.session_operation = Some(advanced::SessionOperation { action: format!("{action:?}"), status: "accepted".into(), message: None });
+                            }
                         }
                         this.advanced_notice = Some(match action {
                             Action::Launch => if data.get("platform").and_then(serde_json::Value::as_str) == Some("win32") { "New Windows console requested. The agent will appear when its bridge registers.".into() } else { format!("Persistent agent requested. It will appear when its bridge registers. Terminal: tmux attach -t {}", data.get("session").and_then(serde_json::Value::as_str).unwrap_or("unknown")) },
