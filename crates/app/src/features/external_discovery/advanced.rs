@@ -9,11 +9,13 @@ use super::{Source, prompt};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Action {
-    State, SetModel, SetEffort, Files, ReadFile, WriteFile, GitStatus, GitLog, GitDiff, GitBranches, GitStage, GitUnstage, Rename, Compact, Launch, DialogAnswer, ShellAgents, ShellProfiles, Providers, ProfileApply, ProfileClear, RefreshCredentials, RefreshUsage, Engram,
+    State, SetModel, SetEffort, Files, ReadFile, WriteFile, GitStatus, GitLog, GitDiff, GitBranches, GitStage, GitUnstage, Rename, Compact, Launch, DialogAnswer, ShellAgents, ShellProfiles, Providers, ProfileApply, ProfileClear, RefreshCredentials, RefreshUsage, Engram, SessionHistory, SessionTree, SessionNew, SessionResume, SessionFork, SessionNavigate, SessionClose, SessionExport,
 }
 impl Action {
+    pub(super) fn replaces_session(self) -> bool { matches!(self, Self::SessionNew | Self::SessionResume | Self::SessionFork | Self::SessionClose) }
+    pub(super) fn session_lifecycle(self) -> bool { self.replaces_session() || self == Self::SessionNavigate }
     pub(super) fn mutates(self) -> bool {
-        matches!(self, Self::SetModel | Self::SetEffort | Self::Rename | Self::Compact | Self::Launch | Self::WriteFile | Self::GitStage | Self::GitUnstage | Self::DialogAnswer | Self::ProfileApply | Self::ProfileClear | Self::RefreshCredentials | Self::RefreshUsage)
+        matches!(self, Self::SetModel | Self::SetEffort | Self::Rename | Self::Compact | Self::Launch | Self::WriteFile | Self::GitStage | Self::GitUnstage | Self::DialogAnswer | Self::ProfileApply | Self::ProfileClear | Self::RefreshCredentials | Self::RefreshUsage | Self::SessionNew | Self::SessionResume | Self::SessionFork | Self::SessionNavigate | Self::SessionClose | Self::SessionExport)
     }
 }
 
@@ -39,7 +41,24 @@ pub(super) struct Capabilities {
     pub files: bool,
     pub git: bool,
     pub launch: bool,
+    pub sessions: Option<SessionCapabilities>,
 }
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct SessionCapabilities {
+    pub history: bool, pub tree: bool, pub lifecycle: bool, pub export: bool, pub close: bool,
+}
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct SessionOperation { pub action: String, pub status: String, pub message: Option<String> }
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct HistoricalSession { pub id: String, pub name: String, pub modified: String, pub message_count: usize, pub active: bool, pub current: bool }
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct TreeEntry { pub id: String, pub depth: usize, pub role: String, #[serde(rename="type")] pub kind: String, pub preview: String, pub active: bool, pub leaf: bool, pub forkable: bool }
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SessionPage<T> { pub session_id: String, pub rows: Vec<T>, pub offset: usize, pub total: usize }
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct ContextUsage {
     pub percent: Option<f32>,
@@ -96,6 +115,7 @@ pub(super) struct State {
     #[serde(default, rename = "planLimits")] pub plan_limits: Vec<PlanLimit>,
     #[serde(default)] pub dialog: Option<PendingDialog>,
     #[serde(default, rename = "hostPrompt")] pub host_prompt: Option<HostPrompt>,
+    #[serde(default, rename = "sessionOperation")] pub session_operation: Option<SessionOperation>,
 }
 impl State {
     pub(super) fn permits(&self, action: Action) -> bool {
@@ -107,6 +127,11 @@ impl State {
             Action::Rename => self.capabilities.rename,
             Action::Compact => self.capabilities.compact,
             Action::Launch => self.capabilities.launch,
+            Action::SessionHistory => self.capabilities.sessions.as_ref().is_some_and(|c| c.history),
+            Action::SessionTree => self.capabilities.sessions.as_ref().is_some_and(|c| c.tree),
+            Action::SessionNew | Action::SessionResume | Action::SessionFork | Action::SessionNavigate => self.capabilities.sessions.as_ref().is_some_and(|c| c.lifecycle),
+            Action::SessionClose => self.capabilities.sessions.as_ref().is_some_and(|c| c.close),
+            Action::SessionExport => self.capabilities.sessions.as_ref().is_some_and(|c| c.export),
             Action::DialogAnswer => self.dialog.is_some(),
             Action::ShellAgents | Action::ShellProfiles | Action::Providers | Action::ProfileApply | Action::ProfileClear | Action::RefreshCredentials | Action::RefreshUsage | Action::Engram => true,
             Action::Files | Action::ReadFile | Action::WriteFile => self.capabilities.files,
@@ -212,6 +237,8 @@ pub(super) fn slash(text: &str) -> Option<Result<(Action, Option<String>), &'sta
         "/name" | "/rename" => required(Action::Rename),
         "/compact" => empty(Action::Compact),
         "/session" | "/help" => empty(Action::State),
+        "/resume" => empty(Action::SessionHistory),
+        "/tree" | "/fork" => empty(Action::SessionTree),
         "/files" => Ok((Action::Files, Some(arg.to_owned()))),
         "/git" | "/git-status" => empty(Action::GitStatus),
         "/git-history" => empty(Action::GitLog),
@@ -230,6 +257,9 @@ mod tests {
         assert_eq!(slash("/compact"), Some(Ok((Action::Compact, None))));
         assert!(slash("/compact extra").unwrap().is_err());
         assert!(slash("/quit").unwrap().is_err());
+        assert_eq!(slash("/resume"), Some(Ok((Action::SessionHistory, None))));
+        assert_eq!(slash("/fork"), Some(Ok((Action::SessionTree, None))));
+        assert!(slash("/resume /arbitrary/path").unwrap().is_err());
         assert!(slash("hello").is_none());
     }
     #[test]

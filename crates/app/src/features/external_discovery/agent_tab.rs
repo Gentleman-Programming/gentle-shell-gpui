@@ -184,6 +184,9 @@ pub struct ExternalAgentView {
     native_agents: Option<Entity<crate::features::agents_dock::AgentsDock>>,
     native_agents_visible: bool,
     advanced_panel: bool,
+    session_history: Option<advanced::SessionPage<advanced::HistoricalSession>>,
+    session_tree: Option<advanced::SessionPage<advanced::TreeEntry>>,
+    session_confirm: Option<(Action, String, String)>,
     advanced_name: Entity<InputState>,
     _advanced_name_subscription: Subscription,
     project_directory: Option<advanced::Directory>,
@@ -494,6 +497,9 @@ impl ExternalAgentView {
             native_agents: None,
             native_agents_visible: false,
             advanced_panel: false,
+            session_history: None,
+            session_tree: None,
+            session_confirm: None,
             advanced_name,
             _advanced_name_subscription: advanced_name_subscription,
             project_directory: None,
@@ -528,7 +534,7 @@ impl ExternalAgentView {
     pub(crate) fn live_layer(&self) -> Entity<LiveLayer> { self.live_layer.clone() }
 
     fn can_send(&self, cx: &App) -> bool {
-        if !self.sending_enabled || self.advanced_busy || self.advanced.as_ref().is_some_and(|state| !state.enabled || state.dialog.is_some() || state.host_prompt.is_some()) { return false; }
+        if !self.sending_enabled || self.advanced_busy || self.advanced.as_ref().is_some_and(|state| !state.enabled || state.dialog.is_some() || state.host_prompt.is_some() || state.session_operation.as_ref().is_some_and(|op| matches!(op.status.as_str(), "accepted" | "running"))) { return false; }
         let key = self.descriptor.request.key();
         let Some(catalog) = cx.try_global::<ExternalDiscovery>() else { return false; };
         catalog.target(&key).is_some()
@@ -606,10 +612,11 @@ impl ExternalAgentView {
                     self.advanced_panel = true;
                     self.refresh_advanced(true, cx);
                     self.composer.update(cx, |editor, cx| editor.set_value("", window, cx));
-                    self.advanced_notice = Some("Remote commands: /model provider/model · /thinking level · /name title · /compact · /files [folder] · /git · /git-history · /git-diff · /git-branches · /session".into());
+                    self.advanced_notice = Some("Remote commands: /model provider/model · /thinking level · /name title · /compact · /files [folder] · /git · /git-history · /git-diff · /git-branches · /session · /resume · /tree · /fork".into());
                 }
                 Ok((action, value)) if self.advanced_allowed(action, cx) => {
                     self.slash_inflight = Some(text);
+                    if matches!(action, Action::SessionHistory | Action::SessionTree) { self.advanced_panel = true; }
                     let project_tool = match action {
                         Action::Files => Some(LayoutTool::Files),
                         Action::GitLog => Some(LayoutTool::History),
@@ -800,7 +807,7 @@ impl ExternalAgentView {
 
     /// Refresh only selected readers during the existing discovery poll.
     fn refresh_advanced(&mut self, force: bool, cx: &mut Context<Self>) {
-        let interval = if self.working(cx) || self.advanced_busy || self.advanced.as_ref().is_some_and(|s| s.dialog.is_some() || s.host_prompt.is_some()) { 3 } else { 15 };
+        let interval = if self.working(cx) || self.advanced_busy || self.advanced.as_ref().is_some_and(|s| s.dialog.is_some() || s.host_prompt.is_some() || s.session_operation.as_ref().is_some_and(|op| matches!(op.status.as_str(), "accepted" | "running"))) { 3 } else { 15 };
         if !self.selected || self.advanced_loading || self.advanced_busy || self.dialog_responding || (!force && self.advanced_checked.is_some_and(|at| at.elapsed() < Duration::from_secs(interval))) {
             return;
         }
@@ -842,7 +849,7 @@ impl ExternalAgentView {
         cx.notify();
         let task = cx.background_executor().spawn(async move {
             let result = advanced::request(source.clone(), key.instance.clone(), action, value).await;
-            let state = if action.mutates() {
+            let state = if action.mutates() && !action.replaces_session() {
                 advanced::request(source, key.instance, Action::State, None).await.ok().and_then(|data| serde_json::from_value::<advanced::State>(data).ok())
             } else { None };
             (result, state)
@@ -852,7 +859,7 @@ impl ExternalAgentView {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.advanced_busy = false;
                 this.compacting = false;
-                if action.mutates() {
+                if action.mutates() && !action.replaces_session() {
                     if let Some(state) = state { this.adopt_advanced(state); }
                     else { this.advanced_error = Some("Could not refresh original agent state".into()); }
                     this.advanced_checked = Some(Instant::now());
@@ -864,11 +871,29 @@ impl ExternalAgentView {
                             this.composer.update(cx, |editor, cx| editor.set_value("", window, cx));
                         }
                         this.advanced_notice = Some(match action {
-                            Action::Launch => format!("Persistent agent requested. It will appear when its bridge registers. Terminal: tmux attach -t {}", data.get("session").and_then(serde_json::Value::as_str).unwrap_or("unknown")),
+                            Action::Launch => if data.get("platform").and_then(serde_json::Value::as_str) == Some("win32") { "New Windows console requested. The agent will appear when its bridge registers.".into() } else { format!("Persistent agent requested. It will appear when its bridge registers. Terminal: tmux attach -t {}", data.get("session").and_then(serde_json::Value::as_str).unwrap_or("unknown")) },
+                            Action::SessionNew | Action::SessionResume | Action::SessionFork => "Session change accepted. Select the replacement agent when it appears; the old tab keeps its transcript.".into(),
+                            Action::SessionClose => "Shutdown requested. The original runtime will close if its owner accepts.".into(),
+                            Action::SessionNavigate => "Tree navigation requested. Check the host operation status below.".into(),
+                            Action::SessionExport => format!("Conversation exported on the original host: {}", data.get("file").and_then(serde_json::Value::as_str).unwrap_or("unknown")),
+                            Action::SessionHistory | Action::SessionTree => "Session information received from the original host.".into(),
                             Action::Compact => "Compaction completed on the original agent.".into(),
                             _ => "Operation completed on the original host.".into(),
                         });
                         match action {
+                            Action::SessionHistory => {
+                                match serde_json::from_value(data) {
+                                    Ok(page) => { this.session_history = Some(page); this.session_tree = None; }
+                                    Err(error) => this.advanced_notice = Some(format!("Invalid session history: {error}")),
+                                }
+                            }
+                            Action::SessionTree => {
+                                match serde_json::from_value(data) {
+                                    Ok(page) => { this.session_tree = Some(page); this.session_history = None; }
+                                    Err(error) => this.advanced_notice = Some(format!("Invalid session tree: {error}")),
+                                }
+                            }
+                            Action::SessionNavigate => { this.session_tree = None; }
                             Action::Files => {
                                 this.project_directory = serde_json::from_value(data).ok();
                                 this.project_text = None;
@@ -893,6 +918,9 @@ impl ExternalAgentView {
                             format!("{error}. Inspect the original agent before repeating a mutation.")
                         } else { error });
                     }
+                }
+                if action.session_lifecycle() {
+                    this.refresh_advanced(true, cx);
                 }
                 cx.notify();
             });
@@ -1450,6 +1478,117 @@ impl ExternalAgentView {
         }).on_open_change(move |open,_,cx| { if !*open { let _ = close.update(cx, |this,cx| { this.context_expanded = false; cx.notify(); }); } }).into_any_element()
     }
 
+    fn current_remote_session_id(&self, cx: &App) -> Option<String> {
+        let key = self.descriptor.request.key();
+        let catalog = cx.try_global::<ExternalDiscovery>()?;
+        catalog.sources.get(&key.source)?.sessions.iter()
+            .find(|row| row.instance_id == key.instance)
+            .map(|row| row.session_id.clone())
+    }
+
+    fn prepare_session_action(&mut self, action: Action, session_id: String, target: Option<String>, label: String, cx: &mut Context<Self>) {
+        if !self.advanced_allowed(action,cx) || self.current_remote_session_id(cx).as_deref() != Some(session_id.as_str()) { return; }
+        let value = match target {
+            Some(target) => serde_json::json!({"sessionId": session_id, "target": target}),
+            None => serde_json::json!({"sessionId": session_id}),
+        };
+        self.session_confirm = Some((action,value.to_string(),label));
+        cx.notify();
+    }
+
+    fn session_management_panel(&self, cx: &Context<Self>) -> Div {
+        let can = |action| self.advanced_allowed(action,cx);
+        let current = self.current_remote_session_id(cx);
+        let mut panel = v_flex().gap_2().pt_2().border_t_1().border_color(ui::border())
+            .child(div().font_weight(FontWeight::MEDIUM).text_sm().child("Session management"))
+            .child(h_flex().flex_wrap().gap_1()
+                .child(Button::new("remote-session-history").small().ghost().label("History / Resume")
+                    .disabled(!can(Action::SessionHistory)).on_click(cx.listener(|this,_,window,cx| this.run_advanced(Action::SessionHistory,None,window,cx))))
+                .child(Button::new("remote-session-tree").small().ghost().label("Tree / Fork")
+                    .disabled(!can(Action::SessionTree)).on_click(cx.listener(|this,_,window,cx| this.run_advanced(Action::SessionTree,None,window,cx)))));
+        let mut actions = h_flex().flex_wrap().gap_1();
+        for (action,label,question) in [
+            (Action::SessionNew,"New conversation","Start a new conversation in the original runtime?"),
+            (Action::SessionExport,"Export Markdown","Write a new Markdown export to the original project's directory?"),
+            (Action::SessionClose,"Close agent","Gracefully close the original agent, not just this tab?"),
+        ] {
+            let id = current.clone();
+            actions = actions.child(Button::new(SharedString::from(format!("session-action-{action:?}"))).small().ghost().label(label)
+                .disabled(!can(action) || id.is_none()).on_click(cx.listener(move |this,_,_,cx| {
+                    if let Some(id)=&id { this.prepare_session_action(action,id.clone(),None,question.to_owned(),cx); }
+                })));
+        }
+        panel = panel.child(actions);
+        if let Some(page) = &self.session_history {
+            let current_page = current.as_deref() == Some(page.session_id.as_str());
+            let mut rows = v_flex().gap_1();
+            for (index,row) in page.rows.iter().enumerate() {
+                let id = page.session_id.clone(); let target = row.id.clone();
+                let label = format!("Resume '{}' in the original runtime?",row.name);
+                rows = rows.child(h_flex().gap_2().items_center().px_2().py_1().rounded_md().bg(ui::well())
+                    .child(v_flex().flex_1().min_w_0().gap_0p5()
+                        .child(div().text_sm().truncate().child(row.name.clone()))
+                        .child(div().text_xs().text_color(ui::muted()).truncate().child(format!("{} · {} messages",row.modified,row.message_count))))
+                    .child(Button::new(("remote-resume-row",index)).ghost().small()
+                        .label(if row.current {"Current"} else if row.active {"Active"} else {"Resume"})
+                        .disabled(!current_page || !can(Action::SessionResume) || row.active || row.current)
+                        .on_click(cx.listener(move |this,_,_,cx| this.prepare_session_action(Action::SessionResume,id.clone(),Some(target.clone()),label.clone(),cx)))));
+            }
+            if page.rows.is_empty() { rows=rows.child(div().text_xs().text_color(ui::muted()).child("No saved sessions in this project")); }
+            panel=panel.child(rows).child(self.session_pagination(Action::SessionHistory,page.offset,page.rows.len(),page.total,cx));
+        }
+        if let Some(page) = &self.session_tree {
+            let current_page = current.as_deref() == Some(page.session_id.as_str());
+            let mut rows = v_flex().gap_1();
+            for (index,row) in page.rows.iter().enumerate() {
+                let id = page.session_id.clone(); let target = row.id.clone();
+                let fork_id = id.clone(); let fork_target = target.clone();
+                let label = if row.role.is_empty() { row.kind.clone() } else { row.role.clone() };
+                rows=rows.child(h_flex().gap_1().items_center().px_2().py_1().rounded_md()
+                    .when(row.active, |d| d.bg(ui::well()))
+                    .child(div().w(px((row.depth.min(6) * 6) as f32)).flex_shrink_0())
+                    .child(v_flex().flex_1().min_w_0().gap_0p5()
+                        .child(div().text_xs().text_color(if row.active {ui::accent()} else {ui::muted()}).child(if row.leaf {format!("{label} · Current")} else {label}))
+                        .child(div().text_sm().truncate().child(if row.preview.is_empty() {row.id.clone()} else {row.preview.clone()})))
+                    .child(Button::new(("remote-tree-row",index)).small().ghost().label("Go")
+                        .disabled(!current_page || !can(Action::SessionNavigate) || row.leaf)
+                        .on_click(cx.listener(move |this,_,_,cx| this.prepare_session_action(Action::SessionNavigate,id.clone(),Some(target.clone()),"Navigate to this conversation entry?".to_owned(),cx))))
+                    .when(row.forkable, |d| d.child(Button::new(("remote-fork-row",index)).small().ghost().label("Fork")
+                        .disabled(!current_page || !can(Action::SessionFork)).on_click(cx.listener(move |this,_,_,cx| this.prepare_session_action(Action::SessionFork,fork_id.clone(),Some(fork_target.clone()),"Fork a new conversation before this user message?".to_owned(),cx))))));
+            }
+            if page.rows.is_empty() { rows=rows.child(div().text_xs().text_color(ui::muted()).child("No conversation entries")); }
+            panel=panel.child(rows).child(self.session_pagination(Action::SessionTree,page.offset,page.rows.len(),page.total,cx));
+        }
+        if let Some((action,value,label)) = &self.session_confirm {
+            let action=*action; let value=value.clone();
+            panel=panel.child(v_flex().gap_2().p_2().rounded_lg().border_1().border_color(ui::accent())
+                .child(div().text_sm().whitespace_normal().child(label.clone()))
+                .child(h_flex().gap_2().justify_end()
+                    .child(Button::new("session-operation-cancel").small().ghost().label("Cancel")
+                        .on_click(cx.listener(|this,_,_,cx| {this.session_confirm=None;cx.notify();})))
+                    .child(Button::new("session-operation-confirm").small().primary().label("Confirm").disabled(!can(action))
+                        .on_click(cx.listener(move |this,_,window,cx| {
+                            this.session_confirm=None;
+                            this.run_advanced(action,Some(value.clone()),window,cx);
+                        })))));
+        }
+        if let Some(op)=self.advanced.as_ref().and_then(|state| state.session_operation.as_ref()) {
+            panel=panel.child(div().text_xs().text_color(ui::muted()).child(format!("{}: {}{}",op.action,op.status,op.message.as_ref().map(|m|format!(" — {m}")).unwrap_or_default())));
+        }
+        panel
+    }
+
+    fn session_pagination(&self, action: Action, offset: usize, count: usize, total: usize, cx: &Context<Self>) -> Div {
+        let previous=offset.saturating_sub(40); let next=offset.saturating_add(count);
+        let enabled=self.advanced_allowed(action,cx);
+        h_flex().gap_2().items_center()
+            .child(Button::new("remote-session-prev").small().ghost().label("Previous").disabled(!enabled || offset==0)
+                .on_click(cx.listener(move |this,_,window,cx| this.run_advanced(action,Some(serde_json::json!({"offset":previous}).to_string()),window,cx))))
+            .child(div().flex_1().text_xs().text_color(ui::muted()).child(format!("{}–{} of {}",if count==0 {0} else {offset+1},next,total)))
+            .child(Button::new("remote-session-next").small().ghost().label("Next").disabled(!enabled || next>=total || count==0)
+                .on_click(cx.listener(move |this,_,window,cx| this.run_advanced(action,Some(serde_json::json!({"offset":next}).to_string()),window,cx))))
+    }
+
     fn advanced_panel(&self, cx: &Context<Self>) -> Div {
         let can = |action| self.advanced_allowed(action, cx);
         let rename = can(Action::Rename);
@@ -1481,7 +1620,7 @@ impl ExternalAgentView {
                         else { this.confirm_compact = true; cx.notify(); }
                     })))
                 .child(Button::new("remote-launch").ghost().small().label(if self.confirm_launch { "Confirm new agent" } else { "New agent" }).disabled(!launch)
-                    .tooltip("Start a separate persistent Gentle Shell TUI in this project (Unix + tmux)")
+                    .tooltip("Start a separate Gentle Shell TUI on the original host")
                     .on_click(cx.listener(|this, _, window, cx| {
                         if this.confirm_launch { this.run_advanced(Action::Launch, None, window, cx); }
                         else { this.confirm_launch = true; cx.notify(); }
@@ -1498,6 +1637,7 @@ impl ExternalAgentView {
                         this.select_project_tool(LayoutTool::Git, window, cx);
                         cx.emit(OpenRemoteProject(LayoutTool::Git));
                     }))))
+            .child(self.session_management_panel(cx))
             .child(div().text_xs().text_color(ui::muted()).child("Compatible remote dialogs appear in the chat. Other host prompts require the original terminal."))
             .child(div().text_xs().text_color(ui::faint()).truncate().child(command_summary));
         div().child(panel)
