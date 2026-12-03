@@ -17,7 +17,7 @@ dunce = "1"
 # Device previews: PNG decoding for iOS screenshots and raw-frame construction;
 # pasted BMP (Windows' Snipping Tool) and TIFF images are re-encoded as PNG.
 # Theme pictures (jpg, png, webp) are decoded for their effects.
-image = { version = "0.25", default-features = false, features = ["png", "bmp", "tiff", "jpeg", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "bmp", "tiff", "jpeg", "webp", "ico"] }
 serde.workspace = true
 serde_json.workspace = true
 gentle-core = { path = "../core" }

@@ -17,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use gentle_core::header_layout::{HeaderBudget, needs_action_row};
+use gentle_core::image_viewer::{self, ImageKind, ImageZoom};
 use gentle_core::preview::{self, Fit, Limits};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -54,6 +55,7 @@ enum Body {
     Loading,
     Code(Entity<EditorState>),
     Diff(Entity<DiffState>),
+    Image(ImageState),
     Notice {
         icon: IconName,
         title: SharedString,
@@ -63,10 +65,127 @@ enum Body {
     },
 }
 
+#[derive(Clone)]
+struct ImageState {
+    kind: ImageKind,
+    image: Arc<Image>,
+    dims: Option<(u32, u32)>,
+    zoom: ImageZoom,
+    viewport: Rc<Cell<(f32, f32)>>,
+    scroll: ScrollHandle,
+    space_pan: bool,
+    pan_anchor: Option<(Point<Pixels>, Point<Pixels>)>,
+}
+
+struct PreparedImage {
+    kind: ImageKind,
+    format: ImageFormat,
+    bytes: Vec<u8>,
+    dims: Option<(u32, u32)>,
+    size: u64,
+}
+
+impl PreparedImage {
+    fn from_bytes(kind: ImageKind, bytes: Vec<u8>) -> Result<Self, Notice> {
+        let size = bytes.len() as u64;
+        let mut dims = image_viewer::dimensions(kind, &bytes);
+        if dims.is_none()
+            && !kind.is_svg()
+            && let Ok(sz) = imagesize::blob_size(&bytes)
+        {
+            let w = u32::try_from(sz.width).map_err(|_| {
+                Notice::new(
+                    IconName::CircleAlert,
+                    "Image too large to preview",
+                    format!("{} × {} exceeds dimension limit", sz.width, sz.height),
+                )
+            })?;
+            let h = u32::try_from(sz.height).map_err(|_| {
+                Notice::new(
+                    IconName::CircleAlert,
+                    "Image too large to preview",
+                    format!("{} × {} exceeds dimension limit", sz.width, sz.height),
+                )
+            })?;
+            if w > 0 && h > 0 {
+                dims = Some((w, h));
+            }
+        }
+        if let Some(d) = dims {
+            image_viewer::check_decoded_limits(d).map_err(|msg| {
+                Notice::new(IconName::CircleAlert, "Image too large to preview", msg)
+            })?;
+        }
+        let (format, rendered_bytes) = if kind == ImageKind::Ico {
+            let (png, ico_dims) = decode_ico_to_png(&bytes).map_err(|msg| {
+                Notice::new(IconName::CircleAlert, "Can't preview this image", msg)
+            })?;
+            dims = Some(ico_dims);
+            (ImageFormat::Png, png)
+        } else {
+            (gpui_image_format(kind), bytes)
+        };
+        Ok(Self {
+            kind,
+            format,
+            bytes: rendered_bytes,
+            dims,
+            size,
+        })
+    }
+}
+
+impl ImageState {
+    fn from_prepared(prepared: PreparedImage) -> Self {
+        let image = Arc::new(Image::from_bytes(prepared.format, prepared.bytes));
+        Self {
+            kind: prepared.kind,
+            image,
+            dims: prepared.dims,
+            zoom: ImageZoom::Fit,
+            viewport: Rc::default(),
+            scroll: ScrollHandle::new(),
+            space_pan: false,
+            pan_anchor: None,
+        }
+    }
+
+    fn try_from_bytes(kind: ImageKind, bytes: Vec<u8>) -> Result<Self, Notice> {
+        PreparedImage::from_bytes(kind, bytes).map(Self::from_prepared)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SvgMode {
+    Source,
+    Preview,
+}
+
+impl SvgMode {
+    const ALL: [SvgMode; 2] = [SvgMode::Source, SvgMode::Preview];
+    const LABELS: [&'static str; 2] = ["Source", "Preview"];
+
+    fn index(self) -> usize {
+        match self {
+            Self::Source => 0,
+            Self::Preview => 1,
+        }
+    }
+}
+
+struct SvgPreview {
+    mode: SvgMode,
+    state: ImageState,
+    _debounce: Task<()>,
+    _focus: Subscription,
+    _blur: Subscription,
+}
+
 /// Header facts, filled as the content loads.
 #[derive(Default)]
 struct Meta {
     size: Option<u64>,
+    dimensions: Option<(u32, u32)>,
     lines: Option<usize>,
     language: &'static str,
     /// Diff mode: status label, additions, deletions.
@@ -91,6 +210,8 @@ pub struct FileView {
     edit: Option<Editing>,
     /// A Markdown file's view mode and rendered preview; `None` otherwise.
     markdown: Option<Markdown>,
+    /// An `.svg` file's view mode and rendered preview; `None` otherwise.
+    svg: Option<SvgPreview>,
     focus: FocusHandle,
     /// The header's width in the last frame, for fitting its facts.
     header_width: Rc<Cell<f32>>,
@@ -222,24 +343,66 @@ impl FileView {
             body: Body::Loading,
             edit: None,
             markdown: None,
+            svg: None,
             focus: cx.focus_handle(),
             header_width: Rc::default(),
             diff_mode: DiffMode::Unified,
             diff_wrap: None,
         };
+        cx.on_release(|this: &mut Self, cx| this.release_images(cx))
+            .detach();
+        if let Some(kind) = image_kind(&this.path).filter(|k| !k.is_svg()) {
+            this.meta.language = kind.label();
+            this.load_image(kind, false, window, cx);
+            return this;
+        }
         // Stat before reading: a write in between shows up as a change.
         let stamp = stamp_of(&this.path);
         match read_text(&this.path, false) {
             Ok((text, size)) => this.show_text(text, size, stamp, false, window, cx),
-            Err(notice) => this.show_notice(notice),
+            Err(notice) => this.show_notice(notice, cx),
         }
         this
+    }
+
+    fn load_image(
+        &mut self,
+        kind: ImageKind,
+        asked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.body = Body::Loading;
+        let path = self.path.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { load_image_from_disk(&path, kind, asked) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let focused = this.focus.contains_focused(window, cx);
+                match loaded {
+                    Ok(prepared) => {
+                        let size = prepared.size;
+                        this.show_image(ImageState::from_prepared(prepared), size, cx);
+                    }
+                    Err(notice) => this.show_notice(notice, cx),
+                }
+                this.refocus(focused, window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The file past its soft size limit: read off the UI thread, then shown.
     fn load_file_anyway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.body = Body::Loading;
         let path = self.path.clone();
+        if let Some(kind) = image_kind(&path).filter(|k| !k.is_svg()) {
+            self.load_image(kind, true, window, cx);
+            return;
+        }
         cx.spawn_in(window, async move |this, cx| {
             let (stamp, read) = cx
                 .background_executor()
@@ -249,7 +412,7 @@ impl FileView {
                 let focused = this.focus.contains_focused(window, cx);
                 match read {
                     Ok((text, size)) => this.show_text(text, size, stamp, true, window, cx),
-                    Err(notice) => this.show_notice(notice),
+                    Err(notice) => this.show_notice(notice, cx),
                 }
                 this.refocus(focused, window, cx);
                 cx.notify();
@@ -267,9 +430,29 @@ impl FileView {
         }
     }
 
-    fn show_notice(&mut self, notice: Notice) {
+    fn release_images(&mut self, cx: &mut App) {
+        if let Body::Image(state) = &self.body {
+            state.image.clone().remove_asset(cx);
+        }
+        if let Some(svg) = &self.svg {
+            svg.state.image.clone().remove_asset(cx);
+        }
+    }
+
+    fn show_notice(&mut self, notice: Notice, cx: &mut App) {
+        self.release_images(cx);
+        self.svg = None;
         self.meta.size = notice.size.or(self.meta.size);
         self.body = notice.into_body();
+    }
+
+    fn show_image(&mut self, state: ImageState, size: u64, cx: &mut App) {
+        self.release_images(cx);
+        self.svg = None;
+        self.meta.size = Some(size);
+        self.meta.dimensions = state.dims;
+        self.meta.language = state.kind.label();
+        self.body = Body::Image(state);
     }
 
     /// Put `text` (the file's `size` bytes, read at `stamp`) in the editor;
@@ -298,6 +481,8 @@ impl FileView {
             (drawing, diagram_blocks) = (prepared.jobs, prepared.blocks);
             cx.new(|cx| TextViewState::markdown(&prepared.text, cx))
         });
+        let svg_bytes = (!plain && image_kind(&path).is_some_and(ImageKind::is_svg))
+            .then(|| text.as_bytes().to_vec());
         let editor = cx.new(|cx| {
             let state = EditorState::new(window, cx)
                 .line_number(true)
@@ -324,6 +509,21 @@ impl FileView {
             }),
             _poll: Self::watch(path.clone(), asked, window, cx),
             _flash: Task::ready(()),
+        });
+        self.release_images(cx);
+        self.svg = svg_bytes.and_then(|bytes| {
+            let state = ImageState::try_from_bytes(ImageKind::Svg, bytes).ok()?;
+            self.meta.dimensions = state.dims;
+            self.meta.language = ImageKind::Svg.label();
+            Some(SvgPreview {
+                mode: SvgMode::Preview,
+                state,
+                _debounce: Task::ready(()),
+                _focus: cx.on_focus(&self.focus, window, |this, window, cx| {
+                    this.focus_body(window, cx)
+                }),
+                _blur: cx.on_blur(&self.focus, window, |this, _, cx| this.clear_space_pan(cx)),
+            })
         });
         self.markdown = preview.map(|preview| Markdown {
             mode: MdMode::last(),
@@ -418,6 +618,7 @@ impl FileView {
             body: Body::Loading,
             edit: None,
             markdown: None,
+            svg: None,
             focus: cx.focus_handle(),
             header_width: Rc::default(),
             diff_mode: DiffMode::Unified,
@@ -545,7 +746,7 @@ impl FileView {
                 let mode = self.diff_mode;
                 self.body = Body::Diff(cx.new(|cx| DiffState::new([file], cx).with_mode(mode)));
             }
-            Err(notice) => self.show_notice(notice),
+            Err(notice) => self.show_notice(notice, cx),
         }
         cx.notify();
     }
@@ -646,7 +847,15 @@ impl FileView {
             }
         }
         self.refresh_dirty(cx);
-        self.schedule_preview(cx);
+        if self
+            .svg
+            .as_ref()
+            .is_some_and(|s| s.mode == SvgMode::Preview)
+        {
+            self.sync_svg_preview(cx);
+        } else {
+            self.schedule_preview(cx);
+        }
     }
 
     /// Recompute the dirty flag and line count from the buffer.
@@ -730,7 +939,15 @@ impl FileView {
         replace_buffer(editor, text, window, cx);
         edit.saved = editor.read(cx).text().clone();
         self.refresh_dirty(cx);
-        self.schedule_preview(cx);
+        if self
+            .svg
+            .as_ref()
+            .is_some_and(|s| s.mode == SvgMode::Preview)
+        {
+            self.sync_svg_preview(cx);
+        } else {
+            self.schedule_preview(cx);
+        }
     }
 
     /// Conflict banner: keep editing; the disk text becomes the baseline, so
@@ -754,13 +971,22 @@ impl FileView {
 
     /// Re-render the preview once typing pauses; nothing while it is hidden.
     fn schedule_preview(&mut self, cx: &mut Context<Self>) {
-        let Some(md) = self.markdown.as_mut().filter(|m| m.mode != MdMode::Edit) else {
+        if let Some(md) = self.markdown.as_mut().filter(|m| m.mode != MdMode::Edit) {
+            md._debounce = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(PREVIEW_DEBOUNCE).await;
+                let _ = this.update(cx, |this, cx| this.sync_preview(cx));
+            });
             return;
-        };
-        md._debounce = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(PREVIEW_DEBOUNCE).await;
-            let _ = this.update(cx, |this, cx| this.sync_preview(cx));
-        });
+        }
+        if let Some(svg) = self.svg.as_mut().filter(|s| s.mode == SvgMode::Preview) {
+            svg._debounce = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(PREVIEW_DEBOUNCE).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.sync_svg_preview(cx);
+                    cx.notify();
+                });
+            });
+        }
     }
 
     /// Hand the buffer, unsaved edits included, to the preview.
@@ -824,11 +1050,109 @@ impl FileView {
     /// Focus what takes keys in the current mode: the editor, or the pane
     /// itself while only the preview shows, so ⌘S still reaches it.
     fn focus_body(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match (&self.body, self.markdown.as_ref()) {
-            (Body::Code(editor), Some(md)) if md.mode != MdMode::Preview => {
+        match (&self.body, self.markdown.as_ref(), self.svg.as_ref()) {
+            (Body::Code(editor), Some(md), _) if md.mode != MdMode::Preview => {
+                editor.update(cx, |editor, cx| editor.focus(window, cx));
+            }
+            (Body::Code(editor), _, Some(svg)) if svg.mode == SvgMode::Source => {
                 editor.update(cx, |editor, cx| editor.focus(window, cx));
             }
             _ => self.focus.focus(window, cx),
+        }
+    }
+
+    fn sync_svg_preview(&mut self, cx: &mut Context<Self>) {
+        let (Body::Code(editor), Some(svg)) = (&self.body, self.svg.as_mut()) else {
+            return;
+        };
+        let bytes = editor.read(cx).text().to_string().into_bytes();
+        let zoom = svg.state.zoom;
+        let viewport = svg.state.viewport.clone();
+        if let Ok(mut next) = ImageState::try_from_bytes(ImageKind::Svg, bytes) {
+            next.zoom = zoom;
+            next.viewport = viewport;
+            self.meta.dimensions = next.dims;
+            let prev = std::mem::replace(&mut svg.state, next);
+            prev.image.remove_asset(cx);
+        }
+    }
+
+    fn clear_space_pan(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        if let Body::Image(state) = &mut self.body
+            && (state.space_pan || state.pan_anchor.is_some())
+        {
+            state.space_pan = false;
+            state.pan_anchor = None;
+            changed = true;
+        }
+        if let Some(svg) = self.svg.as_mut()
+            && (svg.state.space_pan || svg.state.pan_anchor.is_some())
+        {
+            svg.state.space_pan = false;
+            svg.state.pan_anchor = None;
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn set_svg_mode(&mut self, mode: SvgMode, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(svg) = self.svg.as_mut() else {
+            return;
+        };
+        if svg.mode == mode {
+            return;
+        }
+        svg.mode = mode;
+        svg.state.space_pan = false;
+        svg.state.pan_anchor = None;
+        if mode == SvgMode::Preview {
+            self.sync_svg_preview(cx);
+        }
+        self.focus_body(window, cx);
+        cx.notify();
+    }
+
+    fn image_state_mut(&mut self) -> Option<&mut ImageState> {
+        match (&mut self.body, self.svg.as_mut()) {
+            (Body::Image(state), _) => Some(state),
+            (_, Some(svg)) if svg.mode == SvgMode::Preview => Some(&mut svg.state),
+            _ => None,
+        }
+    }
+
+    fn set_image_zoom(&mut self, zoom: ImageZoom, cx: &mut Context<Self>) {
+        if let Some(state) = self.image_state_mut() {
+            state.zoom = zoom;
+            cx.notify();
+        }
+    }
+
+    fn step_image_zoom(&mut self, zoom_in: bool, window: &Window, cx: &mut Context<Self>) {
+        let padding = f32::from(rems(2.).to_pixels(window.rem_size()));
+        if let Some(state) = self.image_state_mut() {
+            let effective = state
+                .zoom
+                .effective(state.dims, state.viewport.get(), padding);
+            state.zoom = if zoom_in {
+                state.zoom.zoom_in(effective)
+            } else {
+                state.zoom.zoom_out(effective)
+            };
+            cx.notify();
+        }
+    }
+
+    fn zoom_image_by(&mut self, factor: f32, window: &Window, cx: &mut Context<Self>) {
+        let padding = f32::from(rems(2.).to_pixels(window.rem_size()));
+        if let Some(state) = self.image_state_mut() {
+            let effective = state
+                .zoom
+                .effective(state.dims, state.viewport.get(), padding);
+            state.zoom = state.zoom.scale_by(effective, factor);
+            cx.notify();
         }
     }
 
@@ -921,9 +1245,199 @@ impl FileView {
             .child(view.px_6().py_4())
     }
 
+    fn render_image_canvas(
+        &self,
+        state: &ImageState,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let viewport = state.viewport.clone();
+        let scroll = state.scroll.clone();
+        let view = cx.entity_id();
+        let vp_size = viewport.get();
+        let padding = f32::from(rems(2.).to_pixels(window.rem_size()));
+        let effective = state.zoom.effective(state.dims, vp_size, padding);
+        let percent = state.zoom.display_percent(effective);
+        let is_fit = matches!(state.zoom, ImageZoom::Fit);
+        let cursor = if state.pan_anchor.is_some() {
+            Some(CursorStyle::ClosedHand)
+        } else if state.space_pan {
+            Some(CursorStyle::OpenHand)
+        } else {
+            None
+        };
+        let image = img(ImageSource::Image(state.image.clone())).object_fit(ObjectFit::Contain);
+        let image = match state.dims {
+            Some((w, h)) => image
+                .flex_none()
+                .w(px(w as f32 * effective))
+                .h(px(h as f32 * effective)),
+            None if is_fit => image.size_full(),
+            None => {
+                let base_w = if vp_size.0 > padding {
+                    vp_size.0 - padding
+                } else {
+                    320.0
+                };
+                let base_h = if vp_size.1 > padding {
+                    vp_size.1 - padding
+                } else {
+                    240.0
+                };
+                image
+                    .flex_none()
+                    .w(px(base_w * effective))
+                    .h(px(base_h * effective))
+            }
+        };
+
+        div()
+            .relative()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .when_some(cursor, |d, cursor| d.cursor(cursor))
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                if event.modifiers.control || event.modifiers.platform {
+                    let dy = f32::from(event.delta.pixel_delta(window.line_height()).y);
+                    if dy.abs() <= f32::EPSILON {
+                        return;
+                    }
+                    let factor = (1.0 + dy / 240.0).clamp(0.5, 2.0);
+                    this.zoom_image_by(factor, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.focus.focus(window, cx);
+                    if let Some(state) = this.image_state_mut()
+                        && state.space_pan
+                    {
+                        let offset = state.scroll.offset();
+                        state.pan_anchor = Some((event.position, offset));
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if let Some(state) = this.image_state_mut()
+                    && let Some((start_pos, start_offset)) = state.pan_anchor
+                {
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        let delta = event.position - start_pos;
+                        state.scroll.set_offset(start_offset + delta);
+                        cx.notify();
+                    } else {
+                        state.pan_anchor = None;
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if let Some(state) = this.image_state_mut()
+                        && state.pan_anchor.take().is_some()
+                    {
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(
+                canvas(
+                    move |bounds, _, cx| {
+                        let w = f32::from(bounds.size.width);
+                        let h = f32::from(bounds.size.height);
+                        let (old_w, old_h) = viewport.get();
+                        if (w - old_w).abs() > 1.0 || (h - old_h).abs() > 1.0 {
+                            viewport.set((w, h));
+                            cx.notify(view);
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+            .child(
+                div()
+                    .id("file-view-image-scroll")
+                    .track_scroll(&scroll)
+                    .size_full()
+                    .overflow_scroll()
+                    .p_4()
+                    .flex()
+                    .child(image.m_auto()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .right_3()
+                    .bottom_3()
+                    .child(
+                        ui::card()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .px_1p5()
+                            .py_1()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                Button::new("file-image-zoom-out")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(IconName::Minus))
+                                    .tooltip("Zoom out")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.step_image_zoom(false, window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("file-image-zoom-actual")
+                                    .ghost()
+                                    .xsmall()
+                                    .selected(matches!(state.zoom, ImageZoom::Scale(s) if (s - 1.0).abs() < 0.01))
+                                    .label(format!("{percent}%"))
+                                    .tooltip("Actual size (100%)")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_image_zoom(ImageZoom::Scale(1.0), cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("file-image-zoom-fit")
+                                    .ghost()
+                                    .xsmall()
+                                    .selected(is_fit)
+                                    .label("Fit")
+                                    .tooltip("Fit to pane")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_image_zoom(ImageZoom::Fit, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("file-image-zoom-in")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(IconName::Plus))
+                                    .tooltip("Zoom in")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.step_image_zoom(true, window, cx)
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
     fn render_header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (icon, tint) = file_icon(&self.crumbs.1);
         let mut facts = Vec::new();
+        if let Some((w, h)) = self.meta.dimensions.filter(|&(w, h)| w > 0 && h > 0) {
+            facts.push(format!("{w} × {h}"));
+        }
         if let Some(size) = self.meta.size {
             facts.push(human_size(size));
         }
@@ -945,11 +1459,13 @@ impl FileView {
         let saving = edit.is_some_and(|e| e.saving);
         let just_saved = edit.is_some_and(|e| e.just_saved) && !dirty;
         let mode = self.markdown.as_ref().map(|m| m.mode);
+        let svg_mode = self.svg.as_ref().map(|s| s.mode);
         let diff_mode = matches!(self.body, Body::Diff(_)).then_some(self.diff_mode);
-        let toggle_labels: &[&str] = match (mode, diff_mode) {
-            (Some(_), _) => &MdMode::LABELS,
-            (None, Some(_)) => &DIFF_LABELS,
-            (None, None) => &[],
+        let toggle_labels: &[&str] = match (mode, svg_mode, diff_mode) {
+            (Some(_), _, _) => &MdMode::LABELS,
+            (None, Some(_), _) => &SvgMode::LABELS,
+            (None, None, Some(_)) => &DIFF_LABELS,
+            (None, None, None) => &[],
         };
         let has_mode = !toggle_labels.is_empty();
         // Include conservative room for xsmall buttons and their gaps.
@@ -1121,6 +1637,20 @@ impl FileView {
                     move |ix, window, cx| {
                         if let Some(&mode) = MdMode::ALL.get(*ix) {
                             let _ = view.update(cx, |this, cx| this.set_mode(mode, window, cx));
+                        }
+                    },
+                ))
+            })
+            .when_some(svg_mode, |d, mode| {
+                let view = cx.entity().downgrade();
+                d.child(ui::adaptive_segmented(
+                    "file-view-svg-mode",
+                    &SvgMode::LABELS,
+                    Some(mode.index()),
+                    !full_mode,
+                    move |ix, window, cx| {
+                        if let Some(&mode) = SvgMode::ALL.get(*ix) {
+                            let _ = view.update(cx, |this, cx| this.set_svg_mode(mode, window, cx));
                         }
                     },
                 ))
@@ -1332,7 +1862,7 @@ impl Focusable for FileView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         match &self.body {
             // The pane itself, so the mode decides where focus lands.
-            Body::Code(_) if self.markdown.is_some() => self.focus.clone(),
+            Body::Code(_) if self.markdown.is_some() || self.svg.is_some() => self.focus.clone(),
             Body::Code(editor) => editor.focus_handle(cx),
             Body::Diff(state) => state.focus_handle(cx),
             _ => self.focus.clone(),
@@ -1358,13 +1888,13 @@ impl Render for FileView {
                         .text_size(ui::code_rems(12.5))
                         .size_full()
                 };
-                match self.markdown.as_ref() {
-                    Some(md) if md.mode == MdMode::Preview => {
+                match (self.markdown.as_ref(), self.svg.as_ref()) {
+                    (Some(md), _) if md.mode == MdMode::Preview => {
                         Self::render_preview(md, &pane, cx).into_any_element()
                     }
                     // Editor left, preview right on an inset tint, kept off
                     // the pane's edges.
-                    Some(md) if md.mode == MdMode::Split => h_flex()
+                    (Some(md), _) if md.mode == MdMode::Split => h_flex()
                         .size_full()
                         .gap_2()
                         .child(div().flex_1().min_w_0().h_full().child(code()))
@@ -1377,9 +1907,15 @@ impl Render for FileView {
                             ),
                         )
                         .into_any_element(),
+                    (_, Some(svg)) if svg.mode == SvgMode::Preview => self
+                        .render_image_canvas(&svg.state, window, cx)
+                        .into_any_element(),
                     _ => code().into_any_element(),
                 }
             }
+            Body::Image(state) => self
+                .render_image_canvas(state, window, cx)
+                .into_any_element(),
             Body::Diff(state) => Diff::new(state)
                 .header_visible(false)
                 .hover_highlight(DiffHoverHighlight::Line)
@@ -1443,6 +1979,23 @@ impl Render for FileView {
             .key_context(CONTEXT)
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::save))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "space"
+                    && !event.keystroke.modifiers.modified()
+                    && let Some(state) = this.image_state_mut()
+                {
+                    if !state.space_pan {
+                        state.space_pan = true;
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }
+            }))
+            .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, cx| {
+                if event.keystroke.key == "space" {
+                    this.clear_space_pan(cx);
+                }
+            }))
             .size_full()
             .min_h_0()
             .child(self.render_header(window, cx))
@@ -1507,6 +2060,74 @@ impl Notice {
             load_anyway: self.load_anyway,
         }
     }
+}
+
+fn image_kind(path: &Path) -> Option<ImageKind> {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .and_then(ImageKind::from_extension)
+}
+
+fn gpui_image_format(kind: ImageKind) -> ImageFormat {
+    match kind {
+        ImageKind::Png | ImageKind::Ico => ImageFormat::Png,
+        ImageKind::Jpeg => ImageFormat::Jpeg,
+        ImageKind::Webp => ImageFormat::Webp,
+        ImageKind::Svg => ImageFormat::Svg,
+    }
+}
+
+fn decode_ico_to_png(bytes: &[u8]) -> Result<(Vec<u8>, (u32, u32)), String> {
+    let mut reader =
+        image::ImageReader::with_format(io::Cursor::new(bytes), image::ImageFormat::Ico);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(image_viewer::MAX_DECODED_DIMENSION);
+    limits.max_image_height = Some(image_viewer::MAX_DECODED_DIMENSION);
+    limits.max_alloc = Some(image_viewer::MAX_DECODED_BYTES);
+    reader.limits(limits);
+    let img = reader.decode().map_err(|err| err.to_string())?;
+    let dims = (img.width(), img.height());
+    let mut out = Vec::new();
+    img.write_to(&mut io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .map_err(|err| err.to_string())?;
+    Ok((out, dims))
+}
+
+fn load_image_from_disk(
+    path: &Path,
+    kind: ImageKind,
+    asked: bool,
+) -> Result<PreparedImage, Notice> {
+    let bytes = read_image_bytes(path, asked)?;
+    PreparedImage::from_bytes(kind, bytes)
+}
+
+fn read_image_bytes(path: &Path, asked: bool) -> Result<Vec<u8>, Notice> {
+    let unreadable = |e: std::io::Error| {
+        Notice::new(IconName::CircleAlert, "Can't read this file", e.to_string())
+    };
+    let meta = std::fs::metadata(path).map_err(unreadable)?;
+    if meta.is_dir() {
+        return Err(Notice::new(
+            IconName::FolderOpen,
+            "This is a folder",
+            path.display().to_string(),
+        ));
+    }
+    let fit = preview::FILE.fit(meta.len(), asked);
+    if fit != Fit::Load {
+        return Err(Notice {
+            size: Some(meta.len()),
+            ..Notice::too_large(
+                "Too large to preview",
+                "preview",
+                meta.len(),
+                preview::FILE,
+                fit,
+            )
+        });
+    }
+    std::fs::read(path).map_err(unreadable)
 }
 
 /// The file as text with its size, or the reason it cannot be previewed;
@@ -2050,14 +2671,16 @@ fn git(cwd: &Path, args: &[&str]) -> Option<String> {
 mod tests {
     use std::fs;
     use std::io;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
-    use gpui_kit::{ImageSource, Resource, SharedUri};
+    use gentle_core::image_viewer::{ImageKind, ImageZoom};
+    use gpui_kit::{ImageFormat, ImageSource, Resource, SharedUri};
 
     use super::{
-        EmbeddedImages, Outside, Rope, atomic_write, data_image, has_scheme, is_markdown,
-        local_target, looks_binary, offline_image, outside_write, parse_patch, percent_decode,
-        read_text, rope_lines, save_rope, scroll_share, status_label, untracked_patch,
+        EmbeddedImages, ImageState, Outside, Rope, SvgMode, atomic_write, data_image,
+        gpui_image_format, has_scheme, image_kind, is_markdown, local_target, looks_binary,
+        offline_image, outside_write, parse_patch, percent_decode, read_image_bytes, read_text,
+        rope_lines, save_rope, scroll_share, status_label, untracked_patch,
     };
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -2339,5 +2962,86 @@ Binary files a/logo.png and b/logo.png differ
         // Past the last line, and documents that fit.
         assert_eq!(scroll_share(90., 100, 40), 1.);
         assert_eq!(scroll_share(0., 10, 40), 0.);
+    }
+
+    #[test]
+    fn image_files_detect_format_and_read_bytes() {
+        for (name, kind, fmt) in [
+            ("photo.PNG", ImageKind::Png, ImageFormat::Png),
+            ("shot.jpg", ImageKind::Jpeg, ImageFormat::Jpeg),
+            ("shot.JPEG", ImageKind::Jpeg, ImageFormat::Jpeg),
+            ("banner.webp", ImageKind::Webp, ImageFormat::Webp),
+            ("app.ico", ImageKind::Ico, ImageFormat::Png),
+            ("icon.svg", ImageKind::Svg, ImageFormat::Svg),
+        ] {
+            let detected = image_kind(Path::new(name)).expect(name);
+            assert_eq!(detected, kind);
+            assert_eq!(gpui_image_format(detected), fmt);
+        }
+        assert!(image_kind(Path::new("notes.md")).is_none());
+
+        let dir = std::env::temp_dir().join(format!("gentle-image-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let png_path = dir.join("sample.png");
+        let mut png = vec![0u8; 24];
+        png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        png[12..16].copy_from_slice(b"IHDR");
+        png[16..20].copy_from_slice(&64u32.to_be_bytes());
+        png[20..24].copy_from_slice(&32u32.to_be_bytes());
+        fs::write(&png_path, &png).unwrap();
+
+        let bytes = read_image_bytes(&png_path, false).expect("reads png");
+        let state = ImageState::try_from_bytes(ImageKind::Png, bytes).expect("valid png");
+        assert_eq!(state.dims, Some((64, 32)));
+        assert_eq!(state.zoom, ImageZoom::Fit);
+
+        let missing = read_image_bytes(&dir.join("missing.png"), false);
+        assert!(missing.is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_ico_returns_error_notice_instead_of_png_fallback() {
+        let err = match ImageState::try_from_bytes(ImageKind::Ico, b"not-an-ico".to_vec()) {
+            Ok(_) => panic!("invalid ico should fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.title, "Can't preview this image");
+    }
+
+    #[test]
+    fn oversized_decoded_image_is_rejected() {
+        let mut png = vec![0u8; 24];
+        png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        png[12..16].copy_from_slice(b"IHDR");
+        png[16..20].copy_from_slice(&20_000u32.to_be_bytes());
+        png[20..24].copy_from_slice(&20_000u32.to_be_bytes());
+        let err = match ImageState::try_from_bytes(ImageKind::Png, png) {
+            Ok(_) => panic!("oversized image should fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.title, "Image too large to preview");
+    }
+
+    #[test]
+    fn svg_preview_state_parses_dimensions_and_modes() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 64"></svg>"#;
+        let state = ImageState::try_from_bytes(ImageKind::Svg, svg.to_vec()).expect("valid svg");
+        assert_eq!(state.dims, Some((128, 64)));
+        assert_eq!(SvgMode::Source.index(), 0);
+        assert_eq!(SvgMode::Preview.index(), 1);
+
+        let updated_svg =
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="256" height="128"></svg>"#;
+        let next =
+            ImageState::try_from_bytes(ImageKind::Svg, updated_svg.to_vec()).expect("updated svg");
+        assert_eq!(next.dims, Some((256, 128)));
+
+        let dir_err = match read_image_bytes(&std::env::temp_dir(), false) {
+            Ok(_) => panic!("directory should fail"),
+            Err(err) => err,
+        };
+        assert_eq!(dir_err.title, "This is a folder");
     }
 }
