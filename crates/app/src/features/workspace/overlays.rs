@@ -989,6 +989,12 @@ impl Workspace {
     }
 
     pub(super) fn open_providers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.external_space().is_some() {
+            let Some(target) = self.active_external_agent().and_then(|agent| agent.read(cx).remote_session(cx)) else { return; };
+            let view = cx.new(|cx| ProvidersView::new_external(target, window, cx));
+            self.attach_providers(view, window, cx);
+            return;
+        }
         let cwd = self.active_cwd(cx);
         let view = cx.new(|cx| ProvidersView::new(cwd, window, cx));
         self.attach_providers(view, window, cx);
@@ -1014,6 +1020,12 @@ impl Workspace {
                 ProvidersEvent::Changed => {
                     for tab in this.sessions() {
                         tab.update(cx, |session, cx| session.reload_credentials(window, cx));
+                    }
+                }
+                ProvidersEvent::ExternalTerminal => {
+                    if this.external_space().is_some() {
+                        this.close_overlay(window, cx);
+                        this.open_tab(PaneKind::Terminal, PathBuf::new(), None, None, window, cx);
                     }
                 }
                 ProvidersEvent::Terminal(cwd, command) => {

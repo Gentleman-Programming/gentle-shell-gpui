@@ -162,7 +162,7 @@ impl ProvidersView {
                 h_flex()
                     .flex_shrink_0()
                     .gap_1()
-                    .when(self.mode != Mode::Logout && provider.oauth.is_some(), |d| {
+                    .when(self.external.is_none() && self.mode != Mode::Logout && provider.oauth.is_some(), |d| {
                         d.child(
                             Button::new(SharedString::from(format!("oauth-{}", provider.id)))
                                 .small()
@@ -176,7 +176,7 @@ impl ProvidersView {
                         )
                     })
                     .when(
-                        self.mode != Mode::Logout
+                        self.external.is_none() && self.mode != Mode::Logout
                             && provider.api_key.as_ref().is_some_and(|k| k.interactive),
                         |d| {
                             d.child(
@@ -192,7 +192,7 @@ impl ProvidersView {
                         },
                     )
                     .when(
-                        self.mode != Mode::Login
+                        self.external.is_none() && self.mode != Mode::Login
                             && provider.configured
                             && provider.source.as_deref() == Some("stored"),
                         |d| {

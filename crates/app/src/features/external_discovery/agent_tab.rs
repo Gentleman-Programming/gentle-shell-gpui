@@ -134,6 +134,8 @@ pub struct ExternalAgentView {
     advanced_notice: Option<String>,
     advanced_error: Option<String>,
     native_memory: Option<Entity<crate::features::memory::MemoryView>>,
+    native_agents: Option<Entity<crate::features::agents_dock::AgentsDock>>,
+    native_agents_visible: bool,
     advanced_panel: bool,
     advanced_name: Entity<InputState>,
     _advanced_name_subscription: Subscription,
@@ -293,13 +295,19 @@ impl ExternalAgentView {
         let git = dock_visible && self.project_section == LayoutTool::Git;
         let changes = git && !self.native_branches_selected && self.native_changes.is_some();
         let refs = git && self.native_branches_selected && self.native_refs.is_some();
-        changes != self.native_changes_visible || refs != self.native_refs_visible
+        let agents = dock_visible && self.project_section == LayoutTool::Agents && self.native_agents.is_some();
+        changes != self.native_changes_visible || refs != self.native_refs_visible || agents != self.native_agents_visible
     }
 
     pub(crate) fn set_native_changes_visibility(&mut self, dock_visible: bool, cx: &mut Context<Self>) {
         let git = dock_visible && self.project_section == LayoutTool::Git;
         let changes = git && !self.native_branches_selected && self.native_changes.is_some();
         let refs = git && self.native_branches_selected && self.native_refs.is_some();
+        let agents = dock_visible && self.project_section == LayoutTool::Agents && self.native_agents.is_some();
+        if agents != self.native_agents_visible {
+            self.native_agents_visible = agents;
+            if let Some(view) = &self.native_agents { view.update(cx, |view,cx| view.set_external_visible(agents,cx)); }
+        }
         if changes != self.native_changes_visible {
             self.native_changes_visible = changes;
             if let Some(view) = &self.native_changes { view.update(cx, |view, cx| view.set_visible(changes, cx)); }
@@ -326,6 +334,12 @@ impl ExternalAgentView {
             let view = cx.new(|cx| crate::features::memory::MemoryView::new_remote(target, true, Default::default(), window, cx));
             cx.subscribe(&view, |_, _, _: &crate::features::memory::MemoryEvent, cx| cx.emit(CloseRemoteProject)).detach();
             self.native_memory = Some(view);
+        }
+        if tool == LayoutTool::Agents && self.native_agents.is_none()
+            && let Some(target) = self.remote_session(cx) {
+            let view = cx.new(|_| crate::features::agents_dock::AgentsDock::new_external(target));
+            cx.subscribe(&view, |_, _, _: &crate::features::agents_dock::Close, cx| cx.emit(CloseRemoteProject)).detach();
+            self.native_agents = Some(view);
         }
         match tool {
             LayoutTool::Files if self.native_files.is_none() && self.project_directory.is_none() => self.run_advanced(Action::Files, Some(String::new()), window, cx),
@@ -397,6 +411,8 @@ impl ExternalAgentView {
             advanced_notice: None,
             advanced_error: None,
             native_memory: None,
+            native_agents: None,
+            native_agents_visible: false,
             advanced_panel: false,
             advanced_name,
             _advanced_name_subscription: advanced_name_subscription,
@@ -971,6 +987,8 @@ impl ExternalAgentView {
                         if this.confirm_launch { this.run_advanced(Action::Launch, None, window, cx); }
                         else { this.confirm_launch = true; cx.notify(); }
                     })))
+                .child(Button::new("remote-refresh-usage").ghost().small().label("Refresh plan limits").disabled(!can(Action::RefreshUsage))
+                    .on_click(cx.listener(|this, _, window, cx| this.run_advanced(Action::RefreshUsage, None, window, cx))))
                 .child(Button::new("remote-open-files").ghost().small().label("Files")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.select_project_tool(LayoutTool::Files, window, cx);
@@ -987,6 +1005,9 @@ impl ExternalAgentView {
     }
 
     fn project_panel(&self, cx: &Context<Self>) -> Div {
+        if self.project_section == LayoutTool::Agents {
+            return div().size_full().min_h_0().children(self.native_agents.clone()).when(self.native_agents.is_none(), |d| d.child("Connect the original agent to access Agents"));
+        }
         if self.project_section == LayoutTool::Engram {
             return div().size_full().min_h_0().children(self.native_memory.clone()).when(self.native_memory.is_none(), |d| d.child("Connect the original agent to access Engram"));
         }

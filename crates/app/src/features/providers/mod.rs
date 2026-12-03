@@ -20,6 +20,7 @@ pub enum ProvidersEvent {
     /// Agents run in a backend: sign in there, in a terminal in this folder
     /// with this command typed (`gentle-shell`, then `/login`).
     Terminal(PathBuf, String),
+    ExternalTerminal,
 }
 
 struct Flow {
@@ -51,6 +52,8 @@ pub struct ProvidersView {
     /// Where the folder's agents run, when not on this computer: they sign in
     /// there (`/login` in a terminal), not with this computer's helper.
     remote: Option<(PathBuf, String)>,
+    external: Option<crate::features::external_discovery::RemoteSession>,
+    external_loading: bool,
     _io: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -60,7 +63,7 @@ impl EventEmitter<ProvidersEvent> for ProvidersView {}
 impl ProvidersView {
     pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let backend = crate::features::backend::for_tab(&cwd);
-        Self::with_backend(cwd, backend, Mode::Manage, window, cx)
+        Self::with_backend(cwd, backend, Mode::Manage, None, window, cx)
     }
 
     /// The command uses the originating agent's backend, even if the saved
@@ -73,13 +76,18 @@ impl ProvidersView {
         cx: &mut Context<Self>,
     ) -> Self {
         let mode = if logout { Mode::Logout } else { Mode::Login };
-        Self::with_backend(cwd, backend, mode, window, cx)
+        Self::with_backend(cwd, backend, mode, None, window, cx)
+    }
+
+    pub(crate) fn new_external(target: crate::features::external_discovery::RemoteSession, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_backend(PathBuf::new(), Backend::Local, Mode::Manage, Some(target), window, cx)
     }
 
     fn with_backend(
         cwd: PathBuf,
         backend: Backend,
         mode: Mode,
+        external: Option<crate::features::external_discovery::RemoteSession>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -111,13 +119,45 @@ impl ProvidersView {
             secret,
             flow: None,
             remote: None,
+            external,
+            external_loading: false,
             _io: Task::ready(()),
             _subscriptions: subscriptions,
         };
+        if this.external.is_some() { this.refresh_external(false, cx); return this; }
         match backend {
             Backend::Local => this.start(cwd, cx),
             choice => this.remote = Some((cwd, choice.label())),
         }
         this
     }
+
+    fn refresh_external(&mut self, reload: bool, cx: &mut Context<Self>) {
+        let Some(target) = self.external.clone() else { return; };
+        if self.external_loading { return; }
+        self.external_loading = true;
+        self.error = None;
+        let action = if reload { crate::features::external_discovery::RemoteAction::RefreshCredentials } else { crate::features::external_discovery::RemoteAction::Providers };
+        let task = cx.background_executor().spawn(async move {
+            let value = target.request(action, None).await?;
+            let list = value.get("providers").and_then(serde_json::Value::as_array).ok_or_else(|| "Invalid remote provider list".to_string())?;
+            list.iter().map(|row| {
+                let mut row = row.clone();
+                let oauth = row.get("oauth").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                row["oauth"] = if oauth { serde_json::json!({"label":"OAuth","subscription":false}) } else { serde_json::Value::Null };
+                row["apiKey"] = serde_json::Value::Null;
+                serde_json::from_value::<ProviderInfo>(row).map_err(|e| e.to_string())
+            }).collect::<Result<Vec<_>, _>>()
+        });
+        self._io = cx.spawn(async move |this,cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this,cx| {
+                this.external_loading = false;
+                match result { Ok(providers) => this.providers = providers, Err(error) => this.error = Some(error) }
+                cx.notify();
+            });
+        });
+        cx.notify();
+    }
+
 }

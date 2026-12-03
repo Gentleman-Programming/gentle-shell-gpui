@@ -4,7 +4,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -67,7 +67,17 @@ impl Render for ProvidersView {
         let listing = self.flow.is_none()
             && self.pending_logout.is_none()
             && !(self.error.is_some() && self.helper.is_none());
-        let body: AnyElement = if let Some((cwd, label)) = &self.remote {
+        let body: AnyElement = if let Some(target) = &self.external {
+            v_flex().gap_3()
+                .child(notice(IconName::KeyRound, ui::accent(), format!("Providers on {}. Sign in or out on the original host with /login or /logout; credentials remain there.", target.label())))
+                .child(h_flex().gap_2()
+                    .child(Button::new("external-provider-terminal").small().ghost().label("Open remote terminal").on_click(cx.listener(|_, _, _, cx| cx.emit(ProvidersEvent::ExternalTerminal))))
+                    .child(Button::new("external-provider-refresh").small().ghost().label("Reload credentials").disabled(self.external_loading).on_click(cx.listener(|this, _, _, cx| this.refresh_external(true, cx)))))
+                .when(self.external_loading, |d| d.child(Spinner::new().small().color(ui::accent())))
+                .when_some(self.error.clone(), |d, error| d.child(notice(IconName::CircleAlert, ui::danger(), error)))
+                .child(self.render_list(cx))
+                .into_any_element()
+        } else if let Some((cwd, label)) = &self.remote {
             let (cwd, label) = (cwd.clone(), label.clone());
             let command = if self.mode == Mode::Logout {
                 "/logout"

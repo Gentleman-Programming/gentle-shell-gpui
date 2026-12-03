@@ -298,7 +298,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.external_space().is_some() {
-            if !matches!(tool, LayoutTool::Files | LayoutTool::Git | LayoutTool::History | LayoutTool::Engram) {
+            if !matches!(tool, LayoutTool::Files | LayoutTool::Git | LayoutTool::History | LayoutTool::Engram | LayoutTool::Agents) {
                 window.push_notification(Notification::info("This tool is not available in the external workspace."), cx);
                 return;
             }
