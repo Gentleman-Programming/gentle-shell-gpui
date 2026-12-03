@@ -113,7 +113,7 @@ impl Render for UsageView {
                                 .truncate()
                                 .text_xs()
                                 .text_color(ui::muted())
-                                .child(subtitle),
+                                .child(self.external.as_ref().map_or_else(|| subtitle.to_owned(), |target| format!("Subscription windows on {}",target.label()))),
                         )
                         .child(
                             segmented()
@@ -123,12 +123,12 @@ impl Render for UsageView {
                                     IconName::Zap,
                                     Tab::Usage,
                                 ))
-                                .child(tab_button(
+                                .when(self.external.is_none(), |d| d.child(tab_button(
                                     "usage-tab-stats",
                                     "Local stats",
                                     IconName::ChartPie,
                                     Tab::Stats,
-                                )),
+                                ))),
                         )
                         .child(
                             Button::new("usage-close")

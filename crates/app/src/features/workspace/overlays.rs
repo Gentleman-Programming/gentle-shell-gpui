@@ -978,7 +978,10 @@ impl Workspace {
 
     pub(super) fn open_usage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.external_space().is_some() {
-            window.push_notification(Notification::info("Original agent usage and plan limits are shown in the remote chat's composer."), cx);
+            let Some(target) = self.active_external_agent().and_then(|agent| agent.read(cx).remote_session(cx)) else { return; };
+            let view = cx.new(|cx| UsageView::new_external(target,cx));
+            let subscription = cx.subscribe_in(&view,window,|this,_,_: &UsageEvent,window,cx| this.close_overlay(window,cx));
+            self.show_overlay(Overlay::Usage(view),subscription,window,cx);
             return;
         }
         // The Subscription tab reads through the active agent's RPC slice, so

@@ -276,6 +276,7 @@ pub struct UsageView {
     /// and whose Shell answers Local stats when it offers them; `None` when
     /// the window has no agent (the legacy paths run instead).
     session: Option<Entity<SessionView>>,
+    external: Option<crate::features::external_discovery::RemoteSession>,
     /// How the Subscription tab currently reads its data.
     mode: UsageMode,
     /// Local stats from Gentle Shell, when that is their source.
@@ -301,6 +302,14 @@ impl UsageView {
         cx: &mut Context<Self>,
         session: Option<Entity<SessionView>>,
     ) -> Self {
+        Self::with_target(session,None,cx)
+    }
+
+    pub(crate) fn new_external(target: crate::features::external_discovery::RemoteSession, cx: &mut Context<Self>) -> Self {
+        Self::with_target(None,Some(target),cx)
+    }
+
+    fn with_target(session: Option<Entity<SessionView>>, external: Option<crate::features::external_discovery::RemoteSession>, cx: &mut Context<Self>) -> Self {
         let mut this = Self {
             tab: Tab::Usage,
             usage: UsageState::Loading,
@@ -308,6 +317,7 @@ impl UsageView {
             range: StatsRange::All,
             metric: Metric::Tokens,
             session: session.clone(),
+            external,
             mode: UsageMode::Legacy,
             shell_stats: ShellStats {
                 mode: StatsMode::Files,
@@ -345,6 +355,7 @@ impl UsageView {
     /// The Subscription tab opened (or a session's capabilities just became
     /// known): decide RPC vs legacy, then load once.
     fn refresh_usage(&mut self, cx: &mut Context<Self>) {
+        if self.external.is_some() { self.read_external(false,cx); return; }
         self.mode = self.usage_mode(cx);
         if self.mode == UsageMode::Rpc {
             if let Some(session) = self.session.clone() {
@@ -359,6 +370,7 @@ impl UsageView {
     /// The refresh button: RPC refreshes over `refresh_subscription_usage`;
     /// the legacy path re-fetches directly.
     fn reload_usage(&mut self, cx: &mut Context<Self>) {
+        if self.external.is_some() { self.read_external(true,cx); return; }
         self.mode = self.usage_mode(cx);
         if self.mode == UsageMode::Rpc {
             if let Some(session) = self.session.clone() {
@@ -368,6 +380,44 @@ impl UsageView {
         } else {
             self.refresh_usage_legacy(cx);
         }
+    }
+
+    fn read_external(&mut self, refresh: bool, cx: &mut Context<Self>) {
+        use crate::features::external_discovery::{RemoteAction, RemotePlanLimit};
+        let Some(target) = self.external.clone() else { return; };
+        self.usage = UsageState::Loading;
+        let task = cx.background_executor().spawn(async move {
+            if refresh { target.request(RemoteAction::RefreshUsage,None).await?; }
+            let value = target.request(RemoteAction::State,None).await?;
+            serde_json::from_value::<Vec<RemotePlanLimit>>(value.get("planLimits").cloned().unwrap_or_else(|| serde_json::json!([]))).map_err(|e| e.to_string())
+        });
+        self._usage_task = cx.spawn(async move |this,cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this,cx| {
+                this.usage = match result {
+                    Err(error) => UsageState::Failed(error),
+                    Ok(limits) => {
+                        let now = now_ms();
+                        let mut groups = std::collections::BTreeMap::<String,Vec<RemotePlanLimit>>::new();
+                        for limit in limits { groups.entry(limit.provider.clone()).or_default().push(limit); }
+                        let cards = groups.into_iter().map(|(provider,limits)| {
+                            let plan = limits.iter().find_map(|l| l.plan.clone());
+                            let fetched = limits.iter().filter_map(|l| l.fetched_at).max().and_then(|at| i64::try_from(at).ok());
+                            let limit_reached = limits.iter().any(|l| l.percent >= 100.);
+                            let windows = limits.iter().map(RemotePlanLimit::window).collect();
+                            let core = ProviderUsage {provider:provider.clone(),plan,limits:vec![UsageLimit {name:"".into(),windows,limit_reached}],fetched_at:fetched.unwrap_or(now)};
+                            let state = if fetched.is_none() || limits.iter().any(|l| l.status.as_deref().is_some_and(|s| s != "ok")) {
+                                CardState::Stale(Some(core))
+                            } else { CardState::Ready(core) };
+                            ProviderCard {title:rpc_provider_title(&provider),id:provider,state,refresh:None}
+                        }).collect();
+                        UsageState::Loaded { cards,others:Vec::new(),empty:UsageEmpty::Reported }
+                    }
+                };
+                cx.notify();
+            });
+        });
+        cx.notify();
     }
 
     /// The owning session's subscription slice changed: re-read the RPC
@@ -673,6 +723,7 @@ impl UsageView {
     }
 
     fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        if self.external.is_some() && tab == Tab::Stats { return; }
         self.tab = tab;
         if tab == Tab::Stats && matches!(self.stats, StatsState::Idle) {
             self.refresh_stats(cx);
@@ -709,7 +760,7 @@ impl UsageView {
 impl Drop for UsageView {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::SeqCst);
-        forget_sessions();
+        if self.external.is_none() { forget_sessions(); }
     }
 }
 
