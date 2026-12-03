@@ -1041,7 +1041,7 @@ impl ExternalAgentView {
         if index == question.options.len() && question.custom {
             let previous = self.form_draft.as_ref().and_then(|f| f.answers.get(step)).and_then(|a| a.text.clone()).unwrap_or_default();
             self.dialog_input_id = Some(id.to_owned());
-            self.dialog_input.update(cx, |input,cx| { input.set_value(previous,window,cx); input.focus(window,cx); });
+            self.dialog_input.update(cx, |input,cx| { input.set_value(previous.as_str(),window,cx); input.focus(window,cx); });
         } else if index < question.options.len() {
             if let Some(pick) = self.form_draft.as_mut().and_then(|f| f.answers.get_mut(step)) { pick.toggle(&question,index); }
             self.dialog_cursor = index;
@@ -1082,6 +1082,11 @@ impl ExternalAgentView {
             if step + 1 == count {
                 if form.answers.iter().zip(&dialog.questions).all(|(a,q)| a.valid(q)) {
                     let payload = serde_json::json!({"answers":form.answers});
+                    if payload.to_string().len() > 24000 {
+                        self.advanced_notice = Some("Response exceeds the form size limit".into());
+                        cx.notify();
+                        return;
+                    }
                     self.reply_dialog(id.to_owned(),Some(payload),window,cx);
                 }
                 return;
@@ -1148,7 +1153,7 @@ impl ExternalAgentView {
                     .child(div().text_color(if checked {ui::accent()} else {ui::muted()}).child(marker))
                     .child(v_flex().flex_1().min_w_0().gap_0p5().child(div().whitespace_normal().child(label))
                         .when(!description.is_empty(), |d| d.child(div().text_xs().text_color(ui::muted()).whitespace_normal().child(description))))
-                    .child(ui::kbd(format!("{}",index+1)))
+                    .when(index < 9, |row| row.child(ui::kbd(format!("{}",index+1))))
                     .when(enabled, |row| row.cursor_pointer().hover(|s| s.bg(ui::surface_hover())).on_click(cx.listener(move |this,_,window,cx| this.form_choose(&row_id,index,window,cx))))
                     .when(!enabled, |row| row.opacity(0.5)));
             }

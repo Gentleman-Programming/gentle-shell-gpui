@@ -154,7 +154,7 @@ fn decode(bytes: &[u8], instance: &str, id: &str, action: Action) -> Result<Valu
 
 pub(super) async fn request(source: Source, instance: String, action: Action, value: Option<String>) -> Result<Value, String> {
     if !source.automatic { return Err("Unsupported source".into()); }
-    let limit = if action == Action::WriteFile { 32000 } else { 2048 };
+    let limit = if matches!(action, Action::WriteFile | Action::DialogAnswer) { 32000 } else { 2048 };
     if value.as_ref().is_some_and(|v| v.len() > limit || v.contains('\0')) { return Err("Invalid request value".into()); }
     let id = prompt::request_id()?;
     let data = serde_json::to_vec(&serde_json::json!({"version":1,"type":"advanced","id":id,"action":action,"value":value}))
