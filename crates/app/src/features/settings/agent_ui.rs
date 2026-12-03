@@ -3,11 +3,11 @@
 
 use gentle_core::genui::mode::Mode;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::v_flex;
 use gpui_kit::*;
 
 use super::SettingsView;
-use super::layout::section;
+use super::layout::{aligned_control, section};
 use crate::{features::genui, shared::ui};
 
 fn hint(mode: Mode) -> &'static str {
@@ -33,17 +33,7 @@ impl SettingsView {
                 .pt_1()
                 .gap_1p5()
                 .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .w(rems(120. / 16.))
-                                .flex_shrink_0()
-                                .text_xs()
-                                .text_color(ui::muted())
-                                .child("Shows UIs"),
-                        )
-                        .child(ui::segmented(
+                    aligned_control("Shows UIs", ui::segmented(
                             "agent-ui-mode",
                             &labels,
                             Mode::ALL.iter().position(|m| *m == mode),
@@ -51,7 +41,7 @@ impl SettingsView {
                                 genui::mode::set_mode(Mode::ALL[*index], cx);
                                 cx.notify();
                             }),
-                        )),
+                        ).debug_selector(|| "settings-agent-ui-control".into())),
                 )
                 .child(div().text_xs().text_color(ui::faint()).child(hint(mode)))
                 .child(div().text_xs().text_color(ui::faint()).child(

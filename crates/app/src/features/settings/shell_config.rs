@@ -52,6 +52,32 @@ pub(super) struct ShellConfig {
 }
 
 impl ShellConfig {
+    #[cfg(test)]
+    pub(super) fn seed_persona(&mut self, writable: bool, pending: bool) {
+        use pi_rpc::desktop_rpc::{ConfigStatus, ConfigWriteTargetState};
+        self.stores.insert(
+            ConfigStore::Persona,
+            StoreSource::Rpc(ConfigState {
+                store: ConfigStore::Persona,
+                scope: ConfigStore::Persona.scope(),
+                read_only: !writable,
+                status: ConfigStatus::Ok,
+                revision: "r1".into(),
+                value: Some(serde_json::json!({ "mode": "gentleman" })),
+                layers: Vec::new(),
+                write_targets: Some(vec![ConfigWriteTargetState {
+                    target: ConfigWriteTarget::Global,
+                    status: ConfigStatus::Ok,
+                    write_revision: "w1".into(),
+                }]),
+            }),
+        );
+        self.tickets.clear();
+        if pending {
+            self.tickets.insert(1, Asked::Write(ConfigStore::Persona));
+        }
+    }
+
     /// The store's state when Gentle Shell reported it.
     pub(super) fn state(&self, store: ConfigStore) -> Option<&ConfigState> {
         match self.stores.get(&store) {

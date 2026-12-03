@@ -3,6 +3,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable as _, h_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::shared::ui;
@@ -10,6 +11,7 @@ use crate::shared::ui;
 pub(super) fn row(label: &'static str, value: impl Into<SharedString>) -> impl IntoElement {
     labelled(label).child(
         div()
+            .debug_selector(move || format!("settings-value-{label}"))
             .flex_1()
             .min_w_0()
             .text_size(ui::code_rems(12.))
@@ -34,22 +36,31 @@ pub(super) fn pending_row(label: &'static str, text: &'static str) -> impl IntoE
 }
 
 fn labelled(label: &'static str) -> Div {
-    h_flex()
-        .gap_3()
+    columns(label, true)
         .py_1()
-        .items_start()
         .border_b_1()
         .border_color(ui::border().opacity(0.5))
-        .child(
-            div()
-                .w(relative(0.32))
-                .max_w(rems(180. / 16.))
-                .flex_shrink_0()
-                .truncate()
-                .text_xs()
-                .text_color(ui::muted())
-                .child(label),
-        )
+}
+
+/// Editable values and continuation rows on the Agents page use the same
+/// responsive label column as the read-only values, without their divider.
+pub(super) fn aligned_control(label: &'static str, control: impl IntoElement) -> Div {
+    columns(label, false)
+        .py_1()
+        .child(div().flex_1().min_w_0().child(control))
+}
+
+fn columns(label: &'static str, truncate: bool) -> Div {
+    h_flex().w_full().min_w_0().gap_3().items_start().child(
+        div()
+            .w(relative(0.32))
+            .max_w(rems(180. / 16.))
+            .flex_shrink_0()
+            .when(truncate, |d| d.truncate())
+            .text_xs()
+            .text_color(ui::muted())
+            .child(label),
+    )
 }
 
 pub(super) fn section(icon: IconName, title: &'static str) -> Div {
