@@ -3,7 +3,7 @@
 use sha2::{Digest as _, Sha256};
 
 pub(super) const REVISION: &str = "0b3adf17f60e38d40832c4d203ae5d24afedf793";
-pub(super) const UNIX_BOOTSTRAP: &str = "node -e 'const x=JSON.parse(require(\"node:fs\").readFileSync(0,\"utf8\")); new Function(\"require\",\"bundle\",x.script)(require,x.bundle);'";
+pub(super) const UNIX_BOOTSTRAP: &str = "node -e 'const x=JSON.parse(require(\"node:fs\").readFileSync(0,\"utf8\")); try{new Function(\"require\",\"bundle\",x.script)(require,x.bundle)}catch(e){console.error(String(e));process.exitCode=process.exitCode||1}'";
 pub(super) const WINDOWS_BOOTSTRAP: &str = r#"$ErrorActionPreference='Stop'; [Console]::InputEncoding=[Text.UTF8Encoding]::new($false); $x=ConvertFrom-Json -InputObject ([Console]::In.ReadToEnd()); $bundle=$x.bundle; & ([scriptblock]::Create($x.script))"#;
 
 pub(super) fn windows_command() -> String {
