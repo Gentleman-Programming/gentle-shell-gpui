@@ -54,6 +54,38 @@ impl Workspace {
         cx.notify();
     }
 
+    fn open_external_history(&mut self, event: &crate::features::history::OpenTargetHistory, window: &mut Window, cx: &mut Context<Self>) {
+        if self.external_space().is_none() { return; }
+        let owner = self.external_space().cloned();
+        let view = cx.new(|cx| crate::features::history::HistoryView::new_external_full(event.0.clone(), event.1.clone(), window, cx));
+        let subscription = cx.subscribe_in(&view, window, move |this, _, event: &crate::features::files::RemoteDiff, window, cx| {
+            if this.external_space() == owner.as_ref() { this.open_remote_diff(event, window, cx); }
+        });
+        let focus = view.read(cx).focus_handle(cx);
+        let title = view.read(cx).title();
+        let id = self.alloc_id();
+        self.panes.insert(id, Pane {
+            item: PaneItem {
+                kind: PaneKind::History,
+                view: view.into(),
+                focus,
+                title: Rc::new({ let title = title.clone(); move |_| title.clone() }),
+                unsaved: None,
+            },
+            session: None,
+            cwd: PathBuf::new(),
+            path: None,
+            session_file: None,
+            conversation: 0,
+            title,
+            running: false,
+            needs_you: false,
+            _subscriptions: vec![subscription],
+        });
+        self.push_pane_tab(id, window, cx);
+        cx.notify();
+    }
+
     fn external_pane(&self, request: &ExternalAgentRequest, cx: &App) -> Option<PaneId> {
         self.panes.iter().find_map(|(id, pane)| {
             let view = pane.item.view.clone().downcast::<ExternalAgentView>().ok()?;
@@ -125,6 +157,9 @@ impl Workspace {
                 this.open_remote_diff(event, window, cx);
             }
         });
+        let history_subscription = cx.subscribe_in(&view, window, |this, agent, event: &crate::features::history::OpenTargetHistory, window, cx| {
+            if this.active_external_agent().as_ref() == Some(agent) { this.open_external_history(event, window, cx); }
+        });
         let local_changes_subscription = cx.subscribe_in(&view, window, |this, agent, event: &crate::features::files::ChangesEvent, window, cx| {
             if this.active_external_agent().as_ref() != Some(agent) || this.project_tools_root().is_none() { return; }
             match event {
@@ -155,7 +190,7 @@ impl Workspace {
             title,
             running: false,
             needs_you: false,
-            _subscriptions: vec![project_subscription, remote_diff_subscription, local_changes_subscription],
+            _subscriptions: vec![project_subscription, remote_diff_subscription, local_changes_subscription, history_subscription],
         });
         // Build directly in the destination group. Unlike a native agent
         // pane it has no local backend to start on activation.

@@ -26,7 +26,10 @@ pub fn stash(toplevel: &(impl GitCommandTarget + ?Sized), action: StashAction, n
         StashAction::Pop => "pop",
         StashAction::Drop => "drop",
     };
-    if !name.starts_with("stash@{") || !name.ends_with('}') || !name[7..name.len()-1].bytes().all(|b| b.is_ascii_digit()) { return Err("Invalid stash reference".into()); }
+    let index = name.strip_prefix("stash@{").and_then(|s| s.strip_suffix('}'));
+    if !index.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) {
+        return Err("Invalid stash reference".into());
+    }
     toplevel.run_git(&["stash", verb, "-q", name]).map(drop)
 }
 

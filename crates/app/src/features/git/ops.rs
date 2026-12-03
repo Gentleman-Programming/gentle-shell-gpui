@@ -61,7 +61,7 @@ fn valid_name(toplevel: &(impl GitCommandTarget + ?Sized), name: &str, branch: b
 
 /// Switch to a local branch.
 pub fn switch(toplevel: &(impl GitCommandTarget + ?Sized), branch: &str) -> Result<(), String> {
-    toplevel.run_git(&["switch", branch]).map(drop)
+    toplevel.run_git(&["switch", "--", branch]).map(drop)
 }
 
 /// Check out a commit on a detached HEAD.
@@ -185,6 +185,34 @@ mod tests {
     use std::path::Path;
     use super::super::run;
     use super::*;
+
+    #[test]
+    fn fetch_pull_and_stash_use_the_explicit_target() {
+        use std::cell::RefCell;
+        #[derive(Default)]
+        struct Target(RefCell<Vec<String>>);
+        impl GitCommandTarget for Target {
+            fn read_git(&self, _: &[&str]) -> Option<String> { None }
+            fn run_git(&self, args: &[&str]) -> Result<String, String> {
+                self.0.borrow_mut().push(args.join(" "));
+                Ok(String::new())
+            }
+            fn is_remote(&self) -> bool { true }
+        }
+        let target = Target::default();
+        fetch_all(&target).unwrap();
+        pull(&target, PullMode::FastForwardOnly).unwrap();
+        pull(&target, PullMode::Merge).unwrap();
+        pull(&target, PullMode::Rebase).unwrap();
+        super::super::stash(&target, super::super::StashAction::Apply, "stash@{2}").unwrap();
+        super::super::stash(&target, super::super::StashAction::Pop, "stash@{2}").unwrap();
+        super::super::stash(&target, super::super::StashAction::Drop, "stash@{2}").unwrap();
+        assert!(super::super::stash(&target, super::super::StashAction::Drop, "--all").is_err());
+        assert_eq!(*target.0.borrow(), [
+            "fetch --all --prune", "pull --ff-only", "pull --no-rebase --no-edit", "pull --rebase",
+            "stash apply -q stash@{2}", "stash pop -q stash@{2}", "stash drop -q stash@{2}",
+        ]);
+    }
 
     fn repo() -> Option<std::path::PathBuf> {
         pi_rpc::command("git").arg("--version").output().ok()?;

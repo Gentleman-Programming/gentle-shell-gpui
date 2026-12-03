@@ -84,6 +84,9 @@ impl GraphMode {
 
 pub struct OpenFullHistory(pub PathBuf, pub Scope);
 
+#[derive(Clone)]
+pub(crate) struct OpenTargetHistory(pub RepositoryTarget, pub Scope);
+
 /// Return from the integrated history to a section of the same Git dock.
 #[derive(Clone, Copy)]
 pub(crate) enum GitSection {
@@ -100,6 +103,7 @@ pub struct HistoryView {
     scope: Scope,
     mode: GraphMode,
     docked: bool,
+    external: bool,
     integrated_git: bool,
     expanded_merges: HashSet<String>,
     folded_counts: HashMap<String, usize>,
@@ -157,6 +161,7 @@ pub struct HistoryView {
 }
 
 impl EventEmitter<OpenFullHistory> for HistoryView {}
+impl EventEmitter<OpenTargetHistory> for HistoryView {}
 impl EventEmitter<GitSection> for HistoryView {}
 impl EventEmitter<ChooseGitFolder> for HistoryView {}
 impl EventEmitter<crate::features::files::RemoteDiff> for HistoryView {}
@@ -185,7 +190,16 @@ impl HistoryView {
     }
 
     pub(crate) fn new_target(cwd: RepositoryTarget, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::with_mode(cwd, true, window, cx)
+        let mut view = Self::with_mode(cwd, true, window, cx);
+        view.external = true;
+        view
+    }
+
+    pub(crate) fn new_external_full(cwd: RepositoryTarget, scope: Scope, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::with_mode(cwd, false, window, cx);
+        view.external = true;
+        if scope != Scope::Head { view.show(scope, cx); }
+        view
     }
 
     fn with_mode(cwd: RepositoryTarget, docked: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -206,6 +220,7 @@ impl HistoryView {
             scope: Scope::Head,
             mode: GraphMode::Full,
             docked,
+            external: false,
             integrated_git: false,
             expanded_merges: HashSet::new(),
             folded_counts: HashMap::new(),

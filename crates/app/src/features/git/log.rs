@@ -103,9 +103,11 @@ pub fn history_mode(
     args.push(limit.as_str());
     args.extend(&revs);
     args.push("--");
-    let commits = toplevel.read_git(&args)
-        .map(|raw| parse_log(&raw))
-        .unwrap_or_default();
+    let commits = match toplevel.read_git(&args) {
+        Some(raw) => parse_log(&raw),
+        None if toplevel.is_remote() && toplevel.has_head().ok()? => return None,
+        None => Vec::new(),
+    };
     let mut count = vec!["rev-list", "--count"];
     if first_parent {
         count.push("--first-parent");

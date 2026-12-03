@@ -234,6 +234,8 @@ impl ExternalAgentView {
     }
 
     fn select_native_branches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_native_changes(window, cx);
+        if self.native_changes.is_none() { return; }
         if self.native_refs.is_none() {
             let Some(target) = self.native_git_target(cx) else { return; };
             let view = cx.new(|cx| RefsView::new_target(target, window, cx));
@@ -487,6 +489,9 @@ impl ExternalAgentView {
                     };
                     if let Some(tool) = project_tool {
                         self.project_section = tool;
+                        if action == Action::GitBranches { self.select_native_branches(window, cx); }
+                        else if action == Action::GitStatus { self.ensure_native_changes(window, cx); self.native_branches_selected = false; }
+                        else if action == Action::GitLog { self.ensure_native_history(window, cx); }
                         cx.emit(OpenRemoteProject(tool));
                     }
                     self.run_advanced(action, value, window, cx);

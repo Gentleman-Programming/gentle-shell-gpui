@@ -341,7 +341,7 @@ impl HistoryView {
                     }),
             )
             .child(div().flex_1())
-            .when(self.docked && !self.is_remote(), |d| {
+            .when(self.docked, |d| {
                 d.child(
                     Button::new("git-open-full")
                         .ghost()
@@ -349,7 +349,11 @@ impl HistoryView {
                         .icon(Icon::new(IconName::Maximize2))
                         .tooltip("Open full Git history in a tab")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(path) = this.toplevel.local_path() { cx.emit(OpenFullHistory(path.to_path_buf(), this.scope.clone())); }
+                            if this.external {
+                                cx.emit(super::OpenTargetHistory(this.toplevel.clone(), this.scope.clone()));
+                            } else if let Some(path) = this.toplevel.local_path() {
+                                cx.emit(OpenFullHistory(path.to_path_buf(), this.scope.clone()));
+                            }
                         })),
                 )
             })
@@ -557,7 +561,7 @@ impl HistoryView {
             let lfs = self.lfs;
             let ides = self.ides.clone();
             let root = self.toplevel.local_path().map(std::path::Path::to_path_buf);
-            let local = root.is_some();
+            let local = root.is_some() && !self.external;
             Button::new("git-more")
                 .ghost()
                 .xsmall()
@@ -1302,6 +1306,7 @@ impl HistoryView {
         let history = self.read();
         let current = history.and_then(|h| h.current.clone());
         let has_remote = history.is_some_and(|h| !h.remotes.is_empty());
+        let local_agent = !self.external;
         let commits = self.commits.clone();
         move |menu, _, _| {
             let commit = &commits[index];
@@ -1455,7 +1460,7 @@ impl HistoryView {
             menu.separator().item(row(
                 "Explain with the agent".into(),
                 IconName::Sparkles,
-                true,
+                local_agent,
                 Rc::new(move |this, window, cx| this.explain(&s, &subj, window, cx)),
             ))
         }
