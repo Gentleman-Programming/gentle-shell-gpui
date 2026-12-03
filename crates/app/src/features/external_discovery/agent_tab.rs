@@ -764,7 +764,7 @@ impl ExternalAgentView {
     /// Refresh only selected readers during the existing discovery poll.
     fn refresh_advanced(&mut self, force: bool, cx: &mut Context<Self>) {
         let interval = if self.working(cx) || self.advanced_busy || self.advanced.as_ref().is_some_and(|s| s.dialog.is_some() || s.host_prompt.is_some()) { 3 } else { 15 };
-        if !self.selected || self.advanced_loading || self.advanced_busy || (!force && self.advanced_checked.is_some_and(|at| at.elapsed() < Duration::from_secs(interval))) {
+        if !self.selected || self.advanced_loading || self.advanced_busy || self.dialog_responding || (!force && self.advanced_checked.is_some_and(|at| at.elapsed() < Duration::from_secs(interval))) {
             return;
         }
         let key = self.descriptor.request.key();
@@ -883,6 +883,7 @@ impl ExternalAgentView {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.dialog_responding = false;
+                this.dialog_epoch = this.dialog_epoch.wrapping_add(1);
                 match result {
                     Ok(_) => {
                         if let Some(state) = &mut this.advanced { state.dialog = None; }
