@@ -132,6 +132,8 @@ pub struct ExternalAgentView {
     advanced_loading: bool,
     advanced_checked: Option<Instant>,
     advanced_notice: Option<String>,
+    advanced_error: Option<String>,
+    native_memory: Option<Entity<crate::features::memory::MemoryView>>,
     advanced_panel: bool,
     advanced_name: Entity<InputState>,
     _advanced_name_subscription: Subscription,
@@ -162,6 +164,8 @@ pub struct ExternalAgentView {
 
 pub(crate) struct OpenRemoteProject(pub LayoutTool);
 impl EventEmitter<OpenRemoteProject> for ExternalAgentView {}
+pub(crate) struct CloseRemoteProject;
+impl EventEmitter<CloseRemoteProject> for ExternalAgentView {}
 impl EventEmitter<RemoteDiff> for ExternalAgentView {}
 impl EventEmitter<crate::features::files::OpenRemoteFile> for ExternalAgentView {}
 impl EventEmitter<crate::features::history::OpenTargetHistory> for ExternalAgentView {}
@@ -317,6 +321,12 @@ impl ExternalAgentView {
         } else if tool == LayoutTool::Files {
             self.ensure_native_files(window, cx);
         }
+        if tool == LayoutTool::Engram && self.native_memory.is_none()
+            && let Some(target) = self.remote_session(cx) {
+            let view = cx.new(|cx| crate::features::memory::MemoryView::new_remote(target, true, Default::default(), window, cx));
+            cx.subscribe(&view, |_, _, _: &crate::features::memory::MemoryEvent, cx| cx.emit(CloseRemoteProject)).detach();
+            self.native_memory = Some(view);
+        }
         match tool {
             LayoutTool::Files if self.native_files.is_none() && self.project_directory.is_none() => self.run_advanced(Action::Files, Some(String::new()), window, cx),
             LayoutTool::Git if self.native_changes.is_none() => self.run_advanced(Action::GitStatus, None, window, cx),
@@ -385,6 +395,8 @@ impl ExternalAgentView {
             advanced_loading: false,
             advanced_checked: None,
             advanced_notice: None,
+            advanced_error: None,
+            native_memory: None,
             advanced_panel: false,
             advanced_name,
             _advanced_name_subscription: advanced_name_subscription,
@@ -566,6 +578,13 @@ impl ExternalAgentView {
         cx.notify();
     }
 
+    pub(crate) fn remote_session(&self, cx: &App) -> Option<advanced::RemoteSession> {
+        let catalog = cx.try_global::<ExternalDiscovery>()?;
+        let key = self.descriptor.request.key();
+        let source = catalog.target(&key)?;
+        Some(advanced::RemoteSession::new(source, key.instance, self.descriptor.request.source.clone()))
+    }
+
     pub fn request(&self) -> &ExternalAgentRequest {
         &self.descriptor.request
     }
@@ -670,7 +689,7 @@ impl ExternalAgentView {
     }
 
     fn advanced_allowed(&self, action: Action, cx: &App) -> bool {
-        if self.advanced_busy || self.advanced_loading || !self.sending_enabled
+        if self.advanced_busy || self.advanced_loading || self.advanced_error.is_some() || !self.sending_enabled
             || (matches!(action, Action::Files | Action::ReadFile) && self.project_dirty(cx)) { return false; }
         let key = self.descriptor.request.key();
         let Some(catalog) = cx.try_global::<ExternalDiscovery>() else { return false; };
@@ -683,7 +702,7 @@ impl ExternalAgentView {
     /// Refresh only selected readers during the existing discovery poll.
     fn refresh_advanced(&mut self, force: bool, cx: &mut Context<Self>) {
         let interval = if self.working(cx) || self.advanced_busy || self.advanced.as_ref().is_some_and(|s| s.dialog.is_some() || s.host_prompt.is_some()) { 3 } else { 15 };
-        if !self.selected || self.advanced_loading || (!force && self.advanced_checked.is_some_and(|at| at.elapsed() < Duration::from_secs(interval))) {
+        if !self.selected || self.advanced_loading || self.advanced_busy || (!force && self.advanced_checked.is_some_and(|at| at.elapsed() < Duration::from_secs(interval))) {
             return;
         }
         let key = self.descriptor.request.key();
@@ -697,7 +716,10 @@ impl ExternalAgentView {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.advanced_loading = false;
-                this.advanced = result.ok().and_then(|value| serde_json::from_value(value).ok());
+                match result.and_then(|value| serde_json::from_value(value).map_err(|error| format!("Invalid remote state: {error}"))) {
+                    Ok(state) => { this.advanced = Some(state); this.advanced_error = None; }
+                    Err(error) => this.advanced_error = Some(error),
+                }
                 cx.notify();
             });
         }).detach();
@@ -724,7 +746,8 @@ impl ExternalAgentView {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.advanced_busy = false;
                 if action.mutates() {
-                    this.advanced = state;
+                    if let Some(state) = state { this.advanced = Some(state); this.advanced_error = None; }
+                    else { this.advanced_error = Some("Could not refresh original agent state".into()); }
                     this.advanced_checked = Some(Instant::now());
                 }
                 let slash = this.slash_inflight.take();
@@ -964,6 +987,9 @@ impl ExternalAgentView {
     }
 
     fn project_panel(&self, cx: &Context<Self>) -> Div {
+        if self.project_section == LayoutTool::Engram {
+            return div().size_full().min_h_0().children(self.native_memory.clone()).when(self.native_memory.is_none(), |d| d.child("Connect the original agent to access Engram"));
+        }
         let files = self.advanced_allowed(Action::Files, cx);
         let git = self.advanced_allowed(Action::GitStatus, cx);
         let tool = self.project_section;
@@ -1292,7 +1318,7 @@ impl Render for ExternalAgentView {
         let tiny = chat_is_tiny(self.pane_width.get(), window.rem_size());
         let model_control = self.model_control(narrow, cx);
         let effort_control = self.effort_control(tiny, cx);
-        let context = self.advanced.as_ref().and_then(|s| s.context.as_ref()).and_then(|c| c.percent).filter(|p| p.is_finite());
+        let context = self.advanced.as_ref().and_then(|s| s.context.as_ref()).and_then(|c| c.percent.or_else(|| Some(100. * c.tokens? as f32 / c.context_window?.max(1) as f32))).filter(|p| p.is_finite()).map(|p| p.clamp(0., 100.));
         let statistics = self.advanced.as_ref().and_then(|s| s.usage.as_ref()).map(|usage| {
             let mut rows = vec![
                 ("Input".into(), gentle_core::transcript::format_tokens(usage.input)),
@@ -1375,6 +1401,7 @@ impl Render for ExternalAgentView {
                     .on_click(cx.listener(|this, _, _, cx| this.acknowledge(cx))))))
             .children(self.dialog_panel(live, cx))
             .when(self.advanced_panel, |d| d.child(self.advanced_panel(cx)))
+            .when_some(self.advanced_error.clone(), |d, error| d.child(div().px_3().text_xs().text_color(ui::muted()).child(format!("Remote status unavailable: {error}"))))
             .when_some(self.advanced_notice.clone(), |d, notice| d.child(div().px_3().text_xs().text_color(ui::muted()).child(notice)))
             .child(shared_composer_dock(style, narrow, composer))
             .children(prompt_strip)

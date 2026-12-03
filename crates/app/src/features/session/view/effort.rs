@@ -16,7 +16,7 @@ pub(super) fn shared_effort_button(current: &str, tiny: bool, enabled: bool) -> 
     Button::new("thinking").ghost().xsmall()
         .text_color(if enabled { ui::muted() } else { ui::faint() })
         .icon(Icon::new(effort_icon(current)))
-        .tooltip(if enabled { format!("Effort: {current}. How long the model thinks") } else { "Reasoning effort is not supported by the bridge yet".to_owned() })
+        .tooltip(if enabled { format!("Effort: {current}. How long the model thinks") } else { "Reasoning effort unavailable on original agent".to_owned() })
         .when(!tiny, |b| b.label(current.to_owned()))
         .disabled(!enabled)
 }

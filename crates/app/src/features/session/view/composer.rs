@@ -247,7 +247,7 @@ pub(crate) fn shared_attach_button(style: InputStyle, enabled: bool) -> Button {
         .disabled(!enabled)
 }
 
-/// The bridge does not yet report effort, usage, plan or context metrics.
+/// Remote controls use the original agent's reported capabilities and metrics.
 /// Keep the native control slots, but never invent a value or open a picker.
 pub(crate) fn external_model_button(model: String, narrow: bool, enabled: bool) -> Button {
     super::model_picker::shared_model_button(model, ui::info(), narrow, enabled)
@@ -288,7 +288,7 @@ pub(crate) fn external_composer_controls(
                 if context.is_some() { ui::muted() } else { ui::faint() }, false))
             .tooltip(context.map_or_else(|| "Context usage unavailable".into(), |p| format!("Context usage: {p:.0}% · see remote actions for compaction"))).disabled(true)));
     let usage = (!narrow).then(|| div().flex_shrink_0()
-        .child(statistics.unwrap_or_else(|| disabled_chip("last-usage-chip", IconName::ChartPie, "—", "Usage and cost unavailable for external agents").into_any_element())));
+        .child(statistics.unwrap_or_else(|| disabled_chip("last-usage-chip", IconName::ChartPie, "—", "Waiting for usage and cost from original agent").into_any_element())));
     (controls, ring, usage)
 }
 

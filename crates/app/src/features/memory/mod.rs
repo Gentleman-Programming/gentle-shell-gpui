@@ -21,6 +21,7 @@ pub enum MemoryEvent {
 
 pub struct MemoryView {
     cwd: PathBuf,
+    remote: Option<crate::features::external_discovery::RemoteSession>,
     docked: bool,
     project: Option<String>,
     all_projects: bool,
@@ -56,6 +57,14 @@ impl MemoryView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::with_target(cwd, None, false, target, window, cx)
+    }
+
+    pub(crate) fn new_remote(remote: crate::features::external_discovery::RemoteSession, docked: bool, target: MemoryTarget, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_target(PathBuf::new(), Some(remote), docked, target, window, cx)
+    }
+
+    fn with_target(cwd: PathBuf, remote: Option<crate::features::external_discovery::RemoteSession>, docked: bool, target: MemoryTarget, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let query = cx.new(|cx| InputState::new(window, cx).placeholder("Search memory (Enter)"));
         let subscription = cx.subscribe_in(&query, window, |this, _, event: &InputEvent, _, cx| {
             if let InputEvent::PressEnter { .. } = event {
@@ -64,7 +73,8 @@ impl MemoryView {
         });
         let mut this = Self {
             cwd,
-            docked: false,
+            remote,
+            docked,
             project: target.project,
             all_projects: false,
             query,
@@ -115,6 +125,7 @@ impl MemoryView {
     /// `kept`: the memory on top from outside the pages, kept as is.
     fn load(&mut self, kept: Option<Observation>, cx: &mut Context<Self>) {
         let cwd = self.cwd.clone();
+        let remote = self.remote.clone();
         let known = self.project.clone();
         let all = self.all_projects;
         let query = self.listed.clone();
@@ -125,6 +136,19 @@ impl MemoryView {
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    if let Some(remote) = remote {
+                        let value = serde_json::json!({"all":all,"query":query,"shown":shown.min(600)}).to_string();
+                        let result = remote.request(crate::features::external_discovery::RemoteAction::Engram, Some(value)).await;
+                        return match result {
+                            Ok(data) => {
+                                let project = data.get("project").and_then(serde_json::Value::as_str).map(str::to_owned);
+                                let items = data.get("items").cloned().map(gentle_core::engram::parse_observations).unwrap_or_default();
+                                let more = shown < 600 && data.get("more").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                                (project, Ok((items, more, None)))
+                            }
+                            Err(error) => (known, Err(error)),
+                        };
+                    }
                     let project = known.or_else(|| client::current_project(&cwd));
                     let page = match (all, project.as_deref()) {
                         (true, _) => client::load(None, &query, shown),

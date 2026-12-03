@@ -325,7 +325,7 @@ impl Render for MemoryView {
                             .text_base()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(ui::fg())
-                            .child("Memory"),
+                            .child(self.remote.as_ref().map_or_else(|| "Memory".to_string(), |target| format!("Memory · {}", target.label()))),
                     )
                     .child(
                         div()

@@ -8,12 +8,12 @@ use super::{Source, prompt};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Action {
-    State, SetModel, SetEffort, Files, ReadFile, WriteFile, GitStatus, GitLog, GitDiff, GitBranches, GitStage, GitUnstage, Rename, Compact, Launch, DialogAnswer,
+pub(crate) enum Action {
+    State, SetModel, SetEffort, Files, ReadFile, WriteFile, GitStatus, GitLog, GitDiff, GitBranches, GitStage, GitUnstage, Rename, Compact, Launch, DialogAnswer, ShellAgents, ShellProfiles, Providers, ProfileApply, ProfileClear, RefreshCredentials, RefreshUsage, Engram,
 }
 impl Action {
     pub(super) fn mutates(self) -> bool {
-        matches!(self, Self::SetModel | Self::SetEffort | Self::Rename | Self::Compact | Self::Launch | Self::WriteFile | Self::GitStage | Self::GitUnstage | Self::DialogAnswer)
+        matches!(self, Self::SetModel | Self::SetEffort | Self::Rename | Self::Compact | Self::Launch | Self::WriteFile | Self::GitStage | Self::GitUnstage | Self::DialogAnswer | Self::ProfileApply | Self::ProfileClear | Self::RefreshCredentials | Self::RefreshUsage)
     }
 }
 
@@ -29,6 +29,7 @@ impl ModelChoice {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
 pub(super) struct Capabilities {
     pub model: bool,
     pub effort: bool,
@@ -58,13 +59,13 @@ pub(super) struct HostPrompt { pub kind: String, pub title: Option<String> }
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct State {
     pub enabled: bool,
-    pub models: Vec<ModelChoice>,
+    #[serde(default)] pub models: Vec<ModelChoice>,
     pub model: Option<String>,
     pub effort: Option<String>,
-    pub levels: Vec<String>,
-    pub commands: Vec<String>,
+    #[serde(default)] pub levels: Vec<String>,
+    #[serde(default)] pub commands: Vec<String>,
     pub context: Option<ContextUsage>,
-    pub capabilities: Capabilities,
+    #[serde(default)] pub capabilities: Capabilities,
     #[serde(default)] pub usage: Option<Usage>,
     #[serde(default, rename = "planLimits")] pub plan_limits: Vec<PlanLimit>,
     #[serde(default)] pub dialog: Option<PendingDialog>,
@@ -81,6 +82,7 @@ impl State {
             Action::Compact => self.capabilities.compact,
             Action::Launch => self.capabilities.launch,
             Action::DialogAnswer => self.dialog.is_some(),
+            Action::ShellAgents | Action::ShellProfiles | Action::Providers | Action::ProfileApply | Action::ProfileClear | Action::RefreshCredentials | Action::RefreshUsage | Action::Engram => true,
             Action::Files | Action::ReadFile | Action::WriteFile => self.capabilities.files,
             Action::GitStatus | Action::GitLog | Action::GitDiff | Action::GitBranches | Action::GitStage | Action::GitUnstage => self.capabilities.git,
         }
@@ -157,6 +159,17 @@ pub(super) async fn request(source: Source, instance: String, action: Action, va
         },
         async { Timer::after(Duration::from_secs(120)).await; Err("Advanced request timed out; check the original agent before retrying".into()) },
     ).await
+}
+
+/// A tool session is pinned to the original source and instance, never the active local tab.
+#[derive(Clone)]
+pub(crate) struct RemoteSession { source: Source, instance: String, label: String }
+impl RemoteSession {
+    pub(super) fn new(source: Source, instance: String, label: String) -> Self { Self { source, instance, label } }
+    pub(crate) fn label(&self) -> &str { &self.label }
+    pub(crate) async fn request(&self, action: Action, value: Option<String>) -> Result<Value, String> {
+        request(self.source.clone(), self.instance.clone(), action, value).await
+    }
 }
 
 /// Only typed commands are routed; never forward raw slash or shell commands.

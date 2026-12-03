@@ -18,7 +18,7 @@ pub(super) fn shared_model_button(label: String, dot: Hsla, narrow: bool, enable
             .ghost()
             .xsmall()
             .text_color(if enabled { ui::info() } else { ui::faint() })
-            .tooltip(if enabled { "Choose model" } else { "Model selection is not supported by the bridge yet" })
+            .tooltip(if enabled { "Choose model" } else { "Model selection unavailable on original agent" })
             .child(div().size(rems(7. / 16.)).rounded_full().bg(if enabled { dot } else { ui::faint() }))
             .child(
                 div()

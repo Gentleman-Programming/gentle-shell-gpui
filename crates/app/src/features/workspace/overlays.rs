@@ -947,7 +947,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let view = cx.new(|cx| MemoryView::new(cwd, target, window, cx));
+        let remote = self.active_external_agent().and_then(|agent| agent.read(cx).remote_session(cx));
+        if self.external_space().is_some() && remote.is_none() { return; }
+        let view = cx.new(|cx| match remote {
+            Some(remote) => MemoryView::new_remote(remote, false, target, window, cx),
+            None => MemoryView::new(cwd, target, window, cx),
+        });
         let subscription = cx.subscribe_in(
             &view,
             window,
