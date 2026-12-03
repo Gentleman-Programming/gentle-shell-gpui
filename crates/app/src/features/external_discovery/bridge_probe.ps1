@@ -28,41 +28,13 @@ if (Test-Path -LiteralPath $marker) {
     try {
         $attr=(Get-Item -LiteralPath $marker -Force).Attributes
         $src=Join-Path $root 'src'
-        if ($attr -band [IO.FileAttributes]::ReparsePoint -or (Get-Item -LiteralPath $marker).Length -gt 32768 -or
+        if (($attr -band [IO.FileAttributes]::ReparsePoint) -or (Get-Item -LiteralPath $marker).Length -gt 32768 -or
             ((Get-Item -LiteralPath $src -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unsafe marker' }
         $lines=@(Get-Content -LiteralPath $marker)
-        if ($lines.Count -lt 2 -or $lines.Count -gt 129 -or $lines[0] -cnotmatch '^[a-f0-9]{40}
-$git=Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue
-if (!(Test-Path -LiteralPath $marker) -and $git -and (Test-Path -LiteralPath (Join-Path $root '.git'))) {
-    $prefix=& $git.Source -C $root rev-parse --show-prefix 2>$null
-    if ($LASTEXITCODE -eq 0 -and !$prefix) {
-        $revision=(& $git.Source -C $root rev-parse HEAD 2>$null | Out-String).Trim()
-        $origin=(& $git.Source -C $root config --get remote.origin.url 2>$null | Out-String).Trim()
-        $dirty=& $git.Source -C $root -c core.fsmonitor=false status --porcelain --untracked-files=no 2>$null
-        $clean=$LASTEXITCODE -eq 0 -and !$dirty
-    }
-}
-if ($origin -notmatch '^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)[A-Za-z0-9_.-]+/gentle-session-bridge(\.git)?$') { $origin='' }
-[Console]::OutputEncoding=New-Object System.Text.UTF8Encoding($false)
-[Console]::WriteLine((@{version=[string]$p.version;revision=[string]$revision;origin=[string]$origin;clean=[bool]$clean;managed=[bool]($managedRoots -contains $root)} | ConvertTo-Json -Compress))
-) { throw 'Invalid marker' }
+        if ($lines.Count -lt 2 -or $lines.Count -gt 129 -or $lines[0] -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid marker' }
         $seen=@{}
         foreach ($line in $lines[1..($lines.Count-1)]) {
-            if ($line -cnotmatch '^([a-f0-9]{64})  (package\.json|src/[A-Za-z0-9_-]+\.(ts|mjs))
-$git=Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue
-if ($git -and (Test-Path -LiteralPath (Join-Path $root '.git'))) {
-    $prefix=& $git.Source -C $root rev-parse --show-prefix 2>$null
-    if ($LASTEXITCODE -eq 0 -and !$prefix) {
-        $revision=(& $git.Source -C $root rev-parse HEAD 2>$null | Out-String).Trim()
-        $origin=(& $git.Source -C $root config --get remote.origin.url 2>$null | Out-String).Trim()
-        $dirty=& $git.Source -C $root -c core.fsmonitor=false status --porcelain --untracked-files=no 2>$null
-        $clean=$LASTEXITCODE -eq 0 -and !$dirty
-    }
-}
-if ($origin -notmatch '^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)[A-Za-z0-9_.-]+/gentle-session-bridge(\.git)?$') { $origin='' }
-[Console]::OutputEncoding=New-Object System.Text.UTF8Encoding($false)
-[Console]::WriteLine((@{version=[string]$p.version;revision=[string]$revision;origin=[string]$origin;clean=[bool]$clean;managed=[bool]($managedRoots -contains $root)} | ConvertTo-Json -Compress))
-) { throw 'Invalid manifest entry' }
+            if ($line -cnotmatch '^([a-f0-9]{64})  (package\.json|src/[A-Za-z0-9_-]+\.(ts|mjs))$') { throw 'Invalid manifest entry' }
             $hash=$Matches[1]; $rel=$Matches[2]
             if ($seen.ContainsKey($rel)) { throw 'Duplicate manifest entry' }
             $seen[$rel]=$true; $f=Join-Path $root $rel
@@ -76,7 +48,7 @@ if ($origin -notmatch '^(https://github\.com/|git@github\.com:|ssh://git@github\
     } catch { $revision=''; $origin=''; $clean=$false }
 }
 $git=Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue
-if ($git -and (Test-Path -LiteralPath (Join-Path $root '.git'))) {
+if (!(Test-Path -LiteralPath $marker) -and $git -and (Test-Path -LiteralPath (Join-Path $root '.git'))) {
     $prefix=& $git.Source -C $root rev-parse --show-prefix 2>$null
     if ($LASTEXITCODE -eq 0 -and !$prefix) {
         $revision=(& $git.Source -C $root rev-parse HEAD 2>$null | Out-String).Trim()
