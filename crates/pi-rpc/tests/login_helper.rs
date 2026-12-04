@@ -141,11 +141,20 @@ fn register_published_config() -> String {
     )
 }
 
-/// The fake Pi package: `dist/index.js`, the file the helper imports.
+/// The fake Pi package: `dist/index.js`, the file the helper imports, and a
+/// `package.json` declaring the package ESM — a Node without module-syntax
+/// detection would otherwise refuse its `export`s before the helper prints
+/// `ready`.
 fn write_pi(scratch: &Scratch, register: Option<String>) -> PathBuf {
+    let root = scratch.dir("pi");
+    let manifest = scratch.file("pi/package.json", "{\"type\":\"module\"}\n");
+    assert!(
+        manifest.is_file(),
+        "the fake Pi package must declare its module type"
+    );
     let source = FAKE_PI.replace("\t/*register*/\n", register.unwrap_or_default().as_str());
     scratch.file("pi/dist/index.js", &source);
-    scratch.root.join("pi")
+    root
 }
 
 /// What gentle-pi publishes: one NaN provider, signed in with an account key.
