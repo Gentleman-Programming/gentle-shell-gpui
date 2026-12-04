@@ -23,3 +23,27 @@ Base: Gentleman-Programming/gentle-shell-gpui:main
 Head: javijec/gentle-shell-gpui:feat/remote-session-bridge
 
 The Unix installer and probe were syntax-checked and tested in four isolated temporary-directory fixtures (fresh install, clean managed update and backup, dirty-file refusal, invalid payload/custom registration/ambiguous layout refusal). The test harness simulates the Node 24 version check; this is not a live Gentle Shell or SSH smoke test. Run `node --test crates/app/src/features/external_discovery/bundled_bridge_install.test.cjs` on Unix.
+
+## Bilingual interface — required before ready for review
+
+Upstream main at `559ca884657be147e48ec3e7e0c3ce9b86f04936` includes the EN/ES interface localization and CI guard. Reconcile with this main revision (not the earlier 5597a78 candidate) before finalizing the remote UI. Keep the existing locale setting, fallback and live window refresh. Do not add a second localization mechanism or grow the hardcoded-text allowlist to hide new remote strings.
+
+- [ ] Add paired dotted keys to `crates/core/locales/en.json` and `es.json`, reusing existing keys where meaning is identical.
+- [ ] Translate the Machines navigation title/description, bilingual search keywords, configuration forms, SSH/authentication, connection/session state, bridge install/update review, status and diagnostics.
+- [ ] Translate external chat/composer, model and effort pickers, usage/context/plan limits, Agents, Engram, Profiles, Providers, project panels, file/Git actions and session management, including form steps, selection controls, placeholders, empty/loading/read-only/error states, tooltips and confirmations.
+- [ ] Translate Desktop-authored notices and formatted errors at the presentation boundary. Prefer stable error codes with parameters for bridge-generated messages; preserve raw host/CLI diagnostics as optional details. Do not translate protocol values, command names, filesystem paths, user/agent messages, model IDs or extension-provided question text.
+- [ ] Reuse localized native widgets for local/external parity. Refresh cached input placeholders, menus and notices when InterfaceLanguage changes; keep selection, drafts and connection intact.
+- [ ] Check locale parity, literals, Rust compile and both languages in actual Windows/Omarchy sessions, including switching language while connected.
+
+Audit of head `421863f`: a limited regex scan of direct label/tooltip/child/placeholder/title/description string arguments found 27 distinct English-like strings in external_discovery/view.rs and 56 in external_discovery/agent_tab.rs; neither file calls language::text. This count is a lower-bound screening inventory, not an execution of the full upstream linter. Other files contain errors, formatted notices and conditional labels that also need review.
+
+Validation commands after reconciliation:
+```sh
+node scripts/check-locales.mjs
+node --test scripts/check-locales.test.mjs
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+```
+
+Status: bilingual audit complete; source translation and latest-main reconciliation not yet complete. Keep the PR in draft.
