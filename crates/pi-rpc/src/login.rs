@@ -2,7 +2,9 @@
 //! drives Pi's own `ModelRuntime.login` through a small Node helper
 //! (`login-helper.mjs`) that speaks JSONL, and which writes `auth.json` itself.
 
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::{Arc, Mutex};
 
@@ -10,7 +12,7 @@ use anyhow::{Context as _, Result, anyhow};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::home::{Homes, pi_package};
+use crate::home::{Homes, gentle_pi_root, pi_package};
 use crate::launch::{LaunchSpec, child_path, resolve_node};
 
 const SCRIPT: &str = include_str!("login-helper.mjs");
@@ -124,6 +126,19 @@ fn parse(line: &str) -> Option<LoginMessage> {
     })
 }
 
+/// The helper's arguments: the script, the Pi package, and — when the launch
+/// knows it — the gentle-pi package, which publishes the providers the helper
+/// registers ([`gentle_pi_root`], `runtime/provider-configs.mjs`). Without it
+/// the helper signs in exactly as it did before.
+fn helper_args(script: &Path, package: &Path, gentle_pi: Option<&Path>) -> Vec<OsString> {
+    let mut args = vec![
+        script.as_os_str().to_owned(),
+        package.as_os_str().to_owned(),
+    ];
+    args.extend(gentle_pi.map(|root| root.as_os_str().to_owned()));
+    args
+}
+
 pub struct LoginHelper {
     stdin: Mutex<Option<ChildStdin>>,
     child: Arc<Mutex<Child>>,
@@ -135,6 +150,9 @@ impl LoginHelper {
         homes: &Homes,
     ) -> Result<(Self, async_channel::Receiver<LoginMessage>)> {
         let package = pi_package(spec)?;
+        // A Shell without a locatable gentle-pi package keeps the providers it
+        // already had: the helper treats the argument as optional.
+        let gentle_pi = gentle_pi_root(spec);
         // A self-contained or managed install runs its own Node; the PATH may have none.
         let node = match &spec.bundled {
             Some(bundled) => bundled.node.clone(),
@@ -149,8 +167,7 @@ impl LoginHelper {
         }
         let mut command = crate::command(node);
         command
-            .arg(&script)
-            .arg(&package)
+            .args(helper_args(&script, &package, gentle_pi.as_deref()))
             .current_dir(&spec.cwd)
             .env("PI_CODING_AGENT_DIR", &homes.agent)
             .env("PATH", child_path())
@@ -229,6 +246,27 @@ impl Drop for LoginHelper {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The helper's arguments as the app builds them: the script and the Pi
+    /// package as before, and the gentle-pi package only when one is known.
+    #[test]
+    fn helper_args_carry_the_gentle_pi_root_only_when_known() {
+        let args = |gentle_pi: Option<&Path>| {
+            helper_args(
+                Path::new("helper.mjs"),
+                Path::new("pi-coding-agent"),
+                gentle_pi,
+            )
+            .into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(args(None), ["helper.mjs", "pi-coding-agent"]);
+        assert_eq!(
+            args(Some(Path::new("gentle-pi"))),
+            ["helper.mjs", "pi-coding-agent", "gentle-pi"]
+        );
+    }
 
     #[test]
     fn helper_records_parse() {
