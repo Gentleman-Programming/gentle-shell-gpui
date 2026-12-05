@@ -6978,3 +6978,95 @@ fn each_real_line_of_a_block_row_is_numbered(cx: &mut TestAppContext) {
         gentle_core::secret::cancelled()
     );
 }
+
+fn an_input(title: &str) -> UiMethod {
+    UiMethod::Input {
+        title: title.into(),
+        placeholder: Some("ph".into()),
+    }
+}
+
+/// An expiry while a secret dialog is open leaves it the keyboard: what is
+/// typed afterwards goes to the secret, never to the uncovered field.
+#[gpui::test]
+fn an_expiry_behind_a_secret_leaves_it_the_keyboard(cx: &mut TestAppContext) {
+    let _count = secret_count();
+    let (view, cx) = tab(cx);
+    let answers = open_secret(&view, cx, 1, SECRET_ASK);
+    cx.simulate_input("can");
+    push_expiring_input_then_editor(&view, cx);
+    expire_the_front_dialog(cx);
+    cx.simulate_input("ary");
+    assert_eq!(extension_field(&view, cx), "draft");
+    wait_out_the_enter_guard(&view, cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        answers.try_recv().unwrap(),
+        gentle_core::secret::answered("canary", false)
+    );
+    assert_eq!(view.read_with(cx, |v, _| v.extension.dialogs.len()), 1);
+}
+
+/// An expiry never takes the keyboard from outside the conversation.
+#[gpui::test]
+fn an_expiry_leaves_focus_held_elsewhere(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    push_expiring_input_then_editor(&view, cx);
+    let other = cx.update(|_, cx| cx.focus_handle());
+    cx.update(|window, cx| window.focus(&other, cx));
+    expire_the_front_dialog(cx);
+    assert!(cx.update(|window, _| other.is_focused(window)));
+    assert_eq!(extension_field(&view, cx), "draft");
+}
+
+/// The expiry of a dialog waiting behind the front one keeps the front
+/// dialog's typing and keyboard.
+#[gpui::test]
+fn a_non_front_expiry_changes_nothing(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    push_extension_dialog_as(&view, cx, "ui-0", an_input("Name"));
+    push_extension_dialog_timed(
+        &view,
+        cx,
+        "ui-1",
+        Some(1000),
+        UiMethod::Editor {
+            title: "E".into(),
+            prefill: Some("draft".into()),
+        },
+    );
+    cx.simulate_input("Ad");
+    expire_the_front_dialog(cx);
+    let front = view.read_with(cx, |v, _| v.extension.dialogs.front().unwrap().id.clone());
+    assert_eq!(front, "ui-0");
+    cx.simulate_input("a");
+    assert_eq!(extension_field(&view, cx), "Ada");
+}
+
+/// The last dialog expiring hands the keyboard to the composer, but never
+/// while a secret dialog is open.
+#[gpui::test]
+fn the_last_expiry_focuses_the_composer_only_without_a_secret(cx: &mut TestAppContext) {
+    use gpui_kit::Focusable as _;
+    let _count = secret_count();
+    let (view, cx) = tab(cx);
+    push_extension_dialog_timed(&view, cx, "ui-0", Some(1000), an_input("Name"));
+    expire_the_front_dialog(cx);
+    assert!(view.update_in(cx, |v, w, cx| {
+        v.composer.read(cx).focus_handle(cx).is_focused(w)
+    }));
+
+    let answers = open_secret(&view, cx, 1, SECRET_ASK);
+    cx.simulate_input("can");
+    push_extension_dialog_timed(&view, cx, "ui-1", Some(1000), an_input("Name"));
+    expire_the_front_dialog(cx);
+    cx.simulate_input("ary");
+    wait_out_the_enter_guard(&view, cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        answers.try_recv().unwrap(),
+        gentle_core::secret::answered("canary", false)
+    );
+}
