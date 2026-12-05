@@ -145,7 +145,7 @@ Views do not branch by mode: they use tokens. The differences live in `Palette::
 ## Typography
 
 - **UI font**: gpui-component's (`cx.theme().font_family`); with none chosen the app leaves it alone, and a font chosen in Configuration replaces it (see [Fonts](#fonts)). `ui::island` sets it explicitly so a menu opened from a monospaced bar does not inherit that font.
-- **Monospaced**: `ui::mono()` returns the code font: the family chosen in Configuration, else `"Menlo"` on macOS, `"Consolas"` on Windows and `"DejaVu Sans Mono"` elsewhere. It is a function, not a constant: call it where the text is built, never keep its result in a `static` or `const`. It is used for paths, settings values, code, counters, clocks and tokens. `well_box` and `kbd` already apply it.
+- **Monospaced**: `ui::mono()` returns the code font: the family chosen in Configuration, else `"Menlo"` on macOS, `"Consolas"` on Windows and, elsewhere, the first installed of DejaVu Sans Mono, Noto Sans Mono, Adwaita Mono and Liberation Mono (DejaVu Sans Mono if none is; a proportional fallback would break the terminal's grid). It is a function, not a constant: call it where the text is built, never keep its result in a `static` or `const`. It is used for paths, settings values, code, counters, clocks and tokens. `well_box` and `kbd` already apply it.
 - **Scale**: the rem is gpui-component's `font_size` (16 px at 100 %), so `text_xs` = 12 px, `text_sm` = 14 px and `text_base` = 16 px. Every other size is written in rems too: `.text_size(rems(13. / 16.))` is 13 px at 100 %. The px values below are at 100 %.
 
 | Size | Weight | Where |
