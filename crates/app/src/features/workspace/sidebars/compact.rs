@@ -56,10 +56,10 @@ impl Workspace {
             .px(rems(RAIL_INSET / 16.))
             .gap_1();
 
-        for space in self.sidebar_spaces() {
+        for space in self.sidebar_spaces(cx) {
             let index = space.index;
             let color = space.mark.hue();
-            let tabs = self.sidebar_tabs(index);
+            let tabs = self.sidebar_tabs(index, cx);
             let open = self.sidebar_space_open(index);
             // A collapsed workspace names its tabs on hover and carries
             // their state on its tile.

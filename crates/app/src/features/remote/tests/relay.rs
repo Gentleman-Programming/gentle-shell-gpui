@@ -167,7 +167,7 @@ pub(super) fn close(view: Entity<SessionView>, cx: &mut VisualTestContext) {
 }
 
 pub(super) fn id(view: &Entity<SessionView>) -> String {
-    view.entity_id().as_u64().to_string()
+    super::super::relay::session_id(view.entity_id())
 }
 
 fn attach(device: &Connection, view: &Entity<SessionView>, cx: &mut VisualTestContext) -> Value {
@@ -455,6 +455,28 @@ fn a_malformed_or_unknown_message_gets_an_error_and_changes_nothing(cx: &mut Tes
     assert_eq!(commands, 0);
     phone.send(&json!({"type": "list"})).unwrap();
     expect(&phone, "sessions", cx);
+}
+
+#[gpui_kit::test]
+fn a_device_lists_this_machine_s_folders(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("relay-browse");
+    let (_view, cx) = hosting(&scratch, cx);
+    let phone = device(&scratch, "phone", cx);
+    let project = scratch.0.join("project");
+    std::fs::create_dir_all(project.join("app/.git")).unwrap();
+    phone
+        .send(&pi_rpc::remote::relay::browse(
+            "b1",
+            project.to_str().unwrap(),
+        ))
+        .unwrap();
+    let folder = expect(&phone, "folder", cx);
+    assert_eq!(folder["id"], "b1");
+    let (_, entries) = pi_rpc::remote::relay::parse_folder(&folder).unwrap();
+    assert!(
+        entries.iter().any(|e| e.name == "app" && e.dir && e.repo),
+        "{folder}"
+    );
 }
 
 #[gpui_kit::test]

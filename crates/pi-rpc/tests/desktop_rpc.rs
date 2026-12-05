@@ -525,6 +525,28 @@ fn responses_must_match_the_pending_request_id() {
 }
 
 #[test]
+fn answers_to_requests_relayed_for_another_machine_are_not_the_windows() {
+    let mut session = DesktopSession::new();
+    session.issue(DesktopMethod::Capabilities).unwrap();
+    // A device's request answered through the same backend: ignored, and
+    // the window's own request stays pending.
+    let relayed = widget(&response_line(
+        "relay-2-desktop-1",
+        capabilities_data(&["capabilities"], &[]),
+    ));
+    assert!(session.accept(&relayed).unwrap().is_none());
+    assert_eq!(
+        session.pending().map(|(id, _)| id.to_string()).as_deref(),
+        Some("desktop-1")
+    );
+    let real = widget(&response_line(
+        "desktop-1",
+        capabilities_data(&["capabilities"], &[]),
+    ));
+    assert!(session.accept(&real).unwrap().is_some());
+}
+
+#[test]
 fn event_sequences_advance_one_at_a_time_without_gaps_or_repeats() {
     let mut session = DesktopSession::new();
 

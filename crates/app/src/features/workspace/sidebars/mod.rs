@@ -8,6 +8,7 @@ use super::*;
 
 mod accordion;
 mod compact;
+mod machines;
 mod parts;
 
 /// One tab as the sidebar draws it.
@@ -159,7 +160,10 @@ impl Workspace {
         }
     }
 
-    pub(super) fn sidebar_spaces(&self) -> Vec<SpaceEntry> {
+    /// The workspaces as the sidebar lists them. While a machine is
+    /// selected none shows as current: there is one selection, and the
+    /// shortcuts act on it.
+    pub(super) fn sidebar_spaces(&self, cx: &App) -> Vec<SpaceEntry> {
         self.spaces
             .iter()
             .enumerate()
@@ -167,24 +171,40 @@ impl Workspace {
                 index,
                 name: space.name.clone().into(),
                 mark: Mark::of(space),
-                current: index == self.current,
+                current: index == self.current && self.selected_machine.is_none(),
                 activity: self.space_activity(space),
-                tabs: space.tabs.len(),
+                tabs: space
+                    .tabs
+                    .iter()
+                    .filter(|tab| self.tab_machine(&tab.state, cx).is_none())
+                    .count(),
             })
             .collect()
     }
 
+    /// The machine (its key) whose session a tab follows: such a tab lists
+    /// under that machine, not under its workspace.
+    pub(in super::super) fn tab_machine(&self, state: &TabState, cx: &App) -> Option<String> {
+        let TabState::Built { focused, .. } = state else {
+            return None;
+        };
+        let session = self.panes.get(focused)?.session.as_ref()?.read(cx);
+        session.remote_session().map(|at| at.machine.clone())
+    }
+
     /// The tabs of workspace `index`: built ones with their panes' titles and
-    /// state, unbuilt ones from what was saved (idle, no live pane).
-    pub(super) fn sidebar_tabs(&self, index: usize) -> Vec<TabEntry> {
+    /// state, unbuilt ones from what was saved (idle, no live pane). Tabs
+    /// following another machine's session list under that machine.
+    pub(super) fn sidebar_tabs(&self, index: usize, cx: &App) -> Vec<TabEntry> {
         let Some(space) = self.spaces.get(index) else {
             return Vec::new();
         };
-        let current = index == self.current;
+        let current = index == self.current && self.selected_machine.is_none();
         space
             .tabs
             .iter()
             .enumerate()
+            .filter(|(_, tab)| self.tab_machine(&tab.state, cx).is_none())
             .map(|(i, tab)| {
                 let shown = current && i == space.active;
                 match &tab.state {

@@ -1,14 +1,19 @@
 //! An authenticated, full-duplex connection: either end sends a JSON object
 //! whenever it wants while the other's arrive on a channel.
 //!
+//! It runs over one of three byte streams ([`Stream`]): a TCP socket with
+//! TLS on it (a paired host and its device), or, in plain text, a local
+//! socket only its owner can open or the pipes of an `ssh` child, where the
+//! operating system or SSH already said who the peer is and encrypts.
+//!
 //! Two threads per connection, like the Pi child's readers in `lib.rs`. The
-//! reader blocks on the socket and decrypts; [`Connection::send`] encrypts on
+//! reader blocks on the stream and decrypts; [`Connection::send`] encrypts on
 //! the caller's thread; a writer thread puts the encrypted bytes on the wire.
 //! The TLS state is shared under a mutex held only to encrypt or decrypt,
 //! never across a socket read or write, so a send never waits for the peer to
 //! say something and a slow peer never blocks the reader. Encrypted records
 //! are queued while that lock is held, so they leave in the order they were
-//! made.
+//! made. A plain stream takes the same path without the encryption.
 //!
 //! Every bound is the [`Limits`] the connection started with:
 //!
@@ -17,7 +22,8 @@
 //!   `silence_limit` or a write has made no progress for that long. The
 //!   writer sends the keepalives: it waits for bytes to write until the next
 //!   one is due. The reader watches the silence: its socket reads time out at
-//!   the silence deadline.
+//!   the silence deadline. Pipes have no timeouts: over them `ssh` watches
+//!   the link (`ServerAliveInterval`) and its exit closes the pipes.
 //! - Back-pressure: at most [`INCOMING_MESSAGES`] received messages wait for
 //!   the caller; past that the reader stops reading until the caller takes
 //!   one, and TCP holds the peer back. Keepalives keep going out meanwhile,
@@ -41,8 +47,9 @@
 use super::Limits;
 use anyhow::{Result, anyhow, bail};
 use serde_json::Value;
-use std::io::{ErrorKind, Read as _, Write as _};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, Weak};
@@ -51,6 +58,133 @@ use std::time::{Duration, Instant};
 /// How many received messages wait for the caller at most. Past it the
 /// connection stops reading, and TCP holds the peer back.
 pub(super) const INCOMING_MESSAGES: usize = 64;
+
+/// The byte stream a connection runs over.
+pub enum Stream {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixStream),
+    /// A child's stdin and stdout (`ssh`); killing it closes them.
+    Child(Child),
+}
+
+/// The stream's read side, as the reader thread holds it.
+trait Source: Read + Send {
+    /// Make a read wait at most `wait`; pipes can't, and wait for the peer.
+    fn wait_at_most(&mut self, wait: Duration) -> std::io::Result<()>;
+}
+
+/// The stream's write side, as the writer thread holds it.
+trait Sink: Write + Send {
+    /// Tell the peer nothing more comes. A pipe is closed by dropping it.
+    fn shutdown_write(&mut self);
+}
+
+impl Source for TcpStream {
+    fn wait_at_most(&mut self, wait: Duration) -> std::io::Result<()> {
+        self.set_read_timeout(Some(wait))
+    }
+}
+
+impl Sink for TcpStream {
+    fn shutdown_write(&mut self) {
+        let _ = self.shutdown(Shutdown::Write);
+    }
+}
+
+#[cfg(unix)]
+impl Source for std::os::unix::net::UnixStream {
+    fn wait_at_most(&mut self, wait: Duration) -> std::io::Result<()> {
+        self.set_read_timeout(Some(wait))
+    }
+}
+
+#[cfg(unix)]
+impl Sink for std::os::unix::net::UnixStream {
+    fn shutdown_write(&mut self) {
+        let _ = self.shutdown(Shutdown::Write);
+    }
+}
+
+impl Source for std::process::ChildStdout {
+    fn wait_at_most(&mut self, _: Duration) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Sink for std::process::ChildStdin {
+    fn shutdown_write(&mut self) {}
+}
+
+/// What closes the stream from any thread.
+enum Closer {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixStream),
+    Child(Mutex<Child>),
+}
+
+impl Closer {
+    fn close(&self) {
+        match self {
+            Self::Tcp(socket) => {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+            #[cfg(unix)]
+            Self::Unix(socket) => {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+            Self::Child(child) => {
+                let mut child = child.lock().unwrap();
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+/// A stream's read side, write side and what closes it.
+type Split = (Box<dyn Source>, Box<dyn Sink>, Closer);
+
+impl Stream {
+    /// Its read side, its write side and what closes it. A socket's write
+    /// side stops waiting on a peer that makes no progress after
+    /// `write_limit`.
+    fn split(self, write_limit: Duration) -> Result<Split> {
+        Ok(match self {
+            Self::Tcp(socket) => {
+                socket.set_write_timeout(Some(write_limit))?;
+                (
+                    Box::new(socket.try_clone()?),
+                    Box::new(socket.try_clone()?),
+                    Closer::Tcp(socket),
+                )
+            }
+            #[cfg(unix)]
+            Self::Unix(socket) => {
+                socket.set_write_timeout(Some(write_limit))?;
+                (
+                    Box::new(socket.try_clone()?),
+                    Box::new(socket.try_clone()?),
+                    Closer::Unix(socket),
+                )
+            }
+            Self::Child(mut child) => {
+                let pipes = child.stdout.take().zip(child.stdin.take());
+                let Some((stdout, stdin)) = pipes else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    bail!("the child's stdin and stdout are not piped");
+                };
+                (
+                    Box::new(stdout),
+                    Box::new(stdin),
+                    Closer::Child(Mutex::new(child)),
+                )
+            }
+        })
+    }
+}
 
 /// An authenticated connection to a host or from a device. Dropping it
 /// closes it at once: bytes the kernel already has still go out, messages
@@ -62,12 +196,14 @@ pub struct Connection {
 
 /// What the connection, its two threads and its host share.
 pub(super) struct Wire {
-    tls: Mutex<rustls::Connection>,
-    socket: TcpStream,
+    /// The TLS state, or `None` on a plain stream. Held while a message is
+    /// queued either way, so messages leave in the order they were sent.
+    tls: Mutex<Option<rustls::Connection>>,
+    closer: Closer,
     /// To the writer, which waits on it with a timeout to send keepalives.
     outgoing: mpsc::Sender<Vec<u8>>,
     incoming: async_channel::Receiver<Value>,
-    /// Encrypted bytes queued for the writer and not written yet.
+    /// Bytes queued for the writer and not written yet.
     queued: AtomicUsize,
     max_queued: usize,
     closed: AtomicBool,
@@ -88,20 +224,31 @@ impl Wire {
         if self.finishing.load(Ordering::SeqCst) {
             bail!("the connection is closing");
         }
-        tls.writer().write_all(plain)?;
-        self.queue(&mut tls)
+        match tls.as_mut() {
+            Some(tls) => {
+                tls.writer().write_all(plain)?;
+                self.queue(tls)
+            }
+            None => self.queue_bytes(plain.to_vec()),
+        }
     }
 
-    /// Queue `close_notify` behind everything queued, then an empty write
-    /// that tells the writer to shut the write side. Incoming messages are
-    /// no longer delivered.
+    /// Queue `close_notify` (on TLS) behind everything queued, then an
+    /// empty write that tells the writer to shut the write side. Incoming
+    /// messages are no longer delivered.
     fn finish(&self) {
         let mut tls = self.tls.lock().unwrap();
         if self.closed.load(Ordering::SeqCst) || self.finishing.swap(true, Ordering::SeqCst) {
             return;
         }
-        tls.send_close_notify();
-        if self.queue(&mut tls).is_ok() {
+        let queued = match tls.as_mut() {
+            Some(tls) => {
+                tls.send_close_notify();
+                self.queue(tls)
+            }
+            None => Ok(()),
+        };
+        if queued.is_ok() {
             let _ = self.outgoing.send(Vec::new());
         }
         drop(tls);
@@ -115,6 +262,12 @@ impl Wire {
         while tls.wants_write() {
             tls.write_tls(&mut bytes)?;
         }
+        self.queue_bytes(bytes)
+    }
+
+    /// Queue `bytes` for the writer, closing the connection instead when the
+    /// queue would pass its bound.
+    fn queue_bytes(&self, bytes: Vec<u8>) -> Result<()> {
         if bytes.is_empty() {
             return Ok(());
         }
@@ -128,7 +281,7 @@ impl Wire {
             .map_err(|_| anyhow!("the connection is closed"))
     }
 
-    /// Close the connection now: the incoming channel and the socket, and
+    /// Close the connection now: the incoming channel and the stream, and
     /// wake the writer with an empty write, which it drops. Messages already
     /// in the incoming channel can still be taken; lines the reader had not
     /// delivered yet are dropped.
@@ -136,7 +289,7 @@ impl Wire {
         self.closed.store(true, Ordering::SeqCst);
         let _ = self.outgoing.send(Vec::new());
         self.incoming.close();
-        let _ = self.socket.shutdown(Shutdown::Both);
+        self.closer.close();
         // Their waits end.
         self.drained.lock().unwrap().clear();
     }
@@ -151,24 +304,28 @@ impl Wire {
 }
 
 impl Connection {
-    /// Start the reader and writer threads. `received` is plaintext already
-    /// read during authentication and not yet consumed.
+    /// Start the reader and writer threads. `tls` is the finished TLS
+    /// session on `stream`, or `None` for a plain stream. `received` is
+    /// plaintext already read during authentication and not yet consumed.
     pub(super) fn start(
-        mut tls: rustls::Connection,
-        socket: TcpStream,
+        tls: Option<rustls::Connection>,
+        stream: Stream,
         received: Vec<u8>,
         peer_key: String,
         limits: Limits,
     ) -> Result<Self> {
-        socket.set_write_timeout(Some(limits.silence_limit))?;
-        // Encrypted bytes go to our own queue right away, so rustls holds at
-        // most one message; the queue has the bound.
-        tls.set_buffer_limit(None);
+        let (source, sink, closer) = stream.split(limits.silence_limit)?;
+        let mut tls = tls;
+        if let Some(tls) = tls.as_mut() {
+            // Encrypted bytes go to our own queue right away, so rustls holds
+            // at most one message; the queue has the bound.
+            tls.set_buffer_limit(None);
+        }
         let (outgoing, to_write) = mpsc::channel::<Vec<u8>>();
         let (deliver, incoming) = async_channel::bounded(INCOMING_MESSAGES);
         let wire = Arc::new(Wire {
             tls: Mutex::new(tls),
-            socket: socket.try_clone()?,
+            closer,
             outgoing,
             incoming,
             queued: AtomicUsize::new(0),
@@ -178,32 +335,39 @@ impl Connection {
             drained: Mutex::default(),
         });
 
-        let writer = socket.try_clone()?;
         {
             let wire = wire.clone();
             std::thread::Builder::new()
                 .name("remote-write".into())
-                .spawn(move || write_bytes(writer, &wire, &to_write, limits.ping_interval))?;
+                .spawn(move || write_bytes(sink, &wire, &to_write, limits.ping_interval))?;
         }
         let reading = {
             let wire = wire.clone();
             std::thread::Builder::new()
                 .name("remote-read".into())
-                .spawn(move || read_lines(socket, &wire, received, &deliver, limits))
+                .spawn(move || read_lines(source, &wire, received, &deliver, limits))
         };
         if let Err(error) = reading {
-            // The writer is running: closing wakes it and shuts the socket.
+            // The writer is running: closing wakes it and closes the stream.
             wire.close();
             return Err(error.into());
         }
         Ok(Self { peer_key, wire })
     }
 
-    /// The peer's public key, in [`super::Identity::public_key`]'s text form.
+    /// A plain connection over `stream`, whose peer someone else already
+    /// authenticated (the socket's owner-only permissions, SSH), called
+    /// `peer` here. It starts right away: the caller makes the `hello`
+    /// exchange over it.
+    pub fn plain(stream: Stream, peer: String) -> Result<Self> {
+        Self::start(None, stream, Vec::new(), peer, super::LIMITS)
+    }
+
+    /// The peer's public key, in [`super::Identity::public_key`]'s text form;
+    /// what a plain connection's peer was called.
     pub fn peer_key(&self) -> &str {
         &self.peer_key
     }
-
     /// Every JSON object the peer sends, in order. The channel closes when the
     /// connection ends.
     pub fn incoming(&self) -> async_channel::Receiver<Value> {
@@ -227,8 +391,8 @@ impl Connection {
         self.wire.finish();
     }
 
-    /// Encrypted bytes sent and not yet handed to the kernel: how far the
-    /// peer is behind.
+    /// Bytes sent and not yet handed to the kernel: how far the peer is
+    /// behind.
     pub fn unsent(&self) -> usize {
         self.wire.queued.load(Ordering::SeqCst)
     }
@@ -263,7 +427,7 @@ impl Drop for Connection {
 /// every `ping_interval`, until a write fails or makes no progress for the
 /// socket's write timeout, or the connection is closed.
 fn write_bytes(
-    mut writer: TcpStream,
+    mut writer: Box<dyn Sink>,
     wire: &Wire,
     to_write: &mpsc::Receiver<Vec<u8>>,
     ping_interval: Duration,
@@ -290,10 +454,10 @@ fn write_bytes(
         if bytes.is_empty() && wire.finishing.load(Ordering::SeqCst) {
             // Everything before it, `close_notify` last, is out: the reader
             // closes the rest.
-            let _ = writer.shutdown(Shutdown::Write);
+            writer.shutdown_write();
             return;
         }
-        let written = writer.write_all(&bytes);
+        let written = writer.write_all(&bytes).and_then(|()| writer.flush());
         wire.queued.fetch_sub(bytes.len(), Ordering::SeqCst);
         wire.wake();
         if written.is_err() {
@@ -307,7 +471,7 @@ fn write_bytes(
 /// until the peer closes or goes silent, the socket fails, the peer breaks
 /// the protocol, or the connection is closed.
 fn read_lines(
-    mut socket: TcpStream,
+    mut source: Box<dyn Source>,
     wire: &Wire,
     mut pending: Vec<u8>,
     deliver: &async_channel::Sender<Value>,
@@ -318,7 +482,10 @@ fn read_lines(
     let mut scanned = 0;
     let mut heard = Instant::now();
     // Plaintext rustls decrypted during authentication that nobody read.
-    let mut open = drain_plaintext(&mut wire.tls.lock().unwrap(), &mut pending);
+    let mut open = match wire.tls.lock().unwrap().as_mut() {
+        Some(tls) => drain_plaintext(tls, &mut pending),
+        None => true,
+    };
     loop {
         // Lines already in go out before stopping, and before the next read.
         let delivering = Instant::now();
@@ -338,10 +505,10 @@ fn read_lines(
             break;
         }
         let wait = (heard + limits.silence_limit).saturating_duration_since(Instant::now());
-        if wait.is_zero() || socket.set_read_timeout(Some(wait)).is_err() {
+        if wait.is_zero() || source.wait_at_most(wait).is_err() {
             break;
         }
-        let read = match socket.read(&mut chunk) {
+        let read = match source.read(&mut chunk) {
             Ok(0) => break,
             Ok(read) => read,
             Err(e)
@@ -359,14 +526,18 @@ fn read_lines(
             heard = Instant::now();
         }
         let mut tls = wire.tls.lock().unwrap();
+        let Some(tls) = tls.as_mut() else {
+            pending.extend_from_slice(&chunk[..read]);
+            continue;
+        };
         let mut data = &chunk[..read];
         while open && !data.is_empty() {
             open = tls.read_tls(&mut data).is_ok()
                 && tls.process_new_packets().is_ok()
-                && drain_plaintext(&mut tls, &mut pending);
+                && drain_plaintext(tls, &mut pending);
         }
         // Whatever TLS answers on its own (a key update, an alert).
-        open &= wire.queue(&mut tls).is_ok();
+        open &= wire.queue(tls).is_ok();
     }
     wire.close();
 }

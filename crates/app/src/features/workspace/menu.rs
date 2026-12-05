@@ -338,7 +338,10 @@ impl Workspace {
 
     /// Primary workspace menu stays available in either placement. It lists
     /// the workspaces used most recently (the shown one always), in the
-    /// window's order; Search workspaces… reaches the rest.
+    /// window's order; Search workspaces… reaches the rest. Then the machines
+    /// this computer reaches, each with its sessions and, when connected, a
+    /// new one: what the sidebar's Machines holds, for horizontal tabs. One
+    /// item is checked: the selection the shortcuts act on.
     pub(super) fn open_workspace_selector(
         &mut self,
         position: Point<Pixels>,
@@ -358,18 +361,57 @@ impl Workspace {
         .into_iter()
         .map(|index| (index, self.spaces[index].name.clone()))
         .collect();
+        let selected = self.selected_machine.clone();
+        let shown = self.focused_pane().and_then(|pane| {
+            let at = self
+                .panes
+                .get(&pane)?
+                .session
+                .as_ref()?
+                .read(cx)
+                .remote_session()?;
+            Some((at.machine.clone(), at.session.clone()))
+        });
+        let machines: Vec<_> = crate::features::remote::get(cx)
+            .map(|state| {
+                state
+                    .machines()
+                    .iter()
+                    .map(|m| {
+                        let sessions: Vec<_> = m
+                            .sessions
+                            .iter()
+                            .map(|(id, title)| crate::features::remote::SessionRef {
+                                machine: m.saved.fingerprint.clone(),
+                                machine_name: m.saved.name.clone(),
+                                session: id.clone(),
+                                title: title.clone(),
+                            })
+                            .collect();
+                        (
+                            m.saved.fingerprint.clone(),
+                            m.saved.name.clone(),
+                            m.state == crate::features::remote::MachineState::Connected,
+                            sessions,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         self.open_owned_menu(
             "workspace-selector",
             position,
             move |mut menu, _, _| {
                 for (index, name) in names {
                     let weak = workspace.clone();
-                    menu = menu.item(PopupMenuItem::new(name).checked(index == current).on_click(
-                        move |_, window, cx| {
-                            let _ =
-                                weak.update(cx, |ws, cx| ws.switch_workspace(index, window, cx));
-                        },
-                    ));
+                    menu = menu.item(
+                        PopupMenuItem::new(name)
+                            .checked(index == current && selected.is_none())
+                            .on_click(move |_, window, cx| {
+                                let _ = weak
+                                    .update(cx, |ws, cx| ws.switch_workspace(index, window, cx));
+                            }),
+                    );
                 }
                 let weak = workspace.clone();
                 menu = menu.item(
@@ -380,6 +422,60 @@ impl Workspace {
                         },
                     ),
                 );
+                if !machines.is_empty() {
+                    menu = menu.separator().label("Machines");
+                }
+                for (fingerprint, name, connected, sessions) in machines {
+                    let weak = workspace.clone();
+                    let machine = fingerprint.clone();
+                    let on_machine = selected.as_deref() == Some(fingerprint.as_str())
+                        && shown.as_ref().is_none_or(|(m, _)| *m != fingerprint);
+                    menu = menu.item(
+                        PopupMenuItem::new(name.clone())
+                            .icon(Icon::new(IconName::Server))
+                            .checked(on_machine)
+                            .on_click(move |_, _, cx| {
+                                let _ = weak.update(cx, |ws, cx| {
+                                    ws.selected_machine = Some(machine.clone());
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                    for at in sessions {
+                        let weak = workspace.clone();
+                        let checked = shown.as_ref().is_some_and(|(m, s)| {
+                            *m == at.machine
+                                && *s == at.session
+                                && selected.as_deref() == Some(m.as_str())
+                        });
+                        menu = menu.item(
+                            PopupMenuItem::new(at.title.clone())
+                                .icon(Icon::new(IconName::MessageSquare))
+                                .checked(checked)
+                                .on_click(move |_, window, cx| {
+                                    let _ = weak.update(cx, |ws, cx| {
+                                        ws.on_open_remote_session(
+                                            &crate::features::remote::OpenSession(at.clone()),
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                }),
+                        );
+                    }
+                    if connected {
+                        let weak = workspace.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(format!("New session on {name}…"))
+                                .icon(Icon::new(IconName::Plus))
+                                .on_click(move |_, window, cx| {
+                                    let _ = weak.update(cx, |ws, cx| {
+                                        ws.open_remote_explorer(fingerprint.clone(), window, cx)
+                                    });
+                                }),
+                        );
+                    }
+                }
                 Self::tab_placement_menu(menu.separator(), layout, compact, workspace)
             },
             window,

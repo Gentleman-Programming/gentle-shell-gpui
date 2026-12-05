@@ -22,6 +22,7 @@ flowchart TD
     Features --> Platform["Platform: Git, terminal, files, browser and updates"]
     Features --> Shared["Shared UI, themes and assets"]
     Rpc --> Backend["Gentle Shell"]
+    Server["server: headless sessions"] --> Rpc
     Platform --> OS["Operating system"]
 ```
 
@@ -29,7 +30,8 @@ flowchart TD
 | --- | --- |
 | `crates/app` | Binary, composition, feature state, GPUI views, and the effects (files, processes, sound) of the logic that lives in `core`. |
 | `crates/core` (`gentle-core`) | Pure logic with no GPUI or IO: transcript and subagent activity models, tool summaries, permission mode, jobs and ODD phase, `/` command routing, `notifications.json` policy, usage and statistics models, the profile and model routing model, `list_nav` (keyboard selection in lists and popovers) and `vim_keys` (the opt-in vim-style navigation setting). |
-| `crates/pi-rpc` | Backend resolution and launch, JSONL transport, authentication and protocol types. |
+| `crates/pi-rpc` | Backend resolution and launch, JSONL transport, authentication and protocol types, and the remote relay's transport and messages (TLS between paired machines, plain over a local socket or SSH). |
+| `crates/server` (`gentle-shell-server`) | The headless server: agent sessions that keep running with no window or client, served over the relay on an owner-only local socket and reached from other machines with `ssh HOST gentle-shell-server stdio`. Its own binary because the app links GPUI, which a machine without a desktop can't run. Depends on `pi-rpc` only. |
 | `packaging` | Packaging and distribution integration per operating system. |
 
 `crates/pi-rpc` is a stable boundary: it knows nothing about GPUI, windows, tabs or visual components. `crates/app` depends on it, never the other way around.
@@ -91,7 +93,8 @@ crates/
 │       └── shared/              # pieces used by several features, with no logic of their own:
 │                                # ui, overlay (live indicators' layer), floating, themes, backdrop (theme scenes), assets, banner, surge, pane, gentle_state, qr
 ├── core/                        # shared pure logic (gentle-core)
-└── pi-rpc/
+├── pi-rpc/
+└── server/                      # gentle-shell-server: host (sessions, clients, relay), bridge (stdio), service (start, stop, systemd)
 ```
 
 Paths follow the folder: `crate::features::session`, `crate::shared::ui`, `crate::platform::instance`. Each feature is a `features/<name>/` folder: `mod.rs` keeps its public types and API, and child modules add `impl` blocks and mark what they share as `pub(super)`. A new feature goes in `features/` as a folder even if it starts as a single file; something moves to `shared/` only when more than one feature uses it and it has no product logic.

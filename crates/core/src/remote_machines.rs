@@ -1,7 +1,8 @@
 //! The machines this computer reaches (Configuration → Remote access →
 //! Machines): `machines.json`, next to this computer's identity key, a JSON
 //! array of [`Machine`]. Each one was added from a host's pairing link and
-//! keeps the host key's fingerprint it was paired with.
+//! keeps the host key's fingerprint it was paired with, or from an SSH
+//! address of a machine running `gentle-shell-server` ([`SshAddress`]).
 
 use serde::{Deserialize, Serialize};
 
@@ -13,8 +14,241 @@ pub struct Machine {
     /// The address or host name it is dialed at.
     pub host: String,
     pub port: u16,
-    /// The fingerprint of the host key pinned when pairing.
+    /// The fingerprint of the host key pinned when pairing. For a machine
+    /// reached over SSH, its address (`ssh://…`, [`SshAddress::to_url`]):
+    /// SSH pins the host key itself, in `known_hosts`. Either way, what
+    /// tells machines apart.
     pub fingerprint: String,
+}
+
+impl Machine {
+    /// A machine reached over SSH at `address`, named after its host.
+    pub fn over_ssh(address: &SshAddress) -> Self {
+        Self {
+            name: address.host().to_string(),
+            host: address.destination.clone(),
+            port: address.port.unwrap_or(22),
+            fingerprint: address.to_url(),
+        }
+    }
+
+    /// A machine reached over the tailnet at `address`, named after its
+    /// host: a MagicDNS name's first label, an address whole.
+    pub fn over_tailnet(address: &TailnetAddress) -> Self {
+        let host = &address.host;
+        let name = match host.parse::<std::net::IpAddr>() {
+            Ok(_) => host.as_str(),
+            Err(_) => host.split('.').next().unwrap_or(host),
+        };
+        Self {
+            name: name.to_string(),
+            host: host.clone(),
+            port: address.port,
+            fingerprint: address.to_url(),
+        }
+    }
+
+    /// Its SSH address, when it is reached over SSH.
+    pub fn ssh(&self) -> Option<SshAddress> {
+        self.fingerprint
+            .starts_with(SSH_SCHEME)
+            .then(|| SshAddress::parse(&self.fingerprint).ok())
+            .flatten()
+    }
+
+    /// Its tailnet address, when it is reached over Tailscale.
+    pub fn tailnet(&self) -> Option<TailnetAddress> {
+        self.fingerprint
+            .starts_with(TAILNET_SCHEME)
+            .then(|| TailnetAddress::parse(&self.fingerprint).ok())
+            .flatten()
+    }
+
+    /// Whether it is a headless server (`gentle-shell-server`), reached
+    /// over SSH or the tailnet, where sessions can be started from here.
+    pub fn is_server(&self) -> bool {
+        self.ssh().is_some() || self.tailnet().is_some()
+    }
+}
+
+/// What the person types to add a server: an SSH or a tailnet address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerAddress {
+    Ssh(SshAddress),
+    Tailnet(TailnetAddress),
+}
+
+impl ServerAddress {
+    /// `tailscale://…` (or `ts://…`) is a tailnet address; anything else is
+    /// read as an SSH one.
+    pub fn parse(text: &str) -> Result<Self, &'static str> {
+        let text = text.trim();
+        if TAILNET_SCHEMES
+            .iter()
+            .any(|scheme| text.starts_with(scheme))
+        {
+            TailnetAddress::parse(text).map(Self::Tailnet)
+        } else {
+            SshAddress::parse(text).map(Self::Ssh)
+        }
+    }
+
+    /// The machine it adds.
+    pub fn machine(&self) -> Machine {
+        match self {
+            Self::Ssh(address) => Machine::over_ssh(address),
+            Self::Tailnet(address) => Machine::over_tailnet(address),
+        }
+    }
+}
+
+const TAILNET_SCHEME: &str = "tailscale://";
+const TAILNET_SCHEMES: [&str; 2] = [TAILNET_SCHEME, "ts://"];
+
+/// The port `gentle-shell-server --tailnet` listens on by default
+/// (`pi_rpc::remote::tailnet::DEFAULT_PORT`, which this crate can't see).
+pub const TAILNET_PORT: u16 = 47471;
+
+/// Where to reach a `gentle-shell-server` on the tailnet: a MagicDNS name
+/// or a tailnet address, and the port of its `--tailnet` listener.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TailnetAddress {
+    pub host: String,
+    pub port: u16,
+}
+
+impl TailnetAddress {
+    /// `tailscale://host[:port]` or `ts://host[:port]`; an IPv6 host goes in
+    /// brackets. Why not otherwise.
+    pub fn parse(text: &str) -> Result<Self, &'static str> {
+        const BAD: &str = "Enter a tailnet address like tailscale://build-box or \
+                           tailscale://build-box.tail1234.ts.net:47471.";
+        let text = text.trim();
+        let rest = TAILNET_SCHEMES
+            .iter()
+            .find_map(|scheme| text.strip_prefix(scheme))
+            .ok_or(BAD)?;
+        let rest = rest.strip_suffix('/').unwrap_or(rest);
+        let (host, port) = match rest.strip_prefix('[') {
+            Some(bracketed) => {
+                let (host, after) = bracketed.split_once(']').ok_or(BAD)?;
+                match after {
+                    "" => (host, None),
+                    _ => (host, Some(after.strip_prefix(':').ok_or(BAD)?)),
+                }
+            }
+            None => match rest.rsplit_once(':') {
+                Some((host, port)) if !host.contains(':') => (host, Some(port)),
+                _ => (rest, None),
+            },
+        };
+        let port = match port {
+            None => TAILNET_PORT,
+            Some(port) => port.parse::<u16>().ok().filter(|p| *p > 0).ok_or(BAD)?,
+        };
+        let plain = !host.is_empty()
+            && !host.starts_with(['-', '.'])
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-.:".contains(c));
+        if !plain {
+            return Err(BAD);
+        }
+        Ok(Self {
+            host: host.to_ascii_lowercase(),
+            port,
+        })
+    }
+
+    /// `tailscale://host:port`.
+    pub fn to_url(&self) -> String {
+        if self.host.contains(':') {
+            format!("{TAILNET_SCHEME}[{}]:{}", self.host, self.port)
+        } else {
+            format!("{TAILNET_SCHEME}{}:{}", self.host, self.port)
+        }
+    }
+}
+
+const SSH_SCHEME: &str = "ssh://";
+
+/// Where to reach a `gentle-shell-server` over SSH: what `ssh` is given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshAddress {
+    /// `[user@]host`, or a `Host` of the person's ssh config.
+    pub destination: String,
+    /// `None`: ssh's own choice (its config, else 22).
+    pub port: Option<u16>,
+}
+
+impl SshAddress {
+    /// `ssh://[user@]host[:port]` or `[user@]host[:port]`, as typed; an
+    /// IPv6 host goes in brackets when a port follows. Why not otherwise.
+    pub fn parse(text: &str) -> Result<Self, &'static str> {
+        const BAD: &str = "Enter an SSH address like ssh://user@host or user@host:2222.";
+        let text = text.trim();
+        let rest = text.strip_prefix(SSH_SCHEME).unwrap_or(text);
+        let rest = rest.strip_suffix('/').unwrap_or(rest);
+        let (user, host_port) = match rest.rsplit_once('@') {
+            Some((user, host_port)) => (Some(user), host_port),
+            None => (None, rest),
+        };
+        let (host, port) = if let Some(bracketed) = host_port.strip_prefix('[') {
+            let (host, after) = bracketed.split_once(']').ok_or(BAD)?;
+            let port = match after {
+                "" => None,
+                _ => Some(after.strip_prefix(':').ok_or(BAD)?),
+            };
+            (host, port)
+        } else {
+            match host_port.rsplit_once(':') {
+                // A bare IPv6 address has several colons and no port.
+                Some((host, port)) if !host.contains(':') => (host, Some(port)),
+                _ => (host_port, None),
+            }
+        };
+        let port = match port {
+            None => None,
+            Some(port) => Some(port.parse::<u16>().ok().filter(|p| *p > 0).ok_or(BAD)?),
+        };
+        let plain = |part: &str| {
+            !part.is_empty()
+                && !part.starts_with('-')
+                && !part
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || "/@[]'\"\\`$;&|<>".contains(c))
+        };
+        if !plain(host) || user.is_some_and(|user| !plain(user)) {
+            return Err(BAD);
+        }
+        let destination = match user {
+            Some(user) => format!("{user}@{host}"),
+            None => host.to_string(),
+        };
+        Ok(Self { destination, port })
+    }
+
+    /// The host, without the user.
+    pub fn host(&self) -> &str {
+        self.destination
+            .rsplit_once('@')
+            .map_or(self.destination.as_str(), |(_, host)| host)
+    }
+
+    /// `ssh://[user@]host[:port]`.
+    pub fn to_url(&self) -> String {
+        let host = self.host();
+        let user = &self.destination[..self.destination.len() - host.len()];
+        let host = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.to_string()
+        };
+        match self.port {
+            Some(port) => format!("{SSH_SCHEME}{user}{host}:{port}"),
+            None => format!("{SSH_SCHEME}{user}{host}"),
+        }
+    }
 }
 
 /// The machines in `machines.json`'s text, or why it isn't a machine list.
@@ -100,5 +334,105 @@ mod tests {
     fn a_name_is_trimmed_and_never_empty() {
         assert_eq!(parse_name("  studio "), Ok("studio".into()));
         assert_eq!(parse_name(" \t"), Err("Enter a name."));
+    }
+
+    #[test]
+    fn ssh_addresses_parse_with_or_without_scheme_user_and_port() {
+        let address = |destination: &str, port| SshAddress {
+            destination: destination.into(),
+            port,
+        };
+        for (text, expected) in [
+            (
+                "ssh://me@build.example.com",
+                address("me@build.example.com", None),
+            ),
+            (" me@build:2222 ", address("me@build", Some(2222))),
+            ("ssh://devbox/", address("devbox", None)),
+            ("[fd00::2]:22", address("fd00::2", Some(22))),
+            ("me@fd00::2", address("me@fd00::2", None)),
+        ] {
+            assert_eq!(SshAddress::parse(text), Ok(expected), "{text}");
+        }
+        for text in [
+            "",
+            "ssh://",
+            "-oProxyCommand=x",
+            "me@-host",
+            "me@host:0",
+            "me@host:99999",
+            "me@host:22x",
+            "me @host",
+            "host;rm",
+            "a@b@c",
+            "[fd00::2",
+        ] {
+            assert!(SshAddress::parse(text).is_err(), "{text:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn an_ssh_machine_is_told_apart_by_its_address_and_round_trips() {
+        let address = SshAddress::parse("me@[fd00::2]:2200").unwrap();
+        assert_eq!(address.to_url(), "ssh://me@[fd00::2]:2200");
+        let over_ssh = Machine::over_ssh(&address);
+        assert_eq!((over_ssh.name.as_str(), over_ssh.port), ("fd00::2", 2200));
+        assert_eq!(over_ssh.ssh(), Some(address));
+        let list = vec![over_ssh];
+        assert_eq!(parse(&to_text(&list)), Ok(list));
+        assert_eq!(machine("studio", "studio.local", "SHA256:a").ssh(), None);
+    }
+
+    #[test]
+    fn tailnet_addresses_parse_with_the_default_port_and_round_trip() {
+        let address = |host: &str, port| TailnetAddress {
+            host: host.into(),
+            port,
+        };
+        for (text, expected) in [
+            ("tailscale://build-box", address("build-box", TAILNET_PORT)),
+            (
+                " ts://Build.tail1234.ts.net:7297/ ",
+                address("build.tail1234.ts.net", 7297),
+            ),
+            (
+                "tailscale://100.64.0.7",
+                address("100.64.0.7", TAILNET_PORT),
+            ),
+            (
+                "tailscale://[fd7a:115c:a1e0::7]:9",
+                address("fd7a:115c:a1e0::7", 9),
+            ),
+        ] {
+            let parsed = TailnetAddress::parse(text).unwrap();
+            assert_eq!(parsed, expected, "{text}");
+            assert_eq!(TailnetAddress::parse(&parsed.to_url()), Ok(parsed));
+        }
+        for text in [
+            "build-box",
+            "tailscale://",
+            "tailscale://-x",
+            "tailscale://me@box",
+            "tailscale://box:0",
+            "tailscale://box;ls",
+        ] {
+            assert!(
+                TailnetAddress::parse(text).is_err(),
+                "{text:?} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn a_server_address_is_tailnet_by_its_scheme_and_ssh_otherwise() {
+        let tailnet = ServerAddress::parse("tailscale://build.tail1234.ts.net").unwrap();
+        let named = tailnet.machine();
+        assert_eq!(named.name, "build");
+        assert!(named.tailnet().is_some() && named.ssh().is_none() && named.is_server());
+        let ssh = ServerAddress::parse("me@build").unwrap().machine();
+        assert!(ssh.ssh().is_some() && ssh.tailnet().is_none() && ssh.is_server());
+        let ip = ServerAddress::parse("ts://100.64.0.7").unwrap().machine();
+        assert_eq!(ip.name, "100.64.0.7");
+        assert!(!machine("studio", "studio.local", "SHA256:a").is_server());
     }
 }

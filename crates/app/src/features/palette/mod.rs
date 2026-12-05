@@ -127,6 +127,13 @@ pub enum PaletteAction {
     },
     /// Show the workspace at a recent folder, creating it when there is none.
     OpenFolder(PathBuf),
+    /// Select the machine whose key it is, as its row in the sidebar's
+    /// Machines does: ⌘O browses its folders.
+    SelectMachine(String),
+    /// Show the tab following another machine's session, or open one.
+    OpenRemoteSession(crate::features::remote::SessionRef),
+    /// Pick a folder on the machine whose key it is to start a session in.
+    NewRemoteSession(String),
     OpenFile(PathBuf),
     /// Asks for confirmation before running `git switch`.
     SwitchBranch(String),

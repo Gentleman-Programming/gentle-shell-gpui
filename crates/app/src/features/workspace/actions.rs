@@ -73,6 +73,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A session already followed by a tab shows that tab: a second one
+        // would be refused by its machine.
+        if let Some(pane) = self.remote_session_pane(&action.0.machine, &action.0.session, cx) {
+            self.close_overlay(window, cx);
+            self.reveal_pane(pane, window, cx);
+            return;
+        }
         if self.ask_for_workspace(window, cx) {
             return;
         }

@@ -589,6 +589,9 @@ pub struct Workspace {
     pane_mode_focus: FocusHandle,
     /// The leader guide, pending until a choice, from whatever focus opened it.
     leader: Option<(Option<FocusHandle>, LeaderSelection)>,
+    /// The machine selected in the sidebar's Machines (its key): ⌘O browses
+    /// its folders instead of this computer's.
+    selected_machine: Option<String>,
     /// Panes and tabs closed, most recent last, to reopen.
     closed: Vec<closed::Closed>,
     /// Folders last opened or closed as workspaces (canonical), most recent
@@ -754,6 +757,7 @@ impl Workspace {
             pane_mode: false,
             pane_mode_focus: cx.focus_handle(),
             leader: None,
+            selected_machine: None,
             closed: Vec::new(),
             recent_folders: saved.recent_folders,
             music,

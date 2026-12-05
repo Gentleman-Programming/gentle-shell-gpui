@@ -442,3 +442,12 @@ fn a_save_error_clears_after_a_later_save(cx: &mut TestAppContext) {
         false
     );
 }
+
+/// A `tailscale://host` without a port dials where `--tailnet` listens.
+#[test]
+fn a_tailnet_address_defaults_to_the_servers_tailnet_port() {
+    assert_eq!(
+        gentle_core::remote_machines::TAILNET_PORT,
+        pi_rpc::remote::tailnet::DEFAULT_PORT
+    );
+}

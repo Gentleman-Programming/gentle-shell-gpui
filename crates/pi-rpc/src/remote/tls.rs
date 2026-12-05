@@ -279,7 +279,13 @@ impl Handshake {
     /// The authenticated session as a full-duplex [`Connection`] with
     /// `limits`.
     pub(super) fn into_connection(self, peer_key: String, limits: Limits) -> Result<Connection> {
-        Connection::start(self.tls, self.socket, self.buffer, peer_key, limits)
+        Connection::start(
+            Some(self.tls),
+            super::connection::Stream::Tcp(self.socket),
+            self.buffer,
+            peer_key,
+            limits,
+        )
     }
 
     fn remaining(&self) -> Result<Duration> {

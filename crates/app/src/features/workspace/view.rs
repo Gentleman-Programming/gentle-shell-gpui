@@ -1207,6 +1207,7 @@ pub(super) mod tests {
                         pane_mode: false,
                         pane_mode_focus: cx.focus_handle(),
                         leader: None,
+                        selected_machine: None,
                         closed: Vec::new(),
                         recent_folders: Vec::new(),
                         music: cx.new(|cx| Music::new(window, cx)),
@@ -1559,6 +1560,7 @@ pub(super) mod tests {
                             pane_mode: false,
                             pane_mode_focus: cx.focus_handle(),
                             leader: None,
+                            selected_machine: None,
                             recent_folders: Vec::new(),
                         };
                         ws.panes.insert(

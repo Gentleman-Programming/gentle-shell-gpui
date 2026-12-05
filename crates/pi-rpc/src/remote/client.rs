@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 /// Resolution or TCP connection failed, before the client reached a peer.
 #[derive(Debug)]
-pub struct Unreachable(String);
+pub struct Unreachable(pub(super) String);
 
 impl std::fmt::Display for Unreachable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
