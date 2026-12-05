@@ -778,7 +778,7 @@
   "secret.hint_approve": "approve",
   "secret.hint_reject": "reject",
   "secret.hint_cancel": "cancel",
-  "secret.private_tip": "What you type goes only to the command that asked for it, never into the conversation.",
+  "secret.private_tip": "What you type goes only to the command that asked for it; that command decides what to do with it.",
   "secret.waiting": "Waiting for a secret…",
   "session.history.blocked": "Send or remove the pasted text and images before recalling a prompt.",
   "session.history.empty": "No matching prompts.",

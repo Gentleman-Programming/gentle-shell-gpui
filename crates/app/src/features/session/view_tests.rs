@@ -6465,8 +6465,9 @@ fn a_secret_ask_answers_the_typed_value_once_after_the_enter_guard(cx: &mut Test
 
     cx.simulate_input("canary");
     // Enter right as the dialog appears is a keystroke meant for something
-    // else: still inside the guard, by a millisecond.
-    secret_shown(&view, cx, gentle_core::secret::ENTER_GUARD_MS as i64 - 1);
+    // else: it just appeared, the whole guard ahead (R3-001: never a
+    // millisecond from its end, which a slow run would pass).
+    secret_shown(&view, cx, 0);
     cx.simulate_keystrokes("enter");
     assert!(answers.try_recv().is_err());
     assert!(drawn(cx, "secret-dialog"));
@@ -6606,6 +6607,24 @@ fn a_secret_dialog_dropped_without_an_answer_answers_cancelled(cx: &mut TestAppC
     );
     assert!(answered_once(&answers));
     assert_eq!(secret_dialogs_open(), 0);
+}
+
+/// R3-003: the app quitting while a dialog waits answers `closed`, never
+/// `cancelled` (quitting isn't the user saying no), and nothing more once
+/// the dialog goes with the window.
+#[gpui::test]
+fn a_secret_dialog_answers_closed_when_the_app_quits(cx: &mut TestAppContext) {
+    let _count = secret_count();
+    let (view, cx) = tab(cx);
+    let answers = open_secret(&view, cx, 1, SECRET_ASK);
+    cx.simulate_input("canary");
+    // The app's teardown: quit observers, then its windows go.
+    cx.cx.quit();
+    assert_eq!(answers.try_recv().unwrap()["error"]["kind"], "closed");
+    drop(view);
+    // The window is gone: a plain update lets the view go.
+    cx.cx.update(|_| {});
+    assert!(answered_once(&answers));
 }
 
 /// L7.5/R4-002: behind a secret dialog the composer sends nothing, and

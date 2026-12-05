@@ -778,7 +778,7 @@
   "secret.hint_approve": "aprobar",
   "secret.hint_reject": "rechazar",
   "secret.hint_cancel": "cancelar",
-  "secret.private_tip": "Lo que escribas va solo al comando que lo pidió, nunca a la conversación.",
+  "secret.private_tip": "Lo que escribas va solo al comando que lo pidió; ese comando decide qué hacer con ello.",
   "secret.waiting": "Esperando un secreto…",
   "session.history.blocked": "Envía o quita el texto pegado y las imágenes antes de recuperar un prompt.",
   "session.history.empty": "Ningún prompt coincide.",

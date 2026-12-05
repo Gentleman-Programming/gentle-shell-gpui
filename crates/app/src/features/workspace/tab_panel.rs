@@ -1258,6 +1258,18 @@ pub(super) mod tests {
         current: usize,
         body: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
     ) {
+        let (handle, workspace) = workspace_window(cx, spaces, current);
+        in_workspace(cx, handle, &workspace, body);
+    }
+
+    /// The window and workspace [`with_workspace`] runs its body on, kept
+    /// for tests that let events and releases land between steps
+    /// ([`in_workspace`], `cx.run_until_parked()`).
+    pub(in crate::features::workspace) fn workspace_window(
+        cx: &mut TestAppContext,
+        spaces: Vec<Space>,
+        current: usize,
+    ) -> (gpui_kit::AnyWindowHandle, Entity<Workspace>) {
         cx.update(gpui_kit::init);
         let built = Rc::new(RefCell::new(0usize));
         let counter = built.clone();
@@ -1283,10 +1295,10 @@ pub(super) mod tests {
                 })
             })
             .unwrap();
-        cx.update(|cx| {
+        let workspace = cx.update(|cx| {
             handle
                 .update(cx, |_, window, cx| {
-                    let workspace = cx.new(|cx| Workspace {
+                    cx.new(|cx| Workspace {
                         spaces,
                         current,
                         panes: HashMap::new(),
@@ -1336,7 +1348,7 @@ pub(super) mod tests {
                         browser_dock_drag: None,
                         browser_dock_room: Default::default(),
                         resume_welcome: None,
-                        secret_parked: None,
+                        secret_parked: Vec::new(),
                         drop_hint: None,
                         pane_mode: false,
                         pane_mode_focus: cx.focus_handle(),
@@ -1349,11 +1361,28 @@ pub(super) mod tests {
                         devices: cx.new(DevicePanel::new),
                         focus: cx.focus_handle(),
                         right_sidebar_focus: cx.focus_handle(),
-                    });
-                    workspace.update(cx, |workspace, cx| body(workspace, window, cx));
+                    })
                 })
-                .unwrap();
+                .unwrap()
         });
+        (handle, workspace)
+    }
+
+    /// One step on a [`workspace_window`]: its events and releases land once
+    /// it returns (and the test runs until parked).
+    pub(in crate::features::workspace) fn in_workspace<R>(
+        cx: &mut TestAppContext,
+        handle: gpui_kit::AnyWindowHandle,
+        workspace: &Entity<Workspace>,
+        body: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) -> R,
+    ) -> R {
+        cx.update(|cx| {
+            handle
+                .update(cx, |_, window, cx| {
+                    workspace.update(cx, |workspace, cx| body(workspace, window, cx))
+                })
+                .unwrap()
+        })
     }
 
     #[gpui::test]

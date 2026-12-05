@@ -1,7 +1,9 @@
 //! `gentle-secret` requests (`features/secret`): the conversation whose
 //! agent the command runs under shows the dialog, in front: a screen over
-//! the window (Configuration, the welcome, …) steps aside until it is
-//! answered, and a canvas's hidden agent card shows again.
+//! the window (Configuration, the welcome, …) steps aside until no dialog
+//! waits, and a canvas's hidden agent card shows again. A screen set aside
+//! is never dropped: screens set aside stack up, and each comes back once
+//! nothing is shown over the window.
 
 use std::sync::mpsc::Sender;
 
@@ -78,13 +80,19 @@ impl Workspace {
             return false;
         }
         // A screen over the window steps aside, kept as it is (an install
-        // the welcome runs goes on) and back once the dialog is answered.
-        // One already parked for another dialog stays the one to return to.
-        if let Some(overlay) = self.overlay.take()
-            && self.secret_parked.is_none()
-        {
-            self.secret_parked = Some(overlay);
+        // the welcome runs goes on) and back once no dialog waits. One the
+        // user opened while another dialog waited goes on top of those
+        // already aside, so it comes back first.
+        if let Some(overlay) = self.overlay.take() {
+            self.secret_parked.push(overlay);
         }
+        // However the dialog ends (answered, its command gone, or its tab or
+        // workspace closed, which releases the conversation), what stepped
+        // aside for it can come back.
+        cx.observe_release_in(&session, window, |this, _, window, cx| {
+            this.restore_after_secret(window, cx)
+        })
+        .detach();
         if let Some(agents) = self.agents_overlay_session(cx) {
             agents.update(cx, |s, cx| s.close_agents_panel(cx));
         }
@@ -114,12 +122,16 @@ impl Workspace {
         for (_, session) in self.agents(cx) {
             session.update(cx, |s, cx| s.close_secret_dialog(id, window, cx));
         }
+        self.restore_after_secret(window, cx);
     }
 
-    /// Once no secret dialog is open, the screen that stepped aside for one
-    /// comes back, unless the user opened another meanwhile.
+    /// Once no secret dialog is open and nothing is shown over the window,
+    /// the last screen that stepped aside for one comes back. One the user
+    /// opened meanwhile stays in front, and what stepped aside waits until
+    /// it closes (`close_overlay`).
     pub(super) fn restore_after_secret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.secret_parked.is_none()
+        if self.secret_parked.is_empty()
+            || self.overlay.is_some()
             || self
                 .agents(cx)
                 .iter()
@@ -127,10 +139,7 @@ impl Workspace {
         {
             return;
         }
-        let Some((overlay, subscription)) = self.secret_parked.take() else {
-            return;
-        };
-        if self.overlay.is_none() {
+        if let Some((overlay, subscription)) = self.secret_parked.pop() {
             self.show_overlay(overlay, subscription, window, cx);
         }
     }
@@ -156,64 +165,193 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use gentle_core::secret::Request;
-    use gpui_kit::TestAppContext;
+    use std::sync::mpsc::{Receiver, TryRecvError};
 
-    use super::super::tab_panel::tests::with_workspace;
-    use super::{Overlay, PaneKind, SavedPane, Space};
+    use gentle_core::secret::{Request, cancelled, confirmed};
+    use gpui_kit::{Entity, EntityId, TestAppContext, WeakEntity};
+    use serde_json::Value;
+
+    use super::super::tab_panel::tests::{in_workspace, workspace_window};
+    use super::{Overlay, PaneId, PaneKind, SavedPane, SessionView, Space, Workspace};
 
     const ASK: &str = r#"{"op":"ask","title":"Secret requested"}"#;
+    const CONFIRM: &str = r#"{"op":"confirm","title":"Run","question":"Run it?",
+        "defaultAnswer":"approve"}"#;
 
-    /// L7.5/L8: a screen over the window (here the docs; the first-run
-    /// welcome in L8) steps aside for a secret dialog, kept as it was, and
-    /// comes back once the dialog is answered. A conversation no tab shows
-    /// answers `closed` instead of waiting for a dialog nobody can see.
+    /// A folder for the test's agents, removed when it ends.
+    struct Root(std::path::PathBuf);
+
+    impl Root {
+        fn new(name: &str) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("gs-secret-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            Root(root)
+        }
+
+        /// An agent pane in a folder that's gone, so it starts no backend.
+        fn saved(&self) -> SavedPane {
+            SavedPane {
+                kind: PaneKind::Agent,
+                cwd: self.0.join("gone"),
+                path: None,
+                session: None,
+                title: None,
+            }
+        }
+    }
+
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// An agent in a tab of its own.
+    fn agent_tab(
+        ws: &mut Workspace,
+        saved: &SavedPane,
+        window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::Context<Workspace>,
+    ) -> (PaneId, Entity<SessionView>) {
+        let pane = ws.restore_pane_in_space(0, saved, window, cx).unwrap();
+        ws.push_pane_tab(pane, window, cx);
+        (pane, ws.panes[&pane].session.clone().unwrap())
+    }
+
+    /// Show `json` over `session` as request `id`; its answer arrives on the
+    /// receiver.
+    fn ask(
+        ws: &mut Workspace,
+        id: u64,
+        (pane, session): &(PaneId, Entity<SessionView>),
+        json: &str,
+        window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::Context<Workspace>,
+    ) -> Receiver<Value> {
+        let (reply, answers) = std::sync::mpsc::channel();
+        let request = Request::parse(json).unwrap();
+        assert!(ws.show_secret(id, *pane, session.clone(), request, reply, window, cx));
+        answers
+    }
+
+    /// The docs screen shown over the window, if it is the one.
+    fn docs_shown(ws: &Workspace) -> Option<EntityId> {
+        match &ws.overlay {
+            Some((Overlay::Docs(view), _)) => Some(view.entity_id()),
+            _ => None,
+        }
+    }
+
+    fn open_docs(
+        ws: &mut Workspace,
+        window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::Context<Workspace>,
+    ) -> EntityId {
+        ws.open_docs(window, cx);
+        docs_shown(ws).expect("the docs screen is open")
+    }
+
+    /// L7.5/L8/R3-002/R4-001: a screen over the window (here the docs; the
+    /// first-run welcome in L8) steps aside for a secret dialog, kept as it
+    /// was, and comes back however the dialog ends: answered, cancelled, its
+    /// command gone, or its tab closed. A conversation no tab shows answers
+    /// `closed` instead of waiting for a dialog nobody can see.
     #[gpui::test]
-    fn a_secret_dialog_comes_in_front_of_the_screen_over_the_window(cx: &mut TestAppContext) {
+    fn the_screen_that_stepped_aside_comes_back_however_the_dialog_ends(cx: &mut TestAppContext) {
         let _count = crate::platform::instance::SECRET_COUNT_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let root = std::env::temp_dir().join(format!("gs-secret-front-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        // A folder that's gone, so the agent starts no backend.
-        let saved = SavedPane {
-            kind: PaneKind::Agent,
-            cwd: root.join("gone"),
-            path: None,
-            session: None,
-            title: None,
-        };
-        let space = Space::new("A".into(), root.clone());
-        with_workspace(cx, vec![space], 0, move |ws, window, cx| {
-            let pane = ws.restore_pane_in_space(0, &saved, window, cx).unwrap();
-            ws.push_pane_tab(pane, window, cx);
-            let session = ws.panes[&pane].session.clone().unwrap();
-            ws.open_docs(window, cx);
-            let docs = match &ws.overlay {
-                Some((Overlay::Docs(view), _)) => view.entity_id(),
-                _ => panic!("the docs screen is open"),
+        let root = Root::new("front");
+        let saved = root.saved();
+        let space = Space::new("A".into(), root.0.clone());
+        let (window, ws) = workspace_window(cx, vec![space], 0);
+
+        type End = fn(
+            &mut Workspace,
+            &(PaneId, Entity<SessionView>),
+            &mut gpui_kit::Window,
+            &mut gpui_kit::Context<Workspace>,
+        );
+        let ends: [(&str, End, Option<Value>); 4] = [
+            // The submit key: a confirm's default answer.
+            (
+                "answered",
+                |_, (_, session), window, cx| {
+                    session.update(cx, |s, cx| s.submit_secret(false, window, cx))
+                },
+                Some(confirmed(true)),
+            ),
+            (
+                "cancelled",
+                |_, (_, session), window, cx| {
+                    session.update(cx, |s, cx| s.cancel_secret(window, cx))
+                },
+                Some(cancelled()),
+            ),
+            // `Incoming::SecretGone`: the command was killed.
+            (
+                "gone",
+                |ws, _, window, cx| ws.secret_gone(1, window, cx),
+                None,
+            ),
+            // "Close anyway" on the tab of a conversation waiting on you.
+            (
+                "tab closed",
+                |ws, (pane, _), window, cx| ws.close_pane_now(*pane, window, cx),
+                Some(cancelled()),
+            ),
+        ];
+        for (name, end, answer) in ends {
+            let (agent, docs, answers) = in_workspace(cx, window, &ws, |ws, window, cx| {
+                let agent = agent_tab(ws, &saved, window, cx);
+                let docs = open_docs(ws, window, cx);
+                let answers = ask(ws, 1, &agent, CONFIRM, window, cx);
+                assert!(ws.overlay.is_none(), "{name}: the screen stepped aside");
+                // Only the workspace holds the conversation, so closing its
+                // tab releases it.
+                ((agent.0, agent.1.downgrade()), docs, answers)
+            });
+            cx.run_until_parked();
+            let held = |agent: &(PaneId, WeakEntity<SessionView>)| {
+                (
+                    agent.0,
+                    agent.1.upgrade().expect("the conversation is open"),
+                )
             };
-
-            let (reply, answers) = std::sync::mpsc::channel();
-            let request = Request::parse(ASK).unwrap();
-            assert!(ws.show_secret(1, pane, session.clone(), request, reply, window, cx));
-            assert!(ws.overlay.is_none(), "the screen stepped aside");
-            assert!(session.read(cx).has_secret_dialog());
-            // Still waiting: the screen stays aside.
-            ws.restore_after_secret(window, cx);
-            assert!(ws.overlay.is_none());
-
-            session.update(cx, |s, cx| s.close_secret_dialog(1, window, cx));
-            ws.restore_after_secret(window, cx);
-            match &ws.overlay {
-                Some((Overlay::Docs(view), _)) => {
-                    assert_eq!(view.entity_id(), docs, "the same screen, as it was")
-                }
-                _ => panic!("the docs screen came back"),
+            in_workspace(cx, window, &ws, |ws, _, cx| {
+                assert!(ws.overlay.is_none(), "{name}: it stays aside while asked");
+                assert!(held(&agent).1.read(cx).has_secret_dialog());
+            });
+            in_workspace(cx, window, &ws, |ws, window, cx| {
+                end(ws, &held(&agent), window, cx)
+            });
+            cx.run_until_parked();
+            in_workspace(cx, window, &ws, |ws, _, _| {
+                assert_eq!(
+                    docs_shown(ws),
+                    Some(docs),
+                    "{name}: the same screen is back"
+                );
+                assert!(ws.secret_parked.is_empty(), "{name}");
+            });
+            match answer {
+                Some(answer) => assert_eq!(answers.try_recv().unwrap(), answer, "{name}"),
+                None => assert_eq!(
+                    answers.try_recv(),
+                    Err(TryRecvError::Disconnected),
+                    "{name}"
+                ),
             }
-            assert!(answers.try_recv().is_err(), "a gone command gets nothing");
+            in_workspace(cx, window, &ws, |ws, window, cx| {
+                ws.close_overlay(window, cx)
+            });
+            cx.run_until_parked();
+        }
 
-            // An agent no tab holds can't show what it asks.
+        // An agent no tab holds can't show what it asks.
+        in_workspace(cx, window, &ws, |ws, window, cx| {
+            open_docs(ws, window, cx);
             let hidden = ws.restore_pane_in_space(0, &saved, window, cx).unwrap();
             let unseen = ws.panes[&hidden].session.clone().unwrap();
             let (reply, answers) = std::sync::mpsc::channel();
@@ -223,6 +361,73 @@ mod tests {
             assert!(!unseen.read(cx).has_secret_dialog());
             assert!(ws.overlay.is_some(), "nothing stepped aside for it");
         });
-        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// R1-001/R4-002: no screen is ever dropped for a secret dialog. One the
+    /// user opens while a dialog waits stays in front once it is answered,
+    /// and the one that stepped aside comes back after it closes; a second
+    /// dialog while a screen is already aside sets the shown one aside too.
+    #[gpui::test]
+    fn no_screen_is_lost_to_secret_dialogs(cx: &mut TestAppContext) {
+        let _count = crate::platform::instance::SECRET_COUNT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = Root::new("stack");
+        let saved = root.saved();
+        let space = Space::new("A".into(), root.0.clone());
+        let (window, ws) = workspace_window(cx, vec![space], 0);
+
+        // The user opens another screen while the dialog waits.
+        let (first, newer, agent) = in_workspace(cx, window, &ws, |ws, window, cx| {
+            let agent = agent_tab(ws, &saved, window, cx);
+            let first = open_docs(ws, window, cx);
+            let _answers = ask(ws, 1, &agent, CONFIRM, window, cx);
+            let newer = open_docs(ws, window, cx);
+            assert_ne!(first, newer);
+            (first, newer, agent)
+        });
+        in_workspace(cx, window, &ws, |_, window, cx| {
+            agent.1.update(cx, |s, cx| s.cancel_secret(window, cx))
+        });
+        cx.run_until_parked();
+        in_workspace(cx, window, &ws, |ws, window, cx| {
+            assert_eq!(docs_shown(ws), Some(newer), "the user's newer screen stays");
+            ws.close_overlay(window, cx);
+        });
+        cx.run_until_parked();
+        in_workspace(cx, window, &ws, |ws, window, cx| {
+            assert_eq!(docs_shown(ws), Some(first), "then the one set aside");
+            ws.close_overlay(window, cx);
+        });
+        cx.run_until_parked();
+
+        // A second dialog (another conversation) while a screen is aside.
+        let (first, second, a, b) = in_workspace(cx, window, &ws, |ws, window, cx| {
+            let a = agent_tab(ws, &saved, window, cx);
+            let b = agent_tab(ws, &saved, window, cx);
+            let first = open_docs(ws, window, cx);
+            let _a = ask(ws, 2, &a, CONFIRM, window, cx);
+            let second = open_docs(ws, window, cx);
+            let _b = ask(ws, 3, &b, CONFIRM, window, cx);
+            assert!(ws.overlay.is_none(), "both screens stepped aside");
+            (first, second, a, b)
+        });
+        in_workspace(cx, window, &ws, |_, window, cx| {
+            a.1.update(cx, |s, cx| s.cancel_secret(window, cx))
+        });
+        cx.run_until_parked();
+        in_workspace(cx, window, &ws, |ws, window, cx| {
+            assert!(ws.overlay.is_none(), "a dialog still waits");
+            b.1.update(cx, |s, cx| s.cancel_secret(window, cx));
+        });
+        cx.run_until_parked();
+        in_workspace(cx, window, &ws, |ws, window, cx| {
+            assert_eq!(docs_shown(ws), Some(second), "the last one aside first");
+            ws.close_overlay(window, cx);
+        });
+        cx.run_until_parked();
+        in_workspace(cx, window, &ws, |ws, _, _| {
+            assert_eq!(docs_shown(ws), Some(first), "then the one before it");
+        });
     }
 }

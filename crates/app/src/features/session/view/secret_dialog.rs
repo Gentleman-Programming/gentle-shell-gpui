@@ -31,9 +31,10 @@ use crate::shared::ui;
 
 /// The open secret dialog of a conversation. It holds no secret itself (the
 /// field does, until submitted) and has no `Debug`, so nothing prints it.
-/// Dropped without an answer (its tab or window closed) it answers
-/// `cancelled`, as closing the dialog does; a dialog whose command is gone
-/// answers nothing.
+/// Dropped without an answer (its tab closed) it answers `cancelled`, as
+/// closing the dialog does; the app quitting answers `closed` first, so the
+/// windows going with it answer nothing more; a dialog whose command is
+/// gone answers nothing.
 pub(crate) struct SecretDialog {
     /// The request's id at the instance server (`Incoming::Secret`).
     id: u64,
@@ -44,6 +45,8 @@ pub(crate) struct SecretDialog {
     /// The request's checkbox; always off at first.
     toggle: bool,
     _open: OpenSecretDialog,
+    /// Answers `closed` as the app starts quitting, before its windows go.
+    _quit: Subscription,
 }
 
 impl Drop for SecretDialog {
@@ -109,6 +112,17 @@ impl SessionView {
         // Nothing of the composer stays over it or answers for it: the
         // prompt history picker closes (the `/` menu hides while it's open).
         self.live.history_picker = false;
+        // Quitting isn't the user saying no: the command learns the app
+        // closed (`closed`), however the quit races the windows' teardown.
+        let quit = cx.on_app_quit(|this: &mut Self, _| {
+            if let Some(reply) = this.secret.as_mut().and_then(|d| d.reply.take()) {
+                let _ = reply.send(secret::error(
+                    "closed",
+                    "the app quit before the user answered",
+                ));
+            }
+            async {}
+        });
         self.secret = Some(SecretDialog {
             id,
             kind,
@@ -116,6 +130,7 @@ impl SessionView {
             opened_at: Instant::now(),
             toggle: false,
             _open: OpenSecretDialog::start(),
+            _quit: quit,
         });
         crate::features::alerts::fire(
             gentle_core::notifications::Alert::NeedsYou,
@@ -135,11 +150,7 @@ impl SessionView {
     }
 
     /// Esc, the cancel button or its key: `cancelled`.
-    pub(in crate::features::session) fn cancel_secret(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn cancel_secret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.finish_secret(Some(secret::cancelled()), window, cx);
     }
 
@@ -147,7 +158,12 @@ impl SessionView {
     /// a confirm's `defaultAnswer`. Enter does nothing until the dialog has
     /// been up for `ENTER_GUARD_MS`, so a keystroke meant for something else
     /// can't answer it.
-    fn submit_secret(&mut self, by_enter: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn submit_secret(
+        &mut self,
+        by_enter: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(dialog) = &self.secret else {
             return;
         };

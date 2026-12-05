@@ -288,7 +288,8 @@ fn browser_at(
 /// wait for its answer: as long as the user takes for `ask` and `confirm`.
 /// A failure is the `{"error"}` answer to print: `no_app` when no app took
 /// the request, `closed` when the app took it and went away before
-/// answering (it quit).
+/// answering (it quit), `timeout` when it took it and didn't answer within
+/// the wait (`capabilities`' 10 s).
 pub fn secret(request: &serde_json::Value) -> Result<serde_json::Value, serde_json::Value> {
     let path = running_record().ok_or_else(|| {
         gentle_core::secret::error(
@@ -308,14 +309,24 @@ fn secret_at(
     path: &Path,
     request: &serde_json::Value,
 ) -> Result<serde_json::Value, serde_json::Value> {
-    use gentle_core::secret::{error, wipe};
+    // Only `capabilities` answers without the user.
+    let capabilities = request["op"] == "capabilities";
+    secret_within(path, request, capabilities.then(|| Duration::from_secs(10)))
+}
+
+/// [`secret_at`], waiting at most `wait` (None: as long as it takes) for
+/// each line the app writes.
+fn secret_within(
+    path: &Path,
+    request: &serde_json::Value,
+    wait: Option<Duration>,
+) -> Result<serde_json::Value, serde_json::Value> {
+    use gentle_core::secret::{error, read_line_wiped, wipe_bytes};
     let record = read_record(path).map_err(|e| error("no_app", e))?;
     let addr = SocketAddr::from(([127, 0, 0, 1], record.port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(400))
         .map_err(|_| error("no_app", "the Gentle Shell app isn't running"))?;
-    // Only `capabilities` answers without the user.
-    let capabilities = request["op"] == "capabilities";
-    let _ = stream.set_read_timeout(capabilities.then(|| Duration::from_secs(10)));
+    let _ = stream.set_read_timeout(wait);
     let message = Message {
         token: record.token,
         request: OpenRequest::default(),
@@ -333,55 +344,77 @@ fn secret_at(
         .write_all(&line)
         .map_err(|e| error("no_app", e.to_string()))?;
     // The app says it has the request, then answers once the user does. The
-    // connection ending after that means the app went away (it quit); before
-    // it, that no app took it (an older one answers an Open request's "ok").
-    let mut reader = BufReader::new(stream);
+    // connection ending after that means the app went away (it quit), and
+    // the wait running out that it is too slow; before it, that no app took
+    // it (an older one answers an Open request's "ok"). The line is read
+    // into a buffer of ours, wiped once parsed: no reader keeps a copy.
+    let mut line = Vec::with_capacity(4096);
     let mut accepted = false;
     loop {
-        let mut reply = String::new();
-        let read = reader.read_line(&mut reply);
-        if matches!(read, Ok(n) if n > 0) && !accepted && reply.as_bytes() == SECRET_ACCEPTED {
+        let read = read_line_wiped(&mut stream, &mut line);
+        if matches!(read, Ok(n) if n > 0) && !accepted && line == SECRET_ACCEPTED {
             accepted = true;
             continue;
         }
         let answer = match read {
-            Ok(n) if n > 0 => serde_json::from_str(reply.trim()).ok(),
+            Ok(n) if n > 0 => serde_json::from_slice(&line).ok(),
             _ => None,
         };
-        wipe(reply);
-        return answer.ok_or_else(|| {
-            if accepted {
-                error("closed", "the app closed before the user answered")
-            } else {
-                error(
-                    "no_app",
-                    "the app didn't answer (an app older than gentle-secret can't)",
-                )
+        wipe_bytes(line);
+        return answer.ok_or_else(|| match read {
+            Err(e) if accepted && timed_out(e.kind()) => {
+                error("timeout", "the app didn't answer in time")
             }
+            _ if accepted => error("closed", "the app closed before the user answered"),
+            _ => error(
+                "no_app",
+                "the app didn't answer (an app older than gentle-secret can't)",
+            ),
         });
     }
 }
 
-/// Whether the running app shows a secret dialog (`gentle-screen
-/// screenshot` refuses while it does).
-pub fn secret_dialog_open() -> bool {
-    running_record().is_some_and(|path| secret_dialog_open_at(&path))
+/// Whether a read failed because its timeout ran out (`WouldBlock` on Unix,
+/// `TimedOut` on Windows).
+fn timed_out(kind: ErrorKind) -> bool {
+    matches!(kind, ErrorKind::WouldBlock | ErrorKind::TimedOut)
 }
 
-/// Fails closed: false only when no app is recorded at `path` or none takes
-/// the connection (refused, or a stale record's port timing out). Once an
-/// app took it, anything but a clear "0" (no answer in time, a hang-up, a
-/// malformed answer) counts as a dialog open, so a stalled or broken app
-/// never lets a picture through. The trade-off: an app older than
-/// `gentle-secret` takes the probe for an Open request (it answers "ok" and
-/// may bring its window forward), so screenshots refuse until it is updated.
-fn secret_dialog_open_at(path: &Path) -> bool {
+/// Whether the running app shows a secret dialog, as `gentle-screen
+/// screenshot` learns it (it refuses unless [`SecretDialogs::None`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretDialogs {
+    /// No app recorded or listening, or one that clearly said none is open.
+    None,
+    /// The app said one is open.
+    Open,
+    /// An app took the question but gave no clear answer (none in time, a
+    /// hang-up, a malformed one: a stalled app, one older than
+    /// `gentle-secret`, or a stale record's port now someone else's).
+    Unverified,
+}
+
+/// Whether the running app shows a secret dialog (`gentle-screen
+/// screenshot` refuses while it does, or can't tell).
+pub fn secret_dialogs() -> SecretDialogs {
+    running_record().map_or(SecretDialogs::None, |path| secret_dialogs_at(&path))
+}
+
+/// Fails closed: [`SecretDialogs::None`] only when no app is recorded at
+/// `path`, none takes the connection (refused, or a stale record's port
+/// timing out), or it answers a clear "0". Once an app took it, anything
+/// else but "1" is [`SecretDialogs::Unverified`], which refuses as well, so
+/// a stalled or broken app never lets a picture through. The trade-off: an
+/// app older than `gentle-secret` takes the probe for an Open request (it
+/// answers "ok" and may bring its window forward), so screenshots refuse
+/// until it is updated.
+fn secret_dialogs_at(path: &Path) -> SecretDialogs {
     let Some(record) = record(path) else {
-        return false;
+        return SecretDialogs::None;
     };
     let addr = SocketAddr::from(([127, 0, 0, 1], record.port));
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(400)) else {
-        return false;
+        return SecretDialogs::None;
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
     let message = Message {
@@ -393,16 +426,20 @@ fn secret_dialog_open_at(path: &Path) -> bool {
         secret_status: true,
     };
     let Ok(mut line) = serde_json::to_vec(&message) else {
-        return true;
+        return SecretDialogs::Unverified;
     };
     line.push(b'\n');
     if stream.write_all(&line).is_err() {
-        return true;
+        return SecretDialogs::Unverified;
     }
     let mut reply = String::new();
-    match BufReader::new(stream).read_line(&mut reply) {
-        Ok(_) => reply.trim() != "0",
-        Err(_) => true,
+    match BufReader::new(stream)
+        .read_line(&mut reply)
+        .map(|_| reply.trim())
+    {
+        Ok("0") => SecretDialogs::None,
+        Ok("1") => SecretDialogs::Open,
+        _ => SecretDialogs::Unverified,
     }
 }
 
@@ -842,18 +879,19 @@ mod tests {
         let _count = super::SECRET_COUNT_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        use super::{SecretDialogs, secret_dialogs_at};
         let path = secret_test_path("status");
         let _rx = listen(&path).unwrap();
-        assert!(!super::secret_dialog_open_at(&path));
+        assert_eq!(secret_dialogs_at(&path), SecretDialogs::None);
         let dialog = super::OpenSecretDialog::start();
-        let open = super::secret_dialog_open_at(&path);
+        let open = secret_dialogs_at(&path);
         drop(dialog);
-        assert!(open);
+        assert_eq!(open, SecretDialogs::Open);
         // A dialog closing takes itself off the count.
-        assert!(!super::secret_dialog_open_at(&path));
+        assert_eq!(secret_dialogs_at(&path), SecretDialogs::None);
         // No app answering means no dialog.
-        std::fs::write(&path, r#"{"port":1,"token":"x","pid":1}"#).unwrap();
-        assert!(!super::secret_dialog_open_at(&path));
+        std::fs::write(&path, REFUSED_RECORD).unwrap();
+        assert_eq!(secret_dialogs_at(&path), SecretDialogs::None);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -883,16 +921,28 @@ mod tests {
         listener
     }
 
-    /// R1/R3-001/R4-001: once an app took the connection, anything but a
-    /// clear "no dialog" counts as a dialog open, so a stalled, older or
-    /// broken app never lets a screenshot through.
+    /// A record whose port nothing listens on: port 1 (tcpmux) is
+    /// privileged, so no test (and no unprivileged program) can be bound to
+    /// it, unlike a port a test just let go of.
+    const REFUSED_RECORD: &str = r#"{"port":1,"token":"x","pid":1}"#;
+
+    /// R1/R3-001/R4-001/R4-004: once an app took the connection, anything
+    /// but a clear "no dialog" refuses, so a stalled, older or broken app
+    /// never lets a screenshot through; it is told apart from a dialog
+    /// really open, so the refusal says which.
     #[test]
     fn the_screenshot_guard_fails_closed_once_an_app_is_reached() {
+        use super::{SecretDialogs, secret_dialogs_at};
         use std::io::Write as _;
         let path = secret_test_path("fail-closed");
-        // Its accept loop stalled: connected, never answered.
+        // Its accept loop stalled: bound and connected (the kernel accepts
+        // for it), never answered.
         let _stalled = fake_app(&path, None);
-        assert!(super::secret_dialog_open_at(&path), "no answer");
+        assert_eq!(
+            secret_dialogs_at(&path),
+            SecretDialogs::Unverified,
+            "no answer"
+        );
         // An older app takes the probe for an Open request and says "ok".
         let _older = fake_app(
             &path,
@@ -900,24 +950,39 @@ mod tests {
                 let _ = s.write_all(b"ok\n");
             }),
         );
-        assert!(super::secret_dialog_open_at(&path), "malformed answer");
+        assert_eq!(
+            secret_dialogs_at(&path),
+            SecretDialogs::Unverified,
+            "malformed"
+        );
         // It hangs up without a word.
         let _hangs_up = fake_app(&path, Some(drop));
-        assert!(super::secret_dialog_open_at(&path), "closed without answer");
-        // A clear "no" is the only way to closed.
+        assert_eq!(
+            secret_dialogs_at(&path),
+            SecretDialogs::Unverified,
+            "hang-up"
+        );
+        // A clear "yes" is a dialog open.
+        let _yes = fake_app(
+            &path,
+            Some(|mut s| {
+                let _ = s.write_all(b"1\n");
+            }),
+        );
+        assert_eq!(secret_dialogs_at(&path), SecretDialogs::Open);
+        // A clear "no" is the only way through.
         let _no = fake_app(
             &path,
             Some(|mut s| {
                 let _ = s.write_all(b"0\n");
             }),
         );
-        assert!(!super::secret_dialog_open_at(&path));
+        assert_eq!(secret_dialogs_at(&path), SecretDialogs::None);
         // Nothing listening (refused) or nothing recorded: no app, no dialog.
-        let port = fake_app(&path, None).local_addr().unwrap().port();
-        std::fs::write(&path, format!(r#"{{"port":{port},"token":"x","pid":1}}"#)).unwrap();
-        assert!(!super::secret_dialog_open_at(&path), "refused");
+        std::fs::write(&path, REFUSED_RECORD).unwrap();
+        assert_eq!(secret_dialogs_at(&path), SecretDialogs::None, "refused");
         std::fs::remove_file(&path).unwrap();
-        assert!(!super::secret_dialog_open_at(&path), "no record");
+        assert_eq!(secret_dialogs_at(&path), SecretDialogs::None, "no record");
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -953,6 +1018,41 @@ mod tests {
         assert_eq!(kind(super::secret_at(&path, &ask)), "no_app");
         std::fs::remove_file(&path).unwrap();
         assert_eq!(kind(super::secret_at(&path, &ask)), "no_app");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// R4-003: an app that took the request and then says nothing within
+    /// the wait (`capabilities`' 10 s) is a `timeout`, not `closed`; one
+    /// that hangs up after taking it is `closed`.
+    #[test]
+    fn a_secret_request_tells_an_app_too_slow_from_one_that_left() {
+        let caps = serde_json::json!({"op": "capabilities"});
+        let wait = Some(std::time::Duration::from_millis(200));
+        let path = secret_test_path("slow");
+        let _slow = fake_app(
+            &path,
+            Some(|mut s| {
+                use std::io::Write as _;
+                let _ = s.write_all(super::SECRET_ACCEPTED);
+                // Holds the connection open past the wait.
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }),
+        );
+        let answer = super::secret_within(&path, &caps, wait).unwrap_err();
+        assert_eq!(answer["error"]["kind"], "timeout", "{answer}");
+        assert_eq!(
+            answer["error"]["message"], "the app didn't answer in time",
+            "{answer}"
+        );
+        let _left = fake_app(
+            &path,
+            Some(|mut s| {
+                use std::io::Write as _;
+                let _ = s.write_all(super::SECRET_ACCEPTED);
+            }),
+        );
+        let answer = super::secret_within(&path, &caps, wait).unwrap_err();
+        assert_eq!(answer["error"]["kind"], "closed", "{answer}");
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

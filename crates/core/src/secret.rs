@@ -256,6 +256,42 @@ pub fn wipe_bytes(mut bytes: Vec<u8>) {
     std::hint::black_box(&mut bytes);
 }
 
+/// Read one line (up to and including `\n`, or to the end) from `reader`
+/// into `line`, wiped and emptied first; the bytes read, 0 at the end. It
+/// reads byte by byte, so no reader buffer keeps part of an answer past its
+/// wipe and nothing after the line is consumed; when `line` must grow, the
+/// buffer it leaves is zeroed. On an error, what was read stays in `line`
+/// for the caller to [`wipe_bytes`].
+pub fn read_line_wiped(
+    reader: &mut impl std::io::Read,
+    line: &mut Vec<u8>,
+) -> std::io::Result<usize> {
+    line.fill(0);
+    line.clear();
+    let mut byte = [0u8; 1];
+    let read = loop {
+        match reader.read(&mut byte) {
+            Ok(0) => break Ok(line.len()),
+            Ok(_) => {
+                if line.len() == line.capacity() {
+                    let mut bigger = Vec::with_capacity((line.capacity() * 2).max(256));
+                    bigger.extend_from_slice(line);
+                    wipe_bytes(std::mem::replace(line, bigger));
+                }
+                line.push(byte[0]);
+                if byte[0] == b'\n' {
+                    break Ok(line.len());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => break Err(error),
+        }
+    };
+    byte[0] = 0;
+    std::hint::black_box(&mut byte);
+    read
+}
+
 /// `answer` as one JSON line (`\n`-terminated), serialized into a buffer
 /// reserved up front for the longest form it could take, so writing it never
 /// reallocates and leaves a copy of a value behind. [`wipe_bytes`] it after
@@ -408,6 +444,45 @@ fn spell(c: char) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R1-003: lines come out one at a time, nothing past one is consumed,
+    /// a line longer than the buffer still arrives whole, and an error (here
+    /// after part of a line) is passed on with what was read.
+    #[test]
+    fn lines_are_read_one_at_a_time_into_the_callers_buffer() {
+        let long = "x".repeat(1000);
+        let text = format!("{{\"accepted\":true}}\n{long}\ntail");
+        let mut reader = std::io::Cursor::new(text.as_bytes());
+        let mut line = Vec::with_capacity(1);
+        assert_eq!(read_line_wiped(&mut reader, &mut line).unwrap(), 18);
+        assert_eq!(line, b"{\"accepted\":true}\n");
+        assert_eq!(reader.position(), 18, "nothing past the line was read");
+        assert_eq!(read_line_wiped(&mut reader, &mut line).unwrap(), 1001);
+        assert_eq!(line, format!("{long}\n").as_bytes());
+        assert_eq!(read_line_wiped(&mut reader, &mut line).unwrap(), 4);
+        assert_eq!(line, b"tail");
+        assert_eq!(read_line_wiped(&mut reader, &mut line).unwrap(), 0);
+        assert!(line.is_empty());
+
+        /// Two bytes, an interruption, then a timeout.
+        struct Stalls(usize);
+        impl std::io::Read for Stalls {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 | 2 => {
+                        buf[0] = b'{';
+                        Ok(1)
+                    }
+                    3 => Err(std::io::ErrorKind::Interrupted.into()),
+                    _ => Err(std::io::ErrorKind::WouldBlock.into()),
+                }
+            }
+        }
+        let error = read_line_wiped(&mut Stalls(0), &mut line).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(line, b"{{");
+    }
 
     fn text(s: &str) -> Segment {
         Segment::Text(s.into())
