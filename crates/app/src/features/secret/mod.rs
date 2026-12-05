@@ -7,8 +7,10 @@
 
 pub mod cli;
 
-/// Which of `backends` (each conversation's agent process) the command
-/// `pid` runs under, walking up the real process tree.
-pub fn owner(pid: u32, backends: &[u32]) -> Option<usize> {
-    gentle_core::secret::owner(pid, backends, crate::features::screen::parent)
+/// The command `pid` and the processes above it, nearest first, read from
+/// the real process tree. Slow on macOS (`ps` per level): the app calls it
+/// off its UI thread and finds the conversation with
+/// `gentle_core::secret::owner`.
+pub fn ancestors(pid: u32) -> Vec<u32> {
+    gentle_core::secret::ancestors(pid, crate::features::screen::parent)
 }

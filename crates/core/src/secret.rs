@@ -26,24 +26,35 @@ pub fn enter_ready(elapsed: std::time::Duration) -> bool {
     elapsed >= std::time::Duration::from_millis(ENTER_GUARD_MS)
 }
 
-/// Which conversation a `gentle-secret` command runs under: the index in
-/// `backends` (each conversation's agent process) of the nearest one found
-/// walking up from `pid` through `parent`. None when it runs under none of
-/// them, so a process outside this app's agents can't open the dialog.
-pub fn owner(pid: u32, backends: &[u32], parent: impl Fn(u32) -> Option<u32>) -> Option<usize> {
+/// `pid` and the processes above it, nearest first, walking up through
+/// `parent` until init (pid 1), a process without a parent, a cycle or 64
+/// levels. Reading a parent may be slow (macOS asks `ps`), so the app walks
+/// off its UI thread and looks the chain up with [`owner`].
+pub fn ancestors(pid: u32, parent: impl Fn(u32) -> Option<u32>) -> Vec<u32> {
+    let mut chain = Vec::new();
     let mut current = Some(pid);
-    // A process tree is shallow; the bound only guards a cycle.
-    for _ in 0..64 {
-        let p = current?;
-        if let Some(index) = backends.iter().position(|backend| *backend == p) {
-            return Some(index);
+    // A process tree is shallow; the bound only guards a broken table.
+    while let Some(p) = current {
+        if chain.len() == 64 || chain.contains(&p) {
+            break;
         }
+        chain.push(p);
         if p <= 1 {
-            return None;
+            break;
         }
-        current = parent(p).filter(|parent| *parent != p);
+        current = parent(p);
     }
-    None
+    chain
+}
+
+/// Which conversation a `gentle-secret` command runs under: the index in
+/// `backends` (each conversation's agent process) of the nearest one in the
+/// command's [`ancestors`]. None when it runs under none of them, so a
+/// process outside this app's agents can't open the dialog.
+pub fn owner(ancestors: &[u32], backends: &[u32]) -> Option<usize> {
+    ancestors
+        .iter()
+        .find_map(|p| backends.iter().position(|backend| backend == p))
 }
 
 /// Limits that keep a request a dialog, not a document.
@@ -129,7 +140,8 @@ impl Request {
     }
 
     fn check(&self) -> Result<(), String> {
-        let (title, rows, rest): (&str, &[Row], Vec<(&str, &str)>) = match self {
+        // The single-line labels besides the title and the rows'.
+        let (title, rows, labels): (&str, &[Row], Vec<(&str, &str)>) = match self {
             Request::Capabilities => return Ok(()),
             Request::Ask(ask) => (
                 &ask.title,
@@ -148,7 +160,6 @@ impl Request {
                 &confirm.title,
                 &confirm.rows,
                 [
-                    Some(("question", confirm.question.as_str())),
                     confirm
                         .approve_label
                         .as_deref()
@@ -160,24 +171,39 @@ impl Request {
                 .collect(),
             ),
         };
+        // Model-written text besides the rows' values: shown escaped.
+        let shown = match self {
+            Request::Confirm(confirm) => Some(confirm.question.as_str()),
+            _ => None,
+        };
         if title.trim().is_empty() {
             return Err("title must not be empty".into());
         }
         if rows.len() > MAX_ROWS {
             return Err(format!("at most {MAX_ROWS} rows"));
         }
-        let texts = [("title", title)]
+        let labels: Vec<(&str, &str)> = [("title", title)]
             .into_iter()
-            .chain(rest)
-            .chain(rows.iter().flat_map(|r| {
-                [
-                    ("rows[].label", r.label.as_str()),
-                    ("rows[].value", r.value.as_str()),
-                ]
-            }));
+            .chain(labels)
+            .chain(rows.iter().map(|r| ("rows[].label", r.label.as_str())))
+            .collect();
+        let texts = labels
+            .iter()
+            .copied()
+            .chain(shown.map(|q| ("question", q)))
+            .chain(rows.iter().map(|r| ("rows[].value", r.value.as_str())));
         for (name, text) in texts {
             if text.len() > MAX_TEXT {
                 return Err(format!("{name} is longer than {MAX_TEXT} bytes"));
+            }
+        }
+        // A label is one line the app draws as is: a character it would have
+        // to spell out has no business there.
+        for (name, text) in labels {
+            if let Some(spelled) = text.chars().find_map(spell) {
+                return Err(format!(
+                    "{name} contains a control, bidi or invisible character ({spelled})"
+                ));
             }
         }
         Ok(())
@@ -222,6 +248,46 @@ pub fn confirmed(approved: bool) -> Value {
 /// OS or a serializer, are out of reach).
 pub fn wipe(mut text: String) {
     zero(&mut text);
+}
+
+/// [`wipe`] for bytes: an [`answer_line`] once it was written.
+pub fn wipe_bytes(mut bytes: Vec<u8>) {
+    bytes.fill(0);
+    std::hint::black_box(&mut bytes);
+}
+
+/// `answer` as one JSON line (`\n`-terminated), serialized into a buffer
+/// reserved up front for the longest form it could take, so writing it never
+/// reallocates and leaves a copy of a value behind. [`wipe_bytes`] it after
+/// writing.
+pub fn answer_line(answer: &Value) -> Vec<u8> {
+    let mut line = Vec::with_capacity(line_capacity(answer));
+    // Writing a `Value` into a `Vec` can't fail.
+    let _ = serde_json::to_writer(&mut line, answer);
+    line.push(b'\n');
+    line
+}
+
+/// The longest [`answer_line`] `answer` could make: each byte of a string
+/// escapes to at most six (`\u001f`), plus quotes, separators and the
+/// newline.
+fn line_capacity(answer: &Value) -> usize {
+    fn json_len(value: &Value) -> usize {
+        let quoted = |text: &str| text.len() * 6 + 2;
+        match value {
+            Value::Null | Value::Bool(_) => 5,
+            Value::Number(_) => 32,
+            Value::String(text) => quoted(text),
+            Value::Array(items) => 2 + items.iter().map(|v| json_len(v) + 1).sum::<usize>(),
+            Value::Object(map) => {
+                2 + map
+                    .iter()
+                    .map(|(k, v)| quoted(k) + 1 + json_len(v) + 1)
+                    .sum::<usize>()
+            }
+        }
+    }
+    json_len(answer) + 1
 }
 
 /// Take the value out of an [`answered`] answer and [`wipe`] it, once the
@@ -277,13 +343,29 @@ pub fn segments(text: &str) -> Vec<Segment> {
 }
 
 /// A `block` row's real lines (split at `\n`, and at `\r\n`), each as
-/// [`segments`]. A trailing newline doesn't add an empty last line.
+/// [`segments`]. A trailing newline (`\n` or `\r\n`) doesn't add an empty
+/// last line; a lone carriage return is never a line end, so it is spelled
+/// out wherever it is.
 pub fn block_lines(text: &str) -> Vec<Vec<Segment>> {
-    let text = text.strip_suffix('\n').unwrap_or(text);
-    let text = text.strip_suffix('\r').unwrap_or(text);
-    text.split('\n')
-        .map(|line| segments(line.strip_suffix('\r').unwrap_or(line)))
-        .collect()
+    let text = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text);
+    // `split_inclusive` keeps each line's `\n`: only a `\r` right before it
+    // belongs to the line break.
+    let mut lines: Vec<Vec<Segment>> = text
+        .split_inclusive('\n')
+        .map(|line| match line.strip_suffix('\n') {
+            Some(line) => segments(line.strip_suffix('\r').unwrap_or(line)),
+            None => segments(line),
+        })
+        .collect();
+    // A text ending in a line break (after the trailing one was taken off)
+    // has an empty last line, as `split` would give.
+    if text.is_empty() || text.ends_with('\n') {
+        lines.push(Vec::new());
+    }
+    lines
 }
 
 /// `segments` flattened back to a string, for a single-line label.
@@ -375,6 +457,74 @@ mod tests {
         assert_eq!(confirm.default_answer, Answer::Approve);
         assert_eq!(confirm.approve_label.as_deref(), Some("Run"));
         assert_eq!(confirm.reject_label.as_deref(), Some("Reject"));
+    }
+
+    #[test]
+    fn a_label_with_a_hidden_character_is_refused() {
+        // Each single-line label: control, bidi or invisible characters are
+        // a bad request, not something to spell out.
+        for (field, request) in [
+            ("title", r#"{"op":"ask","title":"Secret\u202erequested"}"#),
+            (
+                "rows[].label",
+                r#"{"op":"ask","title":"t","rows":[{"label":"Na\nme","value":"v"}]}"#,
+            ),
+            (
+                "fieldLabel",
+                r#"{"op":"ask","title":"t","fieldLabel":"Secret\u0000:"}"#,
+            ),
+            (
+                "toggle.label",
+                r#"{"op":"ask","title":"t","toggle":{"label":"Save\u200b"}}"#,
+            ),
+            (
+                "approveLabel",
+                r#"{"op":"confirm","title":"t","question":"q","approveLabel":"Run\u001b[0m"}"#,
+            ),
+            (
+                "rejectLabel",
+                r#"{"op":"confirm","title":"t","question":"q","rejectLabel":"\tNo"}"#,
+            ),
+        ] {
+            let refused = Request::parse(request).unwrap_err();
+            assert!(
+                refused.starts_with(&format!(
+                    "{field} contains a control, bidi or invisible character"
+                )),
+                "{field}: {refused}"
+            );
+        }
+        // Model-written values and the question are shown escaped instead.
+        assert!(
+            Request::parse(
+                r#"{"op":"confirm","title":"t","question":"a\nb\u202e",
+                  "rows":[{"label":"l","value":"x\u001b[31m\r\n","block":true}]}"#
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn an_answer_line_never_outgrows_its_buffer() {
+        // Worst cases for JSON escaping: every byte a control character,
+        // quotes and backslashes, multi-byte characters.
+        let nasty: String = (0u8..0x20).map(char::from).collect::<String>() + "\"\\é日\u{1f511}";
+        for answer in [
+            answered(&nasty.repeat(50), true),
+            answered("", false),
+            cancelled(),
+            confirmed(false),
+            capabilities(),
+            error("closed", nasty.clone()),
+        ] {
+            let reserved = line_capacity(&answer);
+            let line = answer_line(&answer);
+            assert!(line.len() <= reserved, "{} > {reserved}", line.len());
+            assert_eq!(line.last(), Some(&b'\n'));
+            let parsed: Value = serde_json::from_slice(&line).unwrap();
+            assert_eq!(parsed, answer);
+            wipe_bytes(line);
+        }
     }
 
     #[test]
@@ -511,17 +661,23 @@ mod tests {
             100 => Some(1),
             _ => None,
         };
-        assert_eq!(owner(400, &[250, 200], parent), Some(1));
-        assert_eq!(owner(270, &[250, 200], parent), Some(0));
+        assert_eq!(ancestors(400, parent), vec![400, 300, 200, 100, 1]);
+        let owner = |pid, backends: &[u32]| owner(&ancestors(pid, parent), backends);
+        assert_eq!(owner(400, &[250, 200]), Some(1));
+        assert_eq!(owner(270, &[250, 200]), Some(0));
         // A nested agent that is itself a conversation wins over its parent.
-        assert_eq!(owner(270, &[250, 260], parent), Some(1));
+        assert_eq!(owner(270, &[250, 260]), Some(1));
         // Not under any agent: the app itself, another process, init.
-        assert_eq!(owner(100, &[250, 200], parent), None);
-        assert_eq!(owner(999, &[250, 200], parent), None);
-        assert_eq!(owner(1, &[250, 200], parent), None);
-        assert_eq!(owner(400, &[], parent), None);
+        assert_eq!(owner(100, &[250, 200]), None);
+        assert_eq!(owner(999, &[250, 200]), None);
+        assert_eq!(owner(1, &[250, 200]), None);
+        assert_eq!(owner(400, &[]), None);
         // A cycle in a broken process table ends.
-        assert_eq!(owner(5, &[200], |p| Some(if p == 5 { 6 } else { 5 })), None);
+        assert_eq!(
+            ancestors(5, |p| Some(if p == 5 { 6 } else { 5 })),
+            vec![5, 6]
+        );
+        assert_eq!(ancestors(7, |p| Some(p + 1)).len(), 64, "bounded");
     }
 
     #[test]
@@ -547,6 +703,11 @@ mod tests {
             block_lines("a\n\nb"),
             vec![vec![text("a")], vec![], vec![text("b")]]
         );
+        // Only a trailing "\n" or "\r\n" ends the last line: a lone
+        // trailing carriage return is spelled out.
+        assert_eq!(block_lines("x\r"), vec![vec![text("x"), esc("\\r")]]);
+        assert_eq!(block_lines("a\r\r\n"), vec![vec![text("a"), esc("\\r")]]);
+        assert_eq!(block_lines("x\r\n"), vec![vec![text("x")]]);
         // A lone carriage return or a line separator is not a line break.
         assert_eq!(
             block_lines("safe\rrm -rf /\u{2028}x"),

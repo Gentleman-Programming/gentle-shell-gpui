@@ -4,10 +4,10 @@
 //!
 //! Every text in the request may have been written by the model: it is drawn
 //! as plain text, with control, bidi and invisible characters spelled out in
-//! another tint, and each real line of a `block` row behind a gutter the
-//! text can't draw (`gentle_core::secret`). The value stays in the masked
-//! field until it is submitted, is read from it once, and the field goes
-//! with the dialog (its reveal state too).
+//! another tint, and each real line of a `block` row numbered in a gutter
+//! the text can't draw or wrap into (`gentle_core::secret`). The value
+//! stays in the masked field until it is submitted, is read from it once,
+//! and the field goes with the dialog (its reveal state too).
 
 use std::sync::mpsc::{SendError, Sender};
 use std::time::Instant;
@@ -31,17 +31,27 @@ use crate::shared::ui;
 
 /// The open secret dialog of a conversation. It holds no secret itself (the
 /// field does, until submitted) and has no `Debug`, so nothing prints it.
-/// Dropping it answers nothing: the asking command's connection then gets
-/// `closed` from the instance server, unless that command is gone.
+/// Dropped without an answer (its tab or window closed) it answers
+/// `cancelled`, as closing the dialog does; a dialog whose command is gone
+/// answers nothing.
 pub(crate) struct SecretDialog {
     /// The request's id at the instance server (`Incoming::Secret`).
     id: u64,
     kind: Kind,
-    reply: Sender<Value>,
+    /// Taken once answered, or when the command is gone.
+    reply: Option<Sender<Value>>,
     opened_at: Instant,
     /// The request's checkbox; always off at first.
     toggle: bool,
     _open: OpenSecretDialog,
+}
+
+impl Drop for SecretDialog {
+    fn drop(&mut self) {
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(secret::cancelled());
+        }
+    }
 }
 
 enum Kind {
@@ -96,10 +106,13 @@ impl SessionView {
                 Kind::Confirm(confirm)
             }
         };
+        // Nothing of the composer stays over it or answers for it: the
+        // prompt history picker closes (the `/` menu hides while it's open).
+        self.live.history_picker = false;
         self.secret = Some(SecretDialog {
             id,
             kind,
-            reply,
+            reply: Some(reply),
             opened_at: Instant::now(),
             toggle: false,
             _open: OpenSecretDialog::start(),
@@ -167,14 +180,16 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) {
         let had_focus = self.focus_handle.contains_focused(window, cx);
-        let Some(dialog) = self.secret.take() else {
+        let Some(mut dialog) = self.secret.take() else {
             return;
         };
         if let Kind::Ask { field, .. } = &dialog.kind {
             field.update(cx, |state, cx| state.set_value("", window, cx));
         }
-        if let Some(answer) = answer
-            && let Err(SendError(mut unsent)) = dialog.reply.send(answer)
+        // Taken either way, so dropping the dialog answers nothing more.
+        let reply = dialog.reply.take();
+        if let (Some(reply), Some(answer)) = (reply, answer)
+            && let Err(SendError(mut unsent)) = reply.send(answer)
         {
             secret::wipe_answer(&mut unsent);
         }
@@ -212,9 +227,19 @@ impl SessionView {
         true
     }
 
-    /// While a secret dialog is open, the activity line says so.
-    pub(super) fn waiting_for_secret(&self) -> bool {
+    /// While a secret dialog is open, the activity line says so, and the
+    /// composer neither sends nor offers its `/` menu or prompt history.
+    pub(in crate::features::session) fn waiting_for_secret(&self) -> bool {
         self.secret.is_some()
+    }
+
+    /// Tests set when the dialog appeared instead of waiting out
+    /// `ENTER_GUARD_MS` on the clock.
+    #[cfg(test)]
+    pub(in crate::features::session) fn set_secret_opened_at(&mut self, at: Instant) {
+        if let Some(dialog) = &mut self.secret {
+            dialog.opened_at = at;
+        }
     }
 
     pub(super) fn render_secret_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -503,9 +528,13 @@ enum KeyAction {
 }
 
 /// One row of context: its label over its value; a `block` value one real
-/// line per gutter mark.
+/// line per gutter number.
 fn row(row: &Row) -> Div {
     let value = if row.block {
+        let lines = secret::block_lines(&row.value);
+        // Wide enough for the last number, so every line's text starts at
+        // the same place.
+        let digits = lines.len().to_string().len() as f32;
         v_flex()
             .w_full()
             .min_w_0()
@@ -517,20 +546,32 @@ fn row(row: &Row) -> Div {
             .font_family(ui::mono())
             .text_size(ui::code_rems(12.))
             .text_color(ui::fg())
-            .children(secret::block_lines(&row.value).into_iter().map(|line| {
+            .children(lines.into_iter().enumerate().map(move |(index, line)| {
                 let text = if line.is_empty() {
-                    // An empty line keeps its height (and its gutter mark).
+                    // An empty line keeps its height (and its number).
                     StyledText::new(" ")
                 } else {
                     plain_text(line)
                 };
+                let number = index + 1;
                 h_flex()
                     .w_full()
                     .min_w_0()
                     .items_stretch()
                     .gap_2()
-                    // Drawn by the dialog, not text: a soft-wrapped line
-                    // keeps one mark, so it never passes for a new line.
+                    // Drawn by the dialog, not text, beside the text and
+                    // never under it: each real line's first row has its
+                    // number, a soft-wrapped row only the bar, so a wrap
+                    // never passes for a new line.
+                    .child(
+                        div()
+                            .debug_selector(move || format!("secret-line-{number}"))
+                            .flex_none()
+                            .w(rems(digits * 0.6 + 0.2))
+                            .text_right()
+                            .text_color(ui::faint())
+                            .child(number.to_string()),
+                    )
                     .child(
                         div()
                             .w(px(2.))

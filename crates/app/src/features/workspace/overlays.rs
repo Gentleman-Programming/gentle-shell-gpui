@@ -14,7 +14,7 @@ impl Workspace {
     /// Show `overlay` and take the keyboard from the pane beneath it, so Esc
     /// (and typing) reach the screen and the workspace's CloseOverlay, never
     /// an agent's Abort or a terminal. `close_overlay` gives it back.
-    fn show_overlay(
+    pub(super) fn show_overlay(
         &mut self,
         overlay: Overlay,
         subscription: Subscription,

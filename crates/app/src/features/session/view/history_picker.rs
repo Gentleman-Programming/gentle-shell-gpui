@@ -15,6 +15,10 @@ impl SessionView {
     /// A composer holding long pastes or images is left alone, as ↑ leaves
     /// it: a picked prompt would replace the text and drop their tokens.
     pub(crate) fn open_history_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Not over a secret dialog, which keeps the keyboard.
+        if self.waiting_for_secret() {
+            return;
+        }
         if !self.pasted.is_empty() || !self.attachments.is_empty() {
             self.note(language::text(cx, "session.history.blocked"), cx);
             return;
@@ -55,7 +59,10 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.live.history_picker || !self.history_search.focus_handle(cx).is_focused(window) {
+        if !self.live.history_picker
+            || self.waiting_for_secret()
+            || !self.history_search.focus_handle(cx).is_focused(window)
+        {
             return false;
         }
         if key.modifiers.platform || key.modifiers.control || key.modifiers.alt {
@@ -93,7 +100,7 @@ impl SessionView {
     }
 
     pub(super) fn render_history_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.live.history_picker {
+        if !self.live.history_picker || self.waiting_for_secret() {
             return None;
         }
         let query = self.history_search.read(cx).value().to_string();

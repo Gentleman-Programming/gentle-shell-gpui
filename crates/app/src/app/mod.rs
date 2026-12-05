@@ -262,9 +262,16 @@ pub fn run(
                         request,
                         reply,
                     } => {
+                        // Reading the process tree may be slow (macOS asks
+                        // `ps` per level): off the UI thread. Awaited here, so
+                        // a `SecretGone` for this request is handled after it.
+                        let ancestors = cx
+                            .background_executor()
+                            .spawn(async move { crate::features::secret::ancestors(pid) })
+                            .await;
                         let answered = handle.update(cx, |_, window, cx| {
                             let shown = workspace.update(cx, |w, cx| {
-                                w.secret_request(id, pid, request, reply.clone(), window, cx)
+                                w.secret_request(id, &ancestors, request, reply.clone(), window, cx)
                             });
                             if matches!(shown, Ok(true)) {
                                 window.activate_window();

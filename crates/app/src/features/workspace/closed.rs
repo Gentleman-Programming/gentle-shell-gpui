@@ -516,6 +516,7 @@ mod tests {
                     browser_dock_drag: None,
                     browser_dock_room: Default::default(),
                     resume_welcome: None,
+                    secret_parked: None,
                     drop_hint: None,
                     pane_mode: false,
                     pane_mode_focus: cx.focus_handle(),

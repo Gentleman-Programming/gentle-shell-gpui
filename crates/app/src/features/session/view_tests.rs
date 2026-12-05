@@ -6427,10 +6427,23 @@ fn open_secret(
     answers
 }
 
-fn wait_out_the_enter_guard() {
-    std::thread::sleep(std::time::Duration::from_millis(
-        gentle_core::secret::ENTER_GUARD_MS,
-    ));
+/// Say the open dialog appeared `ago` (negative: not yet), instead of
+/// waiting on the clock.
+fn secret_shown(view: &Entity<SessionView>, cx: &mut VisualTestContext, ago: i64) {
+    let now = std::time::Instant::now();
+    let span = std::time::Duration::from_millis(ago.unsigned_abs());
+    let at = if ago >= 0 {
+        now.checked_sub(span)
+            .expect("the clock reaches back that far")
+    } else {
+        now + span
+    };
+    view.update(cx, |view, _| view.set_secret_opened_at(at));
+}
+
+/// Enter's guard is over.
+fn wait_out_the_enter_guard(view: &Entity<SessionView>, cx: &mut VisualTestContext) {
+    secret_shown(view, cx, gentle_core::secret::ENTER_GUARD_MS as i64);
 }
 
 /// Nothing more will come: the dialog's end of the channel is gone.
@@ -6451,13 +6464,15 @@ fn a_secret_ask_answers_the_typed_value_once_after_the_enter_guard(cx: &mut Test
     assert!(view.read_with(cx, |view, _| view.needs_you()));
 
     cx.simulate_input("canary");
-    // Enter right as the dialog appears is a keystroke meant for something else.
+    // Enter right as the dialog appears is a keystroke meant for something
+    // else: still inside the guard, by a millisecond.
+    secret_shown(&view, cx, gentle_core::secret::ENTER_GUARD_MS as i64 - 1);
     cx.simulate_keystrokes("enter");
     assert!(answers.try_recv().is_err());
     assert!(drawn(cx, "secret-dialog"));
 
     click(cx, "secret-toggle");
-    wait_out_the_enter_guard();
+    wait_out_the_enter_guard(&view, cx);
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert_eq!(
@@ -6485,9 +6500,11 @@ fn a_secret_confirm_answers_its_default_on_enter_and_either_button(cx: &mut Test
     let _count = secret_count();
     let (view, cx) = tab(cx);
     let answers = open_secret(&view, cx, 1, SECRET_CONFIRM);
+    // A clock that seems to run backwards keeps the guard up too.
+    secret_shown(&view, cx, -60_000);
     cx.simulate_keystrokes("enter");
     assert!(answers.try_recv().is_err());
-    wait_out_the_enter_guard();
+    wait_out_the_enter_guard(&view, cx);
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert_eq!(
@@ -6558,6 +6575,90 @@ fn a_secret_dialog_whose_command_is_gone_closes_without_an_answer(cx: &mut TestA
 
     // The cancel button answers, like Esc.
     let answers = open_secret(&view, cx, 9, SECRET_ASK);
+    click(cx, "secret-cancel");
+    assert_eq!(
+        answers.try_recv().unwrap(),
+        gentle_core::secret::cancelled()
+    );
+}
+
+/// L7.6/R3-004: a dialog dropped without an answer while its command still
+/// waits (its tab or window closed) answers `cancelled`, as closing the
+/// dialog does, and is off the open count.
+#[gpui::test]
+fn a_secret_dialog_dropped_without_an_answer_answers_cancelled(cx: &mut TestAppContext) {
+    let _count = secret_count();
+    let (_shown, cx) = tab(cx);
+    let view = cx.update(|window, cx| {
+        cx.new(|cx| SessionView::new(std::env::temp_dir(), None, window, cx, false))
+    });
+    let answers = open_secret(&view, cx, 1, SECRET_ASK);
+    assert_eq!(secret_dialogs_open(), 1);
+    let weak = view.downgrade();
+    drop(view);
+    cx.run_until_parked();
+    assert!(weak.upgrade().is_none(), "the tab is gone");
+    // GPUI drops a released entity's value on the next update.
+    cx.update(|_, _| {});
+    assert_eq!(
+        answers.try_recv().unwrap(),
+        gentle_core::secret::cancelled()
+    );
+    assert!(answered_once(&answers));
+    assert_eq!(secret_dialogs_open(), 0);
+}
+
+/// L7.5/R4-002: behind a secret dialog the composer sends nothing, and
+/// neither its `/` menu nor the prompt history picker shows or takes Enter;
+/// they're back once the dialog is answered.
+#[gpui::test]
+fn the_composer_is_inert_behind_a_secret_dialog(cx: &mut TestAppContext) {
+    let _count = secret_count();
+    let (tab, cx) = slash_tab(&[], cx);
+    tab.view
+        .update(cx, |view, _| view.prompt_history.record("an old prompt"));
+    type_in_composer(&tab.view, cx, "/history");
+    assert!(drawn(cx, "slash-command-0"));
+    tab.view
+        .update_in(cx, |view, window, cx| view.open_history_picker(window, cx));
+    assert!(drawn(cx, "prompt-history-picker"));
+
+    let answers = open_secret(&tab.view, cx, 1, SECRET_ASK);
+    assert!(!drawn(cx, "prompt-history-picker"), "the picker closed");
+    assert!(!drawn(cx, "slash-command-0"), "the / menu hides");
+    // The composer's Enter and its send button share this path.
+    press_enter(&tab.view, cx);
+    tab.view
+        .update_in(cx, |view, window, cx| view.open_history_picker(window, cx));
+    cx.run_until_parked();
+    assert!(!drawn(cx, "prompt-history-picker"));
+    assert_eq!(composer_text(&tab.view, cx), "/history");
+    assert!(tab.opened().is_empty(), "no screen opened");
+    assert_eq!(sent_prompts(&tab.view, cx), 0);
+    assert!(drawn(cx, "secret-dialog"));
+
+    click(cx, "secret-cancel");
+    assert_eq!(
+        answers.try_recv().unwrap(),
+        gentle_core::secret::cancelled()
+    );
+    assert!(drawn(cx, "slash-command-0"), "the / menu is back");
+    press_enter(&tab.view, cx);
+    cx.run_until_parked();
+    assert_eq!(tab.opened(), vec![Screen::PromptHistory]);
+}
+
+/// L7.3: each real line of a `block` row has its number in the gutter, so
+/// a soft-wrapped row (no number) never passes for a second line.
+#[gpui::test]
+fn each_real_line_of_a_block_row_is_numbered(cx: &mut TestAppContext) {
+    let _count = secret_count();
+    let (view, cx) = tab(cx);
+    let answers = open_secret(&view, cx, 1, SECRET_ASK);
+    assert!(drawn(cx, "secret-line-1"));
+    assert!(drawn(cx, "secret-line-2"));
+    assert!(!drawn(cx, "secret-line-3"), "two real lines, two numbers");
+    // Closed before the test ends: an open dialog would stay on the count.
     click(cx, "secret-cancel");
     assert_eq!(
         answers.try_recv().unwrap(),

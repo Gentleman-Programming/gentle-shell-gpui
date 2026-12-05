@@ -249,6 +249,8 @@ impl Workspace {
             // Tab titles, running dots and the saved conversation follow
             // each session; its other changes don't touch the chrome.
             SessionEvent::ChromeChanged => {
+                // A secret dialog may have just been answered.
+                self.restore_after_secret(window, cx);
                 let (file, conversation) = {
                     let session = session.read(cx);
                     (session.session_file(), session.conversation())
@@ -812,20 +814,24 @@ impl Workspace {
     }
 
     /// Show the pane wherever it lives: its workspace, its tab, then focus.
+    /// The workspace and tab holding `pane`, if a tab holds it.
+    pub(super) fn tab_of(&self, pane: PaneId) -> Option<(usize, usize)> {
+        self.spaces.iter().enumerate().find_map(|(s, space)| {
+            space
+                .tabs
+                .iter()
+                .position(|tab| tab.state.contains(&pane))
+                .map(|t| (s, t))
+        })
+    }
+
     pub(super) fn reveal_pane(
         &mut self,
         pane: PaneId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let found = self.spaces.iter().enumerate().find_map(|(s, space)| {
-            space
-                .tabs
-                .iter()
-                .position(|tab| tab.state.contains(&pane))
-                .map(|t| (s, t))
-        });
-        let Some((space, tab)) = found else {
+        let Some((space, tab)) = self.tab_of(pane) else {
             return;
         };
         if space != self.current {

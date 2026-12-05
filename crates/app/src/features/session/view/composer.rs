@@ -603,7 +603,8 @@ impl SessionView {
             && self.attachments.is_empty()
             && self.files.is_empty();
         let busy = self.busy();
-        let ready = self.backend.is_ready();
+        // Nothing sends while a secret dialog waits for its answer.
+        let ready = self.backend.is_ready() && !self.waiting_for_secret();
         let style = crate::features::session::input_style::style(cx);
         let stop_now = self.stoppable() && empty;
         let send_tip: SharedString = if busy {

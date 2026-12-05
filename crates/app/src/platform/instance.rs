@@ -286,20 +286,33 @@ fn browser_at(
 
 /// Hand a `gentle-secret` request from this process to the running app and
 /// wait for its answer: as long as the user takes for `ask` and `confirm`.
-pub fn secret(request: &serde_json::Value) -> Result<serde_json::Value, String> {
+/// A failure is the `{"error"}` answer to print: `no_app` when no app took
+/// the request, `closed` when the app took it and went away before
+/// answering (it quit).
+pub fn secret(request: &serde_json::Value) -> Result<serde_json::Value, serde_json::Value> {
     let path = running_record().ok_or_else(|| {
-        "this system has no data folder to find the Gentle Shell app in; \
-         set GENTLE_SHELL_GPUI_DATA_DIR to the app's data folder"
-            .to_string()
+        gentle_core::secret::error(
+            "no_app",
+            "this system has no data folder to find the Gentle Shell app in; \
+             set GENTLE_SHELL_GPUI_DATA_DIR to the app's data folder",
+        )
     })?;
     secret_at(&path, request)
 }
 
-fn secret_at(path: &Path, request: &serde_json::Value) -> Result<serde_json::Value, String> {
-    let record = read_record(path)?;
+/// What the app writes on a secret request's connection once it has handed
+/// the request to its window (before the user answers).
+const SECRET_ACCEPTED: &[u8] = b"{\"accepted\":true}\n";
+
+fn secret_at(
+    path: &Path,
+    request: &serde_json::Value,
+) -> Result<serde_json::Value, serde_json::Value> {
+    use gentle_core::secret::{error, wipe};
+    let record = read_record(path).map_err(|e| error("no_app", e))?;
     let addr = SocketAddr::from(([127, 0, 0, 1], record.port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(400))
-        .map_err(|_| "the Gentle Shell app isn't running".to_string())?;
+        .map_err(|_| error("no_app", "the Gentle Shell app isn't running"))?;
     // Only `capabilities` answers without the user.
     let capabilities = request["op"] == "capabilities";
     let _ = stream.set_read_timeout(capabilities.then(|| Duration::from_secs(10)));
@@ -314,24 +327,54 @@ fn secret_at(path: &Path, request: &serde_json::Value) -> Result<serde_json::Val
         }),
         secret_status: false,
     };
-    let mut line = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
+    let mut line = serde_json::to_vec(&message).map_err(|e| error("bad_request", e.to_string()))?;
     line.push(b'\n');
-    stream.write_all(&line).map_err(|e| e.to_string())?;
-    let mut reply = String::new();
-    let read = BufReader::new(stream).read_line(&mut reply);
-    let answer = match read {
-        Ok(_) => serde_json::from_str(reply.trim()).map_err(|_| "the app didn't answer".into()),
-        Err(_) => Err("the app didn't answer in time".to_string()),
-    };
-    gentle_core::secret::wipe(reply);
-    answer
+    stream
+        .write_all(&line)
+        .map_err(|e| error("no_app", e.to_string()))?;
+    // The app says it has the request, then answers once the user does. The
+    // connection ending after that means the app went away (it quit); before
+    // it, that no app took it (an older one answers an Open request's "ok").
+    let mut reader = BufReader::new(stream);
+    let mut accepted = false;
+    loop {
+        let mut reply = String::new();
+        let read = reader.read_line(&mut reply);
+        if matches!(read, Ok(n) if n > 0) && !accepted && reply.as_bytes() == SECRET_ACCEPTED {
+            accepted = true;
+            continue;
+        }
+        let answer = match read {
+            Ok(n) if n > 0 => serde_json::from_str(reply.trim()).ok(),
+            _ => None,
+        };
+        wipe(reply);
+        return answer.ok_or_else(|| {
+            if accepted {
+                error("closed", "the app closed before the user answered")
+            } else {
+                error(
+                    "no_app",
+                    "the app didn't answer (an app older than gentle-secret can't)",
+                )
+            }
+        });
+    }
 }
 
-/// Whether the running app shows a secret dialog; false when no app answers.
+/// Whether the running app shows a secret dialog (`gentle-screen
+/// screenshot` refuses while it does).
 pub fn secret_dialog_open() -> bool {
     running_record().is_some_and(|path| secret_dialog_open_at(&path))
 }
 
+/// Fails closed: false only when no app is recorded at `path` or none takes
+/// the connection (refused, or a stale record's port timing out). Once an
+/// app took it, anything but a clear "0" (no answer in time, a hang-up, a
+/// malformed answer) counts as a dialog open, so a stalled or broken app
+/// never lets a picture through. The trade-off: an app older than
+/// `gentle-secret` takes the probe for an Open request (it answers "ok" and
+/// may bring its window forward), so screenshots refuse until it is updated.
 fn secret_dialog_open_at(path: &Path) -> bool {
     let Some(record) = record(path) else {
         return false;
@@ -350,14 +393,17 @@ fn secret_dialog_open_at(path: &Path) -> bool {
         secret_status: true,
     };
     let Ok(mut line) = serde_json::to_vec(&message) else {
-        return false;
+        return true;
     };
     line.push(b'\n');
     if stream.write_all(&line).is_err() {
-        return false;
+        return true;
     }
     let mut reply = String::new();
-    BufReader::new(stream).read_line(&mut reply).is_ok() && reply.trim() == "1"
+    match BufReader::new(stream).read_line(&mut reply) {
+        Ok(_) => reply.trim() != "0",
+        Err(_) => true,
+    }
 }
 
 /// None means no connection was made; an error after connecting must not be retried.
@@ -561,7 +607,8 @@ fn answer_secret(
     ask: SecretAsk,
     tx: &async_channel::Sender<Incoming>,
 ) {
-    use gentle_core::secret::{Request, error, wipe, wipe_answer};
+    use gentle_core::secret::{Request, answer_line, error, wipe_answer, wipe_bytes};
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let mut answer = match Request::parse(&ask.request.to_string()) {
         Err(message) => error("bad_request", message),
         Ok(request) => {
@@ -575,6 +622,9 @@ fn answer_secret(
             if tx.send_blocking(asked).is_err() {
                 error("closed", "the app is closing")
             } else {
+                // The command can now tell the app quitting (`closed`) from
+                // no app taking the request (`no_app`).
+                let _ = stream.write_all(SECRET_ACCEPTED);
                 match wait_for_answer(&stream, &answers) {
                     Some(answer) => answer,
                     None => {
@@ -589,12 +639,12 @@ fn answer_secret(
             }
         }
     };
-    let mut line = answer.to_string();
-    line.push('\n');
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.write_all(line.as_bytes());
+    // Serialized once into a buffer sized up front, so no reallocation
+    // leaves a copy of the value behind.
+    let line = answer_line(&answer);
+    let _ = stream.write_all(&line);
     wipe_answer(&mut answer);
-    wipe(line);
+    wipe_bytes(line);
 }
 
 /// The app's answer, or None when the command that asked went away first.
@@ -804,6 +854,105 @@ mod tests {
         // No app answering means no dialog.
         std::fs::write(&path, r#"{"port":1,"token":"x","pid":1}"#).unwrap();
         assert!(!super::secret_dialog_open_at(&path));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// A fake app at `path` on a listener of its own: `serve` gets each
+    /// connection (with its request line read), if any.
+    fn fake_app(
+        path: &std::path::Path,
+        serve: Option<fn(std::net::TcpStream)>,
+    ) -> std::net::TcpListener {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, format!(r#"{{"port":{port},"token":"x","pid":1}}"#)).unwrap();
+        if let Some(serve) = serve {
+            let accepting = listener.try_clone().unwrap();
+            std::thread::spawn(move || {
+                for stream in accepting.incoming().flatten() {
+                    let mut line = String::new();
+                    let _ = std::io::BufRead::read_line(
+                        &mut std::io::BufReader::new(&stream),
+                        &mut line,
+                    );
+                    serve(stream);
+                }
+            });
+        }
+        listener
+    }
+
+    /// R1/R3-001/R4-001: once an app took the connection, anything but a
+    /// clear "no dialog" counts as a dialog open, so a stalled, older or
+    /// broken app never lets a screenshot through.
+    #[test]
+    fn the_screenshot_guard_fails_closed_once_an_app_is_reached() {
+        use std::io::Write as _;
+        let path = secret_test_path("fail-closed");
+        // Its accept loop stalled: connected, never answered.
+        let _stalled = fake_app(&path, None);
+        assert!(super::secret_dialog_open_at(&path), "no answer");
+        // An older app takes the probe for an Open request and says "ok".
+        let _older = fake_app(
+            &path,
+            Some(|mut s| {
+                let _ = s.write_all(b"ok\n");
+            }),
+        );
+        assert!(super::secret_dialog_open_at(&path), "malformed answer");
+        // It hangs up without a word.
+        let _hangs_up = fake_app(&path, Some(drop));
+        assert!(super::secret_dialog_open_at(&path), "closed without answer");
+        // A clear "no" is the only way to closed.
+        let _no = fake_app(
+            &path,
+            Some(|mut s| {
+                let _ = s.write_all(b"0\n");
+            }),
+        );
+        assert!(!super::secret_dialog_open_at(&path));
+        // Nothing listening (refused) or nothing recorded: no app, no dialog.
+        let port = fake_app(&path, None).local_addr().unwrap().port();
+        std::fs::write(&path, format!(r#"{{"port":{port},"token":"x","pid":1}}"#)).unwrap();
+        assert!(!super::secret_dialog_open_at(&path), "refused");
+        std::fs::remove_file(&path).unwrap();
+        assert!(!super::secret_dialog_open_at(&path), "no record");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// L8: an app that took the request and then went away (it quit while
+    /// the user was being asked) is `closed`; one that never took it is
+    /// `no_app`.
+    #[test]
+    fn a_secret_request_tells_an_app_that_left_from_no_app() {
+        use std::io::Write as _;
+        let ask = serde_json::json!({"op": "ask", "title": "t"});
+        let kind = |answer: Result<serde_json::Value, serde_json::Value>| {
+            answer.unwrap_err()["error"]["kind"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let path = secret_test_path("left");
+        let _quit = fake_app(
+            &path,
+            Some(|mut s| {
+                let _ = s.write_all(super::SECRET_ACCEPTED);
+            }),
+        );
+        assert_eq!(kind(super::secret_at(&path, &ask)), "closed");
+        let _older = fake_app(
+            &path,
+            Some(|mut s| {
+                let _ = s.write_all(b"ok\n");
+            }),
+        );
+        assert_eq!(kind(super::secret_at(&path, &ask)), "no_app");
+        let _hangs_up = fake_app(&path, Some(drop));
+        assert_eq!(kind(super::secret_at(&path, &ask)), "no_app");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(kind(super::secret_at(&path, &ask)), "no_app");
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
