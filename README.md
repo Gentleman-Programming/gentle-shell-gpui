@@ -623,6 +623,8 @@ A loopback dev-server URL printed by a shell tool (`http://localhost:5173`, `127
 
 **And desktop apps**: `gentle-screen` (and the `screen` tool) launches an app an agent built, lists its windows, takes screenshots that show in the conversation, and clicks, types, presses keys and scrolls in it, so the agent checks its own work. Input only reaches apps `gentle-screen launch` started (and their child processes), never one you're using. macOS asks once to let Gentle Shell record the screen and control the computer (Accessibility); Linux needs X11 (or XWayland).
 
+**Extensions ask for secrets in the app**: `gentle-secret` shows a masked dialog over the conversation that asked (with a reveal button, a character counter and an optional "also save to the vault" checkbox), so a credential never goes through the chat. The secret only goes to the command that asked; the model's text in the dialog is shown as plain text, and `gentle-browser` and `gentle-screen` can't read or drive it.
+
 ---
 
 ### Devices — Simulators and emulators inside the app
