@@ -15,14 +15,16 @@ fn main() {
     features::diagnostics::crash::install();
     // What the diagnostics' startup steps count from.
     shared::diagnostics::mark_launch();
-    // `gentle-device …`, `gentle-browser …` and `gentle-screen …` (the
-    // agents' commands) and `--diagnostics-report` run here and exit.
+    // `gentle-device …`, `gentle-browser …`, `gentle-screen …` and
+    // `gentle-secret …` (the agents' commands) and `--diagnostics-report`
+    // run here and exit.
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("workspace") => std::process::exit(workspace_cli::run(args.collect())),
         Some("--device") => std::process::exit(features::devices::cli::run(args.collect())),
         Some("--browser") => std::process::exit(features::browser::cli::run(args.collect())),
         Some("--screen") => std::process::exit(features::screen::cli::run(args.collect())),
+        Some("--secret") => std::process::exit(features::secret::cli::run(args.collect())),
         Some(features::diagnostics::REPORT_FLAG) => std::process::exit(
             features::diagnostics::print_report(args.next().map(Into::into)),
         ),

@@ -6526,3 +6526,684 @@ fn a_path_keeps_its_menu_over_an_answer_selection(cx: &mut TestAppContext) {
     assert_eq!(warnings(cx), 0, "no copied toast from the answer's menu");
     let _ = std::fs::remove_file(file);
 }
+
+// ── `gentle-secret` dialogs ──────────────────────────────────────────────────
+
+const SECRET_ASK: &str = r#"{"op":"ask","title":"Secret requested",
+    "rows":[{"label":"Command","value":"ssh host ./tool\nrm -rf x","block":true}],
+    "toggle":{"label":"Also save to the vault","suggested":true}}"#;
+
+const SECRET_CONFIRM: &str = r#"{"op":"confirm","title":"Run with vault secret",
+    "question":"Run it?","approveLabel":"Run","defaultAnswer":"approve"}"#;
+
+/// Holds the open-dialog count for the test: tests run in parallel.
+fn secret_count() -> std::sync::MutexGuard<'static, ()> {
+    crate::platform::instance::SECRET_COUNT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn secret_dialogs_open() -> usize {
+    crate::platform::instance::SECRET_DIALOGS_OPEN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Show secret request `id` (`json`) on the tab; its answer arrives on the
+/// receiver.
+fn open_secret(
+    view: &Entity<SessionView>,
+    cx: &mut VisualTestContext,
+    id: u64,
+    json: &str,
+) -> std::sync::mpsc::Receiver<Value> {
+    let request = gentle_core::secret::Request::parse(json).unwrap();
+    let (reply, answers) = std::sync::mpsc::channel();
+    view.update_in(cx, |view, window, cx| {
+        view.open_secret_dialog(id, request, reply, window, cx)
+    });
+    cx.run_until_parked();
+    answers
+}
+
+/// Say the open dialog appeared `ago` (negative: not yet), instead of
+/// waiting on the clock.
+fn secret_shown(view: &Entity<SessionView>, cx: &mut VisualTestContext, ago: i64) {
+    let now = std::time::Instant::now();
+    let span = std::time::Duration::from_millis(ago.unsigned_abs());
+    let at = if ago >= 0 {
+        now.checked_sub(span)
+            .expect("the clock reaches back that far")
+    } else {
+        now + span
+    };
+    view.update(cx, |view, _| view.set_secret_opened_at(at));
+}
+
+/// Enter's guard is over.
+fn wait_out_the_enter_guard(view: &Entity<SessionView>, cx: &mut VisualTestContext) {
+    secret_shown(view, cx, gentle_core::secret::ENTER_GUARD_MS as i64);
+}
+
+/// Nothing more will come: the dialog's end of the channel is gone.
+fn answered_once(answers: &std::sync::mpsc::Receiver<Value>) -> bool {
+    matches!(
+        answers.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    )
+}
+
+#[gpui::test]
+fn a_secret_ask_answers_the_typed_value_once_after_the_enter_guard(cx: &mut TestAppContext) {
+    let _count = secret_count();
+    let (view, cx) = tab(cx);
+    let answers = open_secret(&view, cx, 1, SECRET_ASK);
+    assert!(drawn(cx, "secret-dialog"));
+    assert_eq!(secret_dialogs_open(), 1);
+    assert!(view.read_with(cx, |view, _| view.needs_you()));
+
+    cx.simulate_input("canary");
+    // Enter right as the dialog appears is a keystroke meant for something
+    // else: it just appeared, the whole guard ahead (R3-001: never a
+    // millisecond from its end, which a slow run would pass).
+    secret_shown(&view, cx, 0);
+    cx.simulate_keystrokes("enter");
+    assert!(answers.try_recv().is_err());
+    assert!(drawn(cx, "secret-dialog"));
+
+    click(cx, "secret-toggle");
+    wait_out_the_enter_guard(&view, cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        answers.try_recv().unwrap(),
+        gentle_core::secret::answered("canary", true)
+    );
+    assert!(answered_once(&answers));
+    assert!(!drawn(cx, "secret-dialog"));
+    assert_eq!(secret_dialogs_open(), 0);
+    assert!(!view.read_with(cx, |view, _| view.needs_you()));
+
+    // The next dialog starts over: an empty field and the toggle off. An
+    // empty value is a cancel.
+    let answers = open_secret(&view, cx, 2, SECRET_ASK);
+    click(cx, "secret-submit");
+    assert_eq!(
+        answers.try_recv().unwrap(),
+        gentle_core::secret::cancelled()
+    );
+    assert!(answered_once(&answers));
+}
+
+#[gpui::test]
+fn a_secret_confirm_answers_its_default_on_enter_and_either_button(cx: &mut TestAppContext) {
+    let _count = secret_count();
+    let (view, cx) = tab(cx);
+    let answers = open_secret(&view, cx, 1, SECRET_CONFIRM);
+    // A clock that seems to run backwards keeps the guard up too.
+    secret_shown(&view, cx, -60_000);
+    cx.simulate_keystrokes("enter");
+    assert!(answers.try_recv().is_err());
+    wait_out_the_enter_guard(&view, cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        answers.try_recv().unwrap(),
+        gentle_core::secret::confirmed(true)
+    );
+
+    let answers = open_secret(&view, cx, 2, SECRET_CONFIRM);
+    click(cx, "secret-reject");
+    assert_eq!(
+        answers.try_recv().unwrap(),
+        gentle_core::secret::confirmed(false)
+    );
+    let answers = open_secret(&view, cx, 3, SECRET_CONFIRM);
+    click(cx, "secret-approve");
+    assert_eq!(
+        answers.try_recv().unwrap(),
+        gentle_core::secret::confirmed(true)
+    );
+    assert_eq!(secret_dialogs_open(), 0);
+}
+
+#[gpui::test]
+fn a_second_secret_request_is_busy_and_esc_cancels_the_first(cx: &mut TestAppContext) {
+    let _count = secret_count();
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        cx.bind_keys([gpui_kit::KeyBinding::new(
+            "escape",
+            super::Abort,
+            Some(super::CONTEXT),
+        )])
+    });
+    let first = open_secret(&view, cx, 1, SECRET_ASK);
+    cx.simulate_input("canary");
+    let second = open_secret(&view, cx, 2, SECRET_CONFIRM);
+    assert_eq!(
+        second.try_recv().unwrap()["error"]["kind"],
+        Value::from("busy")
+    );
+    assert_eq!(secret_dialogs_open(), 1);
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(first.try_recv().unwrap(), gentle_core::secret::cancelled());
+    assert!(!drawn(cx, "secret-dialog"));
+    assert_eq!(secret_dialogs_open(), 0);
+}
+
+#[gpui::test]
+fn a_secret_dialog_whose_command_is_gone_closes_without_an_answer(cx: &mut TestAppContext) {
+    let _count = secret_count();
+    let (view, cx) = tab(cx);
+    let answers = open_secret(&view, cx, 7, SECRET_ASK);
+    cx.simulate_input("canary");
+    // Another request's command ending leaves this one alone.
+    view.update_in(cx, |view, window, cx| {
+        view.close_secret_dialog(8, window, cx)
+    });
+    assert!(drawn(cx, "secret-dialog"));
+
+    view.update_in(cx, |view, window, cx| {
+        view.close_secret_dialog(7, window, cx)
+    });
+    assert!(!drawn(cx, "secret-dialog"));
+    assert!(answered_once(&answers));
+    assert_eq!(secret_dialogs_open(), 0);
+
+    // The cancel button answers, like Esc.
+    let answers = open_secret(&view, cx, 9, SECRET_ASK);
+    click(cx, "secret-cancel");
+    assert_eq!(
+        answers.try_recv().unwrap(),
+        gentle_core::secret::cancelled()
+    );
+}
+
+/// L7.6/R3-004: a dialog dropped without an answer while its command still
+/// waits (its tab or window closed) answers `cancelled`, as closing the
+/// dialog does, and is off the open count.
+#[gpui::test]
+fn a_secret_dialog_dropped_without_an_answer_answers_cancelled(cx: &mut TestAppContext) {
+    let _count = secret_count();
+    let (_shown, cx) = tab(cx);
+    let view = cx.update(|window, cx| {
+        cx.new(|cx| SessionView::new(std::env::temp_dir(), None, window, cx, false))
+    });
+    let answers = open_secret(&view, cx, 1, SECRET_ASK);
+    assert_eq!(secret_dialogs_open(), 1);
+    let weak = view.downgrade();
+    drop(view);
+    cx.run_until_parked();
+    assert!(weak.upgrade().is_none(), "the tab is gone");
+    // GPUI drops a released entity's value on the next update.
+    cx.update(|_, _| {});
+    assert_eq!(
+        answers.try_recv().unwrap(),
+        gentle_core::secret::cancelled()
+    );
+    assert!(answered_once(&answers));
+    assert_eq!(secret_dialogs_open(), 0);
+}
+
+/// An extension dialog arriving (request `ui-1`).
+fn push_extension_dialog(view: &Entity<SessionView>, cx: &mut VisualTestContext, method: UiMethod) {
+    push_extension_dialog_as(view, cx, "ui-1", method);
+}
+
+/// An extension dialog arriving as request `id`.
+fn push_extension_dialog_as(
+    view: &Entity<SessionView>,
+    cx: &mut VisualTestContext,
+    id: &str,
+    method: UiMethod,
+) {
+    push_extension_dialog_timed(view, cx, id, None, method);
+}
+
+/// An extension dialog arriving as request `id`, given up after `timeout`
+/// milliseconds when set.
+fn push_extension_dialog_timed(
+    view: &Entity<SessionView>,
+    cx: &mut VisualTestContext,
+    id: &str,
+    timeout: Option<u64>,
+    method: UiMethod,
+) {
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            vec![pi_rpc::Incoming::Ui(UiRequest {
+                id: id.into(),
+                timeout,
+                method,
+            })],
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+}
+
+/// PR #517 review: an extension `input` arriving behind a secret dialog
+/// takes neither the keyboard nor the secret; Enter answers the secret
+/// dialog only, and the extension's field gets the keyboard afterwards.
+#[gpui::test]
+fn an_extension_input_behind_a_secret_dialog_never_gets_the_secret(cx: &mut TestAppContext) {
+    let _count = secret_count();
+    let (view, cx) = tab(cx);
+    let answers = open_secret(&view, cx, 1, SECRET_ASK);
+    cx.simulate_input("can");
+    push_extension_dialog(
+        &view,
+        cx,
+        UiMethod::Input {
+            title: "Name".into(),
+            placeholder: Some("your name".into()),
+        },
+    );
+    cx.simulate_input("ary");
+    wait_out_the_enter_guard(&view, cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        answers.try_recv().unwrap(),
+        gentle_core::secret::answered("canary", false)
+    );
+    assert_eq!(
+        view.read_with(cx, |view, _| view.extension.dialogs.len()),
+        1,
+        "the extension dialog is still unanswered"
+    );
+    // Now the extension dialog shows, its field ready and holding the keyboard.
+    cx.simulate_input("Ada");
+    assert_eq!(extension_field(&view, cx), "Ada");
+}
+
+/// The extension dialog field's text.
+fn extension_field(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> String {
+    view.read_with(cx, |view, cx| {
+        view.dialog_input.read(cx).value().to_string()
+    })
+}
+
+/// PR #517 review: an extension `confirm` arriving mid-typing doesn't take
+/// the keyboard from the secret's field, so Enter never submits half a value.
+#[gpui::test]
+fn an_extension_confirm_behind_a_secret_dialog_keeps_its_field_focused(cx: &mut TestAppContext) {
+    let _count = secret_count();
+    let (view, cx) = tab(cx);
+    let answers = open_secret(&view, cx, 1, SECRET_ASK);
+    cx.simulate_input("can");
+    push_extension_dialog(
+        &view,
+        cx,
+        UiMethod::Confirm {
+            title: "Proceed?".into(),
+            message: String::new(),
+        },
+    );
+    cx.simulate_input("ary");
+    wait_out_the_enter_guard(&view, cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        answers.try_recv().unwrap(),
+        gentle_core::secret::answered("canary", false)
+    );
+    assert_eq!(
+        view.read_with(cx, |view, _| view.extension.dialogs.len()),
+        1
+    );
+}
+
+/// An extension `input` waiting behind a secret dialog gets the keyboard
+/// when the agent aborts the secret's command, too.
+#[gpui::test]
+fn a_waiting_extension_input_gets_the_keyboard_after_an_abort(cx: &mut TestAppContext) {
+    let _count = secret_count();
+    let (view, cx) = tab(cx);
+    let answers = open_secret(&view, cx, 1, SECRET_ASK);
+    cx.simulate_input("sec");
+    push_extension_dialog(
+        &view,
+        cx,
+        UiMethod::Input {
+            title: "Name".into(),
+            placeholder: Some("your name".into()),
+        },
+    );
+    view.update_in(cx, |view, window, cx| {
+        view.close_secret_dialog(1, window, cx)
+    });
+    cx.run_until_parked();
+    assert!(answered_once(&answers));
+    cx.simulate_input("Ada");
+    assert_eq!(extension_field(&view, cx), "Ada");
+}
+
+/// An extension `editor` waiting behind a secret dialog shows its prefill
+/// once the secret is answered.
+#[gpui::test]
+fn a_waiting_extension_editor_gets_its_prefill_after_the_secret(cx: &mut TestAppContext) {
+    let _count = secret_count();
+    let (view, cx) = tab(cx);
+    let answers = open_secret(&view, cx, 1, SECRET_ASK);
+    cx.simulate_input("canary");
+    push_extension_dialog(
+        &view,
+        cx,
+        UiMethod::Editor {
+            title: "Edit".into(),
+            prefill: Some("draft".into()),
+        },
+    );
+    wait_out_the_enter_guard(&view, cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        answers.try_recv().unwrap(),
+        gentle_core::secret::answered("canary", false)
+    );
+    assert_eq!(extension_field(&view, cx), "draft");
+}
+
+/// What the user already typed in an extension field outlives a secret
+/// dialog shown over it.
+#[gpui::test]
+fn extension_typing_survives_a_secret_dialog(cx: &mut TestAppContext) {
+    let _count = secret_count();
+    let (view, cx) = tab(cx);
+    push_extension_dialog(
+        &view,
+        cx,
+        UiMethod::Input {
+            title: "Name".into(),
+            placeholder: None,
+        },
+    );
+    cx.simulate_input("Ad");
+    let _answers = open_secret(&view, cx, 1, SECRET_ASK);
+    cx.simulate_input("x");
+    view.update_in(cx, |view, window, cx| view.cancel_secret(window, cx));
+    cx.run_until_parked();
+    assert_eq!(extension_field(&view, cx), "Ad");
+    // R3-003: the field has the keyboard back after the cancel.
+    cx.simulate_input("a");
+    assert_eq!(extension_field(&view, cx), "Ada");
+}
+
+/// An extension `input` that expires (`ui-0`, 1 s) and an `editor` queued
+/// behind it (`ui-1`).
+fn push_expiring_input_then_editor(view: &Entity<SessionView>, cx: &mut VisualTestContext) {
+    push_extension_dialog_timed(
+        view,
+        cx,
+        "ui-0",
+        Some(1000),
+        UiMethod::Input {
+            title: "Name".into(),
+            placeholder: None,
+        },
+    );
+    push_extension_dialog(
+        view,
+        cx,
+        UiMethod::Editor {
+            title: "Edit".into(),
+            prefill: Some("draft".into()),
+        },
+    );
+}
+
+/// The front dialog's timeout ends.
+fn expire_the_front_dialog(cx: &mut VisualTestContext) {
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(2000));
+    cx.run_until_parked();
+}
+
+/// R3-001 (L25): an extension dialog promoted to the front by the one before
+/// it expiring, while a secret dialog is open, shows its prefill and gets the
+/// keyboard once the secret closes.
+#[gpui::test]
+fn a_dialog_promoted_by_an_expiry_behind_a_secret_gets_its_prefill(cx: &mut TestAppContext) {
+    let _count = secret_count();
+    let (view, cx) = tab(cx);
+    let _answers = open_secret(&view, cx, 1, SECRET_ASK);
+    push_expiring_input_then_editor(&view, cx);
+    expire_the_front_dialog(cx);
+    view.update_in(cx, |view, window, cx| view.cancel_secret(window, cx));
+    cx.run_until_parked();
+    assert_eq!(extension_field(&view, cx), "draft");
+    // The keyboard is in the field (the caret starts at its beginning, as
+    // for any prefilled editor).
+    cx.simulate_input("!");
+    assert_eq!(extension_field(&view, cx), "!draft");
+}
+
+/// An extension dialog promoted to the front by the one before it expiring
+/// shows its prefill and has the keyboard.
+#[gpui::test]
+fn a_dialog_promoted_by_an_expiry_gets_its_prefill(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    push_expiring_input_then_editor(&view, cx);
+    expire_the_front_dialog(cx);
+    assert_eq!(
+        view.read_with(cx, |view, _| view.extension.dialogs.len()),
+        1
+    );
+    assert_eq!(extension_field(&view, cx), "draft");
+    // The keyboard is in the field (the caret starts at its beginning, as
+    // for any prefilled editor).
+    cx.simulate_input("!");
+    assert_eq!(extension_field(&view, cx), "!draft");
+}
+
+/// An extension `input` arriving behind a secret dialog starts empty even
+/// when the secret closes without the keyboard: never the previous answer.
+#[gpui::test]
+fn a_waiting_extension_input_starts_empty_when_the_secret_closes_unfocused(
+    cx: &mut TestAppContext,
+) {
+    let _count = secret_count();
+    let (view, cx) = tab(cx);
+    push_extension_dialog_as(
+        &view,
+        cx,
+        "ui-0",
+        UiMethod::Input {
+            title: "First".into(),
+            placeholder: None,
+        },
+    );
+    cx.simulate_input("old");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let _answers = open_secret(&view, cx, 1, SECRET_ASK);
+    cx.update(|window, cx| window.blur(cx));
+    push_extension_dialog(
+        &view,
+        cx,
+        UiMethod::Input {
+            title: "Second".into(),
+            placeholder: Some("new".into()),
+        },
+    );
+    view.update_in(cx, |view, window, cx| {
+        view.close_secret_dialog(1, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(extension_field(&view, cx), "");
+}
+
+/// R3-003: the app quitting while a dialog waits answers `closed`, never
+/// `cancelled` (quitting isn't the user saying no), and nothing more once
+/// the dialog goes. The quit hook's body is called directly: quitting the
+/// test app mid-test crashes GPUI's test context on macOS.
+#[gpui::test]
+fn a_secret_dialog_answers_closed_when_the_app_quits(cx: &mut TestAppContext) {
+    let _count = secret_count();
+    let (_shown, cx) = tab(cx);
+    let view = cx.update(|window, cx| {
+        cx.new(|cx| SessionView::new(std::env::temp_dir(), None, window, cx, false))
+    });
+    let answers = open_secret(&view, cx, 1, SECRET_ASK);
+    view.update(cx, |view, _| view.answer_secret_closed());
+    assert_eq!(answers.try_recv().unwrap()["error"]["kind"], "closed");
+    // The windows going with the app drop the dialog: no `cancelled` after.
+    drop(view);
+    cx.run_until_parked();
+    cx.update(|_, _| {});
+    assert!(answered_once(&answers));
+    assert_eq!(secret_dialogs_open(), 0);
+}
+
+/// L7.5/R4-002: behind a secret dialog the composer sends nothing, and
+/// neither its `/` menu nor the prompt history picker shows or takes Enter;
+/// they're back once the dialog is answered.
+#[gpui::test]
+fn the_composer_is_inert_behind_a_secret_dialog(cx: &mut TestAppContext) {
+    let _count = secret_count();
+    let (tab, cx) = slash_tab(&[], cx);
+    tab.view
+        .update(cx, |view, _| view.prompt_history.record("an old prompt"));
+    type_in_composer(&tab.view, cx, "/history");
+    assert!(drawn(cx, "slash-command-0"));
+    tab.view
+        .update_in(cx, |view, window, cx| view.open_history_picker(window, cx));
+    assert!(drawn(cx, "prompt-history-picker"));
+
+    let answers = open_secret(&tab.view, cx, 1, SECRET_ASK);
+    assert!(!drawn(cx, "prompt-history-picker"), "the picker closed");
+    assert!(!drawn(cx, "slash-command-0"), "the / menu hides");
+    // The composer's Enter and its send button share this path.
+    press_enter(&tab.view, cx);
+    tab.view
+        .update_in(cx, |view, window, cx| view.open_history_picker(window, cx));
+    cx.run_until_parked();
+    assert!(!drawn(cx, "prompt-history-picker"));
+    assert_eq!(composer_text(&tab.view, cx), "/history");
+    assert!(tab.opened().is_empty(), "no screen opened");
+    assert_eq!(sent_prompts(&tab.view, cx), 0);
+    assert!(drawn(cx, "secret-dialog"));
+
+    click(cx, "secret-cancel");
+    assert_eq!(
+        answers.try_recv().unwrap(),
+        gentle_core::secret::cancelled()
+    );
+    assert!(drawn(cx, "slash-command-0"), "the / menu is back");
+    press_enter(&tab.view, cx);
+    cx.run_until_parked();
+    assert_eq!(tab.opened(), vec![Screen::PromptHistory]);
+}
+
+/// L7.3: each real line of a `block` row has its number in the gutter, so
+/// a soft-wrapped row (no number) never passes for a second line.
+#[gpui::test]
+fn each_real_line_of_a_block_row_is_numbered(cx: &mut TestAppContext) {
+    let _count = secret_count();
+    let (view, cx) = tab(cx);
+    let answers = open_secret(&view, cx, 1, SECRET_ASK);
+    assert!(drawn(cx, "secret-line-1"));
+    assert!(drawn(cx, "secret-line-2"));
+    assert!(!drawn(cx, "secret-line-3"), "two real lines, two numbers");
+    // Closed before the test ends: an open dialog would stay on the count.
+    click(cx, "secret-cancel");
+    assert_eq!(
+        answers.try_recv().unwrap(),
+        gentle_core::secret::cancelled()
+    );
+}
+
+fn an_input(title: &str) -> UiMethod {
+    UiMethod::Input {
+        title: title.into(),
+        placeholder: Some("ph".into()),
+    }
+}
+
+/// An expiry while a secret dialog is open leaves it the keyboard: what is
+/// typed afterwards goes to the secret, never to the uncovered field.
+#[gpui::test]
+fn an_expiry_behind_a_secret_leaves_it_the_keyboard(cx: &mut TestAppContext) {
+    let _count = secret_count();
+    let (view, cx) = tab(cx);
+    let answers = open_secret(&view, cx, 1, SECRET_ASK);
+    cx.simulate_input("can");
+    push_expiring_input_then_editor(&view, cx);
+    expire_the_front_dialog(cx);
+    cx.simulate_input("ary");
+    assert_eq!(extension_field(&view, cx), "draft");
+    wait_out_the_enter_guard(&view, cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        answers.try_recv().unwrap(),
+        gentle_core::secret::answered("canary", false)
+    );
+    assert_eq!(view.read_with(cx, |v, _| v.extension.dialogs.len()), 1);
+}
+
+/// An expiry never takes the keyboard from outside the conversation.
+#[gpui::test]
+fn an_expiry_leaves_focus_held_elsewhere(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    push_expiring_input_then_editor(&view, cx);
+    let other = cx.update(|_, cx| cx.focus_handle());
+    cx.update(|window, cx| window.focus(&other, cx));
+    expire_the_front_dialog(cx);
+    assert!(cx.update(|window, _| other.is_focused(window)));
+    assert_eq!(extension_field(&view, cx), "draft");
+}
+
+/// The expiry of a dialog waiting behind the front one keeps the front
+/// dialog's typing and keyboard.
+#[gpui::test]
+fn a_non_front_expiry_changes_nothing(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    push_extension_dialog_as(&view, cx, "ui-0", an_input("Name"));
+    push_extension_dialog_timed(
+        &view,
+        cx,
+        "ui-1",
+        Some(1000),
+        UiMethod::Editor {
+            title: "E".into(),
+            prefill: Some("draft".into()),
+        },
+    );
+    cx.simulate_input("Ad");
+    expire_the_front_dialog(cx);
+    let front = view.read_with(cx, |v, _| v.extension.dialogs.front().unwrap().id.clone());
+    assert_eq!(front, "ui-0");
+    cx.simulate_input("a");
+    assert_eq!(extension_field(&view, cx), "Ada");
+}
+
+/// The last dialog expiring hands the keyboard to the composer, but never
+/// while a secret dialog is open.
+#[gpui::test]
+fn the_last_expiry_focuses_the_composer_only_without_a_secret(cx: &mut TestAppContext) {
+    use gpui_kit::Focusable as _;
+    let _count = secret_count();
+    let (view, cx) = tab(cx);
+    push_extension_dialog_timed(&view, cx, "ui-0", Some(1000), an_input("Name"));
+    expire_the_front_dialog(cx);
+    assert!(view.update_in(cx, |v, w, cx| {
+        v.composer.read(cx).focus_handle(cx).is_focused(w)
+    }));
+
+    let answers = open_secret(&view, cx, 1, SECRET_ASK);
+    cx.simulate_input("can");
+    push_extension_dialog_timed(&view, cx, "ui-1", Some(1000), an_input("Name"));
+    expire_the_front_dialog(cx);
+    cx.simulate_input("ary");
+    wait_out_the_enter_guard(&view, cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        answers.try_recv().unwrap(),
+        gentle_core::secret::answered("canary", false)
+    );
+}

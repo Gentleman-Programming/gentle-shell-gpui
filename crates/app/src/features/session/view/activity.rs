@@ -97,6 +97,12 @@ impl SessionView {
                     )
                 }
             });
+        // A `gentle-secret` dialog open here comes before any question.
+        let question = if self.waiting_for_secret() {
+            Some((IconName::KeyRound, language::text(cx, "secret.waiting")))
+        } else {
+            question.map(|text| (IconName::MessageSquare, text))
+        };
 
         let stopping_word = language::text(cx, "session.activity.stopping");
         let waiting_for = language::text(cx, "session.activity.waiting.prefix");
@@ -108,13 +114,13 @@ impl SessionView {
             .gap_2()
             .overflow_hidden()
             .whitespace_nowrap()
-            .when_some(question, |this, question| {
+            .when_some(question, |this, (icon, question)| {
                 this.child(
                     h_flex()
                         .min_w_0()
                         .gap_1()
                         .text_color(ui::warning())
-                        .child(Icon::new(IconName::MessageSquare).xsmall())
+                        .child(Icon::new(icon).xsmall())
                         .child(
                             div()
                                 .min_w_0()

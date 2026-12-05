@@ -261,6 +261,48 @@ pub fn run(
                         }
                         continue;
                     }
+                    // A secret dialog waits for the human: once shown it
+                    // pulls the window forward.
+                    instance::Incoming::Secret {
+                        id,
+                        pid,
+                        request,
+                        reply,
+                    } => {
+                        // Reading the process tree may be slow (macOS asks
+                        // `ps` per level): off the UI thread. Awaited here, so
+                        // a `SecretGone` for this request is handled after it.
+                        let ancestors = cx
+                            .background_executor()
+                            .spawn(async move { crate::features::secret::ancestors(pid) })
+                            .await;
+                        let answered = handle.update(cx, |_, window, cx| {
+                            let shown = workspace.update(cx, |w, cx| {
+                                w.secret_request(id, &ancestors, request, reply.clone(), window, cx)
+                            });
+                            if matches!(shown, Ok(true)) {
+                                window.activate_window();
+                            }
+                            shown
+                        });
+                        match answered {
+                            Ok(Ok(true)) => cx.update(|cx| cx.activate(true)),
+                            Ok(Ok(false)) => {}
+                            _ => {
+                                let _ = reply.send(gentle_core::secret::error(
+                                    "closed",
+                                    "the window is closed",
+                                ));
+                            }
+                        }
+                        continue;
+                    }
+                    instance::Incoming::SecretGone { id } => {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            workspace.update(cx, |w, cx| w.secret_gone(id, window, cx))
+                        });
+                        continue;
+                    }
                 };
                 // An agent's `gentle-device` doesn't pull the window forward.
                 let activate = request.device.is_none();
