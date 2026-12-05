@@ -96,6 +96,23 @@ impl Badge {
     }
 }
 
+/// How a project group looks in the sidebar: a badge like a workspace's, or
+/// an image logo copied into the app's folder (`group-logos/`, by file name).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectGroupStyle {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Badge::is_default")]
+    pub badge: Badge,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
+}
+
+impl ProjectGroupStyle {
+    pub fn is_default(&self) -> bool {
+        self.badge.is_default() && self.logo.is_none()
+    }
+}
+
 /// The icons a workspace badge can show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -318,6 +335,8 @@ pub struct SavedState {
     pub recent_folders: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub collapsed_project_groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_groups: Vec<ProjectGroupStyle>,
 }
 
 // Read both spellings independently so a mixed-version file is not rejected
@@ -348,6 +367,8 @@ struct SavedStateOnDisk {
     recent_folders: Vec<PathBuf>,
     #[serde(default)]
     collapsed_project_groups: Vec<String>,
+    #[serde(default)]
+    project_groups: Vec<ProjectGroupStyle>,
 }
 
 impl From<SavedStateOnDisk> for SavedState {
@@ -368,6 +389,7 @@ impl From<SavedStateOnDisk> for SavedState {
             presentation: state.presentation,
             recent_folders: state.recent_folders,
             collapsed_project_groups: state.collapsed_project_groups,
+            project_groups: state.project_groups,
         }
     }
 }
@@ -396,6 +418,7 @@ impl Default for SavedState {
             presentation: None,
             recent_folders: Vec::new(),
             collapsed_project_groups: Vec::new(),
+            project_groups: Vec::new(),
         }
     }
 }

@@ -84,6 +84,7 @@ fn sample() -> SavedState {
         tabs_sidebar_hidden: true,
         recent_folders: vec![PathBuf::from("/tmp/deleted"), PathBuf::from("/tmp/project")],
         collapsed_project_groups: Vec::new(),
+        project_groups: Vec::new(),
     }
 }
 
@@ -232,6 +233,33 @@ fn project_groups_round_trip() {
     assert_eq!(
         saved["collapsed_project_groups"],
         serde_json::json!(["Example"])
+    );
+}
+
+#[test]
+fn project_group_styles_round_trip_and_default_to_none() {
+    let state: SavedState = serde_json::from_value(serde_json::json!({
+        "workspaces": [{ "name": "General", "root": "/general", "project_group": "Example" }],
+        "project_groups": [
+            { "name": "Example", "badge": { "icon": "rocket", "color": "teal" } },
+            { "name": "Logo", "logo": "abc.png" }
+        ]
+    }))
+    .unwrap();
+    assert_eq!(state.project_groups.len(), 2);
+    assert_eq!(state.project_groups[1].logo.as_deref(), Some("abc.png"));
+    let saved = serde_json::to_value(&state).unwrap();
+    assert_eq!(saved["project_groups"][0]["badge"]["icon"], "rocket");
+    assert!(saved["project_groups"][0].get("logo").is_none());
+    assert!(saved["project_groups"][1].get("badge").is_none());
+    let legacy: SavedState =
+        serde_json::from_str(r#"{"workspaces":[{"name":"x","root":"/x"}]}"#).unwrap();
+    assert!(legacy.project_groups.is_empty());
+    assert!(
+        serde_json::to_value(&legacy)
+            .unwrap()
+            .get("project_groups")
+            .is_none()
     );
 }
 

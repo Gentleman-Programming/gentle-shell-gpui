@@ -25,6 +25,13 @@ pub(super) enum WorkspaceMenuSource {
     SidebarRow,
 }
 
+/// The inline rename field of a project group being renamed.
+pub(super) struct GroupRename {
+    pub name: String,
+    pub input: Entity<InputState>,
+    pub _subscription: Subscription,
+}
+
 /// The inline rename field of a workspace being renamed.
 pub(super) struct WorkspaceRename {
     pub index: usize,
@@ -230,7 +237,12 @@ impl Workspace {
                     let _ = badge.update(cx, |this, cx| {
                         // Open the picker where the menu was.
                         if let Some(position) = this.open_menu.as_ref().map(|m| m.position) {
-                            this.open_badge_picker(index, position, window, cx)
+                            this.open_badge_picker(
+                                super::badge::BadgeTarget::Workspace(index),
+                                position,
+                                window,
+                                cx,
+                            )
                         }
                     });
                 }),
@@ -584,6 +596,255 @@ impl Workspace {
             // The field's own Cut/Copy/Paste menu is the only one.
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_action(cx.listener(Self::cancel_workspace_rename))
+            .child(Input::new(&rename.input).appearance(false).xsmall())
+            .into_any_element()
+    }
+}
+
+/// Project groups: their menu, inline rename, membership changes and the
+/// `+` that opens a workspace straight into one.
+impl Workspace {
+    /// Whether any workspace belongs to project group `name`.
+    pub(super) fn project_group_exists(&self, name: &str) -> bool {
+        self.spaces
+            .iter()
+            .any(|space| space.project_group.as_deref() == Some(name))
+    }
+
+    /// Right-click on a group header, or its menu button, opens this menu.
+    pub(super) fn open_project_menu(
+        &mut self,
+        name: String,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = cx.entity().downgrade();
+        self.open_owned_menu(
+            "project-menu",
+            position,
+            move |menu, window, cx| {
+                let (rename, badge, add, ungroup) =
+                    (weak.clone(), weak.clone(), weak.clone(), weak.clone());
+                let (n1, n2, n3, n4) = (name.clone(), name.clone(), name.clone(), name.clone());
+                menu.min_w(rems(220. / 16.).to_pixels(window.rem_size()))
+                    .item(
+                        PopupMenuItem::new(language::text(cx, "workspace.group.rename"))
+                            .icon(Icon::new(IconName::Pencil))
+                            .on_click(move |_, window, cx| {
+                                let name = n1.clone();
+                                let _ = rename.update(cx, |this, cx| {
+                                    this.start_group_rename(name, window, cx)
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(language::text(cx, "workspace.group.badge"))
+                            .icon(Icon::new(IconName::Palette))
+                            .on_click(move |_, window, cx| {
+                                let name = n2.clone();
+                                let _ = badge.update(cx, |this, cx| {
+                                    if let Some(position) =
+                                        this.open_menu.as_ref().map(|m| m.position)
+                                    {
+                                        this.open_badge_picker(
+                                            super::badge::BadgeTarget::Group(name),
+                                            position,
+                                            window,
+                                            cx,
+                                        )
+                                    }
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(language::text(cx, "workspace.group.new_workspace"))
+                            .icon(Icon::new(IconName::FolderPlus))
+                            .on_click(move |_, window, cx| {
+                                let name = n3.clone();
+                                let _ = add.update(cx, |this, cx| {
+                                    this.close_menu(window, cx);
+                                    this.add_workspace_to_group(name, window, cx)
+                                });
+                            }),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(language::text(cx, "workspace.group.ungroup"))
+                            .icon(Icon::new(IconName::FolderOpen))
+                            .on_click(move |_, window, cx| {
+                                let name = n4.clone();
+                                let _ = ungroup.update(cx, |this, cx| {
+                                    this.close_menu(window, cx);
+                                    this.ungroup_project(&name, cx)
+                                });
+                            }),
+                    )
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Put workspace `index` in project group `name` and show the group.
+    pub(super) fn assign_workspace_to_group(
+        &mut self,
+        index: usize,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(space) = self.spaces.get_mut(index) else {
+            return;
+        };
+        if space.project_group.as_deref() == Some(name) {
+            return;
+        }
+        space.project_group = Some(name.to_string());
+        self.collapsed_project_groups.retain(|entry| entry != name);
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// Every member of group `name` goes back to the plain list; nothing
+    /// else about the workspaces changes.
+    pub(super) fn ungroup_project(&mut self, name: &str, cx: &mut Context<Self>) {
+        gentle_core::workspaces::ungroup_project(
+            self.spaces.iter_mut().map(|space| &mut space.project_group),
+            &mut self.collapsed_project_groups,
+            name,
+        );
+        self.project_group_styles.retain(|style| style.name != name);
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// Pick a folder; it opens as a workspace in group `name` (an existing
+    /// workspace on that folder joins the group instead).
+    pub(super) fn add_workspace_to_group(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(language::text(cx, "workspace.open_folder").into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(mut paths))) = paths.await else {
+                return;
+            };
+            let Some(path) = paths.pop() else { return };
+            let root = workspaces::root_key(path);
+            let _ = this.update_in(cx, |this, window, cx| {
+                let existing = this
+                    .spaces
+                    .iter()
+                    .position(|space| workspaces::root_key(space.root.clone()) == root);
+                let index = match existing {
+                    Some(index) => {
+                        this.switch_workspace(index, window, cx);
+                        index
+                    }
+                    None => {
+                        this.create_workspace(None, root, window, cx);
+                        this.current
+                    }
+                };
+                this.assign_workspace_to_group(index, &name, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn start_group_rename(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_menu(window, cx);
+        self.finish_group_rename(false, window, cx);
+        let len = name.len();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(name.clone()));
+        let subscription = cx.subscribe_in(
+            &input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                    this.finish_group_rename(true, window, cx)
+                }
+                _ => {}
+            },
+        );
+        input.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.set_selected_range(0..len, cx);
+        });
+        self.group_rename = Some(GroupRename {
+            name,
+            input,
+            _subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    fn cancel_group_rename(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_group_rename(false, window, cx);
+    }
+
+    /// Close the group rename field; with `commit`, a new non-empty name
+    /// renames the group (a name in use merges both groups).
+    fn finish_group_rename(&mut self, commit: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(rename) = self.group_rename.take() else {
+            return;
+        };
+        let focused = rename.input.focus_handle(cx).is_focused(window);
+        let to = rename.input.read(cx).value().trim().to_string();
+        cx.notify();
+        if focused {
+            self.focus_active(window, cx);
+        }
+        if !commit {
+            return;
+        }
+        let merging = self.project_group_exists(&to);
+        if gentle_core::workspaces::rename_project_group(
+            self.spaces.iter_mut().map(|space| &mut space.project_group),
+            &mut self.collapsed_project_groups,
+            &rename.name,
+            &to,
+        ) {
+            if merging {
+                self.project_group_styles.retain(|s| s.name != rename.name);
+            } else if let Some(style) = self
+                .project_group_styles
+                .iter_mut()
+                .find(|s| s.name == rename.name)
+            {
+                style.name = to;
+            }
+            self.schedule_save(cx);
+        }
+    }
+
+    /// Whether project group `name` is being renamed.
+    pub(super) fn renaming_group(&self, name: &str) -> bool {
+        self.group_rename.as_ref().is_some_and(|r| r.name == name)
+    }
+
+    /// The inline field shown in place of a group's name while renaming.
+    pub(super) fn group_rename_input(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(rename) = self.group_rename.as_ref() else {
+            return div().into_any_element();
+        };
+        div()
+            .flex_1()
+            .min_w_0()
+            .h(rems(20. / 16.))
+            .px_1()
+            .rounded_md()
+            .bg(ui::well())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_action(cx.listener(Self::cancel_group_rename))
             .child(Input::new(&rename.input).appearance(false).xsmall())
             .into_any_element()
     }

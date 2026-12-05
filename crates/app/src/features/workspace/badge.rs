@@ -4,7 +4,7 @@
 //! picker for both icon and color.
 
 use super::*;
-use crate::features::workspaces::{BadgeColor, BadgeIcon};
+use crate::features::workspaces::{BadgeColor, BadgeIcon, ProjectGroupStyle};
 use crate::shared::button::ActionButton;
 use crate::shared::language;
 
@@ -17,6 +17,58 @@ const CELL: f32 = 30.;
 pub(super) struct Mark {
     name: SharedString,
     badge: Badge,
+    /// A project group's image logo, shown in place of the glyph.
+    logo: Option<PathBuf>,
+}
+
+/// What the badge picker edits: a workspace, by index, or a project group,
+/// by name.
+#[derive(Clone, PartialEq)]
+pub(super) enum BadgeTarget {
+    Workspace(usize),
+    Group(String),
+}
+
+/// Where a project group's copied logos live: `<app data>/group-logos/`.
+pub(super) fn group_logo_dir() -> Option<PathBuf> {
+    crate::shared::data_dir::app().map(|dir| dir.join("group-logos"))
+}
+
+/// A saved logo's path. Only plain file names the app wrote are accepted.
+fn group_logo_path(file: &str) -> Option<PathBuf> {
+    let plain = !file.is_empty()
+        && file.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
+        && !file.starts_with('.');
+    plain
+        .then(|| group_logo_dir().map(|dir| dir.join(file)))
+        .flatten()
+}
+
+/// Copy the image at `path` into [`group_logo_dir`] under a name taken from
+/// its contents; the file name to save. Not an image, or too large: an error,
+/// and nothing is written.
+pub(super) fn save_group_logo(path: &Path) -> anyhow::Result<String> {
+    use sha2::{Digest as _, Sha256};
+    let size = std::fs::metadata(path)?.len();
+    anyhow::ensure!(
+        size <= gentle_core::workspaces::LOGO_MAX_BYTES as u64,
+        "the image is too large"
+    );
+    let bytes = std::fs::read(path)?;
+    let extension = gentle_core::workspaces::logo_extension(&bytes)
+        .ok_or_else(|| anyhow::anyhow!("not a PNG, JPEG, GIF, WebP, ICO or SVG image"))?;
+    let hash: String = Sha256::digest(&bytes)[..12]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let file = format!("{hash}.{extension}");
+    let dir = group_logo_dir().ok_or_else(|| anyhow::anyhow!("no app data folder"))?;
+    std::fs::create_dir_all(&dir)?;
+    let target = dir.join(&file);
+    if !target.exists() {
+        std::fs::write(&target, &bytes)?;
+    }
+    Ok(file)
 }
 
 impl Mark {
@@ -24,6 +76,19 @@ impl Mark {
         Self {
             name: space.name.clone().into(),
             badge: space.badge,
+            logo: None,
+        }
+    }
+
+    /// A project group's mark: its own badge or logo, else its initials.
+    pub fn group(name: &str, style: Option<&ProjectGroupStyle>) -> Self {
+        Self {
+            name: name.to_string().into(),
+            badge: style.map(|style| style.badge).unwrap_or_default(),
+            logo: style
+                .and_then(|style| style.logo.as_deref())
+                .and_then(group_logo_path)
+                .filter(|path| path.is_file()),
         }
     }
 
@@ -39,6 +104,12 @@ impl Mark {
     /// The chosen icon, or the first `letters` initials, about `size` px
     /// tall, in `color`.
     pub fn glyph(&self, size: f32, letters: usize, color: Hsla) -> AnyElement {
+        if let Some(logo) = &self.logo {
+            return img(logo.clone())
+                .size(rems(size * 1.5 / 16.))
+                .rounded(rems(3. / 16.))
+                .into_any_element();
+        }
         match self.badge.icon {
             Some(icon) => Icon::new(icon.icon())
                 .size(rems(size * 1.15 / 16.))
@@ -106,13 +177,13 @@ impl Workspace {
     /// Open the badge picker for workspace `index` at `position`.
     pub(super) fn open_badge_picker(
         &mut self,
-        index: usize,
+        target: BadgeTarget,
         position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.close_menu(window, cx);
-        self.badge_picker = Some((index, position));
+        self.badge_picker = Some((target, position));
         crate::features::browser::popover_open("workspace-badge", true, window, cx);
         cx.notify();
     }
@@ -135,6 +206,79 @@ impl Workspace {
         }
     }
 
+    /// Back to initials and the name's color; a group also drops its logo.
+    fn reset_target_badge(&mut self, target: &BadgeTarget, cx: &mut Context<Self>) {
+        match target {
+            BadgeTarget::Workspace(index) => self.set_space_badge(*index, Badge::default(), cx),
+            BadgeTarget::Group(name) => {
+                self.project_group_styles
+                    .retain(|style| &style.name != name);
+                self.schedule_save(cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn set_target_badge(&mut self, target: &BadgeTarget, badge: Badge, cx: &mut Context<Self>) {
+        match target {
+            BadgeTarget::Workspace(index) => self.set_space_badge(*index, badge, cx),
+            BadgeTarget::Group(name) => {
+                self.project_group_style_mut(name).badge = badge;
+                self.schedule_save(cx);
+                cx.notify();
+            }
+        }
+    }
+
+    /// A project group's style entry, created when it has none yet.
+    pub(super) fn project_group_style_mut(&mut self, name: &str) -> &mut ProjectGroupStyle {
+        let at = match self
+            .project_group_styles
+            .iter()
+            .position(|s| s.name == name)
+        {
+            Some(at) => at,
+            None => {
+                self.project_group_styles.push(ProjectGroupStyle {
+                    name: name.to_string(),
+                    ..Default::default()
+                });
+                self.project_group_styles.len() - 1
+            }
+        };
+        &mut self.project_group_styles[at]
+    }
+
+    pub(super) fn project_group_style(&self, name: &str) -> Option<&ProjectGroupStyle> {
+        self.project_group_styles.iter().find(|s| s.name == name)
+    }
+
+    /// Pick an image for project group `name`'s logo. A file that is not a
+    /// supported image leaves the group as it was.
+    fn choose_group_logo(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(language::text(cx, "workspace.group.choose_logo").into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(mut paths))) = paths.await else {
+                return;
+            };
+            let Some(path) = paths.pop() else { return };
+            let Ok(file) = save_group_logo(&path) else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.project_group_style_mut(&name).logo = Some(file);
+                this.schedule_save(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// The picker: the badge's preview, an icon grid (initials first) and the
     /// theme's colors (the name's own first). Changes apply at once.
     pub(super) fn render_badge_picker(
@@ -142,13 +286,32 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let (index, position) = self.badge_picker?;
-        let Some(space) = self.spaces.get(index) else {
-            self.close_badge_picker(window, cx);
-            return None;
+        let (target, position) = self.badge_picker.clone()?;
+        let (mark, badge, has_logo) = match &target {
+            BadgeTarget::Workspace(index) => {
+                let Some(space) = self.spaces.get(*index) else {
+                    self.close_badge_picker(window, cx);
+                    return None;
+                };
+                (Mark::of(space), space.badge, false)
+            }
+            BadgeTarget::Group(name) => {
+                if !self.project_group_exists(name) {
+                    self.close_badge_picker(window, cx);
+                    return None;
+                }
+                let style = self.project_group_style(name);
+                (
+                    Mark::group(name, style),
+                    style.map(|s| s.badge).unwrap_or_default(),
+                    style.is_some_and(|s| s.logo.is_some()),
+                )
+            }
         };
-        let mark = Mark::of(space);
-        let badge = space.badge;
+        let group = match &target {
+            BadgeTarget::Group(name) => Some(name.clone()),
+            BadgeTarget::Workspace(_) => None,
+        };
         let hue = mark.hue();
         let cell = |id: ElementId, selected: bool, tip: SharedString| {
             div()
@@ -177,15 +340,18 @@ impl Workspace {
                 badge.icon.is_none(),
                 language::text(cx, "workspace.badge.initials").into(),
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.set_space_badge(
-                    index,
-                    Badge {
-                        icon: None,
-                        ..badge
-                    },
-                    cx,
-                )
+            .on_click(cx.listener({
+                let target = target.clone();
+                move |this, _, _, cx| {
+                    this.set_target_badge(
+                        &target,
+                        Badge {
+                            icon: None,
+                            ..badge
+                        },
+                        cx,
+                    )
+                }
             }))
             .child(
                 div()
@@ -208,12 +374,15 @@ impl Workspace {
                     selected,
                     format!("{icon:?}").into(),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let badge = Badge {
-                        icon: Some(icon),
-                        ..badge
-                    };
-                    this.set_space_badge(index, badge, cx)
+                .on_click(cx.listener({
+                    let target = target.clone();
+                    move |this, _, _, cx| {
+                        let badge = Badge {
+                            icon: Some(icon),
+                            ..badge
+                        };
+                        this.set_target_badge(&target, badge, cx)
+                    }
                 }))
                 .child(Icon::new(icon.icon()).small().text_color(if selected {
                     hue
@@ -251,15 +420,18 @@ impl Workspace {
                 badge.color.is_none(),
                 language::text(cx, "workspace.badge.from_name").into(),
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.set_space_badge(
-                    index,
-                    Badge {
-                        color: None,
-                        ..badge
-                    },
-                    cx,
-                )
+            .on_click(cx.listener({
+                let target = target.clone();
+                move |this, _, _, cx| {
+                    this.set_target_badge(
+                        &target,
+                        Badge {
+                            color: None,
+                            ..badge
+                        },
+                        cx,
+                    )
+                }
             })),
         );
         for (i, color) in BadgeColor::ALL.into_iter().enumerate() {
@@ -270,12 +442,15 @@ impl Workspace {
                     badge.color == Some(color),
                     color.label(cx).into(),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let badge = Badge {
-                        color: Some(color),
-                        ..badge
-                    };
-                    this.set_space_badge(index, badge, cx)
+                .on_click(cx.listener({
+                    let target = target.clone();
+                    move |this, _, _, cx| {
+                        let badge = Badge {
+                            color: Some(color),
+                            ..badge
+                        };
+                        this.set_target_badge(&target, badge, cx)
+                    }
                 })),
             );
         }
@@ -321,13 +496,13 @@ impl Workspace {
                                     .child(language::text(cx, "workspace.badge.theme")),
                             ),
                     )
-                    .when(!badge.is_default(), |d| {
+                    .when(!badge.is_default() || has_logo, |d| {
                         d.child(
                             ActionButton::new("badge-reset")
                                 .xsmall()
                                 .label(language::text(cx, "workspace.badge.reset"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_space_badge(index, Badge::default(), cx)
+                                    this.reset_target_badge(&target, cx)
                                 })),
                         )
                     }),
@@ -341,7 +516,24 @@ impl Workspace {
                 cx,
                 "workspace.badge.color",
             ))))
-            .child(colors);
+            .child(colors)
+            .when_some(group, |d, name| {
+                d.child(div().pt_1().child(ui::section_label(language::text(
+                    cx,
+                    "workspace.group.logo_label",
+                ))))
+                .child(
+                    h_flex().child(
+                        ActionButton::new("group-logo-choose")
+                            .xsmall()
+                            .icon(Icon::new(IconName::Image))
+                            .label(language::text(cx, "workspace.group.choose_logo"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.choose_group_logo(name.clone(), window, cx)
+                            })),
+                    ),
+                )
+            });
         Some(
             deferred(
                 anchored()

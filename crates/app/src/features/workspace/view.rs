@@ -1244,6 +1244,8 @@ pub(super) mod tests {
                         closed: Vec::new(),
                         recent_folders: Vec::new(),
                         collapsed_project_groups: Vec::new(),
+                        project_group_styles: Vec::new(),
+                        group_rename: None,
                         music: cx.new(|cx| Music::new(window, cx)),
                         devices: cx.new(DevicePanel::new),
                         focus: cx.focus_handle(),
@@ -1598,6 +1600,8 @@ pub(super) mod tests {
                             tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                             recent_folders: Vec::new(),
                             collapsed_project_groups: Vec::new(),
+                            project_group_styles: Vec::new(),
+                            group_rename: None,
                         };
                         ws.panes.insert(
                             1,
