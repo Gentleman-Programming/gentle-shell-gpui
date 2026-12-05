@@ -77,7 +77,7 @@ impl Workspace {
                     .child(list)
                     .vertical_scrollbar(&self.tab_list.scroll),
             )
-            .child(self.global_activity_row(cx))
+            .children(self.global_activity_row(cx))
             .child(self.new_tab_tiles(("sidebar-add-agent", "sidebar-add-terminal"), cx))
             .into_any_element()
     }
