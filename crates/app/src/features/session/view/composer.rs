@@ -955,7 +955,11 @@ impl SessionView {
             .gap_1p5()
             .children(self.render_history_picker(cx))
             .children(self.render_slash_menu(cx))
-            .children(self.render_dialog(cx))
+            // A secret dialog comes first; the extension's waits behind it.
+            .children(
+                self.render_secret_dialog(cx)
+                    .or_else(|| self.render_dialog(cx)),
+            )
             .children(self.render_review_confirm(cx))
             .child(self.render_activity(rem_size, window, cx))
             // Drawer: the task list rises from behind the input box, so the

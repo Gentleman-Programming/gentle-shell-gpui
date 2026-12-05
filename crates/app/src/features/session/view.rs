@@ -42,6 +42,7 @@ mod permissions;
 mod plan_limits;
 mod rail;
 mod review;
+mod secret_dialog;
 mod session_details;
 mod slash_menu;
 mod todo_board;
@@ -57,6 +58,7 @@ use live::{ConfirmedSkill, Span, TICK, label_stamp, ticker_needed, track};
 pub(super) use live::{Live, RateLimit};
 pub(super) use path_menu::PathMenu;
 pub(super) use paths::{PathLookup, ToolPath};
+pub(crate) use secret_dialog::SecretDialog;
 pub(super) use transcript_list::TranscriptList;
 use transcript_list::{GroupRow, HeaderKey, Prepared, Row, Tail};
 

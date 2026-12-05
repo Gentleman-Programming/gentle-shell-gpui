@@ -6389,3 +6389,178 @@ fn a_path_keeps_its_menu_over_an_answer_selection(cx: &mut TestAppContext) {
     assert_eq!(warnings(cx), 0, "no copied toast from the answer's menu");
     let _ = std::fs::remove_file(file);
 }
+
+// ── `gentle-secret` dialogs ──────────────────────────────────────────────────
+
+const SECRET_ASK: &str = r#"{"op":"ask","title":"Secret requested",
+    "rows":[{"label":"Command","value":"ssh host ./tool\nrm -rf x","block":true}],
+    "toggle":{"label":"Also save to the vault","suggested":true}}"#;
+
+const SECRET_CONFIRM: &str = r#"{"op":"confirm","title":"Run with vault secret",
+    "question":"Run it?","approveLabel":"Run","defaultAnswer":"approve"}"#;
+
+/// Holds the open-dialog count for the test: tests run in parallel.
+fn secret_count() -> std::sync::MutexGuard<'static, ()> {
+    crate::platform::instance::SECRET_COUNT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn secret_dialogs_open() -> usize {
+    crate::platform::instance::SECRET_DIALOGS_OPEN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Show secret request `id` (`json`) on the tab; its answer arrives on the
+/// receiver.
+fn open_secret(
+    view: &Entity<SessionView>,
+    cx: &mut VisualTestContext,
+    id: u64,
+    json: &str,
+) -> std::sync::mpsc::Receiver<Value> {
+    let request = gentle_core::secret::Request::parse(json).unwrap();
+    let (reply, answers) = std::sync::mpsc::channel();
+    view.update_in(cx, |view, window, cx| {
+        view.open_secret_dialog(id, request, reply, window, cx)
+    });
+    cx.run_until_parked();
+    answers
+}
+
+fn wait_out_the_enter_guard() {
+    std::thread::sleep(std::time::Duration::from_millis(
+        gentle_core::secret::ENTER_GUARD_MS,
+    ));
+}
+
+/// Nothing more will come: the dialog's end of the channel is gone.
+fn answered_once(answers: &std::sync::mpsc::Receiver<Value>) -> bool {
+    matches!(
+        answers.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    )
+}
+
+#[gpui::test]
+fn a_secret_ask_answers_the_typed_value_once_after_the_enter_guard(cx: &mut TestAppContext) {
+    let _count = secret_count();
+    let (view, cx) = tab(cx);
+    let answers = open_secret(&view, cx, 1, SECRET_ASK);
+    assert!(drawn(cx, "secret-dialog"));
+    assert_eq!(secret_dialogs_open(), 1);
+    assert!(view.read_with(cx, |view, _| view.needs_you()));
+
+    cx.simulate_input("canary");
+    // Enter right as the dialog appears is a keystroke meant for something else.
+    cx.simulate_keystrokes("enter");
+    assert!(answers.try_recv().is_err());
+    assert!(drawn(cx, "secret-dialog"));
+
+    click(cx, "secret-toggle");
+    wait_out_the_enter_guard();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        answers.try_recv().unwrap(),
+        gentle_core::secret::answered("canary", true)
+    );
+    assert!(answered_once(&answers));
+    assert!(!drawn(cx, "secret-dialog"));
+    assert_eq!(secret_dialogs_open(), 0);
+    assert!(!view.read_with(cx, |view, _| view.needs_you()));
+
+    // The next dialog starts over: an empty field and the toggle off. An
+    // empty value is a cancel.
+    let answers = open_secret(&view, cx, 2, SECRET_ASK);
+    click(cx, "secret-submit");
+    assert_eq!(
+        answers.try_recv().unwrap(),
+        gentle_core::secret::cancelled()
+    );
+    assert!(answered_once(&answers));
+}
+
+#[gpui::test]
+fn a_secret_confirm_answers_its_default_on_enter_and_either_button(cx: &mut TestAppContext) {
+    let _count = secret_count();
+    let (view, cx) = tab(cx);
+    let answers = open_secret(&view, cx, 1, SECRET_CONFIRM);
+    cx.simulate_keystrokes("enter");
+    assert!(answers.try_recv().is_err());
+    wait_out_the_enter_guard();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        answers.try_recv().unwrap(),
+        gentle_core::secret::confirmed(true)
+    );
+
+    let answers = open_secret(&view, cx, 2, SECRET_CONFIRM);
+    click(cx, "secret-reject");
+    assert_eq!(
+        answers.try_recv().unwrap(),
+        gentle_core::secret::confirmed(false)
+    );
+    let answers = open_secret(&view, cx, 3, SECRET_CONFIRM);
+    click(cx, "secret-approve");
+    assert_eq!(
+        answers.try_recv().unwrap(),
+        gentle_core::secret::confirmed(true)
+    );
+    assert_eq!(secret_dialogs_open(), 0);
+}
+
+#[gpui::test]
+fn a_second_secret_request_is_busy_and_esc_cancels_the_first(cx: &mut TestAppContext) {
+    let _count = secret_count();
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        cx.bind_keys([gpui_kit::KeyBinding::new(
+            "escape",
+            super::Abort,
+            Some(super::CONTEXT),
+        )])
+    });
+    let first = open_secret(&view, cx, 1, SECRET_ASK);
+    cx.simulate_input("canary");
+    let second = open_secret(&view, cx, 2, SECRET_CONFIRM);
+    assert_eq!(
+        second.try_recv().unwrap()["error"]["kind"],
+        Value::from("busy")
+    );
+    assert_eq!(secret_dialogs_open(), 1);
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(first.try_recv().unwrap(), gentle_core::secret::cancelled());
+    assert!(!drawn(cx, "secret-dialog"));
+    assert_eq!(secret_dialogs_open(), 0);
+}
+
+#[gpui::test]
+fn a_secret_dialog_whose_command_is_gone_closes_without_an_answer(cx: &mut TestAppContext) {
+    let _count = secret_count();
+    let (view, cx) = tab(cx);
+    let answers = open_secret(&view, cx, 7, SECRET_ASK);
+    cx.simulate_input("canary");
+    // Another request's command ending leaves this one alone.
+    view.update_in(cx, |view, window, cx| {
+        view.close_secret_dialog(8, window, cx)
+    });
+    assert!(drawn(cx, "secret-dialog"));
+
+    view.update_in(cx, |view, window, cx| {
+        view.close_secret_dialog(7, window, cx)
+    });
+    assert!(!drawn(cx, "secret-dialog"));
+    assert!(answered_once(&answers));
+    assert_eq!(secret_dialogs_open(), 0);
+
+    // The cancel button answers, like Esc.
+    let answers = open_secret(&view, cx, 9, SECRET_ASK);
+    click(cx, "secret-cancel");
+    assert_eq!(
+        answers.try_recv().unwrap(),
+        gentle_core::secret::cancelled()
+    );
+}

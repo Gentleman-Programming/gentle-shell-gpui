@@ -79,6 +79,29 @@ struct SecretAsk {
 /// close.
 pub static SECRET_DIALOGS_OPEN: AtomicUsize = AtomicUsize::new(0);
 
+/// One open secret dialog in [`SECRET_DIALOGS_OPEN`], for as long as it
+/// lives: dropping it (any way the dialog closes, its tab closing included)
+/// takes it off the count.
+pub struct OpenSecretDialog(());
+
+impl OpenSecretDialog {
+    pub fn start() -> Self {
+        SECRET_DIALOGS_OPEN.fetch_add(1, Ordering::SeqCst);
+        OpenSecretDialog(())
+    }
+}
+
+impl Drop for OpenSecretDialog {
+    fn drop(&mut self) {
+        SECRET_DIALOGS_OPEN.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Tests that open secret dialogs or read [`SECRET_DIALOGS_OPEN`] hold it,
+/// so a dialog open in one doesn't show in another's count.
+#[cfg(test)]
+pub(crate) static SECRET_COUNT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// What reaches the running app from a later launch or a command.
 pub enum Incoming {
     Open(OpenRequest),
@@ -766,14 +789,18 @@ mod tests {
 
     #[test]
     fn the_app_tells_whether_a_secret_dialog_is_open() {
-        use std::sync::atomic::Ordering;
+        let _count = super::SECRET_COUNT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let path = secret_test_path("status");
         let _rx = listen(&path).unwrap();
         assert!(!super::secret_dialog_open_at(&path));
-        super::SECRET_DIALOGS_OPEN.fetch_add(1, Ordering::SeqCst);
+        let dialog = super::OpenSecretDialog::start();
         let open = super::secret_dialog_open_at(&path);
-        super::SECRET_DIALOGS_OPEN.fetch_sub(1, Ordering::SeqCst);
+        drop(dialog);
         assert!(open);
+        // A dialog closing takes itself off the count.
+        assert!(!super::secret_dialog_open_at(&path));
         // No app answering means no dialog.
         std::fs::write(&path, r#"{"port":1,"token":"x","pid":1}"#).unwrap();
         assert!(!super::secret_dialog_open_at(&path));

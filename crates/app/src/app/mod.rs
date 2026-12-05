@@ -254,22 +254,39 @@ pub fn run(
                         }
                         continue;
                     }
-                    // No secret dialog yet: every request is refused.
+                    // A secret dialog waits for the human: once shown it
+                    // pulls the window forward.
                     instance::Incoming::Secret {
                         id,
                         pid,
                         request,
                         reply,
                     } => {
-                        let _ = (id, pid, request);
-                        let _ = reply.send(gentle_core::secret::error(
-                            "no_session",
-                            "gentle-secret only works under an agent of this Gentle Shell app",
-                        ));
+                        let answered = handle.update(cx, |_, window, cx| {
+                            let shown = workspace.update(cx, |w, cx| {
+                                w.secret_request(id, pid, request, reply.clone(), window, cx)
+                            });
+                            if matches!(shown, Ok(true)) {
+                                window.activate_window();
+                            }
+                            shown
+                        });
+                        match answered {
+                            Ok(Ok(true)) => cx.update(|cx| cx.activate(true)),
+                            Ok(Ok(false)) => {}
+                            _ => {
+                                let _ = reply.send(gentle_core::secret::error(
+                                    "closed",
+                                    "the window is closed",
+                                ));
+                            }
+                        }
                         continue;
                     }
                     instance::Incoming::SecretGone { id } => {
-                        let _ = id;
+                        let _ = handle.update(cx, |_, window, cx| {
+                            workspace.update(cx, |w, cx| w.secret_gone(id, window, cx))
+                        });
                         continue;
                     }
                 };

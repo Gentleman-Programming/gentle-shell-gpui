@@ -64,6 +64,7 @@ mod quit;
 mod render;
 mod responsive;
 mod right_sidebar;
+mod secret;
 mod shell_watch;
 mod sidebar_motion;
 pub mod sidebars;

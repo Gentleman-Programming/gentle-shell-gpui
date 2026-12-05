@@ -50,6 +50,9 @@ impl SessionView {
             return;
         }
         let key = event.keystroke.key.as_str();
+        if self.on_secret_key(key, window, cx) {
+            return;
+        }
         let cursor = self.dialog_cursor();
         let Some(dialog) = self.extension.dialogs.front() else {
             return;

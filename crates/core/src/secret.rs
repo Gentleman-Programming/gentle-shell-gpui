@@ -20,6 +20,32 @@ pub const VERSION: u32 = 1;
 /// for something else doesn't answer it (focus-steal protection).
 pub const ENTER_GUARD_MS: u64 = 600;
 
+/// Whether Enter may answer a dialog shown `elapsed` ago (see
+/// [`ENTER_GUARD_MS`]).
+pub fn enter_ready(elapsed: std::time::Duration) -> bool {
+    elapsed >= std::time::Duration::from_millis(ENTER_GUARD_MS)
+}
+
+/// Which conversation a `gentle-secret` command runs under: the index in
+/// `backends` (each conversation's agent process) of the nearest one found
+/// walking up from `pid` through `parent`. None when it runs under none of
+/// them, so a process outside this app's agents can't open the dialog.
+pub fn owner(pid: u32, backends: &[u32], parent: impl Fn(u32) -> Option<u32>) -> Option<usize> {
+    let mut current = Some(pid);
+    // A process tree is shallow; the bound only guards a cycle.
+    for _ in 0..64 {
+        let p = current?;
+        if let Some(index) = backends.iter().position(|backend| *backend == p) {
+            return Some(index);
+        }
+        if p <= 1 {
+            return None;
+        }
+        current = parent(p).filter(|parent| *parent != p);
+    }
+    None
+}
+
 /// Limits that keep a request a dialog, not a document.
 pub const MAX_ROWS: usize = 16;
 pub const MAX_TEXT: usize = 8 * 1024;
@@ -470,6 +496,41 @@ mod tests {
             wipe_answer(&mut wiped);
             assert_eq!(wiped, other);
         }
+    }
+
+    #[test]
+    fn the_conversation_is_the_nearest_agent_above_the_command() {
+        // 1 ← 100 (app) ← 200 (agent A) ← 300 (bash) ← 400 (gentle-secret);
+        // 100 ← 250 (agent B) ← 260 (agent B's helper agent) ← 270.
+        let parent = |pid: u32| match pid {
+            400 => Some(300),
+            300 => Some(200),
+            200 | 250 => Some(100),
+            270 => Some(260),
+            260 => Some(250),
+            100 => Some(1),
+            _ => None,
+        };
+        assert_eq!(owner(400, &[250, 200], parent), Some(1));
+        assert_eq!(owner(270, &[250, 200], parent), Some(0));
+        // A nested agent that is itself a conversation wins over its parent.
+        assert_eq!(owner(270, &[250, 260], parent), Some(1));
+        // Not under any agent: the app itself, another process, init.
+        assert_eq!(owner(100, &[250, 200], parent), None);
+        assert_eq!(owner(999, &[250, 200], parent), None);
+        assert_eq!(owner(1, &[250, 200], parent), None);
+        assert_eq!(owner(400, &[], parent), None);
+        // A cycle in a broken process table ends.
+        assert_eq!(owner(5, &[200], |p| Some(if p == 5 { 6 } else { 5 })), None);
+    }
+
+    #[test]
+    fn enter_waits_for_the_guard() {
+        use std::time::Duration;
+        assert!(!enter_ready(Duration::ZERO));
+        assert!(!enter_ready(Duration::from_millis(ENTER_GUARD_MS - 1)));
+        assert!(enter_ready(Duration::from_millis(ENTER_GUARD_MS)));
+        assert!(enter_ready(Duration::from_secs(5)));
     }
 
     #[test]

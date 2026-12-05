@@ -6,3 +6,9 @@
 //! the value goes. The requests and answers are `gentle_core::secret`.
 
 pub mod cli;
+
+/// Which of `backends` (each conversation's agent process) the command
+/// `pid` runs under, walking up the real process tree.
+pub fn owner(pid: u32, backends: &[u32]) -> Option<usize> {
+    gentle_core::secret::owner(pid, backends, crate::features::screen::parent)
+}
