@@ -214,10 +214,10 @@ impl SessionView {
             secret::wipe_answer(&mut unsent);
         }
         drop(dialog);
-        // The extension dialog that waited behind gets the keyboard, its
-        // value and placeholder (the composer when none waits).
+        // The extension dialog that waited behind (filled as it arrived,
+        // or already in use) gets the keyboard; the composer when none waits.
         if had_focus {
-            self.prepare_dialog(window, cx);
+            self.focus_dialog(window, cx);
         }
         self.sync_chrome(cx);
         cx.notify();

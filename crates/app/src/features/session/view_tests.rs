@@ -6609,12 +6609,22 @@ fn a_secret_dialog_dropped_without_an_answer_answers_cancelled(cx: &mut TestAppC
     assert_eq!(secret_dialogs_open(), 0);
 }
 
-/// An extension dialog arriving while a secret dialog is open.
+/// An extension dialog arriving (request `ui-1`).
 fn push_extension_dialog(view: &Entity<SessionView>, cx: &mut VisualTestContext, method: UiMethod) {
+    push_extension_dialog_as(view, cx, "ui-1", method);
+}
+
+/// An extension dialog arriving as request `id`.
+fn push_extension_dialog_as(
+    view: &Entity<SessionView>,
+    cx: &mut VisualTestContext,
+    id: &str,
+    method: UiMethod,
+) {
     view.update_in(cx, |view, window, cx| {
         view.handle_batch(
             vec![pi_rpc::Incoming::Ui(UiRequest {
-                id: "ui-1".into(),
+                id: id.into(),
                 timeout: None,
                 method,
             })],
@@ -6643,11 +6653,6 @@ fn an_extension_input_behind_a_secret_dialog_never_gets_the_secret(cx: &mut Test
         },
     );
     cx.simulate_input("ary");
-    let hidden = view.read_with(cx, |view, cx| {
-        view.dialog_input.read(cx).value().to_string()
-    });
-    assert_eq!(hidden, "", "the hidden extension field got nothing");
-
     wait_out_the_enter_guard(&view, cx);
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
@@ -6662,10 +6667,14 @@ fn an_extension_input_behind_a_secret_dialog_never_gets_the_secret(cx: &mut Test
     );
     // Now the extension dialog shows, its field ready and holding the keyboard.
     cx.simulate_input("Ada");
-    let typed = view.read_with(cx, |view, cx| {
+    assert_eq!(extension_field(&view, cx), "Ada");
+}
+
+/// The extension dialog field's text.
+fn extension_field(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> String {
+    view.read_with(cx, |view, cx| {
         view.dialog_input.read(cx).value().to_string()
-    });
-    assert_eq!(typed, "Ada");
+    })
 }
 
 /// PR #517 review: an extension `confirm` arriving mid-typing doesn't take
@@ -6696,6 +6705,116 @@ fn an_extension_confirm_behind_a_secret_dialog_keeps_its_field_focused(cx: &mut 
         view.read_with(cx, |view, _| view.extension.dialogs.len()),
         1
     );
+}
+
+/// An extension `input` waiting behind a secret dialog gets the keyboard
+/// when the agent aborts the secret's command, too.
+#[gpui::test]
+fn a_waiting_extension_input_gets_the_keyboard_after_an_abort(cx: &mut TestAppContext) {
+    let _count = secret_count();
+    let (view, cx) = tab(cx);
+    let answers = open_secret(&view, cx, 1, SECRET_ASK);
+    cx.simulate_input("sec");
+    push_extension_dialog(
+        &view,
+        cx,
+        UiMethod::Input {
+            title: "Name".into(),
+            placeholder: Some("your name".into()),
+        },
+    );
+    view.update_in(cx, |view, window, cx| {
+        view.close_secret_dialog(1, window, cx)
+    });
+    cx.run_until_parked();
+    assert!(answered_once(&answers));
+    cx.simulate_input("Ada");
+    assert_eq!(extension_field(&view, cx), "Ada");
+}
+
+/// An extension `editor` waiting behind a secret dialog shows its prefill
+/// once the secret is answered.
+#[gpui::test]
+fn a_waiting_extension_editor_gets_its_prefill_after_the_secret(cx: &mut TestAppContext) {
+    let _count = secret_count();
+    let (view, cx) = tab(cx);
+    let answers = open_secret(&view, cx, 1, SECRET_ASK);
+    cx.simulate_input("canary");
+    push_extension_dialog(
+        &view,
+        cx,
+        UiMethod::Editor {
+            title: "Edit".into(),
+            prefill: Some("draft".into()),
+        },
+    );
+    wait_out_the_enter_guard(&view, cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        answers.try_recv().unwrap(),
+        gentle_core::secret::answered("canary", false)
+    );
+    assert_eq!(extension_field(&view, cx), "draft");
+}
+
+/// What the user already typed in an extension field outlives a secret
+/// dialog shown over it.
+#[gpui::test]
+fn extension_typing_survives_a_secret_dialog(cx: &mut TestAppContext) {
+    let _count = secret_count();
+    let (view, cx) = tab(cx);
+    push_extension_dialog(
+        &view,
+        cx,
+        UiMethod::Input {
+            title: "Name".into(),
+            placeholder: None,
+        },
+    );
+    cx.simulate_input("Ad");
+    let _answers = open_secret(&view, cx, 1, SECRET_ASK);
+    cx.simulate_input("x");
+    view.update_in(cx, |view, window, cx| view.cancel_secret(window, cx));
+    cx.run_until_parked();
+    assert_eq!(extension_field(&view, cx), "Ad");
+}
+
+/// An extension `input` arriving behind a secret dialog starts empty even
+/// when the secret closes without the keyboard: never the previous answer.
+#[gpui::test]
+fn a_waiting_extension_input_starts_empty_when_the_secret_closes_unfocused(
+    cx: &mut TestAppContext,
+) {
+    let _count = secret_count();
+    let (view, cx) = tab(cx);
+    push_extension_dialog_as(
+        &view,
+        cx,
+        "ui-0",
+        UiMethod::Input {
+            title: "First".into(),
+            placeholder: None,
+        },
+    );
+    cx.simulate_input("old");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let _answers = open_secret(&view, cx, 1, SECRET_ASK);
+    cx.update(|window, cx| window.blur(cx));
+    push_extension_dialog(
+        &view,
+        cx,
+        UiMethod::Input {
+            title: "Second".into(),
+            placeholder: Some("new".into()),
+        },
+    );
+    view.update_in(cx, |view, window, cx| {
+        view.close_secret_dialog(1, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(extension_field(&view, cx), "");
 }
 
 /// R3-003: the app quitting while a dialog waits answers `closed`, never

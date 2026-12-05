@@ -227,9 +227,13 @@ impl SessionView {
                 method: request.method,
             });
             // A secret dialog keeps the keyboard: this one waits hidden
-            // behind it and gets focus once it closes (`finish_secret`).
-            if first && !self.waiting_for_secret() {
-                self.prepare_dialog(window, cx);
+            // behind it, filled, and gets focus once it closes
+            // (`finish_secret`).
+            if first {
+                self.fill_dialog(window, cx);
+                if !self.waiting_for_secret() {
+                    self.focus_dialog(window, cx);
+                }
             }
             return;
         }
@@ -581,26 +585,37 @@ impl SessionView {
         self.apply_permission(seeded, cx);
     }
 
-    /// Point keyboard focus at the front dialog: its text field, or the
-    /// session itself so typing does not leak into the composer.
-    pub(super) fn prepare_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Show the front dialog ready to use: filled, and holding the keyboard.
+    fn prepare_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.fill_dialog(window, cx);
+        self.focus_dialog(window, cx);
+    }
+
+    /// Give the front dialog's text field its starting value and
+    /// placeholder (dialogs without one have nothing to fill).
+    fn fill_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (text, placeholder) = match self.extension.dialogs.front().map(|d| &d.method) {
             Some(UiMethod::Input { placeholder, .. }) => (None, placeholder.clone()),
             Some(UiMethod::Editor { prefill, .. }) => (prefill.clone(), None),
-            Some(_) => {
-                window.focus(&self.focus_handle, cx);
-                return;
-            }
-            None => {
-                self.focus_composer(window, cx);
-                return;
-            }
+            _ => return,
         };
         self.dialog_input.update(cx, |state, cx| {
             state.set_value(text.unwrap_or_default(), window, cx);
             state.set_placeholder(placeholder.unwrap_or_default(), window, cx);
-            state.focus(window, cx);
         });
+    }
+
+    /// Point keyboard focus at the front dialog: its text field, or the
+    /// session itself so typing does not leak into the composer; the
+    /// composer when no dialog waits.
+    pub(super) fn focus_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.extension.dialogs.front().map(|d| &d.method) {
+            Some(UiMethod::Input { .. } | UiMethod::Editor { .. }) => self
+                .dialog_input
+                .update(cx, |state, cx| state.focus(window, cx)),
+            Some(_) => window.focus(&self.focus_handle, cx),
+            None => self.focus_composer(window, cx),
+        }
     }
 
     /// Answer the front dialog and show the next one.
