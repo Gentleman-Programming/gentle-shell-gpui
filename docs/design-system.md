@@ -180,7 +180,7 @@ Three fonts can be chosen in Configuration › Appearance › Fonts (`features/s
 
 ### Interface size
 
-Configuration › Appearance › Theme has an **Interface size** row (80–150 %, default 100 %, 10 % steps; `−`, `+`, Reset), and ⌘= (also ⌘+), ⌘- and ⌘0 (Ctrl elsewhere, and the app menu's Zoom In, Zoom Out, Actual Size) do the same in any window. Key bindings run before a terminal's key handler, so they never reach the shell. The size is a whole percent (`Themes::interface_size`; the steps and limits are `gentle_core::interface_size`), saved as the factor `interfaceScale` in the app's `settings.json` next to `transparency`; a hand-set `1.25` stays 125 % (useful under WSLg, where the desktop is scaled but GPUI sees scale 1) and the next step lands on the 10 % grid.
+Configuration › Appearance › Theme has an **Interface size** row (50–150 %, default 100 %, 10 % steps; `−`, `+`, Reset), and ⌘= (also ⌘+), ⌘- and ⌘0 (Ctrl elsewhere, and the app menu's Zoom In, Zoom Out, Actual Size) do the same in any window. Key bindings run before a terminal's key handler, so they never reach the shell. The size is a whole percent (`Themes::interface_size`; the steps and limits are `gentle_core::interface_size`), saved as the factor `interfaceScale` in the app's `settings.json` next to `transparency`; a hand-set `1.25` stays 125 % (useful under WSLg, where the desktop is scaled but GPUI sees scale 1) and the next step lands on the 10 % grid.
 
 `ui::apply_theme` sets gpui-component's `font_size` to 16 px × size (and `mono_font_size`, `radius`, `radius_lg` in proportion); gpui-component's root makes that every window's rem size on each frame. So everything in rems follows: Tailwind-style spacing (`p_2`, `gap_3`, `rounded_lg`), `text_*`, the stock components, and the app's own sizes, which are written as `rems(px_at_100 / 16.)` (dividing by 16 is exact, so 100 % is pixel-identical). One convention, no scaling helper:
 
@@ -317,7 +317,7 @@ There is no Hidden setting for tabs. A legacy hidden preference restores its sav
 
 ### Review and test responsive UI
 
-For each new or changed layout, test the smallest supported width, a typical width and a wide layout, as well as just below/at/above its breakpoints. Include narrow and nested splits, simultaneous auxiliary panels, resizing in both directions, long names and labels, empty and busy/error states, and both Minimal and Expanded presets where relevant. Test at 80%, 100% and 150% interface size and in light and dark themes.
+For each new or changed layout, test the smallest supported width, a typical width and a wide layout, as well as just below/at/above its breakpoints. Include narrow and nested splits, simultaneous auxiliary panels, resizing in both directions, long names and labels, empty and busy/error states, and both Minimal and Expanded presets where relevant. Test at 50%, 80%, 100% and 150% interface size and in light and dark themes.
 
 Add regression tests for pure allocation and visibility decisions (space budget, mutually exclusive tab placement, action priority and restoration of preferences). When GPUI test facilities are available, test observable action visibility and interaction, not just helper return values. Manually exercise mouse resizing, keyboard navigation, overflow controls and restoration of the previous layout in an isolated app. Attach representative narrow and wide screenshots to a visual PR and identify which platforms were tested. Document checks that could not be run.
 
@@ -621,6 +621,6 @@ Typical screen footer: `h_flex().px_4().py_3().gap_2().border_t_1().border_color
 7. New icons added to `ExtraIcons`.
 8. Animations only with `appear`/`appear_after`/`pop_in`/`popover_in`/`pulse`, with stable ids.
 9. Reviewed in a light theme, in a dark theme and with different transparencies.
-10. Sizes in rems (`rems(px / 16.)`), and checked at 80 %, 100 % and 150 % interface size: nothing clips or overlaps.
+10. Sizes in rems (`rems(px / 16.)`), and checked at 50 %, 80 %, 100 % and 150 % interface size: nothing clips or overlaps.
 11. Follow the [responsive layout contract](#responsive-layout): measured bounds, flexible content, reserved actions, reachable overflow and no duplicated presentations.
 12. Test narrow and wide panes, resize in both directions, long labels and relevant panel combinations; add regression tests and screenshots for changed behavior.
