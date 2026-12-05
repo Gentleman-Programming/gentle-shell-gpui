@@ -29,6 +29,7 @@ pub(super) enum WorkspaceMenuSource {
 pub(super) struct WorkspaceRename {
     pub index: usize,
     pub source: WorkspaceMenuSource,
+    project_group: bool,
     pub input: Entity<InputState>,
     pub _subscription: Subscription,
 }
@@ -190,6 +191,7 @@ impl Workspace {
         cx: &mut Context<PopupMenu>,
     ) -> PopupMenu {
         let rename = weak.clone();
+        let group = weak.clone();
         let badge = weak.clone();
         let agent = weak.clone();
         let terminal = weak.clone();
@@ -197,7 +199,8 @@ impl Workspace {
         let tower = weak.clone();
         let new_space = weak.clone();
         let delete = weak;
-        menu.min_w(rems(220. / 16.).to_pixels(window.rem_size()))
+        let menu = menu
+            .min_w(rems(220. / 16.).to_pixels(window.rem_size()))
             .item(
                 PopupMenuItem::new(language::text(cx, "workspace.menu.rename"))
                     .icon(Icon::new(IconName::Pencil))
@@ -206,95 +209,108 @@ impl Workspace {
                             this.start_workspace_rename(index, source, window, cx)
                         });
                     }),
-            )
-            .item(
-                PopupMenuItem::new(language::text(cx, "workspace.menu.badge"))
-                    .icon(Icon::new(IconName::Palette))
-                    .on_click(move |_, window, cx| {
-                        let _ = badge.update(cx, |this, cx| {
-                            // Open the picker where the menu was.
-                            if let Some(position) = this.open_menu.as_ref().map(|m| m.position) {
-                                this.open_badge_picker(index, position, window, cx)
-                            }
-                        });
-                    }),
-            )
-            .separator()
-            .item(
-                PopupMenuItem::new(language::text(cx, "workspace.menu.new_agent_tab"))
-                    .icon(Icon::new(IconName::Bot))
-                    .on_click(move |_, window, cx| {
-                        let _ = agent.update(cx, |this, cx| {
-                            this.switch_workspace(index, window, cx);
-                            let Some(root) = this.space().map(|s| s.root.clone()) else {
-                                return;
-                            };
-                            this.open_tab(PaneKind::Agent, root, None, None, window, cx);
-                        });
-                    }),
-            )
-            .item(
-                PopupMenuItem::new(language::text(cx, "workspace.menu.new_terminal_tab"))
-                    .icon(Icon::new(IconName::SquareTerminal))
-                    .on_click(move |_, window, cx| {
-                        let _ = terminal.update(cx, |this, cx| {
-                            this.switch_workspace(index, window, cx);
-                            let Some(root) = this.space().map(|s| s.root.clone()) else {
-                                return;
-                            };
-                            this.open_tab(PaneKind::Terminal, root, None, None, window, cx);
-                        });
-                    }),
-            )
-            .item(
-                PopupMenuItem::new(language::text(cx, "workspace.menu.new_canvas_tab"))
-                    .icon(Icon::new(IconName::PenTool))
-                    .on_click(move |_, window, cx| {
-                        let _ = canvas.update(cx, |this, cx| {
-                            this.switch_workspace(index, window, cx);
-                            let Some(root) = this.space().map(|s| s.root.clone()) else {
-                                return;
-                            };
-                            this.open_tab(PaneKind::Canvas, root, None, None, window, cx);
-                        });
-                    }),
-            )
-            .item(
-                PopupMenuItem::new(language::text(cx, "workspace.menu.new_tower_tab"))
-                    .icon(Icon::new(IconName::Building2))
-                    .on_click(move |_, window, cx| {
-                        let _ = tower.update(cx, |this, cx| {
-                            // Gentle Tower is one tab per window: an open one
-                            // is revealed wherever it is; only a new one opens
-                            // in this workspace.
-                            let open = this.panes.values().any(|p| p.item.kind == PaneKind::Tower);
-                            if !open {
-                                this.switch_workspace(index, window, cx);
-                            }
-                            this.open_tower(window, cx);
-                        });
-                    }),
-            )
-            .separator()
-            .item(
-                PopupMenuItem::new(language::text(cx, "workspace.menu.new_workspace"))
+            );
+        let menu = if source == WorkspaceMenuSource::SidebarRow {
+            menu.item(
+                PopupMenuItem::new(language::text(cx, "workspace.menu.project_group"))
                     .icon(Icon::new(IconName::FolderPlus))
                     .on_click(move |_, window, cx| {
-                        let _ = new_space
-                            .update(cx, |this, cx| this.open_workspace_switcher(window, cx));
-                    }),
-            )
-            .separator()
-            .item(
-                PopupMenuItem::new(language::text(cx, "workspace.menu.delete"))
-                    .icon(Icon::new(IconName::Trash))
-                    .disabled(!can_delete)
-                    .on_click(move |_, window, cx| {
-                        let _ = delete.update(cx, |this, cx| {
-                            this.confirm_delete_workspace(index, window, cx)
+                        let _ = group.update(cx, |this, cx| {
+                            this.start_workspace_edit(index, source, true, window, cx);
                         });
                     }),
             )
+        } else {
+            menu
+        };
+        menu.item(
+            PopupMenuItem::new(language::text(cx, "workspace.menu.badge"))
+                .icon(Icon::new(IconName::Palette))
+                .on_click(move |_, window, cx| {
+                    let _ = badge.update(cx, |this, cx| {
+                        // Open the picker where the menu was.
+                        if let Some(position) = this.open_menu.as_ref().map(|m| m.position) {
+                            this.open_badge_picker(index, position, window, cx)
+                        }
+                    });
+                }),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new(language::text(cx, "workspace.menu.new_agent_tab"))
+                .icon(Icon::new(IconName::Bot))
+                .on_click(move |_, window, cx| {
+                    let _ = agent.update(cx, |this, cx| {
+                        this.switch_workspace(index, window, cx);
+                        let Some(root) = this.space().map(|s| s.root.clone()) else {
+                            return;
+                        };
+                        this.open_tab(PaneKind::Agent, root, None, None, window, cx);
+                    });
+                }),
+        )
+        .item(
+            PopupMenuItem::new(language::text(cx, "workspace.menu.new_terminal_tab"))
+                .icon(Icon::new(IconName::SquareTerminal))
+                .on_click(move |_, window, cx| {
+                    let _ = terminal.update(cx, |this, cx| {
+                        this.switch_workspace(index, window, cx);
+                        let Some(root) = this.space().map(|s| s.root.clone()) else {
+                            return;
+                        };
+                        this.open_tab(PaneKind::Terminal, root, None, None, window, cx);
+                    });
+                }),
+        )
+        .item(
+            PopupMenuItem::new(language::text(cx, "workspace.menu.new_canvas_tab"))
+                .icon(Icon::new(IconName::PenTool))
+                .on_click(move |_, window, cx| {
+                    let _ = canvas.update(cx, |this, cx| {
+                        this.switch_workspace(index, window, cx);
+                        let Some(root) = this.space().map(|s| s.root.clone()) else {
+                            return;
+                        };
+                        this.open_tab(PaneKind::Canvas, root, None, None, window, cx);
+                    });
+                }),
+        )
+        .item(
+            PopupMenuItem::new(language::text(cx, "workspace.menu.new_tower_tab"))
+                .icon(Icon::new(IconName::Building2))
+                .on_click(move |_, window, cx| {
+                    let _ = tower.update(cx, |this, cx| {
+                        // Gentle Tower is one tab per window: an open one
+                        // is revealed wherever it is; only a new one opens
+                        // in this workspace.
+                        let open = this.panes.values().any(|p| p.item.kind == PaneKind::Tower);
+                        if !open {
+                            this.switch_workspace(index, window, cx);
+                        }
+                        this.open_tower(window, cx);
+                    });
+                }),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new(language::text(cx, "workspace.menu.new_workspace"))
+                .icon(Icon::new(IconName::FolderPlus))
+                .on_click(move |_, window, cx| {
+                    let _ =
+                        new_space.update(cx, |this, cx| this.open_workspace_switcher(window, cx));
+                }),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new(language::text(cx, "workspace.menu.delete"))
+                .icon(Icon::new(IconName::Trash))
+                .disabled(!can_delete)
+                .on_click(move |_, window, cx| {
+                    let _ = delete.update(cx, |this, cx| {
+                        this.confirm_delete_workspace(index, window, cx)
+                    });
+                }),
+        )
     }
 
     /// Right-click on a tab: on one of a 2+ selection, Pin/Unpin and Close
@@ -417,12 +433,38 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(name) = self.spaces.get(index).map(|s| s.name.clone()) else {
+        self.start_workspace_edit(index, source, false, window, cx);
+    }
+
+    fn start_workspace_edit(
+        &mut self,
+        index: usize,
+        source: WorkspaceMenuSource,
+        project_group: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(space) = self.spaces.get(index) else {
             return;
+        };
+        let name = if project_group {
+            space.project_group.clone().unwrap_or_default()
+        } else {
+            space.name.clone()
         };
         self.finish_workspace_rename(false, window, cx);
         let len = name.len();
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
+        let input = cx.new(|cx| {
+            let input = InputState::new(window, cx).default_value(name);
+            if project_group {
+                input.placeholder(language::text(
+                    cx,
+                    "workspace.menu.project_group_placeholder",
+                ))
+            } else {
+                input
+            }
+        });
         let subscription = cx.subscribe_in(
             &input,
             window,
@@ -440,6 +482,7 @@ impl Workspace {
         self.workspace_rename = Some(WorkspaceRename {
             index,
             source,
+            project_group,
             input,
             _subscription: subscription,
         });
@@ -472,7 +515,24 @@ impl Workspace {
         if focused {
             self.focus_active(window, cx);
         }
-        if commit && !name.is_empty() {
+        if !commit {
+            return;
+        }
+        if rename.project_group {
+            let Some(space) = self.spaces.get_mut(rename.index) else {
+                return;
+            };
+            let group = (!name.is_empty()).then_some(name);
+            if space.project_group != group {
+                space.project_group = group;
+                self.collapsed_project_groups.retain(|name| {
+                    self.spaces
+                        .iter()
+                        .any(|space| space.project_group.as_ref() == Some(name))
+                });
+                self.schedule_save(cx);
+            }
+        } else if !name.is_empty() {
             self.rename_workspace(rename.index, name, cx);
         }
     }

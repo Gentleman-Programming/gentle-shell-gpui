@@ -24,38 +24,66 @@ impl Workspace {
             .child(self.workspace_section(cx));
         let query = self.tab_search.read(cx).value().trim().to_lowercase();
         let mut matches = 0;
-        for space in self.sidebar_spaces() {
-            let tabs = self.visible_tabs(space.index, cx);
-            if searching && tabs.is_empty() && !space.name.to_lowercase().contains(&query) {
-                continue;
-            }
-            matches += 1;
-            let open = searching || self.sidebar_space_listed(space.index);
-            list = list.child(self.space_row(&space, Some(open), "accordion-space", cx));
-            if !open {
-                continue;
-            }
-            // The indent guide: a tree's, under the workspace's chevron.
-            let mut guide = v_flex()
-                .flex_none()
-                .ml(rems(10. / 16.))
-                .pl(rems(4. / 16.))
-                .border_l_1()
-                .border_color(ui::border().opacity(0.6))
-                .gap_px();
-            if tabs.is_empty() {
-                guide = guide.child(Self::quiet_row(
-                    language::text(cx, "workspace.sidebar.no_sessions"),
-                    INDENT - 14.,
-                ));
-            }
-            for tab in &tabs {
-                guide = guide.child(self.tab_row(tab, INDENT - 14., cx));
-                if tab.panes > 1 {
-                    guide = guide.children(self.split_sidebar_rows(tab, cx));
+        let spaces = self.sidebar_spaces();
+        let sections = self.sidebar_project_sections();
+        for section in &sections {
+            let members = section.visible_members(&self.collapsed_project_groups, searching);
+            let rows = members
+                .iter()
+                .filter_map(|&index| {
+                    let space = &spaces[index];
+                    let tabs = self.visible_tabs(index, cx);
+                    (!searching || !tabs.is_empty() || space.name.to_lowercase().contains(&query))
+                        .then_some((space, tabs))
+                })
+                .collect::<Vec<_>>();
+            let grouped = if let ProjectSection::Group { name, members: all } = section {
+                if !searching || !rows.is_empty() {
+                    list = list.child(self.project_group_row(
+                        name,
+                        all,
+                        &spaces,
+                        !members.is_empty(),
+                        false,
+                        cx,
+                    ));
                 }
+                true
+            } else {
+                false
+            };
+            let mut rows_container = v_flex().gap_px().when(grouped, |d| d.pl(rems(10. / 16.)));
+            for (space, tabs) in rows {
+                matches += 1;
+                let open = searching || self.sidebar_space_listed(space.index);
+                rows_container =
+                    rows_container.child(self.space_row(space, Some(open), "accordion-space", cx));
+                if !open {
+                    continue;
+                }
+                // The indent guide: a tree's, under the workspace's chevron.
+                let mut guide = v_flex()
+                    .flex_none()
+                    .ml(rems(10. / 16.))
+                    .pl(rems(4. / 16.))
+                    .border_l_1()
+                    .border_color(ui::border().opacity(0.6))
+                    .gap_px();
+                if tabs.is_empty() {
+                    guide = guide.child(Self::quiet_row(
+                        language::text(cx, "workspace.sidebar.no_sessions"),
+                        INDENT - 14.,
+                    ));
+                }
+                for tab in &tabs {
+                    guide = guide.child(self.tab_row(tab, INDENT - 14., cx));
+                    if tab.panes > 1 {
+                        guide = guide.children(self.split_sidebar_rows(tab, cx));
+                    }
+                }
+                rows_container = rows_container.child(guide);
             }
-            list = list.child(guide);
+            list = list.child(rows_container);
         }
         if searching && matches == 0 {
             list = list.child(Self::quiet_row(

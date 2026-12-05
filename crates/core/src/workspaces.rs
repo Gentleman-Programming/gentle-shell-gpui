@@ -408,9 +408,87 @@ impl SidebarSlide {
     }
 }
 
+/// A section of the sidebar in workspace order. A group takes its first
+/// member's position, without changing any workspace's stored index.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProjectSection<'a> {
+    Workspace(usize),
+    Group { name: &'a str, members: Vec<usize> },
+}
+
+impl ProjectSection<'_> {
+    pub fn visible_members(&self, collapsed: &[String], searching: bool) -> &[usize] {
+        match self {
+            Self::Workspace(index) => std::slice::from_ref(index),
+            Self::Group { name, members } => {
+                if !searching && collapsed.iter().any(|entry| entry == name) {
+                    &[]
+                } else {
+                    members
+                }
+            }
+        }
+    }
+}
+
+pub fn project_sections<'a>(
+    memberships: impl IntoIterator<Item = Option<&'a str>>,
+) -> Vec<ProjectSection<'a>> {
+    let mut sections = Vec::new();
+    let mut groups = std::collections::HashMap::new();
+    for (index, group) in memberships.into_iter().enumerate() {
+        let Some(name) = group else {
+            sections.push(ProjectSection::Workspace(index));
+            continue;
+        };
+        let next = sections.len();
+        let position = *groups.entry(name).or_insert(next);
+        if position == next {
+            sections.push(ProjectSection::Group {
+                name,
+                members: vec![index],
+            });
+        } else if let ProjectSection::Group { members, .. } = &mut sections[position] {
+            members.push(index);
+        }
+    }
+    sections
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidebar_groups_sibling_workspaces_at_the_first_members_position() {
+        let sections =
+            project_sections([None, Some("Example"), None, Some("Example"), Some("Other")]);
+        assert_eq!(
+            sections,
+            vec![
+                ProjectSection::Workspace(0),
+                ProjectSection::Group {
+                    name: "Example",
+                    members: vec![1, 3]
+                },
+                ProjectSection::Workspace(2),
+                ProjectSection::Group {
+                    name: "Other",
+                    members: vec![4]
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn folded_project_members_are_hidden_unless_searching() {
+        let sections = project_sections([Some("Example"), None, Some("Example")]);
+        let folded = vec!["Example".to_string()];
+        assert!(sections[0].visible_members(&folded, false).is_empty());
+        assert_eq!(sections[0].visible_members(&folded, true), &[0, 2]);
+        assert_eq!(sections[0].visible_members(&[], false), &[0, 2]);
+        assert_eq!(sections[1].visible_members(&folded, false), &[1]);
+    }
 
     #[test]
     fn last_tab_close_round_trips_and_unknown_values_ask() {

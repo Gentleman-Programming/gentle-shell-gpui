@@ -1660,6 +1660,8 @@
   "workspace.menu.new_terminal_tab": "Pestaña de terminal nueva",
   "workspace.menu.new_tower_tab": "Pestaña de tower nueva",
   "workspace.menu.new_workspace": "Workspace nuevo",
+  "workspace.menu.project_group": "Grupo de proyecto…",
+  "workspace.menu.project_group_placeholder": "Nombre del grupo (vacío para desagrupar)",
   "workspace.menu.rename": "Renombrar",
   "workspace.move_agent.ok": "Mover",
   "workspace.move_agent.title.prefix": "¿Mover este agente a",

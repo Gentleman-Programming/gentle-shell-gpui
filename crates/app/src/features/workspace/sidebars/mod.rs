@@ -7,6 +7,7 @@ use super::tab_panel::TabMenu;
 use super::*;
 use crate::shared::button::ActionButton;
 use crate::shared::language;
+use gentle_core::workspaces::{ProjectSection, project_sections};
 
 mod accordion;
 mod compact;
@@ -203,6 +204,85 @@ impl Workspace {
                 tabs: space.tabs.len(),
             })
             .collect()
+    }
+
+    fn sidebar_project_sections(&self) -> Vec<ProjectSection<'_>> {
+        project_sections(
+            self.spaces
+                .iter()
+                .map(|space| space.project_group.as_deref()),
+        )
+    }
+
+    fn toggle_sidebar_project(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self
+            .collapsed_project_groups
+            .iter()
+            .any(|entry| entry == name)
+        {
+            self.collapsed_project_groups.retain(|entry| entry != name);
+        } else {
+            self.collapsed_project_groups.push(name.to_string());
+        }
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    fn project_group_row(
+        &self,
+        name: &str,
+        members: &[usize],
+        spaces: &[SpaceEntry],
+        expanded: bool,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let title: SharedString = name.to_string().into();
+        let working = members.iter().any(|&i| spaces[i].activity.working > 0);
+        let needs_you = members.iter().any(|&i| spaces[i].activity.needs_you > 0);
+        h_flex()
+            .id(SharedString::from(format!("sidebar-project-{title}")))
+            .flex_none()
+            .rounded_md()
+            .h(rems(26. / 16.))
+            .gap_1()
+            .when(compact, |d| d.w(rems(28. / 16.)).justify_center())
+            .when(!compact, |d| d.w_full().min_w_0().px_2())
+            .cursor_pointer()
+            .hover(|d| d.bg(ui::surface_hover()))
+            .tooltip({
+                let title = title.clone();
+                move |window, cx| Tooltip::new(title.clone()).build(window, cx)
+            })
+            .child(
+                Icon::new(if expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .xsmall()
+                .text_color(ui::faint()),
+            )
+            .when(!compact, |d| {
+                d.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(rems(ui::SIDEBAR_TEXT_SIZE / 16.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(title.clone()),
+                )
+            })
+            .children(expanded_agent_status(
+                working,
+                needs_you,
+                cx.reduce_motion(),
+            ))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_sidebar_project(title.as_ref(), cx);
+            }))
+            .into_any_element()
     }
 
     /// The tabs of workspace `index`: built ones with their panes' titles and

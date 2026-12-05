@@ -68,6 +68,8 @@ pub struct SavedWorkspace {
     /// Older layouts show all workspaces expanded by default.
     #[serde(default = "shown")]
     pub sidebar_expanded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_group: Option<String>,
 }
 
 /// How a workspace's badge looks: an icon in place of its initials, and a
@@ -314,6 +316,8 @@ pub struct SavedState {
     /// recent first: the explorer's and the palette's recent folders.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_folders: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collapsed_project_groups: Vec<String>,
 }
 
 // Read both spellings independently so a mixed-version file is not rejected
@@ -342,6 +346,8 @@ struct SavedStateOnDisk {
     presentation: Option<LayoutProfiles>,
     #[serde(default)]
     recent_folders: Vec<PathBuf>,
+    #[serde(default)]
+    collapsed_project_groups: Vec<String>,
 }
 
 impl From<SavedStateOnDisk> for SavedState {
@@ -361,6 +367,7 @@ impl From<SavedStateOnDisk> for SavedState {
             tabs_sidebar_hidden: state.tabs_sidebar_hidden,
             presentation: state.presentation,
             recent_folders: state.recent_folders,
+            collapsed_project_groups: state.collapsed_project_groups,
         }
     }
 }
@@ -388,6 +395,7 @@ impl Default for SavedState {
             tabs_sidebar_hidden: false,
             presentation: None,
             recent_folders: Vec::new(),
+            collapsed_project_groups: Vec::new(),
         }
     }
 }
