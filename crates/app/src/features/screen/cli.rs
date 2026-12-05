@@ -10,7 +10,7 @@ use gentle_core::screen::{
 };
 use serde_json::{Value, json};
 
-use super::native;
+use super::{native, parent};
 
 /// `gentle-shell-gpui --screen <args>`: the exit code (1 for an error, 2
 /// for bad arguments, 124 for a timeout).
@@ -55,6 +55,14 @@ fn answer(op: Op) -> Result<Value, Value> {
             wait.unwrap_or(20.),
         ),
         Op::Screenshot { window, app, pid } => {
+            // A picture could show what the user is typing or the dialog's
+            // context: none while a secret dialog is open.
+            if crate::platform::instance::secret_dialog_open() {
+                return Err(error(
+                    "secret_dialog",
+                    "a secret dialog is open in the Gentle Shell app; try again once the user answered it",
+                ));
+            }
             if window.is_none() && app.is_none() && pid.is_none() {
                 let png = native::capture_screen().map_err(|e| error("failed", e))?;
                 return save(&png, None);
@@ -302,6 +310,6 @@ impl Launched {
     }
 
     fn allows(&self, pid: u32) -> bool {
-        may_drive(pid, &self.pids, native::parent)
+        may_drive(pid, &self.pids, parent)
     }
 }

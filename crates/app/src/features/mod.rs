@@ -24,6 +24,7 @@ pub mod profiles;
 pub mod providers;
 pub mod review;
 pub mod screen;
+pub mod secret;
 pub mod session;
 pub mod sessions;
 pub mod settings;

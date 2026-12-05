@@ -254,6 +254,24 @@ pub fn run(
                         }
                         continue;
                     }
+                    // No secret dialog yet: every request is refused.
+                    instance::Incoming::Secret {
+                        id,
+                        pid,
+                        request,
+                        reply,
+                    } => {
+                        let _ = (id, pid, request);
+                        let _ = reply.send(gentle_core::secret::error(
+                            "no_session",
+                            "gentle-secret only works under an agent of this Gentle Shell app",
+                        ));
+                        continue;
+                    }
+                    instance::Incoming::SecretGone { id } => {
+                        let _ = id;
+                        continue;
+                    }
                 };
                 // An agent's `gentle-device` doesn't pull the window forward.
                 let activate = request.device.is_none();

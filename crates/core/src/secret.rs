@@ -191,6 +191,30 @@ pub fn confirmed(approved: bool) -> Value {
     ok(json!({ "approved": approved }))
 }
 
+/// Overwrite a secret's bytes before its memory is freed, so the value
+/// doesn't linger in the heap (best effort: copies made elsewhere, by the
+/// OS or a serializer, are out of reach).
+pub fn wipe(mut text: String) {
+    zero(&mut text);
+}
+
+/// Take the value out of an [`answered`] answer and [`wipe`] it, once the
+/// answer was written; other answers are left as they are.
+pub fn wipe_answer(answer: &mut Value) {
+    if let Some(Value::String(value)) = answer.pointer_mut("/ok/value") {
+        wipe(std::mem::take(value));
+    }
+}
+
+/// `text`'s bytes set to zero in its own allocation (NUL is valid UTF-8,
+/// so it stays a `String` without `unsafe`).
+fn zero(text: &mut String) {
+    let mut bytes = std::mem::take(text).into_bytes();
+    bytes.fill(0);
+    std::hint::black_box(&mut bytes);
+    *text = String::from_utf8(bytes).unwrap_or_default();
+}
+
 /// A piece of model-written text as the dialog shows it: literal text, or a
 /// character spelled out (`\n`, `\x1b`, `\u{202e}`), drawn apart so it can't
 /// pass for typed text.
@@ -421,6 +445,31 @@ mod tests {
             vec![text("contraseña ✓ 日本")]
         );
         assert_eq!(plain("a\u{202e}b"), "a\\u{202e}b");
+    }
+
+    #[test]
+    fn a_wiped_value_is_zeroed_where_it_lived() {
+        let mut value = String::from("canary");
+        let at = value.as_ptr();
+        zero(&mut value);
+        assert_eq!(value, "\0".repeat(6));
+        assert_eq!(value.as_ptr(), at, "zeroed in place, not copied");
+        wipe(String::from("canary"));
+        wipe(String::new());
+    }
+
+    #[test]
+    fn wiping_an_answer_takes_only_the_value_out() {
+        let mut answer = answered("canary", true);
+        wipe_answer(&mut answer);
+        assert!(!answer.to_string().contains("canary"), "{answer}");
+        assert_eq!(answer["ok"]["toggle"], true);
+        // Answers without a value are left as they are.
+        for other in [cancelled(), confirmed(true), error("busy", "b")] {
+            let mut wiped = other.clone();
+            wipe_answer(&mut wiped);
+            assert_eq!(wiped, other);
+        }
     }
 
     #[test]

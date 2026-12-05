@@ -10,11 +10,17 @@
 //! names in [`AGENT_ENV`], not through the data folder the agent's own
 //! environment implies: an agent home may have its own (Windows'
 //! `%APPDATA%`).
+//!
+//! A `gentle-secret` request holds its connection open until the user
+//! answers: the answer (maybe a secret) goes back on it and nowhere else,
+//! and the connection closing (the command was killed) closes the dialog.
 
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::Duration;
 
 use gentle_core::workspace_commands::{Command as WorkspaceCommand, Reply as WorkspaceReply};
@@ -51,7 +57,27 @@ struct Message {
     browser: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace: Option<WorkspaceCommand>,
+    /// A `gentle-secret` request; answered with one JSON line once the user
+    /// answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    secret: Option<SecretAsk>,
+    /// Whether a secret dialog is open (`gentle-screen screenshot` asks);
+    /// answered with "1" or "0".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    secret_status: bool,
 }
+
+#[derive(Serialize, Deserialize)]
+struct SecretAsk {
+    /// The `--secret` process: the app opens the dialog only over the
+    /// conversation whose agent it descends from.
+    pid: u32,
+    request: serde_json::Value,
+}
+
+/// Secret dialogs open in this app; the app counts them as they open and
+/// close.
+pub static SECRET_DIALOGS_OPEN: AtomicUsize = AtomicUsize::new(0);
 
 /// What reaches the running app from a later launch or a command.
 pub enum Incoming {
@@ -64,6 +90,19 @@ pub enum Incoming {
     Browser {
         op: serde_json::Value,
         reply: std::sync::mpsc::Sender<serde_json::Value>,
+    },
+    /// A `gentle-secret` request from process `pid`; `id` names it until
+    /// it is answered or gone.
+    Secret {
+        id: u64,
+        pid: u32,
+        request: gentle_core::secret::Request,
+        reply: mpsc::Sender<serde_json::Value>,
+    },
+    /// The command behind secret request `id` ended before an answer: close
+    /// its dialog, nothing is returned.
+    SecretGone {
+        id: u64,
     },
 }
 
@@ -168,6 +207,8 @@ fn forward(path: &Path, request: &OpenRequest) -> bool {
         request: request.clone(),
         browser: None,
         workspace: None,
+        secret: None,
+        secret_status: false,
     };
     let Ok(mut line) = serde_json::to_vec(&message) else {
         return false;
@@ -207,6 +248,8 @@ fn browser_at(
         request: OpenRequest::default(),
         browser: Some(op.clone()),
         workspace: None,
+        secret: None,
+        secret_status: false,
     };
     let mut line = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
     line.push(b'\n');
@@ -216,6 +259,82 @@ fn browser_at(
         .read_line(&mut reply)
         .map_err(|_| "the app didn't answer in time".to_string())?;
     serde_json::from_str(reply.trim()).map_err(|_| "the app didn't answer".to_string())
+}
+
+/// Hand a `gentle-secret` request from this process to the running app and
+/// wait for its answer: as long as the user takes for `ask` and `confirm`.
+pub fn secret(request: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let path = running_record().ok_or_else(|| {
+        "this system has no data folder to find the Gentle Shell app in; \
+         set GENTLE_SHELL_GPUI_DATA_DIR to the app's data folder"
+            .to_string()
+    })?;
+    secret_at(&path, request)
+}
+
+fn secret_at(path: &Path, request: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let record = read_record(path)?;
+    let addr = SocketAddr::from(([127, 0, 0, 1], record.port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(400))
+        .map_err(|_| "the Gentle Shell app isn't running".to_string())?;
+    // Only `capabilities` answers without the user.
+    let capabilities = request["op"] == "capabilities";
+    let _ = stream.set_read_timeout(capabilities.then(|| Duration::from_secs(10)));
+    let message = Message {
+        token: record.token,
+        request: OpenRequest::default(),
+        browser: None,
+        workspace: None,
+        secret: Some(SecretAsk {
+            pid: std::process::id(),
+            request: request.clone(),
+        }),
+        secret_status: false,
+    };
+    let mut line = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
+    line.push(b'\n');
+    stream.write_all(&line).map_err(|e| e.to_string())?;
+    let mut reply = String::new();
+    let read = BufReader::new(stream).read_line(&mut reply);
+    let answer = match read {
+        Ok(_) => serde_json::from_str(reply.trim()).map_err(|_| "the app didn't answer".into()),
+        Err(_) => Err("the app didn't answer in time".to_string()),
+    };
+    gentle_core::secret::wipe(reply);
+    answer
+}
+
+/// Whether the running app shows a secret dialog; false when no app answers.
+pub fn secret_dialog_open() -> bool {
+    running_record().is_some_and(|path| secret_dialog_open_at(&path))
+}
+
+fn secret_dialog_open_at(path: &Path) -> bool {
+    let Some(record) = record(path) else {
+        return false;
+    };
+    let addr = SocketAddr::from(([127, 0, 0, 1], record.port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(400)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+    let message = Message {
+        token: record.token,
+        request: OpenRequest::default(),
+        browser: None,
+        workspace: None,
+        secret: None,
+        secret_status: true,
+    };
+    let Ok(mut line) = serde_json::to_vec(&message) else {
+        return false;
+    };
+    line.push(b'\n');
+    if stream.write_all(&line).is_err() {
+        return false;
+    }
+    let mut reply = String::new();
+    BufReader::new(stream).read_line(&mut reply).is_ok() && reply.trim() == "1"
 }
 
 /// None means no connection was made; an error after connecting must not be retried.
@@ -254,6 +373,8 @@ fn workspace_at(path: &Path, command: &WorkspaceCommand) -> Result<Option<Worksp
         request: OpenRequest::default(),
         browser: None,
         workspace: Some(command.clone()),
+        secret: None,
+        secret_status: false,
     };
     let mut line = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
     line.push(b'\n');
@@ -311,6 +432,7 @@ fn listen(path: &Path) -> std::io::Result<async_channel::Receiver<Incoming>> {
     std::thread::Builder::new()
         .name("single-instance".into())
         .spawn(move || {
+            let mut secrets = 0u64;
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
@@ -322,6 +444,21 @@ fn listen(path: &Path) -> std::io::Result<async_channel::Receiver<Incoming>> {
                     continue;
                 };
                 if message.token != token {
+                    continue;
+                }
+                if message.secret_status {
+                    let open = SECRET_DIALOGS_OPEN.load(Ordering::SeqCst) > 0;
+                    let _ = stream.write_all(if open { b"1\n" } else { b"0\n" });
+                    continue;
+                }
+                if let Some(ask) = message.secret {
+                    // Waits for the user: answered on a thread of its own.
+                    secrets += 1;
+                    let id = secrets;
+                    let tx = tx.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("secret-op".into())
+                        .spawn(move || answer_secret(stream, id, ask, &tx));
                     continue;
                 }
                 if let Some(command) = message.workspace {
@@ -393,6 +530,87 @@ fn answer_browser(
     let _ = stream.write_all(line.as_bytes());
 }
 
+/// Hand secret request `id` to the app and write its answer back as one JSON
+/// line, or tell the app the command is gone if its connection closes first.
+fn answer_secret(
+    mut stream: TcpStream,
+    id: u64,
+    ask: SecretAsk,
+    tx: &async_channel::Sender<Incoming>,
+) {
+    use gentle_core::secret::{Request, error, wipe, wipe_answer};
+    let mut answer = match Request::parse(&ask.request.to_string()) {
+        Err(message) => error("bad_request", message),
+        Ok(request) => {
+            let (reply, answers) = mpsc::channel();
+            let asked = Incoming::Secret {
+                id,
+                pid: ask.pid,
+                request,
+                reply,
+            };
+            if tx.send_blocking(asked).is_err() {
+                error("closed", "the app is closing")
+            } else {
+                match wait_for_answer(&stream, &answers) {
+                    Some(answer) => answer,
+                    None => {
+                        let _ = tx.send_blocking(Incoming::SecretGone { id });
+                        // An answer given as the command ended goes nowhere.
+                        while let Ok(mut late) = answers.try_recv() {
+                            wipe_answer(&mut late);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    };
+    let mut line = answer.to_string();
+    line.push('\n');
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.write_all(line.as_bytes());
+    wipe_answer(&mut answer);
+    wipe(line);
+}
+
+/// The app's answer, or None when the command that asked went away first.
+fn wait_for_answer(
+    stream: &TcpStream,
+    answers: &mpsc::Receiver<serde_json::Value>,
+) -> Option<serde_json::Value> {
+    loop {
+        match answers.recv_timeout(Duration::from_millis(250)) {
+            Ok(answer) => return Some(answer),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Some(gentle_core::secret::error(
+                    "closed",
+                    "the app closed the dialog without answering",
+                ));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) if peer_gone(stream) => return None,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+/// Whether the other end closed the connection: the command sends nothing
+/// after its request, so a read that would return end-of-stream (or fail)
+/// means it ended.
+fn peer_gone(stream: &TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let mut byte = [0u8; 1];
+    let gone = match stream.peek(&mut byte) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(error) => !matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted),
+    };
+    let _ = stream.set_nonblocking(false);
+    gone
+}
+
 /// 128 random bits from the OS clock, pid and address-space layout; enough
 /// to keep other local programs from steering the app by guessing.
 fn new_token() -> String {
@@ -451,6 +669,117 @@ mod tests {
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
+    fn secret_test_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir()
+            .join(format!("gs-secret-{name}-test-{}", std::process::id()))
+            .join("instance.json")
+    }
+
+    #[test]
+    fn a_secret_answer_reaches_only_the_command_that_asked() {
+        use gentle_core::secret::{Request, answered};
+        let path = secret_test_path("ask");
+        let rx = listen(&path).unwrap();
+        let client_path = path.clone();
+        let request = serde_json::json!({"op": "ask", "title": "Secret requested"});
+        let client = std::thread::spawn(move || super::secret_at(&client_path, &request));
+        match rx.recv_blocking().unwrap() {
+            Incoming::Secret {
+                pid,
+                request,
+                reply,
+                ..
+            } => {
+                assert_eq!(pid, std::process::id());
+                assert!(matches!(request, Request::Ask(ask) if ask.title == "Secret requested"));
+                reply.send(answered("canary", true)).unwrap();
+            }
+            _ => panic!("expected a secret request"),
+        }
+        assert_eq!(
+            client.join().unwrap().unwrap().to_string(),
+            r#"{"ok":{"value":"canary","toggle":true}}"#
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn capabilities_go_to_the_app_which_checks_the_asking_process() {
+        use gentle_core::secret::{Request, capabilities};
+        let path = secret_test_path("capabilities");
+        let rx = listen(&path).unwrap();
+        let client_path = path.clone();
+        let client = std::thread::spawn(move || {
+            super::secret_at(&client_path, &serde_json::json!({"op": "capabilities"}))
+        });
+        match rx.recv_blocking().unwrap() {
+            Incoming::Secret {
+                pid,
+                request,
+                reply,
+                ..
+            } => {
+                assert_eq!(pid, std::process::id());
+                assert_eq!(request, Request::Capabilities);
+                reply.send(capabilities()).unwrap();
+            }
+            _ => panic!("expected a secret request"),
+        }
+        assert_eq!(client.join().unwrap().unwrap(), capabilities());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_bad_secret_request_is_answered_without_the_app() {
+        let path = secret_test_path("bad");
+        let rx = listen(&path).unwrap();
+        let answer = super::secret_at(&path, &serde_json::json!({"op": "eval"})).unwrap();
+        assert_eq!(answer["error"]["kind"], "bad_request", "{answer}");
+        assert!(rx.try_recv().is_err(), "nothing reached the app");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_secret_command_that_ends_closes_its_dialog() {
+        use std::io::Write as _;
+        let path = secret_test_path("gone");
+        let rx = listen(&path).unwrap();
+        let record = super::read_record(&path).unwrap();
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", record.port)).unwrap();
+        let message = serde_json::json!({
+            "token": record.token,
+            "secret": {"pid": 1, "request": {"op": "ask", "title": "t"}},
+        });
+        stream.write_all(format!("{message}\n").as_bytes()).unwrap();
+        let (asked, _reply) = match rx.recv_blocking().unwrap() {
+            Incoming::Secret { id, reply, .. } => (id, reply),
+            _ => panic!("expected a secret request"),
+        };
+        // The command is killed (agent abort) while the dialog is open.
+        drop(stream);
+        match rx.recv_blocking().unwrap() {
+            Incoming::SecretGone { id } => assert_eq!(id, asked),
+            _ => panic!("expected the secret request to be gone"),
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_app_tells_whether_a_secret_dialog_is_open() {
+        use std::sync::atomic::Ordering;
+        let path = secret_test_path("status");
+        let _rx = listen(&path).unwrap();
+        assert!(!super::secret_dialog_open_at(&path));
+        super::SECRET_DIALOGS_OPEN.fetch_add(1, Ordering::SeqCst);
+        let open = super::secret_dialog_open_at(&path);
+        super::SECRET_DIALOGS_OPEN.fetch_sub(1, Ordering::SeqCst);
+        assert!(open);
+        // No app answering means no dialog.
+        std::fs::write(&path, r#"{"port":1,"token":"x","pid":1}"#).unwrap();
+        assert!(!super::secret_dialog_open_at(&path));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
     #[test]
     fn second_launch_is_forwarded_to_the_primary() {
         let path = std::env::temp_dir()
@@ -466,7 +795,10 @@ mod tests {
         assert!(forward(&path, &request), "a live primary accepts");
         match rx.recv_blocking().unwrap() {
             Incoming::Open(received) => assert_eq!(received, request),
-            Incoming::Browser { .. } | Incoming::Workspace { .. } => {
+            Incoming::Browser { .. }
+            | Incoming::Workspace { .. }
+            | Incoming::Secret { .. }
+            | Incoming::SecretGone { .. } => {
                 panic!("an open request arrives as Open")
             }
         }
