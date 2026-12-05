@@ -1,0 +1,452 @@
+//! Agents asking the user for a secret in the app: what a `gentle-secret`
+//! command (`gentle-shell-gpui --secret --json '<request>'`) asks for —
+//! a masked value (`ask`) or a yes/no on a command that will receive one
+//! (`confirm`) — and how the dialog shows the text that came with it.
+//!
+//! The request never carries a secret; the answer to `ask` does, and it goes
+//! only to the stdout of the command that asked (`features/secret`). Every
+//! piece of text in a request may have been written by the model, so it is
+//! shown as plain text with control, bidi and invisible characters spelled
+//! out ([`segments`]), and a `block` row is split into its real lines
+//! ([`block_lines`]) so a soft wrap never looks like a second line.
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+/// The protocol version `capabilities` reports.
+pub const VERSION: u32 = 1;
+
+/// How long Enter is ignored after the dialog appears, so a keystroke meant
+/// for something else doesn't answer it (focus-steal protection).
+pub const ENTER_GUARD_MS: u64 = 600;
+
+/// Limits that keep a request a dialog, not a document.
+pub const MAX_ROWS: usize = 16;
+pub const MAX_TEXT: usize = 8 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Request {
+    /// What this app's secret dialog supports.
+    Capabilities,
+    /// A masked value.
+    Ask(Ask),
+    /// A yes/no on something that will use a secret.
+    Confirm(Confirm),
+}
+
+/// One labelled line of context: a name, a purpose, a command, a directory.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Row {
+    pub label: String,
+    pub value: String,
+    /// A command or other text whose real lines matter: each one is shown
+    /// on its own line with a gutter.
+    #[serde(default)]
+    pub block: bool,
+}
+
+/// The optional checkbox under the field (for example "also save to the
+/// vault"). Always off when the dialog opens.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Toggle {
+    pub label: String,
+    /// The model suggested ticking it: the dialog only says so.
+    #[serde(default)]
+    pub suggested: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ask {
+    pub title: String,
+    #[serde(default)]
+    pub rows: Vec<Row>,
+    /// The field's label; the app's own ("Secret:") when absent.
+    #[serde(default)]
+    pub field_label: Option<String>,
+    #[serde(default)]
+    pub toggle: Option<Toggle>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Answer {
+    Approve,
+    /// Enter rejects unless the request says otherwise.
+    #[default]
+    Reject,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Confirm {
+    pub title: String,
+    #[serde(default)]
+    pub rows: Vec<Row>,
+    pub question: String,
+    #[serde(default)]
+    pub approve_label: Option<String>,
+    #[serde(default)]
+    pub reject_label: Option<String>,
+    /// What Enter answers.
+    #[serde(default)]
+    pub default_answer: Answer,
+}
+
+impl Request {
+    /// Read a request and check it fits a dialog.
+    pub fn parse(json: &str) -> Result<Request, String> {
+        let request: Request = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        request.check()?;
+        Ok(request)
+    }
+
+    fn check(&self) -> Result<(), String> {
+        let (title, rows, rest): (&str, &[Row], Vec<(&str, &str)>) = match self {
+            Request::Capabilities => return Ok(()),
+            Request::Ask(ask) => (
+                &ask.title,
+                &ask.rows,
+                [
+                    ask.field_label.as_deref().map(|t| ("fieldLabel", t)),
+                    ask.toggle
+                        .as_ref()
+                        .map(|t| ("toggle.label", t.label.as_str())),
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
+            ),
+            Request::Confirm(confirm) => (
+                &confirm.title,
+                &confirm.rows,
+                [
+                    Some(("question", confirm.question.as_str())),
+                    confirm
+                        .approve_label
+                        .as_deref()
+                        .map(|t| ("approveLabel", t)),
+                    confirm.reject_label.as_deref().map(|t| ("rejectLabel", t)),
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
+            ),
+        };
+        if title.trim().is_empty() {
+            return Err("title must not be empty".into());
+        }
+        if rows.len() > MAX_ROWS {
+            return Err(format!("at most {MAX_ROWS} rows"));
+        }
+        let texts = [("title", title)]
+            .into_iter()
+            .chain(rest)
+            .chain(rows.iter().flat_map(|r| {
+                [
+                    ("rows[].label", r.label.as_str()),
+                    ("rows[].value", r.value.as_str()),
+                ]
+            }));
+        for (name, text) in texts {
+            if text.len() > MAX_TEXT {
+                return Err(format!("{name} is longer than {MAX_TEXT} bytes"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether this request opens a dialog (and so waits for the user).
+    pub fn opens_dialog(&self) -> bool {
+        !matches!(self, Request::Capabilities)
+    }
+}
+
+/// The answer the command prints: `{"ok": …}` or `{"error": {kind, message}}`.
+pub fn ok(value: Value) -> Value {
+    json!({ "ok": value })
+}
+
+pub fn error(kind: &str, message: impl Into<String>) -> Value {
+    json!({ "error": { "kind": kind, "message": message.into() } })
+}
+
+pub fn capabilities() -> Value {
+    ok(json!({ "version": VERSION, "ops": ["ask", "confirm"], "toggles": true }))
+}
+
+/// The user typed a value (and ticked the toggle or not). The value goes
+/// nowhere else than this answer.
+pub fn answered(value: &str, toggle: bool) -> Value {
+    ok(json!({ "value": value, "toggle": toggle }))
+}
+
+/// Esc, closing the dialog, or an empty value.
+pub fn cancelled() -> Value {
+    ok(json!({ "cancelled": true }))
+}
+
+pub fn confirmed(approved: bool) -> Value {
+    ok(json!({ "approved": approved }))
+}
+
+/// A piece of model-written text as the dialog shows it: literal text, or a
+/// character spelled out (`\n`, `\x1b`, `\u{202e}`), drawn apart so it can't
+/// pass for typed text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Segment {
+    Text(String),
+    Escaped(String),
+}
+
+/// `text` as plain segments: control, bidi, invisible and line-separator
+/// characters are spelled out, everything else is literal. A newline is
+/// spelled out too: one value is one line (see [`block_lines`]).
+pub fn segments(text: &str) -> Vec<Segment> {
+    let mut out = Vec::new();
+    let mut literal = String::new();
+    for c in text.chars() {
+        match spell(c) {
+            Some(escaped) => {
+                if !literal.is_empty() {
+                    out.push(Segment::Text(std::mem::take(&mut literal)));
+                }
+                match out.last_mut() {
+                    Some(Segment::Escaped(prev)) => prev.push_str(&escaped),
+                    _ => out.push(Segment::Escaped(escaped)),
+                }
+            }
+            None => literal.push(c),
+        }
+    }
+    if !literal.is_empty() {
+        out.push(Segment::Text(literal));
+    }
+    out
+}
+
+/// A `block` row's real lines (split at `\n`, and at `\r\n`), each as
+/// [`segments`]. A trailing newline doesn't add an empty last line.
+pub fn block_lines(text: &str) -> Vec<Vec<Segment>> {
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    let text = text.strip_suffix('\r').unwrap_or(text);
+    text.split('\n')
+        .map(|line| segments(line.strip_suffix('\r').unwrap_or(line)))
+        .collect()
+}
+
+/// `segments` flattened back to a string, for a single-line label.
+pub fn plain(text: &str) -> String {
+    segments(text)
+        .into_iter()
+        .map(|s| match s {
+            Segment::Text(t) | Segment::Escaped(t) => t,
+        })
+        .collect()
+}
+
+fn spell(c: char) -> Option<String> {
+    let named = match c {
+        '\n' => "\\n",
+        '\r' => "\\r",
+        '\t' => "\\t",
+        '\0' => "\\0",
+        _ => "",
+    };
+    if !named.is_empty() {
+        return Some(named.into());
+    }
+    let code = c as u32;
+    if code < 0x20 || code == 0x7f {
+        return Some(format!("\\x{code:02x}"));
+    }
+    let hidden = (0x80..=0x9f).contains(&code)          // C1 controls
+        || matches!(code, 0x061c | 0x200e | 0x200f)   // bidi marks
+        || (0x202a..=0x202e).contains(&code)          // bidi embeddings, overrides
+        || (0x2066..=0x2069).contains(&code)          // bidi isolates
+        || (0x200b..=0x200d).contains(&code)          // zero-width space, joiners
+        || matches!(code, 0x00ad | 0x034f | 0x115f | 0x1160 | 0x17b4 | 0x17b5 | 0x180e | 0x2060 | 0x2061..=0x2064 | 0x3164 | 0xfeff | 0xffa0)
+        || matches!(code, 0x2028 | 0x2029)            // line, paragraph separators
+        || (0xfff9..=0xfffb).contains(&code)          // interlinear annotations
+        || (0xe0000..=0xe007f).contains(&code); // tags
+    hidden.then(|| format!("\\u{{{code:x}}}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(s: &str) -> Segment {
+        Segment::Text(s.into())
+    }
+    fn esc(s: &str) -> Segment {
+        Segment::Escaped(s.into())
+    }
+
+    #[test]
+    fn reads_the_issue_requests() {
+        assert_eq!(
+            Request::parse(r#"{"op":"capabilities"}"#),
+            Ok(Request::Capabilities)
+        );
+
+        let ask = Request::parse(
+            r#"{"op":"ask","title":"Secret requested","rows":[
+                {"label":"Name","value":"prod-db"},
+                {"label":"Command that will receive this secret on stdin","value":"ssh host ./tool create-tenant","block":true}],
+              "fieldLabel":"Secret:","toggle":{"label":"Also save to the vault as \"prod-db\"","suggested":true}}"#,
+        )
+        .unwrap();
+        let Request::Ask(ask) = ask else {
+            panic!("not ask")
+        };
+        assert_eq!(ask.title, "Secret requested");
+        assert_eq!(ask.rows.len(), 2);
+        assert!(!ask.rows[0].block && ask.rows[1].block);
+        assert_eq!(ask.field_label.as_deref(), Some("Secret:"));
+        assert_eq!(
+            ask.toggle,
+            Some(Toggle {
+                label: "Also save to the vault as \"prod-db\"".into(),
+                suggested: true
+            })
+        );
+
+        let confirm = Request::parse(
+            r#"{"op":"confirm","title":"Run with vault secret","rows":[],
+              "question":"Run this command with the vault secret on its stdin?",
+              "approveLabel":"Run","rejectLabel":"Reject","defaultAnswer":"approve"}"#,
+        )
+        .unwrap();
+        let Request::Confirm(confirm) = confirm else {
+            panic!("not confirm")
+        };
+        assert_eq!(confirm.default_answer, Answer::Approve);
+        assert_eq!(confirm.approve_label.as_deref(), Some("Run"));
+        assert_eq!(confirm.reject_label.as_deref(), Some("Reject"));
+    }
+
+    #[test]
+    fn enter_rejects_unless_the_request_says_approve() {
+        let Ok(Request::Confirm(c)) =
+            Request::parse(r#"{"op":"confirm","title":"t","question":"q"}"#)
+        else {
+            panic!()
+        };
+        assert_eq!(c.default_answer, Answer::Reject);
+        assert!(
+            Request::parse(
+                r#"{"op":"confirm","title":"t","question":"q","defaultAnswer":"maybe"}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_what_is_not_a_dialog() {
+        for bad in [
+            r#"{"op":"eval"}"#,
+            r#"{"op":"ask"}"#,
+            r#"{"op":"ask","title":"  "}"#,
+            r#"{"op":"confirm","title":"t"}"#,
+            "not json",
+        ] {
+            assert!(Request::parse(bad).is_err(), "{bad}");
+        }
+        let rows = vec![r#"{"label":"l","value":"v"}"#; MAX_ROWS + 1].join(",");
+        assert_eq!(
+            Request::parse(&format!(r#"{{"op":"ask","title":"t","rows":[{rows}]}}"#)),
+            Err(format!("at most {MAX_ROWS} rows"))
+        );
+        let long = "x".repeat(MAX_TEXT + 1);
+        assert!(
+            Request::parse(&format!(
+                r#"{{"op":"confirm","title":"t","question":"{long}"}}"#
+            ))
+            .unwrap_err()
+            .starts_with("question is longer")
+        );
+        assert!(Request::parse(r#"{"op":"capabilities"}"#).is_ok_and(|r| !r.opens_dialog()));
+    }
+
+    #[test]
+    fn answers_have_the_documented_shape() {
+        assert_eq!(
+            capabilities().to_string(),
+            r#"{"ok":{"version":1,"ops":["ask","confirm"],"toggles":true}}"#
+        );
+        assert_eq!(
+            answered("s3cret", false).to_string(),
+            r#"{"ok":{"value":"s3cret","toggle":false}}"#
+        );
+        assert_eq!(cancelled().to_string(), r#"{"ok":{"cancelled":true}}"#);
+        assert_eq!(confirmed(true).to_string(), r#"{"ok":{"approved":true}}"#);
+        assert_eq!(
+            error("busy", "a secret dialog is already open").to_string(),
+            r#"{"error":{"kind":"busy","message":"a secret dialog is already open"}}"#
+        );
+    }
+
+    #[test]
+    fn model_text_is_shown_literally() {
+        // Markup, mnemonics and escape sequences written as text stay text.
+        for literal in [
+            "<b>bold</b> <a href=x>link</a>",
+            "_Run &Approve",
+            r"a\nb \x1b[31m",
+        ] {
+            assert_eq!(segments(literal), vec![text(literal)]);
+        }
+        // Real control characters are spelled out, apart from the text.
+        assert_eq!(
+            segments("red\u{1b}[31mX"),
+            vec![text("red"), esc("\\x1b"), text("[31mX")]
+        );
+        assert_eq!(
+            segments("ok.txt\u{202e}gpj.exe"),
+            vec![text("ok.txt"), esc("\\u{202e}"), text("gpj.exe")]
+        );
+        assert_eq!(segments("a\nb"), vec![text("a"), esc("\\n"), text("b")]);
+        assert_eq!(segments("\r\n\t"), vec![esc("\\r\\n\\t")]);
+        assert_eq!(
+            segments("x\u{200b}\u{feff}\u{2028}"),
+            vec![text("x"), esc("\\u{200b}\\u{feff}\\u{2028}")]
+        );
+        assert_eq!(segments("\u{85}\u{7f}"), vec![esc("\\u{85}\\x7f")]);
+        assert_eq!(segments(""), vec![]);
+        // Ordinary non-ASCII text is not touched.
+        assert_eq!(
+            segments("contraseña ✓ 日本"),
+            vec![text("contraseña ✓ 日本")]
+        );
+        assert_eq!(plain("a\u{202e}b"), "a\\u{202e}b");
+    }
+
+    #[test]
+    fn a_block_keeps_its_real_lines() {
+        assert_eq!(
+            block_lines("ssh host ./tool"),
+            vec![vec![text("ssh host ./tool")]]
+        );
+        assert_eq!(
+            block_lines("echo a\r\nrm -rf x\n"),
+            vec![vec![text("echo a")], vec![text("rm -rf x")]]
+        );
+        assert_eq!(
+            block_lines("a\n\nb"),
+            vec![vec![text("a")], vec![], vec![text("b")]]
+        );
+        // A lone carriage return or a line separator is not a line break.
+        assert_eq!(
+            block_lines("safe\rrm -rf /\u{2028}x"),
+            vec![vec![
+                text("safe"),
+                esc("\\r"),
+                text("rm -rf /"),
+                esc("\\u{2028}"),
+                text("x")
+            ]]
+        );
+    }
+}
