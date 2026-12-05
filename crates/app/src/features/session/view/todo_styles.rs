@@ -349,6 +349,12 @@ impl SessionView {
         todo_style::style(cx) == TodoStyle::Panel
     }
 
+    /// The list is unfolded.
+    #[cfg(test)]
+    pub(crate) fn todo_open(&self) -> bool {
+        self.todo.open
+    }
+
     /// The list's progress and lines for the tab, while it has tasks.
     pub fn todo_brief(&self, cx: &App) -> Option<TodoBrief> {
         if self.todo.tasks.is_empty() {
@@ -375,11 +381,7 @@ impl SessionView {
 
     /// A new list from the agent: show it, draw in what just finished and,
     /// with Task notices on, announce what finished or blocked.
-    pub(in crate::features::session) fn apply_todo(
-        &mut self,
-        tasks: Vec<TodoTask>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn apply_todo(&mut self, tasks: Vec<TodoTask>, cx: &mut Context<Self>) {
         let changes = self.todo.apply(tasks);
         if self.todo.drawing() {
             self.repaint_for(super::super::state::TODO_FRESH, cx);
@@ -392,7 +394,6 @@ impl SessionView {
         let blocked = language::text(cx, "session.todo.blocked.prefix");
         let waiting = language::text(cx, "session.todo.waiting");
         for change in changes {
-            let weak = cx.entity().downgrade();
             let note = match change {
                 Change::Done(title) => {
                     Notification::success(title).title(format!("{done} {}", progress.label()))
@@ -403,14 +404,9 @@ impl SessionView {
                         // It waits on you: it stays until you look.
                         .autohide(false)
                 }
-            }
-            .on_click(move |_, _, cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    if !this.todo.open {
-                        this.toggle_todo(cx);
-                    }
-                });
-            });
+            };
+            // A click only shows the agent: unfolding the list here left it
+            // open on every later visit to that tab.
             self.toast(note, cx);
         }
     }

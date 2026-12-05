@@ -59,6 +59,13 @@ pub use snapshot::npm_name;
 use navigation::SettingsPage;
 use snapshot::Snapshot;
 
+/// Interactive settings tests mount the real controls and subscriptions but
+/// must not inspect the machine or start network/update checks.
+#[cfg(test)]
+pub(crate) struct InertSettingsProbes;
+#[cfg(test)]
+impl Global for InertSettingsProbes {}
+
 pub struct SettingsView {
     cwd: PathBuf,
     /// Live tab placement, read from the workspace each frame; local changes
@@ -74,6 +81,7 @@ pub struct SettingsView {
     /// controls never show a stale copy (the observer itself holds no strong
     /// reference back to the workspace).
     _workspace_sub: Subscription,
+    _capture_keys: Subscription,
     /// The two independently editable presentation presets.
     layout_profiles: LayoutProfiles,
     page: SettingsPage,
@@ -223,7 +231,20 @@ impl SettingsView {
                 }
             },
         );
-        let setup = cx.new(crate::features::onboarding::OnboardingView::embedded);
+        let setup = cx.new(|cx| {
+            #[cfg(test)]
+            if cx.has_global::<InertSettingsProbes>() {
+                return crate::features::onboarding::OnboardingView::new(
+                    Some(crate::features::onboarding::Probe {
+                        platform: String::new(),
+                        checks: Vec::new(),
+                        first_run: false,
+                    }),
+                    cx,
+                );
+            }
+            crate::features::onboarding::OnboardingView::embedded(cx)
+        });
         let setup_sub = cx.subscribe(&setup, |_, _, event, cx| {
             cx.emit(SettingsEvent::Setup(event.clone()));
         });
@@ -249,6 +270,29 @@ impl SettingsView {
             _workspace_sub: cx.observe(&workspace, |this, workspace, cx| {
                 this.sync_workspace(workspace, cx);
             }),
+            // Settings stays mounted below the floating shell. Its window-wide
+            // picker/capture shortcuts must not consume input from that shell.
+            _capture_keys: {
+                let owner = workspace.downgrade();
+                let settings = cx.weak_entity();
+                cx.intercept_keystrokes(move |event, window, cx| {
+                    if owner
+                        .upgrade()
+                        .is_none_or(|ws| ws.read(cx).floating_terminal_visible())
+                    {
+                        return;
+                    }
+                    if settings
+                        .update(cx, |s, cx| {
+                            s.capture_key(&event.keystroke, cx)
+                                || s.fonts_key(&event.keystroke, window, cx)
+                        })
+                        .unwrap_or(false)
+                    {
+                        cx.stop_propagation();
+                    }
+                })
+            },
             compact_categories_open: false,
             snapshot: None,
             package,
@@ -285,6 +329,11 @@ impl SettingsView {
             runs_on: runs_on::RunsOn::new(window, cx),
             telemetry: telemetry::TelemetryUi::default(),
         };
+        #[cfg(test)]
+        if cx.has_global::<InertSettingsProbes>() {
+            this.snapshot = Some(Snapshot::default());
+            return this;
+        }
         // Engram updated in a terminal since the last look shows its version.
         crate::features::setup::forget_engram_version();
         this.reload(cx);

@@ -14,11 +14,19 @@ pub const HELP: &str = "Usage: gsd workspace <command>\n\
   remove <name> --force              Remove workspace (closes its tabs)\n\
   --help                             Show this help";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabKind {
+    Terminal,
+    Agent,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Command {
     List,
     Current,
+    OpenTab { kind: TabKind, root: PathBuf },
     Create { name: String, root: PathBuf },
     Switch { name: String },
     Rename { name: String, new_name: String },
@@ -110,6 +118,21 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
     Ok(Parsed::Run { command, json })
 }
 
+pub fn parse_tab(args: &[String]) -> Result<Parsed, String> {
+    let kind = match args {
+        [arg] if arg == "t" => TabKind::Terminal,
+        [arg] if arg == "a" => TabKind::Agent,
+        _ => return Err("Usage: gsd t | gsd a".into()),
+    };
+    Ok(Parsed::Run {
+        command: Command::OpenTab {
+            kind,
+            root: ".".into(),
+        },
+        json: false,
+    })
+}
+
 pub fn valid_name(name: &str) -> bool {
     !name.trim().is_empty() && name == name.trim() && !name.chars().any(char::is_control)
 }
@@ -154,6 +177,36 @@ mod tests {
         );
         assert!(parse_words(&["switch"]).is_err());
         assert!(parse_words(&["list", "--typo"]).is_err());
+    }
+
+    #[test]
+    fn gsd_tab_words_request_one_tab_in_the_callers_folder() {
+        for (word, kind) in [("t", TabKind::Terminal), ("a", TabKind::Agent)] {
+            assert_eq!(
+                parse_tab(&[word.into()]),
+                Ok(Parsed::Run {
+                    command: Command::OpenTab {
+                        kind,
+                        root: ".".into()
+                    },
+                    json: false
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn gsd_tab_parser_rejects_extra_words_and_literal_folder_forms() {
+        for args in [vec!["t", "foo"], vec!["a", "foo"], vec!["./t"], vec!["./a"]] {
+            assert_eq!(
+                parse_tab(&args.into_iter().map(String::from).collect::<Vec<_>>()),
+                Err("Usage: gsd t | gsd a".into())
+            );
+        }
+        assert_eq!(
+            parse_words(&["t"]),
+            Err("Invalid workspace command. Run gsd workspace --help.".into())
+        );
     }
 
     #[test]

@@ -563,7 +563,7 @@ impl Workspace {
             let tab = self.spaces[space].tabs.remove(idx);
             if tab.is_built() {
                 for pane in tab.leaves() {
-                    self.panes.remove(&pane);
+                    self.drop_pane(pane);
                 }
             }
         }
@@ -952,6 +952,7 @@ pub(super) mod tests {
             id,
             pinned,
             state: TabState::Unbuilt(SavedTab {
+                stamps: Default::default(),
                 layout: PaneTree::Leaf(SavedPane {
                     kind: PaneKind::Terminal,
                     cwd: PathBuf::from("/x"),
@@ -1390,7 +1391,10 @@ pub(super) mod tests {
                         current,
                         panes: HashMap::new(),
                         next_id: 100,
+                        tab_stamps: HashMap::new(),
+                        last_stamp: 0,
                         overlay: None,
+                        floating_terminal: None,
                         web_shown: Default::default(),
                         sidebar: None,
                         sidebar_cwd: None,
@@ -1610,6 +1614,7 @@ pub(super) mod tests {
             id,
             pinned: false,
             state: TabState::Unbuilt(SavedTab {
+                stamps: Default::default(),
                 layout: PaneTree::Leaf(SavedPane {
                     kind: PaneKind::Terminal,
                     cwd: folder,

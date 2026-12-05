@@ -63,6 +63,11 @@ pub(super) fn set_test_style(style: TodoStyle, cx: &mut App) {
     update(cx, |c| c.style = style);
 }
 
+#[cfg(test)]
+pub(crate) fn set_test_toasts(on: bool, cx: &mut App) {
+    update(cx, |c| c.toasts = on);
+}
+
 pub fn set_style(style: TodoStyle, cx: &mut App) {
     update(cx, |c| c.style = style);
     save(STYLE_KEY, style.to_json());

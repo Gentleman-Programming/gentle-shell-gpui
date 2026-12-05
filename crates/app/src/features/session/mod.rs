@@ -77,6 +77,10 @@ pub enum SessionEvent {
     /// [`SessionView::model_choices`]. Streaming
     /// output does not emit it, so the window need not redraw per token.
     ChromeChanged,
+    /// A message was sent to the agent (and taken), or its reply finished:
+    /// the tab moves to the front when tabs are ordered by activity.
+    /// Streaming output, failed sends and stopped turns don't emit it.
+    Activity,
     /// The session's Agents window was opened or closed.
     AgentsPanelChanged,
     /// A helper was picked in the composer's Helpers card: show its
@@ -128,6 +132,9 @@ pub enum SessionEvent {
     /// the workspace's folder: the window moves the tab there
     /// ([`SessionView::change_cwd`]), leaving its saved one behind.
     NewInWorkspace,
+    /// A toast this tab raised was clicked: the window shows the tab (its
+    /// workspace, its tab, its pane).
+    Reveal,
 }
 
 /// What the window reads from a tab, to emit [`SessionEvent::ChromeChanged`]
@@ -917,9 +924,38 @@ impl SessionView {
         .detach();
     }
 
-    /// A toast in this tab's window, from code without one at hand.
+    /// A toast in this tab's window, from code without one at hand; a click
+    /// on it brings the person to this agent. A toast with its own click
+    /// (undo, retry) is pushed to the window directly instead.
     fn toast(&self, note: Notification, cx: &mut Context<Self>) {
+        self.toast_then(note, |_, _| {}, cx);
+    }
+
+    /// [`Self::toast`], and `then` runs on this tab after the click.
+    fn toast_then(
+        &self,
+        note: Notification,
+        then: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let note = Self::revealing(note, then, cx);
         self.in_window(cx, move |_, window, cx| window.push_notification(note, cx));
+    }
+
+    /// `note` with a click that shows this tab ([`SessionEvent::Reveal`]) and
+    /// runs `then` on it; once the tab is closed the click does nothing.
+    fn revealing(
+        note: Notification,
+        then: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Notification {
+        let tab = cx.entity().downgrade();
+        note.on_click(move |_, _, cx| {
+            let _ = tab.update(cx, |this, cx| {
+                cx.emit(SessionEvent::Reveal);
+                then(this, cx);
+            });
+        })
     }
 
     /// Whether this tab's window is frontmost and focused (false inside an

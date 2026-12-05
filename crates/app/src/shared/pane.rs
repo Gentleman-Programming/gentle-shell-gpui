@@ -67,6 +67,9 @@ pub enum PaneKind {
     Canvas,
     /// Gentle Tower ([`crate::features::tower::TowerView`]).
     Tower,
+    /// A live browser stage; never part of a saved workspace.
+    #[serde(skip)]
+    Browser,
 }
 
 impl PaneKind {
@@ -78,6 +81,7 @@ impl PaneKind {
             PaneKind::History => IconName::GitGraph,
             PaneKind::Canvas => IconName::PenTool,
             PaneKind::Tower => IconName::Building2,
+            PaneKind::Browser => IconName::Globe,
         }
     }
 }
@@ -170,6 +174,69 @@ pub const DIVIDER: f32 = 6.;
 
 /// Dividers can't squeeze a pane below this share.
 pub const MIN_RATIO: f32 = 0.1;
+
+/// Rank rectangles in one coordinate space, in reading order for ties.
+pub(crate) fn spatial_neighbour<L: PartialEq>(
+    rects: Vec<(L, f32, f32, f32, f32)>,
+    target: &L,
+    direction: PaneDirection,
+) -> Option<L> {
+    let (fx, fy, fw, fh) = rects
+        .iter()
+        .find(|(l, _, _, _, _)| l == target)
+        .map(|(_, x, y, w, h)| (*x, *y, *w, *h))?;
+    let fcx = fx + fw / 2.;
+    let fcy = fy + fh / 2.;
+    let mut best: Option<(L, f32, f32)> = None;
+    for (l, cx, cy, cw, ch) in rects {
+        if &l == target {
+            continue;
+        }
+        let ccx = cx + cw / 2.;
+        let ccy = cy + ch / 2.;
+        let in_direction = match direction {
+            PaneDirection::Left => ccx < fcx,
+            PaneDirection::Right => ccx > fcx,
+            PaneDirection::Up => ccy < fcy,
+            PaneDirection::Down => ccy > fcy,
+        };
+        if !in_direction {
+            continue;
+        }
+        let overlap = match direction {
+            PaneDirection::Left | PaneDirection::Right => (fy + fh).min(cy + ch) - fy.max(cy),
+            PaneDirection::Up | PaneDirection::Down => (fx + fw).min(cx + cw) - fx.max(cx),
+        };
+        // A pane beside the focused one with no shared span is
+        // diagonal, not a neighbour in this direction.
+        if overlap <= 0. {
+            continue;
+        }
+        let overlap = overlap
+            / match direction {
+                PaneDirection::Left | PaneDirection::Right => fh.min(ch),
+                PaneDirection::Up | PaneDirection::Down => fw.min(cw),
+            };
+        let distance = match direction {
+            PaneDirection::Left => fcx - ccx,
+            PaneDirection::Right => ccx - fcx,
+            PaneDirection::Up => fcy - ccy,
+            PaneDirection::Down => ccy - fcy,
+        };
+        // Overlaps are normalized ratios: differences below EPSILON are
+        // float noise, so such ties fall to distance and then to reading
+        // order (the first candidate seen is kept).
+        const EPSILON: f32 = 1e-4;
+        let better = best.as_ref().is_none_or(|(_, best_overlap, best_dist)| {
+            overlap > *best_overlap + EPSILON
+                || ((overlap - *best_overlap).abs() <= EPSILON && distance < *best_dist - EPSILON)
+        });
+        if better {
+            best = Some((l, overlap, distance));
+        }
+    }
+    best.map(|(l, _, _)| l)
+}
 
 impl<L: Clone + PartialEq> PaneTree<L> {
     /// Leaves in reading order (left to right, top to bottom).
@@ -433,62 +500,7 @@ impl<L: Clone + PartialEq> PaneTree<L> {
     pub fn neighbour(&self, target: &L, direction: PaneDirection, w: f32, h: f32) -> Option<L> {
         let mut rects = Vec::new();
         self.leaf_rects(0., 0., w, h, &mut rects);
-        let (fx, fy, fw, fh) = rects
-            .iter()
-            .find(|(l, _, _, _, _)| l == target)
-            .map(|(_, x, y, w, h)| (*x, *y, *w, *h))?;
-        let fcx = fx + fw / 2.;
-        let fcy = fy + fh / 2.;
-        let mut best: Option<(L, f32, f32)> = None;
-        for (l, cx, cy, cw, ch) in rects {
-            if &l == target {
-                continue;
-            }
-            let ccx = cx + cw / 2.;
-            let ccy = cy + ch / 2.;
-            let in_direction = match direction {
-                PaneDirection::Left => ccx < fcx,
-                PaneDirection::Right => ccx > fcx,
-                PaneDirection::Up => ccy < fcy,
-                PaneDirection::Down => ccy > fcy,
-            };
-            if !in_direction {
-                continue;
-            }
-            let overlap = match direction {
-                PaneDirection::Left | PaneDirection::Right => (fy + fh).min(cy + ch) - fy.max(cy),
-                PaneDirection::Up | PaneDirection::Down => (fx + fw).min(cx + cw) - fx.max(cx),
-            };
-            // A pane beside the focused one with no shared span is
-            // diagonal, not a neighbour in this direction.
-            if overlap <= 0. {
-                continue;
-            }
-            let overlap = overlap
-                / match direction {
-                    PaneDirection::Left | PaneDirection::Right => fh.min(ch),
-                    PaneDirection::Up | PaneDirection::Down => fw.min(cw),
-                };
-            let distance = match direction {
-                PaneDirection::Left => fcx - ccx,
-                PaneDirection::Right => ccx - fcx,
-                PaneDirection::Up => fcy - ccy,
-                PaneDirection::Down => ccy - fcy,
-            };
-            // Overlaps are normalized ratios: differences below EPSILON are
-            // float noise, so such ties fall to distance and then to reading
-            // order (the first candidate seen is kept).
-            const EPSILON: f32 = 1e-4;
-            let better = best.as_ref().is_none_or(|(_, best_overlap, best_dist)| {
-                overlap > *best_overlap + EPSILON
-                    || ((overlap - *best_overlap).abs() <= EPSILON
-                        && distance < *best_dist - EPSILON)
-            });
-            if better {
-                best = Some((l, overlap, distance));
-            }
-        }
-        best.map(|(l, _, _)| l)
+        spatial_neighbour(rects, target, direction)
     }
 
     /// Move the border of `target` nearest to `direction`, like tmux's

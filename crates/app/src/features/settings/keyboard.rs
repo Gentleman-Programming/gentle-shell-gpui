@@ -22,7 +22,7 @@ pub(super) struct KeymapUi {
     /// Why the last change wasn't saved (a file that can't be parsed, a
     /// write that failed).
     error: Option<String>,
-    _subscriptions: Vec<Subscription>,
+    _search_subscription: Subscription,
 }
 
 /// "Change" waiting for the new keys of one action.
@@ -41,31 +41,18 @@ impl KeymapUi {
         let search = cx.new(|cx| {
             InputState::new(window, cx).placeholder(language::text(cx, "settings.keyboard.search"))
         });
-        let weak = cx.entity().downgrade();
-        let subscriptions = vec![
-            cx.subscribe(&search, |this, input, event: &InputEvent, cx| {
-                if let InputEvent::Change = event {
-                    this.keymap.query = input.read(cx).value().to_string();
-                    cx.notify();
-                }
-            }),
-            // While capturing, every key is the new shortcut: none of them
-            // runs its action, Esc included (it cancels).
-            cx.intercept_keystrokes(move |event, _, cx| {
-                let consumed = weak
-                    .update(cx, |this, cx| this.capture_key(&event.keystroke, cx))
-                    .unwrap_or(false);
-                if consumed {
-                    cx.stop_propagation();
-                }
-            }),
-        ];
+        let search_subscription = cx.subscribe(&search, |this, input, event: &InputEvent, cx| {
+            if let InputEvent::Change = event {
+                this.keymap.query = input.read(cx).value().to_string();
+                cx.notify();
+            }
+        });
         Self {
             search,
             query: String::new(),
             capture: None,
             error: None,
-            _subscriptions: subscriptions,
+            _search_subscription: search_subscription,
         }
     }
 
@@ -115,7 +102,7 @@ impl SettingsView {
     /// One keystroke while "Change" waits: Esc cancels, a modifier alone
     /// waits for its key, anything else becomes the new keys. Returns
     /// whether the keystroke was taken.
-    fn capture_key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> bool {
+    pub(super) fn capture_key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> bool {
         if self.keymap.capture.is_none() {
             return false;
         }
@@ -463,7 +450,18 @@ impl SettingsView {
                             .text_size(ui::code_rems(10.5))
                             .text_color(ui::faint())
                             .child(name),
-                    ),
+                    )
+                    .when(row.action == "gentle::ToggleFloatingTerminal", |column| {
+                        column.child(
+                            div()
+                                .text_xs()
+                                .text_color(ui::muted())
+                                .child(language::text(
+                                    cx,
+                                    "settings.keyboard.shortcuts.floating_terminal",
+                                )),
+                        )
+                    }),
             )
             .child(
                 h_flex()
@@ -527,5 +525,145 @@ impl SettingsView {
                             })),
                     ),
             )
+    }
+}
+
+#[cfg(all(test, unix))]
+mod capture_tests {
+    use super::core_keymap;
+    use gpui_kit::{Modifiers, TestAppContext, VisualTestContext, px, size};
+
+    #[gpui::test]
+    fn floating_terminal_keys_do_not_change_a_pending_shortcut(cx: &mut TestAppContext) {
+        use crate::features::workspace::{isolated_with_shell, settings_capture_window};
+        if isolated_with_shell(
+            "features::settings::keyboard::capture_tests::floating_terminal_keys_do_not_change_a_pending_shortcut",
+            true,
+        ) {
+            return;
+        }
+        let (settings, mut cx) = settings_capture_window(cx);
+        cx.update(|window, cx| {
+            settings.update(cx, |this, cx| {
+                this.show_hotkeys(cx);
+                let live = crate::app::live_keymap(cx);
+                let row = core_keymap::rows(&live.actions, &live.defaults, &live.user)
+                    .into_iter()
+                    .find(|row| row.action == "gentle::ToggleFloatingTerminal")
+                    .unwrap();
+                this.start_capture(&row, cx); // Keyboard → Shortcuts → Change
+            });
+            let _ = window.draw(cx);
+        });
+        let button = cx.debug_bounds("title-floating-terminal").unwrap().center();
+        let captured = |cx: &VisualTestContext| {
+            settings.read_with(cx, |s, _| s.keymap.capture.as_ref().unwrap().keys.clone())
+        };
+        cx.simulate_keystrokes("f7");
+        assert_eq!(captured(&cx).as_deref(), Some("f7"));
+        cx.simulate_click(button, Modifiers::none());
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("floating-terminal").is_some());
+        cx.simulate_click(button, Modifiers::none()); // the modal backdrop covers this exact button
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("floating-terminal").is_some(),
+            "click passed through the backdrop"
+        );
+
+        // Keystrokes, not simulate_input alone: both OS key dispatch and PTY
+        // output must work while the pending shortcut remains intact.
+        cx.simulate_keystrokes("p r i n t f space o k");
+        cx.simulate_input(" > \"$TMPDIR/capture-result\"");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            captured(&cx).as_deref(),
+            Some("f7"),
+            "shell key changed the pending shortcut"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::fs::read_to_string(std::env::temp_dir().join("capture-result"))
+            .as_deref()
+            .ok()
+            != Some("ok")
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "typed command did not reach the shell"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        cx.simulate_keystrokes("ctrl-`");
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("floating-terminal").is_none());
+        cx.simulate_keystrokes("f8");
+        assert_eq!(
+            captured(&cx).as_deref(),
+            Some("f8"),
+            "Settings resumed its capture"
+        );
+        assert!(
+            !crate::shared::keymap::path().unwrap().exists(),
+            "no binding saved without Save"
+        );
+        cx.simulate_click(button, Modifiers::none());
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("floating-terminal").is_some(),
+            "the same title-bar button responds again"
+        );
+        for (width, height) in [(720., 480.), (1280., 820.)] {
+            for scale in [0.8, 1., 1.5] {
+                // The workspace root reapplies the theme's font size each draw.
+                cx.update(|_, cx| {
+                    gpui_kit::component::Theme::global_mut(cx).font_size = px(16. * scale)
+                });
+                cx.simulate_resize(size(px(width), px(height)));
+                cx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                    assert_eq!(window.rem_size(), px(16. * scale));
+                });
+                let panel = cx.debug_bounds("floating-terminal").unwrap();
+                let input = cx.debug_bounds("terminal-input").unwrap();
+                let hide = cx.debug_bounds("floating-terminal-hide").unwrap();
+                let expected = (44_f32 * 16. * scale).min(width - 24. * scale);
+                assert!(
+                    (f32::from(panel.size.width) - expected).abs() <= 2.,
+                    "{width} @ {scale}: {panel:?}"
+                );
+                assert!(
+                    panel.top() >= px(0.)
+                        && panel.bottom() <= px(height)
+                        && panel.left() >= px(0.)
+                        && panel.right() <= px(width)
+                );
+                for control in [input, hide] {
+                    assert!(control.size.width > px(0.) && control.size.height > px(0.));
+                    assert!(
+                        panel.contains(&control.origin)
+                            && control.right() <= panel.right()
+                            && control.bottom() <= panel.bottom()
+                    );
+                }
+                assert!(
+                    input.right() <= hide.left(),
+                    "input obscured by hide control: {width} @ {scale}"
+                );
+            }
+        }
+        let hide = cx.debug_bounds("floating-terminal-hide").unwrap().center();
+        cx.simulate_click(hide, Modifiers::none());
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("floating-terminal").is_none());
     }
 }

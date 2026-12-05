@@ -452,12 +452,29 @@ impl Render for Shell {
             .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _, cx| this.touched(cx)))
             .on_scroll(cx.listener(|this, _: &ScrollEvent, _, cx| this.touched(cx)))
             .children(layer.map(|l| l.element))
-            .child(
-                self.content
-                    .clone()
-                    .cached(StyleRefinement::default().size_full()),
-            )
+            .child(content(&self.content))
     }
+}
+
+/// The workspace inside the shell: cached, so a scene's frames don't render
+/// it again.
+#[cfg(not(windows))]
+fn content(content: &AnyView) -> AnyElement {
+    content
+        .clone()
+        .cached(StyleRefinement::default().size_full())
+        .into_any_element()
+}
+
+/// On Windows the workspace renders with every frame. Windows asks the app
+/// which window control (minimize, maximize, close, title-bar drag) is under
+/// the pointer, and GPUI answers from the control areas painted in the last
+/// frame; a cached view's reused paint leaves those areas out
+/// (`Window::reuse_paint` in GPUI), so while a scene moves the title bar's
+/// buttons stop answering (#543). Cache it here too once GPUI replays them.
+#[cfg(windows)]
+fn content(content: &AnyView) -> AnyElement {
+    content.clone().into_any_element()
 }
 
 /// The backdrop layer, and whether its scene moves.

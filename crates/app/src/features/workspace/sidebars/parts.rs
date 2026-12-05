@@ -163,6 +163,7 @@ impl Workspace {
             )))
             .group("sidebar-tab")
             .relative()
+            .child(self.track_tab_row(tab.id, TabListKind::Accordion))
             .flex_none()
             .w_full()
             .h(rems(ROW / 16.))
@@ -177,7 +178,7 @@ impl Workspace {
             .when(selected, |d| d.border_color(ui::petal().opacity(0.45)))
             .when(self.is_tab_highlighted(tab.id), |d| {
                 d.bg(ui::petal().opacity(0.18))
-                    .child(self.reveal_highlight())
+                    .child(self.reveal_highlight(tab.space))
             })
             .when(!tab.shown && !selected, |d| {
                 d.hover(|s| s.bg(ui::surface_hover()))

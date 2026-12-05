@@ -8,7 +8,34 @@ mod shared;
 mod workspace_cli;
 
 use features::setup;
+use gentle_core::workspace_commands;
 use platform::instance;
+
+/// Private, exclusively created scratch for tests that build executable fixtures.
+#[cfg(test)]
+struct TestDir(std::path::PathBuf);
+
+#[cfg(test)]
+impl TestDir {
+    fn new() -> Self {
+        use std::hash::{BuildHasher, RandomState};
+        let nonce = RandomState::new().hash_one(std::process::id());
+        let path = std::env::temp_dir().join(format!("gentle-test-{nonce:016x}"));
+        let dir = &mut std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(dir, 0o700);
+        dir.create(&path).unwrap();
+        Self(path)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        // Best effort: a panic here while a failed test unwinds would abort the run.
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 fn main() {
     // Before anything can panic: a crash leaves its trace in `crash.log`.
@@ -19,7 +46,12 @@ fn main() {
     // agents' commands) and `--diagnostics-report` run here and exit.
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
-        Some("workspace") => std::process::exit(workspace_cli::run(args.collect())),
+        Some("workspace") => std::process::exit(workspace_cli::run(workspace_commands::parse(
+            &args.collect::<Vec<_>>(),
+        ))),
+        Some("--tab") => std::process::exit(workspace_cli::run(workspace_commands::parse_tab(
+            &args.collect::<Vec<_>>(),
+        ))),
         Some("--device") => std::process::exit(features::devices::cli::run(args.collect())),
         Some("--browser") => std::process::exit(features::browser::cli::run(args.collect())),
         Some("--screen") => std::process::exit(features::screen::cli::run(args.collect())),

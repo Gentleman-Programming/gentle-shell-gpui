@@ -22,7 +22,7 @@ use crate::features::workspace::{
 };
 use crate::features::workspace::{
     ExitPaneMode, FocusPaneDown, FocusPaneLeft, FocusPaneRight, FocusPaneUp, ResizePaneDown,
-    ResizePaneLeft, ResizePaneRight, ResizePaneUp, TogglePaneMode,
+    ResizePaneLeft, ResizePaneRight, ResizePaneUp, TogglePaneMode, TogglePaneZoom,
 };
 use crate::{
     features::app_update, features::files, features::session, features::workspace,
@@ -47,6 +47,7 @@ fn leader_bindings(prefix: &str) -> Vec<(String, Box<dyn Action>)> {
         entry(p, "j", FocusPaneDown),
         entry(p, "k", FocusPaneUp),
         entry(p, "l", FocusPaneRight),
+        entry(p, "z", TogglePaneZoom),
         entry(p, "v", SplitRight),
         entry(p, "s", SplitDown),
         entry(p, "x", ClosePane),
@@ -101,6 +102,7 @@ fn pane_mode_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("shift-j", ResizePaneDown, c),
         KeyBinding::new("shift-k", ResizePaneUp, c),
         KeyBinding::new("shift-l", ResizePaneRight, c),
+        KeyBinding::new("z", TogglePaneZoom, c),
         KeyBinding::new("v", SplitRight, c),
         KeyBinding::new("s", SplitDown, c),
         KeyBinding::new("x", ClosePane, c),
@@ -145,6 +147,7 @@ pub fn run(
         crate::shared::vim_keys::init(cx);
         crate::features::backend::init(cx);
         workspace::last_tab::init(cx);
+        workspace::tab_order::init(cx);
         crate::features::diagnostics::start(cx);
 
         let key_messages = bind_keys(cx);
@@ -294,7 +297,35 @@ impl Global for Foreign {}
 
 /// The leader the keymap was last bound with; `None` when the file turns it
 /// off.
-struct ActiveLeader(Option<String>);
+struct ActiveLeader(Rc<std::cell::RefCell<Option<String>>>);
+
+impl Default for ActiveLeader {
+    fn default() -> Self {
+        Self(Rc::new(std::cell::RefCell::new(Some(
+            keymap::DEFAULT_LEADER.into(),
+        ))))
+    }
+}
+
+pub(crate) fn matches_leader(key: &Keystroke, prefix: &str) -> bool {
+    keymap::same_keys(&stroke_string(key), prefix)
+}
+
+pub(crate) fn stroke_string(key: &Keystroke) -> String {
+    let os = if cfg!(target_os = "macos") {
+        OperatingSystem::Mac
+    } else if cfg!(windows) {
+        OperatingSystem::Windows
+    } else {
+        OperatingSystem::Linux
+    };
+    key.unparse(os)
+}
+
+/// The same live setting for native key handlers, which run outside a GPUI update.
+pub(crate) fn native_leader_setting(cx: &mut App) -> Rc<std::cell::RefCell<Option<String>>> {
+    cx.default_global::<ActiveLeader>().0.clone()
+}
 
 impl Global for ActiveLeader {}
 
@@ -340,8 +371,10 @@ fn bindable_actions(cx: &App) -> Vec<String> {
 /// The leader key in use: the user's `keymap.json` one, else the default;
 /// `None` when the file sets `"leader": null`.
 pub fn leader(cx: &App) -> Option<String> {
-    cx.try_global::<ActiveLeader>()
-        .map_or_else(|| Some(keymap::DEFAULT_LEADER.to_string()), |l| l.0.clone())
+    cx.try_global::<ActiveLeader>().map_or_else(
+        || Some(keymap::DEFAULT_LEADER.to_string()),
+        |l| l.0.borrow().clone(),
+    )
 }
 
 /// Binds every app shortcut: the defaults, then the user's `keymap.json` on
@@ -352,7 +385,7 @@ pub fn bind_keys(cx: &mut App) -> Vec<String> {
 }
 
 /// [`bind_keys`] with the user's keymap given, so tests don't need the file.
-fn bind_keys_from(user: keymap::Keymap, cx: &mut App) -> Vec<String> {
+pub(crate) fn bind_keys_from(user: keymap::Keymap, cx: &mut App) -> Vec<String> {
     if cx.has_global::<Foreign>() {
         let foreign = cx.global::<Foreign>().0.clone();
         cx.clear_key_bindings();
@@ -373,7 +406,7 @@ fn bind_keys_from(user: keymap::Keymap, cx: &mut App) -> Vec<String> {
         }
     }
     cx.bind_keys(leader);
-    cx.set_global(ActiveLeader(user.leader.clone()));
+    *native_leader_setting(cx).borrow_mut() = user.leader.clone();
     cx.bind_keys(pane_mode_bindings());
     files::bind_keys(cx);
     workspace::sidebars::bind_keys(cx);
@@ -470,14 +503,7 @@ fn user_binding(entry: &keymap::Binding, cx: &App) -> Result<KeyBinding, String>
 /// A `KeybindingKeystroke` as the binding string the keymap file is written
 /// in (modifiers in the keymap's order, then the key).
 fn keystroke_string(stroke: &gpui_kit::KeybindingKeystroke) -> String {
-    let os = if cfg!(target_os = "macos") {
-        gpui_kit::OperatingSystem::Mac
-    } else if cfg!(target_os = "windows") {
-        gpui_kit::OperatingSystem::Windows
-    } else {
-        gpui_kit::OperatingSystem::Linux
-    };
-    stroke.inner().unparse(os)
+    stroke_string(stroke.inner())
 }
 
 /// The file "Open keymap file" creates: every registered action a keymap
@@ -507,6 +533,7 @@ pub fn keymap_template(leader: &Option<String>, cx: &App) -> String {
 crate::app::shortcuts::define_shortcuts! {
     bind_app_shortcuts, shortcut_catalog;
     ("Workspaces & tabs", "New agent tab", if cfg!(target_os = "macos") { "cmd-t" } else { "ctrl-t" }, NewTab, None),
+    ("Workspaces & tabs", "Toggle floating terminal", "ctrl-`", workspace::ToggleFloatingTerminal, None),
     ("Workspaces & tabs", "New terminal tab", if cfg!(target_os = "macos") { "cmd-shift-t" } else { "ctrl-shift-t" }, NewTerminalTab, None),
     ("Workspaces & tabs", "New canvas tab", if cfg!(target_os = "macos") { "cmd-shift-e" } else { "ctrl-alt-shift-e" }, NewCanvasTab, None),
     ("Workspaces & tabs", "Close pane", if cfg!(target_os = "macos") { "cmd-w" } else { "ctrl-w" }, ClosePane, None),
@@ -656,6 +683,24 @@ mod tests {
     use gpui_kit::{KeyBinding, OperatingSystem, TestAppContext};
 
     gpui_kit::actions!(keymap_test, [Probe]);
+
+    #[gpui::test]
+    fn floating_terminal_toggle_uses_the_live_shortcut_table(cx: &mut TestAppContext) {
+        let action = "gentle::ToggleFloatingTerminal";
+        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            for (file, keys) in [
+                ("{}", "ctrl-`"),
+                (r#"{"bindings":[{"keys":"ctrl-`","action":null},{"keys":"ctrl-alt-y","action":"gentle::ToggleFloatingTerminal"}]}"#, "ctrl-alt-y"),
+            ] {
+                assert!(bind_keys_from(keymap::parse(file), cx).is_empty());
+                let live = super::live_keymap(cx);
+                let row = keymap::rows(&live.actions, &live.defaults, &live.user)
+                    .into_iter().find(|row| row.action == action).expect("configurable floating terminal");
+                assert_eq!(row.keys.iter().map(|k| k.keys.as_str()).collect::<Vec<_>>(), [keys]);
+            }
+        });
+    }
 
     fn count(cx: &mut TestAppContext) -> usize {
         cx.update(|cx| cx.key_bindings().borrow().bindings().count())
@@ -1116,6 +1161,37 @@ mod tests {
         assert_eq!(keystroke_string(&stroke), "ctrl-shift-t");
     }
 
+    #[gpui::test]
+    fn pane_zoom_uses_the_configured_leader_or_sticky_mode(cx: &mut TestAppContext) {
+        use gpui::{KeyContext, Keystroke};
+
+        cx.update(gpui_kit::init);
+        for leader in [DEFAULT_LEADER, "ctrl-a"] {
+            cx.update(|cx| {
+                bind_keys_from(keymap::parse(&format!(r#"{{"leader":"{leader}"}}"#)), cx);
+                let bindings = cx.key_bindings();
+                let map = bindings.borrow();
+                for (keys, context, should_zoom) in [
+                    (&[leader, "z"][..], "GentleWorkspace", true),
+                    (&["z"][..], "GentleWorkspace pane_mode", true),
+                    (&["z"][..], "GentleWorkspace", false),
+                    (&["ctrl-a"][..], "GentleWorkspace", false),
+                ] {
+                    let input: Vec<_> = keys.iter().map(|k| Keystroke::parse(k).unwrap()).collect();
+                    let (found, _) =
+                        map.bindings_for_input(&input, &[KeyContext::parse(context).unwrap()]);
+                    assert_eq!(
+                        found
+                            .first()
+                            .is_some_and(|b| b.action().name() == "gentle::TogglePaneZoom"),
+                        should_zoom,
+                        "{keys:?} in {context}"
+                    );
+                }
+            });
+        }
+    }
+
     /// The default leader binds exactly the documented keys.
     #[test]
     fn default_leader_bindings_cover_exactly_the_shipped_keys() {
@@ -1124,9 +1200,9 @@ mod tests {
             .map(|(keys, _)| keys)
             .collect();
         let expected: Vec<String> = [
-            "h", "j", "k", "l", "v", "s", "x", "u", "c", "t", "shift-c", "shift-a", "shift-t", "n",
-            "p", "1", "2", "3", "4", "5", "6", "7", "8", "9", "i", "f", "g", "b", "shift-b", "w",
-            ":", "shift-;", "shift-w", "]", "[", "}", "shift-]", "{", "shift-[", "space",
+            "h", "j", "k", "l", "z", "v", "s", "x", "u", "c", "t", "shift-c", "shift-a", "shift-t",
+            "n", "p", "1", "2", "3", "4", "5", "6", "7", "8", "9", "i", "f", "g", "b", "shift-b",
+            "w", ":", "shift-;", "shift-w", "]", "[", "}", "shift-]", "{", "shift-[", "space",
         ]
         .into_iter()
         .map(|key| format!("{DEFAULT_LEADER} {key}"))
@@ -1342,6 +1418,7 @@ mod tests {
             ("shift-j".into(), "gentle::ResizePaneDown"),
             ("shift-k".into(), "gentle::ResizePaneUp"),
             ("shift-l".into(), "gentle::ResizePaneRight"),
+            ("z".into(), "gentle::TogglePaneZoom"),
             ("v".into(), "gentle::SplitRight"),
             ("s".into(), "gentle::SplitDown"),
             ("x".into(), "gentle::ClosePane"),

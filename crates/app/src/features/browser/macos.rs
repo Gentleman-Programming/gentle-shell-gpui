@@ -36,6 +36,7 @@ pub(super) fn host(window: &Window) -> Result<Host, String> {
 }
 
 pub(super) struct NativeView {
+    _leader: Option<LeaderMonitor>,
     /// Shared with what waits for WebKit to be done with a page in full
     /// screen: its drop, and showing it where it was asked meanwhile.
     webview: std::rc::Rc<wry::WebView>,
@@ -82,6 +83,7 @@ impl NativeView {
         .map_err(|error| format!("The browser could not start: {error}"))?;
         round_corners(&webview);
         Ok(Self {
+            _leader: None,
             webview: std::rc::Rc::new(webview),
             wanted: Default::default(),
             host: host.0,
@@ -108,6 +110,14 @@ impl NativeView {
                 let host: &objc2_app_kit::NSView = host.cast().as_ref();
                 host.addSubview(&page);
             }
+        }
+    }
+
+    /// Watch the page for the surface's leader binding (read at each key,
+    /// so a rebind needs no new monitor).
+    pub(super) fn watch_pane_leader(&mut self, leader: super::PaneLeaderSlot) {
+        if self._leader.is_none() {
+            self._leader = LeaderMonitor::install(&self.webview, self.host, leader);
         }
     }
 
@@ -221,12 +231,93 @@ impl NativeView {
         let Some(window) = view.window() else {
             return false;
         };
-        window.firstResponder().is_some_and(|responder| {
-            std::ptr::eq(
-                objc2::rc::Retained::as_ptr(&responder).cast::<std::ffi::c_void>(),
-                objc2::rc::Retained::as_ptr(&view).cast(),
-            )
-        })
+        page_is_responder(&view, &window)
+    }
+}
+
+fn page_is_responder(view: &objc2_app_kit::NSView, window: &objc2_app_kit::NSWindow) -> bool {
+    window.firstResponder().is_some_and(|responder| {
+        responder
+            .downcast_ref::<objc2_app_kit::NSView>()
+            .is_some_and(|focused| std::ptr::eq(focused, view) || focused.isDescendantOf(view))
+    })
+}
+
+/// An input method is composing in the page (it has marked text): the keys,
+/// an unmodified leader included, are the input method's.
+fn composing(window: &objc2_app_kit::NSWindow) -> bool {
+    use objc2::runtime::NSObjectProtocol as _;
+    window.firstResponder().is_some_and(|responder| {
+        responder.respondsToSelector(objc2::sel!(hasMarkedText)) && {
+            // SAFETY: the responder answers `hasMarkedText` (NSTextInputClient).
+            let marked: bool = unsafe { objc2::msg_send![&*responder, hasMarkedText] };
+            marked
+        }
+    })
+}
+
+/// AppKit's *local* monitor precedes WKWebView dispatch. It neither listens
+/// outside this process nor needs Input Monitoring / Accessibility access.
+struct LeaderMonitor(objc2::rc::Retained<objc2::runtime::AnyObject>);
+
+impl LeaderMonitor {
+    fn install(
+        webview: &wry::WebView,
+        host: NonNull<std::ffi::c_void>,
+        leader: super::PaneLeaderSlot,
+    ) -> Option<Self> {
+        use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags as Flags};
+        use wry::WebViewExtMacOS as _;
+        let mtm = objc2::MainThreadMarker::new()?;
+        let view = webview.webview();
+        let block = block2::RcBlock::new(move |ptr: NonNull<NSEvent>| {
+            // SAFETY: AppKit lends the event for this synchronous callback.
+            let event = unsafe { ptr.as_ref() };
+            // The binding as it is now; the borrow ends before any callback.
+            let leader = leader.borrow().clone();
+            if let Some(leader) = leader
+                && let Some(window) = view.window()
+                && window.isKeyWindow()
+                && event
+                    .window(mtm)
+                    .as_deref()
+                    .is_some_and(|w| std::ptr::eq(w, &*window))
+                && !view.isHiddenOrHasHiddenAncestor()
+                && page_is_responder(&view, &window)
+                && leader.prefix.borrow().is_some()
+            {
+                let flags = event.modifierFlags();
+                let modifiers = gpui_kit::Modifiers {
+                    control: flags.contains(Flags::Control),
+                    alt: flags.contains(Flags::Option),
+                    shift: flags.contains(Flags::Shift),
+                    platform: flags.contains(Flags::Command),
+                    function: flags.contains(Flags::Function),
+                };
+                if let Some(chars) = event.charactersIgnoringModifiers()
+                    && leader.pressed(
+                        modifiers,
+                        &chars.to_string(),
+                        event.isARepeat(),
+                        composing(&window),
+                    )
+                {
+                    give_keyboard_to(host);
+                    return std::ptr::null_mut();
+                }
+            }
+            ptr.as_ptr()
+        });
+        unsafe {
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block)
+        }
+        .map(Self)
+    }
+}
+
+impl Drop for LeaderMonitor {
+    fn drop(&mut self) {
+        unsafe { objc2_app_kit::NSEvent::removeMonitor(&self.0) };
     }
 }
 

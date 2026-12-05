@@ -160,8 +160,16 @@ impl Workspace {
         let Some(active) = self.space().map(|space| space.active) else {
             return;
         };
-        if let Some(index) = gentle_core::workspaces::step(&self.agent_tabs(), active, forward) {
-            self.activate(index, window, cx);
+        // In the order the tabs are drawn.
+        let order = self.tab_display_order(self.current, cx);
+        let agents = self.agent_tabs();
+        let drawn: Vec<bool> = order.iter().map(|&i| agents[i]).collect();
+        let Some(at) = order.iter().position(|&i| i == active) else {
+            return;
+        };
+        if let Some(step) = gentle_core::workspaces::step(&drawn, at, forward) {
+            self.reveal_shown_tab();
+            self.activate(order[step], window, cx);
         }
     }
 

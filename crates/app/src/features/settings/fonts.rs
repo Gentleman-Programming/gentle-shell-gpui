@@ -213,38 +213,25 @@ impl FontsUi {
             InputState::new(window, cx)
                 .placeholder(language::text(cx, "settings.appearance.fonts.search"))
         });
-        let weak = cx.entity().downgrade();
         let applied = cx.global::<themes::Themes>().fonts.clone();
         let texts = FontSlot::ALL.map(|slot| format_size(applied.size(slot)));
         let sizes = texts
             .clone()
             .map(|text| cx.new(|cx| InputState::new(window, cx).default_value(text)));
-        let mut subscriptions = vec![
-            cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
-                if let InputEvent::Change = event
-                    && this.fonts.open.is_some()
-                {
-                    let query = this.fonts.search.read(cx).value().to_string();
-                    // Opening the picker also clears the input programmatically.
-                    if query != this.fonts.query {
-                        this.fonts.query = query;
-                        this.fonts.rebuild_entries();
-                        this.fonts.select_cursor(0);
-                        cx.notify();
-                    }
+        let mut subscriptions = vec![cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
+            if let InputEvent::Change = event
+                && this.fonts.open.is_some()
+            {
+                let query = this.fonts.search.read(cx).value().to_string();
+                // Opening the picker also clears the input programmatically.
+                if query != this.fonts.query {
+                    this.fonts.query = query;
+                    this.fonts.rebuild_entries();
+                    this.fonts.select_cursor(0);
+                    cx.notify();
                 }
-            }),
-            // ↑/↓/Enter/Esc in the open picker beat its focused search field
-            // and the workspace's Esc, which would close the whole screen.
-            cx.intercept_keystrokes(move |event, window, cx| {
-                let consumed = weak
-                    .update(cx, |this, cx| this.fonts_key(&event.keystroke, window, cx))
-                    .unwrap_or(false);
-                if consumed {
-                    cx.stop_propagation();
-                }
-            }),
-        ];
+            }
+        })];
         for (slot, input) in FontSlot::ALL.into_iter().zip(&sizes) {
             subscriptions.push(cx.subscribe_in(
                 input,
@@ -405,7 +392,7 @@ impl SettingsView {
     }
 
     /// ↑/↓/Enter/Esc while a fonts picker is open.
-    fn fonts_key(
+    pub(super) fn fonts_key(
         &mut self,
         keystroke: &Keystroke,
         window: &mut Window,
@@ -1035,5 +1022,55 @@ mod tests {
         let rows = picker_entries(&names, "ari", Some(&monospace));
         assert_eq!(rows, [Some("Arial".into())]);
         assert!(picker_entries(&names, "zzz", Some(&monospace)).is_empty());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod capture_tests {
+    use super::FontSlot;
+    use gpui_kit::{TestAppContext, VisualTestContext};
+
+    #[gpui::test]
+    fn floating_terminal_enter_does_not_choose_a_configuration_font(cx: &mut TestAppContext) {
+        use crate::features::workspace::{isolated_with_shell, settings_capture_window};
+        if isolated_with_shell(
+            "features::settings::fonts::capture_tests::floating_terminal_enter_does_not_choose_a_configuration_font",
+            true,
+        ) {
+            return;
+        }
+        let (settings, mut cx) = settings_capture_window(cx);
+        cx.update(|window, cx| {
+            settings.update(cx, |s, cx| {
+                s.navigate_to(
+                    crate::features::settings::SettingsPage::AppearanceTypography,
+                    cx,
+                );
+                s.set_fonts_menu(Some(FontSlot::Interface), window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        let picker =
+            |cx: &VisualTestContext| settings.read_with(cx, |s, _| (s.fonts.open, s.fonts.cursor));
+        let before = picker(&cx);
+        assert_eq!(before.0, Some(FontSlot::Interface));
+        cx.simulate_keystrokes("ctrl-`");
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("floating-terminal").is_some(),
+            "float opens over font picker"
+        );
+        assert_eq!(picker(&cx), before, "picker still open after focus moved");
+        for key in ["down", "up", "enter", "escape"] {
+            cx.simulate_keystrokes(key);
+            assert_eq!(picker(&cx), before, "{key} changed the underlying picker");
+        }
+        cx.simulate_keystrokes("ctrl-` escape");
+        assert!(
+            picker(&cx).0.is_none(),
+            "Escape closes picker again after hiding"
+        );
     }
 }

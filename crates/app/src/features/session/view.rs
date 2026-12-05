@@ -2708,6 +2708,11 @@ impl Render for SessionView {
                 main.child(
                     h_flex()
                         .w_full()
+                        // A long dialog can shrink to the pane. Stretch the dock's
+                        // column to that height so only its scroll body yields.
+                        .when(!self.extension.dialogs.is_empty(), |d| {
+                            d.min_h_0().items_stretch()
+                        })
                         .justify_center()
                         .px(composer_gutter(narrow))
                         .when(dock, |d| {

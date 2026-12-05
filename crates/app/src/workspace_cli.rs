@@ -10,7 +10,7 @@ use gentle_core::workspace_commands::{
 
 use crate::{features::workspaces, platform::instance};
 
-pub fn run(args: Vec<String>) -> i32 {
+pub fn run(parsed: Result<Parsed, String>) -> i32 {
     // Release builds use the Windows GUI subsystem. Attach only in CLI mode.
     #[cfg(windows)]
     unsafe {
@@ -18,7 +18,7 @@ pub fn run(args: Vec<String>) -> i32 {
             windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
         );
     }
-    let (command, json) = match protocol::parse(&args) {
+    let (command, json) = match parsed {
         Ok(Parsed::Help) => {
             println!("{}", protocol::HELP);
             return 0;
@@ -47,7 +47,9 @@ pub fn run(args: Vec<String>) -> i32 {
 
 fn prepare(mut command: Command) -> Result<Command, String> {
     match &mut command {
-        Command::Create { root, .. } | Command::SetRoot { root, .. } => {
+        Command::OpenTab { root, .. }
+        | Command::Create { root, .. }
+        | Command::SetRoot { root, .. } => {
             *root = canonical_folder(root)?;
         }
         Command::Remove { force: false, .. } => {
@@ -145,6 +147,30 @@ fn print_output(output: Output, json: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gsd_resolves_the_callers_folder_before_sending_the_request() {
+        let kind = protocol::TabKind::Agent;
+        assert_eq!(
+            prepare(Command::OpenTab {
+                kind,
+                root: ".".into()
+            }),
+            Ok(Command::OpenTab {
+                kind,
+                root: dunce::canonicalize(".").unwrap()
+            })
+        );
+    }
+
+    #[test]
+    fn gsd_extra_tab_arguments_return_a_usage_error() {
+        for word in ["t", "a"] {
+            let parsed = protocol::parse_tab(&[word.into(), "foo".into()]);
+            assert_eq!(parsed, Err("Usage: gsd t | gsd a".into()));
+            assert_eq!(run(parsed), 2);
+        }
+    }
 
     #[test]
     fn invalid_folder_is_not_a_fallback() {

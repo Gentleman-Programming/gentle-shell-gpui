@@ -7,7 +7,7 @@
 //! Esc cancels and gives focus back exactly as it was.
 
 use super::*;
-use crate::app::leader;
+use crate::app::{leader, matches_leader, stroke_string as keystroke_string};
 use crate::features::terminal;
 
 /// Holds the leader's keystrokes and the key context they were started in,
@@ -32,21 +32,6 @@ pub(super) fn watch_leader_keys(weak: WeakEntity<Workspace>, cx: &mut App) -> Su
     })
 }
 
-/// A keystroke as the binding string the keymap is written in. GPUI's own
-/// `unparse` writes every modifier the platform reports (`ctrl`, `alt`,
-/// `shift`, `fn`, `cmd`/`super`), so a configured prefix spelled differently
-/// still matches through `gentle_core::keymap::same_keys`.
-fn keystroke_string(stroke: &Keystroke) -> String {
-    let os = if cfg!(target_os = "macos") {
-        gpui_kit::OperatingSystem::Mac
-    } else if cfg!(target_os = "windows") {
-        gpui_kit::OperatingSystem::Windows
-    } else {
-        gpui_kit::OperatingSystem::Linux
-    };
-    stroke.unparse(os)
-}
-
 impl LeaderSelection {
     fn start(
         key: &Keystroke,
@@ -54,7 +39,7 @@ impl LeaderSelection {
         context: Vec<KeyContext>,
         map: &Keymap,
     ) -> Option<Self> {
-        if !gentle_core::keymap::same_keys(&keystroke_string(key), leader) {
+        if !matches_leader(key, leader) {
             return None;
         }
         let input = vec![key.clone()];
@@ -116,6 +101,25 @@ impl Workspace {
         }
     }
 
+    /// Native page focus is independent of GPUI's last focused editor. The
+    /// leader pressed in a page starts from its *card*: the card takes GPUI
+    /// focus, so the choice resolves in the card's real key context (user
+    /// bindings with a context included) and Esc or the action returns there.
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn start_browser_leader(
+        &mut self,
+        panel: &Entity<crate::features::browser::BrowserPanel>,
+        key: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.leader.is_some() || self.pane_mode || self.overlay.is_some() {
+            return false;
+        }
+        window.focus(&panel.read(cx).focus_handle(cx), cx);
+        self.start_leader(key, window, cx)
+    }
+
     pub(super) fn leader_key(
         &mut self,
         key: &Keystroke,
@@ -140,12 +144,28 @@ impl Workspace {
             cx.stop_propagation();
             return;
         }
-        if self.pane_mode || self.overlay.is_some() || window.has_pending_keystrokes() {
-            return;
+        if self.start_leader(key, window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    fn start_leader(
+        &mut self,
+        key: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.leader.is_some()
+            || self.pane_mode
+            || self.overlay.is_some()
+            || self.floating_terminal_visible()
+            || window.has_pending_keystrokes()
+        {
+            return false;
         }
         // `"leader": null`: the keystroke reaches the focused view untouched.
         let Some(prefix) = leader(cx) else {
-            return;
+            return false;
         };
         let Some(selection) = LeaderSelection::start(
             key,
@@ -153,12 +173,12 @@ impl Workspace {
             window.context_stack(),
             &cx.key_bindings().borrow(),
         ) else {
-            return;
+            return false;
         };
         self.leader = Some((window.focused(cx), selection));
         self.pane_mode_focus.focus(window, cx);
         cx.notify();
-        cx.stop_propagation();
+        true
     }
 }
 

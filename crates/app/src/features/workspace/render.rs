@@ -47,7 +47,8 @@ impl Workspace {
     /// screen, the agents panel, a dialog or sheet, a drag or a browser
     /// popover. `agents_session` is whether the agents panel is open.
     pub(super) fn covered(&self, agents_session: bool, window: &mut Window, cx: &mut App) -> bool {
-        self.overlay.is_some()
+        self.floating_terminal_visible()
+            || self.overlay.is_some()
             || agents_session
             || window.has_active_dialog(cx)
             || window.has_active_sheet(cx)
@@ -191,14 +192,25 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::shared::diagnostics::render("Workspace");
+        // Tabs opened since the last frame get their opening stamp.
+        self.sync_tab_stamps();
+        self.expire_tab_anchor();
         // Follow keyboard focus into panes (a terminal focused by its own click).
-        if let Some(tab) = self.tab()
-            && let Some(inside) = tab.leaves().into_iter().find(|id| {
-                self.panes
-                    .get(id)
-                    .is_some_and(|p| p.item.focus.contains_focused(window, cx))
-            })
-            && Some(inside) != tab.focused()
+        let inside = self.tab().and_then(|tab| {
+            // The native page can own the keyboard while GPUI remembers the previous handle.
+            self.stages
+                .iter()
+                .find_map(|s| s.focused_native_pane(tab, cx))
+                .or_else(|| {
+                    tab.leaves().into_iter().find(|id| {
+                        self.panes
+                            .get(id)
+                            .is_some_and(|p| p.item.focus.contains_focused(window, cx))
+                    })
+                })
+        });
+        if let Some(inside) = inside
+            && Some(inside) != self.focused_pane()
             && let Some(tab) = self.tab_mut()
         {
             tab.state.set_focused(inside);
@@ -240,12 +252,14 @@ impl Render for Workspace {
         let (files_width, files_gap) = geometry.files;
         let right_overlay =
             self.sidebar_visible && plan.overlay == Some(responsive::Auxiliary::Right);
-        let active_overlay =
-            if self.sidebar_visible || plan.overlay != Some(responsive::Auxiliary::Right) {
-                plan.overlay
-            } else {
-                None
-            };
+        let maximized = self.maximized_browser(cx);
+        let browser_pane_zoom = self.browser_pane_zoom();
+        let show_other_cards = maximized.is_none() && browser_pane_zoom.is_none();
+        let active_overlay = plan.overlay.filter(|kind| match kind {
+            responsive::Auxiliary::Right => self.sidebar_visible,
+            responsive::Auxiliary::Browser => show_other_cards,
+            responsive::Auxiliary::Devices => true,
+        });
         self.files_sidebar_motion.suspended =
             self.sidebar_visible && files_width == 0. && !right_overlay;
         let rail_width = responsive::ROW_GAP + right_sidebar::ACTIVITY_BAR_WIDTH;
@@ -260,6 +274,7 @@ impl Render for Workspace {
                 f32::from(window.viewport_size().height),
                 TITLE_BAR_HEIGHT * scale,
             ),
+            browser_pane_zoom,
             cx,
         );
         let tabs_resizing = self.sidebar_drag_active(Side::Tabs, cx);
@@ -291,8 +306,19 @@ impl Render for Workspace {
             && tabs_width > 0.
             && !covered;
         self.sync_tab_list(tabs_listed, window, cx);
-        self.set_stages_covered(covered, active_overlay, cx);
-        self.sync_web_views(covered || active_overlay.is_some(), cx);
+        let maximized_id = maximized.as_ref().map(|panel| panel.entity_id());
+        self.devices.update(cx, |panel, cx| {
+            let concealed = covered
+                || maximized_id.is_some()
+                || panel.responsive_suspended()
+                || active_overlay.is_some_and(|kind| kind != responsive::Auxiliary::Devices);
+            panel.set_covered(concealed, cx);
+        });
+        let workspace = cx.entity().downgrade();
+        self.sync_web_views(
+            covered || active_overlay.is_some() || maximized_id.is_some(),
+            cx,
+        );
         let (devices_docked, devices_floating, devices_overlay) = {
             let panel = self.devices.read(cx);
             let docked = panel.mode() == crate::shared::floating::Mode::Docked;
@@ -305,16 +331,20 @@ impl Render for Workspace {
         };
         // Browser cards: floating over the window, or docked in a column at
         // its right, whose divider may be being dragged.
-        let floating_stages: Vec<AnyElement> = self
-            .stages
-            .iter()
-            .filter_map(|stage| stage.element(cx))
-            .collect();
-        let browser_overlay = self
-            .stages
-            .iter()
-            .find_map(|stage| stage.responsive_element(cx));
-        let browser_dock = self.render_browser_dock(plan.browser_width * scale, cx);
+        let (floating_stages, browser_overlay, browser_dock) = if show_other_cards {
+            (
+                self.stages
+                    .iter()
+                    .filter_map(|stage| stage.element(cx))
+                    .collect::<Vec<_>>(),
+                self.stages
+                    .iter()
+                    .find_map(|stage| stage.responsive_element(cx)),
+                self.render_browser_dock(plan.browser_width * scale, cx),
+            )
+        } else {
+            (Vec::new(), None, None)
+        };
         let browser_dock_drag = if plan.browser_width > 0. {
             self.browser_dock_drag_layer(cx)
         } else {
@@ -330,7 +360,7 @@ impl Render for Workspace {
             }
             None => (0., 0.),
         };
-        v_flex()
+        let workspace = v_flex()
             .size_full()
             .text_color(ui::fg())
             // Only an empty workspace and an overlay without a focusable root
@@ -402,6 +432,11 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_focus_changes))
             .on_action(cx.listener(Self::on_split_right))
             .on_action(cx.listener(Self::on_tile_pane))
+            .on_action(
+                cx.listener(|this, _: &TogglePaneZoom, window, cx| {
+                    this.toggle_pane_zoom(window, cx)
+                }),
+            )
             .on_action(cx.listener(Self::on_split_down))
             .on_action(cx.listener(Self::on_new_agent_pane))
             .on_action(cx.listener(Self::on_new_terminal_pane))
@@ -450,6 +485,39 @@ impl Render for Workspace {
             .relative()
             .left(px(shake_x))
             .top(px(shake_y))
+            // Prepaint has measured every card and the active tooltip by the
+            // time paint runs. Moving a float must not use last frame's bounds.
+            .when(!self.stages.is_empty(), |root| {
+                root.child(
+                    canvas(
+                        {
+                            // First child: runs before any card measures itself.
+                            let workspace = workspace.clone();
+                            move |_, _, cx| {
+                                let _ =
+                                    workspace.update(cx, |this, cx| this.forget_card_bounds(cx));
+                            }
+                        },
+                        move |_, _, _, cx| {
+                            let _ = workspace.update(cx, |this, cx| {
+                                this.set_stages_covered(
+                                    covered,
+                                    active_overlay,
+                                    maximized_id,
+                                    browser_pane_zoom,
+                                    cx,
+                                );
+                                // A screen or dialog over the window covers the cards.
+                                if covered {
+                                    this.forget_card_bounds(cx);
+                                }
+                            });
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            })
             .child(
                 TitleBar::new()
                     // Linux draws its own close button, which would remove
@@ -574,12 +642,10 @@ impl Render for Workspace {
                                             cx,
                                         ))
                                     })
-                                    .when(title_utilities, |d| {
-                                        d.when(original_controls, |d| {
-                                            d.children(self.render_devices_button(cx))
-                                        })
-                                        .children(self.render_tray(cx))
+                                    .when(title_utilities && original_controls, |d| {
+                                        d.children(self.render_devices_button(cx))
                                     })
+                                    .children(self.render_tray(cx))
                                     .when(title_utilities, |d| {
                                         d.child({
                                             let weak = cx.entity().downgrade();
@@ -612,6 +678,29 @@ impl Render for Workspace {
                                     .when(profile_has_title, |d| {
                                         d.child(self.render_title_shortcuts(cx))
                                     })
+                                    .child(
+                                        ActionButton::new("open-floating-terminal")
+                                            .debug_selector(|| "title-floating-terminal".into())
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(Icon::new(IconName::SquareTerminal))
+                                            .tooltip(ui::with_action_keys(
+                                                &language::text(
+                                                    cx,
+                                                    "workspace.floating_terminal.open",
+                                                ),
+                                                &ToggleFloatingTerminal,
+                                                None,
+                                                cx,
+                                            ))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.on_toggle_floating_terminal(
+                                                    &ToggleFloatingTerminal,
+                                                    window,
+                                                    cx,
+                                                )
+                                            })),
+                                    )
                                     .child(
                                         ActionButton::new("open-palette")
                                             .ghost()
@@ -846,6 +935,7 @@ impl Render for Workspace {
                         )),
                 )
             })
+            .children(maximized)
             .children(self.render_badge_picker(window, cx))
             .children(self.render_context_menu(cx))
             .children(
@@ -955,7 +1045,15 @@ impl Render for Workspace {
             })
             .when_some(crate::features::hydration::playing(cx), |root, run| {
                 root.child(crate::features::hydration::overlay(run, cx))
-            })
+            });
+        // Siblings: keys typed in the floating PTY never dispatch into the
+        // screens, panes or workspace shortcuts underneath it.
+        div()
+            .relative()
+            .size_full()
+            .on_action(cx.listener(Self::on_toggle_floating_terminal))
+            .child(workspace)
+            .children(self.render_floating_terminal(cx))
     }
 }
 
@@ -988,9 +1086,57 @@ impl Workspace {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::drag_saved_width;
     use gentle_core::workspaces::{SidebarGesture, shown_sidebar_width};
+    use std::{cell::RefCell, rc::Rc};
+
+    use gpui_kit::{
+        Bounds, Entity, TestAppContext, VisualTestContext, WindowBounds, WindowOptions, point, px,
+        size,
+    };
+
+    use super::super::{Space, Workspace, tab_panel::tests::with_workspace};
+
+    /// A workspace drawn as its window's root, `width` px wide at `scale`
+    /// times the interface size.
+    pub(in crate::features::workspace) fn drawn_workspace(
+        cx: &mut TestAppContext,
+        space: Space,
+        width: f32,
+        scale: f32,
+    ) -> (Entity<Workspace>, VisualTestContext) {
+        let slot: Rc<RefCell<Option<Entity<Workspace>>>> = Rc::default();
+        let found = slot.clone();
+        with_workspace(cx, vec![space], 0, move |_, _, cx| {
+            *found.borrow_mut() = Some(cx.entity())
+        });
+        let workspace = slot.borrow_mut().take().unwrap();
+        cx.update(|cx| {
+            crate::shared::themes::init(cx);
+            crate::shared::backdrop::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::app_update::init(cx);
+            crate::features::hydration::init(cx);
+        });
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(width), px(600.)),
+            ))),
+            ..Default::default()
+        };
+        let (window, _) = cx
+            .update(|cx| gpui_kit::open_window(options, cx, |_, _| workspace.clone()))
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window, cx);
+        cx.update(|window, _| window.set_rem_size(px(16. * scale)));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        (workspace, cx)
+    }
 
     #[test]
     fn drag_at_window_cap_preserves_saved_width() {

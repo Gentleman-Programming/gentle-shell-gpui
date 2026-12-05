@@ -11,16 +11,25 @@
 
 use std::path::{Path, PathBuf};
 
-/// Write (or refresh) the shims in the app-owned toolchain folder. That
-/// folder is already first on the PATH every agent child receives.
+/// A fallback only for local PTYs, never part of the agents' toolchain.
+pub(crate) fn terminal_bin() -> Option<PathBuf> {
+    crate::shared::data_dir::app().map(|dir| dir.join("terminal").join("bin"))
+}
+
 pub fn install() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    if let Some(bin) = terminal_bin() {
+        let name = if cfg!(windows) { "gsd.cmd" } else { "gsd" };
+        let _ = super::gsd::write_terminal_shim(&bin.join(name), &exe);
+    }
+
+    // The following commands, unlike gsd, are on every agent child's PATH.
     let Some(dir) = shim_dir() else { return };
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
     for (name, flag) in [
         ("gentle-open", "--open-url"),
         ("gentle-browser", "--browser"),
