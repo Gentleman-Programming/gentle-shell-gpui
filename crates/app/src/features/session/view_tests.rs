@@ -6609,22 +6609,115 @@ fn a_secret_dialog_dropped_without_an_answer_answers_cancelled(cx: &mut TestAppC
     assert_eq!(secret_dialogs_open(), 0);
 }
 
-/// R3-003: the app quitting while a dialog waits answers `closed`, never
-/// `cancelled` (quitting isn't the user saying no), and nothing more once
-/// the dialog goes with the window.
+/// An extension dialog arriving while a secret dialog is open.
+fn push_extension_dialog(view: &Entity<SessionView>, cx: &mut VisualTestContext, method: UiMethod) {
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            vec![pi_rpc::Incoming::Ui(UiRequest {
+                id: "ui-1".into(),
+                timeout: None,
+                method,
+            })],
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+}
+
+/// PR #517 review: an extension `input` arriving behind a secret dialog
+/// takes neither the keyboard nor the secret; Enter answers the secret
+/// dialog only, and the extension's field gets the keyboard afterwards.
 #[gpui::test]
-fn a_secret_dialog_answers_closed_when_the_app_quits(cx: &mut TestAppContext) {
+fn an_extension_input_behind_a_secret_dialog_never_gets_the_secret(cx: &mut TestAppContext) {
     let _count = secret_count();
     let (view, cx) = tab(cx);
     let answers = open_secret(&view, cx, 1, SECRET_ASK);
-    cx.simulate_input("canary");
-    // The app's teardown: quit observers, then its windows go.
-    cx.cx.quit();
+    cx.simulate_input("can");
+    push_extension_dialog(
+        &view,
+        cx,
+        UiMethod::Input {
+            title: "Name".into(),
+            placeholder: Some("your name".into()),
+        },
+    );
+    cx.simulate_input("ary");
+    let hidden = view.read_with(cx, |view, cx| {
+        view.dialog_input.read(cx).value().to_string()
+    });
+    assert_eq!(hidden, "", "the hidden extension field got nothing");
+
+    wait_out_the_enter_guard(&view, cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        answers.try_recv().unwrap(),
+        gentle_core::secret::answered("canary", false)
+    );
+    assert_eq!(
+        view.read_with(cx, |view, _| view.extension.dialogs.len()),
+        1,
+        "the extension dialog is still unanswered"
+    );
+    // Now the extension dialog shows, its field ready and holding the keyboard.
+    cx.simulate_input("Ada");
+    let typed = view.read_with(cx, |view, cx| {
+        view.dialog_input.read(cx).value().to_string()
+    });
+    assert_eq!(typed, "Ada");
+}
+
+/// PR #517 review: an extension `confirm` arriving mid-typing doesn't take
+/// the keyboard from the secret's field, so Enter never submits half a value.
+#[gpui::test]
+fn an_extension_confirm_behind_a_secret_dialog_keeps_its_field_focused(cx: &mut TestAppContext) {
+    let _count = secret_count();
+    let (view, cx) = tab(cx);
+    let answers = open_secret(&view, cx, 1, SECRET_ASK);
+    cx.simulate_input("can");
+    push_extension_dialog(
+        &view,
+        cx,
+        UiMethod::Confirm {
+            title: "Proceed?".into(),
+            message: String::new(),
+        },
+    );
+    cx.simulate_input("ary");
+    wait_out_the_enter_guard(&view, cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        answers.try_recv().unwrap(),
+        gentle_core::secret::answered("canary", false)
+    );
+    assert_eq!(
+        view.read_with(cx, |view, _| view.extension.dialogs.len()),
+        1
+    );
+}
+
+/// R3-003: the app quitting while a dialog waits answers `closed`, never
+/// `cancelled` (quitting isn't the user saying no), and nothing more once
+/// the dialog goes. The quit hook's body is called directly: quitting the
+/// test app mid-test crashes GPUI's test context on macOS.
+#[gpui::test]
+fn a_secret_dialog_answers_closed_when_the_app_quits(cx: &mut TestAppContext) {
+    let _count = secret_count();
+    let (_shown, cx) = tab(cx);
+    let view = cx.update(|window, cx| {
+        cx.new(|cx| SessionView::new(std::env::temp_dir(), None, window, cx, false))
+    });
+    let answers = open_secret(&view, cx, 1, SECRET_ASK);
+    view.update(cx, |view, _| view.answer_secret_closed());
     assert_eq!(answers.try_recv().unwrap()["error"]["kind"], "closed");
+    // The windows going with the app drop the dialog: no `cancelled` after.
     drop(view);
-    // The window is gone: a plain update lets the view go.
-    cx.cx.update(|_| {});
+    cx.run_until_parked();
+    cx.update(|_, _| {});
     assert!(answered_once(&answers));
+    assert_eq!(secret_dialogs_open(), 0);
 }
 
 /// L7.5/R4-002: behind a secret dialog the composer sends nothing, and

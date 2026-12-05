@@ -20,7 +20,6 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use pi_rpc::UiMethod;
 use serde_json::Value;
 
 use super::dialogs::checkbox_box;
@@ -112,15 +111,8 @@ impl SessionView {
         // Nothing of the composer stays over it or answers for it: the
         // prompt history picker closes (the `/` menu hides while it's open).
         self.live.history_picker = false;
-        // Quitting isn't the user saying no: the command learns the app
-        // closed (`closed`), however the quit races the windows' teardown.
         let quit = cx.on_app_quit(|this: &mut Self, _| {
-            if let Some(reply) = this.secret.as_mut().and_then(|d| d.reply.take()) {
-                let _ = reply.send(secret::error(
-                    "closed",
-                    "the app quit before the user answered",
-                ));
-            }
+            this.answer_secret_closed();
             async {}
         });
         self.secret = Some(SecretDialog {
@@ -139,6 +131,18 @@ impl SessionView {
         );
         self.sync_chrome(cx);
         cx.notify();
+    }
+
+    /// The app is quitting: the open dialog's command learns the app closed
+    /// (`closed`; quitting isn't the user saying no), however the quit races
+    /// the windows' teardown, and the dialog answers nothing more.
+    pub(in crate::features::session) fn answer_secret_closed(&mut self) {
+        if let Some(reply) = self.secret.as_mut().and_then(|d| d.reply.take()) {
+            let _ = reply.send(secret::error(
+                "closed",
+                "the app quit before the user answered",
+            ));
+        }
     }
 
     /// The command behind request `id` ended (an agent abort): its dialog
@@ -210,14 +214,10 @@ impl SessionView {
             secret::wipe_answer(&mut unsent);
         }
         drop(dialog);
+        // The extension dialog that waited behind gets the keyboard, its
+        // value and placeholder (the composer when none waits).
         if had_focus {
-            match self.extension.dialogs.front().map(|d| &d.method) {
-                None => self.focus_composer(window, cx),
-                Some(UiMethod::Input { .. } | UiMethod::Editor { .. }) => self
-                    .dialog_input
-                    .update(cx, |state, cx| state.focus(window, cx)),
-                Some(_) => window.focus(&self.focus_handle, cx),
-            }
+            self.prepare_dialog(window, cx);
         }
         self.sync_chrome(cx);
         cx.notify();

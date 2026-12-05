@@ -813,7 +813,6 @@ impl Workspace {
         origin.reach(self.panes.get(&origin.pane).map(|p| p.conversation))
     }
 
-    /// Show the pane wherever it lives: its workspace, its tab, then focus.
     /// The workspace and tab holding `pane`, if a tab holds it.
     pub(super) fn tab_of(&self, pane: PaneId) -> Option<(usize, usize)> {
         self.spaces.iter().enumerate().find_map(|(s, space)| {
@@ -825,6 +824,7 @@ impl Workspace {
         })
     }
 
+    /// Show the pane wherever it lives: its workspace, its tab, then focus.
     pub(super) fn reveal_pane(
         &mut self,
         pane: PaneId,

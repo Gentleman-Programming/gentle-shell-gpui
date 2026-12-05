@@ -226,7 +226,9 @@ impl SessionView {
                 id: request.id,
                 method: request.method,
             });
-            if first {
+            // A secret dialog keeps the keyboard: this one waits hidden
+            // behind it and gets focus once it closes (`finish_secret`).
+            if first && !self.waiting_for_secret() {
                 self.prepare_dialog(window, cx);
             }
             return;
@@ -581,7 +583,7 @@ impl SessionView {
 
     /// Point keyboard focus at the front dialog: its text field, or the
     /// session itself so typing does not leak into the composer.
-    fn prepare_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn prepare_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (text, placeholder) = match self.extension.dialogs.front().map(|d| &d.method) {
             Some(UiMethod::Input { placeholder, .. }) => (None, placeholder.clone()),
             Some(UiMethod::Editor { prefill, .. }) => (prefill.clone(), None),
