@@ -204,12 +204,25 @@ impl SessionView {
         if request.method.is_dialog() {
             if let Some(timeout) = request.timeout {
                 let id = request.id.clone();
-                cx.spawn(async move |this, cx| {
+                cx.spawn_in(window, async move |this, cx| {
                     cx.background_executor()
                         .timer(Duration::from_millis(timeout))
                         .await;
-                    let _ = this.update(cx, |this, cx| {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        let was_front = this.extension.dialogs.front().is_some_and(|d| d.id == id);
                         this.extension.dialogs.retain(|d| d.id != id);
+                        // The dialog it uncovers is filled even behind a
+                        // secret dialog (`finish_secret` only focuses it), and
+                        // takes the keyboard only from this conversation:
+                        // never from another pane nor from a secret dialog.
+                        if was_front {
+                            this.fill_dialog(window, cx);
+                            if !this.waiting_for_secret()
+                                && this.focus_handle.contains_focused(window, cx)
+                            {
+                                this.focus_dialog(window, cx);
+                            }
+                        }
                         this.sync_chrome(cx);
                         cx.notify();
                     });

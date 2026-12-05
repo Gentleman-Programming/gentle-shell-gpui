@@ -6621,11 +6621,23 @@ fn push_extension_dialog_as(
     id: &str,
     method: UiMethod,
 ) {
+    push_extension_dialog_timed(view, cx, id, None, method);
+}
+
+/// An extension dialog arriving as request `id`, given up after `timeout`
+/// milliseconds when set.
+fn push_extension_dialog_timed(
+    view: &Entity<SessionView>,
+    cx: &mut VisualTestContext,
+    id: &str,
+    timeout: Option<u64>,
+    method: UiMethod,
+) {
     view.update_in(cx, |view, window, cx| {
         view.handle_batch(
             vec![pi_rpc::Incoming::Ui(UiRequest {
                 id: id.into(),
-                timeout: None,
+                timeout,
                 method,
             })],
             window,
@@ -6778,6 +6790,76 @@ fn extension_typing_survives_a_secret_dialog(cx: &mut TestAppContext) {
     view.update_in(cx, |view, window, cx| view.cancel_secret(window, cx));
     cx.run_until_parked();
     assert_eq!(extension_field(&view, cx), "Ad");
+    // R3-003: the field has the keyboard back after the cancel.
+    cx.simulate_input("a");
+    assert_eq!(extension_field(&view, cx), "Ada");
+}
+
+/// An extension `input` that expires (`ui-0`, 1 s) and an `editor` queued
+/// behind it (`ui-1`).
+fn push_expiring_input_then_editor(view: &Entity<SessionView>, cx: &mut VisualTestContext) {
+    push_extension_dialog_timed(
+        view,
+        cx,
+        "ui-0",
+        Some(1000),
+        UiMethod::Input {
+            title: "Name".into(),
+            placeholder: None,
+        },
+    );
+    push_extension_dialog(
+        view,
+        cx,
+        UiMethod::Editor {
+            title: "Edit".into(),
+            prefill: Some("draft".into()),
+        },
+    );
+}
+
+/// The front dialog's timeout ends.
+fn expire_the_front_dialog(cx: &mut VisualTestContext) {
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(2000));
+    cx.run_until_parked();
+}
+
+/// R3-001 (L25): an extension dialog promoted to the front by the one before
+/// it expiring, while a secret dialog is open, shows its prefill and gets the
+/// keyboard once the secret closes.
+#[gpui::test]
+fn a_dialog_promoted_by_an_expiry_behind_a_secret_gets_its_prefill(cx: &mut TestAppContext) {
+    let _count = secret_count();
+    let (view, cx) = tab(cx);
+    let _answers = open_secret(&view, cx, 1, SECRET_ASK);
+    push_expiring_input_then_editor(&view, cx);
+    expire_the_front_dialog(cx);
+    view.update_in(cx, |view, window, cx| view.cancel_secret(window, cx));
+    cx.run_until_parked();
+    assert_eq!(extension_field(&view, cx), "draft");
+    // The keyboard is in the field (the caret starts at its beginning, as
+    // for any prefilled editor).
+    cx.simulate_input("!");
+    assert_eq!(extension_field(&view, cx), "!draft");
+}
+
+/// An extension dialog promoted to the front by the one before it expiring
+/// shows its prefill and has the keyboard.
+#[gpui::test]
+fn a_dialog_promoted_by_an_expiry_gets_its_prefill(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    push_expiring_input_then_editor(&view, cx);
+    expire_the_front_dialog(cx);
+    assert_eq!(
+        view.read_with(cx, |view, _| view.extension.dialogs.len()),
+        1
+    );
+    assert_eq!(extension_field(&view, cx), "draft");
+    // The keyboard is in the field (the caret starts at its beginning, as
+    // for any prefilled editor).
+    cx.simulate_input("!");
+    assert_eq!(extension_field(&view, cx), "!draft");
 }
 
 /// An extension `input` arriving behind a secret dialog starts empty even
