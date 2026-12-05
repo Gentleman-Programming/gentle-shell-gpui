@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use super::store::{load_from, save_to};
 use super::{
-    Badge, BadgeColor, BadgeIcon, SavedPane, SavedState, SavedTab, SavedWorkspace, TabLayout,
-    VERSION,
+    Badge, BadgeColor, BadgeIcon, ProjectGroupStyle, SavedPane, SavedState, SavedTab,
+    SavedWorkspace, TabLayout, VERSION,
 };
 use crate::shared::pane::{PaneKind, PaneTree, SplitAxis};
 
@@ -261,6 +261,27 @@ fn project_group_styles_round_trip_and_default_to_none() {
             .get("project_groups")
             .is_none()
     );
+}
+
+#[test]
+fn choosing_a_glyph_replaces_a_group_logo_and_keeps_its_color() {
+    let mut style = ProjectGroupStyle {
+        name: "Example".into(),
+        badge: Badge {
+            icon: None,
+            color: Some(BadgeColor::Teal),
+        },
+        logo: Some("abc.png".into()),
+    };
+    style.choose_glyph(Some(BadgeIcon::Rocket));
+    assert_eq!(style.logo, None);
+    assert_eq!(style.badge.icon, Some(BadgeIcon::Rocket));
+    assert_eq!(style.badge.color, Some(BadgeColor::Teal));
+    style.logo = Some("abc.png".into());
+    style.choose_glyph(None);
+    assert_eq!(style.logo, None);
+    assert_eq!(style.badge.icon, None);
+    assert_eq!(style.badge.color, Some(BadgeColor::Teal));
 }
 
 #[test]

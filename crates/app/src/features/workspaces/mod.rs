@@ -111,6 +111,13 @@ impl ProjectGroupStyle {
     pub fn is_default(&self) -> bool {
         self.badge.is_default() && self.logo.is_none()
     }
+
+    /// Show an icon, or the initials with `None`, in place of the logo. The
+    /// chosen color stays.
+    pub fn choose_glyph(&mut self, icon: Option<BadgeIcon>) {
+        self.badge.icon = icon;
+        self.logo = None;
+    }
 }
 
 /// The icons a workspace badge can show.

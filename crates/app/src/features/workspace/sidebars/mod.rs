@@ -349,6 +349,26 @@ impl Workspace {
                     }),
                 ))
             })
+            // The rail has no room for the field: it floats beside the tile.
+            .when(compact && renaming, |d| {
+                d.child(
+                    deferred(
+                        anchored().snap_to_window_with_margin(px(8.)).child(
+                            h_flex()
+                                .occlude()
+                                .ml(rems(32. / 16.))
+                                .w(rems(180. / 16.))
+                                .p_1()
+                                .rounded_md()
+                                .bg(ui::popover_bg())
+                                .border_1()
+                                .border_color(ui::border())
+                                .child(self.group_rename_input(cx)),
+                        ),
+                    )
+                    .with_priority(1),
+                )
+            })
             .drag_over::<WorkspaceDrag>(|style, _, _, _| style.bg(ui::petal().opacity(0.18)))
             .on_drop(cx.listener(move |this, drag: &WorkspaceDrag, _, cx| {
                 this.assign_workspace_to_group(drag.index, drop_name.as_ref(), cx);

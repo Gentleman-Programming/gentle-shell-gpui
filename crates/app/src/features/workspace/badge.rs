@@ -219,6 +219,28 @@ impl Workspace {
         }
     }
 
+    /// An icon, or the initials with `None`: it replaces a group's logo; the
+    /// color stays.
+    fn choose_target_glyph(
+        &mut self,
+        target: &BadgeTarget,
+        icon: Option<BadgeIcon>,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            BadgeTarget::Workspace(index) => {
+                if let Some(badge) = self.spaces.get(*index).map(|s| s.badge) {
+                    self.set_space_badge(*index, Badge { icon, ..badge }, cx)
+                }
+            }
+            BadgeTarget::Group(name) => {
+                self.project_group_style_mut(name).choose_glyph(icon);
+                self.schedule_save(cx);
+                cx.notify();
+            }
+        }
+    }
+
     fn set_target_badge(&mut self, target: &BadgeTarget, badge: Badge, cx: &mut Context<Self>) {
         match target {
             BadgeTarget::Workspace(index) => self.set_space_badge(*index, badge, cx),
@@ -342,16 +364,7 @@ impl Workspace {
             )
             .on_click(cx.listener({
                 let target = target.clone();
-                move |this, _, _, cx| {
-                    this.set_target_badge(
-                        &target,
-                        Badge {
-                            icon: None,
-                            ..badge
-                        },
-                        cx,
-                    )
-                }
+                move |this, _, _, cx| this.choose_target_glyph(&target, None, cx)
             }))
             .child(
                 div()
@@ -376,13 +389,7 @@ impl Workspace {
                 )
                 .on_click(cx.listener({
                     let target = target.clone();
-                    move |this, _, _, cx| {
-                        let badge = Badge {
-                            icon: Some(icon),
-                            ..badge
-                        };
-                        this.set_target_badge(&target, badge, cx)
-                    }
+                    move |this, _, _, cx| this.choose_target_glyph(&target, Some(icon), cx)
                 }))
                 .child(Icon::new(icon.icon()).small().text_color(if selected {
                     hue
