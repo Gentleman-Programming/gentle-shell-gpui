@@ -249,6 +249,8 @@ impl Workspace {
         let hover: SharedString = format!("sidebar-project-{title}").into();
         let working = members.iter().any(|&i| spaces[i].activity.working > 0);
         let needs_you = members.iter().any(|&i| spaces[i].activity.needs_you > 0);
+        // A folded group shows the current workspace's highlight for it.
+        let holds_current = !expanded && members.iter().any(|&i| spaces[i].current);
         let mark = Mark::group(name, self.project_group_style(name));
         let renaming = self.renaming_group(name);
         let action = |id: &'static str, icon: IconName| {
@@ -282,6 +284,7 @@ impl Workspace {
             .when(compact, |d| d.w(rems(28. / 16.)).justify_center())
             .when(!compact, |d| d.w_full().min_w_0().pl(rems(4. / 16.)).pr_2())
             .cursor_pointer()
+            .when(holds_current, |d| d.bg(ui::raised()))
             .hover(|d| d.bg(ui::surface_hover()))
             .when(!self.popups_open(), |d| {
                 let title = title.clone();
@@ -297,15 +300,18 @@ impl Workspace {
                     this.open_project_menu(right_name.to_string(), event.position, window, cx);
                 }),
             )
+            // Padded like a workspace row's chevron, so both line up.
             .when(!compact, |d| {
                 d.child(
-                    Icon::new(if expanded {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    })
-                    .xsmall()
-                    .text_color(ui::faint()),
+                    h_flex().flex_none().px_1().child(
+                        Icon::new(if expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .xsmall()
+                        .text_color(ui::faint()),
+                    ),
                 )
             })
             .child(super::badge::workspace_avatar(&mark))
