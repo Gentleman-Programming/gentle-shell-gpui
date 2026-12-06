@@ -374,8 +374,8 @@ impl Workspace {
                 )
             })
             .drag_over::<WorkspaceDrag>(|style, _, _, _| style.bg(ui::petal().opacity(0.18)))
-            .on_drop(cx.listener(move |this, drag: &WorkspaceDrag, _, cx| {
-                this.assign_workspace_to_group(drag.index, drop_name.as_ref(), cx);
+            .on_drop(cx.listener(move |this, drag: &WorkspaceDrag, window, cx| {
+                this.drop_workspace_on_group(drag.index, drop_name.as_ref(), window, cx);
             }))
             .into_any_element()
     }

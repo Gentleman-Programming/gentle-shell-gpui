@@ -632,6 +632,16 @@ pub fn project_sections<'a>(
     sections
 }
 
+/// Workspace indexes in the order the sidebar draws them, folded groups
+/// included: the order "next workspace" and the numbered shortcuts follow.
+pub fn sidebar_order<'a>(memberships: impl IntoIterator<Item = Option<&'a str>>) -> Vec<usize> {
+    project_sections(memberships)
+        .iter()
+        .flat_map(|section| section.visible_members(&[], true))
+        .copied()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -752,6 +762,15 @@ mod tests {
         assert_eq!(sections[0].visible_members(&folded, true), &[0, 2]);
         assert_eq!(sections[0].visible_members(&[], false), &[0, 2]);
         assert_eq!(sections[1].visible_members(&folded, false), &[1]);
+    }
+
+    #[test]
+    fn sidebar_order_lists_each_group_at_its_first_members_place() {
+        assert_eq!(
+            sidebar_order([Some("A"), None, Some("A"), Some("B"), None, Some("B")]),
+            vec![0, 2, 1, 3, 5, 4]
+        );
+        assert_eq!(sidebar_order([None, None]), vec![0, 1]);
     }
 
     #[test]

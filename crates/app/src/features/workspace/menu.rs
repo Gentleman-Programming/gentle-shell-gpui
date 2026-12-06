@@ -531,12 +531,15 @@ impl Workspace {
             return;
         }
         if rename.project_group {
+            if !name.is_empty() {
+                // Joining a folded group unfolds it, so the workspace stays in sight.
+                self.assign_workspace_to_group(rename.index, &name, cx);
+                return;
+            }
             let Some(space) = self.spaces.get_mut(rename.index) else {
                 return;
             };
-            let group = (!name.is_empty()).then_some(name);
-            if space.project_group != group {
-                space.project_group = group;
+            if space.project_group.take().is_some() {
                 self.collapsed_project_groups.retain(|name| {
                     self.spaces
                         .iter()
@@ -703,6 +706,52 @@ impl Workspace {
         self.collapsed_project_groups.retain(|entry| entry != name);
         self.schedule_save(cx);
         cx.notify();
+    }
+
+    /// A workspace dropped on another's row takes that row's place and its
+    /// project group (or none): it lands where it was dropped, inside or
+    /// outside a group.
+    pub(super) fn drop_workspace_on_row(
+        &mut self,
+        from: usize,
+        to: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if from == to || from >= self.spaces.len() {
+            return;
+        }
+        let Some(group) = self.spaces.get(to).map(|space| space.project_group.clone()) else {
+            return;
+        };
+        self.spaces[from].project_group = group;
+        self.move_workspace(from, to, window, cx);
+    }
+
+    /// A workspace dropped on a group's header joins it as its last member,
+    /// so the header stays where it was.
+    pub(super) fn drop_workspace_on_group(
+        &mut self,
+        from: usize,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(space) = self.spaces.get(from) else {
+            return;
+        };
+        if space.project_group.as_deref() == Some(name) {
+            return;
+        }
+        let last = self
+            .spaces
+            .iter()
+            .rposition(|space| space.project_group.as_deref() == Some(name));
+        self.assign_workspace_to_group(from, name, cx);
+        if let Some(last) = last {
+            let to = if from < last { last } else { last + 1 };
+            self.move_workspace(from, to, window, cx);
+        }
     }
 
     /// Every member of group `name` goes back to the plain list; nothing
