@@ -232,12 +232,14 @@ pub struct WorkspaceRow {
     pub activity: Activity,
 }
 
-/// What a workspace's agents are doing: how many work and how many wait on
-/// you (an agent that waits isn't counted as working).
+/// What a workspace's agents are doing: how many work, how many wait on
+/// you (an agent that waits isn't counted as working), and how many finished
+/// a run nobody has seen yet (issue #586).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Activity {
     pub working: usize,
     pub needs_you: usize,
+    pub done: usize,
 }
 
 /// A tab of any workspace as the palette lists it.

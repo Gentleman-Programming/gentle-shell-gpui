@@ -22,22 +22,35 @@ const TILE_HEIGHT: f32 = 28.;
 const SESSION_HEIGHT: f32 = 24.;
 const GROUP_GAP: f32 = 6.;
 
-/// Compact tiles use the perimeter for both working and attention states.
-/// Attention takes priority: a steady warning outline, without a dot.
-fn compact_agent_status(running: bool, needs_you: bool, reduce_motion: bool) -> Option<Div> {
-    if needs_you {
-        Some(
+/// Compact tiles use the perimeter for working, attention and finished
+/// states. Attention takes priority: a steady warning outline, without a
+/// dot; a run ended unseen keeps a steady success outline (issue #586).
+fn compact_agent_status(
+    running: bool,
+    needs_you: bool,
+    done_unseen: bool,
+    reduce_motion: bool,
+) -> Option<Div> {
+    match gentle_core::tab_attention::tab_status(needs_you, running, done_unseen)? {
+        gentle_core::tab_attention::TabStatus::NeedsYou => Some(
             div()
                 .absolute()
                 .inset_0()
                 .rounded(rems(6. / 16.))
                 .border_1()
                 .border_color(ui::warning()),
-        )
-    } else if running {
-        Some(ui::tab_work_orbit(rems(6. / 16.), reduce_motion))
-    } else {
-        None
+        ),
+        gentle_core::tab_attention::TabStatus::Running => {
+            Some(ui::tab_work_orbit(rems(6. / 16.), reduce_motion))
+        }
+        gentle_core::tab_attention::TabStatus::DoneUnseen => Some(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(rems(6. / 16.))
+                .border_1()
+                .border_color(ui::success().opacity(0.65)),
+        ),
     }
 }
 
@@ -119,6 +132,7 @@ impl Workspace {
                     compact_agent_status(
                         activity.working > 0,
                         activity.needs_you > 0,
+                        activity.done > 0,
                         cx.reduce_motion(),
                     )
                 }))
@@ -127,6 +141,8 @@ impl Workspace {
                         ui::warning()
                     } else if activity.working > 0 {
                         ui::accent()
+                    } else if activity.done > 0 {
+                        ui::success()
                     } else {
                         ui::muted()
                     };
@@ -171,6 +187,7 @@ impl Workspace {
                                     pane.item.kind,
                                     pane.running,
                                     pane.needs_you,
+                                    pane.done_unseen,
                                 ))
                             })
                             .collect(),
@@ -178,11 +195,13 @@ impl Workspace {
                             .layout
                             .leaves()
                             .iter()
-                            .map(|pane| (None, saved_title(pane, cx), pane.kind, false, false))
+                            .map(|pane| {
+                                (None, saved_title(pane, cx), pane.kind, false, false, false)
+                            })
                             .collect(),
                     };
                     let tab_id = tab.id;
-                    for (leaf, (pane, title, kind, running, needs_you)) in
+                    for (leaf, (pane, title, kind, running, needs_you, done_unseen)) in
                         entries.into_iter().enumerate()
                     {
                         number += 1;
@@ -191,6 +210,8 @@ impl Workspace {
                             ui::warning()
                         } else if running {
                             ui::accent()
+                        } else if done_unseen {
+                            ui::success()
                         } else if selected {
                             ui::fg()
                         } else {
@@ -231,6 +252,7 @@ impl Workspace {
                                 .children(compact_agent_status(
                                     running,
                                     needs_you,
+                                    done_unseen,
                                     cx.reduce_motion(),
                                 ))
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -285,6 +307,7 @@ impl Workspace {
                     .children(compact_agent_status(
                         tab.running,
                         tab.needs_you,
+                        tab.done_unseen,
                         cx.reduce_motion(),
                     ))
                     .when_some(

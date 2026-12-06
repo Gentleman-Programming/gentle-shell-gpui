@@ -34,6 +34,8 @@ pub(super) struct TabEntry {
     pub pinned: bool,
     pub running: bool,
     pub needs_you: bool,
+    /// A run ended in a pane nobody has seen since (issue #586).
+    pub done_unseen: bool,
     /// Panes tiled in the tab.
     pub panes: usize,
     /// Its agent's task list (drawn while Progress on tab is on).
@@ -42,12 +44,15 @@ pub(super) struct TabEntry {
 
 impl TabEntry {
     /// The kind icon carries the tab's state, like the horizontal strip:
-    /// amber when an agent needs you, the accent while one works.
+    /// amber when an agent needs you, the accent while one works, success
+    /// when a run ended unseen.
     pub fn tone(&self) -> Hsla {
         if self.needs_you {
             ui::warning()
         } else if self.running {
             ui::accent()
+        } else if self.done_unseen {
+            ui::success()
         } else if self.shown {
             ui::fg()
         } else {
@@ -57,7 +62,12 @@ impl TabEntry {
 
     /// The expanded navigator's inline loading or attention indicator.
     pub fn status_dot(&self, reduce_motion: bool) -> Option<Div> {
-        expanded_agent_status(self.running, self.needs_you, reduce_motion)
+        expanded_agent_status(
+            self.running,
+            self.needs_you,
+            self.done_unseen,
+            reduce_motion,
+        )
     }
 
     pub fn tooltip(&self, cx: &App) -> SharedString {
@@ -75,27 +85,36 @@ impl TabEntry {
     }
 }
 
-/// Keep the loading indicator in the same slot as the attention dot.
+/// Keep the loading indicator in the same slot as the attention dot:
+/// needs you > running > finished unseen (issue #586).
 /// No perimeter animation in expanded rows.
-fn expanded_agent_status(running: bool, needs_you: bool, reduce_motion: bool) -> Option<Div> {
-    if !running && !needs_you {
-        return None;
-    }
+fn expanded_agent_status(
+    running: bool,
+    needs_you: bool,
+    done_unseen: bool,
+    reduce_motion: bool,
+) -> Option<Div> {
+    let status = gentle_core::tab_attention::tab_status(needs_you, running, done_unseen)?;
     let slot = h_flex()
         .flex_none()
         .size(rems(12. / 16.))
         .items_center()
         .justify_center();
-    Some(if needs_you {
-        slot.child(div().size(rems(6. / 16.)).rounded_full().bg(ui::warning()))
-    } else if reduce_motion {
-        slot.child(
+    Some(match status {
+        gentle_core::tab_attention::TabStatus::NeedsYou => {
+            slot.child(div().size(rems(6. / 16.)).rounded_full().bg(ui::warning()))
+        }
+        gentle_core::tab_attention::TabStatus::DoneUnseen => {
+            slot.child(div().size(rems(6. / 16.)).rounded_full().bg(ui::success()))
+        }
+        gentle_core::tab_attention::TabStatus::Running if reduce_motion => slot.child(
             Icon::new(IconName::Loader)
                 .xsmall()
                 .text_color(ui::accent()),
-        )
-    } else {
-        slot.child(ui::spinner(gpui_kit::component::Size::XSmall, ui::accent()))
+        ),
+        gentle_core::tab_attention::TabStatus::Running => {
+            slot.child(ui::spinner(gpui_kit::component::Size::XSmall, ui::accent()))
+        }
     })
 }
 
@@ -111,7 +130,7 @@ pub(super) struct SpaceEntry {
 
 impl SpaceEntry {
     /// The workspace switcher's dot: amber when an agent needs you, the
-    /// accent while one works.
+    /// accent while one works, success when a run ended unseen.
     pub fn dot(&self, cx: &App) -> Option<(Hsla, String)> {
         if self.activity.needs_you > 0 {
             Some((
@@ -122,6 +141,11 @@ impl SpaceEntry {
             Some((
                 ui::accent(),
                 language::text(cx, "workspace.sidebar.entry.working"),
+            ))
+        } else if self.activity.done > 0 {
+            Some((
+                ui::success(),
+                language::text(cx, "workspace.sidebar.entry.done"),
             ))
         } else {
             None
@@ -239,6 +263,7 @@ impl Workspace {
                             pinned: tab.pinned,
                             running: false,
                             needs_you: false,
+                            done_unseen: false,
                             panes: saved.layout.len(),
                             todo: None,
                         }
@@ -261,6 +286,9 @@ impl Workspace {
                             needs_you: leaves
                                 .iter()
                                 .any(|pane| self.panes.get(pane).is_some_and(|p| p.needs_you)),
+                            done_unseen: leaves
+                                .iter()
+                                .any(|pane| self.panes.get(pane).is_some_and(|p| p.done_unseen)),
                             panes: leaves.len(),
                             todo: self.tab_todo(tab),
                         }

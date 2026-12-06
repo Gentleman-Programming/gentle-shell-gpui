@@ -282,6 +282,7 @@ impl Workspace {
                         pane.item.kind,
                         pane.running,
                         pane.needs_you,
+                        pane.done_unseen,
                     ))
                 })
                 .collect(),
@@ -289,68 +290,73 @@ impl Workspace {
                 .layout
                 .leaves()
                 .iter()
-                .map(|pane| (None, saved_title(pane, cx), pane.kind, false, false))
+                .map(|pane| (None, saved_title(pane, cx), pane.kind, false, false, false))
                 .collect(),
         };
         items
             .into_iter()
             .enumerate()
-            .map(|(index, (pane, title, kind, running, needs_you))| {
-                let selected = entry.shown && pane.is_some() && pane == entry.pane;
-                let color = if needs_you {
-                    ui::warning()
-                } else if running {
-                    ui::accent()
-                } else {
-                    ui::muted()
-                };
-                h_flex()
-                    .id(SharedString::from(format!(
-                        "sidebar-split-{tab_id}-{index}"
-                    )))
-                    .relative()
-                    .h(rems(ROW / 16.))
-                    .pl(rems(30. / 16.))
-                    .pr_2()
-                    .gap_1p5()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .when(selected, |d| d.bg(ui::raised()))
-                    .hover(|d| d.bg(ui::surface_hover()))
-                    .child(Icon::new(kind.icon()).small().text_color(color))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(ui::fg())
-                            .child(title),
-                    )
-                    .children(expanded_agent_status(
-                        running,
-                        needs_you,
-                        cx.reduce_motion(),
-                    ))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some(pane) = pane {
-                            this.reveal_pane(pane, window, cx);
-                        } else if let Some(tab_index) = this
-                            .spaces
-                            .get(space)
-                            .and_then(|s| s.tabs.iter().position(|t| t.id == tab_id))
-                        {
-                            if let TabState::Unbuilt(saved) =
-                                &mut this.spaces[space].tabs[tab_index].state
+            .map(
+                |(index, (pane, title, kind, running, needs_you, done_unseen))| {
+                    let selected = entry.shown && pane.is_some() && pane == entry.pane;
+                    let color = if needs_you {
+                        ui::warning()
+                    } else if running {
+                        ui::accent()
+                    } else if done_unseen {
+                        ui::success()
+                    } else {
+                        ui::muted()
+                    };
+                    h_flex()
+                        .id(SharedString::from(format!(
+                            "sidebar-split-{tab_id}-{index}"
+                        )))
+                        .relative()
+                        .h(rems(ROW / 16.))
+                        .pl(rems(30. / 16.))
+                        .pr_2()
+                        .gap_1p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .when(selected, |d| d.bg(ui::raised()))
+                        .hover(|d| d.bg(ui::surface_hover()))
+                        .child(Icon::new(kind.icon()).small().text_color(color))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(ui::fg())
+                                .child(title),
+                        )
+                        .children(expanded_agent_status(
+                            running,
+                            needs_you,
+                            done_unseen,
+                            cx.reduce_motion(),
+                        ))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(pane) = pane {
+                                this.reveal_pane(pane, window, cx);
+                            } else if let Some(tab_index) = this
+                                .spaces
+                                .get(space)
+                                .and_then(|s| s.tabs.iter().position(|t| t.id == tab_id))
                             {
-                                saved.focused = index;
+                                if let TabState::Unbuilt(saved) =
+                                    &mut this.spaces[space].tabs[tab_index].state
+                                {
+                                    saved.focused = index;
+                                }
+                                this.spaces[space].active = tab_index;
+                                this.switch_workspace(space, window, cx);
                             }
-                            this.spaces[space].active = tab_index;
-                            this.switch_workspace(space, window, cx);
-                        }
-                    }))
-                    .into_any_element()
-            })
+                        }))
+                        .into_any_element()
+                },
+            )
             .collect()
     }
 

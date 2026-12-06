@@ -217,6 +217,9 @@ struct Pane {
     running: bool,
     /// An agent waits on a dialog only you can answer.
     needs_you: bool,
+    /// A run ended while this pane was not on screen; seeing it clears the
+    /// mark (issue #586). The window clears it while drawing the pane.
+    done_unseen: bool,
     /// Its agent's task list, for the ring on its tab.
     todo: Option<crate::features::session::TodoBrief>,
     _subscriptions: Vec<Subscription>,
@@ -230,13 +233,17 @@ impl Pane {
             let s = s.read(cx);
             (s.is_running(), s.needs_you(), s.todo_brief(cx))
         });
+        let done_unseen =
+            gentle_core::tab_attention::finished_unseen(self.running, running, self.done_unseen);
         let changed = title != self.title
             || running != self.running
             || needs_you != self.needs_you
+            || done_unseen != self.done_unseen
             || todo != self.todo;
         self.title = title;
         self.running = running;
         self.needs_you = needs_you;
+        self.done_unseen = done_unseen;
         self.todo = todo;
         changed
     }
@@ -767,7 +774,12 @@ impl Workspace {
                 },
             ),
             // Back from a terminal where Gentle Shell may have been updated.
-            cx.observe_window_activation(window, |this, window, cx| this.check_shell(window, cx)),
+            // Activation also changes which pane is seen: redraw so a run
+            // that ended while the window was away clears its "done" dot.
+            cx.observe_window_activation(window, |this, window, cx| {
+                this.check_shell(window, cx);
+                cx.notify();
+            }),
         ];
         lifecycle.push(
             cx.subscribe_in(&tab_search, window, |_, _, _: &InputEvent, _, cx| {
