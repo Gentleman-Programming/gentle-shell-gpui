@@ -525,7 +525,7 @@ impl ExplorerView {
             .id(id)
             .debug_selector(move || id.into())
             .w_full()
-            .h(px(32.))
+            .h(rems(32. / 16.))
             .flex_none()
             .items_end()
             .px_3()
@@ -555,7 +555,7 @@ impl ExplorerView {
                 .flex_none()
                 .max_w(relative(0.6))
                 .truncate()
-                .text_size(px(14.))
+                .text_size(rems(14. / 16.))
                 .text_color(ui::fg())
                 .child(format!("{name}/")),
         )
@@ -584,7 +584,7 @@ impl ExplorerView {
             .id(id)
             .debug_selector(move || selector)
             .w_full()
-            .h(px(32.))
+            .h(rems(32. / 16.))
             .flex_none()
             .px_3()
             .gap_2()
@@ -628,7 +628,7 @@ impl ExplorerView {
                     .overflow_hidden()
                     .text_ellipsis()
                     .whitespace_nowrap()
-                    .text_size(px(14.))
+                    .text_size(rems(14. / 16.))
                     .text_color(if entry.is_dir { ui::fg() } else { ui::muted() })
                     .child(if entry.is_dir {
                         format!("{}/", entry.name)
@@ -817,7 +817,7 @@ impl Render for ExplorerView {
             )
             .child(
                 h_flex()
-                    .h(px(44.))
+                    .h(rems(44. / 16.))
                     .flex_none()
                     .px_4()
                     .gap_3()
@@ -827,7 +827,7 @@ impl Render for ExplorerView {
                     .child(
                         div()
                             .flex_1()
-                            .text_size(px(14.))
+                            .text_size(rems(14. / 16.))
                             .child(Input::new(&self.filter).appearance(false)),
                     ),
             )
@@ -886,7 +886,7 @@ impl Render for ExplorerView {
             .flex()
             .items_center()
             .justify_center()
-            .p(px(32.))
+            .p(rems(32. / 16.))
             .occlude()
             .capture_key_down(cx.listener(Self::on_key_down))
             .on_click(cx.listener(|_, _, _, cx| cx.emit(ExplorerEvent::Close)))

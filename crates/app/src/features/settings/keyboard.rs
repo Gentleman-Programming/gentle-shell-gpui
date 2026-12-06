@@ -664,7 +664,7 @@ mod capture_tests {
             "the same title-bar button responds again"
         );
         for (width, height) in [(720., 480.), (1280., 820.)] {
-            for scale in [0.8, 1., 1.5] {
+            for scale in [0.5, 0.8, 1., 1.5] {
                 // The workspace root reapplies the theme's font size each draw.
                 cx.update(|_, cx| {
                     gpui_kit::component::Theme::global_mut(cx).font_size = px(16. * scale)
