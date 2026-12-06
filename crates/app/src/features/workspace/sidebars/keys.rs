@@ -3,7 +3,7 @@
 //! opening them, Enter opens one and Esc gives focus back. Nothing here
 //! changes a saved preference (tab placement, rail, folded workspaces).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use super::*;
 use crate::features::palette::TabRow;
@@ -44,6 +44,50 @@ pub(in super::super) struct TabList {
     browsing: Option<(Option<usize>, Option<FocusHandle>)>,
     /// The highlight moved: scroll it into view when it is next laid out.
     reveal: Rc<Cell<bool>>,
+    /// Each workspace's own tab list, which scrolls inside the Accordion
+    /// once it is taller than its share.
+    groups: RefCell<HashMap<usize, ScrollHandle>>,
+    /// The horizontal tab strip's scroll.
+    pub(in super::super) strip: ScrollHandle,
+    /// The compact rail's scroll.
+    pub(super) rail: ScrollHandle,
+    /// Whether the last drawn navigator was the compact rail.
+    pub(super) rail_shown: Cell<bool>,
+    /// Where each tab row was last drawn, by tab id.
+    rows: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    /// Rows to keep in place while tabs change place, at most one per
+    /// scrolling list ([`Workspace::anchor_tab_rows`]).
+    anchor: Rc<RefCell<Vec<Anchor>>>,
+    /// A tab was opened from the keyboard: scroll the horizontal strip to it.
+    reveal_strip: Rc<Cell<bool>>,
+}
+
+/// The lists that draw tab rows and can keep one in place.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in super::super) enum TabListKind {
+    /// The horizontal strip in the title bar.
+    Strip,
+    /// The expanded navigator's rows.
+    Accordion,
+    /// The compact rail's tiles.
+    Rail,
+}
+
+/// The first row in view of a scrolled list, and where it was, before
+/// another tab moved: the list scrolls back under it once it is drawn.
+struct Anchor {
+    id: usize,
+    /// Which list measured it: only a row of that list moves it back.
+    kind: TabListKind,
+    /// The workspace whose own Accordion list it is; `None` for a list
+    /// shared by every workspace.
+    group: Option<usize>,
+    /// A frame was drawn since it was set: one more without its row and
+    /// it is dropped, so it never scrolls a list it didn't measure.
+    seen: bool,
+    list: ScrollHandle,
+    horizontal: bool,
+    at: Pixels,
 }
 
 impl TabList {
@@ -53,7 +97,19 @@ impl TabList {
             scroll: ScrollHandle::new(),
             browsing: None,
             reveal: Default::default(),
+            groups: Default::default(),
+            strip: ScrollHandle::new(),
+            rail: ScrollHandle::new(),
+            rail_shown: Cell::new(false),
+            rows: Default::default(),
+            anchor: Default::default(),
+            reveal_strip: Default::default(),
         }
+    }
+
+    /// Workspace `space`'s own tab list scroll.
+    pub(super) fn group_scroll(&self, space: usize) -> ScrollHandle {
+        self.groups.borrow_mut().entry(space).or_default().clone()
     }
 
     pub(super) fn browsing(&self) -> bool {
@@ -260,30 +316,182 @@ impl Workspace {
 
     /// An invisible layer over the highlighted row that scrolls the list just
     /// enough to show it, once per move (the wheel stays free after that).
-    pub(super) fn reveal_highlight(&self) -> impl IntoElement {
-        let (scroll, reveal) = (self.tab_list.scroll.clone(), self.tab_list.reveal.clone());
+    /// Measures a tab row (or horizontal tab) where it is drawn and, when it
+    /// is the anchor, scrolls its list so it stays where it was.
+    pub(in super::super) fn track_tab_row(&self, id: usize, kind: TabListKind) -> impl IntoElement {
+        let (rows, anchor) = (self.tab_list.rows.clone(), self.tab_list.anchor.clone());
         canvas(
-            move |row, window, _| {
-                if !reveal.take() {
-                    return;
-                }
-                let list = scroll.bounds();
-                let by = if row.top() < list.top() {
-                    list.top() - row.top()
-                } else if row.bottom() > list.bottom() {
-                    list.bottom() - row.bottom()
-                } else {
+            move |bounds, window, _| {
+                rows.borrow_mut().insert(id, bounds);
+                let mut anchors = anchor.borrow_mut();
+                let Some(at) = anchors.iter().position(|k| k.id == id && k.kind == kind) else {
                     return;
                 };
-                let mut offset = scroll.offset();
-                offset.y += by;
-                scroll.set_offset(offset);
+                let kept = anchors.remove(at);
+                let by = if kept.horizontal {
+                    kept.at - bounds.origin.x
+                } else {
+                    kept.at - bounds.origin.y
+                };
+                if by == px(0.) {
+                    return;
+                }
+                let mut offset = kept.list.offset();
+                if kept.horizontal {
+                    offset.x += by;
+                } else {
+                    offset.y += by;
+                }
+                kept.list.set_offset(offset);
                 window.on_next_frame(|window, _| window.refresh());
             },
             |_, _, _, _| {},
         )
         .absolute()
         .inset_0()
+    }
+
+    /// Called at the start of every frame: an anchor whose row wasn't drawn
+    /// in the frame after it was set is dropped.
+    pub(in super::super) fn expire_tab_anchor(&self) {
+        let mut anchors = self.tab_list.anchor.borrow_mut();
+        anchors.retain(|kept| !kept.seen);
+        anchors.iter_mut().for_each(|kept| kept.seen = true);
+    }
+
+    /// The next frame scrolls the horizontal strip to the shown tab.
+    pub(in super::super) fn reveal_shown_tab(&self) {
+        self.tab_list.reveal_strip.set(true);
+    }
+
+    /// An invisible layer over the shown horizontal tab that scrolls the
+    /// strip to it after a keyboard move.
+    pub(in super::super) fn reveal_strip_tab(&self) -> impl IntoElement {
+        let (strip, reveal) = (
+            self.tab_list.strip.clone(),
+            self.tab_list.reveal_strip.clone(),
+        );
+        canvas(
+            move |tab, window, _| {
+                let view = strip.bounds();
+                if !reveal.take() || view.size.width <= px(0.) {
+                    return;
+                }
+                let by = if tab.left() < view.left() {
+                    view.left() - tab.left()
+                } else if tab.right() > view.right() {
+                    view.right() - tab.right()
+                } else {
+                    return;
+                };
+                let mut offset = strip.offset();
+                offset.x += by;
+                strip.set_offset(offset);
+                window.on_next_frame(|window, _| window.refresh());
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    /// Tab `moved` of workspace `space` is about to change place: when the
+    /// list showing it is scrolled, remember its first other row in view so
+    /// the rows being read don't jump. At the start of the list nothing is
+    /// kept: the tab coming to the front is meant to be seen.
+    pub(in super::super) fn anchor_tab_rows(&self, space: usize, moved: usize, cx: &App) {
+        let (list, kind, group) = match self.tab_layout {
+            TabLayout::Horizontal if space == self.current => {
+                (self.tab_list.strip.clone(), TabListKind::Strip, None)
+            }
+            // A folded workspace draws no rows to keep.
+            TabLayout::Vertical if !self.sidebar_space_listed(space) => return,
+            // The rail as drawn, also when the window compacted it.
+            TabLayout::Vertical if self.tab_list.rail_shown.get() => {
+                (self.tab_list.rail.clone(), TabListKind::Rail, None)
+            }
+            // A long workspace scrolls on its own unless a search lists all.
+            TabLayout::Vertical if self.spaces.len() > 1 && !self.searching(cx) => (
+                self.tab_list.group_scroll(space),
+                TabListKind::Accordion,
+                Some(space),
+            ),
+            TabLayout::Vertical => (self.tab_list.scroll.clone(), TabListKind::Accordion, None),
+            _ => return,
+        };
+        let horizontal = kind == TabListKind::Strip;
+        let offset = list.offset();
+        if (if horizontal { offset.x } else { offset.y }) == px(0.) {
+            return;
+        }
+        let start = |b: &Bounds<Pixels>| if horizontal { b.origin.x } else { b.origin.y };
+        let view = list.bounds();
+        let rows = self.tab_list.rows.borrow();
+        let first = self.spaces[space]
+            .tabs
+            .iter()
+            .filter(|tab| tab.id != moved)
+            .filter_map(|tab| Some((tab.id, *rows.get(&tab.id)?)))
+            .filter(|(_, row)| row.intersects(&view))
+            .min_by(|a, b| {
+                start(&a.1)
+                    .partial_cmp(&start(&b.1))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        let mut anchors = self.tab_list.anchor.borrow_mut();
+        anchors.retain(|kept| (kept.kind, kept.group) != (kind, group));
+        anchors.extend(first.map(|(id, row)| Anchor {
+            id,
+            seen: false,
+            kind,
+            group,
+            list,
+            horizontal,
+            at: start(&row),
+        }));
+    }
+
+    /// The row of workspace `space` first scrolls into its own tab list, then
+    /// the whole list scrolls to that.
+    pub(super) fn reveal_highlight(&self, space: usize) -> impl IntoElement {
+        let (scroll, reveal) = (self.tab_list.scroll.clone(), self.tab_list.reveal.clone());
+        let group = self.tab_list.group_scroll(space);
+        canvas(
+            move |mut row, window, _| {
+                if !reveal.take() {
+                    return;
+                }
+                let mut moved = false;
+                for list in [&group, &scroll] {
+                    let Some(by) = reveal_by(row, list.bounds()) else {
+                        continue;
+                    };
+                    let mut offset = list.offset();
+                    offset.y += by;
+                    list.set_offset(offset);
+                    row.origin.y += by;
+                    moved = true;
+                }
+                if moved {
+                    window.on_next_frame(|window, _| window.refresh());
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+}
+
+/// How far a list showing `list` must scroll to show all of `row`; `None`
+/// when it already does.
+fn reveal_by(row: Bounds<Pixels>, list: Bounds<Pixels>) -> Option<Pixels> {
+    if row.top() < list.top() {
+        Some(list.top() - row.top())
+    } else if row.bottom() > list.bottom() {
+        Some(list.bottom() - row.bottom())
+    } else {
+        None
     }
 }
 
@@ -344,6 +552,13 @@ mod tests {
                     ws.spaces[space].sidebar_expanded = true;
                     ws.spaces[space].tabs = ids.map(saved).into();
                 }
+                // Opened in reverse: the list shows them in the order above.
+                for (opened, id) in [(4, 11), (3, 12), (2, 21), (1, 22)] {
+                    ws.restore_tab_stamps(
+                        id,
+                        gentle_core::workspaces::TabStamps { opened, active: 0 },
+                    );
+                }
                 ws.next_id = 100;
                 ws.save_task = Some(Task::ready(()));
                 ws.set_tab_layout(TabLayout::Vertical, cx);
@@ -359,6 +574,7 @@ mod tests {
             id,
             pinned: false,
             state: TabState::Unbuilt(SavedTab {
+                stamps: Default::default(),
                 layout: crate::shared::pane::PaneTree::Leaf(SavedPane {
                     kind: PaneKind::Terminal,
                     cwd: std::env::temp_dir(),
@@ -370,6 +586,339 @@ mod tests {
                 focused: 0,
             }),
         }
+    }
+
+    fn order(ws: &Entity<Workspace>, space: usize, cx: &mut VisualTestContext) -> Vec<usize> {
+        ws.read_with(cx, |ws, cx| {
+            ws.sidebar_tabs(space, cx).iter().map(|t| t.id).collect()
+        })
+    }
+
+    /// Activity in a tab of another workspace moves only that tab to the
+    /// front of its own workspace: the shown workspace and tab, the
+    /// keyboard focus and the folds stay. Ordering by opening ignores it.
+    #[::gpui::test]
+    fn background_activity_moves_only_that_tab(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        assert_eq!(order(&ws, 0, cx), vec![11, 12]);
+        assert_eq!(order(&ws, 1, cx), vec![21, 22]);
+        let focus = cx.update(|window, cx| window.focused(cx));
+        ws.update(cx, |ws, cx| ws.touch_tab(22, cx));
+        draw(cx);
+        assert_eq!(order(&ws, 1, cx), vec![22, 21]);
+        assert_eq!(order(&ws, 0, cx), vec![11, 12]);
+        assert_eq!(shown(&ws, cx), 11);
+        ws.read_with(cx, |ws, _| {
+            assert_eq!(ws.current, 0);
+            assert!(ws.spaces[1].sidebar_expanded);
+            // The saved list keeps its own order; only drawing follows.
+            let ids: Vec<usize> = ws.spaces[1].tabs.iter().map(|t| t.id).collect();
+            assert_eq!(ids, vec![21, 22]);
+        });
+        assert_eq!(cx.update(|window, cx| window.focused(cx)), focus);
+
+        cx.update(|_, cx| {
+            cx.set_global(super::super::super::tab_order::Choice(
+                gentle_core::workspaces::TabOrder::Opened,
+            ))
+        });
+        draw(cx);
+        assert_eq!(order(&ws, 1, cx), vec![21, 22]);
+    }
+
+    /// Pinned tabs stay first, in their own order, whatever the activity.
+    #[::gpui::test]
+    fn pinned_tabs_stay_first(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        ws.update(cx, |ws, cx| {
+            ws.spaces[0].tabs[1].pinned = true;
+            ws.touch_tab(11, cx);
+        });
+        draw(cx);
+        assert_eq!(order(&ws, 0, cx), vec![12, 11]);
+    }
+
+    /// The first row in view of workspace `space`'s own list, and where.
+    fn first_in_view(
+        ws: &Entity<Workspace>,
+        space: usize,
+        list: &ScrollHandle,
+        cx: &mut VisualTestContext,
+    ) -> (usize, Pixels) {
+        ws.read_with(cx, |ws, _| {
+            let view = list.bounds();
+            let rows = ws.tab_list.rows.borrow();
+            ws.spaces[space]
+                .tabs
+                .iter()
+                .filter_map(|tab| Some((tab.id, *rows.get(&tab.id)?)))
+                .filter(|(_, row)| row.intersects(&view))
+                .map(|(id, row)| (id, row.origin.y))
+                .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+                .unwrap()
+        })
+    }
+
+    /// A reply finishing in a tab further down a scrolled list doesn't move
+    /// the rows being read, though that tab goes to the front.
+    #[::gpui::test]
+    fn activity_keeps_the_rows_in_view_in_place(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        ws.update(cx, |ws, _| {
+            for id in 30..80 {
+                ws.spaces[1].tabs.push(saved(id));
+            }
+        });
+        draw(cx);
+        let list = ws.read_with(cx, |ws, _| ws.tab_list.group_scroll(1));
+        list.set_offset(point(px(0.), px(-200.)));
+        draw(cx);
+        let (id, before) = first_in_view(&ws, 1, &list, cx);
+        // Tab 21 is far below, out of view.
+        ws.update(cx, |ws, cx| ws.touch_tab(21, cx));
+        draw(cx);
+        draw(cx);
+        assert_eq!(order(&ws, 1, cx)[0], 21);
+        let (still, after) = first_in_view(&ws, 1, &list, cx);
+        assert_eq!(still, id);
+        assert!((after - before).abs() < px(0.5), "{before:?} -> {after:?}");
+    }
+
+    /// Go to tab 1 and Next follow the drawn order, not the saved one.
+    #[::gpui::test]
+    fn tab_keys_follow_the_drawn_order(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        ws.update(cx, |ws, _| ws.spaces[0].tabs.push(saved(13)));
+        draw(cx);
+        ws.update(cx, |ws, cx| ws.touch_tab(12, cx));
+        draw(cx);
+        // Drawn: 12 (latest activity), 13 (opened just now), 11.
+        assert_eq!(order(&ws, 0, cx), vec![12, 13, 11]);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| ws.on_activate_tab1(&ActivateTab1, window, cx))
+        });
+        draw(cx);
+        assert_eq!(shown(&ws, cx), 12);
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.on_next_tab(&NextTab, window, cx)));
+        draw(cx);
+        assert_eq!(shown(&ws, cx), 13);
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.on_next_tab(&NextTab, window, cx)));
+        draw(cx);
+        assert_eq!(shown(&ws, cx), 11);
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.on_prev_tab(&PrevTab, window, cx)));
+        draw(cx);
+        assert_eq!(shown(&ws, cx), 13);
+    }
+
+    /// Activity in a folded workspace keeps no row: nothing can scroll its
+    /// list later when it opens again somewhere else.
+    #[::gpui::test]
+    fn folded_group_activity_cannot_arm_a_scroll_anchor(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        ws.update(cx, |ws, _| {
+            ws.spaces[1].tabs.extend((30..80).map(saved));
+        });
+        draw(cx);
+        let list = ws.read_with(cx, |ws, _| ws.tab_list.group_scroll(1));
+        list.set_offset(point(px(0.), px(-200.)));
+        draw(cx);
+        ws.update(cx, |ws, cx| ws.toggle_sidebar_space(1, cx));
+        draw(cx);
+        ws.update(cx, |ws, cx| ws.touch_tab(21, cx));
+        ws.read_with(cx, |ws, _| {
+            assert!(!ws.spaces[1].sidebar_expanded);
+            assert!(ws.tab_list.anchor.borrow().is_empty());
+        });
+    }
+
+    /// An anchor whose row is not drawn in the next frame is dropped.
+    #[::gpui::test]
+    fn an_undrawn_anchor_expires(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        ws.update(cx, |ws, _| {
+            ws.tab_list.anchor.borrow_mut().push(Anchor {
+                id: 999,
+                kind: TabListKind::Accordion,
+                group: None,
+                seen: false,
+                list: ScrollHandle::new(),
+                horizontal: false,
+                at: px(0.),
+            });
+        });
+        draw(cx);
+        ws.update(cx, |_, cx| cx.notify());
+        draw(cx);
+        ws.read_with(cx, |ws, _| assert!(ws.tab_list.anchor.borrow().is_empty()));
+    }
+
+    /// Go to tab 8 with fewer tabs shows the last drawn tab, as before.
+    #[::gpui::test]
+    fn missing_numbered_position_clamps_to_last_drawn_tab(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        ws.update(cx, |ws, cx| ws.touch_tab(12, cx));
+        draw(cx);
+        assert_eq!(order(&ws, 0, cx), vec![12, 11]);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| ws.on_activate_tab8(&ActivateTab8, window, cx))
+        });
+        draw(cx);
+        assert_eq!(shown(&ws, cx), 11);
+    }
+
+    /// An anchor is only taken back by a row of the list that measured it:
+    /// the same tab drawn in another list (the rail after the window
+    /// compacted) leaves it alone, and it then expires.
+    #[::gpui::test]
+    fn another_list_never_takes_the_anchor(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        let list = ScrollHandle::new();
+        list.set_offset(point(px(0.), px(-40.)));
+        ws.update(cx, |ws, _| {
+            ws.tab_list.anchor.borrow_mut().push(Anchor {
+                id: 11,
+                kind: TabListKind::Rail,
+                group: None,
+                seen: false,
+                list: list.clone(),
+                horizontal: false,
+                at: px(5000.),
+            });
+        });
+        draw(cx);
+        ws.update(cx, |_, cx| cx.notify());
+        draw(cx);
+        assert_eq!(list.offset().y, px(-40.));
+        ws.read_with(cx, |ws, _| assert!(ws.tab_list.anchor.borrow().is_empty()));
+    }
+
+    /// The rail the window compacted to keeps the reader in place, though
+    /// the saved preference is the expanded navigator.
+    #[::gpui::test]
+    fn an_automatically_compacted_rail_is_anchored(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        ws.update(cx, |ws, _| ws.spaces[1].tabs.extend((30..80).map(saved)));
+        cx.simulate_resize(size(px(480.), px(800.)));
+        draw(cx);
+        ws.read_with(cx, |ws, _| {
+            assert!(!ws.sidebar_compact);
+            assert!(
+                ws.tab_list.rail_shown.get(),
+                "the window compacted the navigator"
+            );
+        });
+        let rail = ws.read_with(cx, |ws, _| ws.tab_list.rail.clone());
+        rail.set_offset(point(px(0.), px(-200.)));
+        draw(cx);
+        let before = rail.offset().y;
+        assert!(before < px(0.));
+        ws.update(cx, |ws, cx| ws.touch_tab(21, cx));
+        draw(cx);
+        draw(cx);
+        assert_eq!(order(&ws, 1, cx)[0], 21);
+        // A tile was inserted above the reader: the rail scrolled with it.
+        assert!(
+            rail.offset().y < before,
+            "{before:?} -> {:?}",
+            rail.offset().y
+        );
+    }
+
+    /// Replies in two scrolled workspaces before the next frame keep the
+    /// rows being read in place in both, as each list has its own anchor.
+    #[::gpui::test]
+    fn two_scrolled_groups_keep_their_rows(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        ws.update(cx, |ws, _| {
+            ws.spaces[0].tabs.extend((130..180).map(saved));
+            ws.spaces[1].tabs.extend((30..80).map(saved));
+        });
+        draw(cx);
+        let lists = ws.read_with(cx, |ws, _| [0, 1].map(|s| ws.tab_list.group_scroll(s)));
+        lists
+            .iter()
+            .for_each(|l| l.set_offset(point(px(0.), px(-200.))));
+        draw(cx);
+        let before = [0, 1].map(|s| first_in_view(&ws, s, &lists[s], cx));
+        ws.update(cx, |ws, cx| {
+            ws.touch_tab(11, cx);
+            ws.touch_tab(21, cx);
+        });
+        draw(cx);
+        draw(cx);
+        let after = [0, 1].map(|s| first_in_view(&ws, s, &lists[s], cx));
+        for s in 0..2 {
+            assert_eq!(after[s].0, before[s].0);
+            assert!(
+                (after[s].1 - before[s].1).abs() < px(0.5),
+                "{before:?} -> {after:?}"
+            );
+        }
+    }
+
+    /// While a search lists every match, the whole list scrolls, and that
+    /// is the one that keeps the reader in place.
+    #[::gpui::test]
+    fn a_search_anchors_the_list_that_scrolls(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        ws.update(cx, |ws, _| ws.spaces[1].tabs.extend((30..80).map(saved)));
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.tab_search
+                    .update(cx, |input, cx| input.set_value("terminal", window, cx))
+            })
+        });
+        draw(cx);
+        let list = ws.read_with(cx, |ws, _| ws.tab_list.scroll.clone());
+        list.set_offset(point(px(0.), px(-400.)));
+        draw(cx);
+        let (id, before) = first_in_view(&ws, 1, &list, cx);
+        ws.update(cx, |ws, cx| ws.touch_tab(21, cx));
+        draw(cx);
+        draw(cx);
+        let (still, after) = first_in_view(&ws, 1, &list, cx);
+        assert_eq!(still, id);
+        assert!((after - before).abs() < px(0.5), "{before:?} -> {after:?}");
+    }
+
+    /// Stepping from the keyboard to a tab past the end of a narrow strip
+    /// scrolls the strip to it.
+    #[::gpui::test]
+    fn keyboard_steps_reveal_the_tab_in_the_strip(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        ws.update(cx, |ws, cx| {
+            ws.spaces[0].tabs.extend((130..180).map(saved));
+            ws.set_tab_layout(TabLayout::Horizontal, cx);
+        });
+        cx.simulate_resize(size(px(700.), px(600.)));
+        draw(cx);
+        // From the first drawn tab, Previous wraps to the last one.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| ws.on_activate_tab1(&ActivateTab1, window, cx))
+        });
+        draw(cx);
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.on_prev_tab(&PrevTab, window, cx)));
+        draw(cx);
+        draw(cx);
+        ws.read_with(cx, |ws, _| {
+            let shown = ws.tab().unwrap().id;
+            let tab = ws.tab_list.rows.borrow()[&shown];
+            let view = ws.tab_list.strip.bounds();
+            assert!(ws.tab_list.strip.offset().x < px(0.));
+            assert!(tab.left() >= view.left() && tab.right() <= view.right() + px(0.5));
+        });
     }
 
     fn press(cx: &mut VisualTestContext, keys: &str) {

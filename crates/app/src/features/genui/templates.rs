@@ -3,11 +3,11 @@
 //! surface the agent sees), rename or delete. Saving happens from each
 //! surface's Export menu.
 
+use crate::shared::button::ActionButton;
 use std::path::PathBuf;
 
 use gentle_core::genui::template::Template;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -152,7 +152,7 @@ impl Render for TemplatesView {
                     .child("UI templates"),
             )
             .child(
-                Button::new("genui-templates-close")
+                ActionButton::new("genui-templates-close")
                     .ghost()
                     .xsmall()
                     .text_color(ui::muted())
@@ -209,7 +209,7 @@ impl Render for TemplatesView {
                 )
                 .child(name)
                 .child(
-                    Button::new(("genui-template-rename", ix))
+                    ActionButton::new(("genui-template-rename", ix))
                         .ghost()
                         .xsmall()
                         .text_color(ui::muted())
@@ -220,7 +220,7 @@ impl Render for TemplatesView {
                         })),
                 )
                 .child(
-                    Button::new(("genui-template-delete", ix))
+                    ActionButton::new(("genui-template-delete", ix))
                         .ghost()
                         .xsmall()
                         .text_color(ui::muted())
@@ -229,8 +229,8 @@ impl Render for TemplatesView {
                         .on_click(cx.listener(move |this, _, _, cx| this.delete(ix, cx))),
                 )
                 .child(
-                    Button::new(("genui-template-insert", ix))
-                        .primary()
+                    ActionButton::new(("genui-template-insert", ix))
+                        .secondary()
                         .xsmall()
                         .label("Insert")
                         .on_click(cx.listener(move |this, _, _, cx| this.insert(ix, cx))),

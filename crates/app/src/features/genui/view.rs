@@ -5,15 +5,15 @@
 //! pending edits; and the conversation rows around it: a surface being
 //! drawn, one that failed, older versions and the user's sent edits.
 
+use crate::shared::button::ActionButton;
 use std::time::Instant;
 
 use gentle_core::genui::diagram::{Direction, EdgeStyle, Node, NodeKind, Status};
 use gentle_core::genui::form::{Field, Form};
 use gentle_core::genui::layout::{self, GROUP_PAD, Rect};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, Size, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -134,8 +134,8 @@ impl Render for DiagramView {
         // Ask for the next frame only while something moves.
         let reduce = cx.reduce_motion();
         let motion_now = backdrop::motion_now(cx);
-        let active = window.is_window_active();
-        let marches = motion::may_move(active, reduce, motion_now);
+        let lets_move = backdrop::window_lets_move(window, cx);
+        let marches = motion::may_move(lets_move, reduce, motion_now);
         let visible = self.visible(rem);
         let marching_on_screen = self
             .working
@@ -144,7 +144,7 @@ impl Render for DiagramView {
             .zip(&shown.edges)
             .any(|(e, (p, _))| paint::animated(e.style) && p.bounds().intersects(&visible));
         if let Some(delay) =
-            motion::frame_delay(tweening, marching_on_screen, active, reduce, motion_now)
+            motion::frame_delay(tweening, marching_on_screen, lets_move, reduce, motion_now)
         {
             ui::request_frame_in(delay, window, cx);
         }
@@ -204,7 +204,7 @@ impl DiagramView {
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tool = |id: &'static str, icon: IconName, tip: String| {
-            Button::new(id)
+            ActionButton::new(id)
                 .debug_selector(|| id.into())
                 .ghost()
                 .xsmall()
@@ -871,7 +871,7 @@ impl DiagramView {
     /// React Flow's controls: zoom, fit and lock, floating bottom-left.
     fn render_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let control = |id: &'static str, icon: IconName, tip: String| {
-            Button::new(id)
+            ActionButton::new(id)
                 .debug_selector(|| id.into())
                 .ghost()
                 .xsmall()
@@ -1077,16 +1077,16 @@ impl DiagramView {
                         .into_any_element(),
                 })
                 .child(
-                    Button::new("genui-discard")
+                    ActionButton::new("genui-discard")
                         .debug_selector(|| "genui-discard".into())
-                        .ghost()
+                        .secondary()
                         .xsmall()
                         .label(language::text(cx, "genui.diagram.discard"))
                         .disabled(sending)
                         .on_click(cx.listener(|this, _, _, cx| this.discard(cx))),
                 )
                 .child(
-                    Button::new("genui-send")
+                    ActionButton::new("genui-send")
                         .debug_selector(|| "genui-send".into())
                         .primary()
                         .xsmall()
@@ -1314,8 +1314,8 @@ pub(super) fn expanded_row(surface: super::Surface, title: &str, cx: &App) -> An
         Some(language::text(cx, "genui.surface.expanded")),
     )
     .child(
-        Button::new("genui-collapse")
-            .ghost()
+        ActionButton::new("genui-collapse")
+            .secondary()
             .xsmall()
             .icon(Icon::new(IconName::Minimize2))
             .label(language::text(cx, "genui.surface.back_here"))
@@ -1333,9 +1333,9 @@ pub(super) fn pinned_row(surface: super::Surface, title: &str, cx: &App) -> AnyE
         Some(language::text(cx, "genui.surface.pinned")),
     )
     .child(
-        Button::new("genui-unpin-here")
+        ActionButton::new("genui-unpin-here")
             .debug_selector(|| "genui-unpin-here".into())
-            .ghost()
+            .secondary()
             .xsmall()
             .icon(Icon::new(IconName::PinOff))
             .label(language::text(cx, "genui.surface.back_here"))

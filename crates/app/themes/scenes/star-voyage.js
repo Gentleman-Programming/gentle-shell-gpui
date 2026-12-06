@@ -32,6 +32,15 @@ const planetOf = (cols, rows) => {
   const R = Math.max(4, Math.min(9, cols * .065));
   return { cx: cols * .84, cy: rows * .32, R };
 };
+// shade() builds a color string: done once per band and light, not per cell
+// and frame (a cell's light never changes, only which band it shows).
+const shades = new Map();
+const shaded = (c, k) => {
+  const key = c + k;
+  let hit = shades.get(key);
+  if (hit === undefined) { hit = shade(c, k); if (shades.size < 8192) shades.set(key, hit); }
+  return hit;
+};
 const BANDS = ['#7a4cc2', '#9b5fd6', '#c76fd0', '#8a55c8', '#6a3fae'];
 const planet = (x, y, t, { cx, cy, R }) => {
   const dx = x + .5 - cx, dy = y + .5 - cy, d = Math.hypot(dx, dy);
@@ -44,7 +53,7 @@ const planet = (x, y, t, { cx, cy, R }) => {
   if (d <= R) {
     const band = BANDS[Math.floor(((dy / R + 1) * 2.5 + .4 * Math.sin(dx * .5 + t * .3))) % BANDS.length] ?? BANDS[0];
     const lit = (-dx - dy) / (R * 1.6);
-    return { bg: shade(band, Math.max(-.55, Math.min(.25, lit))), fg: shade(band, -.6), a: .92, floor: .5 };
+    return { bg: shaded(band, Math.max(-.55, Math.min(.25, lit))), fg: shaded(band, -.6), a: .92, floor: .5 };
   }
   if (onRing || d <= R + 1.5) return near(x, y, '#c9a6ff', .22, .35);
 };
@@ -70,19 +79,53 @@ const shooting = (cols, rows, t) => {
 const MOON = ['.mm.', 'mMMm', '.mm.'];
 const MOON_PAL = { M: { bg: '#d8dcec', fg: '#5a6080', a: .95 }, m: { bg: '#a8aec8', fg: '#4a5070', a: .9 } };
 
+// Which cells the planet or its ring may cover: planet() draws nothing
+// elsewhere, whatever the time, so only these call it.
+let sphere = { cols: 0, rows: 0 };
+const sphereOf = (cols, rows) => {
+  if (sphere.cols !== cols || sphere.rows !== rows) {
+    const p = planetOf(cols, rows), { cx, cy, R } = p, mask = [];
+    for (let y = 0; y < rows; y++)
+      for (let x = 0; x < cols; x++) {
+        const dx = x + .5 - cx, dy = y + .5 - cy, ring = ell(x + .5, y + .5, cx, cy + dx * .12, R * 2.1, R * .5);
+        mask.push((ring > .78 && ring < 1.05) || Math.hypot(dx, dy) <= R + 1.5);
+      }
+    sphere = { cols, rows, p, mask };
+  }
+  return sphere;
+};
+// The rocket and its trail's row for each column behind it, once per frame.
+let voyage = { t: NaN, cols: 0, rows: 0 };
+const voyageAt = (cols, rows, t) => {
+  if (voyage.t !== t || voyage.cols !== cols || voyage.rows !== rows) {
+    const r = rocketAt(cols, rows, t), trail = new Map();
+    for (let x = Math.floor(r.x - ROCKET_W / 2 - 16); x < r.x - ROCKET_W / 2; x++) {
+      const d = r.x - ROCKET_W / 2 - x;
+      if (d > 0 && d < 16) trail.set(x, rocketAt(cols, rows, t - d / SPEED).y + 2);
+    }
+    voyage = { t, cols, rows, r, trail };
+  }
+  return voyage;
+};
+
+const DUST = { ch: '.', fg: '#9aa6d8', a: .35 };
+
 SCENES['star-voyage'] = {
   cell: (x, y, cols, rows, t) => {
-    const p = planet(x, y, t, planetOf(cols, rows));
-    if (p) return p;
+    const sp = sphereOf(cols, rows);
+    if (sp.mask[y * cols + x]) {
+      const p = planet(x, y, t, sp.p);
+      if (p) return p;
+    }
     // The rocket's trail: puffs left behind where it was a moment ago, fading with distance.
-    const r = rocketAt(cols, rows, t), d = r.x - ROCKET_W / 2 - x;
-    if (d > 0 && d < 16) {
-      const ty = rocketAt(cols, rows, t - d / SPEED).y + 2;
+    const v = voyageAt(cols, rows, t), ty = v.trail.get(x);
+    if (ty !== undefined) {
+      const d = v.r.x - ROCKET_W / 2 - x;
       if (Math.abs(y + .5 - ty - .5) < .7 && hash(x, y, Math.floor(t * 5)) < .55 - d * .025)
         return { ch: d < 5 ? 'o' : '.', fg: d < 5 ? '#ffb347' : '#ffd1ea', a: .6 * (1 - d / 16) };
     }
     // Slow dust that drifts left, and twinkling stars.
-    if (hash(Math.floor(x + t * .8), y, 17) < .004) return { ch: '.', fg: '#9aa6d8', a: .35 };
+    if (hash(Math.floor(x + t * .8), y, 17) < .004) return DUST;
     return twinkle(x, y, t, '#e6ecff', .018);
   },
   sprites: (cols, rows, t) => {

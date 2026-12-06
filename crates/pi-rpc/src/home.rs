@@ -63,14 +63,29 @@ pub fn use_backend_homes(homes: Option<Homes>) {
     *BACKEND_HOMES.lock().unwrap_or_else(|e| e.into_inner()) = homes;
 }
 
-/// The homes for an agent dir in a backend: an isolated
-/// `.gentle-shell/agent` keeps its config beside it (`.gentle-shell/gentle-ai`),
-/// any other next to the agent dir (`~/.pi/agent` → `~/.pi/gentle-ai`).
+/// The homes for an agent dir in a backend, as [`config_home`] resolves them
+/// on this computer: a self-contained install (4.7+, its launcher at
+/// `<prefix>/bin/gentle-shell` beside the agent dir, or its
+/// `<prefix>/config/gentle-ai` already there) keeps its config in
+/// `<prefix>/config/gentle-ai`; an older isolated `.gentle-shell/agent`
+/// beside it (`.gentle-shell/gentle-ai`); any other next to the agent dir
+/// (`~/.pi/agent` → `~/.pi/gentle-ai`).
 pub fn backend_homes(agent: PathBuf) -> Homes {
-    let config = agent.parent().map_or_else(
-        || agent.join("gentle-ai"),
-        |parent| parent.join("gentle-ai"),
-    );
+    let config = match agent.parent() {
+        Some(prefix) => {
+            let bundled = prefix.join("config").join("gentle-ai");
+            let self_contained = bundled.is_dir()
+                || ["gentle-shell", "gentle-shell.cmd"]
+                    .iter()
+                    .any(|name| prefix.join("bin").join(name).is_file());
+            if self_contained {
+                bundled
+            } else {
+                prefix.join("gentle-ai")
+            }
+        }
+        None => agent.join("gentle-ai"),
+    };
     Homes { agent, config }
 }
 
@@ -413,6 +428,35 @@ mod tests {
             bundled_config_home(Path::new("/Local/gentle-shell/bin/gentle-shell.cmd")),
             Some(PathBuf::from("/Local/gentle-shell/config/gentle-ai"))
         );
+    }
+
+    #[test]
+    fn a_backend_install_keeps_its_config_where_its_gentle_shell_reads_it() {
+        let root = std::env::temp_dir().join(format!("gs-backend-homes-{}", std::process::id()));
+        let homes = |prefix: &Path| backend_homes(prefix.join("agent")).config;
+
+        // A self-contained install: its launcher in `<prefix>/bin`.
+        let installed = root.join("installed").join(".gentle-shell");
+        std::fs::create_dir_all(installed.join("bin")).unwrap();
+        std::fs::write(installed.join("bin").join("gentle-shell"), "").unwrap();
+        assert_eq!(
+            homes(&installed),
+            installed.join("config").join("gentle-ai")
+        );
+
+        // Its config folder alone says so too, even beside an older folder.
+        let upgraded = root.join("upgraded").join(".gentle-shell");
+        std::fs::create_dir_all(upgraded.join("config").join("gentle-ai")).unwrap();
+        std::fs::create_dir_all(upgraded.join("gentle-ai")).unwrap();
+        assert_eq!(homes(&upgraded), upgraded.join("config").join("gentle-ai"));
+
+        // An older launcher's isolated home, or a linked `~/.pi/agent`.
+        let older = root.join("older").join(".gentle-shell");
+        std::fs::create_dir_all(older.join("gentle-ai")).unwrap();
+        assert_eq!(homes(&older), older.join("gentle-ai"));
+        let linked = root.join("linked").join(".pi");
+        assert_eq!(homes(&linked), linked.join("gentle-ai"));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     fn set_mtime(path: &Path, secs: u64) {

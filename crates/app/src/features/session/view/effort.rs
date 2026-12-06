@@ -143,7 +143,8 @@ impl SessionView {
                     .child(effort_slider(
                         &levels, &current, fraction, from, moves, &weak,
                     ))
-                    .child(effort_labels(&levels, index, &weak));
+                    .child(effort_labels(&levels, index, &weak))
+                    .child(thinking_switch(cx));
                 let card = keys.slider(card, step);
                 ui::island(cx)
                     .w_full()
@@ -481,6 +482,44 @@ fn effort_labels(levels: &[String], index: usize, weak: &WeakEntity<SessionView>
                 })
                 .child(effort_short(level).to_string())
         }))
+}
+
+/// Whether thinking shows in the chat: beside the effort, since the two are
+/// easy to confuse, and saying that hiding it changes only the view.
+fn thinking_switch(cx: &App) -> Div {
+    let choices = [
+        language::text(cx, "session.picker.effort.thinking.hide"),
+        language::text(cx, "session.picker.effort.thinking.show"),
+    ];
+    let shown = crate::features::session::thinking_view::shown(cx);
+    h_flex()
+        .w_full()
+        .pt_1()
+        .gap_3()
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_size(rems(12. / 16.))
+                        .text_color(ui::fg())
+                        .child(language::text(cx, "session.picker.effort.thinking.label")),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(ui::faint())
+                        .child(language::text(cx, "session.picker.effort.thinking.hint")),
+                ),
+        )
+        .child(ui::segmented(
+            "effort-thinking-shown",
+            &choices,
+            Some(usize::from(shown)),
+            |choice, _, cx| crate::features::session::thinking_view::set_shown(*choice == 1, cx),
+        ))
 }
 
 #[cfg(test)]

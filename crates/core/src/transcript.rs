@@ -137,11 +137,11 @@ pub fn step_open_by_default(item: &Item) -> Option<bool> {
 }
 
 /// Whether an assistant message shows anything to the user: text beyond
-/// whitespace, thinking (kept as today), an error — or it is still
+/// whitespace, thinking while `thinking` shows, an error — or it is still
 /// streaming ("Working…"). A finished message that only announced tool
-/// calls shows nothing: it renders no row, and a run of steps flows
-/// across it as if it weren't there.
-pub fn assistant_visible(item: &Item) -> bool {
+/// calls (or only thought, with thinking hidden) shows nothing: it renders
+/// no row, and a run of steps flows across it as if it weren't there.
+pub fn assistant_visible(item: &Item, thinking: bool) -> bool {
     match item {
         Item::Assistant {
             blocks,
@@ -151,7 +151,8 @@ pub fn assistant_visible(item: &Item) -> bool {
             *streaming
                 || error.is_some()
                 || blocks.iter().any(|b| match b {
-                    Block::Text(text) | Block::Thinking(text) => !text.trim().is_empty(),
+                    Block::Text(text) => !text.trim().is_empty(),
+                    Block::Thinking(text) => thinking && !text.trim().is_empty(),
                     Block::ToolCall => false,
                 })
         }
@@ -235,6 +236,12 @@ impl Transcript {
 
     pub fn take_dirty(&mut self) -> Option<Dirty> {
         self.dirty.take()
+    }
+
+    /// Report every item changed, without replacing them: what the view
+    /// derives from them must be derived again (thinking shown or hidden).
+    pub fn touch_all(&mut self) {
+        self.touch(0);
     }
 
     /// Whether a `!command` shell is still running.
@@ -568,6 +575,9 @@ impl Transcript {
                     ),
                     _ => (String::new(), Vec::new()),
                 };
+                if images.is_empty() && is_agent_wake(&text) {
+                    return;
+                }
                 self.push(Item::User { text, images });
             }
             Some("assistant") => {
@@ -726,6 +736,30 @@ fn trim_shell_output(output: &mut String) {
     output.replace_range(..cut, SHELL_TRIMMED);
 }
 
+/// The prompt Gentle Agents sends to wake an idle parent once a background
+/// helper's answer is in the session (Claude Bridge only takes user turns).
+/// Gentle Shell's own UI hides it; it was never written by the person.
+const AGENT_WAKE: &str = "[System-generated Gentle Agents notification, not written by the user] Subagent output was delivered to this session above. Review it and continue.";
+
+/// Whether a user message is that wake: [`AGENT_WAKE`] alone, or followed by
+/// its session's identity, ` [gentle-agents wake: <uuid>]`.
+fn is_agent_wake(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix(AGENT_WAKE) else {
+        return false;
+    };
+    rest.is_empty()
+        || rest
+            .strip_prefix(" [gentle-agents wake: ")
+            .and_then(|r| r.strip_suffix(']'))
+            .is_some_and(|nonce| {
+                nonce.len() == 36
+                    && nonce.char_indices().all(|(i, c)| match i {
+                        8 | 13 | 18 | 23 => c == '-',
+                        _ => c.is_ascii_hexdigit(),
+                    })
+            })
+}
+
 /// Concatenate the text blocks of a tool result or user message.
 pub fn content_text(content: &Value) -> String {
     match content {
@@ -767,6 +801,33 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn the_agent_wake_is_not_a_user_message() {
+        let wake =
+            format!("{AGENT_WAKE} [gentle-agents wake: 44edcc0e-0c33-4c24-92ee-0bd7363ce726]");
+        let mut t = Transcript::default();
+        // Live, as the parent resumes.
+        t.apply(&json!({"type":"message_start","message":{"role":"user","content":[{"type":"text","text":wake}]}}));
+        t.apply(&json!({"type":"message_start","message":{"role":"user","content":AGENT_WAKE}}));
+        assert!(t.items.is_empty());
+        // Reloaded, around the helper's answer, which stays.
+        t.load_messages(&[
+            json!({"role":"custom","customType":"gentle-agents.result","content":"found 3 files","display":true}),
+            json!({"role":"user","content":[{"type":"text","text":wake}]}),
+        ]);
+        assert!(matches!(&t.items[..], [Item::Custom { .. }]));
+        // What a person writes, even quoting the wake, is theirs.
+        for text in [
+            format!("{AGENT_WAKE} why did this show up?"),
+            format!("{AGENT_WAKE} [gentle-agents wake: not-a-nonce]"),
+            format!("see: {wake}"),
+        ] {
+            let mut t = Transcript::default();
+            t.apply(&json!({"type":"message_start","message":{"role":"user","content":text}}));
+            assert_eq!(t.items.len(), 1, "{text}");
+        }
+    }
+
+    #[test]
     fn a_textless_assistant_message_shows_nothing() {
         let assistant =
             |blocks: Vec<Block>, streaming: bool, error: Option<&str>| Item::Assistant {
@@ -775,35 +836,47 @@ mod tests {
                 error: error.map(String::from),
             };
         // A message that only announced tool calls shows nothing.
-        assert!(!assistant_visible(&assistant(
-            vec![Block::ToolCall, Block::ToolCall],
-            false,
-            None
-        )));
+        assert!(!assistant_visible(
+            &assistant(vec![Block::ToolCall, Block::ToolCall], false, None),
+            true
+        ));
         // Whitespace text alone is no content either.
-        assert!(!assistant_visible(&assistant(
-            vec![Block::Text("  \n\t".into())],
-            false,
-            None
-        )));
+        assert!(!assistant_visible(
+            &assistant(vec![Block::Text("  \n\t".into())], false, None),
+            true
+        ));
         // Text, thinking, an error and a live message all show.
-        assert!(assistant_visible(&assistant(
-            vec![Block::Text("hi".into())],
-            false,
-            None
-        )));
-        assert!(assistant_visible(&assistant(
-            vec![Block::Thinking("hmm".into())],
-            false,
-            None
-        )));
-        assert!(assistant_visible(&assistant(vec![], false, Some("boom"))));
-        assert!(assistant_visible(&assistant(vec![], true, None)));
+        assert!(assistant_visible(
+            &assistant(vec![Block::Text("hi".into())], false, None),
+            true
+        ));
+        assert!(assistant_visible(
+            &assistant(vec![Block::Thinking("hmm".into())], false, None),
+            true
+        ));
+        // With thinking hidden, a message that only thought shows nothing;
+        // one still streaming shows its working line.
+        assert!(!assistant_visible(
+            &assistant(vec![Block::Thinking("hmm".into())], false, None),
+            false
+        ));
+        assert!(assistant_visible(
+            &assistant(vec![Block::Thinking("hmm".into())], true, None),
+            false
+        ));
+        assert!(assistant_visible(
+            &assistant(vec![], false, Some("boom")),
+            true
+        ));
+        assert!(assistant_visible(&assistant(vec![], true, None), true));
         // Anything else always shows.
-        assert!(assistant_visible(&Item::User {
-            text: "hi".into(),
-            images: vec![],
-        }));
+        assert!(assistant_visible(
+            &Item::User {
+                text: "hi".into(),
+                images: vec![],
+            },
+            true
+        ));
     }
 
     #[test]

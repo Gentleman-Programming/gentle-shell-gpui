@@ -2,13 +2,13 @@
 //! inline create and rename, keyboard navigation), the working-tree changes
 //! and the branches, switched with icon tabs.
 
+use crate::shared::button::ActionButton;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
@@ -1678,8 +1678,8 @@ impl FileTreeView {
         )
     }
 
-    fn header_button(id: &'static str, icon: IconName, tooltip: String) -> Button {
-        Button::new(id)
+    fn header_button(id: &'static str, icon: IconName, tooltip: String) -> ActionButton {
+        ActionButton::new(id)
             .ghost()
             .xsmall()
             .icon(Icon::new(icon))

@@ -3,8 +3,8 @@
 //! live, and one helper's activity on click; the session owns the data and
 //! draws the body, this view the frame.
 
+use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Icon, Sizable as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -109,7 +109,7 @@ impl Render for AgentsDock {
                         ))
                     })
                     .child(
-                        Button::new("agents-dock-close")
+                        ActionButton::new("agents-dock-close")
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(IconName::X))

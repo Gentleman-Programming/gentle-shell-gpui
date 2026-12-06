@@ -1,6 +1,6 @@
 // Gentle Shell's scene kit: what a theme's scene draws with. It runs in a
 // sandboxed QuickJS with no files, network or timers; the app calls
-// __frame(width, height, t) about 30 times a second and paints the commands
+// __frame(width, height, t) up to 60 times a second and paints the commands
 // it leaves in __buf.
 //
 // The ASCII helpers and the cell/sprite engine are adapted from
@@ -74,7 +74,7 @@ const __turned = () => __b !== 0 || __c !== 0;
 
 // Emit a closed outline of n points from `at(i)` (local coordinates), transformed.
 const __outline = (n, at) => {
-  for (let i = 0; i < n; i++) { const [x, y] = at(i); __pt(__tx(x, y), __ty(x, y)); }
+  for (let i = 0; i < n; i++) { const q = at(i), x = q[0], y = q[1]; __pt(__tx(x, y), __ty(x, y)); }
   __pt(NaN, 1);
 };
 const __ellipsePoints = (cx, cy, rx, ry) => {
@@ -117,7 +117,7 @@ const __g = {
     return m ? [m.x + u * m.w, m.y + v * m.h] : [u * this.width, v * this.height];
   },
   rect(x, y, w, h, color, alpha = 1, radius = 0) {
-    const [c, a] = __color(color);
+    const k0 = __color(color), c = k0[0], a = k0[1];
     if (__plain) return __push(1, x, y, w, h, radius, c, __clamp(alpha * a), 0);
     if (__turned()) return __fillOutline(__rectPoints(x, y, w, h, radius), c, __clamp(alpha * a));
     const x1 = __tx(x, y), y1 = __ty(x, y), x2 = __tx(x + w, y + h), y2 = __ty(x + w, y + h);
@@ -128,14 +128,14 @@ const __g = {
     this.ellipse(x, y, r, r, color, alpha);
   },
   ellipse(x, y, rx, ry, color, alpha = 1) {
-    const [c, a] = __color(color);
+    const k0 = __color(color), c = k0[0], a = k0[1];
     if (__plain) return __push(2, x, y, rx, ry, c, __clamp(alpha * a), 0, 0);
     if (__turned()) return __fillOutline(__ellipsePoints(x, y, rx, ry), c, __clamp(alpha * a));
     __push(2, __tx(x, y), __ty(x, y), rx * Math.abs(__a), ry * Math.abs(__d), c, __clamp(alpha * a), 0, 0);
   },
   /** Text centered on (x, y), one monospace cell per character. */
   text(x, y, text, color, alpha = 1, size = 13, bold = false) {
-    const [c, a] = __color(color), s = String(text), step = size * 0.6;
+    const k0 = __color(color), c = k0[0], a = k0[1], s = String(text), step = size * 0.6;
     let cx = x - (step * (s.length - 1)) / 2;
     const k = __plain ? 1 : __grow();
     for (const ch of s) {
@@ -148,39 +148,41 @@ const __g = {
    *  whole pixels so its edges stay crisp. */
   pixels(art, x, y, size = 4, alpha = 1, flip = false) {
     if (__plain) { x = Math.round(x); y = Math.round(y); size = Math.max(1, Math.round(size)); }
-    for (const [row, col, len, color] of art.runs) {
+    const runs = art.runs;
+    for (let i = 0; i < runs.length; i++) {
+      const run = runs[i], row = run[0], col = run[1], len = run[2], color = run[3];
       const c = flip ? art.w - col - len : col;
       this.rect(x + c * size, y + row * size, len * size, size, color, alpha);
     }
   },
   /** A soft radial glow fading out at radius r. */
   glow(x, y, r, color, alpha = 1) {
-    const [c, a] = __color(color);
+    const k0 = __color(color), c = k0[0], a = k0[1];
     __push(4, __tx(x, y), __ty(x, y), __plain ? r : r * __grow(), c, __clamp(alpha * a), 0, 0, 0);
   },
   /** A linear gradient filling the rect; angle in degrees, 180 = top to bottom.
    *  Follows translate and scale, not rotation. */
   gradient(x, y, w, h, angle, from, to, alpha = 1) {
-    const [c1, a1] = __color(from), [c2, a2] = __color(to);
+    const k1 = __color(from), k2 = __color(to), c1 = k1[0], a1 = k1[1], c2 = k2[0], a2 = k2[1];
     const x1 = __tx(x, y), y1 = __ty(x, y);
     const sx = __plain ? 1 : Math.hypot(__a, __b), sy = __plain ? 1 : Math.hypot(__c, __d);
     __push(5, x1, y1, w * sx, h * sy, angle, c1, c2, __clamp(alpha * a1), __clamp(alpha * a2));
   },
   line(x1, y1, x2, y2, color, alpha = 1, width = 1) {
-    const [c, a] = __color(color);
+    const k0 = __color(color), c = k0[0], a = k0[1];
     if (__plain) return __push(6, x1, y1, x2, y2, width, c, __clamp(alpha * a), 0);
     __push(6, __tx(x1, y1), __ty(x1, y1), __tx(x2, y2), __ty(x2, y2), width * __grow(), c, __clamp(alpha * a), 0);
   },
   /** A filled polygon through [x0, y0, x1, y1, …]. */
   poly(points, color, alpha = 1) {
     if (points.length < 6) return;
-    const [c, a] = __color(color);
+    const k0 = __color(color), c = k0[0], a = k0[1];
     __fillOutline([points.length >> 1, i => [points[2 * i], points[2 * i + 1]]], c, __clamp(alpha * a));
   },
   /** An open stroke through [x0, y0, x1, y1, …]. */
   polyline(points, color, alpha = 1, width = 1) {
     if (points.length < 4) return;
-    const [c, a] = __color(color), start = __np / 2;
+    const k0 = __color(color), c = k0[0], a = k0[1], start = __np / 2;
     for (let i = 0; i + 1 < points.length; i += 2) __pt(__tx(points[i], points[i + 1]), __ty(points[i], points[i + 1]));
     __pt(NaN, 0);
     __push(7, start, __np / 2 - start, Math.max(0.5, width * __grow()), c, __clamp(alpha * a), 0, 0, 0);
@@ -247,7 +249,7 @@ class __Path {
         case 0: end(false); put(op[1], op[2]); break;
         case 1: put(op[1], op[2]); break;
         case 2: {
-          const [, x0, y0, cx, cy, x, y] = op;
+          const x0 = op[1], y0 = op[2], cx = op[3], cy = op[4], x = op[5], y = op[6];
           const n = steps(Math.hypot(cx - x0, cy - y0) + Math.hypot(x - cx, y - cy));
           for (let i = 1; i <= n; i++) {
             const s = i / n, u = 1 - s;
@@ -256,7 +258,7 @@ class __Path {
           break;
         }
         case 3: {
-          const [, x0, y0, ax, ay, bx, by, x, y] = op;
+          const x0 = op[1], y0 = op[2], ax = op[3], ay = op[4], bx = op[5], by = op[6], x = op[7], y = op[8];
           const n = steps(Math.hypot(ax - x0, ay - y0) + Math.hypot(bx - ax, by - ay) + Math.hypot(x - bx, y - by));
           for (let i = 1; i <= n; i++) {
             const s = i / n, u = 1 - s;
@@ -266,7 +268,7 @@ class __Path {
           break;
         }
         case 4: {
-          const [, cx, cy, r, from, to] = op;
+          const cx = op[1], cy = op[2], r = op[3], from = op[4], to = op[5];
           const n = steps(Math.abs(to - from) * r);
           for (let i = 1; i <= n; i++) {
             const a = from + ((to - from) * i) / n;
@@ -276,7 +278,7 @@ class __Path {
         }
         case 5: {
           end(false);
-          const [, cx, cy, rx, ry] = op;
+          const cx = op[1], cy = op[2], rx = op[3], ry = op[4];
           const n = Math.max(12, steps(Math.PI * (rx + ry)));
           for (let i = 0; i < n; i++) { const a = (i / n) * Math.PI * 2; put(cx + Math.cos(a) * rx, cy + Math.sin(a) * ry); }
           end(true);
@@ -289,18 +291,18 @@ class __Path {
     return start;
   }
   fill(color, alpha = 1) {
-    const [c, a] = __color(color), start = this.__emit();
+    const k0 = __color(color), c = k0[0], a = k0[1], start = this.__emit();
     if (__np / 2 > start) __push(7, start, __np / 2 - start, 0, c, __clamp(alpha * a), 0, 0, 0);
     return this;
   }
   stroke(color, alpha = 1, width = 1) {
-    const [c, a] = __color(color), start = this.__emit();
+    const k0 = __color(color), c = k0[0], a = k0[1], start = this.__emit();
     if (__np / 2 > start) __push(7, start, __np / 2 - start, Math.max(0.5, width * __grow()), c, __clamp(alpha * a), 0, 0, 0);
     return this;
   }
   /** A linear gradient over the path's bounds; 180 = top to bottom. */
   fillGradient(angle, from, to, alpha = 1) {
-    const [c1, a1] = __color(from), [c2, a2] = __color(to), start = this.__emit();
+    const k1 = __color(from), k2 = __color(to), c1 = k1[0], a1 = k1[1], c2 = k2[0], a2 = k2[1], start = this.__emit();
     if (__np / 2 > start) __push(8, start, __np / 2 - start, angle, c1, c2, __clamp(alpha * a1), __clamp(alpha * a2), 0);
     return this;
   }
@@ -310,7 +312,7 @@ class __Path {
 let CELL = 22, SIDE = 0;
 const root = { dataset: {} };
 const GLYPHS = 'St%;:X', LOOSE = ".:',o";
-const rgb = c => { const [v] = __color(c); return [(v >> 16) / 255, ((v >> 8) & 255) / 255, (v & 255) / 255]; };
+const rgb = c => { const v = __color(c)[0]; return [(v >> 16) / 255, ((v >> 8) & 255) / 255, (v & 255) / 255]; };
 const hex = c => '#' + c.map(v => Math.round(v * 255).toString(16).padStart(2, '0')).join('');
 const mix = (a, b, k) => a.map((v, i) => v + (b[i] - v) * k);
 const hsl = ([r, gg, b]) => {
@@ -416,33 +418,74 @@ const haloOf = art => {
 const SCENES = {};
 
 // ── The cell/sprite engine (claude-desktop-themes engine.js, MIT) ──────────
-const __put = (px, py, c, sx, sy, t) => {
-  const a0 = c.a ?? 1, a = a0 > 1 ? 1 : a0 > 0 ? a0 : 0;
+const __codesOf = set => [...set].map(ch => ch.codePointAt(0));
+const __GLYPH_CODES = __codesOf(GLYPHS), __LOOSE_CODES = __codesOf(LOOSE);
+// One cell: its background square and its glyph, written straight into the
+// output (this runs for every cell of every frame, and QuickJS has no JIT:
+// each call and allocation saved here counts). `m` multiplies its alpha.
+const __put = (px, py, c, sx, sy, t, m) => {
+  const a0 = (c.a ?? 1) * m, a = a0 > 1 ? 1 : a0 > 0 ? a0 : 0;
   if (a < .01) return;
-  // (inlined: this runs for every cell of every frame)
-  if (c.bg) {
-    const bg = __color(c.bg);
-    __push(1, px + 2, py + 2, CELL - 4, CELL - 4, 3, bg[0], a * bg[1], 0);
+  if ((__n + 2) * 10 > __buf.length) {
+    const grown = new Float64Array(__buf.length * 2);
+    grown.set(__buf);
+    __buf = grown;
   }
-  const ch = c.ch ?? glyph(c.bg ? GLYPHS : LOOSE, sx, sy, t);
-  if (ch && c.fg) {
-    const fg = __color(c.fg);
-    __push(3, px + CELL / 2, py + CELL / 2 + 1, __glyphSize, ch.codePointAt(0), fg[0], a * fg[1], 1, 0);
+  const b = __buf, bgc = c.bg;
+  if (bgc) {
+    const bg = __color(bgc), i = __n++ * 10;
+    b[i] = 1; b[i + 1] = px + 2; b[i + 2] = py + 2; b[i + 3] = CELL - 4; b[i + 4] = CELL - 4;
+    b[i + 5] = 3; b[i + 6] = bg[0]; b[i + 7] = a * bg[1]; b[i + 8] = 0; b[i + 9] = 0;
   }
+  const fgc = c.fg;
+  if (!fgc) return;
+  const ch = c.ch;
+  let code;
+  if (ch == null) {
+    // glyph(), as codes
+    const codes = bgc ? __GLYPH_CODES : __LOOSE_CODES;
+    code = codes[Math.floor(hash(sx, sy, Math.floor(t * 1.2 + hash(sy, sx) * 7)) * codes.length)];
+  } else if (ch) code = ch.codePointAt(0);
+  else return;
+  const fg = __color(fgc), i = __n++ * 10;
+  b[i] = 3; b[i + 1] = px + CELL / 2; b[i + 2] = py + CELL / 2 + 1; b[i + 3] = __glyphSize; b[i + 4] = code;
+  b[i + 5] = fg[0]; b[i + 6] = a * fg[1]; b[i + 7] = 1; b[i + 8] = 0; b[i + 9] = 0;
 };
 let __glyphSize = 13;
+
+// The drawn cells of each art in a palette, as flat [gx, gy, color, …]:
+// arts and palettes are built once, so their cells are found once.
+const __artCells = new WeakMap();
+const __cellsOf = (art, pal) => {
+  let byPal = __artCells.get(art);
+  if (!byPal) __artCells.set(art, byPal = new Map());
+  let cells = byPal.get(pal);
+  if (!cells) {
+    cells = [];
+    for (let gy = 0; gy < art.length; gy++) {
+      const row = art[gy];
+      for (let gx = 0; gx < row.length; gx++) { const c = pal[row[gx]]; if (c) cells.push(gx, gy, c); }
+    }
+    byPal.set(pal, cells);
+  }
+  return cells;
+};
 
 const __ascii = (scene, W, H, t) => {
   const cols = Math.ceil(W / CELL), rows = Math.ceil(H / CELL);
   for (let x = 0; x <= cols; x++) __push(1, x * CELL, 0, 1, H, 0, 0xa0b4ff, .05, 0);
   for (let y = 0; y <= rows; y++) __push(1, 0, y * CELL, W, 1, 0, 0xa0b4ff, .05, 0);
   if (scene.cell)
-    for (let y = 0; y < rows; y++)
+    for (let y = 0; y < rows; y++) {
+      const py = y * CELL;
       for (let x = 0; x < cols; x++) {
         const c = scene.cell(x, y, cols, rows, t);
-        if (c) __put(x * CELL, y * CELL, c, x, y, t);
+        if (c) __put(x * CELL, py, c, x, y, t, 1);
       }
-  for (const s of scene.sprites?.(cols, rows, t) ?? []) {
+    }
+  const sprites = scene.sprites?.(cols, rows, t) ?? [];
+  for (let si = 0; si < sprites.length; si++) {
+    const s = sprites[si];
     const ox = s.x * CELL, oy = s.y * CELL;
     const m = s.a ?? 1, k = (s.key ?? 0) * 997;
     const bw = s.art ? s.art[0].length : s.w, bh = s.art ? s.art.length : s.h;
@@ -451,21 +494,28 @@ const __ascii = (scene, W, H, t) => {
       const gl = s.glow;
       __g.glow(ox + bw / 2 * CELL, oy + bh / 2 * CELL, gl.r * CELL, gl.color, Math.min(1, gl.a));
     }
+    // Flat runs of five: gx, gy, color, sx, sy.
     const cells = [];
-    if (s.art) s.art.forEach((row, gy) => { for (let gx = 0; gx < row.length; gx++) if (s.pal[row[gx]]) cells.push([gx, gy, s.pal[row[gx]], gx + k, gy]); });
-    else
+    if (s.art) {
+      const own = __cellsOf(s.art, s.pal);
+      for (let i = 0; i < own.length; i += 3) cells.push(own[i], own[i + 1], own[i + 2], own[i] + k, own[i + 1]);
+    } else
       for (let gy = 0; gy < s.h; gy++)
         for (let gx = 0; gx < s.w; gx++) {
           const f = s.field(gx, gy);
-          if (f) cells.push([gx, gy, f.c, (f.sx ?? gx) + k, f.sy ?? gy]);
+          if (f) cells.push(gx, gy, f.c, (f.sx ?? gx) + k, f.sy ?? gy);
         }
-    if (s.shadow)
-      for (const [gx, gy, c] of cells)
-        if (c.bg) __put(ox + (gx + .8) * CELL, oy + (gy + .8) * CELL, { bg: s.shadow, fg: s.shadow, ch: '', a: .4 * m }, 0, 0, t);
-    if (s.halo && s.art)
-      for (const [gx, gy] of haloOf(s.art))
-        __put(ox + gx * CELL, oy + gy * CELL, { fg: s.halo, a: .3 * m }, gx + k, gy, t);
-    for (const [gx, gy, c, sx, sy] of cells) __put(ox + gx * CELL, oy + gy * CELL, m === 1 ? c : { ...c, a: (c.a ?? 1) * m }, sx, sy, t);
+    if (s.shadow) {
+      const shadow = { bg: s.shadow, fg: s.shadow, ch: '', a: .4 * m };
+      for (let i = 0; i < cells.length; i += 5)
+        if (cells[i + 2].bg) __put(ox + (cells[i] + .8) * CELL, oy + (cells[i + 1] + .8) * CELL, shadow, 0, 0, t, 1);
+    }
+    if (s.halo && s.art) {
+      const halo = { fg: s.halo, a: .3 * m };
+      for (const at of haloOf(s.art)) __put(ox + at[0] * CELL, oy + at[1] * CELL, halo, at[0] + k, at[1], t, 1);
+    }
+    for (let i = 0; i < cells.length; i += 5)
+      __put(ox + cells[i] * CELL, oy + cells[i + 1] * CELL, cells[i + 2], cells[i + 3], cells[i + 4], t, m);
   }
 };
 

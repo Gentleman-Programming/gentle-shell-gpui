@@ -1,8 +1,8 @@
 //! Provider list: grouping, filtering and one row per provider.
 
+use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use pi_rpc::ProviderInfo;
@@ -102,8 +102,6 @@ impl ProvidersView {
         let p = provider.clone();
         let p2 = provider.clone();
         let p3 = provider.clone();
-        let recommended =
-            !provider.configured && provider.oauth.as_ref().is_some_and(|o| o.subscription);
         let status = provider
             .configured
             .then(|| match provider.source.as_deref() {
@@ -167,10 +165,8 @@ impl ProvidersView {
                     .gap_1()
                     .when(self.mode != Mode::Logout && provider.oauth.is_some(), |d| {
                         d.child(
-                            Button::new(SharedString::from(format!("oauth-{}", provider.id)))
+                            ActionButton::new(SharedString::from(format!("oauth-{}", provider.id)))
                                 .small()
-                                .when(recommended, |b| b.primary())
-                                .when(!recommended, |b| b.ghost())
                                 .icon(Icon::new(IconName::LogIn))
                                 .label(language::text(cx, "providers.sign_in"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -183,14 +179,16 @@ impl ProvidersView {
                             && provider.api_key.as_ref().is_some_and(|k| k.interactive),
                         |d| {
                             d.child(
-                                Button::new(SharedString::from(format!("key-{}", provider.id)))
-                                    .small()
-                                    .ghost()
-                                    .icon(Icon::new(IconName::KeyRound))
-                                    .label(language::text(cx, "providers.row.api_key"))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.begin(&p2, false, window, cx)
-                                    })),
+                                ActionButton::new(SharedString::from(format!(
+                                    "key-{}",
+                                    provider.id
+                                )))
+                                .small()
+                                .icon(Icon::new(IconName::KeyRound))
+                                .label(language::text(cx, "providers.row.api_key"))
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| this.begin(&p2, false, window, cx),
+                                )),
                             )
                         },
                     )
@@ -200,15 +198,20 @@ impl ProvidersView {
                             && provider.source.as_deref() == Some("stored"),
                         |d| {
                             d.child(
-                                Button::new(SharedString::from(format!("logout-{}", provider.id)))
-                                    .small()
-                                    .ghost()
-                                    .icon(Icon::new(IconName::LogOut))
-                                    .tooltip(language::text(cx, "providers.sign_out"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                ActionButton::new(SharedString::from(format!(
+                                    "logout-{}",
+                                    provider.id
+                                )))
+                                .small()
+                                .ghost()
+                                .icon(Icon::new(IconName::LogOut))
+                                .tooltip(language::text(cx, "providers.sign_out"))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
                                         this.pending_logout = Some(p3.clone());
                                         cx.notify();
-                                    })),
+                                    },
+                                )),
                             )
                         },
                     ),

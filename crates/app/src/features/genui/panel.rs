@@ -5,6 +5,7 @@
 //! own state. Edits go through `gentle_core::genui::edits`, so what the
 //! user does is exactly the change list sent to the agent.
 
+use crate::shared::button::ActionButton;
 use gentle_core::genui::chart::Chart;
 use gentle_core::genui::checklist::Checklist;
 use gentle_core::genui::edits::{Editable as _, Words, counted};
@@ -16,9 +17,8 @@ use gentle_core::genui::table::Table;
 use gentle_core::genui::{self, Outcome, Snapshot};
 use gentle_core::genui::{erd, sequence, states, timeline};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::Value;
@@ -755,7 +755,7 @@ impl PanelView {
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tool = |id: &'static str, icon: IconName, tip: String| {
-            Button::new(id)
+            ActionButton::new(id)
                 .ghost()
                 .xsmall()
                 .text_color(ui::muted())
@@ -1106,8 +1106,8 @@ impl PanelView {
                 },
             )
             .child(
-                Button::new("genui-panel-discard")
-                    .ghost()
+                ActionButton::new("genui-panel-discard")
+                    .secondary()
                     .xsmall()
                     .label(discard)
                     .disabled(sending)
@@ -1115,7 +1115,7 @@ impl PanelView {
             )
             .child(
                 div().debug_selector(|| "genui-panel-send".into()).child(
-                    Button::new("genui-panel-send")
+                    ActionButton::new("genui-panel-send")
                         .primary()
                         .xsmall()
                         .icon(Icon::new(if retry {

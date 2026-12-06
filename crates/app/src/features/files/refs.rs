@@ -2,13 +2,14 @@
 //! branches, remotes, tags, stashes, other worktrees and submodules, with
 //! HEAD's branch, upstream and ahead/behind counts pinned at the bottom.
 
+use crate::shared::button::ActionButton;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -1244,7 +1245,7 @@ impl RefsView {
                         )
                         .child(ahead_behind(head.ahead, head.behind))
                         .child(
-                            Button::new("refs-history")
+                            ActionButton::new("refs-history")
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::GitGraph))

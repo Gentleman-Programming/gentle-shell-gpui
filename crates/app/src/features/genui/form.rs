@@ -2,16 +2,16 @@
 //! here before Submit sends every answer as one change. A submitted form
 //! shows its answers read-only until the agent updates it.
 
+use crate::shared::button::ActionButton;
 use std::collections::HashMap;
 
 use gentle_core::genui::edits::Edits;
 use gentle_core::genui::form::{Change, Field, FieldType, Form};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::{Map, Value, json};
@@ -686,14 +686,14 @@ impl PanelView {
                             .child(error),
                     )
                     .child(
-                        Button::new("genui-form-edit")
-                            .ghost()
+                        ActionButton::new("genui-form-edit")
+                            .secondary()
                             .xsmall()
                             .label(language::text(cx, "genui.form.edit_answers"))
                             .on_click(cx.listener(|this, _, _, cx| this.discard(cx))),
                     )
                     .child(
-                        Button::new("genui-form-retry")
+                        ActionButton::new("genui-form-retry")
                             .primary()
                             .xsmall()
                             .icon(Icon::new(IconName::Send))
@@ -728,7 +728,7 @@ impl PanelView {
             )
             .child(
                 div().debug_selector(|| "genui-form-submit".into()).child(
-                    Button::new("genui-form-submit")
+                    ActionButton::new("genui-form-submit")
                         .primary()
                         .xsmall()
                         .icon(Icon::new(IconName::Send))

@@ -2,10 +2,10 @@
 //! route table, the confirmation card and the footer. Each lives in a child
 //! module; the route table's column layout is shared here.
 
+use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -68,9 +68,8 @@ impl Render for ProfilesView {
                         .child(error.clone()),
                 )
                 .child(
-                    Button::new("profiles-retry")
+                    ActionButton::new("profiles-retry")
                         .small()
-                        .ghost()
                         .icon(Icon::new(IconName::RefreshCw))
                         .label(language::text(cx, "profiles.retry"))
                         .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
@@ -145,7 +144,7 @@ impl Render for ProfilesView {
                             d.child(Spinner::new().small().color(ui::muted()))
                         })
                         .child(
-                            Button::new("profiles-refresh")
+                            ActionButton::new("profiles-refresh")
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::RefreshCw))
@@ -154,7 +153,7 @@ impl Render for ProfilesView {
                                 .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
                         )
                         .child(
-                            Button::new("profiles-close")
+                            ActionButton::new("profiles-close")
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::X))

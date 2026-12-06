@@ -284,6 +284,104 @@ impl LastTabClose {
     }
 }
 
+/// How the tabs inside each workspace are ordered: pinned tabs first, in
+/// the order they were pinned, then the rest newest first. The user's
+/// choice in Configuration, saved in the app's `settings.json`
+/// ([`Self::SETTINGS_KEY`]). Workspaces themselves are never reordered.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TabOrder {
+    /// The last message sent or reply finished first.
+    #[default]
+    Activity,
+    /// The most recently opened first; going back to a tab doesn't move it.
+    Opened,
+}
+
+impl TabOrder {
+    /// Key of the app's `settings.json`.
+    pub const SETTINGS_KEY: &'static str = "tabOrder";
+    pub const ALL: [Self; 2] = [Self::Activity, Self::Opened];
+
+    /// What the settings file calls it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Activity => "activity",
+            Self::Opened => "opened",
+        }
+    }
+
+    /// The saved value; anything unreadable is the default.
+    pub fn from_json(value: &Value) -> Self {
+        value
+            .as_str()
+            .and_then(|id| Self::ALL.into_iter().find(|order| order.id() == id))
+            .unwrap_or_default()
+    }
+
+    pub fn to_json(self) -> Value {
+        Value::from(self.id())
+    }
+}
+
+/// When a tab was opened and when it last had activity (a message sent or
+/// a reply finished), as increasing stamps. Zero: unknown (a tab saved
+/// before they existed), which keeps its saved place among equals.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TabStamps {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub opened: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub active: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+impl TabStamps {
+    pub fn is_unset(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// What `order` sorts by: a tab opened after its last activity counts
+    /// as active since it opened.
+    pub fn key(self, order: TabOrder) -> u64 {
+        match order {
+            TabOrder::Activity => self.active.max(self.opened),
+            TabOrder::Opened => self.opened,
+        }
+    }
+}
+
+/// The next stamp: the current time in milliseconds, but always after
+/// `last`, so two events in the same millisecond (or a clock that went
+/// back) still order.
+pub fn next_stamp(last: u64, now_ms: u64) -> u64 {
+    now_ms.max(last + 1)
+}
+
+/// The order a workspace's tabs are shown in, as indices into `tabs`
+/// (`(pinned, stamps)` in their saved order): pinned ones first in their
+/// saved order, then the rest by `order`, newest first. Equal stamps keep
+/// their saved order.
+pub fn tab_display_order(tabs: &[(bool, TabStamps)], order: TabOrder) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..tabs.len()).collect();
+    indices.sort_by(|&a, &b| {
+        let ((pinned_a, stamps_a), (pinned_b, stamps_b)) = (tabs[a], tabs[b]);
+        pinned_b
+            .cmp(&pinned_a)
+            .then_with(|| {
+                if pinned_a {
+                    std::cmp::Ordering::Equal
+                } else {
+                    stamps_b.key(order).cmp(&stamps_a.key(order))
+                }
+            })
+            .then(a.cmp(&b))
+    });
+    indices
+}
+
 /// How many folders opened or closed as workspaces are remembered.
 pub const RECENT_FOLDERS: usize = 10;
 
@@ -728,5 +826,84 @@ mod tests {
         assert_eq!(step(&[false, true], 0, false), Some(1));
         // No agent at all.
         assert_eq!(step(&[false, false], 0, true), None);
+    }
+}
+
+#[cfg(test)]
+mod tab_order_tests {
+    use super::*;
+
+    fn stamps(opened: u64, active: u64) -> TabStamps {
+        TabStamps { opened, active }
+    }
+
+    /// Pinned tabs stay first in their own order; the rest go newest
+    /// activity first, whatever their saved place.
+    #[test]
+    fn activity_puts_pins_first_then_latest_activity() {
+        let tabs = [
+            (true, stamps(1, 90)),
+            (true, stamps(2, 0)),
+            (false, stamps(3, 10)),
+            (false, stamps(4, 50)),
+            (false, stamps(5, 0)),
+        ];
+        assert_eq!(
+            tab_display_order(&tabs, TabOrder::Activity),
+            vec![0, 1, 3, 2, 4]
+        );
+    }
+
+    /// Open A, then B, then go back to A only to read it: B stays first.
+    /// Messages don't change the opening order either.
+    #[test]
+    fn opened_ignores_visits_and_messages() {
+        let a = (false, stamps(1, 99));
+        let b = (false, stamps(2, 0));
+        assert_eq!(tab_display_order(&[a, b], TabOrder::Opened), vec![1, 0]);
+        assert_eq!(tab_display_order(&[a, b], TabOrder::Activity), vec![0, 1]);
+    }
+
+    /// Tabs saved before stamps existed keep their saved order, after the
+    /// ones with stamps.
+    #[test]
+    fn unstamped_tabs_keep_saved_order() {
+        let tabs = [
+            (false, TabStamps::default()),
+            (false, TabStamps::default()),
+            (false, stamps(7, 0)),
+        ];
+        for order in TabOrder::ALL {
+            assert_eq!(tab_display_order(&tabs, order), vec![2, 0, 1]);
+        }
+    }
+
+    #[test]
+    fn stamps_always_increase() {
+        assert_eq!(next_stamp(0, 500), 500);
+        assert_eq!(next_stamp(500, 500), 501);
+        assert_eq!(next_stamp(900, 100), 901);
+    }
+
+    #[test]
+    fn order_round_trips_and_defaults_to_activity() {
+        for order in TabOrder::ALL {
+            assert_eq!(TabOrder::from_json(&order.to_json()), order);
+        }
+        assert_eq!(
+            TabOrder::from_json(&Value::from("nope")),
+            TabOrder::Activity
+        );
+        assert_eq!(TabOrder::from_json(&Value::Null), TabOrder::Activity);
+    }
+
+    #[test]
+    fn unset_stamps_are_not_written() {
+        assert_eq!(
+            serde_json::to_value(TabStamps::default()).unwrap(),
+            serde_json::json!({})
+        );
+        let back: TabStamps = serde_json::from_value(serde_json::json!({"opened": 3})).unwrap();
+        assert_eq!(back, stamps(3, 0));
     }
 }

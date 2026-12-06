@@ -3,16 +3,12 @@
 
 use gentle_core::notifications;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::SettingsView;
-use super::layout::{row, section};
-use crate::{
-    features::alerts,
-    shared::{language, ui},
-};
+use super::layout::{Tone, note, row, section, setting, switch};
+use crate::{features::alerts, shared::language};
 
 /// Key of the copy for each alert's switch.
 fn alert_hint_key(alert: notifications::Alert) -> &'static str {
@@ -23,7 +19,8 @@ fn alert_hint_key(alert: notifications::Alert) -> &'static str {
     }
 }
 
-/// One Off/On row of the Notifications section.
+/// One on/off setting of the Notifications section; `dim` while sounds are
+/// off, when it doesn't apply.
 fn alert_switch(
     id: &'static str,
     label: impl Into<SharedString>,
@@ -33,40 +30,16 @@ fn alert_switch(
     change: impl Fn(bool) -> notifications::Change + 'static,
     cx: &mut Context<SettingsView>,
 ) -> Div {
-    let label: SharedString = label.into();
-    let toggle = vec![
-        language::text(cx, "settings.toggle.off"),
-        language::text(cx, "settings.toggle.on"),
-    ];
-    v_flex()
-        .pt_2()
-        .gap_0p5()
-        .child(
-            h_flex()
-                .gap_2()
-                .child(
-                    div()
-                        .w(rems(120. / 16.))
-                        .flex_shrink_0()
-                        .text_xs()
-                        .text_color(if dim { ui::faint() } else { ui::muted() })
-                        .child(label),
-                )
-                .child(ui::segmented(
-                    id,
-                    &toggle,
-                    Some(usize::from(on)),
-                    cx.listener(move |this, index: &usize, _, cx| {
-                        this.set_notification(change(*index == 1), cx)
-                    }),
-                )),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(ui::faint())
-                .child(language::text(cx, hint)),
-        )
+    setting(
+        label,
+        Some(language::text(cx, hint).into()),
+        switch(
+            id,
+            on,
+            cx.listener(move |this, on: &bool, _, cx| this.set_notification(change(*on), cx)),
+        ),
+    )
+    .when(dim, |row| row.opacity(0.6))
 }
 
 /// Feedback for failed notification preference writes.
@@ -84,18 +57,6 @@ impl SettingsView {
             IconName::Bell,
             language::text(cx, "settings.notifications.section"),
         )
-        .child(row(
-            language::text(cx, "settings.notifications.file"),
-            policy.file.display().to_string(),
-        ))
-        .child(row(
-            language::text(cx, "settings.notifications.context_threshold"),
-            format!(
-                "{:.0} % ({})",
-                alerts::context_threshold(cx),
-                language::text(cx, "settings.notifications.threshold_fixed_by_shell")
-            ),
-        ))
         .child(alert_switch(
             "alerts-enabled",
             language::text(cx, "settings.notifications.sounds"),
@@ -126,23 +87,27 @@ impl SettingsView {
             notifications::FileState::Unreadable => Some("settings.notifications.unreadable"),
             notifications::FileState::Missing | notifications::FileState::Valid => None,
         };
-        card.child(
-            div()
-                .pt_2()
-                .text_xs()
-                .text_color(ui::faint())
-                .child(language::text(cx, "settings.notifications.note")),
-        )
+        card.child(row(
+            language::text(cx, "settings.notifications.context_threshold"),
+            format!(
+                "{:.0} % ({})",
+                alerts::context_threshold(cx),
+                language::text(cx, "settings.notifications.threshold_fixed_by_shell")
+            ),
+        ))
+        .child(row(
+            language::text(cx, "settings.notifications.file"),
+            policy.file.display().to_string(),
+        ))
+        .child(div().pt_2().child(note(
+            Tone::Info,
+            language::text(cx, "settings.notifications.note"),
+        )))
         .when_some(warning, |d, key| {
-            d.child(
-                div()
-                    .text_xs()
-                    .text_color(ui::warning())
-                    .child(language::text(cx, key)),
-            )
+            d.child(note(Tone::Warning, language::text(cx, key)))
         })
         .when_some(self.notifications.note.clone(), |d, text| {
-            d.child(div().text_xs().text_color(ui::danger()).child(text))
+            d.child(note(Tone::Danger, text))
         })
     }
 }

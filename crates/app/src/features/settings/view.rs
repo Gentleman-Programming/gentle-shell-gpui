@@ -3,8 +3,8 @@
 //! Keep the viewport-constrained flex hierarchy and the scrolling body together
 //! so future changes to the header or navigation do not hide lower settings.
 
+use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -56,7 +56,7 @@ impl Render for SettingsView {
                                 .child(language::text(cx, "settings.subtitle")),
                         )
                         .child(
-                            Button::new("settings-refresh")
+                            ActionButton::new("settings-refresh")
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::RefreshCw))
@@ -64,7 +64,7 @@ impl Render for SettingsView {
                                 .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                         )
                         .child(
-                            Button::new("settings-close")
+                            ActionButton::new("settings-close")
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::X))
@@ -104,6 +104,19 @@ impl Render for SettingsView {
                                         .px_4()
                                         .py_3()
                                         .gap_1()
+                                        // A section's category above its title:
+                                        // "Appearance / Themes".
+                                        .children(page.parent_label().map(|parent| {
+                                            div()
+                                                .debug_selector(|| "settings-breadcrumb".into())
+                                                .text_xs()
+                                                .text_color(ui::faint())
+                                                .child(format!(
+                                                    "{} / {}",
+                                                    language::text(cx, parent),
+                                                    language::text(cx, page.label())
+                                                ))
+                                        }))
                                         .child(
                                             div()
                                                 .text_base()

@@ -1,9 +1,9 @@
 //! The session's side of the docked Agents panel (`features::agents_dock`):
 //! its helpers as a narrow list, and one helper's activity with a way back.
 
+use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -99,7 +99,7 @@ impl SessionView {
                     .min_w_0()
                     .gap_2()
                     .child(
-                        Button::new("agents-dock-back")
+                        ActionButton::new("agents-dock-back")
                             .debug_selector(|| "agents-dock-back".into())
                             .ghost()
                             .xsmall()

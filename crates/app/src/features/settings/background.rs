@@ -7,8 +7,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -19,7 +19,7 @@ use pi_rpc::desktop_rpc::{
 };
 use serde_json::Value;
 
-use super::layout::{or_dash, row, section};
+use super::layout::{Tone, note, or_dash, row, section, setting, switch};
 use super::snapshot::Snapshot;
 use super::{SettingsEvent, SettingsView};
 use crate::features::session::{ReadFailure, ReadOutcome, ReadRequest, ReadSupport, ReadTicket};
@@ -391,7 +391,7 @@ impl SettingsView {
                 h_flex()
                     .gap_2()
                     .child(
-                        Button::new("background-confirm")
+                        ActionButton::new("background-confirm")
                             .primary()
                             .small()
                             .icon(Icon::new(IconName::Check))
@@ -401,8 +401,8 @@ impl SettingsView {
                             ),
                     )
                     .child(
-                        Button::new("background-cancel")
-                            .ghost()
+                        ActionButton::new("background-cancel")
+                            .secondary()
                             .small()
                             .label(language::text(cx, "settings.agents.background.cancel"))
                             .on_click(
@@ -429,8 +429,9 @@ impl SettingsView {
             language::text(cx, "settings.agents.persona.choice_gentleman"),
             language::text(cx, "settings.agents.persona.choice_neutral"),
         ];
-        v_flex()
-            .gap_1p5()
+        h_flex()
+            .gap_2()
+            .when(pending, |d| d.child(Spinner::new().xsmall()))
             .when(writable && !pending, |d| {
                 d.child(ui::segmented(
                     "persona-mode",
@@ -448,11 +449,10 @@ impl SettingsView {
                     }),
                 ))
             })
-            .when(pending, |d| d.child(Spinner::new().xsmall()))
             .when(!writable && self.session.is_some(), |d| {
                 d.child(
-                    Button::new("persona-legacy-picker")
-                        .ghost()
+                    ActionButton::new("persona-legacy-picker")
+                        .secondary()
                         .small()
                         .label(language::text(
                             cx,
@@ -463,99 +463,80 @@ impl SettingsView {
                         ),
                 )
             })
-            .children(
-                self.shell_config
-                    .persona_note
-                    .as_ref()
-                    .map(|note| div().text_xs().text_color(ui::muted()).child(note.clone())),
-            )
+            .when(!writable && self.session.is_none(), |d| {
+                d.child(
+                    div()
+                        .font_family(ui::mono())
+                        .text_size(ui::code_rems(12.))
+                        .text_color(ui::fg())
+                        .child(or_dash(&s.persona, "gentleman")),
+                )
+            })
     }
 
     /// Gentle Shell's agent behavior: permissions, persona and background
     /// subagents (with their existing shell-command switch).
     pub(super) fn gentle_ai_section(&self, s: &Snapshot, cx: &mut Context<Self>) -> Div {
-        let toggle = vec![
-            language::text(cx, "settings.toggle.off"),
-            language::text(cx, "settings.toggle.on"),
-        ];
         section(IconName::ShieldCheck, "Gentle AI")
-            .child(row(
-                language::text(cx, "settings.agents.gentle_ai.permissions"),
-                or_dash(&s.permission_mode, "normal"),
-            ))
-            .child(row(
+            .child(setting(
                 language::text(cx, "settings.agents.gentle_ai.persona"),
-                or_dash(&s.persona, "gentleman"),
+                None,
+                self.persona_controls(s, cx),
             ))
-            .child(self.persona_controls(s, cx))
+            .when_some(self.shell_config.persona_note.clone(), |d, text| {
+                d.child(note(Tone::Info, text))
+            })
+            .child(setting(
+                language::text(cx, "settings.agents.background.send_helpers"),
+                Some(language::text(cx, "settings.agents.background.hint").into()),
+                h_flex()
+                    .gap_2()
+                    .when(self.background.pending, |d| {
+                        d.child(Spinner::new().xsmall())
+                    })
+                    .child(switch(
+                        "background-subagents",
+                        s.background_subagents.on,
+                        cx.listener(|this, on: &bool, _, cx| this.set_background(*on, cx)),
+                    )),
+            ))
             .child(row(
                 language::text(cx, "settings.agents.background.title"),
                 describe(&s.background_subagents, cx),
             ))
-            .child(
-                v_flex()
-                    .pt_2()
-                    .pb_1()
-                    .gap_1p5()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(ui::muted())
-                                    .child(language::text(
-                                        cx,
-                                        "settings.agents.background.send_helpers",
-                                    )),
-                            )
-                            .child(ui::segmented(
-                                "background-subagents",
-                                &toggle,
-                                Some(usize::from(s.background_subagents.on)),
-                                cx.listener(|this, index: &usize, _, cx| {
-                                    this.set_background(*index == 1, cx)
-                                }),
-                            ))
-                            .when(self.background.pending, |d| {
-                                d.child(Spinner::new().xsmall())
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(ui::faint())
-                            .child(language::text(cx, "settings.agents.background.hint")),
-                    )
-                    // The switch writes the global file; a project file wins over it.
-                    .when(
-                        s.background_subagents.source == PolicySource::ProjectFile,
-                        |d| {
-                            d.child(div().text_xs().text_color(ui::warning()).child(format!(
-                                "{} {}",
-                                s.background_subagents.project_file.display(),
-                                language::text(cx, "settings.agents.background.project_decides")
-                            )))
-                        },
-                    )
-                    .when_some(
-                        self.background
-                            .confirmation
-                            .as_ref()
-                            .map(|(policy, confirmation)| {
-                                self.background_confirm_card(*policy, confirmation, cx)
-                            }),
-                        |d, card| d.child(card),
-                    )
-                    .when_some(self.background.note.clone(), |d, (text, failed)| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(if failed { ui::danger() } else { ui::success() })
-                                .child(text),
-                        )
-                    }),
+            .child(row(
+                language::text(cx, "settings.agents.gentle_ai.permissions"),
+                or_dash(&s.permission_mode, "normal"),
+            ))
+            // The switch writes the global file; a project file wins over it.
+            .when(
+                s.background_subagents.source == PolicySource::ProjectFile,
+                |d| {
+                    d.child(note(
+                        Tone::Warning,
+                        format!(
+                            "{} {}",
+                            s.background_subagents.project_file.display(),
+                            language::text(cx, "settings.agents.background.project_decides")
+                        ),
+                    ))
+                },
             )
+            .when_some(
+                self.background
+                    .confirmation
+                    .as_ref()
+                    .map(|(policy, confirmation)| {
+                        self.background_confirm_card(*policy, confirmation, cx)
+                    }),
+                |d, card| d.child(div().pt_2().child(card)),
+            )
+            .when_some(self.background.note.clone(), |d, (text, failed)| {
+                d.child(div().pt_2().child(note(
+                    if failed { Tone::Danger } else { Tone::Success },
+                    text,
+                )))
+            })
     }
 }
 

@@ -88,7 +88,9 @@ SCENES['neon-rain'] = {
   cell: (x, y, cols, rows, t) => {
     const { near, far } = cityOf(cols, rows), ground = rows - STREET;
     if (y >= ground) return street(x, y - ground, t);
-    const [h, x0, x1, b] = near[x] ?? [0], top = ground - h;
+    // (indexed, not destructured: destructuring walks an iterator, and this
+    // runs for every cell)
+    const n = near[x], h = n ? n[0] : 0, x0 = n?.[1], x1 = n?.[2], b = n?.[3], top = ground - h;
     if (y >= top) {
       if (y === top) return CITY.roof;
       if (x > x0 && x < x1 && (x - x0) % 2 === 1 && (ground - y) % 2 === 0 && y > top + 1) {
@@ -100,7 +102,7 @@ SCENES['neon-rain'] = {
     }
     if (y === top - 1 && x === Math.floor((x0 + x1) / 2) && hash(b, 31) < .35)
       return { ch: '*', fg: '#ff4d5e', a: Math.sin(t * 2.5 + b) > .3 ? .95 : .2 };
-    const [fh, fx0, fx1] = far[x] ?? [0];
+    const f = far[x], fh = f ? f[0] : 0, fx0 = f?.[1], fx1 = f?.[2];
     if (y >= ground - fh)
       return fx1 - fx0 > 2 && (x - fx0) % 2 === 1 && (ground - y) % 3 === 0 && hash(x, y, 25) < .3 ? CITY.farWin : CITY.far;
     return rain(x, y, t);

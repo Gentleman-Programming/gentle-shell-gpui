@@ -2,9 +2,9 @@
 //! knows, grouped by provider, in an island like the composer's picker, with
 //! ↑/↓/Enter/Esc.
 
+use crate::shared::button::ActionButton;
 use gentle_core::profiles::normalize_model_id;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::Button;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
@@ -181,7 +181,7 @@ impl ProfilesView {
     pub(super) fn render_model_menu(
         &self,
         key: &str,
-        trigger: Button,
+        trigger: ActionButton,
         inherit: String,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {

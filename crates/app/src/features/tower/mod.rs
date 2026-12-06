@@ -12,14 +12,14 @@
 //! as before. The refusal is remembered until the app quits, so an older
 //! Shell costs that one extra start once.
 
+use crate::shared::button::ActionButton;
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gentle_core::tower::{ready_url, refused_json_flag};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -318,6 +318,7 @@ impl Render for TowerView {
             State::Building(line) => v_flex()
                 .gap_3()
                 .items_center()
+                .w_full()
                 .max_w(rems(36.))
                 .child(ui::spinner(gpui_kit::component::Size::Medium, ui::muted()))
                 .child(
@@ -339,6 +340,7 @@ impl Render for TowerView {
                 v_flex()
                     .gap_3()
                     .items_center()
+                    .w_full()
                     .max_w(rems(36.))
                     .child(div().text_sm().text_color(ui::fg()).child(if missing_web {
                         language::text(cx, "tower.failed.missing_web")
@@ -363,7 +365,7 @@ impl Render for TowerView {
                             .gap_2()
                             .when(missing_web, |d| {
                                 d.child(
-                                    Button::new("tower-enable")
+                                    ActionButton::new("tower-enable")
                                         .small()
                                         .primary()
                                         .label(language::text(cx, "tower.enable"))
@@ -371,7 +373,7 @@ impl Render for TowerView {
                                 )
                             })
                             .child(
-                                Button::new("tower-retry")
+                                ActionButton::new("tower-retry")
                                     .small()
                                     .outline()
                                     .label(language::text(cx, "tower.retry"))

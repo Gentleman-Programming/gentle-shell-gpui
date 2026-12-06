@@ -6,6 +6,7 @@
 //! active window and not paused, and a command never runs before the user
 //! allows it on the card ([`Gate`]).
 
+use crate::shared::button::ActionButton;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
@@ -19,7 +20,6 @@ use gentle_core::genui::live::{
 };
 use gentle_core::tools::TodoTask;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -624,7 +624,7 @@ impl PanelView {
                 .when(consented, |d| {
                     d.child(
                         div().debug_selector(|| "genui-live-pause".into()).child(
-                            Button::new("genui-live-pause")
+                            ActionButton::new("genui-live-pause")
                                 .ghost()
                                 .xsmall()
                                 .text_color(ui::muted())
@@ -760,11 +760,14 @@ fn consent_button(
     primary: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let button = Button::new(id).xsmall().label(label).on_click(on_click);
+    let button = ActionButton::new(id)
+        .xsmall()
+        .label(label)
+        .on_click(on_click);
     div().debug_selector(move || id.into()).child(if primary {
         button.primary()
     } else {
-        button.ghost()
+        button.secondary()
     })
 }
 

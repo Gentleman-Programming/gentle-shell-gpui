@@ -1,9 +1,9 @@
 //! The usage screen: header with the tab toggle, scrolling body, refresh
 //! footer, and the pieces both tabs share.
 
+use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -14,19 +14,6 @@ use crate::shared::{language, ui};
 
 mod stats;
 pub(crate) mod subscription;
-
-/// Segmented toggle frame; children are small ghost buttons, the selected one
-/// `.selected(true)`.
-fn segmented() -> Div {
-    h_flex()
-        .flex_shrink_0()
-        .p(px(2.))
-        .gap(px(2.))
-        .rounded_lg()
-        .bg(ui::well())
-        .border_1()
-        .border_color(ui::border())
-}
 
 /// A colored note line with an optional leading icon.
 fn status_line(color: Hsla, icon: Option<IconName>, text: impl Into<SharedString>) -> Div {
@@ -99,15 +86,10 @@ impl Render for UsageView {
                 },
             ),
         };
-        let tab_button = |id: &'static str, label: String, icon: IconName, tab: Tab| {
-            Button::new(id)
-                .xsmall()
-                .ghost()
-                .selected(self.tab == tab)
-                .icon(Icon::new(icon))
-                .label(label)
-                .on_click(cx.listener(move |this, _, _, cx| this.set_tab(tab, cx)))
-        };
+        let tabs = [
+            (IconName::Zap, language::text(cx, "usage.tab.subscription")),
+            (IconName::ChartPie, language::text(cx, "usage.tab.stats")),
+        ];
         let (backdrop, panel) = ui::workspace_screen(Some(760.));
         backdrop.occlude().child(ui::pop_in(
             "usage-screen",
@@ -135,22 +117,19 @@ impl Render for UsageView {
                                 .child(subtitle),
                         )
                         .child(
-                            segmented()
-                                .child(tab_button(
-                                    "usage-tab-usage",
-                                    language::text(cx, "usage.tab.subscription"),
-                                    IconName::Zap,
-                                    Tab::Usage,
-                                ))
-                                .child(tab_button(
-                                    "usage-tab-stats",
-                                    language::text(cx, "usage.tab.stats"),
-                                    IconName::ChartPie,
-                                    Tab::Stats,
-                                )),
+                            ui::segmented_icons(
+                                "usage-tab",
+                                &tabs,
+                                Some(if self.tab == Tab::Usage { 0 } else { 1 }),
+                                cx.listener(|this, index: &usize, _, cx| {
+                                    let tab = if *index == 0 { Tab::Usage } else { Tab::Stats };
+                                    this.set_tab(tab, cx)
+                                }),
+                            )
+                            .flex_shrink_0(),
                         )
                         .child(
-                            Button::new("usage-close")
+                            ActionButton::new("usage-close")
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::X))
@@ -183,7 +162,7 @@ impl Render for UsageView {
                                 .child(status),
                         )
                         .child(
-                            Button::new("usage-refresh")
+                            ActionButton::new("usage-refresh")
                                 .primary()
                                 .small()
                                 .icon(Icon::new(IconName::RefreshCw))

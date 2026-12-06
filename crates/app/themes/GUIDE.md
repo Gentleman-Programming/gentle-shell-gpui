@@ -100,9 +100,10 @@ Built-in scenes: BUILTIN_SCENES.
 
 A scene is JavaScript, run sandboxed: no files, network, timers, DOM or
 modules, only computing and drawing. A frame may take at most 250 ms and
-memory is capped. The app keeps a scene's script under 8% of one core: a
-frame that takes 3 ms or less runs at 24 fps; a heavier one is shown less
-often (down to 8 fps) and looks choppier, so keep frames cheap. The file
+memory is capped. A frame that takes 3 ms or less runs at the full rate of
+the person's Scene motion (24 fps at Smooth, 12 at Calm; Fluid's 60 needs
+8 ms or less); a heavier one is shown less often (down to 8 fps) and looks
+choppier, so keep frames cheap. The file
 registers itself:
 
 ```js
@@ -476,9 +477,17 @@ lanterns small, dim and slow and near ones large, bright and faster.
 - A few hundred to about 2000 shapes per frame; no per-pixel loops.
 - In ASCII scenes, `cell` runs for every cell: skip shapes by their box
   first and compute per-frame values once, not per cell (`koi-pond` does
-  both).
+  both). What only the window size decides (a column's ground, a cell's
+  star seed, a fixed hash) goes in a table rebuilt when `cols` or `rows`
+  change; what each frame decides (a bubble's or ripple's cells) in one
+  built when `t` changes (`snow-cabin`, `honu-lagoon`, `star-voyage`).
+- QuickJS has no JIT, so in code that runs per cell or per shape: index
+  arrays (`p[0]`) instead of destructuring (`const [x, y] = p`, several
+  times slower), reuse constant result objects instead of building them,
+  and keep closures and spreads out of the loop.
 - Read the frame cost and frame rate in `previews/<stem>.txt`. Under 3 ms
-  runs at the full 24 fps; above that, cut counts, glows or path points.
+  runs at the full 24 fps (under 8 ms, at Fluid's 60); above that, cut
+  counts, glows or path points.
 
 ## Sharing
 

@@ -4,6 +4,7 @@
 //! a bar runs the steps (Run, Run next, Stop: sent at once) and rows show
 //! each step's status and a Skip action.
 
+use crate::shared::button::ActionButton;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -12,9 +13,8 @@ use gentle_core::genui::checklist::{Change, Checklist, Item, Run, Status};
 use gentle_core::genui::edits::{Editable as _, Edits};
 use gentle_core::genui::kanban::drop_index;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -743,7 +743,7 @@ impl PanelView {
             ),
         };
         let button = |id: &'static str, icon: IconName, label: String| {
-            Button::new(id)
+            ActionButton::new(id)
                 .xsmall()
                 .icon(Icon::new(icon))
                 .label(label)
@@ -757,7 +757,7 @@ impl PanelView {
                         IconName::Square,
                         language::text(cx, "genui.checklist.stop"),
                     )
-                    .ghost()
+                    .secondary()
                     .on_click(cx.listener(|this, _, _, cx| this.stop_plan(cx))),
                 ),
             )
@@ -771,7 +771,7 @@ impl PanelView {
                             IconName::SkipForward,
                             language::text(cx, "genui.checklist.run_next"),
                         )
-                        .ghost()
+                        .secondary()
                         .disabled(sending || next.is_none())
                         .on_click(cx.listener(|this, _, _, cx| this.run_plan(Run::Step, cx))),
                     ),

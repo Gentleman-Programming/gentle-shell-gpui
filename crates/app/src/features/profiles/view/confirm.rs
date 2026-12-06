@@ -1,8 +1,8 @@
 //! The confirmation card: unsaved edits, Delete, Make default, and Gentle
 //! Shell's own dialog for an `apply_profile`.
 
+use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 
@@ -28,7 +28,7 @@ impl ProfilesView {
                     ),
                     vec![language::text(cx, "profiles.confirm.unsaved_why")],
                     vec![
-                        Button::new("unsaved-discard")
+                        ActionButton::new("unsaved-discard")
                             .small()
                             .danger()
                             .icon(Icon::new(IconName::Trash))
@@ -40,7 +40,7 @@ impl ProfilesView {
                                 this.proceed(discard_leave.clone(), window, cx);
                             }))
                             .into_any_element(),
-                        Button::new("unsaved-save")
+                        ActionButton::new("unsaved-save")
                             .small()
                             .primary()
                             .icon(Icon::new(IconName::Check))
@@ -72,7 +72,7 @@ impl ProfilesView {
                         language::text(cx, "profiles.confirm.delete_why_suffix")
                     )],
                     vec![
-                        Button::new("delete-ok")
+                        ActionButton::new("delete-ok")
                             .small()
                             .danger()
                             .icon(Icon::new(IconName::Trash))
@@ -90,7 +90,7 @@ impl ProfilesView {
                     plan.title.clone(),
                     plan.lines.clone(),
                     vec![
-                        Button::new("default-ok")
+                        ActionButton::new("default-ok")
                             .small()
                             .primary()
                             .icon(Icon::new(if plan.pinned {
@@ -122,7 +122,7 @@ impl ProfilesView {
                         language::text(cx, "profiles.confirm.replace_why_suffix")
                     )],
                     vec![
-                        Button::new("import-replace")
+                        ActionButton::new("import-replace")
                             .small()
                             .danger()
                             .icon(Icon::new(IconName::Download))
@@ -146,7 +146,7 @@ impl ProfilesView {
                     title.clone(),
                     message.lines().map(str::to_string).collect(),
                     vec![
-                        Button::new("apply-ok")
+                        ActionButton::new("apply-ok")
                             .small()
                             .primary()
                             .icon(Icon::new(IconName::Star))
@@ -212,9 +212,8 @@ impl ProfilesView {
                             .flex_wrap()
                             .justify_end()
                             .child(
-                                Button::new("confirm-cancel")
+                                ActionButton::new("confirm-cancel")
                                     .small()
-                                    .ghost()
                                     .label(language::text(cx, "profiles.confirm.cancel"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.confirm = None;

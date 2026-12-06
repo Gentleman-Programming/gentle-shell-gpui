@@ -4,9 +4,9 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use pi_rpc::desktop_rpc::{DesktopMethod, UpdateStatus};
@@ -567,9 +567,9 @@ impl SettingsView {
                 .when(show_button, |d| {
                     d.child(
                         h_flex().pt_2().child(
-                            Button::new("update-pi")
+                            ActionButton::new("update-pi")
                                 .xsmall()
-                                .ghost()
+                                .secondary()
                                 .icon(Icon::new(IconName::ArrowUp))
                                 .label(label)
                                 .tooltip("gentle-shell update")
@@ -709,7 +709,7 @@ fn update_card(
     what_it_does: String,
     you_have: String,
     offer: &crate::features::updates::UpdateOffer,
-    update_button: Button,
+    update_button: ActionButton,
     busy: bool,
     on_skip: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     error: Option<String>,
@@ -723,16 +723,16 @@ fn update_card(
                 .gap_2()
                 .child(update_button)
                 .child(
-                    Button::new((id, 1usize))
-                        .ghost()
+                    ActionButton::new((id, 1usize))
+                        .secondary()
                         .small()
                         .icon(Icon::new(IconName::ExternalLink))
                         .label(release_notes.to_string())
                         .on_click(move |_, _, cx| cx.open_url(&notes)),
                 )
                 .child(
-                    Button::new((id, 2usize))
-                        .ghost()
+                    ActionButton::new((id, 2usize))
+                        .secondary()
                         .small()
                         .label(skip.to_string())
                         .disabled(busy)
@@ -745,9 +745,9 @@ fn update_card(
 /// "Update now", or `busy` with a spinner while the update runs. A loading
 /// button is already inert, so it stays enabled: disabled would dim the
 /// spinner.
-fn update_now_button(id: &'static str, busy: Option<String>, label: String) -> Button {
+fn update_now_button(id: &'static str, busy: Option<String>, label: String) -> ActionButton {
     let loading = busy.is_some();
-    Button::new((id, 0usize))
+    ActionButton::new((id, 0usize))
         .primary()
         .small()
         // `loading` draws its spinner in the icon slot.

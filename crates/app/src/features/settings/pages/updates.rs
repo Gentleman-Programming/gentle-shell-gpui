@@ -1,8 +1,10 @@
-//! Application, Gentle Shell, Pi and Engram update controls.
+//! Updates' Gentle Shell and Engram page: Gentle Shell, Pi and Engram's
+//! update controls. What's new and the app's own update are sections of
+//! their own.
 
+use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -12,25 +14,13 @@ use crate::features::updates::status::{
 use crate::shared::language;
 
 use super::super::{
-    SettingsView, app,
-    layout::{pending_row, row, section},
+    SettingsView,
+    layout::{actions, pending_row, row, section},
     snapshot::Snapshot,
     upgrade,
 };
 
-pub(super) fn render(
-    view: &SettingsView,
-    snapshot: &Snapshot,
-    cx: &mut Context<SettingsView>,
-) -> Div {
-    v_flex()
-        .gap_3()
-        .child(view.changelog_section(cx))
-        .child(app::app_section(cx))
-        .child(backend_updates_section(view, snapshot, cx))
-}
-
-fn backend_updates_section(
+pub(super) fn backend_updates_section(
     view: &SettingsView,
     snapshot: &Snapshot,
     cx: &mut Context<SettingsView>,
@@ -77,10 +67,10 @@ fn backend_updates_section(
     )
     .when_some(view.shell_reports_updates(), |card, checking| {
         card.child(
-            h_flex().pt_2().child(
-                Button::new("shell-update-check")
+            actions().mt_2().child(
+                ActionButton::new("shell-update-check")
                     .small()
-                    .ghost()
+                    .secondary()
                     .icon(Icon::new(IconName::RefreshCw))
                     .label(check)
                     .loading(checking)

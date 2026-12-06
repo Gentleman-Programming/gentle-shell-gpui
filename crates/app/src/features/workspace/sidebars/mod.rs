@@ -5,6 +5,7 @@
 use super::badge::Mark;
 use super::tab_panel::TabMenu;
 use super::*;
+use crate::shared::button::ActionButton;
 use crate::shared::language;
 
 mod accordion;
@@ -12,8 +13,8 @@ mod compact;
 mod keys;
 mod parts;
 
-pub(super) use keys::TabList;
 pub use keys::bind_keys;
+pub(super) use keys::{TabList, TabListKind};
 
 /// One tab as the sidebar draws it.
 #[derive(Clone)]
@@ -158,6 +159,7 @@ pub(super) fn pane_kind_name(kind: PaneKind, cx: &App) -> String {
         PaneKind::History => "workspace.pane_kind.git",
         PaneKind::Canvas => "workspace.pane_kind.canvas",
         PaneKind::Tower => "workspace.pane_kind.tower",
+        PaneKind::Browser => "workspace.pane_kind.browser",
     };
     language::text(cx, key)
 }
@@ -182,6 +184,9 @@ pub(super) fn saved_title(pane: &SavedPane, cx: &App) -> SharedString {
 impl Workspace {
     /// The left sidebar's content.
     pub(super) fn render_tab_sidebar(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+        // Compact here is the effective one (also when the window is too
+        // narrow), which the scroll anchor needs to pick the right list.
+        self.tab_list.rail_shown.set(compact);
         if compact {
             self.render_compact_sidebar(self.sidebar_compact, cx)
         } else {
@@ -206,12 +211,13 @@ impl Workspace {
 
     /// The tabs of workspace `index`: built ones with their panes' titles and
     /// state, unbuilt ones from what was saved (idle, no live pane).
+    /// They come in the order they are drawn ([`tab_order`]).
     pub(super) fn sidebar_tabs(&self, index: usize, cx: &App) -> Vec<TabEntry> {
         let Some(space) = self.spaces.get(index) else {
             return Vec::new();
         };
         let current = index == self.current;
-        space
+        let mut entries: Vec<Option<TabEntry>> = space
             .tabs
             .iter()
             .enumerate()
@@ -237,7 +243,7 @@ impl Workspace {
                             todo: None,
                         }
                     }
-                    TabState::Built { tree, focused } => {
+                    TabState::Built { tree, focused, .. } => {
                         let leaves = tree.leaves();
                         TabEntry {
                             space: index,
@@ -261,6 +267,11 @@ impl Workspace {
                     }
                 }
             })
+            .map(Some)
+            .collect();
+        self.tab_display_order(index, cx)
+            .into_iter()
+            .filter_map(|i| entries.get_mut(i)?.take())
             .collect()
     }
 
@@ -411,8 +422,8 @@ impl Workspace {
         id: &'static str,
         icon: IconName,
         cx: &mut Context<Self>,
-    ) -> Button {
-        Button::new(id)
+    ) -> ActionButton {
+        ActionButton::new(id)
             .ghost()
             .xsmall()
             .icon(Icon::new(icon))

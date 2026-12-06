@@ -2,16 +2,16 @@
 //! against the resolved home. Update badges come from the active agent
 //! tab's Desktop RPC when available.
 
+use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::claude::forget_claude_auth;
-use super::layout::{row, section};
+use super::layout::{Tone, note, row, section, setting};
 use super::snapshot::Snapshot;
 use super::{SettingsEvent, SettingsView};
 use crate::features::updates::status::Words;
@@ -122,55 +122,38 @@ impl SettingsView {
             language::text(cx, "settings.extensions.section"),
         )
         .when(available > 0, |d| {
-            d.child(
-                h_flex()
-                    .gap_2()
-                    .px_2()
-                    .pb_1()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(ui::accent())
-                            .child(if available == 1 {
-                                language::text(cx, "settings.extensions.one_update")
-                            } else {
-                                format!(
-                                    "{available} {}",
-                                    language::text(cx, "settings.extensions.updates")
-                                )
-                            }),
+            d.child(setting(
+                if available == 1 {
+                    language::text(cx, "settings.extensions.one_update")
+                } else {
+                    format!(
+                        "{available} {}",
+                        language::text(cx, "settings.extensions.updates")
                     )
-                    .when(offer_update, |d| {
-                        d.child(
-                            Button::new("update-packages")
-                                .xsmall()
-                                .ghost()
-                                .icon(Icon::new(IconName::ArrowUp))
-                                .label(language::text(cx, "settings.extensions.update_packages"))
-                                .tooltip("gentle-shell update --extensions")
-                                .disabled(self.package.running.is_some() || updating_shell)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.run_package("update", "--extensions".into(), cx)
-                                })),
-                        )
-                    }),
-            )
+                },
+                None,
+                h_flex().when(offer_update, |d| {
+                    d.child(
+                        ActionButton::new("update-packages")
+                            .small()
+                            .secondary()
+                            .icon(Icon::new(IconName::ArrowUp))
+                            .label(language::text(cx, "settings.extensions.update_packages"))
+                            .tooltip("gentle-shell update --extensions")
+                            .disabled(self.package.running.is_some() || updating_shell)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.run_package("update", "--extensions".into(), cx)
+                            })),
+                    )
+                }),
+            ))
         })
         .children(
             updates
                 .and_then(|status| {
                     crate::features::updates::status::packages_note(status, available, &words)
                 })
-                .map(|note| {
-                    div()
-                        .px_2()
-                        .pb_1()
-                        .text_xs()
-                        .text_color(ui::muted())
-                        .child(note)
-                }),
+                .map(|text| div().pb_2().child(note(Tone::Info, text))),
         )
         .children(s.packages.iter().enumerate().map(|(i, p)| {
             let source = p.source.clone();
@@ -215,9 +198,9 @@ impl SettingsView {
                         }),
                 )
                 .child(
-                    Button::new(("remove-package", i))
+                    ActionButton::new(("remove-package", i))
                         .xsmall()
-                        .ghost()
+                        .secondary()
                         .icon(Icon::new(IconName::Trash))
                         .tooltip("gentle-shell remove")
                         .disabled(updating_shell)
@@ -244,7 +227,7 @@ impl SettingsView {
                         .child(Input::new(&self.package.input).appearance(false).small()),
                 )
                 .child(
-                    Button::new("install-package")
+                    ActionButton::new("install-package")
                         .primary()
                         .icon(Icon::new(IconName::ArrowDown))
                         .label(language::text(cx, "settings.extensions.install"))

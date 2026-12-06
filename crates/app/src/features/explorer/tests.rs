@@ -404,6 +404,11 @@ fn crumb_text_width(text: &str, cx: &mut VisualTestContext) -> Pixels {
     })
 }
 
+/// `explorer-crumb-{i}` for every depth a test path reaches, kept for the
+/// whole run because `debug_bounds` looks selectors up by `&'static str`.
+static CRUMB_SELECTORS: std::sync::LazyLock<Vec<String>> =
+    std::sync::LazyLock::new(|| (0..64).map(|i| format!("explorer-crumb-{i}")).collect());
+
 #[gpui_kit::test]
 fn a_deep_path_shows_the_whole_current_folder_dropping_the_first_crumbs(cx: &mut TestAppContext) {
     let root = temp("deep");
@@ -435,6 +440,17 @@ fn a_deep_path_shows_the_whole_current_folder_dropping_the_first_crumbs(cx: &mut
         assert!(
             !inside(bounds("explorer-crumb-0", cx), crumbs),
             "first crumb still shown at {at}"
+        );
+        // ...without leaving room empty: the first crumb still showing sits
+        // at the left edge, cut or after its chevron, not further in.
+        let first_shown = CRUMB_SELECTORS[..last]
+            .iter()
+            .map(|selector| bounds(selector, cx))
+            .find(|b| b.right() > crumbs.left())
+            .expect("a crumb before the current one shows");
+        assert!(
+            first_shown.left() <= crumbs.left() + px(1.5 * rem),
+            "empty room before the crumbs at {at}"
         );
     }
 }

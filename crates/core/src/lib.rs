@@ -9,6 +9,8 @@ pub mod attachments;
 pub mod backend;
 pub mod browser;
 pub mod canvas;
+pub mod chat_width;
+pub mod command_key;
 pub mod commands;
 pub mod contrast;
 pub mod credits;

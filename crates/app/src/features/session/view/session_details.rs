@@ -1,10 +1,10 @@
 //! Compact dashboard inside the composer's existing context popover.
 //! Keep the live context estimate separate from cumulative RPC totals.
 
+use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -240,7 +240,7 @@ fn metadata_row(label: &str, value: &str, copy: &str) -> Div {
                 ),
         )
         .child(
-            Button::new(SharedString::from(format!("session-copy-{label}")))
+            ActionButton::new(SharedString::from(format!("session-copy-{label}")))
                 .ghost()
                 .xsmall()
                 .icon(Icon::new(IconName::Copy))

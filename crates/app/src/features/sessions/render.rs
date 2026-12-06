@@ -2,12 +2,12 @@
 //! capped, filtered list of session rows, from the files or Gentle Shell,
 //! each with its rename field or its rename and delete buttons.
 
+use crate::shared::button::ActionButton;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gentle_core::sessions::{listed_title, project_name, relative_time};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, Input};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
@@ -290,7 +290,7 @@ impl SessionsView {
                         d.group_hover("session-row", |s| s.visible())
                     })
                     .child(
-                        Button::new(("session-rename", ix))
+                        ActionButton::new(("session-rename", ix))
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(IconName::Pencil))
@@ -306,7 +306,7 @@ impl SessionsView {
                             })),
                     )
                     .child(
-                        Button::new(("session-delete", ix))
+                        ActionButton::new(("session-delete", ix))
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(IconName::Trash))
@@ -359,9 +359,8 @@ impl SessionsView {
                 .pt_1()
                 .debug_selector(|| "sessions-more".into())
                 .child(
-                    Button::new("sessions-more")
+                    ActionButton::new("sessions-more")
                         .small()
-                        .ghost()
                         .icon(Icon::new(IconName::ChevronDown))
                         .label(language::text(cx, "sessions.more.button"))
                         .loading(self.loading)
@@ -456,37 +455,21 @@ impl Render for SessionsView {
                     .child(Icon::new(IconName::Search).small().text_color(ui::faint()))
                     .child(Input::new(&self.filter).appearance(false).small()),
             )
+            .child(ui::segmented_icons(
+                "sessions-scope",
+                &scope_labels.map(|(_, icon, label)| (icon, label)),
+                Some(if self.scope == Scope::Project { 0 } else { 1 }),
+                cx.listener(|this, index: &usize, _, cx| {
+                    let scope = if *index == 0 {
+                        Scope::Project
+                    } else {
+                        Scope::All
+                    };
+                    this.set_scope(scope, cx)
+                }),
+            ))
             .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .p(px(2.))
-                    .gap(px(2.))
-                    .rounded_lg()
-                    .bg(ui::well())
-                    .border_1()
-                    .border_color(ui::border())
-                    .children(scope_labels.map(|(scope, icon, label)| {
-                        let active = self.scope == scope;
-                        h_flex()
-                            .id(SharedString::from(format!("sessions-scope-{label}")))
-                            .gap_1p5()
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .text_xs()
-                            .whitespace_nowrap()
-                            .when(active, |d| d.bg(ui::raised()).text_color(ui::fg()))
-                            .when(!active, |d| {
-                                d.text_color(ui::muted()).hover(|d| d.text_color(ui::fg()))
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| this.set_scope(scope, cx)))
-                            .child(Icon::new(icon).xsmall())
-                            .child(label)
-                    })),
-            )
-            .child(
-                Button::new("sessions-refresh")
+                ActionButton::new("sessions-refresh")
                     .small()
                     .ghost()
                     .icon(Icon::new(IconName::RefreshCw))
@@ -541,7 +524,7 @@ impl Render for SessionsView {
                             d.child(ui::chip(format!("{count}{plus}"), ui::muted()).flex_shrink_0())
                         })
                         .child(
-                            Button::new("sessions-close")
+                            ActionButton::new("sessions-close")
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::X))
@@ -598,7 +581,7 @@ impl Render for SessionsView {
                         ))
                         .child(div().flex_1())
                         .child(
-                            Button::new("sessions-new")
+                            ActionButton::new("sessions-new")
                                 .small()
                                 .primary()
                                 .icon(Icon::new(IconName::Plus))

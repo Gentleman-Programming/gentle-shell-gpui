@@ -35,7 +35,7 @@ fn shim_body(exe: &Path) -> String {
     // would expand a `%` in the path.
     let exe = exe.to_string_lossy().replace('%', "%%");
     format!(
-        "@echo off\r\nrem {MARKER}\r\nif \"%~1\"==\"workspace\" goto workspace\r\nstart \"\" \"{exe}\" --cwd %*\r\nexit /b %errorlevel%\r\n:workspace\r\n\"{exe}\" %*\r\nexit /b %errorlevel%\r\n"
+        "@echo off\r\nrem {MARKER}\r\nif \"%~1\"==\"workspace\" goto workspace\r\nif \"%~1\"==\"t\" goto tab\r\nif \"%~1\"==\"a\" goto tab\r\nstart \"\" \"{exe}\" --cwd %*\r\nexit /b %errorlevel%\r\n:workspace\r\n\"{exe}\" %*\r\nexit /b %errorlevel%\r\n:tab\r\n\"{exe}\" --tab %*\r\nexit /b %errorlevel%\r\n"
     )
 }
 
@@ -43,7 +43,7 @@ fn shim_body(exe: &Path) -> String {
 fn shim_body(exe: &Path) -> String {
     let exe = exe.to_string_lossy().replace('\'', "'\\''");
     format!(
-        "#!/bin/sh\n# {MARKER}\nif [ \"$1\" = workspace ]; then\n  exec '{exe}' \"$@\"\nfi\n'{exe}' --cwd \"$@\" >/dev/null 2>&1 &\n"
+        "#!/bin/sh\n# {MARKER}\ncase \"$1\" in\n  workspace) exec '{exe}' \"$@\" ;;\n  t|a) exec '{exe}' --tab \"$@\" ;;\nesac\n'{exe}' --cwd \"$@\" >/dev/null 2>&1 &\n"
     )
 }
 
@@ -51,8 +51,38 @@ fn is_ours(path: &Path) -> bool {
     std::fs::read_to_string(path).is_ok_and(|body| body.contains(MARKER))
 }
 
-fn write_shim(path: &Path, exe: &Path) -> std::io::Result<()> {
+/// The local shell may append to PATH in its profile, after our fallback.
+/// Only that fallback yields to a foreign gsd; never change the user's shim.
+pub(super) fn write_terminal_shim(path: &Path, exe: &Path) -> std::io::Result<()> {
     let body = shim_body(exe);
+    #[cfg(unix)]
+    let body = body.replacen(
+        "#!/bin/sh\n",
+        &format!(
+            r#"#!/bin/sh
+remaining=$PATH:
+while [ -n "$remaining" ]; do
+    dir=${{remaining%%:*}}
+    remaining=${{remaining#*:}}
+    case $dir in /*) ;; *) dir=./$dir ;; esac
+    candidate=$dir/gsd
+    [ -f "$candidate" ] && [ -x "$candidate" ] || continue
+    [ "$candidate" -ef "$0" ] && continue
+    command -p grep -Fqx '# {MARKER}' 2>/dev/null < "$candidate" && break
+    exec "$candidate" "$@"
+done
+"#
+        ),
+        1,
+    );
+    write_shim_body(path, body)
+}
+
+fn write_shim(path: &Path, exe: &Path) -> std::io::Result<()> {
+    write_shim_body(path, shim_body(exe))
+}
+
+fn write_shim_body(path: &Path, body: String) -> std::io::Result<()> {
     if std::fs::read_to_string(path).ok().as_deref() == Some(body.as_str()) {
         return Ok(());
     }
@@ -196,6 +226,106 @@ mod tests {
     fn unix_shim_quotes_the_path_and_runs_in_the_background() {
         let body = shim_body(std::path::Path::new("/Apps/It's/gs"));
         assert!(body.contains(r#"'/Apps/It'\''s/gs' --cwd "$@" >/dev/null 2>&1 &"#));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gsd_dispatches_shell_words_and_preserves_folder_launches() {
+        use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+        let scratch = crate::TestDir::new();
+        let exe = scratch.0.join("Desktop's executable");
+        fs::write(
+            &exe,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > args\necho out\necho err >&2\nexit 17\n",
+        )
+        .unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        // Wait for detached folder launches to finish recording their argv, but
+        // check the status of the shim itself, not the status of `wait`.
+        let script = format!("{}\nstatus=$?; wait; exit \"$status\"", shim_body(&exe));
+        for (args, expected, synchronous) in [
+            (vec![], "--cwd\n", false),
+            (vec!["my folder"], "--cwd\nmy folder\n", false),
+            (vec!["./t"], "--cwd\n./t\n", false),
+            (vec!["./a"], "--cwd\n./a\n", false),
+            (
+                vec!["workspace", "list", "--json"],
+                "workspace\nlist\n--json\n",
+                true,
+            ),
+            (vec!["t"], "--tab\nt\n", true),
+            (vec!["a"], "--tab\na\n", true),
+            (vec!["t", "foo"], "--tab\nt\nfoo\n", true),
+        ] {
+            let out = Command::new("/bin/sh")
+                .args(["-c", &script, "gsd"])
+                .args(&args)
+                .current_dir(&scratch.0)
+                .output()
+                .unwrap();
+            assert_eq!(
+                fs::read_to_string(scratch.0.join("args")).unwrap(),
+                expected,
+                "{args:?}"
+            );
+            assert_eq!(out.status.code(), Some(if synchronous { 17 } else { 0 }));
+            assert_eq!(
+                out.stdout,
+                if synchronous { "out\n" } else { "" }.as_bytes()
+            );
+            assert_eq!(
+                out.stderr,
+                if synchronous { "err\n" } else { "" }.as_bytes()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_gsd_yields_to_the_first_foreign_executable() {
+        use super::write_terminal_shim;
+        use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+        let scratch = crate::TestDir::new();
+        let fallback = scratch.0.join("terminal bin/gsd");
+        let desktop = scratch.0.join("Desktop");
+        let executable = |path: &std::path::Path, body: &str| {
+            fs::write(path, body).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        executable(&desktop, "#!/bin/sh\nprintf 'Desktop:<%s>\\n' \"$@\"\n");
+        write_terminal_shim(&fallback, &desktop).unwrap();
+        // A trailing empty PATH entry denotes the current directory.
+        let run = || {
+            Command::new(&fallback)
+                .env("PATH", format!("{}:", fallback.parent().unwrap().display()))
+                .current_dir(&scratch.0)
+                .args(["t", "two words", ""])
+                .output()
+                .unwrap()
+        };
+        let assert_desktop = || {
+            let out = run();
+            assert_eq!(out.status.code(), Some(0));
+            assert_eq!(
+                out.stdout,
+                b"Desktop:<--tab>\nDesktop:<t>\nDesktop:<two words>\nDesktop:<>\n"
+            );
+            assert!(out.stderr.is_empty());
+        };
+        assert_desktop();
+        let other = scratch.0.join("gsd");
+        write_shim(&other, &scratch.0.join("missing Desktop")).unwrap();
+        assert_desktop();
+        executable(
+            &other,
+            "#!/bin/sh\nprintf '<%s>\\n' \"$@\"\nprintf 'foreign\\n' >&2\nexit 23\n",
+        );
+        let out = run();
+        assert_eq!(out.status.code(), Some(23));
+        assert_eq!(out.stdout, b"<t>\n<two words>\n<>\n");
+        assert_eq!(out.stderr, b"foreign\n");
     }
 
     #[test]

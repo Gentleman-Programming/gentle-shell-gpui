@@ -8,13 +8,12 @@ use std::time::{Duration, Instant};
 
 use gentle_core::profiles::{AccountsProblem, ClaudeAccounts};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::h_flex;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use pi_rpc::file_cache::Stamp;
 use serde_json::Value;
 
-use super::layout::{pending_row, row, section};
+use super::layout::{pending_row, row, section, setting};
 use super::snapshot::{Snapshot, read_json};
 use super::{SettingsEvent, SettingsView};
 use crate::shared::{language, ui};
@@ -197,31 +196,24 @@ impl SettingsView {
                     describe_accounts(accounts, cx),
                 ))
             })
-            .child(row(
+            // The control shows Pro or Max; a value it can't select, or
+            // none saved, is said under the name.
+            .child(setting(
                 language::text(cx, "settings.models.claude.plan"),
-                s.bridge_plan
-                    .clone()
-                    .unwrap_or_else(|| language::text(cx, "settings.models.claude.plan_default")),
-            ))
-            .child(
-                h_flex()
-                    .pt_2()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(ui::muted())
-                            .child(language::text(cx, "settings.models.claude.plan")),
-                    )
-                    .child(ui::segmented(
-                        "bridge-plan",
-                        &plans,
-                        plan,
-                        cx.listener(|this, index: &usize, _, cx| {
-                            this.set_plan(if *index == 1 { "max" } else { "pro" }, cx)
-                        }),
-                    )),
-            ),
+                match s.bridge_plan.as_deref() {
+                    None => Some(language::text(cx, "settings.models.claude.plan_default").into()),
+                    Some(other) if plan.is_none() => Some(other.to_string().into()),
+                    Some(_) => None,
+                },
+                ui::segmented(
+                    "bridge-plan",
+                    &plans,
+                    plan,
+                    cx.listener(|this, index: &usize, _, cx| {
+                        this.set_plan(if *index == 1 { "max" } else { "pro" }, cx)
+                    }),
+                ),
+            )),
         )
     }
 }

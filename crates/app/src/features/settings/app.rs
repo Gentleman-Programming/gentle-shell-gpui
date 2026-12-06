@@ -1,14 +1,14 @@
 //! The App section: this app's own version and its updates from GitHub
 //! releases.
 
+use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::layout::{row, section};
+use super::layout::{Tone, actions, note, row, section};
 use crate::{
     features::app_update,
     shared::{language, ui},
@@ -34,19 +34,11 @@ pub(super) fn version(cx: &App) -> String {
 /// This app's own version and its updates from GitHub releases.
 pub(super) fn app_section(cx: &App) -> Div {
     let status = app_update::status(cx).clone();
-    let line = |icon: Option<IconName>, color: Hsla, text: String| {
-        h_flex()
-            .pt_2()
-            .gap_2()
-            .text_xs()
-            .text_color(color)
-            .children(icon.map(|icon| Icon::new(icon).xsmall().flex_shrink_0()))
-            .child(div().flex_1().min_w_0().child(text))
-    };
+    let line = |tone: Tone, text: String| div().pt_2().child(note(tone, text));
     let releases_label = language::text(cx, "settings.updates.github_releases");
     let releases_button = |id: &'static str, url: String| {
-        Button::new(id)
-            .ghost()
+        ActionButton::new(id)
+            .secondary()
             .small()
             .icon(Icon::new(IconName::ExternalLink))
             .label(releases_label.clone())
@@ -54,8 +46,7 @@ pub(super) fn app_section(cx: &App) -> Div {
     };
     let state: AnyElement = match &status {
         app_update::Status::Idle if app_update::is_dev(app_update::CURRENT) => line(
-            None,
-            ui::faint(),
+            Tone::Info,
             language::text(cx, "settings.updates.app.dev_checks_off"),
         )
         .into_any_element(),
@@ -69,14 +60,12 @@ pub(super) fn app_section(cx: &App) -> Div {
             .child(language::text(cx, "settings.updates.app.checking"))
             .into_any_element(),
         app_update::Status::UpToDate => line(
-            Some(IconName::CircleCheck),
-            ui::success(),
+            Tone::Success,
             language::text(cx, "settings.updates.app.up_to_date"),
         )
         .into_any_element(),
         app_update::Status::Skipped(version) => line(
-            None,
-            ui::muted(),
+            Tone::Info,
             format!(
                 "{prefix} {version}. {suffix}",
                 prefix = language::text(cx, "settings.updates.app.skipping_prefix"),
@@ -134,19 +123,31 @@ pub(super) fn app_section(cx: &App) -> Div {
                         .child(language::text(cx, "settings.updates.card.download_note")),
                 )
                 .when_some(problem.clone(), |d, problem| {
-                    d.child(
-                        div()
-                            .text_xs()
-                            .text_color(ui::danger())
-                            .child(problem.message),
-                    )
+                    d.child(note(Tone::Danger, problem.message))
                 })
                 .child(
-                    h_flex()
-                        .gap_2()
-                        .flex_wrap()
+                    actions()
+                        .mt_1()
                         .child(
-                            Button::new("app-update-install")
+                            ActionButton::new("app-update-notes")
+                                .secondary()
+                                .small()
+                                .icon(Icon::new(IconName::ExternalLink))
+                                .label(language::text(cx, "settings.updates.release_notes"))
+                                .on_click(move |_, _, cx| cx.open_url(&notes)),
+                        )
+                        .when_some(problem.clone().and_then(|p| p.link), |d, url| {
+                            d.child(releases_button("app-update-releases", url))
+                        })
+                        .child(
+                            ActionButton::new("app-update-skip")
+                                .secondary()
+                                .small()
+                                .label(language::text(cx, "settings.updates.card.skip"))
+                                .on_click(|_, _, cx| app_update::skip(cx)),
+                        )
+                        .child(
+                            ActionButton::new("app-update-install")
                                 .primary()
                                 .small()
                                 .icon(Icon::new(IconName::ArrowDown))
@@ -156,24 +157,6 @@ pub(super) fn app_section(cx: &App) -> Div {
                                     language::text(cx, "settings.updates.card.install")
                                 })
                                 .on_click(|_, _, cx| app_update::install(cx)),
-                        )
-                        .child(
-                            Button::new("app-update-notes")
-                                .ghost()
-                                .small()
-                                .icon(Icon::new(IconName::ExternalLink))
-                                .label(language::text(cx, "settings.updates.release_notes"))
-                                .on_click(move |_, _, cx| cx.open_url(&notes)),
-                        )
-                        .when_some(problem.and_then(|p| p.link), |d, url| {
-                            d.child(releases_button("app-update-releases", url))
-                        })
-                        .child(
-                            Button::new("app-update-skip")
-                                .ghost()
-                                .small()
-                                .label(language::text(cx, "settings.updates.card.skip"))
-                                .on_click(|_, _, cx| app_update::skip(cx)),
                         ),
                 )
                 .into_any_element()
@@ -277,8 +260,8 @@ pub(super) fn app_section(cx: &App) -> Div {
                     .child(language::text(cx, "settings.updates.app.restart_note")),
             )
             .child(
-                h_flex().child(
-                    Button::new("app-update-restart")
+                actions().mt_1().child(
+                    ActionButton::new("app-update-restart")
                         .primary()
                         .small()
                         .icon(Icon::new(IconName::RotateCw))
@@ -291,17 +274,9 @@ pub(super) fn app_section(cx: &App) -> Div {
             problem,
             release: None,
         } => v_flex()
-            .child(line(
-                Some(IconName::CircleAlert),
-                ui::danger(),
-                problem.message.clone(),
-            ))
+            .child(line(Tone::Danger, problem.message.clone()))
             .when_some(problem.link.clone(), |d, url| {
-                d.child(
-                    h_flex()
-                        .pt_1()
-                        .child(releases_button("app-update-releases", url)),
-                )
+                d.child(actions().child(releases_button("app-update-releases", url)))
             })
             .into_any_element(),
     };
@@ -315,9 +290,9 @@ pub(super) fn app_section(cx: &App) -> Div {
     ))
     .child(state)
     .child(
-        h_flex().pt_2().child(
-            Button::new("app-update-check")
-                .ghost()
+        actions().mt_2().child(
+            ActionButton::new("app-update-check")
+                .secondary()
                 .small()
                 .icon(Icon::new(IconName::RefreshCw))
                 .label(language::text(cx, "settings.updates.check"))

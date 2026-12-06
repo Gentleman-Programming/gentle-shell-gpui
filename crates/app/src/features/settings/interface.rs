@@ -1,13 +1,13 @@
 //! Presentation settings for Configuration → Appearance. The previews are
 //! native, theme-aware elements derived from each saved preset, not images.
 
+use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::layout::{control, section};
+use super::layout::{control, section_described, setting, switch};
 use super::{SettingsEvent, SettingsView};
 use crate::features::workspaces::{
     LayoutPreset, LayoutProfile, LayoutProfiles, LayoutTool, TabLayout, ToolPlacement,
@@ -402,33 +402,17 @@ fn visibility_row(
     set: impl Fn(&mut LayoutProfile, bool) + 'static,
     cx: &mut Context<SettingsView>,
 ) -> Div {
-    let label = label.into();
-    let hint = hint.into();
-    let toggle = vec![
-        language::text(cx, "settings.toggle.hide"),
-        language::text(cx, "settings.toggle.show"),
-    ];
-    h_flex()
-        .gap_2()
-        .py_2()
-        .border_b_1()
-        .border_color(ui::border().opacity(0.5))
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap_0p5()
-                .child(div().text_sm().text_color(ui::fg()).child(label))
-                .child(div().text_xs().text_color(ui::muted()).child(hint)),
-        )
-        .child(ui::segmented(
+    setting(
+        label,
+        Some(hint.into()),
+        switch(
             id,
-            &toggle,
-            Some(usize::from(visible)),
-            cx.listener(move |this, index: &usize, _, cx| {
-                this.edit_presentation(|p| set(p.current_mut(), *index == 1), cx);
+            visible,
+            cx.listener(move |this, on: &bool, _, cx| {
+                this.edit_presentation(|p| set(p.current_mut(), *on), cx);
             }),
-        ))
+        ),
+    )
 }
 
 impl SettingsView {
@@ -450,7 +434,9 @@ impl SettingsView {
         cx.notify();
     }
 
-    pub(super) fn interface_section(&self, cx: &mut Context<Self>) -> Div {
+    /// Workspace: the layout presets and the window's layout (tabs, the
+    /// navigator, the right panel, the title bar's utilities and controls).
+    pub(super) fn layout_section(&self, cx: &mut Context<Self>) -> Div {
         let profile = self.layout_profiles.current();
         let active = self.layout_profiles.active;
         let tab_index = usize::from(profile.vertical_tabs());
@@ -463,17 +449,12 @@ impl SettingsView {
             language::text(cx, "settings.appearance.layout.choice_icon_rail"),
         ];
 
-        let mut settings = section(
+        section_described(
             IconName::PanelLeft,
             language::text(cx, "settings.appearance.layout.section"),
+            language::text(cx, "settings.appearance.layout.description"),
         )
         .gap_2()
-        .child(
-            div()
-                .text_xs()
-                .text_color(ui::muted())
-                .child(language::text(cx, "settings.appearance.layout.description")),
-        )
         .child(
             div()
                 .grid()
@@ -505,8 +486,8 @@ impl SettingsView {
                         )),
                 )
                 .child(
-                    Button::new("layout-reset-preset")
-                        .ghost()
+                    ActionButton::new("layout-reset-preset")
+                        .secondary()
                         .xsmall()
                         .icon(Icon::new(IconName::RefreshCw))
                         .label(language::text(
@@ -522,54 +503,34 @@ impl SettingsView {
             cx,
             "settings.appearance.layout.window_section",
         ))))
-        .child(
-            h_flex()
-                .gap_2()
-                .py_2()
-                .border_b_1()
-                .border_color(ui::border().opacity(0.5))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .text_sm()
-                                .child(language::text(cx, "settings.appearance.layout.tabs")),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(ui::muted())
-                                .child(language::text(cx, "settings.appearance.layout.tabs_hint")),
-                        ),
-                )
-                .child(ui::segmented(
-                    "layout-tabs",
-                    &tabs,
-                    Some(tab_index),
-                    cx.listener(|this, index: &usize, _, cx| {
-                        this.edit_presentation(
-                            |p| {
-                                let p = p.current_mut();
-                                let layout = if *index == 0 {
-                                    TabLayout::Horizontal
-                                } else {
-                                    TabLayout::Vertical
-                                };
-                                if p.tab_layout != layout {
-                                    p.tab_layout = layout;
-                                    p.workspace_visible = layout == TabLayout::Vertical;
-                                }
-                                p.tabs_visible = true;
-                                p.tabs_sidebar_hidden = false;
-                            },
-                            cx,
-                        );
-                    }),
-                )),
-        )
+        .child(setting(
+            language::text(cx, "settings.appearance.layout.tabs"),
+            Some(language::text(cx, "settings.appearance.layout.tabs_hint").into()),
+            ui::segmented(
+                "layout-tabs",
+                &tabs,
+                Some(tab_index),
+                cx.listener(|this, index: &usize, _, cx| {
+                    this.edit_presentation(
+                        |p| {
+                            let p = p.current_mut();
+                            let layout = if *index == 0 {
+                                TabLayout::Horizontal
+                            } else {
+                                TabLayout::Vertical
+                            };
+                            if p.tab_layout != layout {
+                                p.tab_layout = layout;
+                                p.workspace_visible = layout == TabLayout::Vertical;
+                            }
+                            p.tabs_visible = true;
+                            p.tabs_sidebar_hidden = false;
+                        },
+                        cx,
+                    );
+                }),
+            ),
+        ))
         .when(profile.vertical_tabs(), |d| {
             d.child(control(
                 language::text(cx, "settings.appearance.layout.navigator_style"),
@@ -611,19 +572,19 @@ impl SettingsView {
             |p, visible| p.original_controls = visible,
             cx,
         ))
-        .child(div().pt_2().child(ui::section_label(language::text(
-            cx,
-            "settings.appearance.layout.tool_placement",
-        ))))
-        .child(
-            div()
-                .text_xs()
-                .text_color(ui::muted())
-                .child(language::text(
-                    cx,
-                    "settings.appearance.layout.tool_placement_hint",
-                )),
-        );
+    }
+
+    /// Tool placement: where each of the workspace's tools sits (title bar,
+    /// left or right rail, or only in Commands), and their order.
+    pub(super) fn tool_placement_section(&self, cx: &mut Context<Self>) -> Div {
+        let profile = self.layout_profiles.current();
+        let active = self.layout_profiles.active;
+        let mut settings = section_described(
+            IconName::Command,
+            language::text(cx, "settings.appearance.layout.tool_placement"),
+            language::text(cx, "settings.appearance.layout.tool_placement_hint"),
+        )
+        .gap_2();
 
         // The four destinations are also drop targets. This makes it possible
         // to move a tool into an entirely empty rail without leaving settings.
@@ -731,7 +692,7 @@ impl SettingsView {
                             .rounded_lg()
                             .bg(ui::well())
                             .children(ToolPlacement::ALL.into_iter().map(|placement| {
-                                Button::new((
+                                ActionButton::new((
                                     "layout-placement",
                                     (tool as usize) * 4 + placement as usize,
                                 ))

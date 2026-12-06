@@ -54,8 +54,9 @@ pub(super) fn host(window: &Window) -> Result<Host, String> {
         Ok(RawWindowHandle::Xlib(handle)) => Ok(Host(handle.window)),
         _ => Err(format!(
             "The in-app browser needs X11, and this window is on Wayland \
-             ({} is set, or the session has no XWayland); the canvas opens \
-             in your browser.",
+             ({0} is set, it runs under WSLg, or the session has no \
+             XWayland; {0}=0 keeps it on XWayland); the canvas opens in your \
+             browser.",
             gentle_core::display_server::NATIVE_WAYLAND_ENV
         )),
     }

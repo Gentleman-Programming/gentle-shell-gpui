@@ -19,13 +19,25 @@ const lantern = (cols, rows, t, i, [fx, depth, v]) => {
     x: drift(cols, fx, t, v, art[0].length), y: top + Math.sin(t * .8 + i * 2) * .5 };
 };
 
+// The roofline's row for each column: it only changes with the window's size.
+let roofs = { cols: 0, rows: 0, at: [] };
+const roofsOf = (cols, rows) => {
+  if (roofs.cols !== cols || roofs.rows !== rows) {
+    const bank = Math.round(rows * BANK), at = [];
+    for (let x = 0; x < cols; x++) at.push(bank - 1 - Math.floor(2.6 * (.5 + .5 * Math.sin(x * .21)) + hash(Math.floor(x / 3), 7) * 2.2));
+    roofs = { cols, rows, at };
+  }
+  return roofs.at;
+};
+const ROOF = { bg: '#04070e', fg: '#131c30', a: .97 };
+
 SCENES['lantern-night'] = {
   cell: (x, y, cols, rows, t) => {
-    const bank = Math.round(rows * BANK), roof = bank - 1 - Math.floor(2.6 * (.5 + .5 * Math.sin(x * .21)) + hash(Math.floor(x / 3), 7) * 2.2);
+    const bank = Math.round(rows * BANK), roof = roofsOf(cols, rows)[x];
     if (y < roof) return twinkle(x, y, t, '#fff1cf', .012);
     if (y < bank) {
       if (y < bank - 1 && hash(x, y, 41) < .07) return { bg: '#f2b65a', fg: '#6a3a0c', a: .55 + .3 * Math.sin(t * .7 + x) ** 2 };
-      return { bg: '#04070e', fg: '#131c30', a: .97 };
+      return ROOF;
     }
     if (y < bank + 4 && hash(x, bank - 2, 41) < .07 && hash(x, y + Math.floor(t * 2), 43) < .55) return { ch: '|', fg: '#f2b65a', a: .35 * (1 - (y - bank) / 4) };
     if (hash(Math.floor(x / 4 + t * .25 * (1 + (y % 3) * .3)), y, 45) < .07) return { ch: (x + y) % 2 ? '~' : '-', fg: '#8fb0d6', a: .16 };

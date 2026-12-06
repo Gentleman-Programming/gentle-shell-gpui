@@ -22,6 +22,7 @@ SCENES.aurora = {
     // at the top and out toward the bottom.
     const step = Math.max(3, W / 360);
     CURTAINS.forEach(([share, speed, phase, color], k) => {
+      const clear = color + '00';
       for (let x = -step; x < W + step; x += step) {
         const u = x / W;
         const wave = Math.sin(u * 5 + t * speed * 6 + phase) * .5 + Math.sin(u * 9 - t * speed * 4 + phase * 2) * .2;
@@ -29,8 +30,8 @@ SCENES.aurora = {
         const len = H * share * (.75 + .25 * Math.sin(u * 3 + t * .3 + phase));
         const bright = .5 + .5 * Math.sin(u * 3.5 + t * speed * 7 + phase);
         const a = .1 + .14 * bright, head = len * .18;
-        g.gradient(x, top - head, step * 2, head, 180, color + '00', color, a);
-        g.gradient(x, top, step * 2, len, 180, color, color + '00', a);
+        g.gradient(x, top - head, step * 2, head, 180, clear, color, a);
+        g.gradient(x, top, step * 2, len, 180, color, clear, a);
       }
     });
     // A warm glow drifting along the horizon.

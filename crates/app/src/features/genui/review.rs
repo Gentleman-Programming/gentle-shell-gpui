@@ -5,13 +5,13 @@
 //! once the agent wrote it. Keys: j/k move between hunks, a/r accept or
 //! reject (again: undecided), c comments, Shift-A/R decide the whole file.
 
+use crate::shared::button::ActionButton;
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use gentle_core::genui::edits::Edits;
 use gentle_core::genui::review::{Change, Decision, Review, Side, Status};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::diff::{
     Diff, DiffAnnotation, DiffDecoration, DiffFile, DiffHoverHighlight, DiffLinePosition,
     DiffLineRange, DiffSide, DiffState,
@@ -668,8 +668,8 @@ fn file_tools(
         let selector = id.clone();
         let path = path.to_string();
         div().debug_selector(move || selector).child(
-            Button::new(SharedString::from(id))
-                .ghost()
+            ActionButton::new(SharedString::from(id))
+                .secondary()
                 .xsmall()
                 .label(label)
                 .on_click(on_panel(
@@ -738,8 +738,8 @@ fn hunk_bar(bar: &HunkBar, view: &WeakEntity<PanelView>, text: &BarText) -> AnyE
         |name: &str, icon: IconName, label: &str, on: bool, tone: Hsla, click: PanelAction| {
             let selector = format!("genui-hunk-{name}-{id}");
             div().debug_selector(move || selector).child(
-                Button::new(SharedString::from(format!("genui-hunk-{name}-{id}")))
-                    .ghost()
+                ActionButton::new(SharedString::from(format!("genui-hunk-{name}-{id}")))
+                    .secondary()
                     .xsmall()
                     .selected(on)
                     .when(on, |b| b.text_color(tone))
@@ -751,7 +751,7 @@ fn hunk_bar(bar: &HunkBar, view: &WeakEntity<PanelView>, text: &BarText) -> AnyE
     let (accept_id, reject_id, comment_id) = (id.clone(), id.clone(), id.clone());
     let actions = h_flex()
         .flex_shrink_0()
-        .gap_0p5()
+        .gap_1()
         .child(action(
             "accept",
             IconName::Check,

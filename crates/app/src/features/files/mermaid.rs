@@ -5,6 +5,7 @@
 //! it is drawn (off the UI thread), and stays source with the error under it
 //! when it can't be.
 
+use crate::shared::button::ActionButton;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write as _;
@@ -14,7 +15,6 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use gentle_core::markdown::mermaid_blocks;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable as _, h_flex};
 use gpui_kit::{
@@ -121,8 +121,8 @@ pub fn banner(blocks: usize, id: impl Into<ElementId>, cx: &App) -> Option<Div> 
             })
             .child(div().flex_1().min_w_0().child(line))
             .children(action.map(|label| {
-                Button::new(id)
-                    .ghost()
+                ActionButton::new(id)
+                    .primary()
                     .xsmall()
                     .label(label)
                     .on_click(|_, _, cx| install(cx))

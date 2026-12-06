@@ -12,7 +12,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::SettingsView;
-use super::layout::{control, section};
+use super::layout::{Tone, note, section, setting, stacked};
 use crate::features::backend;
 use crate::shared::{language, ui};
 
@@ -227,11 +227,11 @@ impl SettingsView {
         let detail: AnyElement = match self.runs_on.kind {
             Kind::Local => div().into_any_element(),
             Kind::Wsl => self.render_distros(cx).into_any_element(),
-            Kind::Command => control(
+            Kind::Command => stacked(
                 language::text(cx, "settings.general.runs_on.command"),
-                false,
+                None,
                 ui::field()
-                    .flex_1()
+                    .w_full()
                     .min_w_0()
                     .h(rems(30. / 16.))
                     .child(
@@ -247,30 +247,26 @@ impl SettingsView {
             IconName::Server,
             language::text(cx, "settings.general.runs_on.section"),
         )
-        .child(control(
+        .child(setting(
             language::text(cx, "settings.general.runs_on.control"),
-            false,
+            Some(
+                match self.runs_on.kind {
+                    Kind::Command => language::text(cx, "settings.general.runs_on.command_hint"),
+                    _ => language::text(cx, "settings.general.runs_on.hint"),
+                }
+                .into(),
+            ),
             ui::segmented("runs-on", &labels, selected, pick),
         ))
         .child(detail)
         .child(self.render_runs_on_status(cx))
-        .child(
-            div()
-                .pt_2()
-                .text_xs()
-                .text_color(ui::faint())
-                .child(match self.runs_on.kind {
-                    Kind::Command => language::text(cx, "settings.general.runs_on.command_hint"),
-                    _ => language::text(cx, "settings.general.runs_on.hint"),
-                }),
-        )
     }
 
     fn render_distros(&self, cx: &mut Context<Self>) -> Div {
         let Some(distros) = &self.runs_on.distros else {
-            return control(
+            return setting(
                 language::text(cx, "settings.general.runs_on.distro"),
-                false,
+                None,
                 h_flex()
                     .gap_2()
                     .text_xs()
@@ -280,9 +276,9 @@ impl SettingsView {
             );
         };
         if distros.is_empty() {
-            return control(
+            return setting(
                 language::text(cx, "settings.general.runs_on.distro"),
-                false,
+                None,
                 div()
                     .text_xs()
                     .text_color(ui::muted())
@@ -338,24 +334,16 @@ impl SettingsView {
                         .child(note),
                 )
         });
-        control(
+        stacked(
             language::text(cx, "settings.general.runs_on.distro"),
-            false,
-            v_flex().flex_1().min_w_0().gap_px().children(rows),
+            None,
+            v_flex().w_full().min_w_0().gap_px().children(rows),
         )
     }
 
     /// Whether the saved backend has `gentle-shell`, under the controls.
     fn render_runs_on_status(&self, cx: &App) -> Div {
-        let line = |icon: IconName, color: Hsla, text: String| {
-            h_flex()
-                .pt_2()
-                .gap_2()
-                .text_xs()
-                .text_color(color)
-                .child(Icon::new(icon).xsmall())
-                .child(text)
-        };
+        let line = |tone: Tone, text: String| div().pt_2().child(note(tone, text));
         let label = self.runs_on.choice.label();
         match (
             &self.runs_on.choice,
@@ -364,7 +352,7 @@ impl SettingsView {
         ) {
             (Backend::Local, _, _) => div(),
             (_, true, _) => h_flex()
-                .pt_2()
+                .pt_3()
                 .gap_2()
                 .text_xs()
                 .text_color(ui::muted())
@@ -374,16 +362,14 @@ impl SettingsView {
                     language::text(cx, "settings.general.runs_on.checking")
                 )),
             (_, false, Some(true)) => line(
-                IconName::CircleCheck,
-                ui::success(),
+                Tone::Success,
                 format!(
                     "{} {label}.",
                     language::text(cx, "settings.general.runs_on.runs_there")
                 ),
             ),
             (_, false, Some(false)) => line(
-                IconName::CircleAlert,
-                ui::warning(),
+                Tone::Warning,
                 format!(
                     "{} {label}. {}",
                     language::text(cx, "settings.general.runs_on.missing_prefix"),

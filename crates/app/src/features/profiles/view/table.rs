@@ -1,14 +1,14 @@
 //! The selected profile: its scope card, the notes the screen must show and
 //! the route table.
 
+use crate::shared::button::ActionButton;
 use gentle_core::profiles::{
     ORCHESTRATOR, OrchestratorMode, PinRead, format_selection, is_review_role, pin_notes,
     unmatched_notes,
 };
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
-use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -92,7 +92,7 @@ impl ProfilesView {
                                 .child(Input::new(&self.custom_input).appearance(false).small()),
                         )
                         .child(
-                            Button::new("custom-apply")
+                            ActionButton::new("custom-apply")
                                 .small()
                                 .outline()
                                 .icon(Icon::new(IconName::Check))
@@ -102,9 +102,8 @@ impl ProfilesView {
                                 })),
                         )
                         .child(
-                            Button::new("custom-cancel")
+                            ActionButton::new("custom-cancel")
                                 .small()
-                                .ghost()
                                 .label(language::text(cx, "profiles.cancel"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.custom_target = None;
@@ -126,8 +125,8 @@ impl ProfilesView {
         tooltip: &'static str,
         on: bool,
         edited: bool,
-    ) -> Button {
-        Button::new(SharedString::from(id))
+    ) -> ActionButton {
+        ActionButton::new(SharedString::from(id))
             .xsmall()
             .when(on, |b| b.outline().selected(true))
             .when(!on, |b| b.ghost())
@@ -328,9 +327,8 @@ impl ProfilesView {
                     )))
                     .child(div().flex_1())
                     .child(
-                        Button::new("all-fast")
+                        ActionButton::new("all-fast")
                             .small()
-                            .ghost()
                             .icon(Icon::new(IconName::Zap))
                             .label(language::text(cx, "profiles.table.all_fast"))
                             .tooltip(language::text(cx, "profiles.table.all_fast_tip"))

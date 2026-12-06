@@ -1,10 +1,10 @@
 //! Render: the hero, the grouped checklist rows with their install log, the
 //! footer (or the embedded bar in Configuration) and the pixel rose.
 
+use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -245,14 +245,14 @@ impl OnboardingView {
         check: &Check,
         index: usize,
         cx: &mut Context<Self>,
-    ) -> Option<Button> {
+    ) -> Option<ActionButton> {
         let busy = self.busy();
         let mine = self.in_progress(check.id);
         let id = check.id;
         (!is_ok(check))
             .then(|| match &check.fix {
                 Fix::Auto => {
-                    let button = Button::new(("onboarding-install", index))
+                    let button = ActionButton::new(("onboarding-install", index))
                         .small()
                         .icon(Icon::new(match check.status {
                             Status::Failed(_) => IconName::RefreshCw,
@@ -272,15 +272,14 @@ impl OnboardingView {
                     Some(if check.need == Need::Required {
                         button.primary()
                     } else {
-                        button.ghost()
+                        button.secondary()
                     })
                 }
                 Fix::Terminal(command) => {
                     let command = command.clone();
                     Some(
-                        Button::new(("onboarding-terminal", index))
+                        ActionButton::new(("onboarding-terminal", index))
                             .small()
-                            .ghost()
                             .icon(Icon::new(IconName::SquareTerminal))
                             .label(language::text(cx, "onboarding.action.terminal"))
                             .tooltip(command.clone())
@@ -291,7 +290,7 @@ impl OnboardingView {
                     )
                 }
                 Fix::SignIn => Some(
-                    Button::new(("onboarding-sign-in", index))
+                    ActionButton::new(("onboarding-sign-in", index))
                         .small()
                         .primary()
                         .icon(Icon::new(IconName::KeyRound))
@@ -353,9 +352,8 @@ impl OnboardingView {
             .py_4()
             .gap_2()
             .child(
-                Button::new("onboarding-recheck")
+                ActionButton::new("onboarding-recheck")
                     .small()
-                    .ghost()
                     .icon(Icon::new(IconName::RefreshCw))
                     .label(language::text(cx, "onboarding.footer.check_again"))
                     .loading(self.checking)
@@ -365,9 +363,8 @@ impl OnboardingView {
             .child(div().flex_1())
             .when(!ready, |d| {
                 d.child(
-                    Button::new("onboarding-skip")
+                    ActionButton::new("onboarding-skip")
                         .small()
-                        .ghost()
                         .label(language::text(cx, "onboarding.footer.skip"))
                         .disabled(busy)
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(OnboardingEvent::Close))),
@@ -375,7 +372,7 @@ impl OnboardingView {
             })
             .when(!plan.is_empty() || busy, |d| {
                 d.child(
-                    Button::new("onboarding-install-all")
+                    ActionButton::new("onboarding-install-all")
                         .small()
                         .primary()
                         .icon(Icon::new(IconName::ArrowDown))
@@ -393,7 +390,7 @@ impl OnboardingView {
                 )
             })
             .child({
-                let button = Button::new("onboarding-continue")
+                let button = ActionButton::new("onboarding-continue")
                     .small()
                     .icon(Icon::new(IconName::ArrowRight))
                     .label(language::text(cx, "onboarding.footer.continue"))
@@ -402,7 +399,7 @@ impl OnboardingView {
                 if plan.is_empty() && !busy {
                     button.primary()
                 } else {
-                    button.ghost()
+                    button.secondary()
                 }
             })
     }
@@ -421,9 +418,8 @@ impl OnboardingView {
             })
             .child(div().flex_1())
             .child(
-                Button::new("setup-recheck")
+                ActionButton::new("setup-recheck")
                     .small()
-                    .ghost()
                     .icon(Icon::new(IconName::RefreshCw))
                     .label(language::text(cx, "onboarding.footer.check_again"))
                     .loading(self.checking)
@@ -432,7 +428,7 @@ impl OnboardingView {
             )
             .when(!plan.is_empty() || busy, |d| {
                 d.child(
-                    Button::new("setup-install-all")
+                    ActionButton::new("setup-install-all")
                         .small()
                         .primary()
                         .icon(Icon::new(IconName::ArrowDown))
@@ -498,7 +494,7 @@ impl Render for OnboardingView {
                     .child(self.render_footer(cx))
                     .child(
                         h_flex().absolute().top_3().right_3().gap_2().child(
-                            Button::new("onboarding-close")
+                            ActionButton::new("onboarding-close")
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::X))

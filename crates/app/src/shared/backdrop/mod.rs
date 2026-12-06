@@ -3,8 +3,9 @@
 //! sandboxed in [`scene`]. The panes are glass, so it shows through them at
 //! the window's transparency.
 //!
-//! The scene moves only while the window is focused, and holds still with
-//! reduced motion or a speed of 0. With the decorations hidden
+//! The scene moves only while the window is focused (or behind it too, when
+//! the person keeps motion running: [`animate_unfocused`]), and holds still
+//! with reduced motion or a speed of 0. With the decorations hidden
 //! ([`ThemeDecorations`]) nothing draws and no scene runs.
 
 mod effects;
@@ -14,7 +15,7 @@ mod scene;
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gentle_core::theme_decorations::{self, ThemeDecorations};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -24,7 +25,7 @@ use crate::platform::power::{self, Power};
 use crate::shared::themes::Themes;
 use crate::shared::ui;
 pub use model::{Backdrop, SHARE_EXTENSION};
-use scene::{STRIDE, Scene, Setup};
+use scene::{Pace, STRIDE, Scene, Setup};
 
 /// The scenes the app ships, adapted from claude-desktop-themes (MIT, see
 /// `themes/scenes/LICENSE`) plus the app's own.
@@ -134,9 +135,18 @@ pub fn scene_error(theme: &str) -> Option<String> {
 /// when the next frame replaces them).
 #[derive(Default)]
 struct Slot {
-    running: Option<(Arc<str>, String, Scene)>,
+    running: Option<Running>,
     patches: Option<(usize, Vec<Arc<RenderImage>>)>,
     blurred: Option<Blurred>,
+}
+
+/// A scene, the code and settings it was started from, and the task that
+/// redraws the window as its frames come.
+struct Running {
+    code: Arc<str>,
+    key: String,
+    scene: Scene,
+    _redraw: Task<()>,
 }
 
 /// The theme's picture blurred at the Blur slider's strength: made on a
@@ -154,6 +164,8 @@ struct Blurred {
 /// Theme, saved as `backdropMotion` in the app's settings file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Motion {
+    /// Up to 60 fps, in step with the display.
+    Fluid,
     /// Up to 24 fps.
     Smooth,
     /// Up to 12 fps: about half the work of Smooth, and the default.
@@ -165,11 +177,12 @@ pub enum Motion {
 
 impl Motion {
     const KEY: &str = "backdropMotion";
-    pub const ALL: [Motion; 3] = [Motion::Smooth, Motion::Calm, Motion::Still];
+    pub const ALL: [Motion; 4] = [Motion::Fluid, Motion::Smooth, Motion::Calm, Motion::Still];
 
     /// What the choice is called, as the catalog key of its label.
     pub fn label_key(self) -> &'static str {
         match self {
+            Motion::Fluid => "settings.appearance.theme.motion_fluid",
             Motion::Smooth => "settings.appearance.theme.motion_smooth",
             Motion::Calm => "settings.appearance.theme.motion_calm",
             Motion::Still => "settings.appearance.theme.motion_still",
@@ -180,6 +193,7 @@ impl Motion {
     /// catalog key of its summary.
     pub fn summary_key(self) -> &'static str {
         match self {
+            Motion::Fluid => "settings.appearance.theme.motion_summary_fluid",
             Motion::Smooth => "settings.appearance.theme.motion_summary_smooth",
             Motion::Calm => "settings.appearance.theme.motion_summary_calm",
             Motion::Still => "settings.appearance.theme.motion_summary_still",
@@ -190,6 +204,7 @@ impl Motion {
     /// interface had a language, so the value stays the same).
     fn id(self) -> &'static str {
         match self {
+            Motion::Fluid => "fluid",
             Motion::Smooth => "smooth",
             Motion::Calm => "calm",
             Motion::Still => "still",
@@ -201,16 +216,25 @@ impl Motion {
     /// draws [`Motion::label_key`].
     pub fn label(self) -> &'static str {
         match self {
+            Motion::Fluid => "Fluid",
             Motion::Smooth => "Smooth",
             Motion::Calm => "Calm",
             Motion::Still => "Still",
         }
     }
 
-    fn floor(self) -> Duration {
-        match self {
-            Motion::Calm => Duration::from_millis(83),
-            Motion::Smooth | Motion::Still => Duration::ZERO,
+    /// How often a moving scene may draw. Fluid lets the script take half a
+    /// core, so a frame of up to about 8 ms keeps 60 fps; the others keep it
+    /// under 8%, so a frame of up to about 3 ms keeps their own rate.
+    fn pace(self) -> Pace {
+        let (fps, share) = match self {
+            Motion::Fluid => (60., 0.5),
+            Motion::Smooth => (24., 0.08),
+            Motion::Calm | Motion::Still => (12., 0.08),
+        };
+        Pace {
+            period: Duration::from_secs_f64(1. / fps),
+            share,
         }
     }
 }
@@ -231,8 +255,25 @@ impl Global for PowerNow {}
 /// How often the power state is read again.
 const POWER_POLL: Duration = Duration::from_secs(20);
 
-/// Read the saved motion and decorations choices, and keep following the
-/// power state.
+/// Whether motion keeps running while the window is in the background, the
+/// person's choice in Configuration › Appearance, saved as
+/// `animateWhenUnfocused` (`true` or `false`) in the app's settings file.
+/// Missing means off: motion rests while the window is behind.
+const UNFOCUSED_KEY: &str = "animateWhenUnfocused";
+
+struct UnfocusedChoice(bool);
+
+impl Global for UnfocusedChoice {}
+
+/// The saved [`UNFOCUSED_KEY`]: off unless it is `true`.
+fn read_animate_unfocused(path: &std::path::Path) -> bool {
+    crate::shared::themes::read_key(path, UNFOCUSED_KEY)
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false)
+}
+
+/// Read the saved motion, decorations and background motion choices, and
+/// keep following the power state.
 pub fn init(cx: &mut App) {
     let store = crate::shared::themes::store_path();
     let saved = store
@@ -252,6 +293,9 @@ pub fn init(cx: &mut App) {
     cx.set_global(DecorationsChoice(ThemeDecorations::from_json(
         decorations.as_ref(),
     )));
+    cx.set_global(UnfocusedChoice(
+        store.as_deref().is_some_and(read_animate_unfocused),
+    ));
     cx.set_global(PowerNow(power::current()));
     cx.spawn(async move |cx| {
         loop {
@@ -279,8 +323,8 @@ pub fn motion(cx: &App) -> Motion {
 }
 
 /// How much scenes move now: the person's choice, eased by the power state.
-/// On battery Smooth slows to Calm; saving power (Low Power Mode, battery
-/// saver) holds every scene still.
+/// On battery Fluid and Smooth slow to Calm; saving power (Low Power Mode,
+/// battery saver) holds every scene still.
 pub fn motion_now(cx: &App) -> Motion {
     let power = cx
         .try_global::<PowerNow>()
@@ -291,7 +335,7 @@ pub fn motion_now(cx: &App) -> Motion {
 fn eased(motion: Motion, power: Power) -> Motion {
     match (motion, power) {
         (_, Power::Saving) => Motion::Still,
-        (Motion::Smooth, Power::Battery) => Motion::Calm,
+        (Motion::Fluid | Motion::Smooth, Power::Battery) => Motion::Calm,
         (motion, _) => motion,
     }
 }
@@ -320,6 +364,58 @@ pub fn set_motion(motion: Motion, cx: &mut App) {
             })
             .detach();
     }
+}
+
+/// Whether motion keeps running while the window is in the background, by
+/// the person's choice.
+pub fn animate_unfocused(cx: &App) -> bool {
+    cx.try_global::<UnfocusedChoice>().is_some_and(|c| c.0)
+}
+
+/// Choose and save whether motion keeps running while the window is in the
+/// background.
+pub fn set_animate_unfocused(on: bool, cx: &mut App) {
+    cx.set_global(UnfocusedChoice(on));
+    cx.refresh_windows();
+    if let Some(path) = crate::shared::themes::store_path() {
+        cx.background_executor()
+            .spawn(async move {
+                let _ = crate::shared::themes::write_key(&path, UNFOCUSED_KEY, on.into());
+            })
+            .detach();
+    }
+}
+
+/// Whether a window lets looping motion run: it is in front, or the person
+/// chose to keep motion going behind it.
+pub fn lets_move(window_active: bool, animate_unfocused: bool) -> bool {
+    window_active || animate_unfocused
+}
+
+/// [`lets_move`] for `window` now.
+pub fn window_lets_move(window: &Window, cx: &App) -> bool {
+    lets_move(window.is_window_active(), animate_unfocused(cx))
+}
+
+/// Whether a scene moves: motion isn't Still, the theme gives it a speed and
+/// the system doesn't ask for reduced motion; then a window in front moves
+/// until it rests for want of input ([`IDLE`]), and a window behind only
+/// when the person keeps motion running there ([`animate_unfocused`]),
+/// where no input ever comes.
+fn scene_moves(
+    motion: Motion,
+    speed: f32,
+    idle: bool,
+    window_active: bool,
+    animate_unfocused: bool,
+    reduce: bool,
+) -> bool {
+    let window_lets_it = if window_active {
+        !idle
+    } else {
+        animate_unfocused
+    };
+    motion != Motion::Still && speed > 0. && window_lets_it && !reduce
 }
 
 /// Whether themes draw their decorations, by the person's choice.
@@ -355,17 +451,127 @@ pub fn shown(cx: &App) -> Option<&Backdrop> {
         .flatten()
 }
 
+/// How long without the person touching the window before a moving scene
+/// rests: nobody is watching it, and every frame redraws the window.
+const IDLE: Duration = Duration::from_secs(120);
+
+/// The window's content drawn over the theme's backdrop. The backdrop's
+/// keyed state belongs to this small view, so a moving scene's frames
+/// redraw it and the window root only: the content (the workspace) is
+/// reused from its cache unless it changed itself. A scene holds still
+/// after [`IDLE`] without a key, click, scroll or pointer move in the
+/// window, and moves again with the next one.
+pub struct Shell {
+    content: AnyView,
+    last_input: Instant,
+    /// The scene rests for want of input.
+    idle: bool,
+    /// When the pending idle check fires, and the task that fires it.
+    check: Option<(Instant, Task<()>)>,
+}
+
+impl Shell {
+    pub fn new(content: impl Into<AnyView>) -> Self {
+        Self {
+            content: content.into(),
+            last_input: Instant::now(),
+            idle: false,
+            check: None,
+        }
+    }
+
+    fn touched(&mut self, cx: &mut Context<Self>) {
+        self.last_input = Instant::now();
+        if self.idle {
+            self.idle = false;
+            cx.notify();
+        }
+    }
+
+    /// Redraw once [`IDLE`] passes since the last input, to rest the scene.
+    /// A check still on its way stays: when it fires too early (the person
+    /// touched the window since), the redraw schedules the next one.
+    fn check_idle_at(&mut self, at: Instant, cx: &mut Context<Self>) {
+        if self
+            .check
+            .as_ref()
+            .is_some_and(|(when, _)| *when > Instant::now())
+        {
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(at.saturating_duration_since(Instant::now()))
+                .await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        });
+        self.check = Some((at, task));
+    }
+}
+
+impl Render for Shell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::shared::diagnostics::render("Backdrop");
+        self.idle = self.last_input.elapsed() >= IDLE;
+        let layer = layer(self.idle, window, cx);
+        if !self.idle && layer.as_ref().is_some_and(|l| l.moves) {
+            self.check_idle_at(self.last_input + IDLE, cx);
+        }
+        div()
+            .relative()
+            .size_full()
+            .capture_key_down(cx.listener(|this, _: &KeyDownEvent, _, cx| this.touched(cx)))
+            .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, cx| this.touched(cx)))
+            .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _, cx| this.touched(cx)))
+            .on_scroll(cx.listener(|this, _: &ScrollEvent, _, cx| this.touched(cx)))
+            .children(layer.map(|l| l.element))
+            .child(content(&self.content))
+    }
+}
+
+/// The workspace inside the shell: cached, so a scene's frames don't render
+/// it again.
+#[cfg(not(windows))]
+fn content(content: &AnyView) -> AnyElement {
+    content
+        .clone()
+        .cached(StyleRefinement::default().size_full())
+        .into_any_element()
+}
+
+/// On Windows the workspace renders with every frame. Windows asks the app
+/// which window control (minimize, maximize, close, title-bar drag) is under
+/// the pointer, and GPUI answers from the control areas painted in the last
+/// frame; a cached view's reused paint leaves those areas out
+/// (`Window::reuse_paint` in GPUI), so while a scene moves the title bar's
+/// buttons stop answering (#543). Cache it here too once GPUI replays them.
+#[cfg(windows)]
+fn content(content: &AnyView) -> AnyElement {
+    content.clone().into_any_element()
+}
+
+/// The backdrop layer, and whether its scene moves.
+struct Layer {
+    element: AnyElement,
+    moves: bool,
+}
+
 /// The backdrop layer for the window, or `None` when the active theme has
 /// none or its decorations are hidden. Without the layer its keyed state
-/// leaves with the frame, and the scene thread with it.
-pub fn layer(window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+/// leaves with the frame, and the scene thread with it. `idle`: nobody has
+/// touched the window for a while, so the scene holds still.
+fn layer(idle: bool, window: &mut Window, cx: &mut App) -> Option<Layer> {
     let backdrop = shown(cx)?.clone();
     let theme = cx.global::<Themes>().active_theme().clone();
     let motion = motion_now(cx);
-    let moving = motion != Motion::Still
-        && backdrop.speed > 0.
-        && window.is_window_active()
-        && !cx.reduce_motion();
+    let moving = scene_moves(
+        motion,
+        backdrop.speed,
+        idle,
+        window.is_window_active(),
+        animate_unfocused(cx),
+        cx.reduce_motion(),
+    );
 
     // Kept while the layer renders, so the scene stops with the window or the theme.
     let slot = window.use_keyed_state("theme-backdrop", cx, |_, _| Slot::default());
@@ -403,31 +609,54 @@ pub fn layer(window: &mut Window, cx: &mut App) -> Option<AnyElement> {
             backdrop.camera,
             backdrop.effects
         );
-        slot.update(cx, |slot, _| {
+        slot.update(cx, |slot, cx| {
             let same = slot
                 .running
                 .as_ref()
-                .is_some_and(|(c, k, _)| Arc::ptr_eq(c, code) && *k == key);
+                .is_some_and(|r| Arc::ptr_eq(&r.code, code) && r.key == key);
             if !same {
-                let started = Scene::start(Setup {
-                    theme: theme.name.clone(),
-                    code: code.clone(),
-                    cell: backdrop.cell,
-                    speed: backdrop.speed,
-                    colors: model::scene_colors(&theme),
-                    image: natural.map(|size| (size, backdrop.camera)),
-                    effects: backdrop
-                        .image
-                        .clone()
-                        .filter(|_| !backdrop.effects.is_empty())
-                        .map(|image| (image, backdrop.effects.clone())),
-                    blur: effects_blur as f32 / 100.,
+                let scene = Scene::start(
+                    Setup {
+                        theme: theme.name.clone(),
+                        code: code.clone(),
+                        cell: backdrop.cell,
+                        speed: backdrop.speed,
+                        colors: model::scene_colors(&theme),
+                        image: natural.map(|size| (size, backdrop.camera)),
+                        effects: backdrop
+                            .image
+                            .clone()
+                            .filter(|_| !backdrop.effects.is_empty())
+                            .map(|image| (image, backdrop.effects.clone())),
+                        blur: effects_blur as f32 / 100.,
+                    },
+                    motion.pace(),
+                );
+                // The scene says when each frame is ready: the window
+                // redraws then, held to the scene's pace, so frames land on
+                // the display's refreshes instead of beating against a timer.
+                let ready = scene.ready();
+                let redraw = cx.spawn(async move |slot, cx| {
+                    while let Some(hold) = ready.next().await {
+                        if !hold.is_zero() {
+                            cx.background_executor().timer(hold).await;
+                        }
+                        crate::shared::diagnostics::frame_at(std::panic::Location::caller());
+                        if slot.update(cx, |_, cx| cx.notify()).is_err() {
+                            break;
+                        }
+                    }
                 });
-                slot.running = Some((code.clone(), key, started));
+                slot.running = Some(Running {
+                    code: code.clone(),
+                    key,
+                    scene,
+                    _redraw: redraw,
+                });
             }
-            let (_, _, scene) = slot.running.as_ref().unwrap();
+            let scene = &slot.running.as_ref().unwrap().scene;
             scene.set_moving(moving);
-            scene.set_floor(motion.floor());
+            scene.set_pace(motion.pace());
             scene.frame()
         })
     });
@@ -477,26 +706,14 @@ pub fn layer(window: &mut Window, cx: &mut App) -> Option<AnyElement> {
             });
     }
     if code.is_some() {
-        let frame_size = frame.as_ref().map(|f| f.size);
         layer = layer.child(
             canvas(
                 move |bounds, window, cx| {
-                    let size = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-                    let waiting = frame_size != Some(size);
-                    let mut interval = None;
-                    if let Some((_, _, scene)) = &size_slot.read(cx).running {
-                        scene.set_size(size.0, size.1);
-                        interval = Some(scene.interval());
-                    }
-                    // Redraw at the scene's own pace while it moves, or soon
-                    // while a frame for this size is still on its way.
-                    if let Some(interval) = interval.filter(|_| moving || waiting) {
-                        let delay = if waiting {
-                            interval.min(Duration::from_millis(50))
-                        } else {
-                            interval
-                        };
-                        ui::request_frame_in(delay, window, cx);
+                    // A new size wakes the scene, which redraws the window
+                    // once its frame for that size is ready.
+                    if let Some(running) = &size_slot.read(cx).running {
+                        let size = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                        running.scene.set_size(size.0, size.1);
                     }
                     let sharp = framed_image?.use_render_image(window, cx)?;
                     let image = blurred.unwrap_or(sharp);
@@ -552,7 +769,10 @@ pub fn layer(window: &mut Window, cx: &mut App) -> Option<AnyElement> {
             .inset_0(),
         );
     }
-    Some(layer.into_any_element())
+    Some(Layer {
+        element: layer.into_any_element(),
+        moves: moving,
+    })
 }
 
 /// The theme's picture blurred at `blur` (0–1), once it is ready; `None`
@@ -885,6 +1105,69 @@ fn glyph(
     shaped
 }
 
+/// Side of a glow's picture, in pixels: scaled to any radius, the falloff
+/// stays smooth.
+const GLOW_SIZE: u32 = 64;
+/// Steps of a glow's alpha: each has its own picture, as GPUI can't fade
+/// an image; finer than the eye tells apart.
+const GLOW_LEVELS: f64 = 64.;
+
+thread_local! {
+    /// Glow pictures by color and alpha step, kept in GPUI's atlas.
+    static GLOW_CACHE: std::cell::RefCell<HashMap<(u32, u8), Arc<RenderImage>>> =
+        Default::default();
+}
+
+/// The picture of a glow of `rgb` at `alpha`, or `None` when it's too faint
+/// to show. One image replaces the 28 stacked discs it used to be.
+fn glow_image(rgb: u32, alpha: f64, window: &mut Window) -> Option<Arc<RenderImage>> {
+    let level = (alpha.clamp(0., 1.) * GLOW_LEVELS).round() as u8;
+    if level == 0 {
+        return None;
+    }
+    GLOW_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(hit) = cache.get(&(rgb, level)) {
+            return Some(hit.clone());
+        }
+        // Only guards a scene that animates its glows' colors.
+        if cache.len() >= 512 {
+            for (_, old) in cache.drain() {
+                let _ = window.drop_image(old);
+            }
+        }
+        let image = Arc::new(glow_picture(rgb, f64::from(level) / GLOW_LEVELS)?);
+        cache.insert((rgb, level), image.clone());
+        Some(image)
+    })
+}
+
+/// A glow's falloff as straight-alpha BGRA pixels: what the 28 discs
+/// stacked, each `alpha` × 0.085 and a 28th smaller than the last, came to
+/// at each distance, without their steps.
+fn glow_picture(rgb: u32, alpha: f64) -> Option<RenderImage> {
+    const RINGS: f64 = 28.;
+    let each = alpha * 0.085;
+    let half = f64::from(GLOW_SIZE) / 2.;
+    let [_, r, g, b] = rgb.to_be_bytes();
+    let mut bgra = Vec::with_capacity((GLOW_SIZE * GLOW_SIZE * 4) as usize);
+    for y in 0..GLOW_SIZE {
+        for x in 0..GLOW_SIZE {
+            let d = (f64::from(x) + 0.5 - half).hypot(f64::from(y) + 0.5 - half) / half;
+            // How many discs cover this distance.
+            let discs = if d <= 1. {
+                (RINGS * (1. - d) + 1.).min(RINGS)
+            } else {
+                0.
+            };
+            let a = 1. - (1. - each).powf(discs);
+            bgra.extend([b, g, r, (a * 255.).round() as u8]);
+        }
+    }
+    let buffer = image::RgbaImage::from_raw(GLOW_SIZE, GLOW_SIZE, bgra)?;
+    Some(RenderImage::new(vec![image::Frame::new(buffer)]))
+}
+
 /// The subpaths of a path command's `count` points from `start` (`kit.js`:
 /// each run of x, y pairs ends with a NaN pair, `1` when it closes), or
 /// nothing when the command points outside `points`.
@@ -958,21 +1241,18 @@ fn paint_frame(
                     window.paint_glyph(baseline, g.font, g.id, px(size), color(c[5], c[6]))
                 };
             }
-            // glow: x, y, r, color, alpha (no radial gradient in GPUI:
-            // stacked discs, densest at the middle)
+            // glow: x, y, r, color, alpha (no radial gradient in GPUI: a
+            // picture of the falloff, scaled to the radius)
             4 => {
-                // Many faint discs, so the steps between them don't show.
-                const RINGS: usize = 28;
-                let r = c[3] as f32;
-                let each = c[5] * 0.085;
-                for ring in 0..RINGS {
-                    let rr = r * (1. - ring as f32 / RINGS as f32);
-                    let bounds = Bounds::new(
-                        at(c[1] - f64::from(rr), c[2] - f64::from(rr)),
-                        size(px(rr * 2.), px(rr * 2.)),
-                    );
-                    window.paint_quad(fill(bounds, color(c[4], each)).corner_radii(px(rr)));
-                }
+                let r = c[3];
+                let Some(image) = glow_image(c[4] as u32, c[5], window) else {
+                    continue;
+                };
+                let bounds = Bounds::new(
+                    at(c[1] - r, c[2] - r),
+                    size(px(r as f32 * 2.), px(r as f32 * 2.)),
+                );
+                let _ = window.paint_image(bounds, bounds, Corners::default(), image, 0, false);
             }
             // gradient: x, y, w, h, angle, from, to, from alpha, to alpha
             5 => {
@@ -1035,5 +1315,69 @@ fn paint_frame(
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
+    use super::{
+        Motion, Power, UNFOCUSED_KEY, eased, lets_move, read_animate_unfocused, scene_moves,
+    };
+
+    #[test]
+    fn a_window_behind_rests_motion_unless_the_person_keeps_it() {
+        // Off (the default): only a window in front lets motion run.
+        assert!(lets_move(true, false));
+        assert!(!lets_move(false, false));
+        // On: a window behind keeps it running too.
+        assert!(lets_move(false, true));
+        assert!(lets_move(true, true));
+    }
+
+    #[test]
+    fn a_scene_behind_moves_only_when_chosen_and_nothing_stops_it() {
+        // (motion, speed, idle, window_active, animate_unfocused, reduce)
+        assert!(!scene_moves(Motion::Calm, 1., false, false, false, false));
+        assert!(scene_moves(Motion::Calm, 1., false, false, true, false));
+        // Reduced motion, Still, saving power or no speed still win.
+        assert!(!scene_moves(Motion::Calm, 1., false, false, true, true));
+        assert!(!scene_moves(Motion::Still, 1., false, false, true, false));
+        let saving = eased(Motion::Fluid, Power::Saving);
+        assert!(!scene_moves(saving, 1., false, false, true, false));
+        assert!(!scene_moves(Motion::Calm, 0., false, false, true, false));
+    }
+
+    #[test]
+    fn a_kept_scene_behind_never_rests_for_want_of_input() {
+        // Nobody touches a window behind: kept moving, it doesn't rest.
+        assert!(scene_moves(Motion::Calm, 1., true, false, true, false));
+        // In front, an untouched window still rests, with or without it.
+        assert!(!scene_moves(Motion::Calm, 1., true, true, true, false));
+        assert!(!scene_moves(Motion::Calm, 1., true, true, false, false));
+        assert!(scene_moves(Motion::Calm, 1., false, true, false, false));
+    }
+
+    #[test]
+    fn animate_when_unfocused_is_off_until_saved_on() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "gentle-backdrop-unfocused-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        // No file, then a file without the key: off.
+        assert!(!read_animate_unfocused(&path));
+        crate::shared::themes::write_key(&path, "theme", "Gentle".into()).unwrap();
+        assert!(!read_animate_unfocused(&path));
+        crate::shared::themes::write_key(&path, UNFOCUSED_KEY, true.into()).unwrap();
+        assert!(read_animate_unfocused(&path));
+        crate::shared::themes::write_key(&path, UNFOCUSED_KEY, false.into()).unwrap();
+        assert!(!read_animate_unfocused(&path));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -23,16 +23,18 @@ use gpui_kit::{App, Point, Styled, Window, ease_out_quint, point, rems};
 use crate::shared::backdrop::{self, Motion};
 use crate::shared::ui;
 
-/// Whether looping or decorative motion may run: the window is active, the
-/// system doesn't ask for reduced motion and backdrop motion isn't Still.
-pub(super) fn may_move(window_active: bool, reduce_motion: bool, motion: Motion) -> bool {
-    window_active && !reduce_motion && motion != Motion::Still
+/// Whether looping or decorative motion may run: the window lets it
+/// ([`backdrop::lets_move`]: in front, or kept moving behind by the person's
+/// choice), the system doesn't ask for reduced motion and backdrop motion
+/// isn't Still.
+pub(super) fn may_move(lets_move: bool, reduce_motion: bool, motion: Motion) -> bool {
+    lets_move && !reduce_motion && motion != Motion::Still
 }
 
 /// [`may_move`] for `window` now.
 pub(super) fn allowed(window: &Window, cx: &App) -> bool {
     may_move(
-        window.is_window_active(),
+        backdrop::window_lets_move(window, cx),
         cx.reduce_motion(),
         backdrop::motion_now(cx),
     )
@@ -60,12 +62,12 @@ fn fraction(start: Instant, length: Duration, now: Instant) -> f32 {
 
 /// The next frame a diagram needs, or `None` to stay idle. Tweens run to
 /// their end (they are short); marching dashes only while some are on
-/// screen, the window is active and motion is allowed. Reduced motion
+/// screen, the window lets them move and motion is allowed. Reduced motion
 /// stops everything.
 pub(super) fn frame_delay(
     tweening: bool,
     marching_on_screen: bool,
-    window_active: bool,
+    lets_move: bool,
     reduce_motion: bool,
     motion: Motion,
 ) -> Option<Duration> {
@@ -75,11 +77,11 @@ pub(super) fn frame_delay(
     if tweening {
         return Some(TWEEN_FRAME);
     }
-    if !marching_on_screen || !may_move(window_active, reduce_motion, motion) {
+    if !marching_on_screen || !may_move(lets_move, reduce_motion, motion) {
         return None;
     }
     Some(match motion {
-        Motion::Smooth => MARCH_SMOOTH,
+        Motion::Fluid | Motion::Smooth => MARCH_SMOOTH,
         _ => MARCH_CALM,
     })
 }
@@ -468,6 +470,34 @@ mod tests {
         assert!(!may_move(false, false, Motion::Smooth));
         assert!(!may_move(true, true, Motion::Calm));
         assert!(may_move(true, false, Motion::Calm));
+    }
+
+    #[test]
+    fn dashes_march_behind_only_when_the_person_keeps_motion() {
+        let behind = |on| backdrop::lets_move(false, on);
+        // Off (the default): a window behind stops them.
+        assert!(!may_move(behind(false), false, Motion::Calm));
+        assert_eq!(
+            frame_delay(false, true, behind(false), false, Motion::Calm),
+            None
+        );
+        // On: they keep marching behind.
+        assert!(may_move(behind(true), false, Motion::Calm));
+        assert_eq!(
+            frame_delay(false, true, behind(true), false, Motion::Calm),
+            Some(MARCH_CALM)
+        );
+        // Reduced motion and Still (also what saving power sets) still win.
+        assert!(!may_move(behind(true), true, Motion::Calm));
+        assert!(!may_move(behind(true), false, Motion::Still));
+        assert_eq!(
+            frame_delay(false, true, behind(true), true, Motion::Calm),
+            None
+        );
+        assert_eq!(
+            frame_delay(false, true, behind(true), false, Motion::Still),
+            None
+        );
     }
 
     #[test]

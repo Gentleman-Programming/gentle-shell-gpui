@@ -2,12 +2,12 @@
 //! island of rows (icon, title and line, action on the right). Asking the
 //! agent is a list of rows; the two that need a name open in place.
 
+use crate::shared::button::ActionButton;
 use gentle_core::docs::Standing;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -151,7 +151,7 @@ impl DocsView {
         .when(skill_ok, |d| d.bg(ui::success().opacity(0.08)))
         .when(!skill_ok, |d| {
             d.child(
-                Button::new("docs-install-skill")
+                ActionButton::new("docs-install-skill")
                     .small()
                     .primary()
                     .icon(Icon::new(if matches!(self.skill, SkillState::Failed(_)) {
@@ -207,9 +207,8 @@ impl DocsView {
         .when(renderer_ok, |d| d.bg(ui::success().opacity(0.08)))
         .when(!renderer_ok, |d| {
             d.child(
-                Button::new("docs-install-renderer")
+                ActionButton::new("docs-install-renderer")
                     .small()
-                    .ghost()
                     .icon(Icon::new(
                         if matches!(renderer, DiagramRenderer::Failed(_)) {
                             IconName::RefreshCw
@@ -284,14 +283,13 @@ impl DocsView {
                             .child(Input::new(&self.name).appearance(false).small()),
                     )
                     .child(
-                        Button::new("docs-ask-cancel")
+                        ActionButton::new("docs-ask-cancel")
                             .small()
-                            .ghost()
                             .label(language::text(cx, "docs.ask.cancel"))
                             .on_click(cx.listener(|this, _, _, cx| this.cancel_ask(cx))),
                     )
                     .child(
-                        Button::new("docs-ask-run")
+                        ActionButton::new("docs-ask-run")
                             .small()
                             .outline()
                             .icon(Icon::new(IconName::ArrowRight))
@@ -497,7 +495,7 @@ impl Render for DocsView {
                                 )),
                         )
                         .child(
-                            Button::new("docs-refresh")
+                            ActionButton::new("docs-refresh")
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::RefreshCw))
@@ -506,7 +504,7 @@ impl Render for DocsView {
                                 .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
                         )
                         .child(
-                            Button::new("docs-close")
+                            ActionButton::new("docs-close")
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::X))

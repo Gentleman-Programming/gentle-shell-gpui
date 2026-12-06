@@ -1,15 +1,14 @@
 //! Model defaults and provider/profile inventory; actual profile routing
 //! remains in the application's dedicated Profiles editor.
 
+use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Sizable as _, h_flex};
 use gpui_kit::*;
 
-use super::layout::{or_dash, row, section};
+use super::layout::{Tone, actions, note, or_dash, row, section};
 use super::snapshot::Snapshot;
 use super::{SettingsEvent, SettingsView};
-use crate::shared::{language, ui};
+use crate::shared::language;
 
 pub(super) fn models_section(s: &Snapshot, cx: &App) -> Div {
     section(
@@ -75,17 +74,14 @@ pub(super) fn providers_section(s: &Snapshot, cx: &mut Context<SettingsView>) ->
             s.custom_providers.join(", ")
         },
     ))
+    .child(div().pt_2().child(note(
+        Tone::Info,
+        language::text(cx, "settings.models.providers.note"),
+    )))
     .child(
-        div()
-            .pt_2()
-            .text_xs()
-            .text_color(ui::faint())
-            .child(language::text(cx, "settings.models.providers.note")),
-    )
-    .child(
-        h_flex().pt_3().child(
-            Button::new("settings-manage-profiles")
-                .ghost()
+        actions().mt_2().child(
+            ActionButton::new("settings-manage-profiles")
+                .secondary()
                 .small()
                 .label(language::text(cx, "settings.models.manage_profiles"))
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::OpenProfiles))),

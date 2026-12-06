@@ -72,7 +72,7 @@ impl Workspace {
             ));
             return false;
         }
-        if self.tab_of(pane).is_none() {
+        if self.pane_location(pane).is_none() {
             let _ = reply.send(error(
                 "closed",
                 "the conversation that asked isn't open in a tab of the window",

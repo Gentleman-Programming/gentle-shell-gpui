@@ -4,6 +4,7 @@
 //! agent's next version; hover shows a value, click one to ask about it.
 //! Read-only: it sends no changes.
 
+use crate::shared::button::ActionButton;
 use std::cell::Cell;
 use std::f32::consts::{PI, TAU};
 use std::rc::Rc;
@@ -11,8 +12,7 @@ use std::rc::Rc;
 use gentle_core::genui::chart::{Axes, Chart, ChartType, Geometry, Shape, mid_angle, short_number};
 use gentle_core::genui::layout::{Point as PlotPoint, Rect};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -568,10 +568,9 @@ impl PanelView {
                     .child(
                         h_flex().gap_1().child(
                             div().debug_selector(|| "genui-chart-ask".into()).child(
-                                Button::new("genui-chart-ask")
-                                    .ghost()
+                                ActionButton::new("genui-chart-ask")
+                                    .secondary()
                                     .xsmall()
-                                    .text_color(ui::muted())
                                     .icon(Icon::new(IconName::MessageSquare))
                                     .label(ask_label)
                                     .on_click(cx.listener(|this, _, _, cx| this.ask_point(cx))),

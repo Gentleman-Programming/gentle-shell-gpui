@@ -194,11 +194,12 @@ fn spawn_pty(
     term: Arc<FairMutex<Term<Listener>>>,
     listener: Listener,
     size: WindowSize,
+    backend: Option<Vec<String>>,
 ) -> anyhow::Result<(EventLoopSender, Option<ShellIdle>)> {
     // Where the project's agents run, the backend's login shell in the
     // project folder; there the folder is the backend's, so the PTY starts
     // from the user's home here.
-    let (shell, working_directory, local) = match crate::features::backend::terminal(cwd) {
+    let (shell, working_directory, local) = match backend {
         Some(argv) => (
             tty::Shell::new(argv[0].clone(), argv[1..].to_vec()),
             dirs::home_dir().unwrap_or_else(std::env::temp_dir),
@@ -218,11 +219,22 @@ fn spawn_pty(
             )
         }
     };
-    let env = HashMap::from([
+    let mut env = HashMap::from([
         ("TERM".to_string(), "xterm-256color".to_string()),
         ("COLORTERM".to_string(), "truecolor".to_string()),
         ("TERM_PROGRAM".to_string(), "GentleShell".to_string()),
     ]);
+    if local.is_some()
+        && let Some(bin) = crate::platform::shims::terminal_bin()
+    {
+        let inherited = std::env::var_os("PATH");
+        let entries = inherited.iter().flat_map(std::env::split_paths);
+        if let Ok(path) = std::env::join_paths(entries.chain([bin]))
+            && let Ok(path) = path.into_string()
+        {
+            env.insert("PATH".into(), path);
+        }
+    }
     // Windows has extra fields (`escape_args`): the update fills them.
     #[allow(clippy::needless_update)]
     #[cfg_attr(not(windows), allow(unused_mut))]
@@ -259,6 +271,22 @@ pub(crate) fn bind_keys(cx: &mut App) {
 
 impl TerminalView {
     pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let backend = crate::features::backend::terminal(&cwd);
+        Self::with_shell(cwd, backend, window, cx)
+    }
+
+    /// The floating shell runs on this computer, independently of where
+    /// the workspace runs its agents and terminal panes.
+    pub fn new_local(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_shell(cwd, None, window, cx)
+    }
+
+    fn with_shell(
+        cwd: PathBuf,
+        backend: Option<Vec<String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (tx, rx) = async_channel::unbounded::<TermEvent>();
         let listener = Listener(tx);
         let dims = TermDims {
@@ -277,18 +305,23 @@ impl TerminalView {
             cell,
             dims,
         };
-        let (pty, shell_idle, error) =
-            match spawn_pty(&cwd, term.clone(), listener, geometry.window_size()) {
-                Ok((sender, shell_idle)) => (Some(sender), shell_idle, None),
-                Err(err) => (
-                    None,
-                    None,
-                    Some(SharedString::from(format!(
-                        "{} {err}",
-                        language::text(cx, "terminal.error.start.prefix")
-                    ))),
-                ),
-            };
+        let (pty, shell_idle, error) = match spawn_pty(
+            &cwd,
+            term.clone(),
+            listener,
+            geometry.window_size(),
+            backend,
+        ) {
+            Ok((sender, shell_idle)) => (Some(sender), shell_idle, None),
+            Err(err) => (
+                None,
+                None,
+                Some(SharedString::from(format!(
+                    "{} {err}",
+                    language::text(cx, "terminal.error.start.prefix")
+                ))),
+            ),
+        };
 
         cx.spawn(async move |this, cx| {
             while let Ok(event) = rx.recv().await {
@@ -326,6 +359,10 @@ impl TerminalView {
             double_interrupt: DoubleInterrupt::default(),
             close_hints: 0,
         }
+    }
+
+    pub(crate) fn has_pty(&self) -> bool {
+        self.pty.is_some()
     }
 
     /// Whether a command runs at the shell's prompt, which closing the
@@ -1153,6 +1190,7 @@ impl Render for TerminalView {
 
         div()
             .id("terminal")
+            .debug_selector(|| "terminal-input".into())
             .key_context(keys::CONTEXT)
             .track_focus(&self.focus_handle)
             .relative()
@@ -1175,6 +1213,7 @@ impl Render for TerminalView {
             .when_some(self.error.clone(), |this, error| {
                 this.child(
                     div()
+                        .debug_selector(|| "terminal-spawn-error".into())
                         .absolute()
                         .top(rems(PADDING / 16.))
                         .left(rems(PADDING / 16.))

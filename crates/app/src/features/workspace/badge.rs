@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::features::workspaces::{BadgeColor, BadgeIcon};
+use crate::shared::button::ActionButton;
 use crate::shared::language;
 
 /// The picker's width, in px at 100 %: eight 30 px cells and their gaps.
@@ -322,8 +323,7 @@ impl Workspace {
                     )
                     .when(!badge.is_default(), |d| {
                         d.child(
-                            Button::new("badge-reset")
-                                .ghost()
+                            ActionButton::new("badge-reset")
                                 .xsmall()
                                 .label(language::text(cx, "workspace.badge.reset"))
                                 .on_click(cx.listener(move |this, _, _, cx| {

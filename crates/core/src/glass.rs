@@ -66,9 +66,26 @@ pub fn scene_fade(blur: f32) -> f32 {
     blur.clamp(0., 1.) * MAX_SCENE_FADE
 }
 
+/// Whether the window shows nothing of what lies behind it, so it can be
+/// opaque instead of asking the system to blur through it: a solid (or
+/// OLED) theme, or, on Windows, no transparency. Windows' acrylic blur
+/// makes dragging and resizing a window lag (Windows 10 1903 and later)
+/// even when the app lets almost nothing through it.
+pub fn opaque(solid: bool, transparency: f32, windows: bool) -> bool {
+    solid || (windows && transparency <= 0.)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_windows_drops_the_blur_at_zero_transparency() {
+        assert!(opaque(true, 0.6, false), "a solid theme anywhere");
+        assert!(opaque(false, 0., true));
+        assert!(!opaque(false, 0.05, true), "some glass keeps the blur");
+        assert!(!opaque(false, 0., false), "macOS and Linux keep theirs");
+    }
 
     #[test]
     fn no_blur_keeps_the_picture_sharp() {

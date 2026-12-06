@@ -7,14 +7,13 @@ use gentle_core::transcript::format_tokens;
 use gentle_core::usage::stats::{DayStats, ProviderStats, StatsRange, StatsSummary, format_cost};
 use gentle_core::usage::time::short_date;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{segmented, status_line};
+use super::status_line;
 use crate::features::usage::{Metric, StatsSource, StatsState, UsageView};
 use crate::shared::{language, ui};
 
@@ -76,22 +75,14 @@ impl UsageView {
             StatsSource::Files { .. } => true,
             StatsSource::Shell { day_cost, .. } => *day_cost,
         };
-        let range_button = |id: &'static str, label: String, range: StatsRange| {
-            Button::new(id)
-                .xsmall()
-                .ghost()
-                .selected(self.range == range)
-                .label(label)
-                .on_click(cx.listener(move |this, _, _, cx| this.set_range(range, cx)))
-        };
-        let ranges = segmented()
-            .child(range_button("usage-range-all", range_all, StatsRange::All))
-            .child(range_button(
-                "usage-range-30d",
-                range_month,
-                StatsRange::Month,
-            ))
-            .child(range_button("usage-range-7d", range_week, StatsRange::Week));
+        const RANGES: [StatsRange; 3] = [StatsRange::All, StatsRange::Month, StatsRange::Week];
+        let ranges = ui::segmented(
+            "usage-range",
+            &[range_all, range_month, range_week],
+            RANGES.iter().position(|r| *r == self.range),
+            cx.listener(|this, index: &usize, _, cx| this.set_range(RANGES[*index], cx)),
+        )
+        .flex_shrink_0();
         let totals = Self::render_totals(summary, cx);
         let chart = self.render_chart(summary, day_cost, cx);
         let models = Self::render_models(summary);
@@ -231,17 +222,6 @@ impl UsageView {
             Metric::Cost => day.cost,
         };
         let max = summary.daily.iter().map(value).fold(0.0, f64::max);
-        let metric_button = |id: &'static str, label: &'static str, m: Metric| {
-            Button::new(id)
-                .xsmall()
-                .ghost()
-                .selected(metric == m)
-                .label(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.metric = m;
-                    cx.notify();
-                }))
-        };
         let first = summary
             .daily
             .first()
@@ -269,13 +249,20 @@ impl UsageView {
                     .child(div().flex_1())
                     .when(day_cost, |d| {
                         d.child(
-                            segmented()
-                                .child(metric_button(
-                                    "usage-metric-tokens",
-                                    "Tokens",
-                                    Metric::Tokens,
-                                ))
-                                .child(metric_button("usage-metric-cost", "Cost", Metric::Cost)),
+                            ui::segmented(
+                                "usage-metric",
+                                &["Tokens", "Cost"],
+                                Some(if metric == Metric::Tokens { 0 } else { 1 }),
+                                cx.listener(|this, index: &usize, _, cx| {
+                                    this.metric = if *index == 0 {
+                                        Metric::Tokens
+                                    } else {
+                                        Metric::Cost
+                                    };
+                                    cx.notify();
+                                }),
+                            )
+                            .flex_shrink_0(),
                         )
                     }),
             )

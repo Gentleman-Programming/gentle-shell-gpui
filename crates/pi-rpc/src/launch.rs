@@ -828,6 +828,10 @@ struct VersionKey {
 static VERSIONS: Mutex<BTreeMap<PathBuf, (VersionKey, String)>> = Mutex::new(BTreeMap::new());
 /// Held while a probe runs, so concurrent tab starts share one run.
 static VERSION_RUN: Mutex<()> = Mutex::new(());
+/// Serializes tests that assert on or clear [`VERSIONS`], so a parallel
+/// [`forget_versions`] cannot evict another test's cached entry mid-assertion.
+#[cfg(test)]
+static VERSION_CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Everything `<launcher> --version` prints on stdout, cached per launcher
 /// until the launcher file (an upgrade) or the home config changes. For a
@@ -929,6 +933,30 @@ fn version_stderr_within(spec: &LaunchSpec, timeout: Duration) -> Option<String>
 /// process it left in the background may hold the pipe open for good.
 const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// Maximum time to wait out a transient `ETXTBSY` when spawning a freshly
+/// written executable while another thread forks in parallel (Linux).
+const BUSY_SPAWN_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn spawn_retrying_busy(
+    command: &mut std::process::Command,
+    deadline: std::time::Instant,
+) -> Option<std::process::Child> {
+    let retry_until = deadline.min(std::time::Instant::now() + BUSY_SPAWN_GRACE);
+    loop {
+        match command.spawn() {
+            Ok(child) => return Some(child),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && std::time::Instant::now() < retry_until =>
+            {
+                let remaining = retry_until.saturating_duration_since(std::time::Instant::now());
+                std::thread::sleep(std::time::Duration::from_millis(5).min(remaining));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 /// Run `command` with its stdout piped and return whether it succeeded and
 /// what it printed; `None` when it can't start or outlives `timeout` (it is
 /// killed then). Stdout is read on a thread of its own, so neither a full
@@ -942,7 +970,8 @@ pub fn output_within(
     use std::sync::mpsc::{self, RecvTimeoutError};
     use std::time::Instant;
 
-    let mut child = command.stdout(std::process::Stdio::piped()).spawn().ok()?;
+    let deadline = Instant::now() + timeout;
+    let mut child = spawn_retrying_busy(command.stdout(std::process::Stdio::piped()), deadline)?;
     // A run killed at its deadline may leave processes it started; they end
     // with the app at the latest (Windows; elsewhere a no-op).
     crate::job::contain(&child);
@@ -956,7 +985,6 @@ pub fn output_within(
             }
         }
     });
-    let deadline = Instant::now() + timeout;
     let mut out = Vec::new();
     let mut exited: Option<(std::process::ExitStatus, Instant)> = None;
     loop {
@@ -1491,6 +1519,47 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn output_within_retries_when_executable_is_briefly_busy() {
+        use std::io::Write as _;
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(login_dir("busy-exec"));
+        let path = dir.0.join("probe");
+        let mut writer = std::fs::File::create(&path).unwrap();
+        writer.write_all(b"#!/bin/sh\nprintf ok\n").unwrap();
+        writer.flush().unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Hold the write descriptor open briefly on another thread to
+        // deterministically reproduce Linux's ETXTBSY race during parallel
+        // fork/exec.
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(writer);
+        });
+
+        let mut command = crate::command(&path);
+        let out = output_within(&mut command, Duration::from_secs(2));
+        holder.join().unwrap();
+        assert_eq!(out, Some((true, "ok".to_string())));
+
+        // A permanent spawn error (missing executable) must not wait for the
+        // busy-retry grace window.
+        let missing = dir.0.join("missing-binary");
+        let started = std::time::Instant::now();
+        let mut command = crate::command(&missing);
+        assert_eq!(output_within(&mut command, Duration::from_secs(2)), None);
+        assert!(started.elapsed() < BUSY_SPAWN_GRACE);
+    }
+
     /// A prewarm starts the backend as a tab would, but with no session and
     /// its input closed, so a Pi that has loaded ends by itself; one that
     /// doesn't is stopped at the deadline.
@@ -1835,6 +1904,9 @@ mod tests {
 
     #[test]
     fn version_is_cached_until_the_launcher_changes() {
+        let _cache_lock = VERSION_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("pi-rpc-version-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let runs = dir.join("runs");
@@ -1859,17 +1931,7 @@ mod tests {
         };
         let run_count = || std::fs::read_to_string(&runs).map_or(0, |s| s.lines().count());
 
-        // Linux refuses to run a file another thread's child still holds open
-        // for writing ("Text file busy"): another test spawning while this
-        // one wrote the script leaks the descriptor until that child execs.
-        // A refused run never starts the script and isn't cached, so retry.
-        let first = (0..50).find_map(|_| {
-            backend_version(&spec).or_else(|| {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                None
-            })
-        });
-        assert_eq!(first.as_deref(), Some("1.2.3"));
+        assert_eq!(backend_version(&spec).as_deref(), Some("1.2.3"));
         assert_eq!(
             version_output(&spec).as_deref(),
             Some("gentle-shell 1.2.3\nhome isolated /h\n")
@@ -2171,21 +2233,17 @@ mod managed_tests {
     #[test]
     fn diagnostics_survive_a_version_probe_timing_out() {
         let layout = layout("version-timeout");
-        // Sleep in the process we probe instead of busy-spinning or leaving
-        // a separate sleeper behind when output_within kills the child.
-        let (program, args) = if cfg!(windows) {
-            (
-                PathBuf::from("powershell.exe"),
-                vec![
-                    "-NoProfile".into(),
-                    "-NonInteractive".into(),
-                    "-Command".into(),
-                    // -Command consumes the remaining arguments, including
-                    // the --version appended by launcher_command.
-                    "[Console]::Error.WriteLine('broken before timeout'); Start-Sleep -Seconds 30; #"
-                        .into(),
-                ],
-            )
+        // Avoid PowerShell's .NET cold start on Windows (which can exceed the
+        // deadline under CI load before writing stderr) and busy-spinning. On
+        // Windows `cmd.exe` prints stderr right away and `ping` sleeps idle
+        // with stdout/stderr redirected to `nul` so it never holds the pipes
+        // open after `cmd.exe` is killed (`job::contain` ends it with the test
+        // binary).
+        let (program, args, cwd) = if cfg!(windows) {
+            let path = layout.dir.join("slow.cmd");
+            let script = "@echo off\r\necho broken before timeout 1>&2\r\nping -n 31 127.0.0.1 >nul 2>nul\r\n";
+            std::fs::write(&path, script).unwrap();
+            (path, Vec::new(), std::env::temp_dir())
         } else {
             (
                 PathBuf::from("/bin/sh"),
@@ -2193,13 +2251,14 @@ mod managed_tests {
                     "-c".into(),
                     "echo 'broken before timeout' >&2; exec sleep 30".into(),
                 ],
+                layout.dir.clone(),
             )
         };
         let spec = LaunchSpec {
             launcher: program.clone(),
             program,
             args,
-            cwd: layout.dir.clone(),
+            cwd,
             env: Vec::new(),
             bundled: None,
         };
@@ -2216,6 +2275,9 @@ mod managed_tests {
 
     #[test]
     fn successful_version_output_is_still_cached() {
+        let _cache_lock = VERSION_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let layout = layout("version-cache");
         let path = layout.dir.join(if cfg!(windows) {
             "working.cmd"

@@ -36,15 +36,27 @@ const petal = (cols, rows, t, i) => {
     x: x0 + y * .35 + Math.sin(t * .9 + i) * 3, y };
 };
 
+// The hills' top row for each column: it only changes with the window's size.
+let hills = { cols: 0, rows: 0, at: [] };
+const hillsOf = (cols, rows) => {
+  if (hills.cols !== cols || hills.rows !== rows) {
+    const at = [];
+    for (let x = 0; x < cols; x++) at.push(rows - 3 - Math.round(2.5 * (.5 + .5 * Math.sin(x * .09 + 1)) + 1.5 * (.5 + .5 * Math.sin(x * .23))));
+    hills = { cols, rows, at };
+  }
+  return hills.at;
+};
+const HILL = { bg: '#1a1222', fg: '#2c1d34', a: .96 }, SUN = { bg: '#ffb48a', fg: '#c0603a', a: .75, floor: .3 };
+
 SCENES['sakura-dusk'] = {
   cell: (x, y, cols, rows, t) => {
-    const hill = rows - 3 - Math.round(2.5 * (.5 + .5 * Math.sin(x * .09 + 1)) + 1.5 * (.5 + .5 * Math.sin(x * .23)));
+    const hill = hillsOf(cols, rows)[x];
     const sx = cols * .8, sy = hill + 1, d = Math.hypot((x - sx) * .5, y - sy);
     if (y >= hill) {
       if (hash(x, y, 21) < .05) return { ch: '.', fg: '#f7a8c4', a: .45 };
-      return { bg: '#1a1222', fg: '#2c1d34', a: .96 };
+      return HILL;
     }
-    if (d < 4) return { bg: '#ffb48a', fg: '#c0603a', a: .75, floor: .3 };
+    if (d < 4) return SUN;
     if (d < 6 && hash(x, y, 22) < .4) return { fg: '#ffb48a', a: .25 + .15 * Math.sin(t + x) };
     if (y < rows * .45) return twinkle(x, y, t, '#f3dcef', .012);
     if (rising(x, y, -t, .6, .006)) return { ch: '.', fg: '#ffd6e4', a: .25 };

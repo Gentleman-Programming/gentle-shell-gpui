@@ -51,6 +51,7 @@ impl Workspace {
         // 100 %, less than the kit's thumb with its inset, which would cover them.
         let mut list = v_flex()
             .id("compact-workspaces")
+            .track_scroll(&self.tab_list.rail)
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -201,6 +202,9 @@ impl Workspace {
                             h_flex()
                                 .id(SharedString::from(format!("compact-pane-{tab_id}-{leaf}")))
                                 .relative()
+                                .when(leaf == 0, |d| {
+                                    d.child(self.track_tab_row(tab_id, TabListKind::Rail))
+                                })
                                 .mt_px()
                                 .w(rems(TILE_WIDTH / 16.))
                                 .h(rems(SESSION_HEIGHT / 16.))
@@ -257,6 +261,7 @@ impl Workspace {
                 let row = h_flex()
                     .id(("compact-tab", tab.id))
                     .relative()
+                    .child(self.track_tab_row(tab.id, TabListKind::Rail))
                     .mt_px()
                     .w(rems(TILE_WIDTH / 16.))
                     .h(rems(SESSION_HEIGHT / 16.))

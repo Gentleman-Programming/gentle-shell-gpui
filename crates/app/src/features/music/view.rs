@@ -2,14 +2,14 @@
 //! opens (the piece over a moving equalizer, controls, volume and the mood
 //! field).
 
+use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Disableable as _, Icon, Selectable, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Selectable, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -96,7 +96,7 @@ impl Music {
             )
             .when(self.state.is_some(), |d| {
                 d.child(
-                    Button::new("music-stop")
+                    ActionButton::new("music-stop")
                         .ghost()
                         .xsmall()
                         .icon(Icon::new(IconName::Square))
@@ -161,7 +161,7 @@ impl Music {
                 .items_center()
                 .child(self.render_equalizer(false, cx).w_full())
                 .child(
-                    Button::new("music-start")
+                    ActionButton::new("music-start")
                         .small()
                         .primary()
                         .icon(Icon::new(IconName::Play))
@@ -211,7 +211,7 @@ impl Music {
                             ),
                     )
                     .child(
-                        Button::new("music-next")
+                        ActionButton::new("music-next")
                             .ghost()
                             .small()
                             .icon(Icon::new(IconName::SkipForward))

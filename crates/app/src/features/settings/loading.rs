@@ -11,7 +11,11 @@
 
 use gpui_kit::*;
 
-use super::{SettingsView, navigation::SettingsPage, services};
+use super::{
+    SettingsView,
+    navigation::{Category, SettingsPage},
+    services,
+};
 
 /// Which phases ran for which reload: the bookkeeping behind
 /// [`SnapshotLoad`], free of tasks so it can be tested on its own.
@@ -90,12 +94,12 @@ impl Phases {
     /// this reload; otherwise that phase starts it when it arrives.
     pub(super) fn open(&mut self, page: SettingsPage) -> Option<Check> {
         let loading = self.generation != 0;
-        match page {
-            SettingsPage::Models if !self.claude_wanted => {
+        match page.category() {
+            Category::Models if !self.claude_wanted => {
                 self.claude_wanted = true;
                 (loading && self.files_in == self.generation).then_some(Check::Claude)
             }
-            SettingsPage::Updates if !self.updates_wanted => {
+            Category::Updates if !self.updates_wanted => {
                 self.updates_wanted = true;
                 (loading && self.probed_in == self.generation).then_some(Check::Updates)
             }
@@ -310,7 +314,7 @@ mod tests {
     fn models_opened_before_the_files_checks_when_they_arrive() {
         let mut phases = Phases::default();
         let generation = phases.begin_reload(false);
-        assert_eq!(phases.open(SettingsPage::Models), None);
+        assert_eq!(phases.open(SettingsPage::ModelsProviders), None);
         assert_eq!(phases.files_arrived(generation), Some(true));
         assert!(phases.claude_arrived(generation));
         assert!(phases.claude_checked());
@@ -320,7 +324,7 @@ mod tests {
     fn updates_opened_before_the_probe_checks_when_it_arrives() {
         let mut phases = Phases::default();
         let generation = phases.begin_reload(false);
-        assert_eq!(phases.open(SettingsPage::Updates), None);
+        assert_eq!(phases.open(SettingsPage::UpdatesTools), None);
         assert_eq!(phases.files_arrived(generation), Some(false));
         assert_eq!(phases.probe_arrived(generation), Some(true));
         assert!(phases.updates_arrived(generation));
@@ -332,23 +336,26 @@ mod tests {
         let mut phases = Phases::default();
         let generation = phases.begin_reload(false);
         phases.files_arrived(generation);
-        assert_eq!(phases.open(SettingsPage::Models), Some(Check::Claude));
-        assert_eq!(phases.open(SettingsPage::Models), None);
-        assert_eq!(phases.open(SettingsPage::Updates), None);
+        assert_eq!(
+            phases.open(SettingsPage::ModelsProviders),
+            Some(Check::Claude)
+        );
+        assert_eq!(phases.open(SettingsPage::ModelsDefaults), None);
+        assert_eq!(phases.open(SettingsPage::UpdatesTools), None);
         phases.probe_arrived(generation);
         assert_eq!(
-            phases.open(SettingsPage::Updates),
+            phases.open(SettingsPage::UpdatesNews),
             None,
             "the probe started it"
         );
-        assert_eq!(phases.open(SettingsPage::General), None);
+        assert_eq!(phases.open(SettingsPage::GeneralShell), None);
     }
 
     #[test]
     fn opening_a_page_before_any_load_starts_nothing() {
         let mut phases = Phases::default();
-        assert_eq!(phases.open(SettingsPage::Models), None);
-        assert_eq!(phases.open(SettingsPage::Updates), None);
+        assert_eq!(phases.open(SettingsPage::ModelsProviders), None);
+        assert_eq!(phases.open(SettingsPage::UpdatesTools), None);
         let generation = phases.begin_reload(false);
         assert_eq!(phases.files_arrived(generation), Some(true));
         assert_eq!(phases.probe_arrived(generation), Some(true));
@@ -360,8 +367,11 @@ mod tests {
         let first = phases.begin_reload(false);
         phases.files_arrived(first);
         phases.probe_arrived(first);
-        assert_eq!(phases.open(SettingsPage::Models), Some(Check::Claude));
-        assert_eq!(phases.open(SettingsPage::Updates), Some(Check::Updates));
+        assert_eq!(
+            phases.open(SettingsPage::ModelsDefaults),
+            Some(Check::Claude)
+        );
+        assert_eq!(phases.open(SettingsPage::UpdatesApp), Some(Check::Updates));
         assert!(phases.claude_arrived(first));
         assert!(phases.updates_arrived(first));
 
@@ -377,6 +387,6 @@ mod tests {
         let generation = phases.begin_reload(true);
         phases.files_arrived(generation);
         assert_eq!(phases.probe_arrived(generation), Some(true));
-        assert_eq!(phases.open(SettingsPage::Updates), None);
+        assert_eq!(phases.open(SettingsPage::UpdatesTools), None);
     }
 }

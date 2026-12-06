@@ -1,8 +1,8 @@
 //! The memory screen: observation list, detail pane, search and scope.
 
+use crate::shared::button::ActionButton;
 use gentle_core::engram::{SectionKind, parse_sections};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
@@ -188,7 +188,7 @@ impl Render for MemoryView {
                                 .when(self.more, |d| {
                                     d.child(
                                         h_flex().pt_1().child(
-                                            Button::new("memory-more")
+                                            ActionButton::new("memory-more")
                                                 .small()
                                                 .ghost()
                                                 .icon(Icon::new(IconName::ChevronDown))
@@ -349,7 +349,7 @@ impl Render for MemoryView {
                         d.child(Spinner::new().small().color(ui::accent()))
                     })
                     .child(
-                        Button::new("memory-close")
+                        ActionButton::new("memory-close")
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(IconName::X))
@@ -399,7 +399,7 @@ impl Render for MemoryView {
                                 .debug_selector(|| "memory-scope".into())
                             })
                             .child(
-                                Button::new("memory-refresh")
+                                ActionButton::new("memory-refresh")
                                     .debug_selector(|| "memory-refresh".into())
                                     .ghost()
                                     .small()

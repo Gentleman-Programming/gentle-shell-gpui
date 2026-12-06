@@ -18,49 +18,69 @@ const carpPath = (cols, rows, i, s) => {
   const [mx, my, rx, ry, k, dir] = CARP_LOOPS[i];
   return [SIDE + (cols - SIDE) * (mx + rx * Math.cos(s * k * dir + i * 2)), rows * (my + ry * Math.sin(s * dir + i * 2))];
 };
+// (indexed loops over flat arrays and no closures or spreads per cell:
+// QuickJS has no JIT, and the field runs for every cell of every carp)
 const carp = (cols, rows, t, i) => {
   const z = Math.min(.75, Math.max(.5, (cols - SIDE) / 90));
   let s = t * (.06 + i * .01);
-  const spine = [carpPath(cols, rows, i, s)];
-  for (let n = 0; spine.length < CARP_LEN && n < 20000; n++) {
-    const q = carpPath(cols, rows, i, s -= .002), [lx, ly] = spine[spine.length - 1];
-    if (Math.hypot(q[0] - lx, q[1] - ly) >= z) spine.push(q);
+  const [mx, my, rx, ry, kk, dir] = CARP_LOOPS[i], W = cols - SIDE;
+  const first = carpPath(cols, rows, i, s), xs = [first[0]], ys = [first[1]];
+  for (let n = 0; xs.length < CARP_LEN && n < 20000; n++) {
+    s -= .002;
+    const qx = SIDE + W * (mx + rx * Math.cos(s * kk * dir + i * 2)), qy = rows * (my + ry * Math.sin(s * dir + i * 2));
+    if (Math.hypot(qx - xs[xs.length - 1], qy - ys[ys.length - 1]) >= z) { xs.push(qx); ys.push(qy); }
   }
-  const norm = spine.map((_, k) => {
-    const [ax, ay] = spine[Math.max(0, k - 1)], [bx, by] = spine[Math.min(spine.length - 1, k + 1)], d = Math.hypot(ax - bx, ay - by) || 1;
-    return [-(ay - by) / d, (ax - bx) / d];
-  });
-  const xs = spine.map(p => p[0]), ys = spine.map(p => p[1]), ox = Math.min(...xs) - 6, oy = Math.min(...ys) - 6;
-  const kind = CARP_KINDS[i], P = CARP_PAL;
-  const swish = u => Math.sin(t * 3.2 + i * 2) * 1.3 * Math.max(0, u - 9) / 11;
+  const L = xs.length, nxs = [], nys = [];
+  for (let k = 0; k < L; k++) {
+    const a = Math.max(0, k - 1), b = Math.min(L - 1, k + 1);
+    const ax = xs[a], ay = ys[a], bx = xs[b], by = ys[b], d = Math.hypot(ax - bx, ay - by) || 1;
+    nxs.push(-(ay - by) / d); nys.push((ax - bx) / d);
+  }
+  const ox = Math.min(...xs) - 6, oy = Math.min(...ys) - 6;
+  const kind = CARP_KINDS[i], P = CARP_PAL, spots = kind.spots;
+  const wave = Math.sin(t * 3.2 + i * 2) * 1.3;
+  const swish = u => wave * Math.max(0, u - 9) / 11;
   const paddle = 4.8 + .7 * Math.sin(t * 2.4 + i);
+  const RL = CARP_R.length;
+  const w = Math.ceil(Math.max(...xs) - ox + 7), h = Math.ceil(Math.max(...ys) - oy + 7);
+  // The nearest spine point of each cell (the first, on a tie), found from
+  // the points outward: nothing of the carp reaches 8 body units (z) from
+  // its spine, so only cells that close are measured.
+  const reach = 8.5 * z, near = new Array(w * h).fill(-1), dist = new Array(w * h).fill(Infinity);
+  for (let j = 0; j < L; j++) {
+    const gx0 = Math.max(0, Math.floor(xs[j] - reach - ox - .5)), gx1 = Math.min(w - 1, Math.ceil(xs[j] + reach - ox - .5));
+    const gy0 = Math.max(0, Math.floor(ys[j] - reach - oy - .5)), gy1 = Math.min(h - 1, Math.ceil(ys[j] + reach - oy - .5));
+    for (let gy = gy0; gy <= gy1; gy++)
+      for (let gx = gx0; gx <= gx1; gx++) {
+        const ex = ox + gx + .5 - xs[j], ey = oy + gy + .5 - ys[j], e = ex * ex + ey * ey, c = gy * w + gx;
+        if (e < dist[c]) { dist[c] = e; near[c] = j; }
+      }
+  }
   return {
-    x: ox, y: oy, w: Math.ceil(Math.max(...xs) - ox + 7), h: Math.ceil(Math.max(...ys) - oy + 7), key: i, shadow: '#0b3430',
+    x: ox, y: oy, w, h, key: i, shadow: '#0b3430',
     field: (gx, gy) => {
+      const c = gy * w + gx, u = near[c], d2 = dist[c];
+      if (u < 0 || d2 > reach * reach) return;
       const wx = ox + gx + .5, wy = oy + gy + .5;
-      // (an indexed loop on squared distances: QuickJS has no JIT, and this
-      // runs for every cell of every carp)
-      let u = 0, d2 = Infinity;
-      for (let j = 0; j < spine.length; j++) {
-        const ex = wx - spine[j][0], ey = wy - spine[j][1], e = ex * ex + ey * ey;
-        if (e < d2) { d2 = e; u = j; }
-      }
       const d = Math.sqrt(d2) / z;
-      const nx = norm[u][0], ny = norm[u][1], dx = (wx - spine[u][0]) / z, dy = (wy - spine[u][1]) / z;
-      const v = dx * nx + dy * ny - swish(u), av = Math.abs(v), seed = { sx: u + i * 40, sy: Math.round(v * 1.5) };
-      if (u < CARP_R.length && av <= CARP_R[u] && d <= CARP_R[u] + 1) {
-        if (u >= 1 && u <= 2 && Math.abs(av - 1.8) < .55) return { c: P.e, ...seed };
-        const spot = kind.spots.find(([su, sv, sr]) => Math.hypot(u - su, v - sv) < sr);
-        let key = spot ? spot[3] : kind.base;
+      const nx = nxs[u], ny = nys[u], dx = (wx - xs[u]) / z, dy = (wy - ys[u]) / z;
+      const v = dx * nx + dy * ny - swish(u), av = Math.abs(v), sx = u + i * 40, sy = Math.round(v * 1.5);
+      if (u < RL && av <= CARP_R[u] && d <= CARP_R[u] + 1) {
+        if (u >= 1 && u <= 2 && Math.abs(av - 1.8) < .55) return { c: P.e, sx, sy };
+        let key = kind.base;
+        for (let k = 0; k < spots.length; k++) {
+          const sp = spots[k];
+          if (Math.hypot(u - sp[0], v - sp[1]) < sp[2]) { key = sp[3]; break; }
+        }
         if (kind.base === 'g' && av < .9 && u > 1) key = 'l';
-        return { c: av > CARP_R[u] - .8 ? P[key.toUpperCase() + '_'] : P[key], ...seed };
+        return { c: av > CARP_R[u] - .8 ? P[key.toUpperCase() + '_'] : P[key], sx, sy };
       }
-      if (u >= CARP_R.length) {
-        const a = u - CARP_R.length + (u === spine.length - 1 ? Math.max(0, dy * nx - dx * ny) : 0);
-        if (av <= .7 + Math.min(a, 4.5) * .5 && a <= 4 + av * .8 && !(a > 4 && av < (a - 4) * 1.4 + .5)) return { c: P[kind.fin], ...seed };
+      if (u >= RL) {
+        const a = u - RL + (u === L - 1 ? Math.max(0, dy * nx - dx * ny) : 0);
+        if (av <= .7 + Math.min(a, 4.5) * .5 && a <= 4 + av * .8 && !(a > 4 && av < (a - 4) * 1.4 + .5)) return { c: P[kind.fin], sx, sy };
       }
-      if (u >= 3 && u <= 8 && ((u - 5.5) / 2.2) ** 2 + ((av - paddle) / 1.6) ** 2 <= 1) return { c: P[kind.fin], ...seed };
-      if (u >= 9 && u <= 12 && ((u - 10.5) / 1.3) ** 2 + ((av - 3) / 1.1) ** 2 <= 1) return { c: P[kind.fin], ...seed };
+      if (u >= 3 && u <= 8 && ((u - 5.5) / 2.2) ** 2 + ((av - paddle) / 1.6) ** 2 <= 1) return { c: P[kind.fin], sx, sy };
+      if (u >= 9 && u <= 12 && ((u - 10.5) / 1.3) ** 2 + ((av - 3) / 1.1) ** 2 <= 1) return { c: P[kind.fin], sx, sy };
     },
   };
 };
@@ -98,36 +118,79 @@ const lilyAt = (x, y, cols, rows, t) => {
   }
 };
 
-// The ripples' centers and radii, worked out once per frame, not per cell.
-let ripples = { t: NaN, cols: 0, rows: 0, list: [] };
-const ripplesAt = (cols, rows, t) => {
-  if (ripples.t !== t || ripples.cols !== cols || ripples.rows !== rows) {
-    const list = [];
-    for (let i = 0; i < 5; i++)
-      list.push([SIDE + hash(i, 61) * (cols - SIDE), hash(i, 62) * rows, (t * 1.6 + i * 3.7) % 10]);
-    ripples = { t, cols, rows, list };
+// What never changes for a window size, per cell (y * cols + x): the deep
+// water or a loose letter as the object to return, a twinkling star's seed
+// as a number, or nothing; and the ripples' sparkle odds.
+let still = { cols: 0, rows: 0, side: -1, rest: [], sparkle: [] };
+const stillOf = (cols, rows) => {
+  if (still.cols !== cols || still.rows !== rows || still.side !== SIDE) {
+    const rest = [], sparkle = [];
+    for (let y = 0; y < rows; y++)
+      for (let x = 0; x < cols; x++) {
+        const deep = ell(x, y, SIDE + (cols - SIDE) * .5, rows * .45, (cols - SIDE) * .2, rows * .28);
+        if (deep < 1) rest.push({ bg: '#0d3a38', fg: '#0d3a38', ch: '', a: .45 * (1 - deep) });
+        else if (hash(x, y, 71) < .03) rest.push({ ch: 'abcdeghkmnopqtu_.*'[Math.floor(hash(x, y, 72) * 18)], fg: '#cfeee6', a: .2 });
+        else { const seed = hash(x, y, 9); rest.push(seed < .004 ? seed : undefined); }
+        sparkle.push(hash(x, y, 63));
+      }
+    still = { cols, rows, side: SIDE, rest, sparkle };
   }
-  return ripples.list;
+  return still;
 };
+
+// What changes every frame, worked out once per frame instead of per cell:
+// lilyAt for every cell from (-1, -1) (only inside the flowers' and pads'
+// boxes: everywhere else it's nothing), the ripples' cells and where the
+// drifting petals are.
+let pond = { t: NaN, cols: 0, rows: 0, side: -1 };
+const pondAt = (cols, rows, t) => {
+  if (pond.t !== t || pond.cols !== cols || pond.rows !== rows || pond.side !== SIDE) {
+    const W = cols - SIDE, w = cols + 1, lilies = new Array(w * (rows + 1)).fill(undefined);
+    const mark = (cx, cy, r) => {
+      const x0 = Math.max(-1, Math.floor(cx - r - 1)), x1 = Math.min(cols - 1, Math.ceil(cx + r));
+      const y0 = Math.max(-1, Math.floor(cy - r - 1)), y1 = Math.min(rows - 1, Math.ceil(cy + r));
+      for (let y = y0; y <= y1; y++)
+        for (let x = x0; x <= x1; x++) {
+          const i = (y + 1) * w + x + 1;
+          if (lilies[i] === undefined) lilies[i] = lilyAt(x, y, cols, rows, t) ?? null;
+        }
+    };
+    for (const [fx, fy, r] of LOTUS) mark(SIDE + fx * W, fy * rows, r * 1.1);
+    for (const [fx, fy, r] of LILIES) mark(SIDE + fx * W, fy * rows, r);
+    // Each cell a ripple draws (the first ripple, where two do), by y * cols + x.
+    const st = stillOf(cols, rows), rings = new Array(cols * rows).fill(undefined);
+    for (let i = 0; i < 5; i++) {
+      const rx = SIDE + hash(i, 61) * W, ry = hash(i, 62) * rows, rr = (t * 1.6 + i * 3.7) % 10;
+      const ring = { ch: 'o', fg: '#d6f1e8', a: .4 * (1 - rr / 10) };
+      const x0 = Math.max(0, Math.ceil(rx - rr - .5)), x1 = Math.min(cols - 1, Math.floor(rx + rr + .5));
+      const y0 = Math.max(0, Math.ceil(ry - rr - .5)), y1 = Math.min(rows - 1, Math.floor(ry + rr + .5));
+      for (let y = y0; y <= y1; y++)
+        for (let x = x0; x <= x1; x++) {
+          const here = y * cols + x;
+          if (rings[here] !== undefined) continue;
+          const d = Math.hypot(x - rx, y - ry);
+          if ((Math.abs(d - rr) < .5 || Math.abs(d - rr + 2.2) < .5) && st.sparkle[here] < .7) rings[here] = ring;
+        }
+    }
+    pond = { t, cols, rows, side: SIDE, lilies, rings, px: Math.floor(t * .3), py: Math.floor(t * .12), still: st };
+  }
+  return pond;
+};
+const PETAL = { bg: '#f4b6cc', fg: '#8a2d55', a: .85 };
 
 SCENES['koi-pond'] = {
   cell: (x, y, cols, rows, t) => {
-    const lily = lilyAt(x, y, cols, rows, t);
+    const p = pondAt(cols, rows, t), w = cols + 1, at = p.lilies;
+    const lily = at[(y + 1) * w + x + 1];
     if (lily) return lily;
-    if (lilyAt(x - 1, y - 1, cols, rows, t)) return LILY_PAL.shadow;
-    if (hash(x - Math.floor(t * .3), y + Math.floor(t * .12), 77) < .004) return { bg: '#f4b6cc', fg: '#8a2d55', a: .85 };
-    const rings = ripplesAt(cols, rows, t);
-    for (let i = 0; i < rings.length; i++) {
-      const rx = rings[i][0], ry = rings[i][1], rr = rings[i][2];
-      const dx = x - rx, dy = y - ry;
-      if (dx > rr + .5 || dx < -rr - .5 || dy > rr + .5 || dy < -rr - .5) continue;
-      const d = Math.hypot(dx, dy);
-      if ((Math.abs(d - rr) < .5 || Math.abs(d - rr + 2.2) < .5) && hash(x, y, 63) < .7) return { ch: 'o', fg: '#d6f1e8', a: .4 * (1 - rr / 10) };
-    }
-    const deep = ell(x, y, SIDE + (cols - SIDE) * .5, rows * .45, (cols - SIDE) * .2, rows * .28);
-    if (deep < 1) return { bg: '#0d3a38', fg: '#0d3a38', ch: '', a: .45 * (1 - deep) };
-    if (hash(x, y, 71) < .03) return { ch: 'abcdeghkmnopqtu_.*'[Math.floor(hash(x, y, 72) * 18)], fg: '#cfeee6', a: .2 };
-    return twinkle(x, y, t, '#e8fbf6', .004);
+    if (at[y * w + x]) return LILY_PAL.shadow;
+    if (hash(x - p.px, y + p.py, 77) < .004) return PETAL;
+    const here = y * cols + x, ring = p.rings[here];
+    if (ring) return ring;
+    const rest = p.still.rest[here];
+    if (typeof rest !== 'number') return rest;
+    // twinkle(x, y, t, '#e8fbf6', .004), its seed looked up
+    return { ch: rest < .004 / 3 ? '+' : '.', fg: '#e8fbf6', a: .2 + .5 * (.5 + .5 * Math.sin(t * (1 + rest * 200) + rest * 1000)) };
   },
   sprites: (cols, rows, t) => [0, 1, 2].map(i => carp(cols, rows, t, i)),
 };

@@ -64,26 +64,28 @@ pub fn groupable(item: &Item) -> bool {
 }
 
 /// Whether `item` can sit inside a run: a groupable step, or an item that
-/// shows nothing (a finished assistant message that only called tools).
-fn in_run(item: &Item) -> bool {
-    groupable(item) || !assistant_visible(item)
+/// shows nothing (a finished assistant message that only called tools, or
+/// only thought while `thinking` is hidden).
+fn in_run(item: &Item, thinking: bool) -> bool {
+    groupable(item) || !assistant_visible(item, thinking)
 }
 
 /// The run of groupable steps around item `ix`: from its first groupable
-/// item to just past its last, flowing across items that show nothing.
-/// Anything else visible ends it. `None` unless `ix` lies inside a run of
-/// at least two steps (one step shows its own line).
-pub fn step_run(items: &[Item], ix: usize) -> Option<Range<usize>> {
-    if !in_run(items.get(ix)?) {
+/// item to just past its last, flowing across items that show nothing
+/// (with `thinking` as shown or hidden). Anything else visible ends it.
+/// `None` unless `ix` lies inside a run of at least two steps (one step
+/// shows its own line).
+pub fn step_run(items: &[Item], ix: usize, thinking: bool) -> Option<Range<usize>> {
+    if !in_run(items.get(ix)?, thinking) {
         return None;
     }
     let lo = items[..ix]
         .iter()
-        .rposition(|item| !in_run(item))
+        .rposition(|item| !in_run(item, thinking))
         .map_or(0, |i| i + 1);
     let hi = items[ix..]
         .iter()
-        .position(|item| !in_run(item))
+        .position(|item| !in_run(item, thinking))
         .map_or(items.len(), |i| ix + i);
     let members = &items[lo..hi];
     let start = lo + members.iter().position(groupable)?;
@@ -162,14 +164,31 @@ mod tests {
         ];
         // Every item inside the run finds it; its edges are steps.
         for ix in 2..6 {
-            assert_eq!(step_run(&items, ix), Some(2..6));
+            assert_eq!(step_run(&items, ix, true), Some(2..6));
         }
         // What shows nothing around the run is outside it.
-        assert_eq!(step_run(&items, 1), None);
-        assert_eq!(step_run(&items, 6), None);
-        assert_eq!(step_run(&items, 0), None);
-        assert_eq!(step_run(&items, 7), None);
-        assert_eq!(step_run(&items, 8), None);
+        assert_eq!(step_run(&items, 1, true), None);
+        assert_eq!(step_run(&items, 6, true), None);
+        assert_eq!(step_run(&items, 0, true), None);
+        assert_eq!(step_run(&items, 7, true), None);
+        assert_eq!(step_run(&items, 8, true), None);
+    }
+
+    #[test]
+    fn with_thinking_hidden_a_run_flows_across_a_message_that_only_thought() {
+        let thought = Item::Assistant {
+            blocks: vec![Block::Thinking("which file next?".into()), Block::ToolCall],
+            streaming: false,
+            error: None,
+        };
+        let items = [done("read"), thought, done("read")];
+        assert_eq!(
+            step_run(&items, 0, true),
+            None,
+            "shown, the thought splits them"
+        );
+        assert_eq!(step_run(&items, 0, false), Some(0..3));
+        assert_eq!(step_run(&items, 1, false), Some(0..3));
     }
 
     #[test]
@@ -191,10 +210,10 @@ mod tests {
                 done("edit"),
                 done("ls"),
             ];
-            assert_eq!(step_run(&items, 0), Some(0..2));
-            assert_eq!(step_run(&items, 1), Some(0..2));
-            assert_eq!(step_run(&items, 2), None);
-            assert_eq!(step_run(&items, 3), Some(3..5));
+            assert_eq!(step_run(&items, 0, true), Some(0..2));
+            assert_eq!(step_run(&items, 1, true), Some(0..2));
+            assert_eq!(step_run(&items, 2, true), None);
+            assert_eq!(step_run(&items, 3, true), Some(3..5));
         }
     }
 
@@ -210,15 +229,15 @@ mod tests {
         for item in [shot, done(crate::genui::TOOL)] {
             assert!(!groupable(&item));
             let items = [done("read"), item, done("read")];
-            assert_eq!(step_run(&items, 0), None);
+            assert_eq!(step_run(&items, 0, true), None);
         }
     }
 
     #[test]
     fn a_single_step_is_not_grouped() {
         let items = [answer("a"), done("read"), calls(), answer("b")];
-        assert_eq!(step_run(&items, 1), None);
-        assert_eq!(step_run(&items, 2), None);
+        assert_eq!(step_run(&items, 1, true), None);
+        assert_eq!(step_run(&items, 2, true), None);
     }
 
     #[test]

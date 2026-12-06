@@ -158,6 +158,9 @@ pub(in crate::features::session) struct TranscriptList {
     rail_stale: bool,
     /// The rem size the rows were measured at.
     rem_size: Option<Pixels>,
+    /// Whether thinking shows ([`super::super::thinking_view`]): the
+    /// weights, runs and rows above were derived with it.
+    thinking: bool,
 }
 
 /// Header, tail and footer rows, in the same "lines" as item weights.
@@ -239,7 +242,19 @@ impl TranscriptList {
             rail_for: None,
             rail_stale: true,
             rem_size: None,
+            thinking: true,
         }
+    }
+
+    /// Whether thinking shows in the rows.
+    pub(super) fn thinking(&self) -> bool {
+        self.thinking
+    }
+
+    /// Show or hide thinking; whether that changed (every item must then be
+    /// derived again: [`Self::prepare`] from the first).
+    pub(super) fn set_thinking(&mut self, shown: bool) -> bool {
+        std::mem::replace(&mut self.thinking, shown) != shown
     }
 
     /// The transcript was replaced: indices name other items now.
@@ -369,8 +384,8 @@ impl TranscriptList {
         self.marks.truncate(kept);
         let changed = items.get(from..).unwrap_or_default();
         for (ix, item) in (from..).zip(changed) {
-            self.weights.push(scroll::item_weight(item));
-            if follows_step(items, ix) {
+            self.weights.push(scroll::item_weight(item, self.thinking));
+            if follows_step(items, ix, self.thinking) {
                 self.step_tight.insert(ix);
             } else {
                 self.step_tight.remove(&ix);
@@ -467,7 +482,7 @@ impl TranscriptList {
     /// Item `ix` is a confirmed live skill invocation: weigh it collapsed.
     pub(super) fn confirm_skill(&mut self, ix: usize, item: &Item, command: &str) {
         if let Some(weight) = self.weights.get_mut(ix) {
-            *weight = scroll::item_weight_confirmed(item, Some(command));
+            *weight = scroll::item_weight_confirmed(item, Some(command), self.thinking);
             self.stale = true;
         }
     }

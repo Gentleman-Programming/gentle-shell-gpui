@@ -4,11 +4,10 @@
 
 use gentle_core::todo_view::TodoStyle;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::h_flex;
 use gpui_kit::*;
 
 use super::SettingsView;
-use super::layout::section;
+use super::layout::{section, setting, stacked, switch};
 use crate::features::session::todo_style;
 use crate::shared::{language, ui};
 
@@ -47,109 +46,55 @@ impl SettingsView {
             .iter()
             .map(|style| language::text(cx, label_key(*style)))
             .collect();
-        let toggle = vec![
-            language::text(cx, "settings.toggle.off"),
-            language::text(cx, "settings.toggle.on"),
-        ];
-        let label = |text: SharedString| {
-            div()
-                .w(rems(120. / 16.))
-                .flex_shrink_0()
-                .text_xs()
-                .text_color(ui::muted())
-                .child(text)
-        };
-        let switch = |id: &'static str, on: bool, set: fn(bool, &mut App)| {
-            ui::segmented(
+        let toggle = |id: &'static str, on: bool, set: fn(bool, &mut App)| {
+            switch(
                 id,
-                &toggle,
-                Some(usize::from(on)),
-                cx.listener(move |_, index: &usize, _, cx| {
-                    set(*index == 1, cx);
+                on,
+                cx.listener(move |_, on: &bool, _, cx| {
+                    set(*on, cx);
                     cx.notify();
                 }),
             )
-        };
-        let hint = |text: SharedString| {
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_xs()
-                .text_color(ui::faint())
-                .child(text)
         };
         section(
             IconName::ListTodo,
             language::text(cx, "settings.appearance.task_list.section"),
         )
-        .child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .pt_2()
-                .gap_3()
-                .items_center()
-                .child(label(
-                    language::text(cx, "settings.appearance.task_list.show_as").into(),
-                ))
-                .child(
-                    ui::segmented(
-                        "todo-style",
-                        &labels,
-                        TodoStyle::ALL.iter().position(|s| *s == current),
-                        cx.listener(|_, index: &usize, _, cx| {
-                            todo_style::set_style(TodoStyle::ALL[*index], cx);
-                            cx.notify();
-                        }),
-                    )
-                    // Eight choices: in a narrow Configuration they
-                    // wrap onto a second line instead of overflowing.
-                    .flex_shrink(1.)
-                    .min_w_0()
-                    .flex_wrap(),
-                ),
-        )
-        .child(
-            div()
-                .pt_2()
-                .text_xs()
-                .text_color(ui::faint())
-                .child(language::text(cx, summary_key(current))),
-        )
-        .child(
-            h_flex()
-                .pt_3()
-                .gap_3()
-                .items_center()
-                .child(label(
-                    language::text(cx, "settings.appearance.task_list.progress").into(),
-                ))
-                .child(switch(
-                    "todo-tab-progress",
-                    todo_style::tab_progress(cx),
-                    todo_style::set_tab_progress,
-                ))
-                .child(hint(
-                    language::text(cx, "settings.appearance.task_list.progress_hint").into(),
-                )),
-        )
-        .child(
-            h_flex()
-                .pt_2()
-                .gap_3()
-                .items_center()
-                .child(label(
-                    language::text(cx, "settings.appearance.task_list.notices").into(),
-                ))
-                .child(switch(
-                    "todo-toasts",
-                    todo_style::toasts(cx),
-                    todo_style::set_toasts,
-                ))
-                .child(hint(
-                    language::text(cx, "settings.appearance.task_list.notices_hint").into(),
-                )),
-        )
+        .child(stacked(
+            language::text(cx, "settings.appearance.task_list.show_as"),
+            Some(language::text(cx, summary_key(current)).into()),
+            ui::segmented(
+                "todo-style",
+                &labels,
+                TodoStyle::ALL.iter().position(|s| *s == current),
+                cx.listener(|_, index: &usize, _, cx| {
+                    todo_style::set_style(TodoStyle::ALL[*index], cx);
+                    cx.notify();
+                }),
+            )
+            // Eight choices: in a narrow Configuration they wrap onto a
+            // second line instead of overflowing.
+            .flex_shrink(1.)
+            .min_w_0()
+            .flex_wrap(),
+        ))
+        .child(setting(
+            language::text(cx, "settings.appearance.task_list.progress"),
+            Some(language::text(cx, "settings.appearance.task_list.progress_hint").into()),
+            toggle(
+                "todo-tab-progress",
+                todo_style::tab_progress(cx),
+                todo_style::set_tab_progress,
+            ),
+        ))
+        .child(setting(
+            language::text(cx, "settings.appearance.task_list.notices"),
+            Some(language::text(cx, "settings.appearance.task_list.notices_hint").into()),
+            toggle(
+                "todo-toasts",
+                todo_style::toasts(cx),
+                todo_style::set_toasts,
+            ),
+        ))
     }
 }

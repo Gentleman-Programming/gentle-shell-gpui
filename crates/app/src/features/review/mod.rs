@@ -4,10 +4,10 @@
 //! Staged, stage, stash, commit). The composer's `±` button and
 //! `/gentle:changes` open it; Esc or its ✕ closes it.
 
+use crate::shared::button::ActionButton;
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::diff::DiffMode;
 use gpui_kit::component::{Icon, Sizable as _, v_flex};
 use gpui_kit::*;
@@ -219,7 +219,7 @@ impl Render for ReviewView {
                     .child(detail),
             )
             .child(
-                Button::new("review-close")
+                ActionButton::new("review-close")
                     .ghost()
                     .xsmall()
                     .icon(Icon::new(IconName::X))

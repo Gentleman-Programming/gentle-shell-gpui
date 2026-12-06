@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use super::store::{load_from, save_to};
 use super::{
     Badge, BadgeColor, BadgeIcon, SavedPane, SavedState, SavedTab, SavedWorkspace, TabLayout,
-    VERSION,
+    TabStamps, VERSION,
 };
 use crate::shared::pane::{PaneKind, PaneTree, SplitAxis};
 
@@ -37,6 +37,7 @@ fn sample() -> SavedState {
                 name: "Default".into(),
                 root: PathBuf::from("/tmp"),
                 tabs: vec![SavedTab {
+                    stamps: Default::default(),
                     layout: PaneTree::Leaf(agent.clone()),
                     pinned: true,
                     focused: 0,
@@ -50,6 +51,7 @@ fn sample() -> SavedState {
                 name: "project".into(),
                 root: PathBuf::from("/tmp/project"),
                 tabs: vec![SavedTab {
+                    stamps: Default::default(),
                     pinned: false,
                     layout: PaneTree::Split {
                         axis: SplitAxis::Horizontal,
@@ -338,4 +340,24 @@ fn folders_saved_inside_the_managed_install_come_back_at_the_profile() {
         .collect();
     assert_eq!(cwds, [profile, gone.clone(), installer]);
     assert_eq!(state.recent_folders, [gone]);
+}
+
+/// A tab's stamps round-trip; a tab without them (an older file, or never
+/// stamped) writes none and loads unset.
+#[test]
+fn tab_stamps_round_trip_and_are_optional() {
+    let mut state = sample();
+    state.workspaces[0].tabs[0].stamps = TabStamps {
+        opened: 5,
+        active: 9,
+    };
+    let json = serde_json::to_value(&state).unwrap();
+    assert_eq!(
+        json["workspaces"][0]["tabs"][0]["stamps"],
+        serde_json::json!({"opened": 5, "active": 9})
+    );
+    assert!(json["workspaces"][1]["tabs"][0].get("stamps").is_none());
+    let back: SavedState = serde_json::from_value(json).unwrap();
+    assert_eq!(back.workspaces, state.workspaces);
+    assert!(back.workspaces[1].tabs[0].stamps.is_unset());
 }

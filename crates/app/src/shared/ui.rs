@@ -5,6 +5,7 @@
 //!
 //! Views use these instead of ad-hoc colors so every screen looks alike.
 
+use crate::shared::button::ActionButton;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
@@ -103,7 +104,8 @@ impl Palette {
         let clear = glass.transparency.clamp(0., 1.);
         let opacity = glass.opacity.clamp(0., 1.);
         let fade = |solid: f32, floor: f32| solid - (solid - floor) * clear;
-        let opaque = t.solid || t.oled;
+        let opaque =
+            gentle_core::glass::opaque(t.solid || t.oled, clear, cfg!(target_os = "windows"));
         // Cards lean toward the text color with a hint of the accent.
         let tint = mix(t.fg, t.accent, 0.6);
         let tinted = |amount: f32| mix(t.bg, tint, amount);
@@ -557,6 +559,19 @@ pub fn apply_theme(cx: &mut App) {
         theme.radius = px(8. * scale);
         theme.radius_lg = px(12. * scale);
     });
+    // Windows only: the acrylic blur comes and goes with what shows through
+    // (`themes::window_background`). After this update, so a window being
+    // updated now (Configuration's) is reached too.
+    if cfg!(target_os = "windows") {
+        let background = themes::window_background();
+        cx.defer(move |cx| {
+            for window in cx.windows() {
+                let _ = window.update(cx, |_, window, _| {
+                    window.set_background_appearance(background)
+                });
+            }
+        });
+    }
 }
 
 // ── Building blocks ────────────────────────────────────────────────────────
@@ -805,7 +820,17 @@ pub fn action_keys(
     let keys: Vec<String> = shown
         .keystrokes()
         .iter()
-        .map(|key| Kbd::format(key.as_keystroke()))
+        .map(|key| {
+            let key = key.as_keystroke();
+            let text = Kbd::format(key);
+            // The Kit names the platform key `Win` off macOS; Linux calls it
+            // Super (the command key setting can bind it).
+            if cfg!(target_os = "linux") && key.modifiers.platform {
+                text.replacen("Win", "Super", 1)
+            } else {
+                text
+            }
+        })
         .collect();
     Some(keys.join(" ").into())
 }
@@ -1228,35 +1253,95 @@ pub fn segmented(
     selected: Option<usize>,
     on_select: impl Fn(&usize, &mut gpui_kit::Window, &mut App) + 'static,
 ) -> Div {
+    segmented_options(
+        id,
+        labels.iter().map(|label| (None, label.clone().into())),
+        selected,
+        on_select,
+    )
+}
+
+/// [`segmented`] with an icon before each label ("📁 This project",
+/// "🌐 All").
+pub fn segmented_icons(
+    id: &'static str,
+    options: &[(IconName, impl Into<SharedString> + Clone)],
+    selected: Option<usize>,
+    on_select: impl Fn(&usize, &mut gpui_kit::Window, &mut App) + 'static,
+) -> Div {
+    segmented_options(
+        id,
+        options
+            .iter()
+            .map(|(icon, label)| (Some(*icon), label.clone().into())),
+        selected,
+        on_select,
+    )
+}
+
+fn segmented_options(
+    id: &'static str,
+    options: impl Iterator<Item = (Option<IconName>, SharedString)>,
+    selected: Option<usize>,
+    on_select: impl Fn(&usize, &mut gpui_kit::Window, &mut App) + 'static,
+) -> Div {
     use gpui_kit::{InteractiveElement as _, StatefulInteractiveElement as _};
     let on_select = std::rc::Rc::new(on_select);
     div()
         .flex()
         .flex_row()
         .flex_shrink_0()
-        .p(px(2.))
+        .items_center()
+        .p(px(3.))
         .gap(px(2.))
         .rounded_lg()
         .bg(well())
         .border_1()
         .border_color(border())
-        .children(labels.iter().enumerate().map(|(i, label)| {
-            let label: SharedString = label.clone().into();
+        .children(options.enumerate().map(|(i, (icon, label))| {
             let active = Some(i) == selected;
             let on_select = on_select.clone();
             div()
                 .id((id, i))
-                .px_2p5()
-                .py_1()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .px_3()
+                .py(px(5.))
                 .rounded_md()
+                .border_1()
                 .cursor_pointer()
                 .text_xs()
                 .whitespace_nowrap()
-                .when(active, |d| d.bg(raised()).text_color(fg()))
+                // The chosen option stands on a raised chip edged with the
+                // accent; the others light up under the mouse.
+                .when(active, |d| {
+                    d.bg(raised())
+                        .border_color(accent().opacity(0.4))
+                        .text_color(fg())
+                        .font_weight(FontWeight::MEDIUM)
+                        .shadow(vec![BoxShadow {
+                            color: backdrop().opacity(0.18),
+                            offset: point(px(0.), px(1.)),
+                            blur_radius: px(2.),
+                            spread_radius: px(0.),
+                            inset: false,
+                        }])
+                })
                 .when(!active, |d| {
-                    d.text_color(muted()).hover(|d| d.text_color(fg()))
+                    d.border_color(gpui_kit::transparent_black())
+                        .text_color(muted())
+                        .hover(|d| d.bg(surface_hover()).text_color(fg()))
                 })
                 .on_click(move |_, window, cx| on_select(&i, window, cx))
+                .when_some(icon, |d, icon| {
+                    d.child(Icon::new(icon).xsmall().text_color(if active {
+                        accent()
+                    } else {
+                        faint()
+                    }))
+                })
                 .child(label)
         }))
 }
@@ -1276,7 +1361,6 @@ pub fn adaptive_segmented(
     compact: bool,
     on_select: impl Fn(&usize, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    use gpui_kit::component::button::{Button, ButtonVariants as _};
     use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 
     if compact {
@@ -1285,7 +1369,7 @@ pub fn adaptive_segmented(
             || "View mode".to_string(),
             |label| format!("View mode: {label}"),
         );
-        Button::new(id)
+        ActionButton::new(id)
             .ghost()
             .xsmall()
             .icon(Icon::new(IconName::Ellipsis))

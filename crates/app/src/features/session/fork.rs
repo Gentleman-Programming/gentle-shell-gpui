@@ -1,15 +1,15 @@
 //! Native /fork selector. The backend supplies stable entry ids rather
 //! than the transcript's display indexes.
 
+use crate::shared::button::ActionButton;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use gentle_core::sessions::fork::{ForkMessage, candidates};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::json;
@@ -410,7 +410,7 @@ impl Render for ForkView {
                                 .child(self.title.clone()),
                         )
                         .child(
-                            Button::new("fork-close")
+                            ActionButton::new("fork-close")
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::X))
@@ -464,14 +464,13 @@ impl Render for ForkView {
                                 }),
                         )
                         .child(
-                            Button::new("fork-cancel")
-                                .ghost()
+                            ActionButton::new("fork-cancel")
                                 .small()
                                 .label(if creating { close } else { cancel })
                                 .on_click(cx.listener(|_, _, _, cx| cx.emit(ForkEvent))),
                         )
                         .child(
-                            Button::new("fork-create")
+                            ActionButton::new("fork-create")
                                 .primary()
                                 .small()
                                 .icon(Icon::new(IconName::GitBranch))

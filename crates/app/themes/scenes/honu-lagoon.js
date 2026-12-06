@@ -71,14 +71,48 @@ const swaying = (art, t, i) => ({
   },
 });
 
+// Which cells hold a rising bubble (1, by y * cols + x), worked out once
+// per frame, not per cell.
+let bubbles = { t: NaN, cols: 0, rows: 0, at: new Uint8Array(0) };
+const bubblesAt = (cols, rows, t) => {
+  if (bubbles.t !== t || bubbles.cols !== cols || bubbles.rows !== rows) {
+    const at = new Uint8Array(cols * rows);
+    for (let i = 0; i < 9; i++) {
+      const x = Math.floor(hash(i, 31) * cols) + Math.round(Math.sin(t + i));
+      const y = Math.round(rows - ((t * 1.8 * (1 + hash(i, 32)) + hash(i, 33) * rows) % (rows + 4)));
+      if (x >= 0 && x < cols && y >= 0 && y < rows) at[y * cols + x] = 1;
+    }
+    bubbles = { t, cols, rows, at };
+  }
+  return bubbles.at;
+};
+// What never changes for a window size, per cell (y * cols + x): a
+// twinkling star's seed as a number, else matrix()'s dash or nothing.
+let rest = { cols: 0, rows: 0, at: [] };
+const restOf = (cols, rows) => {
+  if (rest.cols !== cols || rest.rows !== rows) {
+    const at = [];
+    for (let y = 0; y < rows; y++)
+      for (let x = 0; x < cols; x++) {
+        const seed = hash(x, y, 9);
+        at.push(seed < .006 ? seed : matrix(x, y, cols, '#e8fbff'));
+      }
+    rest = { cols, rows, at };
+  }
+  return rest.at;
+};
+const RISING = { ch: '.', fg: '#cdeefa', a: .35 };
+const BUBBLE = { ch: 'o', fg: '#e8fbff', a: .65 };
+
 SCENES['honu-lagoon'] = {
   size: 18, // (the creatures keep the reference picture's scale)
   cell: (x, y, cols, rows, t) => {
-    for (let i = 0; i < 9; i++)
-      if (x === Math.floor(hash(i, 31) * cols) + Math.round(Math.sin(t + i))
-        && y === Math.round(rows - ((t * 1.8 * (1 + hash(i, 32)) + hash(i, 33) * rows) % (rows + 4)))) return { ch: 'o', fg: '#e8fbff', a: .65 };
-    if (rising(x, y, t, .5, .008)) return { ch: '.', fg: '#cdeefa', a: .35 };
-    return twinkle(x, y, t, '#e8fbff', .006) ?? matrix(x, y, cols, '#e8fbff');
+    if (bubblesAt(cols, rows, t)[y * cols + x]) return BUBBLE;
+    if (rising(x, y, t, .5, .008)) return RISING;
+    const rest = restOf(cols, rows)[y * cols + x];
+    if (typeof rest !== 'number') return rest;
+    // twinkle(x, y, t, '#e8fbff', .006), its seed looked up
+    return { ch: rest < .006 / 3 ? '+' : '.', fg: '#e8fbff', a: .2 + .5 * (.5 + .5 * Math.sin(t * (1 + rest * 200) + rest * 1000)) };
   },
   sprites: (cols, rows, t) => {
     const T = REEF_THINGS, F = REEF_FRAMES, out = [];

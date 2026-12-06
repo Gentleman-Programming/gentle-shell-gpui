@@ -4,6 +4,10 @@
 //! workspace with a match opens.
 
 use super::parts::INDENT;
+
+/// Tallest one workspace's tab list grows in the Accordion (at 100%)
+/// while other workspaces are listed: about a dozen rows.
+const GROUP_MAX_HEIGHT: f32 = 360.;
 use super::*;
 use crate::shared::language;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -36,7 +40,17 @@ impl Workspace {
                 continue;
             }
             // The indent guide: a tree's, under the workspace's chevron.
+            // With other workspaces listed, a long one scrolls on its own so
+            // the headings after it stay in reach.
+            let bounded = !searching && self.spaces.len() > 1;
             let mut guide = v_flex()
+                .id(("accordion-tabs", space.index))
+                .track_scroll(&self.tab_list.group_scroll(space.index))
+                .when(bounded, |guide| {
+                    guide
+                        .max_h(rems(GROUP_MAX_HEIGHT / 16.))
+                        .overflow_y_scroll()
+                })
                 .flex_none()
                 .ml(rems(10. / 16.))
                 .pl(rems(4. / 16.))
@@ -77,7 +91,6 @@ impl Workspace {
                     .child(list)
                     .vertical_scrollbar(&self.tab_list.scroll),
             )
-            .child(self.global_activity_row(cx))
             .child(self.new_tab_tiles(("sidebar-add-agent", "sidebar-add-terminal"), cx))
             .into_any_element()
     }

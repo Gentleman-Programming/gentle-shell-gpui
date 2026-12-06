@@ -1,9 +1,9 @@
 //! Extension dialogs (`select`, `confirm`, `input`, `editor`): the card over
 //! the composer and its keyboard handling.
 
+use crate::shared::button::ActionButton;
 use gentle_core::questionnaire::{self, Step};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -12,7 +12,7 @@ use pi_rpc::{UiAnswer, UiMethod};
 
 use crate::features::session::SessionView;
 use crate::shared::language;
-use crate::shared::ui;
+use crate::shared::ui::{self, ScrollArea as _};
 
 impl SessionView {
     fn dialog_cursor(&self) -> usize {
@@ -183,10 +183,9 @@ impl SessionView {
                         let primary = !primary_used;
                         primary_used = true;
                         actions = actions.child(
-                            Button::new(("dialog-action", i))
+                            ActionButton::new(("dialog-action", i))
                                 .small()
                                 .when(primary, |b| b.primary())
-                                .when(!primary, |b| b.ghost())
                                 .selected(selected)
                                 .label(option.clone())
                                 .on_click(choose),
@@ -199,6 +198,7 @@ impl SessionView {
                     let is_current = current.is_some_and(|c| option_matches(option, c));
                     rows = rows.child(
                         ui::option_row(("option", i), selected)
+                            .debug_selector(move || format!("dialog-option-{i}"))
                             .when_some(checkbox, |this, (checked, _)| {
                                 this.child(checkbox_box(checked))
                             })
@@ -251,7 +251,7 @@ impl SessionView {
                         h_flex()
                             .gap_2()
                             .child(
-                                Button::new("confirm-yes")
+                                ActionButton::new("confirm-yes")
                                     .primary()
                                     .small()
                                     .icon(Icon::new(IconName::Check))
@@ -261,8 +261,7 @@ impl SessionView {
                                     })),
                             )
                             .child(
-                                Button::new("confirm-no")
-                                    .ghost()
+                                ActionButton::new("confirm-no")
                                     .small()
                                     .label(language::text(cx, "session.dialogs.no"))
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -306,7 +305,7 @@ impl SessionView {
                     )
                     .child(
                         h_flex().justify_end().child(
-                            Button::new("dialog-submit")
+                            ActionButton::new("dialog-submit")
                                 .primary()
                                 .small()
                                 .label(language::text(cx, "session.dialogs.submit"))
@@ -324,6 +323,7 @@ impl SessionView {
         let waiting = self.extension.dialogs.len() - 1;
         let more_waiting = language::text(cx, "session.dialogs.more_waiting");
         let footer = h_flex()
+            .flex_shrink_0()
             .gap_3()
             .pt_2()
             .border_t_1()
@@ -351,8 +351,8 @@ impl SessionView {
                 this.child(ui::chip(format!("{waiting} {more_waiting}"), ui::warning()))
             })
             .child(
-                Button::new("dialog-cancel")
-                    .ghost()
+                ActionButton::new("dialog-cancel")
+                    .debug_selector(|| "dialog-cancel".into())
                     .xsmall()
                     .label(language::text(cx, "session.dialogs.cancel"))
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -361,6 +361,9 @@ impl SessionView {
             );
 
         let card = v_flex()
+            .debug_selector(|| "extension-dialog".into())
+            .min_h_0()
+            .max_h_full()
             .w_full()
             .gap_3()
             .p_4()
@@ -369,9 +372,21 @@ impl SessionView {
             .border_color(ui::accent().opacity(0.45))
             .bg(ui::surface())
             .shadow_lg()
-            .when_some(progress, |this, progress| this.child(progress))
-            .child(header)
-            .child(body)
+            .when_some(progress, |this, progress| {
+                this.child(progress.flex_shrink_0())
+            })
+            .map(|card| match dialog.method {
+                UiMethod::Select { .. } => card.child(
+                    v_flex()
+                        .id(SharedString::from(format!("dialog-content-{}", dialog.id)))
+                        .min_h_0()
+                        .scroll_y()
+                        .gap_3()
+                        .child(header)
+                        .child(body),
+                ),
+                _ => card.child(header).child(body),
+            })
             .child(footer);
         Some(
             ui::pop_in(

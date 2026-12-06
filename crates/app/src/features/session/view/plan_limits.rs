@@ -3,12 +3,12 @@
 //! just after the effort picker, sharing the Usage screen's data. A profile
 //! that routes to several providers lists each one, most pressing first.
 
+use crate::shared::button::ActionButton;
 use std::collections::BTreeMap;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::popover::{Popover, PopoverState};
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
 use gentle_core::usage::subscription::{
@@ -404,7 +404,7 @@ impl SessionView {
                 // Header, right side: "See all →" opens Usage & stats and
                 // closes the card (text only, no icon).
                 let weak = weak_see_all.clone();
-                Button::new("plan-see-all")
+                ActionButton::new("plan-see-all")
                     .ghost()
                     .xsmall()
                     .label(see_all_label.clone())

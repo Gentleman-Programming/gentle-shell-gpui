@@ -10,7 +10,7 @@ use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 
 use super::SettingsView;
-use super::layout::{control, section};
+use super::layout::{Tone, note, section_described, setting, stacked};
 use crate::features::browser::external;
 use crate::platform::browsers;
 use crate::shared::{language, ui};
@@ -50,20 +50,14 @@ impl SettingsView {
             .iter()
             .map(|choice| language::text(cx, label_key(*choice)))
             .collect();
-        let section = section(
+        let section = section_described(
             IconName::Globe,
             language::text(cx, "settings.devices.browser.section"),
+            language::text(cx, "settings.devices.browser.description"),
         )
-        .child(
-            div()
-                .pb_1()
-                .text_xs()
-                .text_color(ui::muted())
-                .child(language::text(cx, "settings.devices.browser.description")),
-        )
-        .child(control(
+        .child(setting(
             language::text(cx, "settings.devices.browser.open_pages"),
-            false,
+            None,
             ui::segmented(
                 "agent-pages",
                 &labels,
@@ -75,22 +69,16 @@ impl SettingsView {
             ),
         ));
         if pages != AgentPages::Browser {
-            return section.child(div().pt_2().text_xs().text_color(ui::faint()).child(
+            return section.child(div().pt_2().child(note(
+                Tone::Info,
                 language::text(cx, "settings.devices.browser.choose_browser"),
-            ));
+            )));
         }
-        section.child(
-            v_flex()
-                .pt_2()
-                .gap_0p5()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(ui::muted())
-                        .child(language::text(cx, "settings.devices.browser.which")),
-                )
-                .child(self.browser_list(cx)),
-        )
+        section.child(stacked(
+            language::text(cx, "settings.devices.browser.which"),
+            None,
+            self.browser_list(cx),
+        ))
     }
 
     /// System default, then every browser found here; the chosen one has

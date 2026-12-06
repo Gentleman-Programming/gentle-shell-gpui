@@ -6,18 +6,18 @@
 //! does not advertise the methods shows the update notice and no selector
 //! (issue #312).
 
+use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use pi_rpc::desktop_rpc::{DesktopErrorCode, DesktopMethod, Telemetry, TelemetryToggle};
 
 use super::SettingsView;
-use super::layout::section;
+use super::layout::{Tone, actions, note, section, setting, switch};
 use crate::features::session::{ReadFailure, ReadOutcome, ReadRequest, ReadSupport, ReadTicket};
-use crate::shared::{language, ui};
+use crate::shared::language;
 
 /// gentle-ai's telemetry page: what is sent, what never is, and how to opt out.
 const DOCS: &str = "https://github.com/Gentleman-Programming/gentle-ai/blob/main/docs/telemetry.md";
@@ -302,7 +302,7 @@ impl SettingsView {
             .session
             .as_ref()
             .map(|session| session.read(cx).read_support(DesktopMethod::GetTelemetry));
-        let (drawing, note) = {
+        let (drawing, sentence) = {
             let text = |key: &'static str| language::text(cx, key);
             let drawing = shown(
                 support,
@@ -313,68 +313,44 @@ impl SettingsView {
             let note = note_of(&drawing, &text);
             (drawing, note)
         };
-        let toggle = vec![
-            language::text(cx, "settings.toggle.off"),
-            language::text(cx, "settings.toggle.on"),
-        ];
         let pending = self.telemetry.pending.is_some();
         // A locked policy is drawn inert: it is not clickable, and it is dimmed.
         let selector = match &drawing {
-            Shown::Reported(row) => Some(div().when(row.locked, |d| d.opacity(0.5)).child(
-                ui::segmented(
+            Shown::Reported(row) => Some(
+                switch(
                     "usage-telemetry",
-                    &toggle,
-                    row.selected,
-                    cx.listener(|this, index: &usize, _, cx| this.set_telemetry(*index == 1, cx)),
-                ),
-            )),
+                    row.selected == Some(1),
+                    cx.listener(|this, on: &bool, _, cx| this.set_telemetry(*on, cx)),
+                )
+                .disabled(row.locked),
+            ),
             _ => None,
         };
         section(
             IconName::Activity,
             language::text(cx, "settings.general.telemetry.section"),
         )
+        .child(setting(
+            language::text(cx, "settings.general.telemetry.send_usage"),
+            Some(language::text(cx, "settings.general.telemetry.note").into()),
+            h_flex()
+                .gap_2()
+                .when(pending, |d| d.child(Spinner::new().xsmall()))
+                .when_some(selector, |d, selector| d.child(selector)),
+        ))
+        .when_some(sentence, |d, text| d.child(note(Tone::Info, text)))
+        .when_some(self.telemetry.notice.clone(), |d, notice| {
+            d.child(div().pt_2().child(note(Tone::Danger, notice)))
+        })
         .child(
-            v_flex()
-                .gap_1p5()
-                .child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(ui::muted())
-                                .child(language::text(cx, "settings.general.telemetry.send_usage")),
-                        )
-                        .when_some(selector, |d, selector| d.child(selector))
-                        .when(pending, |d| d.child(Spinner::new().xsmall())),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(ui::faint())
-                        .child(language::text(cx, "settings.general.telemetry.note")),
-                )
-                .when_some(note, |d, note| {
-                    d.child(div().text_xs().text_color(ui::muted()).child(note))
-                })
-                .when_some(self.telemetry.notice.clone(), |d, notice| {
-                    d.child(div().text_xs().text_color(ui::danger()).child(notice))
-                })
-                // A row of its own, like the Gentle Shell section's folder
-                // links: a column would stretch the button and center it.
-                .child(
-                    h_flex().child(
-                        Button::new("telemetry-docs")
-                            .ghost()
-                            .small()
-                            .icon(Icon::new(IconName::ExternalLink))
-                            .label(language::text(cx, "settings.general.telemetry.docs"))
-                            .on_click(|_, _, cx| cx.open_url(DOCS)),
-                    ),
-                )
-                .into_any_element(),
+            actions().mt_3().child(
+                ActionButton::new("telemetry-docs")
+                    .secondary()
+                    .small()
+                    .icon(Icon::new(IconName::ExternalLink))
+                    .label(language::text(cx, "settings.general.telemetry.docs"))
+                    .on_click(|_, _, cx| cx.open_url(DOCS)),
+            ),
         )
     }
 }

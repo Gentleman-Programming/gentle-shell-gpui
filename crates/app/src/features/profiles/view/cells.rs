@@ -1,15 +1,13 @@
 //! The route table's model, effort and tier cells and their menus; the
 //! model picker itself is `model_menu`.
 
+use crate::shared::button::ActionButton;
 use gentle_core::profiles::{
     ORCHESTRATOR, RouteEntry, THINKING_LEVELS, clamp_level, is_review_role,
 };
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex,
-};
+use gpui_kit::component::{ActiveTheme as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -78,7 +76,7 @@ impl ProfilesView {
         } else {
             ui::muted()
         };
-        let trigger = Button::new(SharedString::from(format!("model-{key}")))
+        let trigger = ActionButton::new(SharedString::from(format!("model-{key}")))
             .ghost()
             .xsmall()
             .w_full()
@@ -168,7 +166,7 @@ impl ProfilesView {
         let key = key.to_string();
         let toggle_key = key.clone();
         let current = current.ok().flatten();
-        let trigger = Button::new(SharedString::from(format!("effort-{key}")))
+        let trigger = ActionButton::new(SharedString::from(format!("effort-{key}")))
             .ghost()
             .xsmall()
             .w_full()
@@ -303,7 +301,7 @@ impl ProfilesView {
         let fast = tier == Some("fast");
         let key = key.to_string();
         cell.child(
-            Button::new(SharedString::from(format!("tier-{key}")))
+            ActionButton::new(SharedString::from(format!("tier-{key}")))
                 .xsmall()
                 .when(fast, |b| b.outline().selected(true))
                 .when(!fast, |b| b.ghost())

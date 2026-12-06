@@ -1,8 +1,10 @@
 //! The display server the window uses on Linux: X11, through XWayland under
 //! a Wayland session, so the in-app browser can embed WebKitGTK as a child
 //! window (Wayland has none). `GENTLE_SHELL_GPUI_WAYLAND=1` keeps it on
-//! Wayland (`gentle_core::display_server::linux_window`). Only GPUI is told:
-//! the process keeps `WAYLAND_DISPLAY`, so terminals and agents still run
+//! Wayland, and so does WSLg unless that is `0`, since its XWayland windows
+//! wear a frame the app can't remove
+//! (`gentle_core::display_server::linux_window`). Only GPUI is told: the
+//! process keeps `WAYLAND_DISPLAY`, so terminals and agents still run
 //! Wayland programs natively.
 
 use gentle_core::display_server::DisplayServer;
@@ -16,6 +18,7 @@ pub fn window() -> DisplayServer {
         std::env::var_os("WAYLAND_DISPLAY").as_deref(),
         std::env::var_os("DISPLAY").as_deref(),
         std::env::var_os(gentle_core::display_server::NATIVE_WAYLAND_ENV).as_deref(),
+        std::env::var_os("WSL_DISTRO_NAME").as_deref(),
     )
 }
 

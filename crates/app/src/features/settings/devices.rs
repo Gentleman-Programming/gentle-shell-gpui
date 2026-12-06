@@ -3,14 +3,14 @@
 //! device hub, agent-device) into the app's folder; the work itself is
 //! `setup::devices`, the panel and the hub are `features::devices`.
 
+use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::layout::{row, section};
+use super::layout::{self, Tone, actions, note, section_described, setting, status_row};
 use super::{SettingsEvent, SettingsView};
 use crate::features::onboarding::OnboardingEvent;
 use crate::features::setup::Words;
@@ -147,47 +147,22 @@ impl SettingsView {
         on: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        let toggle = vec![
-            language::text(cx, "settings.toggle.off"),
-            language::text(cx, "settings.toggle.on"),
-        ];
-        v_flex()
-            .pt_2()
-            .gap_0p5()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .w(rems(160. / 16.))
-                            .flex_shrink_0()
-                            .text_sm()
-                            .text_color(ui::fg())
-                            .child(label),
-                    )
-                    .child(ui::segmented(
-                        id,
-                        &toggle,
-                        Some(usize::from(on)),
-                        cx.listener(move |this, index: &usize, _, cx| {
-                            this.set_device_switch(switch, *index == 1, cx)
-                        }),
-                    )),
-            )
-            .child(div().text_xs().text_color(ui::faint()).child(hint))
+        setting(
+            label,
+            Some(hint.into()),
+            layout::switch(
+                id,
+                on,
+                cx.listener(move |this, on: &bool, _, cx| this.set_device_switch(switch, *on, cx)),
+            ),
+        )
     }
 
     pub(super) fn devices_section(&self, cx: &mut Context<Self>) -> Div {
-        let section = section(
+        let section = section_described(
             IconName::Smartphone,
             language::text(cx, "settings.devices.section"),
-        )
-        .child(
-            div()
-                .pb_1()
-                .text_xs()
-                .text_color(ui::muted())
-                .child(language::text(cx, "settings.devices.description")),
+            language::text(cx, "settings.devices.description"),
         );
         let Some(status) = &self.devices.status else {
             return section.child(
@@ -225,6 +200,7 @@ impl SettingsView {
             None => language::text(cx, "settings.devices.android_missing"),
         };
         let ffmpeg_missing = status.ffmpeg.is_none() && status.android_sdk.is_some();
+        let met = |ok: bool| if ok { Tone::Success } else { Tone::Warning };
         section
             .child(self.device_switch(
                 "devices-use",
@@ -250,12 +226,20 @@ impl SettingsView {
                 prefs.agents,
                 cx,
             ))
-            .child(div().h_2())
-            .child(row("Node.js", node))
-            .child(row(language::text(cx, "settings.devices.ios"), ios))
-            .child(row("Android SDK", android))
-            .child(row(
+            .child(status_row("Node.js", met(status.node_ok()), node))
+            .child(status_row(
+                language::text(cx, "settings.devices.ios"),
+                met(status.ios.is_ok()),
+                ios,
+            ))
+            .child(status_row(
+                "Android SDK",
+                met(status.android_sdk.is_some()),
+                android,
+            ))
+            .child(status_row(
                 "ffmpeg",
+                met(status.ffmpeg.is_some()),
                 match &status.ffmpeg {
                     Some(path) => path.display().to_string(),
                     None => language::text(cx, "settings.devices.ffmpeg_missing"),
@@ -263,10 +247,10 @@ impl SettingsView {
             ))
             .when(ffmpeg_missing, |d| {
                 d.child(
-                    h_flex().pt_2().child(
-                        Button::new("devices-ffmpeg")
+                    actions().mt_2().child(
+                        ActionButton::new("devices-ffmpeg")
                             .small()
-                            .ghost()
+                            .secondary()
                             .icon(Icon::new(IconName::SquareTerminal))
                             .label(format!(
                                 "{} ({})",
@@ -306,9 +290,7 @@ impl SettingsView {
                 d.child(
                     div()
                         .pt_2()
-                        .text_xs()
-                        .text_color(if ok { ui::success() } else { ui::danger() })
-                        .child(text),
+                        .child(note(if ok { Tone::Success } else { Tone::Danger }, text)),
                 )
             })
     }

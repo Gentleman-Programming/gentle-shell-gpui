@@ -2,14 +2,14 @@
 //! and the player in the app's own folder), the sampled instruments, and
 //! Remove. The work itself is `setup::music`; playing is the title bar's ♪.
 
+use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::layout::{row, section};
+use super::layout::{Tone, actions, note, row, section_described};
 use super::{SettingsEvent, SettingsView};
 use crate::features::setup::Words;
 use crate::features::setup::music::{self, MusicStatus};
@@ -103,24 +103,16 @@ impl SettingsView {
     }
 
     pub(super) fn music_section(&self, cx: &mut Context<Self>) -> Div {
-        let section =
-            section(
-                IconName::Music,
-                language::text(cx, "settings.integrations.music.section"),
-            )
-            .child(div().pb_2().text_xs().text_color(ui::muted()).child(
-                language::text(cx, "settings.integrations.music.description"),
-            ));
+        let section = section_described(
+            IconName::Music,
+            language::text(cx, "settings.integrations.music.section"),
+            language::text(cx, "settings.integrations.music.description"),
+        );
         if !music::supported() {
-            return section.child(
-                div()
-                    .text_xs()
-                    .text_color(ui::faint())
-                    .child(language::text(
-                        cx,
-                        "settings.integrations.music.unsupported",
-                    )),
-            );
+            return section.child(note(
+                Tone::Info,
+                language::text(cx, "settings.integrations.music.unsupported"),
+            ));
         }
         let Some(status) = &self.music.status else {
             return section.child(
@@ -150,9 +142,9 @@ impl SettingsView {
             )
         };
         let action = |id: &'static str, icon: IconName, label: String| {
-            Button::new(id)
+            ActionButton::new(id)
                 .small()
-                .ghost()
+                .secondary()
                 .icon(Icon::new(icon))
                 .label(label)
                 .disabled(busy)
@@ -178,27 +170,8 @@ impl SettingsView {
                 },
             ))
             .child(
-                h_flex()
-                    .pt_3()
-                    .gap_2()
-                    .flex_wrap()
-                    .when(!status.usable(), |d| {
-                        d.child(
-                            Button::new("music-install")
-                                .small()
-                                .primary()
-                                .icon(Icon::new(IconName::ArrowDown))
-                                .label(language::text(cx, "settings.integrations.music.install"))
-                                .disabled(busy)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let label = language::text(
-                                        cx,
-                                        "settings.integrations.music.job_install",
-                                    );
-                                    this.run_music(label, music::install, cx)
-                                })),
-                        )
-                    })
+                actions()
+                    .mt_3()
                     .when(status.usable() && !status.samples, |d| {
                         d.child(
                             action(
@@ -252,7 +225,24 @@ impl SettingsView {
                             language::text(cx, "settings.integrations.music.check_again"),
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.refresh_music(cx))),
-                    ),
+                    )
+                    .when(!status.usable(), |d| {
+                        d.child(
+                            ActionButton::new("music-install")
+                                .small()
+                                .primary()
+                                .icon(Icon::new(IconName::ArrowDown))
+                                .label(language::text(cx, "settings.integrations.music.install"))
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let label = language::text(
+                                        cx,
+                                        "settings.integrations.music.job_install",
+                                    );
+                                    this.run_music(label, music::install, cx)
+                                })),
+                        )
+                    }),
             )
             .when_some(self.music.job.clone(), |d, job| {
                 d.child(
@@ -279,9 +269,7 @@ impl SettingsView {
                 d.child(
                     div()
                         .pt_2()
-                        .text_xs()
-                        .text_color(if ok { ui::success() } else { ui::danger() })
-                        .child(text),
+                        .child(note(if ok { Tone::Success } else { Tone::Danger }, text)),
                 )
             })
     }

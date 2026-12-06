@@ -3,14 +3,14 @@
 //! minimap, more), the style panel top-right (stroke and fill colors, fill
 //! style, opacity, pen type, size) and the minimap.
 
+use crate::shared::button::ActionButton;
 use std::path::PathBuf;
 
 use gentle_core::canvas::{Color, Controls, Fill, Kind, OPACITIES, Pen, Rect, SIZES, Shape};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 
 use super::paint::{self, Affine, Chrome, Item};
@@ -753,7 +753,7 @@ impl CanvasView {
             .child(div().w(px(1.)).h(px(18.)).mx_1().bg(ui::border()))
             .child(
                 div().child(
-                    gpui_kit::component::button::Button::new("canvas-more")
+                    ActionButton::new("canvas-more")
                         .ghost()
                         .small()
                         .icon(Icon::new(IconName::Ellipsis))

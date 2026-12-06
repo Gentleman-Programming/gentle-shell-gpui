@@ -1,8 +1,8 @@
 //! Sign-in flow screen: auth URL, device code, log, prompts and outcome.
 
+use crate::shared::button::ActionButton;
 use gentle_core::login_options::default_option;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
@@ -69,9 +69,8 @@ impl ProvidersView {
                     )
                     .child(
                         h_flex().child(
-                            Button::new("open-url")
+                            ActionButton::new("open-url")
                                 .small()
-                                .ghost()
                                 .icon(Icon::new(IconName::ExternalLink))
                                 .label(language::text(cx, "providers.flow.open_again"))
                                 .on_click(move |_, _, cx| cx.open_url(&url)),
@@ -102,9 +101,8 @@ impl ProvidersView {
                     )
                     .child(
                         h_flex().child(
-                            Button::new("open-device")
+                            ActionButton::new("open-device")
                                 .small()
-                                .ghost()
                                 .icon(Icon::new(IconName::ExternalLink))
                                 .label(language::text(cx, "providers.flow.open_verification"))
                                 .on_click(move |_, _, cx| cx.open_url(&uri)),
@@ -199,7 +197,7 @@ impl ProvidersView {
                                     ),
                             )
                             .child(
-                                Button::new("auth-submit")
+                                ActionButton::new("auth-submit")
                                     .primary()
                                     .icon(Icon::new(IconName::ArrowRight))
                                     .label(language::text(cx, "providers.flow.continue"))

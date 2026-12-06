@@ -6,13 +6,13 @@
 //! composer is narrow or a side is empty). The header folds the card, a
 //! section's label folds that section.
 
+use crate::shared::button::ActionButton;
 use std::time::Duration;
 
 use gentle_core::todo_view::{self, Progress, Step};
 use gentle_core::tools::TodoTask;
 use gentle_core::transcript::ToolStatus;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -239,7 +239,9 @@ impl SessionView {
             ui::card()
                 .debug_selector(|| "todo-board".into())
                 .w_full()
-                .max_w(rems(720. / 16.))
+                .when_some(super::super::chat_width::cap(720., cx), |d, max| {
+                    d.max_w(max)
+                })
                 .mb_2()
                 .child(self.board_header(cx))
                 .children(body)
@@ -358,7 +360,8 @@ impl SessionView {
         let agents = self.board_agents(cx);
         let jobs = self.board_jobs(cx);
         let files = self.board_files(cx);
-        let two = f32::from(super::composer_width(self.pane_width.get(), rem_size))
+        let max = super::super::chat_width::cap(super::COMPOSER_MAX, cx);
+        let two = f32::from(super::composer_width(self.pane_width.get(), rem_size, max))
             >= f32::from(rems(TWO_COLUMNS / 16.).to_pixels(rem_size));
         let split = two
             && (todos.is_some() || agents.is_some())
@@ -647,7 +650,7 @@ impl SessionView {
                 let open_id = id.clone();
                 let stop_id = id.clone();
                 let action = |key: String, label: String| {
-                    Button::new(SharedString::from(key))
+                    ActionButton::new(SharedString::from(key))
                         .ghost()
                         .xsmall()
                         .label(label)

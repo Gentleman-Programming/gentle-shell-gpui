@@ -5,13 +5,13 @@
 //! floating text field for renames. Each kind paints its lines as
 //! [`Shape`]s and puts its cards on top as elements.
 
+use crate::shared::button::ActionButton;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Instant;
 
 use gentle_core::genui::layout::{self, EdgePath, Rect};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, Sizable as _, v_flex};
 use gpui_kit::*;
@@ -515,7 +515,7 @@ impl PanelView {
         if let Some(delay) = motion::frame_delay(
             tweening,
             false,
-            window.is_window_active(),
+            backdrop::window_lets_move(window, cx),
             cx.reduce_motion(),
             backdrop::motion_now(cx),
         ) {
@@ -643,7 +643,7 @@ impl PanelView {
     /// Zoom in, out and fit, floating bottom-left.
     fn canvas_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let control = |id: &'static str, icon: IconName, tip: String| {
-            Button::new(id)
+            ActionButton::new(id)
                 .debug_selector(|| id.into())
                 .ghost()
                 .xsmall()
@@ -1013,20 +1013,24 @@ pub(super) fn pills(
         .into_any_element()
 }
 
-/// The island's actions: ghost buttons in a row.
-pub(super) fn actions(buttons: Vec<Button>) -> AnyElement {
+/// The island's actions: secondary buttons in a row.
+pub(super) fn actions(buttons: Vec<ActionButton>) -> AnyElement {
     gpui_kit::component::h_flex()
         .flex_wrap()
-        .gap_0p5()
+        .gap_1()
         .children(buttons)
         .into_any_element()
 }
 
-/// A ghost button for [`actions`].
-pub(super) fn action(id: &'static str, icon: IconName, label: impl Into<SharedString>) -> Button {
-    Button::new(id)
+/// A secondary button for [`actions`].
+pub(super) fn action(
+    id: &'static str,
+    icon: IconName,
+    label: impl Into<SharedString>,
+) -> ActionButton {
+    ActionButton::new(id)
         .debug_selector(|| id.into())
-        .ghost()
+        .secondary()
         .xsmall()
         .icon(Icon::new(icon))
         .label(label)

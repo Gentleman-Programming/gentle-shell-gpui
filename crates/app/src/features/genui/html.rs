@@ -17,6 +17,7 @@
 //! `/gentle-ui:event` commands, `ui/open-link` asks the user first and
 //! opens the in-app browser, `ui/notifications/size-changed` sizes the page.
 
+use crate::shared::button::ActionButton;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -26,7 +27,6 @@ use gentle_core::genui::apps::{self, Ask, Bridge};
 use gentle_core::genui::html::{self as spec, HtmlSpec};
 use gentle_core::genui::{self, Outcome, Snapshot};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -867,7 +867,7 @@ impl HtmlView {
                     )
                     .when(self.spec.is_some(), |row| {
                         row.child(
-                            Button::new("genui-html-open")
+                            ActionButton::new("genui-html-open")
                                 .primary()
                                 .xsmall()
                                 .icon(Icon::new(IconName::Maximize2))
@@ -898,7 +898,7 @@ impl HtmlView {
             .child(self.title_row().flex_1())
             .child(super::share::tools(&self.env, "html", Self::source, cx))
             .child(
-                Button::new("genui-html-collapse")
+                ActionButton::new("genui-html-collapse")
                     .ghost()
                     .xsmall()
                     .text_color(ui::muted())
@@ -992,14 +992,14 @@ impl HtmlView {
                 h_flex()
                     .gap_2()
                     .child(
-                        Button::new("genui-html-link-cancel")
-                            .ghost()
+                        ActionButton::new("genui-html-link-cancel")
+                            .secondary()
                             .small()
                             .label("Cancel")
                             .on_click(cx.listener(|this, _, _, cx| this.answer_link(false, cx))),
                     )
                     .child(
-                        Button::new("genui-html-link-open")
+                        ActionButton::new("genui-html-link-open")
                             .primary()
                             .small()
                             .icon(Icon::new(IconName::Globe))
@@ -1032,14 +1032,14 @@ impl HtmlView {
                 .when(self.unsent.is_some(), |footer| {
                     footer
                         .child(
-                            Button::new("genui-html-discard")
-                                .ghost()
+                            ActionButton::new("genui-html-discard")
+                                .secondary()
                                 .xsmall()
                                 .label("Discard")
                                 .on_click(cx.listener(|this, _, _, cx| this.discard(cx))),
                         )
                         .child(
-                            Button::new("genui-html-retry")
+                            ActionButton::new("genui-html-retry")
                                 .primary()
                                 .xsmall()
                                 .icon(Icon::new(IconName::RefreshCw))

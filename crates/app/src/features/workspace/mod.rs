@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
@@ -51,8 +51,10 @@ use gentle_core::commands::Screen;
 
 mod actions;
 mod badge;
+mod browser_pane;
 mod closed;
 mod commands;
+mod floating_terminal;
 pub(crate) mod last_tab;
 mod layout;
 mod leader;
@@ -70,10 +72,13 @@ mod sidebar_motion;
 pub mod sidebars;
 mod spaces;
 mod stages;
+pub(crate) mod tab_order;
 mod tab_panel;
 mod tabs;
 mod view;
 mod which_key;
+#[cfg(all(test, unix))]
+pub(crate) use view::tests::{isolated_with_shell, settings_capture_window};
 
 use menu::{OpenMenu, WorkspaceRename};
 
@@ -89,12 +94,14 @@ actions!(
     [
         NewTab,
         NewTerminalTab,
+        ToggleFloatingTerminal,
         NewCanvasTab,
         CloseTab,
         NextTab,
         PrevTab,
         SplitRight,
         TilePane,
+        TogglePaneZoom,
         SplitDown,
         NewAgentPane,
         NewTerminalPane,
@@ -243,6 +250,8 @@ pub(super) enum TabState {
     Built {
         tree: PaneTree<PaneId>,
         focused: PaneId,
+        // Presentation only; the tree and all of its live panes stay in place.
+        zoomed: bool,
     },
 }
 
@@ -272,6 +281,17 @@ impl TabState {
         match self {
             TabState::Built { focused, .. } => Some(*focused),
             TabState::Unbuilt(_) => None,
+        }
+    }
+
+    fn zoomed_pane(&self) -> Option<PaneId> {
+        match self {
+            Self::Built {
+                zoomed: true,
+                focused,
+                ..
+            } => Some(*focused),
+            _ => None,
         }
     }
 
@@ -306,11 +326,20 @@ impl TabState {
     }
 
     pub(super) fn set_built(&mut self, tree: PaneTree<PaneId>, focused: PaneId) {
-        *self = TabState::Built { tree, focused };
+        *self = TabState::Built {
+            tree,
+            focused,
+            zoomed: false,
+        };
     }
 
     pub(super) fn set_focused(&mut self, pane: PaneId) {
-        if let TabState::Built { focused, .. } = self {
+        if let TabState::Built {
+            focused, zoomed, ..
+        } = self
+            && *focused != pane
+        {
+            *zoomed = false;
             *focused = pane;
         }
     }
@@ -319,13 +348,21 @@ impl TabState {
     /// goes to the pane before it when it had focus. `false` when it isn't
     /// here or is the only pane.
     pub(super) fn remove_pane(&mut self, pane: &PaneId) -> bool {
-        let TabState::Built { tree, focused } = self else {
+        let TabState::Built {
+            tree,
+            focused,
+            zoomed,
+        } = self
+        else {
             return false;
         };
         let next = tree.focus_after_close(pane);
         let Some(rest) = tree.clone().without(pane).filter(|_| tree.contains(pane)) else {
             return false;
         };
+        if *focused == *pane || matches!(rest, PaneTree::Leaf(_)) {
+            *zoomed = false;
+        }
         *tree = rest;
         if *focused == *pane
             && let Some(next) = next
@@ -507,6 +544,7 @@ pub struct Workspace {
     panes: HashMap<PaneId, Pane>,
     next_id: usize,
     overlay: Option<(Overlay, Subscription)>,
+    floating_terminal: Option<floating_terminal::FloatingTerminal>,
     /// Agent panes last told their web views may show (see
     /// `sync_web_views`).
     web_shown: std::collections::HashSet<PaneId>,
@@ -575,7 +613,7 @@ pub struct Workspace {
     browser_dock_drag: Option<(f32, f32, f32)>,
     /// The conversation's width as last laid out, and the docked browser
     /// column's as last drawn: together, the room the column may take from.
-    browser_dock_room: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
+    browser_dock_room: Rc<stages::BrowserDockRoom>,
     /// The welcome screen, kept while its "Sign in" shows Providers so closing
     /// Providers returns to it.
     resume_welcome: Option<Entity<WelcomeView>>,
@@ -586,7 +624,7 @@ pub struct Workspace {
     /// While a pane is dragged: the pane under the pointer and where it would
     /// land there.
     drop_hint: Option<(PaneId, DropZone)>,
-    /// Sticky pane mode: hjkl/HJKL/v/s/x act on panes and other keys are
+    /// Sticky pane mode: hjkl/HJKL/v/s/x/z act on panes and other keys are
     /// swallowed until Esc or Enter.
     pane_mode: bool,
     /// Holds keyboard focus during pane mode: it has no input handler (no IME)
@@ -623,6 +661,10 @@ pub struct Workspace {
     /// hiding it can hand focus back to the active pane whatever view inside
     /// it held the keyboard.
     right_sidebar_focus: gpui_kit::FocusHandle,
+    /// Each tab's opening and activity stamps, by tab id ([`tab_order`]).
+    tab_stamps: HashMap<usize, workspaces::TabStamps>,
+    /// The latest stamp given, so the next is always later.
+    last_stamp: u64,
 }
 
 impl EventEmitter<WorkspaceEvent> for Workspace {}
@@ -689,6 +731,8 @@ impl Workspace {
             cx.observe_global::<crate::features::app_update::AppUpdate>(|_, cx| cx.notify()),
             // The water reminder paints over the window while it shows.
             cx.observe_global::<crate::features::hydration::Hydration>(|_, cx| cx.notify()),
+            // The tab order chosen in Configuration redraws the tab lists.
+            cx.observe_global::<tab_order::Choice>(|_, cx| cx.notify()),
             // A language chosen later is read again where the tab bar kept what
             // it last read (a title, a brief, the tab search's prompt): the
             // title poll would get to the titles a second later, and the
@@ -698,15 +742,24 @@ impl Workspace {
                 this.refresh_language(window, cx)
             }),
             // Keep a multi-stage grid filling the window as it resizes. A
-            // lone card keeps whatever size the user gave it.
-            cx.observe_window_bounds(window, |this, window, cx| {
-                if this.floating_stages(cx) >= 2 {
-                    this.tile_stages(window, cx);
-                }
-                // Responsive sidebar widths depend on the viewport, even
-                // when no floating stages are present.
-                cx.notify();
-            }),
+            // lone card keeps whatever size the user gave it. Dragging the
+            // window only moves it: nothing to lay out again (the drag
+            // reports every step, and GPUI already redraws for each).
+            {
+                let laid_out = std::cell::Cell::new(None);
+                cx.observe_window_bounds(window, move |this, window, cx| {
+                    let size = (window.viewport_size(), window.scale_factor());
+                    if laid_out.replace(Some(size)) == Some(size) {
+                        return;
+                    }
+                    if this.floating_stages(cx) >= 2 {
+                        this.tile_stages(window, cx);
+                    }
+                    // Responsive sidebar widths depend on the viewport, even
+                    // when no floating stages are present.
+                    cx.notify();
+                })
+            },
             // The ♪ button's look follows the player; the player's own panel
             // redraws itself (its spectrum) without redrawing the window.
             cx.subscribe(&music, |_, _, _: &MusicChanged, cx| cx.notify()),
@@ -740,7 +793,10 @@ impl Workspace {
             spaces,
             panes: HashMap::new(),
             next_id: 0,
+            tab_stamps: HashMap::new(),
+            last_stamp: 0,
             overlay: None,
+            floating_terminal: None,
             web_shown: Default::default(),
             sidebar: None,
             sidebar_cwd: None,
@@ -812,10 +868,14 @@ impl Workspace {
         for (index, (tabs, active)) in restored.into_iter().enumerate() {
             let tabs: Vec<Tab> = tabs
                 .into_iter()
-                .map(|saved| Tab {
-                    id: this.alloc_id(),
-                    pinned: saved.pinned,
-                    state: TabState::Unbuilt(saved),
+                .map(|saved| {
+                    let id = this.alloc_id();
+                    this.restore_tab_stamps(id, saved.stamps);
+                    Tab {
+                        id,
+                        pinned: saved.pinned,
+                        state: TabState::Unbuilt(saved),
+                    }
                 })
                 .collect();
             let space = &mut this.spaces[index];

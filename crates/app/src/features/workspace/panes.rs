@@ -83,6 +83,7 @@ impl Workspace {
             id,
             pinned: false,
             state: TabState::Built {
+                zoomed: false,
                 tree: PaneTree::Leaf(pane),
                 focused: pane,
             },
@@ -280,6 +281,7 @@ impl Workspace {
                     cx.notify();
                 }
             }
+            SessionEvent::Activity => self.record_tab_activity(id, cx),
             SessionEvent::AgentsPanelChanged => cx.notify(),
             SessionEvent::OpenAgentActivity(helper) => {
                 self.open_agent_activity(id, session, helper.clone(), window, cx);
@@ -287,6 +289,7 @@ impl Workspace {
             SessionEvent::OpenProviders => self.open_providers(window, cx),
             // A double Ctrl+C on the idle agent closes its pane as ⌘W does.
             SessionEvent::CloseRequested => self.close_pane(id, window, cx),
+            SessionEvent::Reveal => self.reveal_pane(id, window, cx),
             SessionEvent::NewInWorkspace => {
                 let root = self
                     .spaces
@@ -388,7 +391,7 @@ impl Workspace {
             PaneKind::History => factories.history,
             PaneKind::Canvas => factories.canvas,
             PaneKind::Tower => factories.tower,
-            PaneKind::Agent => None,
+            PaneKind::Agent | PaneKind::Browser => None,
         };
         let Some(factory) = factory else {
             window.push_notification(
@@ -498,16 +501,26 @@ impl Workspace {
 
     /// A pane for an already built file view of `path`.
     pub(super) fn file_pane(&mut self, item: PaneItem, path: PathBuf, cx: &App) -> PaneId {
-        let id = self.alloc_id();
         let cwd = path
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| self.root());
+        self.register_built_pane(item, cwd, Some(path), cx)
+    }
+
+    pub(super) fn register_built_pane(
+        &mut self,
+        item: PaneItem,
+        cwd: PathBuf,
+        path: Option<PathBuf>,
+        cx: &App,
+    ) -> PaneId {
+        let id = self.alloc_id();
         let mut pane = Pane {
             item,
             session: None,
             cwd,
-            path: Some(path),
+            path,
             session_file: None,
             conversation: 0,
             title: SharedString::default(),
@@ -534,6 +547,7 @@ impl Workspace {
             // Register the pane before starting its backend. Activation
             // starts shown agents after the new tab has been inserted.
             PaneKind::Agent => Some(self.new_agent_pane(target, prompt, resume, false, window, cx)),
+            PaneKind::Browser => None, // Only an existing stage can become a browser pane.
             PaneKind::Terminal
             | PaneKind::File
             | PaneKind::History
@@ -587,6 +601,7 @@ impl Workspace {
             instead
         };
         let id = match saved.kind {
+            PaneKind::Browser => return None,
             PaneKind::Agent => {
                 let resume = saved.session.clone().filter(|path| {
                     // WSL reports a distro path, not a path Windows can check.
@@ -766,6 +781,11 @@ impl Workspace {
             self.pane_mode_focus.focus(window, cx);
             return;
         }
+        // Leaving pane mode on a browser card hands it the keyboard.
+        if let Some(card) = self.take_pane_mode_card(cx) {
+            card.read(cx).focus_handle(cx).focus(window, cx);
+            return;
+        }
         if let Some(pane) = self.focused_pane().and_then(|id| self.panes.get(&id)) {
             pane.item.focus.focus(window, cx);
         } else {
@@ -792,12 +812,15 @@ impl Workspace {
             self.pane_mode = false;
             if parked {
                 self.focus_active(window, cx);
+            } else {
+                self.take_pane_mode_card(cx);
             }
             cx.notify();
         }
     }
 
     pub(super) fn focus_pane(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        self.take_pane_mode_card(cx);
         if let Some(tab) = self.tab_mut()
             && tab.state.contains(&pane)
         {
@@ -813,17 +836,6 @@ impl Workspace {
         origin.reach(self.panes.get(&origin.pane).map(|p| p.conversation))
     }
 
-    /// The workspace and tab holding `pane`, if a tab holds it.
-    pub(super) fn tab_of(&self, pane: PaneId) -> Option<(usize, usize)> {
-        self.spaces.iter().enumerate().find_map(|(s, space)| {
-            space
-                .tabs
-                .iter()
-                .position(|tab| tab.state.contains(&pane))
-                .map(|t| (s, t))
-        })
-    }
-
     /// Show the pane wherever it lives: its workspace, its tab, then focus.
     pub(super) fn reveal_pane(
         &mut self,
@@ -831,17 +843,26 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((space, tab)) = self.tab_of(pane) else {
+        let Some((space, tab)) = self.pane_location(pane) else {
             return;
         };
         if space != self.current {
-            // Switch directly to the tab holding the pane, not the old selection.
             self.spaces[space].active = tab;
             self.switch_workspace(space, window, cx);
         } else {
             self.activate(tab, window, cx);
         }
         self.focus_pane(pane, window, cx);
+    }
+
+    pub(super) fn pane_location(&self, pane: PaneId) -> Option<(usize, usize)> {
+        self.spaces.iter().enumerate().find_map(|(s, space)| {
+            space
+                .tabs
+                .iter()
+                .position(|tab| tab.state.contains(&pane))
+                .map(|t| (s, t))
+        })
     }
 
     /// Split the focused pane: with `what`, that kind and target; otherwise
@@ -855,6 +876,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Pane mode's selection is a card: the focused pane is not the target.
+        if self.pane_mode_card(cx).is_some() {
+            return;
+        }
         let Some(focused) = self.focused_pane() else {
             if !self.ask_for_workspace(window, cx) {
                 let root = self.root();
@@ -866,7 +891,12 @@ impl Workspace {
             Some(what) => what,
             None => {
                 let pane = &self.panes[&focused];
-                let kind = pane.item.kind;
+                // Browser pages aren't created by duplicating an existing stage.
+                let kind = if pane.item.kind == PaneKind::Browser {
+                    PaneKind::Agent
+                } else {
+                    pane.item.kind
+                };
                 let target = match (kind, &pane.path) {
                     (PaneKind::File, Some(path)) => path.clone(),
                     _ => self.pane_cwd(pane, cx),
@@ -886,11 +916,46 @@ impl Workspace {
             self.push_pane_tab(pane, window, cx);
             return;
         }
+        self.split_built_pane(focused, pane, axis, before, window, cx);
+    }
+
+    pub(super) fn split_built_pane(
+        &mut self,
+        focused: PaneId,
+        pane: PaneId,
+        axis: SplitAxis,
+        before: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(tree) = self.tab_mut().and_then(|t| t.built_tree_mut()) {
             tree.insert(&focused, pane, axis, before);
         }
         self.focus_pane(pane, window, cx);
         self.schedule_save(cx);
+    }
+
+    pub(super) fn toggle_pane_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Pane mode on a card zooms it as its header does; the mode keeps
+        // the keyboard.
+        if let Some(card) = self.pane_mode_card(cx) {
+            card.update(cx, |card, cx| card.toggle_zoom(window, cx));
+            self.focus_active(window, cx);
+            cx.notify();
+            return;
+        }
+        // A browser in its own tab can still zoom away sibling cards in the dock.
+        let browser = self
+            .focused_pane()
+            .and_then(|id| self.panes.get(&id))
+            .is_some_and(|p| p.item.kind == PaneKind::Browser);
+        if let Some(TabState::Built { tree, zoomed, .. }) = self.tab_mut().map(|tab| &mut tab.state)
+            && (browser || matches!(tree, PaneTree::Split { .. }))
+        {
+            *zoomed = !*zoomed;
+            self.focus_active(window, cx);
+            cx.notify();
+        }
     }
 
     /// Move focus to the spatial neighbour of the focused pane.
@@ -900,6 +965,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.focus_browser_neighbour(direction, window, cx)
+            || self.tab().and_then(|tab| tab.state.zoomed_pane()).is_some()
+        {
+            return;
+        }
         let Some(focused) = self.focused_pane() else {
             return;
         };
@@ -923,6 +993,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         const STEP: f32 = 0.05;
+        if self.tab().and_then(|tab| tab.state.zoomed_pane()).is_some()
+            || self.pane_mode_card(cx).is_some()
+        {
+            return;
+        }
         let Some(focused) = self.focused_pane() else {
             return;
         };
@@ -1066,7 +1141,7 @@ impl Workspace {
         let source = self.spaces[space].tabs.remove(index);
         tab_panel::after_removal(&mut self.spaces[space], index);
         self.prune_tab_selection(cx);
-        let TabState::Built { tree, focused } = source.state else {
+        let TabState::Built { tree, focused, .. } = source.state else {
             return;
         };
         if let Some(shown) = self.tab_mut().and_then(|t| t.built_tree_mut()) {
@@ -1113,6 +1188,7 @@ impl Workspace {
                 id,
                 pinned,
                 state: TabState::Built {
+                    zoomed: false,
                     tree: PaneTree::Leaf(pane),
                     focused: pane,
                 },
@@ -1199,6 +1275,7 @@ impl Workspace {
                     id,
                     pinned,
                     state: TabState::Built {
+                        zoomed: false,
                         tree: PaneTree::Leaf(pane),
                         focused: pane,
                     },
@@ -1373,7 +1450,7 @@ impl Workspace {
         let active = index == self.spaces[space].active;
         self.spaces[space].tabs[index].state.remove_pane(&pane);
         // Dropping a session drops its PiProcess, which shuts the backend down.
-        self.panes.remove(&pane);
+        self.drop_pane(pane);
         if active {
             self.focus_active(window, cx);
         }
@@ -1502,7 +1579,7 @@ impl Workspace {
         self.remember_close(space, index, &leaves, cx);
         let tab = self.spaces[space].tabs.remove(index);
         for pane in tab.leaves() {
-            self.panes.remove(&pane);
+            self.drop_pane(pane);
         }
         self.finish_tab_close(space, index, window, cx);
     }
@@ -1641,6 +1718,7 @@ mod tests {
             id: 7,
             pinned: false,
             state: TabState::Unbuilt(SavedTab {
+                stamps: Default::default(),
                 layout: PaneTree::Leaf(SavedPane {
                     kind: PaneKind::Terminal,
                     cwd: root.clone(),

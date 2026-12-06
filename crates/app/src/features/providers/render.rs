@@ -1,7 +1,7 @@
 //! Screen chrome (`Render`) plus the badge and notice shared by the views.
 
+use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
@@ -104,7 +104,7 @@ impl Render for ProvidersView {
                 .when(self.mode == Mode::Manage, |d| {
                     d.child(
                         h_flex().child(
-                            Button::new("providers-remote-login")
+                            ActionButton::new("providers-remote-login")
                                 .primary()
                                 .small()
                                 .icon(Icon::new(IconName::SquareTerminal))
@@ -141,8 +141,7 @@ impl Render for ProvidersView {
                         .gap_2()
                         .child(div().flex_1())
                         .child(
-                            Button::new("cancel-provider-logout")
-                                .ghost()
+                            ActionButton::new("cancel-provider-logout")
                                 .small()
                                 .label(language::text(cx, "providers.cancel"))
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -151,7 +150,7 @@ impl Render for ProvidersView {
                                 })),
                         )
                         .child(
-                            Button::new("confirm-provider-logout")
+                            ActionButton::new("confirm-provider-logout")
                                 .primary()
                                 .small()
                                 .label(language::text(cx, "providers.sign_out"))
@@ -222,7 +221,7 @@ impl Render for ProvidersView {
                                     }),
                             )
                             .child(
-                                Button::new("providers-close")
+                                ActionButton::new("providers-close")
                                     .ghost()
                                     .xsmall()
                                     .icon(Icon::new(IconName::X))
@@ -261,9 +260,8 @@ impl Render for ProvidersView {
                                 .border_color(ui::border())
                                 .child(div().flex_1())
                                 .child(
-                                    Button::new("flow-back")
+                                    ActionButton::new("flow-back")
                                         .small()
-                                        .ghost()
                                         .icon(Icon::new(if finished {
                                             IconName::ArrowLeft
                                         } else {

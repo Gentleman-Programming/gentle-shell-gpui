@@ -563,7 +563,7 @@ impl Workspace {
             let tab = self.spaces[space].tabs.remove(idx);
             if tab.is_built() {
                 for pane in tab.leaves() {
-                    self.panes.remove(&pane);
+                    self.drop_pane(pane);
                 }
             }
         }
@@ -952,6 +952,7 @@ pub(super) mod tests {
             id,
             pinned,
             state: TabState::Unbuilt(SavedTab {
+                stamps: Default::default(),
                 layout: PaneTree::Leaf(SavedPane {
                     kind: PaneKind::Terminal,
                     cwd: PathBuf::from("/x"),
@@ -1190,6 +1191,105 @@ pub(super) mod tests {
         assert!(offset < px(0.), "{offset:?}");
     }
 
+    /// Appearance unfolds into its sections in the rail: each is a page of
+    /// its own, under a breadcrumb; leaving Appearance folds them away.
+    #[gpui::test]
+    fn appearance_unfolds_into_its_sections(cx: &mut TestAppContext) {
+        let captured = Rc::new(RefCell::new(None));
+        let out = captured.clone();
+        with_workspace(cx, vec![space_with("A", &[1])], 0, move |ws, window, cx| {
+            crate::shared::themes::init(cx);
+            ws.open_settings(window, cx);
+            let Some((Overlay::Settings(view), _)) = &ws.overlay else {
+                panic!("Configuration must open from the workspace");
+            };
+            *out.borrow_mut() = Some(view.clone());
+        });
+        let view = captured.borrow_mut().take().unwrap();
+        let shown = view.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| Shown(shown));
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        draw(cx);
+        let drawn = |cx: &mut VisualTestContext, selector: &'static str| {
+            draw(cx);
+            cx.debug_bounds(selector).is_some()
+        };
+        let click = |cx: &mut VisualTestContext, selector: &'static str| {
+            let at = cx.debug_bounds(selector).expect(selector).center();
+            cx.simulate_click(at, Modifiers::default());
+            draw(cx);
+        };
+        // It opens on General, unfolded: its first page under a breadcrumb.
+        assert!(drawn(cx, "settings-nav-general-shell"));
+        assert!(drawn(cx, "settings-breadcrumb"), "General / Gentle Shell");
+        assert!(
+            !drawn(cx, "settings-nav-appearance-themes"),
+            "Appearance folded"
+        );
+
+        click(cx, "settings-nav-appearance");
+        assert!(drawn(cx, "settings-nav-appearance-themes"), "unfolded");
+        assert!(!drawn(cx, "settings-nav-general-shell"), "General folded");
+
+        click(cx, "settings-nav-appearance-themes");
+        assert!(drawn(cx, "settings-active-theme"), "the Themes page");
+
+        // A category of one page is a page itself: no breadcrumb.
+        click(cx, "settings-nav-extensions");
+        assert!(!drawn(cx, "settings-nav-appearance-themes"), "folded again");
+        assert!(!drawn(cx, "settings-breadcrumb"));
+    }
+
+    /// A click anywhere on a shortcut's row waits for its new keys, as the
+    /// pencil does; a disabled tool in the row keeps its click.
+    #[gpui::test]
+    fn clicking_a_shortcut_row_starts_changing_it(cx: &mut TestAppContext) {
+        let captured = Rc::new(RefCell::new(None));
+        let out = captured.clone();
+        with_workspace(cx, vec![space_with("A", &[1])], 0, move |ws, window, cx| {
+            crate::shared::themes::init(cx);
+            ws.open_settings(window, cx);
+            let Some((Overlay::Settings(view), _)) = &ws.overlay else {
+                panic!("Configuration must open from the workspace");
+            };
+            *out.borrow_mut() = Some(view.clone());
+        });
+        let view = captured.borrow_mut().take().unwrap();
+        let shown = view.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| Shown(shown));
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        draw(cx);
+        let click = |cx: &mut VisualTestContext, selector: &'static str| {
+            let at = cx.debug_bounds(selector).expect(selector).center();
+            cx.simulate_click(at, Modifiers::default());
+            draw(cx);
+        };
+        click(cx, "settings-nav-keyboard");
+        click(cx, "settings-nav-keyboard-shortcuts");
+        assert!(cx.debug_bounds("shortcut-capture").is_none());
+
+        // Reset is off for a shortcut nobody changed: its click goes nowhere.
+        click(cx, "shortcut-reset-gentle::ActivateTab1");
+        assert!(
+            cx.debug_bounds("shortcut-capture").is_none(),
+            "a disabled tool's click must not reach the row"
+        );
+
+        click(cx, "shortcut-row-gentle::ActivateTab1");
+        let row = cx
+            .debug_bounds("shortcut-row-gentle::ActivateTab1")
+            .expect("the row");
+        let panel = cx
+            .debug_bounds("shortcut-capture")
+            .expect("the row waits for keys");
+        // Right under the row it changes, not at the top of the list.
+        assert!(panel.top() >= row.bottom(), "the box opens under the row");
+        assert!(
+            panel.top() - row.bottom() < px(24.),
+            "the box sits next to its row"
+        );
+    }
+
     /// Showing another tab remembers the one shown before; showing the same
     /// tab again changes nothing.
     #[test]
@@ -1303,7 +1403,10 @@ pub(super) mod tests {
                         current,
                         panes: HashMap::new(),
                         next_id: 100,
+                        tab_stamps: HashMap::new(),
+                        last_stamp: 0,
                         overlay: None,
+                        floating_terminal: None,
                         web_shown: Default::default(),
                         sidebar: None,
                         sidebar_cwd: None,
@@ -1538,6 +1641,7 @@ pub(super) mod tests {
             id,
             pinned: false,
             state: TabState::Unbuilt(SavedTab {
+                stamps: Default::default(),
                 layout: PaneTree::Leaf(SavedPane {
                     kind: PaneKind::Terminal,
                     cwd: folder,

@@ -3,12 +3,12 @@
 //! offers `get_review_mode`/`set_review_mode` and has a review owner; older
 //! ones show nothing here.
 
+use crate::shared::button::ActionButton;
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::popover::{Popover, PopoverState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use pi_rpc::desktop_rpc::{ReviewEffective, ReviewMode, ReviewScope, ReviewSetting, ReviewSource};
@@ -112,7 +112,7 @@ pub(super) fn review_chip(
     // Its icon alone, as the permission chip: an eye when on, a struck eye
     // in amber when off; the state is in the tooltip.
     let quiet = mode.effective == ReviewEffective::Enabled;
-    let trigger = Button::new("review-mode-chip")
+    let trigger = ActionButton::new("review-mode-chip")
         .debug_selector(|| "review-mode-chip".into())
         .ghost()
         .xsmall()
@@ -188,8 +188,7 @@ pub(super) fn review_chip(
                                 ),
                         )
                         .child(
-                            Button::new(SharedString::from(format!("review-{id}")))
-                                .ghost()
+                            ActionButton::new(SharedString::from(format!("review-{id}")))
                                 .xsmall()
                                 .label(if target {
                                     language::text(cx, "session.review.turn_on")
@@ -340,7 +339,7 @@ pub(super) fn review_confirm_card(
             h_flex()
                 .gap_2()
                 .child(
-                    Button::new("review-confirm")
+                    ActionButton::new("review-confirm")
                         .primary()
                         .small()
                         .icon(Icon::new(IconName::Check))
@@ -349,8 +348,7 @@ pub(super) fn review_confirm_card(
                         .on_click(move |_, window, cx| approve(true, window, cx)),
                 )
                 .child(
-                    Button::new("review-cancel")
-                        .ghost()
+                    ActionButton::new("review-cancel")
                         .small()
                         .label(language::text(cx, "session.review.cancel"))
                         .debug_selector(|| "review-cancel".into())

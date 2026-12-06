@@ -20,7 +20,7 @@ pub use presentation::{LayoutPreset, LayoutProfile, LayoutProfiles, LayoutTool, 
 #[cfg(test)]
 mod tests;
 
-pub use gentle_core::workspaces::unique_name;
+pub use gentle_core::workspaces::{TabStamps, unique_name};
 pub use store::{load, save};
 
 /// One pane as saved: enough to build it again.
@@ -49,6 +49,9 @@ pub struct SavedTab {
     /// Index of the focused pane among the layout's leaves.
     #[serde(default)]
     pub focused: usize,
+    /// When it was opened and last active, for the tab order.
+    #[serde(default, skip_serializing_if = "TabStamps::is_unset")]
+    pub stamps: TabStamps,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

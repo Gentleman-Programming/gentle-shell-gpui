@@ -45,6 +45,10 @@ pub(super) struct TableState {
     pub editing: Option<CellEdit>,
     /// The rows' scroll, which their scrollbar tracks too.
     pub scroll: UniformListScrollHandle,
+    /// Expanded, text wraps and rows grow to fit it: a list that measures
+    /// each row, laid out for `wrapped_rows` (the shown rows, in order).
+    wrapped: ListState,
+    wrapped_rows: Vec<usize>,
     _filter_subscription: Option<Subscription>,
 }
 
@@ -57,6 +61,8 @@ impl TableState {
             filter_text: String::new(),
             editing: None,
             scroll: UniformListScrollHandle::new(),
+            wrapped: ListState::new(0, ListAlignment::Top, px(ROW_H * 4.)),
+            wrapped_rows: Vec::new(),
             _filter_subscription: None,
         }
     }
@@ -136,6 +142,7 @@ impl PanelView {
 
     /// Header click: ascending, descending, then the agent's order.
     pub(super) fn cycle_sort(&mut self, column: &str, cx: &mut Context<Self>) {
+        let expanded = self.expanded;
         let Some(s) = state(self) else { return };
         let before = s.visible();
         s.sort = match &s.sort {
@@ -150,18 +157,21 @@ impl PanelView {
             }),
         };
         let after = s.visible();
-        let places = |order: &[usize], table: &Table| -> HashMap<String, (f32, f32)> {
-            order
-                .iter()
-                .enumerate()
-                .map(|(i, &ix)| (table.rows[ix].id.clone(), (0., i as f32 * ROW_H)))
-                .collect()
-        };
-        let (old, new) = {
-            let table = s.edits.working();
-            (places(&before, table), places(&after, table))
-        };
-        self.glides.shift_all(&old, &new);
+        // Expanded rows have their own heights; the list starts over instead.
+        if !expanded {
+            let places = |order: &[usize], table: &Table| -> HashMap<String, (f32, f32)> {
+                order
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &ix)| (table.rows[ix].id.clone(), (0., i as f32 * ROW_H)))
+                    .collect()
+            };
+            let (old, new) = {
+                let table = s.edits.working();
+                (places(&before, table), places(&after, table))
+            };
+            self.glides.shift_all(&old, &new);
+        }
         cx.notify();
     }
 
@@ -320,12 +330,24 @@ impl PanelView {
     ) -> AnyElement {
         self.ensure_filter(window, cx);
         let animate = motion::allowed(window, cx);
+        let expanded = self.expanded;
+        if expanded && let Some(s) = state(self) {
+            let visible = s.visible();
+            if s.wrapped_rows != visible {
+                // One line each until drawn: rows not measured yet still
+                // count, so the scrollbar and a long scroll reach the end.
+                s.wrapped
+                    .reset_with_uniform_height(visible.len(), px(ROW_H));
+                s.wrapped_rows = visible;
+            }
+        }
         let Some(s) = self.table() else {
             return div().into_any_element();
         };
         let table = s.edits.working();
         let visible = s.visible();
         let scroll = s.scroll.clone();
+        let wrapped = s.wrapped.clone();
         let selectable = table.selectable;
         let flexible = !table.columns.iter().any(|c| c.kind == ColumnType::Text);
         let all_selected = !visible.is_empty()
@@ -423,7 +445,8 @@ impl PanelView {
             })
             .child(div().w(rems(22. / 16.)).flex_shrink_0());
 
-        // Only the rows in view are built: rows have one fixed height.
+        // Only the rows in view are built. In the card rows have one fixed
+        // height; expanded, each is as tall as its wrapped text.
         let rows = if visible.is_empty() {
             div()
                 .id("genui-table-rows")
@@ -438,13 +461,23 @@ impl PanelView {
                         .child(empty_text),
                 )
                 .into_any_element()
+        } else if expanded {
+            list(
+                wrapped.clone(),
+                cx.processor(move |this, i: usize, _, cx| {
+                    this.render_row(visible[i], animate, true, cx)
+                }),
+            )
+            .flex_1()
+            .min_h_0()
+            .into_any_element()
         } else {
             uniform_list(
                 "genui-table-rows",
                 visible.len(),
                 cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                     range
-                        .map(|i| this.render_row(visible[i], animate, cx))
+                        .map(|i| this.render_row(visible[i], animate, false, cx))
                         .collect::<Vec<_>>()
                 }),
             )
@@ -465,12 +498,25 @@ impl PanelView {
                     .flex()
                     .flex_col()
                     .child(rows)
-                    .vertical_scrollbar(&scroll),
+                    .map(|d| {
+                        if expanded {
+                            d.vertical_scrollbar(&wrapped)
+                        } else {
+                            d.vertical_scrollbar(&scroll)
+                        }
+                    }),
             )
             .into_any_element()
     }
 
-    fn render_row(&self, ix: usize, animate: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// Row `ix`: one line tall, or (`wrap`) as tall as its wrapped text.
+    fn render_row(
+        &self,
+        ix: usize,
+        animate: bool,
+        wrap: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(s) = self.table() else {
             return div().into_any_element();
         };
@@ -486,7 +532,13 @@ impl PanelView {
             .debug_selector(move || selector)
             .group("genui-row")
             .w_full()
-            .h(rems(ROW_H / 16.))
+            .map(|d| {
+                if wrap {
+                    d.min_h(rems(ROW_H / 16.)).py_1p5()
+                } else {
+                    d.h(rems(ROW_H / 16.))
+                }
+            })
             .flex_shrink_0()
             .px_3()
             .gap_2()
@@ -532,7 +584,7 @@ impl PanelView {
                     .border_color(ui::accent().opacity(0.6))
                     .child(Input::new(&edit.input).appearance(false).xsmall())
                     .into_any_element(),
-                None => self.render_cell(&row.id, column, cx),
+                None => self.render_cell(&row.id, column, wrap, cx),
             };
             let (row_id, key) = (row.id.clone(), column.key.clone());
             let cell_selector = format!("genui-cell-{}-{}", row.id, column.key);
@@ -605,7 +657,15 @@ impl PanelView {
         }
     }
 
-    fn render_cell(&self, row: &str, column: &table::Column, cx: &mut Context<Self>) -> AnyElement {
+    /// A cell's value; `wrap` lets text run onto more lines instead of
+    /// ending in an ellipsis.
+    fn render_cell(
+        &self,
+        row: &str,
+        column: &table::Column,
+        wrap: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(s) = self.table() else {
             return div().into_any_element();
         };
@@ -654,7 +714,7 @@ impl PanelView {
             },
             ColumnType::Text => div()
                 .min_w_0()
-                .truncate()
+                .map(|d| if wrap { d.w_full() } else { d.truncate() })
                 .text_color(ui::fg())
                 .child(text)
                 .into_any_element(),

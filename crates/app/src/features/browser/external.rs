@@ -47,6 +47,14 @@ pub fn agent_pages(cx: &App) -> AgentPages {
     current(cx).pages
 }
 
+#[cfg(test)]
+pub(crate) fn set_test_agent_pages(pages: AgentPages, cx: &mut App) {
+    cx.set_global(External {
+        pages,
+        ..current(cx)
+    });
+}
+
 pub fn set_agent_pages(pages: AgentPages, cx: &mut App) {
     cx.set_global(External {
         pages,

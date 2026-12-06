@@ -51,17 +51,18 @@ fn user_text(text: &str) -> f32 {
 /// What a confirmed skill invocation weighs for its collapsed skill row.
 pub const SKILL_ROW: f32 = 1.5;
 
-/// A row's size in "lines", from its content alone. Only its proportion to
-/// other rows matters: [`estimate`] scales it by what measured rows show.
-pub fn item_weight(item: &Item) -> f32 {
-    item_weight_confirmed(item, None)
+/// A row's size in "lines", from its content alone (thinking counted only
+/// while `thinking` shows). Only its proportion to other rows matters:
+/// [`estimate`] scales it by what measured rows show.
+pub fn item_weight(item: &Item, thinking: bool) -> f32 {
+    item_weight_confirmed(item, None, thinking)
 }
 
 /// [`item_weight`] for a row the app confirmed as the live invocation of
 /// `skill` (the command it sent): its body is collapsed, so only the skill
 /// row and the typed args weigh. Without a matching confirmation the text is
 /// ordinary.
-pub fn item_weight_confirmed(item: &Item, skill: Option<&str>) -> f32 {
+pub fn item_weight_confirmed(item: &Item, skill: Option<&str>, thinking: bool) -> f32 {
     match item {
         // The bubble's padding and the row gap, then its text (and the
         // strip of image and file tiles above it). The paths' block the
@@ -97,7 +98,7 @@ pub fn item_weight_confirmed(item: &Item, skill: Option<&str>) -> f32 {
                     STRIP
                 }
         }
-        Item::Assistant { .. } if !crate::transcript::assistant_visible(item) => 0.,
+        Item::Assistant { .. } if !crate::transcript::assistant_visible(item, thinking) => 0.,
         Item::Assistant {
             blocks,
             streaming,
@@ -112,6 +113,8 @@ pub fn item_weight_confirmed(item: &Item, skill: Option<&str>) -> f32 {
                     Block::Text(_) if *streaming => 0.,
                     // Paragraph gaps add about half a line each.
                     Block::Text(text) => text_lines(text) * 1.25,
+                    // Hidden, thinking takes no room at all.
+                    Block::Thinking(_) if !thinking => 0.,
                     // The one being streamed reads along, open under its
                     // header; the others fold to the header.
                     Block::Thinking(text) if *streaming && ix + 1 == blocks.len() => {
@@ -399,15 +402,18 @@ mod tests {
             images: vec![],
         };
         let (small, big) = (wrap("short"), wrap(&"long body\n".repeat(80)));
-        let weight = |item: &Item, cmd| item_weight_confirmed(item, cmd);
+        let weight = |item: &Item, cmd| item_weight_confirmed(item, cmd, true);
         assert_eq!(
             weight(&small, Some("/skill:docs test")),
             3.8 + SKILL_ROW + 1.
         );
         assert_eq!(weight(&big, Some("/skill:docs test")), 3.8 + SKILL_ROW + 1.);
-        assert_eq!(weight(&big, Some("/skill:docs other")), item_weight(&big));
-        assert_eq!(weight(&big, None), item_weight(&big));
-        assert!(item_weight(&big) > item_weight(&small));
+        assert_eq!(
+            weight(&big, Some("/skill:docs other")),
+            item_weight(&big, true)
+        );
+        assert_eq!(weight(&big, None), item_weight(&big, true));
+        assert!(item_weight(&big, true) > item_weight(&small, true));
     }
 
     #[test]
@@ -423,7 +429,7 @@ mod tests {
                 let Item::User { text, .. } = &item else {
                     unreachable!()
                 };
-                assert_eq!(item_weight(&item), 3.8 + user_text(text));
+                assert_eq!(item_weight(&item, true), 3.8 + user_text(text));
             }
         }
     }
@@ -439,9 +445,9 @@ mod tests {
             streaming: false,
             error: None,
         };
-        assert!(item_weight(&user("hola")) < item_weight(&user(&"x".repeat(400))));
+        assert!(item_weight(&user("hola"), true) < item_weight(&user(&"x".repeat(400)), true));
         let long = (0..40).map(|_| "una línea").collect::<Vec<_>>().join("\n");
-        assert!(item_weight(&answer(&long)) > 10. * item_weight(&answer("ok")));
+        assert!(item_weight(&answer(&long), true) > 10. * item_weight(&answer("ok"), true));
     }
 
     #[test]
@@ -451,9 +457,12 @@ mod tests {
             images: Vec::new(),
         };
         // Past BUBBLE_FOLD lines a message folds: its length stops counting.
-        assert_eq!(item_weight(&user(BUBBLE_FOLD + 1)), item_weight(&user(500)));
-        assert!(item_weight(&user(500)) < item_weight(&user(BUBBLE_FOLD)));
-        assert!(item_weight(&user(BUBBLE_FOLD - 1)) < item_weight(&user(BUBBLE_FOLD)));
+        assert_eq!(
+            item_weight(&user(BUBBLE_FOLD + 1), true),
+            item_weight(&user(500), true)
+        );
+        assert!(item_weight(&user(500), true) < item_weight(&user(BUBBLE_FOLD), true));
+        assert!(item_weight(&user(BUBBLE_FOLD - 1), true) < item_weight(&user(BUBBLE_FOLD), true));
     }
 
     /// S9, S13: a prompt's files weigh their tile row, and the `Attached
@@ -469,7 +478,10 @@ mod tests {
         let block: String = (0..30).map(|i| format!("- /work/file-{i}.pdf\n")).collect();
         let plain = user("look");
         let with_files = user(&format!("look\n\nAttached files:\n{block}"));
-        assert_eq!(item_weight(&with_files), item_weight(&plain) + STRIP);
+        assert_eq!(
+            item_weight(&with_files, true),
+            item_weight(&plain, true) + STRIP
+        );
         let with_image = |text: &str| match user(text) {
             Item::User { text, .. } => Item::User {
                 text,
@@ -481,18 +493,21 @@ mod tests {
             _ => unreachable!(),
         };
         assert_eq!(
-            item_weight(&with_image(&format!("look\n\nAttached files:\n{block}"))),
-            item_weight(&with_image("look")),
+            item_weight(
+                &with_image(&format!("look\n\nAttached files:\n{block}")),
+                true
+            ),
+            item_weight(&with_image("look"), true),
             "images and file tiles share one row"
         );
         // A prompt of files only is its tiles: no line of text under them,
         // though a message with no text at all still weighs its blank line.
         let only = user(&format!("Attached files:\n{block}"));
-        assert_eq!(item_weight(&only), 3.8 + STRIP);
-        assert_eq!(item_weight(&user("")), item_weight(&plain));
+        assert_eq!(item_weight(&only, true), 3.8 + STRIP);
+        assert_eq!(item_weight(&user(""), true), item_weight(&plain, true));
         // The block's lines never count: thirty paths weigh one card, not
         // thirty lines of text.
-        assert!(item_weight(&only) < item_weight(&user(&block)));
+        assert!(item_weight(&only, true) < item_weight(&user(&block), true));
     }
 
     /// T9: a message that carries no `Attached files:` block weighs what it
@@ -512,10 +527,10 @@ mod tests {
             );
         };
         // The bubble's 3.8 lines plus the one line a blank message counts.
-        weigh(item_weight(&user("")), 4.8);
-        weigh(item_weight(&user("   ")), 4.8);
+        weigh(item_weight(&user(""), true), 4.8);
+        weigh(item_weight(&user("   "), true), 4.8);
         // Three lines: the text and the two blank lines its breaks draw.
-        weigh(item_weight(&user("trailing\n\n\n")), 6.8);
+        weigh(item_weight(&user("trailing\n\n\n"), true), 6.8);
         // An image-only message adds its strip above the same blank line.
         let image_only = Item::User {
             text: String::new(),
@@ -524,7 +539,7 @@ mod tests {
                 "aGk=".into(),
             )],
         };
-        weigh(item_weight(&image_only), 11.8);
+        weigh(item_weight(&image_only, true), 11.8);
     }
 
     #[test]
@@ -536,11 +551,11 @@ mod tests {
         };
         let long = (0..40).map(|_| "un paso").collect::<Vec<_>>().join("\n");
         // Streamed, it shows open: it weighs at least the 40 lines it draws.
-        assert!(item_weight(&thinking(&long, true)) > 40.);
+        assert!(item_weight(&thinking(&long, true), true) > 40.);
         // Done, it folds to its header whatever its length.
         assert_eq!(
-            item_weight(&thinking(&long, false)),
-            item_weight(&thinking("ok", false))
+            item_weight(&thinking(&long, false), true),
+            item_weight(&thinking("ok", false), true)
         );
         // Followed by the answer, it isn't the one being streamed anymore.
         let answered = Item::Assistant {
@@ -548,7 +563,26 @@ mod tests {
             streaming: true,
             error: None,
         };
-        assert!(item_weight(&answered) < 10.);
+        assert!(item_weight(&answered, true) < 10.);
+    }
+
+    #[test]
+    fn hidden_thinking_weighs_nothing() {
+        let live = Item::Assistant {
+            blocks: vec![Block::Thinking("un paso\n".repeat(40))],
+            streaming: true,
+            error: None,
+        };
+        // Live, only the working line is left of it.
+        assert!(item_weight(&live, false) < item_weight(&live, true) - 40.);
+        // Done with no answer, it has no row at all.
+        let thought = Item::Assistant {
+            blocks: vec![Block::Thinking("hmm".into()), Block::ToolCall],
+            streaming: false,
+            error: None,
+        };
+        assert_eq!(item_weight(&thought, false), 0.);
+        assert!(item_weight(&thought, true) > 0.);
     }
 
     #[test]
@@ -560,20 +594,20 @@ mod tests {
             streaming: false,
             error: None,
         };
-        assert_eq!(item_weight(&tool_calls), 0.);
+        assert_eq!(item_weight(&tool_calls, true), 0.);
         // With text (or live) the message keeps its usual weight.
         let text = Item::Assistant {
             blocks: vec![Block::Text("hi".into())],
             streaming: false,
             error: None,
         };
-        assert!(item_weight(&text) > 0.);
+        assert!(item_weight(&text, true) > 0.);
         let live = Item::Assistant {
             blocks: vec![],
             streaming: true,
             error: None,
         };
-        assert!(item_weight(&live) > 0.);
+        assert!(item_weight(&live, true) > 0.);
     }
 
     #[test]

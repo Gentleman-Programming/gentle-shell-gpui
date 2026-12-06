@@ -1,39 +1,34 @@
-//! Environment details, Gentle Shell's own status, the anonymous-usage-
-//! telemetry consent and the existing onboarding checklist.
+//! General's Gentle Shell page: the homes and launcher, Gentle Shell's own
+//! status and the setup checklist. Its other pages are single sections.
 
+use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::*;
 
 use pi_rpc::desktop_rpc::ShellStatus;
 
 use super::super::{
     SettingsView,
-    layout::{pending_row, row, section},
+    layout::{actions, pending_row, row, section},
     shell_status::{status_rows, warns},
     snapshot::Snapshot,
 };
 use crate::shared::{language, ui};
 
-pub(super) fn render(
+pub(super) fn shell(
     view: &SettingsView,
     snapshot: &Snapshot,
     cx: &mut Context<SettingsView>,
 ) -> Div {
     v_flex()
         .gap_3()
-        .child(view.bug_report_section(cx))
-        .child(view.diagnostics_section(cx))
         .child(gentle_shell_section(
             snapshot,
             view.load.probed(),
             view.shell_status.status.as_ref(),
             cx,
         ))
-        .child(view.telemetry_section(cx))
-        .child(view.runs_on_section(cx))
-        .child(view.workspaces_section(cx))
         .child(
             section(
                 IconName::CircleCheck,
@@ -92,14 +87,12 @@ fn gentle_shell_section(
         })
         .children(status.map(|status| status_block(status, cx)))
         .child(
-            h_flex()
-                .pt_2()
-                .gap_2()
-                .flex_wrap()
+            actions()
+                .mt_2()
                 .child({
                     let dir = snapshot.agent.clone();
-                    Button::new("open-agent-dir")
-                        .ghost()
+                    ActionButton::new("open-agent-dir")
+                        .secondary()
                         .small()
                         .icon(Icon::new(IconName::FolderOpen))
                         .label(language::text(cx, "settings.general.shell.open_agent_dir"))
@@ -107,8 +100,8 @@ fn gentle_shell_section(
                 })
                 .child({
                     let dir = snapshot.config.clone();
-                    Button::new("open-config-dir")
-                        .ghost()
+                    ActionButton::new("open-config-dir")
+                        .secondary()
                         .small()
                         .icon(Icon::new(IconName::FolderOpen))
                         .label(language::text(cx, "settings.general.shell.open_config_dir"))

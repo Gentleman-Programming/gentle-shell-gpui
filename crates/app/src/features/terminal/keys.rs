@@ -169,7 +169,8 @@ fn single_char(key: &str) -> Option<char> {
 }
 
 /// Bytes to send to the PTY for a keystroke, or `None` when the terminal does
-/// not handle it (Cmd chords, unknown keys).
+/// not handle it (unknown keys, and ⌘ / Super chords: the app's own, also
+/// with Super as the command key on Linux, while its Ctrl chords come here).
 pub(crate) fn key_to_bytes(ks: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
     let m = &ks.modifiers;
     if m.platform {

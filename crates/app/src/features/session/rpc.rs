@@ -1366,6 +1366,13 @@ impl SessionView {
         });
         self.request(command, cx, move |this, result, cx| {
             let reply = this.report(result);
+            // A command that answered on its own started no conversation.
+            if reply
+                .as_ref()
+                .is_some_and(|data| data["disposition"] != "handled")
+            {
+                cx.emit(SessionEvent::Activity);
+            }
             if reply.is_some() {
                 this.live.reply_acknowledged();
             } else {

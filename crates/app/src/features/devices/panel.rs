@@ -3,11 +3,11 @@
 //! by default, or floating as a card; a button switches. Only the active
 //! tab has a web view, so background tabs cost nothing.
 
+use crate::shared::button::ActionButton;
 use std::time::{Duration, Instant};
 
 use gentle_core::devices::{Device, DeviceCommand, LaunchIntent, Platform, State};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -534,7 +534,7 @@ impl DevicePanel {
                     )
             }))
             .child(
-                Button::new("device-add")
+                ActionButton::new("device-add")
                     .ghost()
                     .xsmall()
                     .icon(Icon::new(IconName::Plus))
@@ -574,7 +574,7 @@ impl DevicePanel {
                     .children(self.tabs.get(self.active).and_then(|tab| {
                         let hub = self.hub.read(cx);
                         (tab.device.state.is_running() || hub.is_booting(&tab.device)).then(|| {
-                            Button::new("device-shutdown")
+                            ActionButton::new("device-shutdown")
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::Power))
@@ -587,7 +587,7 @@ impl DevicePanel {
                         })
                     }))
                     .child(
-                        Button::new("device-mode")
+                        ActionButton::new("device-mode")
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(if preferred_docked {
@@ -616,7 +616,7 @@ impl DevicePanel {
                             })),
                     )
                     .child(
-                        Button::new("device-hide")
+                        ActionButton::new("device-hide")
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(IconName::Minus))
@@ -754,7 +754,7 @@ impl DevicePanel {
                         language::text(cx, "devices.body.off.suffix")
                     )))
                     .child(
-                        Button::new("device-boot")
+                        ActionButton::new("device-boot")
                             .small()
                             .primary()
                             .icon(Icon::new(IconName::Play))
@@ -909,7 +909,7 @@ impl HubNote {
                 .gap_2()
                 .child(text(language::text(cx, "devices.hub.off")))
                 .child(
-                    Button::new("device-settings")
+                    ActionButton::new("device-settings")
                         .small()
                         .primary()
                         .label(language::text(cx, "devices.hub.settings"))
@@ -923,9 +923,9 @@ impl HubNote {
                 .gap_2()
                 .child(div().text_xs().text_color(ui::danger()).child(error))
                 .child(
-                    Button::new("device-retry")
+                    ActionButton::new("device-retry")
                         .small()
-                        .ghost()
+                        .secondary()
                         .icon(Icon::new(IconName::RefreshCw))
                         .label(language::text(cx, "devices.hub.retry"))
                         .on_click(cx.listener(|this, _, _, cx| {

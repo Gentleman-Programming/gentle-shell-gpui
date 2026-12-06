@@ -23,26 +23,58 @@ const peak = (x, cols, rows) => Math.max(0,
   rows * .34 - Math.abs(x - cols * .1) * .9, rows * .26 - Math.abs(x - cols * .24) * 1.1,
   rows * .38 - Math.abs(x - cols * .9) * .85, rows * .22 - Math.abs(x - cols * .74) * 1.2);
 
+// What only the window size decides, per column: the ground's and the
+// ridge's rows, and below which row a peak wears snow (Infinity: none).
+let land = { cols: 0, rows: 0 };
+const landOf = (cols, rows) => {
+  if (land.cols !== cols || land.rows !== rows) {
+    const ground = [], ridge = [], cap = [];
+    for (let x = 0; x < cols; x++) {
+      const p = peak(x, cols, rows), r = Math.round(rows * GROUND - p);
+      ground.push(groundAt(x, rows)); ridge.push(r); cap.push(p > 6 ? r + 2 + hash(x, 13) * 2 : -Infinity);
+    }
+    land = { cols, rows, ground, ridge, cap, cabin: cabinAt(cols, rows) };
+  }
+  return land;
+};
+// What the frame's time decides, per row: where each snowfall's flakes
+// sway to and which of their rows they're on; and the smoke's middle and
+// half width by its height above the chimney.
+let sky = { t: NaN, cols: 0, rows: 0 };
+const skyAt = (cols, rows, t) => {
+  if (sky.t !== t || sky.cols !== cols || sky.rows !== rows) {
+    const sway31 = [], row31 = [], sway33 = [], row33 = [], smokeRow = [], mid = [];
+    for (let y = 0; y < rows; y++) {
+      sway31.push(Math.round(Math.sin(y * .3 + t * .5 + 31) * 1.5)); row31.push(Math.floor(y - t * 3.2));
+      sway33.push(Math.round(Math.sin(y * .3 + t * .5 + 33) * 1.5)); row33.push(Math.floor(y - t * 1.6));
+      smokeRow.push(Math.floor(y + t * 1.6));
+    }
+    const cx = landOf(cols, rows).cabin.x;
+    for (let dy = 0; dy < 12; dy++) mid.push(cx + 12.5 + Math.sin(t * .8 - dy * .5) * 1.2 + dy * .45);
+    sky = { t, cols, rows, sway31, row31, sway33, row33, smokeRow, mid };
+  }
+  return sky;
+};
+const SNOW = { bg: '#3d4d6e', fg: '#56688c', a: .85 }, CAP = { bg: '#b8c7df', fg: '#8195b8', a: .7 };
+const ROCK = { bg: '#18233d', fg: '#222f4d', a: .9 };
+const FLAKE = { ch: '*', fg: '#ffffff', a: .7 }, DUST = { ch: '.', fg: '#dfe8f6', a: .45 };
+
 SCENES['snow-cabin'] = {
   cell: (x, y, cols, rows, t) => {
-    const ground = groundAt(x, rows), ridge = Math.round(rows * GROUND - peak(x, cols, rows));
-    const fall = (v, odds, seed) => hash(x + Math.round(Math.sin(y * .3 + t * .5 + seed) * 1.5), Math.floor(y - t * v), seed) < odds;
-    if (y >= ground) {
+    const l = landOf(cols, rows);
+    if (y >= l.ground[x]) {
       if (hash(x, y, 21) < .02) return { ch: '*', fg: '#ffffff', a: .3 + .5 * Math.sin(t * 2 + x * 7) ** 2 };
-      return { bg: '#3d4d6e', fg: '#56688c', a: .85 };
+      return SNOW;
     }
-    if (y >= ridge) {
-      if (y < ridge + 2 + hash(x, 13) * 2 && peak(x, cols, rows) > 6) return { bg: '#b8c7df', fg: '#8195b8', a: .7 };
-      return { bg: '#18233d', fg: '#222f4d', a: .9 };
-    }
-    const { x: cx, y: cy } = cabinAt(cols, rows), dy = cy + 1 - y;
+    const ridge = l.ridge[x];
+    if (y >= ridge) return y < l.cap[x] ? CAP : ROCK;
+    const s = skyAt(cols, rows, t), dy = l.cabin.y + 1 - y;
     if (dy > 0 && dy < 12) {
-      const mid = cx + 12.5 + Math.sin(t * .8 - dy * .5) * 1.2 + dy * .45;
-      if (Math.abs(x - mid) <= 1 + dy * .12 && hash(x, Math.floor(y + t * 1.6), 17) < .55)
+      if (Math.abs(x - s.mid[dy]) <= 1 + dy * .12 && hash(x, s.smokeRow[y], 17) < .55)
         return { ch: dy < 4 ? 'o' : '~', fg: '#c9d3e6', a: .4 * (1 - dy / 12) };
     }
-    if (fall(3.2, .012, 31)) return { ch: '*', fg: '#ffffff', a: .7 };
-    if (fall(1.6, .02, 33)) return { ch: '.', fg: '#dfe8f6', a: .45 };
+    if (hash(x + s.sway31[y], s.row31[y], 31) < .012) return FLAKE;
+    if (hash(x + s.sway33[y], s.row33[y], 33) < .02) return DUST;
     if (y < rows * .45) return twinkle(x, y, t, '#e6edf8', .01);
   },
   sprites: (cols, rows, t) => {

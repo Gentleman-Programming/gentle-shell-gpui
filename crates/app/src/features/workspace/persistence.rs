@@ -71,6 +71,10 @@ impl Workspace {
 
     pub(super) fn saved_pane(&self, id: PaneId, cx: &App) -> Option<SavedPane> {
         let pane = self.panes.get(&id)?;
+        // A browser stage lives only in this window, even while tiled.
+        if pane.item.kind == PaneKind::Browser {
+            return None;
+        }
         Some(SavedPane {
             kind: pane.item.kind,
             cwd: self.pane_cwd(pane, cx),
@@ -93,16 +97,23 @@ impl Workspace {
             .spaces
             .iter()
             .map(|space| {
-                let tabs = space
-                    .tabs
-                    .iter()
-                    .filter_map(|tab| saved_tab(tab, |id| self.saved_pane(id, cx)))
-                    .collect();
+                let mut tabs = Vec::new();
+                let mut active_tab = 0;
+                for (i, tab) in space.tabs.iter().enumerate() {
+                    if let Some(saved) =
+                        saved_tab(tab, self.tab_stamps(tab.id), |id| self.saved_pane(id, cx))
+                    {
+                        if i <= space.active {
+                            active_tab = tabs.len();
+                        }
+                        tabs.push(saved);
+                    }
+                }
                 SavedWorkspace {
                     name: space.name.clone(),
                     root: space.root.clone(),
                     tabs,
-                    active_tab: space.active,
+                    active_tab,
                     last_active: space.last_active,
                     badge: space.badge,
                     sidebar_expanded: space.sidebar_expanded,
@@ -178,15 +189,20 @@ impl Workspace {
 /// One tab as saved. A tab that was never built is written back exactly as
 /// it was restored; a built one is described from its live panes (`pane`),
 /// dropping those that can't be described.
-fn saved_tab(tab: &Tab, pane: impl Fn(PaneId) -> Option<SavedPane>) -> Option<SavedTab> {
+fn saved_tab(
+    tab: &Tab,
+    stamps: workspaces::TabStamps,
+    pane: impl Fn(PaneId) -> Option<SavedPane>,
+) -> Option<SavedTab> {
     let (tree, focused) = match &tab.state {
         TabState::Unbuilt(saved) => {
             return Some(SavedTab {
+                stamps,
                 pinned: tab.pinned,
                 ..saved.clone()
             });
         }
-        TabState::Built { tree, focused } => (tree, *focused),
+        TabState::Built { tree, focused, .. } => (tree, *focused),
     };
     let kept: Vec<PaneId> = tree
         .leaves()
@@ -194,6 +210,7 @@ fn saved_tab(tab: &Tab, pane: impl Fn(PaneId) -> Option<SavedPane>) -> Option<Sa
         .filter(|id| pane(*id).is_some())
         .collect();
     Some(SavedTab {
+        stamps,
         pinned: tab.pinned,
         layout: tree.filter_map(&mut |id| pane(*id))?,
         focused: kept.iter().position(|id| *id == focused).unwrap_or(0),
@@ -222,6 +239,7 @@ mod tests {
             id,
             pinned,
             state: TabState::Unbuilt(SavedTab {
+                stamps: Default::default(),
                 layout: PaneTree::Split {
                     axis: SplitAxis::Horizontal,
                     ratio: 0.3,
@@ -240,7 +258,7 @@ mod tests {
     fn an_unbuilt_tab_is_saved_unchanged() {
         let tab = unbuilt(1, false);
         let expected = tab.state.unbuilt().cloned();
-        assert_eq!(saved_tab(&tab, |_| None), expected);
+        assert_eq!(saved_tab(&tab, Default::default(), |_| None), expected);
     }
 
     /// Pinning an unbuilt tab (the only thing that can change it) is kept
@@ -250,7 +268,7 @@ mod tests {
         let mut tab = unbuilt(1, false);
         let before = tab.state.unbuilt().cloned().unwrap();
         tab.pinned = true;
-        let saved = saved_tab(&tab, |_| None).unwrap();
+        let saved = saved_tab(&tab, Default::default(), |_| None).unwrap();
         assert!(saved.pinned);
         assert_eq!(saved.layout, before.layout);
         assert_eq!(saved.focused, before.focused);
@@ -264,6 +282,7 @@ mod tests {
             id: 2,
             pinned: true,
             state: TabState::Built {
+                zoomed: false,
                 tree: PaneTree::Split {
                     axis: SplitAxis::Vertical,
                     ratio: 0.5,
@@ -278,7 +297,7 @@ mod tests {
                 focused: 12,
             },
         };
-        let saved = saved_tab(&tab, |id| match id {
+        let saved = saved_tab(&tab, Default::default(), |id| match id {
             10 => Some(pane(PaneKind::Agent, "/a")),
             11 => None,
             _ => Some(pane(PaneKind::Terminal, "/c")),

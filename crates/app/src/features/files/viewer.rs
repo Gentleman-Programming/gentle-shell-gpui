@@ -3,6 +3,7 @@
 //! against HEAD. Markdown files also render: in place of the buffer, or
 //! beside it, live as you type.
 
+use crate::shared::button::ActionButton;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -19,14 +20,13 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use gentle_core::header_layout::{HeaderBudget, needs_action_row};
 use gentle_core::preview::{self, Fit, Limits};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::diff::{
     Diff, DiffFile, DiffFileStatus, DiffHoverHighlight, DiffMode, DiffState,
 };
 use gpui_kit::component::input::{Editor, EditorState, InputEvent, Rope, RopeExt as _};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::text::{FrontmatterPlugin, MarkdownExtensions, TextView, TextViewState};
-use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -1188,7 +1188,7 @@ impl FileView {
             .when(diff_mode.is_some(), |d| {
                 let wraps = self.diff_wraps();
                 d.child(
-                    Button::new("file-view-diff-wrap")
+                    ActionButton::new("file-view-diff-wrap")
                         .ghost()
                         .xsmall()
                         .icon(Icon::new(IconName::TextWrap))
@@ -1206,7 +1206,7 @@ impl FileView {
             })
             .when(edit.is_some(), |d| {
                 d.child(
-                    Button::new("file-view-save")
+                    ActionButton::new("file-view-save")
                         .ghost()
                         .xsmall()
                         .icon(Icon::new(IconName::Save))
@@ -1217,7 +1217,7 @@ impl FileView {
                 )
             })
             .child(
-                Button::new("file-view-reveal")
+                ActionButton::new("file-view-reveal")
                     .ghost()
                     .xsmall()
                     .icon(Icon::new(IconName::ExternalLink))
@@ -1226,7 +1226,7 @@ impl FileView {
             )
             .child({
                 let view = cx.entity_id();
-                Button::new("file-view-close")
+                ActionButton::new("file-view-close")
                     .ghost()
                     .xsmall()
                     .icon(Icon::new(IconName::X))
@@ -1280,45 +1280,64 @@ impl FileView {
     fn render_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
         let banner = self.edit.as_ref()?.banner.as_ref()?;
         let action = |id: &'static str, label: String, tooltip: String| {
-            Button::new(id)
-                .ghost()
+            ActionButton::new(id)
+                .secondary()
                 .xsmall()
                 .label(label)
                 .tooltip(tooltip)
         };
-        let (tint, icon, title, detail, actions): (_, _, _, String, Vec<Button>) = match banner {
-            Banner::Conflict(_) => (
-                ui::warning(),
-                IconName::TriangleAlert,
-                language::text(cx, "files.viewer.banner.changed"),
-                language::text(cx, "files.viewer.banner.changed_why"),
-                vec![
-                    action(
-                        "file-view-reload",
-                        language::text(cx, "files.viewer.banner.reload"),
-                        language::text(cx, "files.viewer.banner.reload_why"),
-                    )
-                    .icon(Icon::new(IconName::RefreshCw))
-                    .on_click(cx.listener(|this, _, window, cx| this.reload_from_disk(window, cx))),
-                    action(
-                        "file-view-keep",
-                        language::text(cx, "files.viewer.banner.keep"),
-                        language::text(cx, "files.viewer.banner.keep_why"),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.keep_mine(cx))),
-                ],
-            ),
-            Banner::Deleted => {
-                let save = language::text(cx, "files.viewer.banner.deleted_save");
-                let rest = language::text(cx, "files.viewer.banner.deleted_why");
-                (
+        let (tint, icon, title, detail, actions): (_, _, _, String, Vec<ActionButton>) =
+            match banner {
+                Banner::Conflict(_) => (
                     ui::warning(),
                     IconName::TriangleAlert,
-                    language::text(cx, "files.viewer.banner.deleted"),
-                    match ui::action_keys(&Save, Some(CONTEXT), cx) {
-                        Some(keys) => format!("{save} ({keys}) {rest}"),
-                        None => format!("{save} {rest}"),
-                    },
+                    language::text(cx, "files.viewer.banner.changed"),
+                    language::text(cx, "files.viewer.banner.changed_why"),
+                    vec![
+                        action(
+                            "file-view-reload",
+                            language::text(cx, "files.viewer.banner.reload"),
+                            language::text(cx, "files.viewer.banner.reload_why"),
+                        )
+                        .primary()
+                        .icon(Icon::new(IconName::RefreshCw))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.reload_from_disk(window, cx)),
+                        ),
+                        action(
+                            "file-view-keep",
+                            language::text(cx, "files.viewer.banner.keep"),
+                            language::text(cx, "files.viewer.banner.keep_why"),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.keep_mine(cx))),
+                    ],
+                ),
+                Banner::Deleted => {
+                    let save = language::text(cx, "files.viewer.banner.deleted_save");
+                    let rest = language::text(cx, "files.viewer.banner.deleted_why");
+                    (
+                        ui::warning(),
+                        IconName::TriangleAlert,
+                        language::text(cx, "files.viewer.banner.deleted"),
+                        match ui::action_keys(&Save, Some(CONTEXT), cx) {
+                            Some(keys) => format!("{save} ({keys}) {rest}"),
+                            None => format!("{save} {rest}"),
+                        },
+                        vec![
+                            action(
+                                "file-view-dismiss",
+                                language::text(cx, "files.viewer.banner.dismiss"),
+                                language::text(cx, "files.viewer.banner.dismiss_why"),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.dismiss_banner(cx))),
+                        ],
+                    )
+                }
+                Banner::SaveFailed(err) => (
+                    ui::danger(),
+                    IconName::CircleAlert,
+                    language::text(cx, "files.viewer.banner.save_failed"),
+                    err.to_string(),
                     vec![
                         action(
                             "file-view-dismiss",
@@ -1327,23 +1346,8 @@ impl FileView {
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.dismiss_banner(cx))),
                     ],
-                )
-            }
-            Banner::SaveFailed(err) => (
-                ui::danger(),
-                IconName::CircleAlert,
-                language::text(cx, "files.viewer.banner.save_failed"),
-                err.to_string(),
-                vec![
-                    action(
-                        "file-view-dismiss",
-                        language::text(cx, "files.viewer.banner.dismiss"),
-                        language::text(cx, "files.viewer.banner.dismiss_why"),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.dismiss_banner(cx))),
-                ],
-            ),
-        };
+                ),
+            };
         Some(
             h_flex()
                 .flex_none()
@@ -1479,7 +1483,7 @@ impl Render for FileView {
                         .when(*load_anyway, |d| {
                             d.child(
                                 div().mt_1().child(
-                                    Button::new("file-view-load-anyway")
+                                    ActionButton::new("file-view-load-anyway")
                                         .small()
                                         .outline()
                                         .label(language::text(cx, "files.viewer.load_anyway"))

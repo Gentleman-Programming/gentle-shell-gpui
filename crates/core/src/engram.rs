@@ -124,8 +124,61 @@ pub fn parse_sections(content: &str) -> Option<Vec<ContentSection>> {
 fn push_section(out: &mut Vec<ContentSection>, kind: SectionKind, lines: &[&str]) {
     let body = lines.join("\n").trim().to_string();
     if !body.is_empty() {
-        out.push(ContentSection { kind, body });
+        out.push(ContentSection {
+            kind,
+            body: separate_topic_labels(body),
+        });
     }
+}
+
+/// Give bold topic labels their own paragraph in the reader, without changing
+/// the stored Markdown. Only direct children of prose paragraphs qualify;
+/// lists, quotations, links and code keep their original structure.
+fn separate_topic_labels(body: String) -> String {
+    use markdown::mdast::Node;
+
+    if !(body.contains("**") || body.contains("__")) || !body.contains(':') {
+        return body;
+    }
+    let Ok(Node::Root(root)) = markdown::to_mdast(&body, &markdown::ParseOptions::gfm()) else {
+        return body;
+    };
+    let mut formatted = String::new();
+    let mut copied = 0;
+    for block in root.children {
+        let Node::Paragraph(paragraph) = block else {
+            continue;
+        };
+        for pair in paragraph.children.windows(2) {
+            let [previous, Node::Strong(label)] = pair else {
+                continue;
+            };
+            let (Some(pos), [Node::Text(text)]) = (&label.position, label.children.as_slice())
+            else {
+                continue;
+            };
+            let before = &body[copied..pos.start.offset];
+            let after = &body[pos.end.offset..];
+            let value = if text.value.ends_with(':') {
+                Some(after)
+            } else {
+                after.strip_prefix(':')
+            };
+            if !matches!(previous, Node::Break(_))
+                && before.ends_with(char::is_whitespace)
+                && value.is_some_and(|s| s.is_empty() || s.starts_with(char::is_whitespace))
+            {
+                formatted.push_str(before.trim_end());
+                formatted.push_str("\n\n");
+                copied = pos.start.offset;
+            }
+        }
+    }
+    if copied == 0 {
+        return body;
+    }
+    formatted.push_str(&body[copied..]);
+    formatted
 }
 
 fn parse_section_header(line: &str) -> Option<(SectionKind, &str)> {
@@ -383,6 +436,16 @@ Learned: preload() avoids the N+1.";
                     body: "preload() avoids the N+1.".to_string(),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn memory_detail_separates_topic_labels_but_preserves_other_markdown() {
+        let body = "Intro with **ordinary emphasis**. **Decisions:** Keep it.\n**Fact-check**: Verified.\n\n- Keep **Note:** in a list.\n\n`**Example:**` stays code.\n\n```md\nText **Example:** literal.\n```";
+        let sections = parse_sections(&format!("**Why:** {body}")).unwrap();
+        assert_eq!(
+            sections[0].body,
+            "Intro with **ordinary emphasis**.\n\n**Decisions:** Keep it.\n\n**Fact-check**: Verified.\n\n- Keep **Note:** in a list.\n\n`**Example:**` stays code.\n\n```md\nText **Example:** literal.\n```"
         );
     }
 

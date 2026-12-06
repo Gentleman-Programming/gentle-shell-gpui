@@ -388,21 +388,22 @@ fn a_long_table_keeps_its_layout_order_and_card_height(cx: &mut TestAppContext) 
     assert_eq!(cx.update(|_, cx| view.read(cx).card_height()), 470.);
 
     // The header, the first rows and their cells where they have always
-    // been (x, y, width, height).
+    // been (x, y, width, height); the panel header's 22 px tool buttons put
+    // the table one pixel lower than the kit's buttons did.
     for (selector, expected) in [
-        ("genui-th-name", [55., 96., 452., 18.]),
-        ("genui-th-tests", [515., 96., 96., 18.]),
-        ("genui-th-state", [619., 96., 136., 18.]),
-        ("genui-th-log", [763., 96., 110., 18.]),
-        ("genui-row-r0", [17., 120., 898., 32.]),
-        ("genui-row-r1", [17., 152., 898., 32.]),
-        ("genui-row-r9", [17., 408., 898., 32.]),
-        ("genui-check-r0", [29., 129.5, 18., 12.]),
-        ("genui-cell-r0-name", [55., 125.5, 452., 20.]),
-        ("genui-cell-r0-tests", [515., 125.5, 96., 20.]),
-        ("genui-cell-r0-state", [619., 125., 136., 21.]),
-        ("genui-cell-r0-log", [763., 125.5, 110., 20.]),
-        ("genui-cell-r9-log", [763., 413.5, 110., 20.]),
+        ("genui-th-name", [55., 97., 452., 18.]),
+        ("genui-th-tests", [515., 97., 96., 18.]),
+        ("genui-th-state", [619., 97., 136., 18.]),
+        ("genui-th-log", [763., 97., 110., 18.]),
+        ("genui-row-r0", [17., 121., 898., 32.]),
+        ("genui-row-r1", [17., 153., 898., 32.]),
+        ("genui-row-r9", [17., 409., 898., 32.]),
+        ("genui-check-r0", [29., 130.5, 18., 12.]),
+        ("genui-cell-r0-name", [55., 126.5, 452., 20.]),
+        ("genui-cell-r0-tests", [515., 126.5, 96., 20.]),
+        ("genui-cell-r0-state", [619., 126., 136., 21.]),
+        ("genui-cell-r0-log", [763., 126.5, 110., 20.]),
+        ("genui-cell-r9-log", [763., 414.5, 110., 20.]),
     ] {
         let b = bounds(cx, selector);
         let drawn = [b.origin.x, b.origin.y, b.size.width, b.size.height].map(f32::from);
@@ -450,6 +451,55 @@ fn a_short_table_keeps_its_card_height(cx: &mut TestAppContext) {
     );
     let view = view(&host, cx);
     assert_eq!(cx.update(|_, cx| view.read(cx).card_height()), 214.);
+}
+
+#[gpui::test]
+fn an_expanded_table_wraps_long_text_instead_of_cutting_it(cx: &mut TestAppContext) {
+    let long = "A description that runs well past its column. ".repeat(12);
+    let rows: Vec<Value> = (0..40)
+        .map(|r| json!({"id": format!("r{r}"), "name": format!("Item {r}"), "about": long, "n": r}))
+        .collect();
+    let (host, cx) = open(
+        cx,
+        "table",
+        json!({
+            "columns": [
+                {"key": "name", "label": "Name"},
+                {"key": "about", "label": "Description"},
+                {"key": "n", "label": "N", "type": "number"}
+            ],
+            "rows": rows
+        }),
+    );
+    let card_row = bounds(cx, "genui-row-r0").size.height;
+    assert_eq!(card_row, px(32.), "the card keeps one line per row");
+
+    let view = view(&host, cx);
+    cx.update(|_, cx| view.update(cx, |view, cx| view.set_expanded(true, cx)));
+    let wrapped = bounds(cx, "genui-row-r0").size.height;
+    assert!(
+        wrapped > px(64.),
+        "the whole description shows: {wrapped:?}"
+    );
+
+    // Sorted, the rows are measured again in their new order, from the top.
+    click(cx, "genui-th-n");
+    click(cx, "genui-th-n");
+    assert!(row_at(cx, 39).is_some_and(|b| b.size.height > px(64.)));
+    assert!(row_at(cx, 0).is_none(), "the first row is far below now");
+
+    // Scrolled to the end as a wheel does, a little at a time (rows are
+    // measured as they come into view), the last rows are drawn whole too.
+    let at = bounds(cx, "genui-row-r39").center();
+    for _ in 0..40 {
+        cx.simulate_event(ScrollEvent {
+            position: at,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-400.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    }
+    assert!(row_at(cx, 0).is_some_and(|b| b.size.height > px(64.)));
 }
 
 #[gpui::test]

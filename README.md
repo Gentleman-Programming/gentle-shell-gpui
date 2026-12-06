@@ -6,7 +6,7 @@
 
 <h1 align="center">gentle-shell-gpui</h1>
 
-<p align="center"><strong>Gentle Shell in a native window: your agents, terminals, files and previews in one desktop app.</strong></p>
+<p align="center"><strong>The Gentle Shell desktop app: a native workspace for AI coding agents, with your terminals, files, Git and previews in one window.</strong></p>
 
 <p align="center">
   <a href="https://github.com/Gentleman-Programming/gentle-shell-gpui/releases/latest"><img src="https://img.shields.io/github/v/release/Gentleman-Programming/gentle-shell-gpui?style=for-the-badge&labelColor=1A1218&color=F095C8" alt="Latest release"></a>
@@ -23,7 +23,7 @@
     &nbsp;·&nbsp;
     <a href="#get-started">Quickstart</a>
     &nbsp;·&nbsp;
-    <a href="#your-workspace">Features</a>
+    <a href="docs/features.md">Features</a>
     &nbsp;·&nbsp;
     <a href="#documentation">Docs</a>
     &nbsp;·&nbsp;
@@ -35,9 +35,18 @@
 
 <p align="center">Your agents shouldn't live in a scrollback.<br><strong>gentle-shell-gpui gives <a href="https://github.com/Gentleman-Programming/gentle-shell">Gentle Shell</a> a native desktop home, built in Rust with <a href="https://gpui.rs">GPUI</a>.</strong></p>
 
+<div align="center">
+  <h3>See it in action</h3>
+  <p>Your agents, terminals, files and previews in one native window.</p>
+</div>
+
+<a href="https://github.com/Gentleman-Programming/gentle-shell-gpui/releases/latest"><img width="100%" src="docs/images/gentle-shell-app.jpg" alt="The Gentle Shell desktop app on a new agent tab: the pixel rose and the Gentle Shell wordmark above an empty conversation, the workspace and its tab in the title bar, the composer below with the model and effort, and the project's files and branch on the right"></a>
+
+<p align="center"><sub>A new agent tab, ready for your first message.</sub></p>
+
 <p align="center"><sub><strong>If the app made your agents easier to lead, a star helps other people find it.</strong></sub></p>
 
-<p align="center"><strong>BUILT ON GENTLE SHELL</strong> &nbsp;·&nbsp; Native GPUI &nbsp;·&nbsp; Workspaces and panes &nbsp;·&nbsp; Generative UI &nbsp;·&nbsp; macOS, Windows, Linux</p>
+<p align="center"><strong>BUILT ON GENTLE SHELL</strong> &nbsp;·&nbsp; Native Rust + GPUI &nbsp;·&nbsp; AI coding agents &nbsp;·&nbsp; Workspaces and panes &nbsp;·&nbsp; Generative UI &nbsp;·&nbsp; macOS, Windows, Linux</p>
 
 <p align="center">
   <img src="docs/assets/brand/terminal-divider.svg" width="480" alt="">
@@ -58,19 +67,17 @@ Donations through <a href="https://github.com/sponsors/Gentleman-Programming"><s
 
 </div>
 
-<p align="center">
-  <img src="docs/assets/brand/terminal-divider.svg" width="480" alt="">
-</p>
-
 <a id="how-it-works"></a>
 
 ## How it works
 
 ### One Gentle Shell per tab — The app hosts, Shell does the work
 
-A native desktop app for [Gentle Shell](https://github.com/Gentleman-Programming/gentle-shell), built in Rust with [GPUI](https://gpui.rs) and [GPUI Kit](https://github.com/longbridge/gpui-kit). Use Gentle Shell from a window instead of a terminal. The layout follows [Tern](https://stencil.so/tern): translucent glass chrome, tabs in the title bar, a centered composer, and tool calls shown as cards.
+The app does not reimplement [Gentle Shell](https://github.com/Gentleman-Programming/gentle-shell). Each agent tab starts `gentle-shell --mode rpc` and talks to it over Pi's [RPC protocol](https://pi.dev/docs/latest/rpc), so el Gentleman, ODD, Gentle Agents, permissions, Engram memory, review, skills and every extension run unchanged. The screens Gentle Shell draws in the terminal are rebuilt natively from the same files and events.
 
-The app does not reimplement Gentle Shell. Each tab starts `gentle-shell --mode rpc` and talks to it over Pi's [RPC protocol](https://pi.dev/docs/latest/rpc), so el Gentleman, ODD, Gentle Agents, permissions, Engram memory, review, skills and every extension run unchanged. The app sets `GENTLE_SHELL_INTERACTIVE_HOST=1`, which enables `ask_user_question` dialogs and the live helper activity feed. Gentle Shell's own screens are terminal-UI components that never reach an RPC host, so the app rebuilds them natively from the same files and events.
+- **Native, not a webview**: built in Rust with [GPUI](https://gpui.rs) and [GPUI Kit](https://github.com/longbridge/gpui-kit), for macOS, Windows and Linux.
+- **Tern's layout**: translucent glass chrome, tabs in the title bar, a centered composer and tool calls as cards.
+- **Same authority as the terminal**: the app asks your questions with `ask_user_question` dialogs and shows each helper's live activity.
 
 <details>
 <summary><kbd>More</kbd> <strong>Limits of an RPC host</strong> — what a window can't do that the terminal can</summary>
@@ -82,6 +89,8 @@ The app does not reimplement Gentle Shell. Each tab starts `gentle-shell --mode 
 
 </details>
 
+**[Docs →](docs/features.md#how-it-works)**
+
 <p align="right"><a href="#top">Back to top ↑</a></p>
 
 <p align="center">
@@ -92,169 +101,41 @@ The app does not reimplement Gentle Shell. Each tab starts `gentle-shell --mode 
 
 ## Your workspace
 
-### Workspaces and tiling — Every project in its place
+### Workspaces and panes — Every project in its place
 
-Manage Desktop workspaces from your terminal with the installed `gsd` command:
+One workspace per project, each with its own folder and tabs, saved and restored. Agents in other workspaces keep running while you switch, and a dot on the workspace chip tells you when one is working or needs you.
 
-```sh
-gsd workspace list --json
-gsd workspace current
-gsd workspace create frontend .
-gsd workspace switch frontend
-gsd workspace rename frontend web
-gsd workspace set-root web ./src
-gsd workspace remove web --force
-```
+- **Tiling panes**: agent, terminal and file panes split like Hyprland's dwindle (`⌘D`), resize like tmux, and move by dragging; every close can be undone (`⌥⌘T`).
+- **Horizontal or vertical tabs**: tabs in the title bar, or a project navigator on the left with pinning, multi-select and an icon rail.
+- **`gsd` from your terminal**: `gsd <folder>` opens a folder as a workspace in the running app; `⌘O` opens an [oil.nvim](https://github.com/stevearc/oil.nvim)-style folder explorer.
+- **A leader key**: `⌃Space` then one key splits, focuses, opens tabs or switches workspaces; every shortcut is yours to change in `keymap.json`.
 
-`gsd workspace --help` lists the commands. Relative paths are resolved from the calling terminal. List and current read the live state when Desktop is open, otherwise the last saved state; mutations start Desktop if needed. Switching keeps other agents running. Changing a root only affects Files and future tabs; existing tabs keep their own working folders. Removing a workspace closes its tabs and stops its agents, but keeps files and conversations; `--force` explicitly confirms this. Each workspace still has one root. Use `gsd ./workspace` to open a directory literally named `workspace`.
-
-Named workspaces (each with its own folder and tabs), saved and restored; agents in other workspaces keep running while you switch. An agent tab is named after its conversation, as Tern does: after your first prompt the tab's model writes a short title (2–6 words, in the prompt's language; one quick extra request with no tools or thinking) and the session takes it as its name. Until it arrives the tab shows your first prompt's first line; `/name` or a name Gentle Shell gives the session wins over it. Restored tabs show their name from the first frame, before they are opened again. A restored agent tab shows its conversation, read from its session file, while its Gentle Shell starts; what you type waits in the composer until it's ready. A dot on the title bar's workspace chip says an agent in another workspace is working (accent) or needs you (amber) (with vertical tabs, each project row also carries its own dot), and the switcher (⌃⌘K) shows which: "working" or "needs you" on each workspace.
-
-Closing a workspace's last tab (⌘W, the tab's close button or its menu) asks whether to close the workspace too: **Close workspace** removes it and shows the one you used before it, **Keep it open** keeps it as before, and **Don't ask again** remembers the answer. **Configuration → General → Workspaces** changes it later (Ask, Close workspace or Keep it open). With only one workspace nothing is asked and it stays. Files and conversations stay on disk either way.
-
-<details>
-<summary><kbd>More</kbd> <strong>Switching, panes and tiling</strong></summary>
-
-<br>
-
-Tabs split into panes: agent, terminal or file. Panes tile like Hyprland's dwindle: ⌘D adds a pane by splitting the focused one along its longer side, so panes spiral in instead of lining up in one row (a pane too small to halve opens the new one as a tab). Split right and split down (⌘⇧D) sit in the menu, and the palette adds split left and split up. Panes have no header: new pane, split down and close pane (⌘W) sit in the title bar and act on the focused pane; hovering the close button marks the pane it would close, and its tooltip names it. Closing an agent that is working or waiting for your answer asks first. Quitting (⌘Q, Ctrl+Q elsewhere, the menu or the window's close button) asks too when it would stop something, and says what: agents at work or waiting for your answer, subagents and background jobs (quitting stops every agent's backend with them), commands running in this computer's terminals, and files with unsaved edits; **Cancel** keeps everything, **Quit anyway** quits. With nothing running it quits at once. Closing the shown tab goes back to the tab you were on before it, if it is still open. Every close can be undone: the notice that follows reopens it, and so does ⌥⌘T (Ctrl+Alt+Shift+T elsewhere, also in the palette and menu), most recent first: agents come back with their conversation, in the same place in the layout. The palette moves focus between panes by direction (Focus pane left / right / up / down) and resizes the focused pane (Resize pane left / right / up / down): a resize moves the focused pane's nearest border in that direction, like tmux — the border on that side moves outward and grows the pane when there is one, otherwise the border on the opposite side moves the same way and shrinks it. Pane mode, also from the palette, stays on for several actions at once: `h j k l` move focus, `H J K L` resize, `v` / `s` split right / down, `x` closes the pane, and Esc or Enter leave it, as does clicking into a pane or anything else that takes the keyboard (a PANE badge shows in the title bar while it's on). ⌘] / ⌘[ move focus (F6 / Shift+F6 on Windows and Linux). Drag a divider to resize. Drag a pane's grip onto another pane: near an edge it moves to that side (the zone lights up), in the middle the two swap. Drag a tab of the same workspace (from the sidebar or the tab bar) onto a pane of the shown tab to split it: near an edge its panes join on that side, in the middle along the pane's longer side, as ⌘D does; the dragged tab is gone and its agents keep running. No zone lights up on the shown tab itself, on a tab of another workspace, or on a pane too small to halve. To leave a split, drag the pane's grip onto a tab in the tab bar or the sidebar: the pane gets a tab of its own in that place (a pinned tab's pane stays among the pinned tabs), and the panes it leaves keep their layout; dropped on another workspace's row in the sidebar, it moves to that workspace in a tab of its own. The title-bar panes menu and the palette also have **Move to new tab** (the focused pane, in a tab of its own right after this one) and **Unsplit tab** (every pane in its own tab, in order, the focused one still shown); agents keep their session. ⌃⌘K switches workspace. The sidebar remembers whether it was open.
-
-Keyboard commands reach the main actions directly: ⌘1…⌘9 (Ctrl+1…9 elsewhere) go to tab N (9 is the last tab), ⌃⌘] / ⌃⌘[ (Ctrl+Alt+Page Down / Page Up elsewhere) go to the next / previous workspace in the sidebar's order and ⌃⌘1…⌃⌘9 (Alt+1…9 elsewhere) to workspace N (9 is the last one), ⌥⌘] / ⌥⌘[ (Ctrl+Shift+Page Down / Page Up elsewhere) go to the next / previous agent tab in this workspace, skipping terminal, file and canvas tabs (all of them wrap around, and the palette lists them as Next / Previous workspace and Next / Previous agent with the keys bound now), ⌘L (Ctrl+Shift+L) focuses the composer, ⌘⇧B (Ctrl+Shift+B) focuses Files, and ⌘⇧G (Ctrl+Shift+G) focuses the Git changes list. Press ⌃Space (Ctrl+Space) for a one-shot leader, then one more key: `h j k l` focus a pane, `v` / `s` split right / down, `x` close a pane, `u` reopen the closed one, `c` / `t` / `Shift+C` open an agent / terminal / canvas tab, `Shift+A` / `Shift+T` split the focused pane with an agent / a terminal, `n` / `p` next / previous tab, `1…9` go to tab N, `i` focus the composer, `f` focus Files, `g` focus Git changes, `b` toggle the Files sidebar, `Shift+B` compact or expand the tab sidebar, `w` browse the tabs in the sidebar (arrows move, Enter opens, Esc returns; `j k gg G` with Vim keys on; with horizontal tabs or the icon rail it opens the palette on Tabs), `:` (or `Shift+;`) open the command palette, `Shift+W` switch workspace, `}` / `{` next / previous workspace, `]` / `[` next / previous agent tab, and Space toggle pane mode. Esc cancels and returns focus to where it was. While a sequence is pending (the leader, or `g` of `gg` in a list) and in pane mode, a which-key panel at the bottom of the window lists the keys that can come next and what they do. The app owns ⌃Space, so a lone ⌃Space no longer reaches programs in a terminal (Emacs' set-mark, a tmux prefix, the NUL byte): press it twice to send it there, or set `"leader": null` in the [keymap file](docs/integrations.md#keymap-file-sharedkeymaprs-gentle_corekeymap) to turn the leader off. On macOS, ⌃Space is also the system shortcut to switch input sources, which the system takes before the app: turn it off in System Settings › Keyboard › Keyboard Shortcuts › Input Sources to use the leader there. Tooltips, the title-bar menus and the palette's rows name the keys bound to each command right now, your `keymap.json` changes included.
-
-</details>
+**[Docs →](docs/features.md#your-workspace)**
 
 ---
 
-### Optional vertical tabs — Projects and agents at a glance
+### Files, Git and terminals — The repository beside the agent
 
-Tabs remain horizontal by default. To move them to the left, choose **Configuration → Appearance → Panels & tabs**, use the title-bar layout button, right-click the empty area of the tab strip, or search **View: Show tabs vertically** in the command palette. The selection is saved across launches. **Files / Changes / Branches** always occupies a separate right sidebar; ⌘B (Ctrl+B on Windows/Linux) toggles Files without affecting tab placement.
+The Files sidebar (`⌘B`) keeps the project next to the conversation, and the terminal is your login shell in a real PTY.
 
-<details>
-<summary><kbd>More</kbd> <strong>Project navigator, pinning and tab actions</strong></summary>
+- **Files, Changes and Branches**: a `.gitignore`-aware tree, a syntax-highlighted editor, rendered Markdown with native Mermaid diagrams, and diffs against HEAD.
+- **Stage, commit and review**: staged, unstaged and untracked groups, a commit box with a generated Conventional Commits message, and a full-window review (`/gentle:changes`).
+- **Git as a graph**: branches in colored lanes, fetch, pull, push, stash, cherry-pick, revert and reset, with a year of activity below.
+- **Branches and worktrees**: check out, stash, and open an agent tab in any worktree.
 
-<br>
-
-Drag the inner edge of the vertical sidebar to resize it (200–480 px, at most 40 % of the window); double-click the edge to reset its remembered expanded width to 260 px. Dragging only changes the width: both edges clamp, so a drag never hides, compacts or reopens a panel. **Configuration → Appearance → Panels & tabs** hides and shows the navigator; hiding keeps the tab placement, the active tab and the saved width, and showing it again restores them. Compacting to the icon rail is a separate choice that also leaves the navigator visible.
-
-The current project stays on the title bar's workspace chip in both placements; with vertical tabs a **+** next to it is **New workspace**. Every **New workspace** (that **+**, the sidebar's and the icon rail's folder button, the right-click menus) opens the palette on Workspaces, like **Search workspaces…** (⌃⌘K, Ctrl+Alt+K elsewhere): type a name to create a workspace in the current folder, or **Browse folders…** to pick any folder in the explorer (⌘O); a folder with no workspace gets one. Under **Recent folders** it lists the folders you last opened or closed as workspaces that have none open now (deleted workspaces included), most recent first; choosing one opens a workspace there again. To use the icon rail, click the button beside the sidebar's search field, press ⌃Space Shift+B (Ctrl+Space Shift+B), run **Compact or expand the tab sidebar** in ⌘K, check **Compact sidebar** in the workspace chip's menu or the right-click menu on empty sidebar space, or choose **Navigator style → Icon rail** in **Configuration → Appearance → Panels & tabs**; the rail's top button (or the same keys) expands it again. In the rail each project is a tile with its sessions under it; a click on the tile opens or closes it, like the sidebar's groups (the same saved state, open by default), and a session opens its tab. A closed tile shows its agents' activity on its edge and its tab count in the corner, and names its tabs on hover; **+** under the current project (or an empty one) adds a tab. The vertical sidebar is built like the Files sidebar: a search field, then every project as a group that opens in place, several at once, its tabs on an indent guide. A click on a project opens or closes its group, a double-click switches to it, and a tab of another project opens it (switching to it first); while searching, every project with a match opens. Each project shows its badge, its tab count and its agents' activity (a dot: accent while working, amber when one needs you), and a tab's icon takes the same colors; the shown tab is raised with an accent marker on the guide. Right-click a tab for its menu (pin/unpin, rename, close; in the sidebar Move up / Move down are also there; it opens on any tab, including ones not loaded yet and tabs of other projects, without loading them: pin, move and close work there, rename needs the tab loaded), drag it to reorder, double-click an agent tab to rename it; pinned tabs stay at the top with a pin. Select several tabs with ⌘-click on macOS or Ctrl-click on Windows/Linux (toggles the tab) and Shift-click (selects the range from the last clicked tab, over the tabs the sidebar search leaves visible; a modified double-click never renames); the selected tabs are highlighted, and right-clicking one of them opens a multi-tab menu with **Pin/Unpin** and **Close** that acts on the whole selection. Drag a workspace row by its name to reorder the projects; the current project, open menus, badge picker, rename field, closed-tab history and saved selections all move with it. Right-click empty space in the sidebar or on the title-bar tab strip for New workspace, Horizontal / Vertical tabs and, with vertical tabs, **Compact sidebar**. **Agent** and **Terminal** at the bottom open a tab in the current project.
-Each project's badge shows its initials or an icon you choose, in a color from the current theme. Click the workspace chip in the title bar to switch or search workspaces, or choose **Horizontal tabs** or **Vertical tabs**. With many workspaces it lists the eight you used last (the current one always), in the sidebar's order; **Search workspaces…** finds the rest. The chip stays in the same place in both modes. Right-click a project's badge (in a sidebar row or on the title bar's workspace chip) to open its menu: **Rename** edits the name in place, **Badge…** opens the picker of 32 icons and theme colors, **New agent tab**, **New terminal tab** and **New canvas tab** open a tab in that project, **New tower tab** opens Gentle Tower there (or shows it if it is already open), **New workspace** opens the palette on Workspaces (as above), and **Delete** removes the project (unavailable when it is the only one). With none chosen, the name picks a theme color, so badges follow every theme. The choice is saved with the project.
-
-</details>
+**[Docs →](docs/features.md#your-workspace)**
 
 ---
 
-### `gsd` and the folder explorer (⌘O) — Open any folder, fast
+### Command palette (`⌘K`) — Every command, one keystroke away
 
-`gsd` in a terminal opens the folder you're in as a workspace, like `gs` opens Gentle Shell there; `gsd <folder>` opens that folder. In the app, ⌘O (Ctrl+O elsewhere) opens an explorer in the style of [oil.nvim](https://github.com/stevearc/oil.nvim) to pick a folder from the keyboard and open Gentle Shell in it.
+Commands, workspaces, tabs, files and branches in one search, including every Gentle Shell slash command and skill. Gentle Shell commands whose screen only exists in the terminal open the app's own: Usage, Agents, Profiles, Review and Configuration.
 
-<details>
-<summary><kbd>More</kbd> <strong>The <code>gsd</code> command and the explorer's keys</strong></summary>
+- **Sessions (`⌘⇧O`)**: resume any conversation, from this project or another.
+- **Instances**: pages, the design canvas and devices that agents open wait in a title-bar tray instead of popping up over your work.
+- **Notifications (🔔)**: extension notices in one inbox; a click jumps to the session that raised it.
 
-<br>
-
-With the app already running, `gsd` switches the window to that workspace (creating it, with an agent tab) instead of starting a second app, and returns to your prompt at once. The Windows installer puts `gsd` on your user PATH (the uninstaller takes it off); elsewhere, or for a build from source, ⌘K → **Install `gsd` command** writes it to `~/.local/bin` (macOS, Linux) or adds it to your user PATH (Windows). On Windows `gsd` is a `.cmd`: it runs from cmd and PowerShell, not Git Bash. Launching the app itself (Start menu, Finder, Dock) still restores the last workspace, or opens the folder explorer when there is none.
-
-The explorer starts at the focused pane's folder and lists one folder at a time, folders first, git repositories marked `repo`: ↵ or → enters a folder (↵ on a file opens it), `-`, ← or ⌫ goes to the parent and selects the folder you came from, `~` goes home, and typing filters (start with `.` for dotfiles). Type or paste an absolute path instead and ↵ goes there (a file shows selected in its folder): `C:\…` or `\\server\share\…` on Windows, `/…` elsewhere. With agents running in WSL, the explorer starts in that distro's home and browses its tree as Linux paths (`Ubuntu › home › me`), the way an editor attached to WSL does: `~` is the distro's home, a typed `/home/me/project` is in the distro, and the header's **Windows** button crosses to Windows folders (the distro's button comes back). Click a segment of the path to jump there. ⌘↵ (Ctrl+↵ elsewhere) opens the selected folder (or the one shown, when a file is selected) as a workspace with an agent tab, the same as `gsd <folder>`; **Open Gentle Shell here** opens the folder shown; ⌥↵ (Alt+↵) also opens a terminal tab there. A folder that already has a workspace switches to it, however it was reached (symlink, `..`, drive-letter case). It is also in ⌘K and the workspace switcher as **Browse folders**. On the folder it opens on, while nothing is typed, the folders you last opened or closed as workspaces (the last ten, deleted workspaces included) come first under **Recent**: ⌘↵ opens one, ↵ browses into it. A folder gone from disk isn't listed, and comes back if it does.
-
-</details>
-
----
-
-### Terminal panes — Your login shell, in a real PTY
-
-Your login shell in a real PTY (alacritty_terminal) with the Gentleman colors; ⌘⇧T opens a terminal tab.
-
-⌘C copies the terminal's selection and ⌘V pastes (bracketed when the program asks for it). On Windows and Linux that is Ctrl+Shift+C / Ctrl+Shift+V, or Ctrl+Insert / Shift+Insert, and on Windows a plain Ctrl+V pastes too; on Linux Ctrl+V stays the shell's. Ctrl+C is never Copy in a terminal, even with text selected elsewhere in the window: it always reaches the shell.
-
-Ctrl+C still interrupts, and pressed twice within 700 ms at an idle prompt it also closes the pane, as ⌘W does: the first press shows "Press ⌃C again to close" in the pane's corner while the second would close it. Nothing running is ever closed on: a press that stops a command (`sleep 30`) never arms the close, any other key in between starts over, and holding the key doesn't count. The idle check asks the system: on macOS and Linux the shell must own the terminal's foreground and still be the shell (not `exec`'d into `tmux` or an editor; background jobs `&` don't count, as for ⌘W); on Windows it must have no child processes. A terminal on another backend (WSL, a command) can't be checked from here, so there Ctrl+C only interrupts.
-
-On Windows and Linux a focused terminal also receives the app's Ctrl+T, Ctrl+W, Ctrl+B, Ctrl+K, Ctrl+O, Ctrl+Q, Ctrl+[ and Ctrl+] chords, the control keys a shell or Vim relies on; outside a terminal those keys keep their command, and inside one the Shift chords (Ctrl+Shift+T, Ctrl+Shift+W…) still work, and F6 / Shift+F6 move to the next / previous pane. Ctrl+1…9 also stay with the shell (Ctrl+2…8 are terminal control codes, Ctrl+6 is Vim's alternate buffer), so the tab chords work everywhere except a focused terminal. Alt+1…9 stay with the shell too (its digit argument in readline or Emacs), so the workspace N chords also work everywhere except a focused terminal. The next / previous workspace and agent chords (Ctrl+Alt+Page Down / Up, Ctrl+Shift+Page Down / Up) stay the app's inside a terminal. On Windows, AltGr characters (`@`, `#`, `[`, `€`… on Spanish or German layouts) are typed into the terminal as text.
-
----
-
-### Files sidebar (⌘B) — Files, changes and branches beside the agent
-
-Drag its inner edge to resize it (same limits as the vertical sidebar) and double-click the edge to reset it. Dragging only changes the width; use ⌘B (or the title-bar button) to hide and show it. The width is remembered.
-
-Files, Changes and Branches tabs. The tree respects `.gitignore` (⋯ → Show Ignored Files lists the rest dimmed), navigates with the arrow keys, and has New File / New Folder buttons with inline naming. The Files tree and the Changes list are keyboard-navigable: ↑/↓ and Enter in both, ←/→ to fold in the tree, Space to stage or unstage in Changes; enabling **Configuration → Keyboard → Vim keys** adds `j`/`k`, `gg`/`G`, `h`/`l` and `o` in the tree and `j`/`k`, `gg`/`G`, `s`/`u` and `d` in Changes. The ⋯ menu also opens the workspace folder in any code editor installed on macOS, Windows or Linux (VS Code, Insiders, Cursor, Windsurf, Kiro, VSCodium, Zed, Sublime Text, Xcode, Visual Studio, Android Studio, IntelliJ IDEA, WebStorm, PyCharm, GoLand, RustRover, CLion, PhpStorm, Rider, Nova, BBEdit), found in the usual install folders, JetBrains Toolbox, Flatpak, Snap or the PATH.
-
-The open tab names itself; a **Search files** field under the tabs opens the file finder, and in a repository a footer shows the branch (a click opens Branches) and what has changed (`±3`, or *clean*; a click opens Changes).
-
-<details>
-<summary><kbd>More</kbd> <strong>Tree, editors, changes, branches and file viewer</strong></summary>
-
-**Show Ignored Files** applies to all open trees, is used by newly opened trees, and is remembered for future launches.
-
-<br>
-
-Right-click a row for Open, Open to the Side (⌘↵), Open in New Tab (⌥⌘↵), Open with Default App, Insert Path into the agent prompt (⌥↵), Copy Path (⌥⌘C) / Relative Path (⌥⇧⌘C), Reveal in Finder (⌥⌘R), Rename (F2), Duplicate, Cut / Copy / Paste (⌘X / ⌘C / ⌘V) and Move to Trash (⌘⌫). A click on a file opens it in the tab's preview pane (a pane too small to split opens it as a tab); clicking another file swaps it in place, and the ✕ at the right of the file header closes the pane (asking first when it has unsaved edits). Files open in a syntax-highlighted editor: ⌘S saves atomically, a dot marks unsaved edits, outside writes reload a clean buffer and ask (Reload / Keep mine) when you have unsaved edits, and closing a pane or tab with unsaved edits asks first. Markdown files open rendered, with an Edit · Split · Preview toggle in the file header; the preview follows unsaved edits live (relative images load from the file's folder) and the last choice is remembered for the session. ` ```mermaid ` blocks are drawn as diagrams in the app's light or dark theme, natively, without a browser, by a diagram renderer the app downloads the first time you ask for it (merman's CLI, ~20 MB, not part of the app); until then the preview shows them as source and offers the download. One that can't be drawn stays as source with the reason under it. A link to another Markdown file opens it in the same pane; other local files open in their default app. YAML front matter shows as a block at the top. Changes open as a read-only diff against HEAD, with a Split · Unified toggle in the file header. Files over 8 MB and diffs over 4 MB (lockfiles, generated files, data fixtures) show a notice with **Load anyway**, which reads and prepares them off the UI thread; content over 8 MB shows without syntax colors (a muted *Plain text* chip in the header says so), and nothing over 64 MB loads. **Changes** (after Tern): Staged, Unstaged and Untracked groups, in that order, each with its count (grouped by folder with a folder tree per group, or as a list; the choice is remembered; Staged stays, dimmed with 0, when nothing is staged) and a checkbox per file, Unstage all / Stage all per group, stash, discard on right-click, and a commit box (summary, description, Amend, Commit / Commit & Push with ⌘↵); a click on a group's chevron or name folds it to its header (until the app closes). "Generate message" asks your Gentle Shell (`--print --no-session --no-tools`) for a Conventional Commits message from the staged diff. A clean working tree with stashes offers **Show stashes**, which opens Branches with the Stashes section unfolded (clearing its filter). **Branches**: filterable branches, remotes, tags, stashes (apply / pop / drop; the Stashes section stays with 0 when there are none), worktrees and submodules; click a branch to check it out; the footer shows upstream and ↑ahead ↓behind. A branch checked out in another worktree shows that worktree's folder instead, and a click (or choosing it in ⌘K → Branches) opens an agent tab there rather than failing to switch. Worktrees lists every other worktree of the repository, the main one included (marked *main worktree*), from the main checkout or a linked one; Gentle Shell's review candidate views (`<git-common-dir>/gentle-ai/candidate-views/`) stay out. Each row shows the end of its folder's path (hover for all of it) and its *missing*, *prunable* and *locked* chips. Click one to open an agent tab in it; right-click to remove it: the dialog says how many modified and untracked files make git refuse, which ignored files (`.env`, `node_modules/`…) are deleted with the folder, and which open tabs work in it. Those tabs close first, asking as any close does about agents at work; cancelling there keeps the worktree. A worktree whose folder is gone opens no tab and says so; its menu forgets just that one. A locked worktree's menu shows the lock's reason and unlocks it. Right-click a branch → New worktree, or type a new branch name in the filter → New worktree “name” (from HEAD); either way it goes in `<repo>.worktrees/<branch>` next to the repository and opens an agent tab there.
-
-**Review** (after Tern): the composer's `±` button (shown while the repository has changes) or `/gentle:changes` opens a review over the window: the selected file's diff on the left (Unified at first; Split · Unified and a wrap button in its header: Split wraps each side to its half until you turn wrapping off and scroll sideways), and the same Changes list, staging and commit box on the right. Clicking another file swaps the diff; it reloads when files come or go, and shows *Working tree clean* when nothing is left. "Open file" on a change closes the review and opens the file; Esc or the ✕ closes it.
-
-</details>
-
----
-
-### Git — The repository as a graph, and what you do with it
-
-A pane beside your work (like a file preview: it splits the largest pane or takes the place of the tab's preview pane, and is restored with the workspace; ⌘K → Git, or the graph button in the sidebar's Branches tab) with the commits as a graph: each merged branch in its own colored lane, forking out of the merge and joining where it started, labeled with its name; branches, remote branches and tags as chips (✓ on HEAD's branch, a globe when the remote has it there too); HEAD as a ring and uncommitted changes as a dashed one above it. The toolbar fetches, pulls (fast-forward if possible, fast-forward only or rebase), pushes, makes a branch at HEAD, stashes, jumps to HEAD and filters the loaded commits.
-
-<details>
-<summary><kbd>More</kbd> <strong>Lanes, commits and actions</strong></summary>
-
-<br>
-
-Rows show the refs, the subject (merged-in commits dimmed), the author's picture (from GitHub or Gravatar, kept on disk; their initials until it arrives or when there is none) and name (a dot marks a co-author such as Claude), how long ago and the short SHA. Hover a row for its card: author and co-authors, full subject, hash, files changed with +/−, when and on which branch. The branch picker shows HEAD, every branch at once (All branches) or any local branch without checking it out; the first 200 commits load, and "Earlier history" loads 200 more. The filter keeps commits whose subject, author or refs contain the text, or whose hash starts with it. Pull and Push show how far HEAD is behind and ahead of its upstream; a branch without one is published on push.
-
-Under the list, an activity strip shows a year as a grid of days, a column per week, shaded like GitHub's contribution graph; hover a day for its count. **This repo** counts the repository's commits on every branch (merges aside); **GitHub** shows your contribution calendar as your GitHub profile does (every repository, pull requests, issues and reviews). A narrow pane shows the most recent weeks that fit.
-
-Click a commit for its details under the list: the whole message and the files it changed with +/−; click a file to open what that commit did to it, in a diff pane. Right-click a commit to copy its SHA or message, switch to a branch on it, check it out, start a branch or a tag there, cherry-pick it, revert it, reset the current branch to it (keeping the changes, or discarding them after a confirmation), edit HEAD's message, push or delete its tags, or open an agent tab that explains it. Names and messages are asked for in a bar under the toolbar (↵ confirms, Esc cancels). When a merge, rebase, cherry-pick or revert stops on a conflict, a banner says so with Continue and Abort. ⋯ also adds a remote, runs Git LFS checkout, pull, push and prune (when Git LFS is installed), opens a terminal in the repository or the repository in a code editor. Every action runs git where the folder's agents run, and the footer says what it's doing, then how it went (git's own message when it fails).
-
-</details>
-
----
-
-### Command palette (⌘K) — Every command, one keystroke away
-
-Categories: All, Commands, Workspaces, Tabs (every tab of every workspace, by title or workspace), Files, Branches. Includes every Gentle Shell slash command and skill. ↑↓ move, ↵ runs, Tab or ←→ (while the search is empty) switch category, Esc closes. Gentle Shell commands whose screen only exists in the terminal open the app's own: `/gentle:usage` and `/gentle:stats` open Usage (Subscription / Local stats), `/gentle:agents` the Agents window and `/gentle:jobs` its Jobs tab, `/gentle:profiles` (no arguments) Profiles, `/gentle:commands` ⌘K, `/gentle:changes` Review. Shortcuts and the leader key are yours to change: **Open keymap file** edits `keymap.json` and **Reload keymap** applies it without restarting (see [Keymap file](docs/integrations.md#keymap-file-sharedkeymaprs-gentle_corekeymap)); both also appear in **Configuration → Keyboard**, which shows the file's path and lists every action with its keys: search it, **Change** an action's keys by pressing the new ones (it tells you what those keys run now before saving), **Reset** it to its defaults or **Unbind** it; each change is written to `keymap.json` and applies at once. Below that list, a searchable reference shows the default shortcuts grouped by area, as the app binds them before `keymap.json` changes them. Opened with the keyboard on a browser card (the card or its page), it lists that card's **Maximize**, **Restore**, **Hide** and **Close browser card** first, whichever apply.
-
-Each skill row, here and in the composer's `/` list, says where the skill comes from, as Gentle Shell reports it: the package it was installed from (`npm:pi-btw`, `git:github.com/owner/repo`) or the skills folder holding it (`~/.agents/skills`), with its scope (user or project), or the package a launch option loaded it from (`gentle-pi · loaded at launch`, Gentle Shell's own skills). A backend that does not report it shows **unknown source**; the app never guesses from the name. Long sources are shortened; hover for the whole text.
-
-<details>
-<summary><kbd>More</kbd> <strong>Categories and Gentle Shell commands</strong></summary>
-
-<br>
-
-`/gentle:customize` opens Configuration, `/history` searches the current tab's prompt history, `/gentle:persona` and `/gentle:status` open the corresponding settings, and bare permission and review-mode commands open their existing chips. Explicit RPC arguments keep their backend semantics. `/gentle:music` opens the existing native player (or its installation settings); explicit controls and mood text use the same gentle-stream client. Commands without a native implementation or RPC support are visible but disabled with a SOON label in both command menus. Internal transport commands and the terminal-only `/gentle:guide` and `/gentle:panel` are hidden. Double-click an agent tab to rename its session.
-
-</details>
-
----
-
-### Sessions (⌘⇧O) — Pick up any conversation
-
-Resume previous conversations for this project or any project; sessions from another project open in a new tab. Hover a row to rename it (✎, Enter saves, Esc cancels) or move it to the Trash (after a confirmation that names it); both work like the terminal's `/resume`, so Gentle Shell sees the same names and sessions. A session open in a tab, or running in another Gentle Shell, is not deleted until that tab or Gentle Shell is closed. ⌘N (Ctrl+N elsewhere) or the palette's **New session** starts a new session in a new agent tab of the same workspace, as ⌘T does, and never replaces the conversation you are in; the screen's **New session** button and `/new` start one in the active tab. With a Gentle Shell newer than 4.8 (its `main`), the active agent tab's Shell lists them itself (`list_sessions`, 50 at a time with **Load older sessions**) and opens one by id in that tab (`switch_session`); 4.8 and older keep reading the session files.
-
----
-
-### Instances — What agents open, out of your way
-
-What agents open (dev-server pages, `gentle-open`, the design canvas, emulators and simulators they boot) never pops up over your work: a circle in the title bar counts them, its badge colored by the one that most needs a look (red error, gold booting or waiting, green ready).
-
-<details>
-<summary><kbd>More</kbd> <strong>The instance tray</strong></summary>
-
-<br>
-
-Click it for the list: each row shows the device or page, the agent tab that opened it, its status and, for devices, the last command the agent ran on it (`adb shell input tap …`, `simctl openurl …`, `maestro test …`). Click a row to open its card, the eye to show or hide it, ⏻ to stop a device or × to close a page; Hide all puts every card back. A hidden page has no web view (and no web process) until you open it, and loads afresh then.
-
-</details>
-
----
-
-### Notifications (🔔) — One inbox for extension notices
-
-Extension notices go to a notification center instead of piling up as toasts; only warnings and errors still toast. The badge counts unread notices, repeats from the same session collapse into `×N` (the same message from two sessions stays two entries), and clicking a notice jumps to the session that raised it, across workspaces and tabs. A notice whose pane was closed, or whose pane now shows another session (after `/new`, `/clone` or opening a saved session there), says so on its row and when clicked instead of opening something else.
+**[Docs →](docs/features.md#your-workspace)**
 
 <p align="right"><a href="#top">Back to top ↑</a></p>
 
@@ -266,93 +147,20 @@ Extension notices go to a notification center instead of piling up as toasts; on
 
 ## The conversation
 
-### Start screen — The rose, written in
+### Chat and composer — Streaming answers and live tool cards
 
-Gentle Shell's rose and pixel wordmark, written in like the terminal intro. It follows `banner.json` (`showRose`, `showTextLogo`, `color`).
+<img width="100%" src="docs/images/gentle-shell-app-session.jpg" alt="The Gentle Shell desktop app running a real session: the chat in the centre with tool calls as collapsed cards, the agent's summary and a code block, the composer below with the model, effort and cost, and the project's files with its changes and branch on the right">
 
----
+<p align="center"><sub>A real session: the agent fixes <code>src/timer.js</code>, runs the tests and reports, while the sidebar tracks the files and changes.</sub></p>
 
-### Conversation — Streaming answers and live tool cards
+Streaming Markdown, collapsible thinking, and tool cards (`Edit path +12 −3`, `Bash …`) with live output. Helper answers, background jobs and Gentle Shell's review reminders get cards of their own.
 
-Streaming Markdown, collapsible thinking, and tool cards (`Edit path +12 −3`, `Bash …`) with live output. ` ```mermaid ` blocks in an answer are drawn as diagrams (with the same on-demand diagram renderer as the file preview; until it is installed, the block shows as code with an Install button under it). A subagent run's line opens the Agents panel on that helper. Helper answers (`gentle-agents.result`) appear as Markdown cards titled with the agent and its status; background job notices show their label, exit code and output tail; Gentle Shell's review preflight, exploration budget and verification reminders get named cards.
+- **A composer that steers**: Enter sends, or steers the agent while it runs; Esc twice or `⌘.` stops it; `!cmd` runs a shell command; `@` finds files; `/` lists commands and skills.
+- **Attachments**: files and images by 📎, paste or drag and drop; long pastes fold into a chip.
+- **What the session tracks**: helpers, jobs, the context ring, cost and the files this session changed sit in chips above the composer; the task list floats as a Dynamic-Island-style pill (or six other looks).
+- **Effort with a show**: each thinking level plays its own surge over the window, up to Gentle Shell's rose bursting out at max.
 
-<details>
-<summary><kbd>More</kbd> <strong>Cards, copy and the message rail</strong></summary>
-
-<br>
-
-A slash command's text output appears as one result card. Hover an answer, or a message you sent, for Copy; the text of both can also be selected with the mouse and copied with ⌘C (Ctrl+C or Ctrl+Insert elsewhere), even while you type in the prompt, or with Copy when you right-click a selection in an answer; a toast says it reached the clipboard. When the conversation is longer than the pane, a rail on the right edge (on the left, as a ruler of fine ticks, while the task list shows as a Panel) marks every message you sent, placed by the heights it has seen (rows not shown yet count as the average), and shows a scroll thumb while you scroll or point at it (the one you are reading highlighted, its first line on hover); click a mark to glide to it, and a ↓ button glides back to the latest output. Both hide when everything fits.
-
-</details>
-
----
-
-### Composer — Steer, stop and run commands
-
-Enter sends; while the agent runs, Enter steers it and ⌘. (Ctrl+. elsewhere), the Stop button or Esc twice stops it ("stopping…" shows until the turn ends; the conversation and your draft stay). The first Esc only shows "Press Esc again to stop" above the composer, and a second within 700 ms stops; any other key, holding the key or letting the 700 ms pass starts over. Esc closes what is open first (the `/` menu, the model picker, the Agents panel, a dialog, an expanded surface) and that press never arms the stop, and an Esc right after one that closed something doesn't stop. `!cmd` / `!!cmd` run shell commands; the Stop button, Esc twice and ⌘. stop a running one too (`abort_bash`). Type `@` in a sentence to find files under the tab's working folder. Use ↑/↓ to highlight a file and Tab or Enter to insert its relative `@path` without sending. When typing a path directly, Tab also completes directory prefixes (for example, `@sr` → `@src/`). To attach a tile instead, drag the file onto the tab.
-
-Ctrl+C also stops a running turn or `!command` at once, as ⌘. does, and never sends anything to the agent; pressed twice within 700 ms while the agent is idle it closes the pane, as ⌘W and a terminal's double Ctrl+C do: the first press shows "Press ⌃C again to close" above the composer. A press that stops something never arms the close, any other key in between starts over, holding the key doesn't count, and closing still asks first when the agent waits for your answer. Off macOS, where Ctrl+C also copies, it copies while text is selected (in the composer, a dialog's field, the prompt history or model search, or the conversation) and only counts as a press otherwise; there Ctrl+Insert and Shift+Insert also copy and paste in text fields, and never count as a press.
-
-`/` lists commands. Use ↑/↓ to highlight one. Tab completes its name without running it; Enter on a screen command such as `/gentle:profiles` opens the screen immediately. Enter on a skill inserts its reference in the theme's accent color and leaves the cursor ready for instructions; nothing is sent until you submit the prompt. Esc dismisses the list. When the app matches a live skill expansion to a command sent while idle, the skill body starts collapsed and your instructions remain visible. Click the name to show or hide the body. Copy and live recall use the original command. Resumed, queued, pasted and otherwise unconfirmed messages are treated as ordinary text. The commands include Pi's built-ins: `/compact [what to keep]`, `/name <title>`, `/copy`, `/export [path]` (HTML) and `/reload` (restarts the backend and resumes the conversation). Pi's own screens open natively, from the composer or ⌘K: `/resume` opens Sessions for the tab's folder, to go back to an earlier conversation; `/session` shows this conversation's information and statistics; `/fork` picks one of your earlier messages to fork from; `/model` and `/thinking` open their pickers; `/settings` opens Configuration, `/hotkeys` its Keyboard page and `/changelog` the release notes; `/login` and `/logout` open Providers; `/bug` prepares a bug report you copy and file yourself.
-
-↑ on the composer's first line brings back the prompts you sent before, newest first, as in Gentle Shell's terminal (a resumed conversation's prompts included); ↓ on its last line walks back to the newest and then to what you were writing. A recalled prompt is only put in the composer, never sent. Inside a multi-line prompt the arrows move the cursor as usual, and while attachments or long pastes are in the composer they stay out of it.
-
-The composer comes in five input styles, in **Configuration → Appearance → Composer**, for every tab at once: **Card** (a floating card with its controls inside, folder and branch below), **Bar** (docked across the pane on a hairline: flat model and effort chips, the folder and branch in one row under the text, a ↵ keycap or a **Stop · esc** button at its end), **Prompt** (a framed `❯` line in the code font over a terminal status strip along the pane's bottom edge: the rose, model, effort, folder, branch, cost and `↵ send` / `esc stop` in segments), **Pill** (one rounded pill with attach, text and send on the same line) and **Soft** (a soft rounded box: the text on top, then a row with a round **+**, the model and a filled send button; folder and branch below).
-
-<details>
-<summary><kbd>More</kbd> <strong>Slash commands, context and effort</strong></summary>
-
-<br>
-
-Click the context percentage to compact now or turn auto-compaction on or off. For reasoning models, the effort chip (the level's icon and name) opens a slider in Gentle Shell's rose gradient with one stop per level the model accepts (`get_available_thinking_levels`: off … high, and xhigh / max where supported): click, drag or pick a label; the card says what the level costs, and the icon follows the level (moon, feather, leaf, lightbulb, atom, bolt, flame; never a brain, which is Engram's). Every level plays its own surge over the window, and each one builds on the level below until max: minimal and low send a pixel comet along a quarter and half of the window's edge; medium runs the whole lap and the edge flares; high adds energy spiralling into a glowing core while the window trembles; xhigh trembles harder and hatches the core with a flash, a shockwave and a shower of sparks; max (about 4 seconds) goes all the way: one last jolt and Gentle Shell's pixel rose bursts out with a rebound. Off plays nothing. Shows model, effort, plan usage (a chip after the effort picker), context %, cost, the ODD phase (`✿ exploring…`), extension statuses, queued messages and running jobs.
-
-</details>
-
----
-
-### Attachments — Files, images and long pastes
-
-Attach files and images with 📎, by pasting (screenshots or copied files), by dragging them from the sidebar's file tree, or by dropping them anywhere on the agent tab: while a file is dragged over it, the tab veils itself (inbox icon and "Drop files here"). Images go to the agent with the prompt: PNG, JPEG, GIF and WebP as they are; BMP and TIFF (what Windows' Snipping Tool and Print Screen copy) are converted to PNG. Any other file goes by path, and the agent reads it with its own tools. Folders are refused.
-
-<details>
-<summary><kbd>More</kbd> <strong>Formats, file tiles and paste chips</strong></summary>
-
-<br>
-
-Attaching types nothing into the composer: each attachment waits as a tile, and every tile in a strip is the same size, images and files alike, on the same rows. An image is a numbered thumbnail (`#1`, `#2`… in the order they are sent, so you can write "in image 2"); a file is a tile with its glyph and its extension in short caps (`PDF`, `TXT`), its name along the bottom (a long one is cut in the middle, so the extension stays readable) and its path and size on hover. Remove either with its ×. Attaching the same file twice keeps one tile. Images over 20 MB are refused. A file dragged from Finder or from the sidebar's file tree can be let go anywhere on the agent tab — the veil says so — and a drag that ends somewhere else, or a cancelled one, attaches nothing. Files are not uploaded: the prompt names them after your text (`Attached files:` and one path per line), relative to the agent's folder when inside it and absolute otherwise, and as the agent's backend reads them (in WSL, `C:\Users\x\a.pdf` is `/mnt/c/Users/x/a.pdf`). In the conversation the sent message shows each file as the same kind of tile as the images beside it (its glyph, its extension in short caps, its name; the whole path on hover), so the `Attached files:` list stays between you and the agent and out of the bubble's text — copying the message, the scroll rail's preview and the session's title show only what you typed, and ↑ recalls it the same way. A file you delete after attaching it stops the send, with a warning naming it (checked off the interface thread, so a mount that stops answering doesn't freeze the window), and a path whose own line in that list would carry a control character or a Unicode line break (or one that isn't valid UTF-8) can't go in it, so it is refused when you attach it: a folder above the file with one of those isn't a problem, since the list names the file relative to the agent's folder. Models without image input refuse images, and `!cmd` shell commands refuse any attachment, with a warning. Messages sent before this change still show their `[Image #N]` as 🖼 `#N`. A long paste (6 lines or more, or 800 characters or more) doesn't flood the composer: it becomes a 📄 `#N` chip where it was pasted and a card showing the start of the text, `#N` and its line count. Remove the card or delete the chip to drop it; the agent receives the full text in its place. In the conversation, a long message you sent shows its first lines and "N more lines" to unfold it.
-
-</details>
-
----
-
-### Session chips — What the session tracks, above the composer
-
-As in Tern, what a session tracks sits in chips over the composer instead of a side panel, so every pane keeps its full width: **Helpers 1/3** (each subagent's status, task and last step, with a button to the full Agents window; click a helper to see its activity, in the docked Agents panel when it is open, else in the Agents window's Activity tab), background **Jobs** right after it while the session has any (the label is how many run, in accent while one does; the card lists them newest first with their status (running, done, or failed with its exit code) and how long they ran; click one to open its output in the Agents window's Jobs tab) and extension widgets. Both cards also take ↑/↓ and Enter. The row only spells out what needs you: extension statuses fold into one ⓘ (their text in its tooltip), plan limits show once one runs high, and Normal permissions and Review on are an icon each (any other mode keeps its name and tint). A context ring in the composer shows usage; hover for an overview or click for details and compaction controls. Under the composer, the folder shows by name (the full path in its tooltip), and what the session spent opens the last response's tokens; the key hints show until the first message.
-
-<details>
-<summary><kbd>More</kbd> <strong>Jobs, helpers and the Todos island</strong></summary>
-
-<br>
-
-Click a chip for its card. The task list is a Dynamic-Island-style pill at the top of the conversation: when a session has tasks, **Todos 2/7** appears there with a small progress equalizer. Click it to unfold the task list downward over the conversation, then click again to fold it; the list shows each task's status (done, in progress, pending, blocked, dropped) and note. It floats over the chat, so the conversation never moves, and nothing is added around the composer. While a generative UI surface is expanded the island steps aside, and Esc takes you back to the conversation.
-
-**Configuration → Appearance → Language** picks the language of the app's own text, saved as `interfaceLanguage`: **English** (the default) and **Español**, each named in its own language. English is also the fallback, so a text a language is missing is drawn in English instead of being left blank. The choice covers the app's own menus, settings, buttons, tooltips and status messages; the language you write to agents in does not change. This first release brings the setting and the localization layer, and the screens are translated area by area, so expect English around the translated text until they land.
-
-**Configuration → Appearance → Task list** chooses where the list shows (saved as `todoStyle`): **Island** (the default, above); **Chip**, beside the model and effort, whose card opens above the composer; **Line**, a progress line along the conversation's top edge, one segment per task colored by status, with the current task under it, which unfolds the list below; **Panel**, a column beside the conversation, always open, that also lists the session's helpers (subagents) and background jobs, whose chips over the composer step aside while it shows; each is a card, a long task list folds what is done into one row and shows the open tasks, helpers and jobs show four each, with **Show all** or **Show N more** for the rest, and a click on a helper opens its activity (in the docked Agents panel when it is open, as the Helpers card does) and a click on a job its output in the Agents window's Jobs tab (an island where the pane can't spare 292 px next to a 480 px conversation); **Card**, a card above the composer with the current task and its neighbours and **+N more** for the rest; **Corner**, a small widget with a progress ring, the current task and the next one, which unfolds on a click and moves to the nearest corner when dragged (saved as `todoCorner`); and **Drawer**, a ring by Engram and the review that pops when a task finishes and breathes amber while one is blocked, and raises the list from behind the composer, its rows rising one after another. In every look a task that finishes draws its check in and strikes its title from left to right. Two switches go with it: **Progress on tab** (`todoTabProgress`) puts a progress ring on the agent's tab in the title bar, the sidebar and the icon rail, its tooltip listing the tasks; **Task notices** (`todoToasts`) shows a notice when a task finishes, and one that stays when a task blocks; a click on it unfolds the list.
-
-</details>
-
----
-
-### Changed in this session — The files this session touched
-
-A chip over the composer, with a Gentle Shell newer than 4.8.0: the files the agent's session changed (its repository and its helpers' worktrees) with `+`/`−` counts; click one for its diff in the app's diff viewer. Refreshed at each turn end. Files › Changes stays the repository's own Git view. Hidden on 4.8.0.
-
----
-
-### Sounds — Gentle Shell's tones, when you want them
-
-App tabs follow Gentle Shell's `notifications.json` (the file `/gentle:customize` edits in the terminal; Configuration › Notifications). Off by default. When on, a finished turn, a question for you, or context ≥ 90% plays Gentle Shell's tones (macOS `afplay`, Windows PowerShell `SoundPlayer`, Linux `paplay` / `pw-play` / `aplay` when installed, otherwise silent) and bounces the Dock or flashes the taskbar while the app is in the background.
+**[Docs →](docs/features.md#the-conversation)**
 
 <p align="right"><a href="#top">Back to top ↑</a></p>
 
@@ -364,123 +172,17 @@ App tabs follow Gentle Shell's `notifications.json` (the file `/gentle:customize
 
 ## Generative UI
 
-### Diagrams — Plan a system on a live canvas
+### Panels when text isn't enough — The agent draws, you edit
 
-Not only a chat: when you plan an architecture, a data flow or anything with many interacting parts, the agent can show an interactive diagram right in the conversation (its `gentle_ui` tool, from a Pi extension the app ships and loads into every agent tab). It is drawn in the style of Eraser's diagrams: each part tinted in its own color with an icon badge, groups as colored containers with a label tag, and right-angled connections with rounded corners; the agent picks a color (blue, green, yellow, red, purple, teal, pink, gold, gray) and an icon per part, or each kind brings its own, all in your theme's tones.
+When a diagram, a table or a form beats a text answer, the agent shows one right in the conversation (its `gentle_ui` tool, from a Pi extension the app ships). You edit it, and your changes go back to the agent.
 
-<details>
-<summary><kbd>More</kbd> <strong>Canvas, editing and layout</strong></summary>
+- **Diagrams** on a live canvas: services, databases and queues in colored groups, laid out automatically; plus sequence diagrams, data models, state machines and timelines.
+- **Tables, forms, checklists, boards and charts**: native panels you sort, fill in, check off and drag.
+- **Panels that drive the agent**: run a checklist step by step, or drag a card into a board's start column to dispatch a subagent with live status.
+- **Change review**: accept, reject or comment each hunk before the agent writes it.
+- **HTML pages**: custom visuals and prototypes in a sandboxed web view; items that are code link back to `file.rs:42`.
 
-<br>
-
-Services, databases, queues, caches, clients and external systems in groups, with sync, async, data and dependency connections, laid out automatically with few crossings, on a React Flow–style canvas: dotted grid, node cards with handles, flowing async and data edges, zoom controls with a lock and a minimap. Pan, zoom (⌘/Ctrl-scroll, pinch, + − fit), select a part for its details, shift-drag to select several, drag nodes (into or out of groups), double-click to rename, drag from a handle to connect, edit a node's kind, status, group, tech and description, create, rename and ungroup groups, flip the direction, delete, add nodes, undo and redo; your edits pile up as "N changes" until you Send to agent (with an optional note), and the agent sees them as a list ("moved Cache next to API", "connected API → Queue") with the full diagram. If the agent can't take them (it changed the diagram meanwhile), the card says why and keeps them for Retry. "Ask about this" puts the selected part in the composer, and Expand gives the diagram the conversation's whole space. When the agent updates it, the changes ease in and your view stays where you left it.
-
-</details>
-
----
-
-### Tables, forms, checklists, boards and charts — Native panels when text isn't enough
-
-The same `gentle_ui` tool shows native panels when they fit better than a diagram: a table you sort, filter, select rows in and (when the agent allows it) edit; a form whose answers go to the agent at once when you submit, then stay read-only until it asks again; a checklist you check off, rename, add to, indent and reorder by dragging; a kanban board whose cards you drag between columns, add and edit; and bar, line, area, pie, donut and scatter charts with values on hover and "Ask about this" on a click.
-
-<details>
-<summary><kbd>More</kbd> <strong>What each panel does</strong></summary>
-
-<br>
-
-Edits pile up as "N changes" until you Send to agent and, like the diagram's, stay for Retry if the agent can't take them; everything animates gently and stays still with reduced motion.
-
-</details>
-
----
-
-### Run plans, subagent boards and live panels — Panels that drive the agent
-
-Panels can drive the agent and stay current. Turn a checklist into a run plan: skip or reorder steps, press Run or Run next, and the agent does the next step and reports each one back (running, done, failed). Drag a card into a board's "start" column and the agent dispatches a subagent for it; the card then shows that subagent's live status, step and cost, with Stop.
-
-<details>
-<summary><kbd>More</kbd> <strong>Run plans, boards and live data</strong></summary>
-
-<br>
-
-Tables, charts and checklists can be live, filled by the app from the session's jobs, subagents or todo list, the folder's git status or log, or a command the agent proposes (it runs only after you allow it on the card, every few seconds while the card is on screen); "Live · updated 5 s ago" with Pause. The Todos island can show the agent's todo list as a checklist.
-
-</details>
-
----
-
-### Change review — Accept or reject each hunk
-
-Before writing a large or risky change (or every change, when you ask for review mode), the agent can show it as a review (`gentle_ui` kind `review`): its files and hunks in the app's diff viewer, with syntax colors. Accept, reject or comment each hunk (or a whole file, or everything) by clicking or with j/k, a/r, c; "5 of 9 hunks decided" tracks it, and Send decisions tells the agent exactly which hunks to apply and which comments to address.
-
-<details>
-<summary><kbd>More</kbd> <strong>How a review works</strong></summary>
-
-<br>
-
-The agent writes only what you accepted and the card then marks those hunks Applied. It can also wait for your decisions within the same turn.
-
-</details>
-
----
-
-### Sequence diagrams, data models, state machines and timelines — Four more kinds on the canvas
-
-Four more `gentle_ui` kinds on the diagram's canvas (pan, zoom, fit, minimap): sequence diagrams whose participants and messages you reorder by dragging, add messages to by dragging from one lifeline to another and retype (sync, async, return); data models (ERD) the agent derives from your migrations or ORM models, with keys, crow's-foot relations you draw by dragging between columns, and tables you move, rename and add columns to; state machines with the current state highlighted, edited like a diagram; and Gantt timelines with a date axis and a today line, whose bars you drag to move or resize, link into dependencies and see the critical path and late tasks of.
-
-<details>
-<summary><kbd>More</kbd> <strong>What each kind does</strong></summary>
-
-<br>
-
-Edits go to the agent like the panels'.
-
-</details>
-
----
-
-### HTML pages — Custom visuals, sandboxed
-
-For a custom interactive visual (a simulation, a calculator, a quick prototype) the agent can write a page (`gentle_ui` kind `html`). It appears as a card in the conversation; Open runs it in place of the conversation, themed like the app, in an isolated web view: no network unless the agent declares the origins (the card says which), no access to your files or the app.
-
-<details>
-<summary><kbd>More</kbd> <strong>Isolation and messaging</strong></summary>
-
-<br>
-
-What you do there can message the agent, share context it reads on its next turn, or ask to open a link (you confirm; it opens in the in-app browser). The page speaks the MCP Apps protocol, so it also works in other MCP Apps hosts.
-
-</details>
-
----
-
-### Code links, pinning, export and templates — From the panel back to the code
-
-Items the agent shows that are code (diagram nodes, data-model tables, table rows, checklist items, kanban cards) link to it: click `file.rs:42` to open it in the file viewer at that line, or right-click to open it in your editor; missing files show muted.
-
-<details>
-<summary><kbd>More</kbd> <strong>Links, pinning, export and templates</strong></summary>
-
-<br>
-
-Pin any surface to a side panel of the tab so it stays in sight while you scroll, with the agent's updates arriving live (several pinned show as tabs, and they come back when you reopen the conversation). Export a diagram as Mermaid or SVG, a sequence diagram, data model, state machine or timeline as Mermaid, a table as Markdown or CSV, a checklist or board as Markdown, a chart as PNG or CSV, a form's answers as JSON, a page as HTML or a change review as a patch: copy it, save it (into the project's `docs/` by default) or ask the agent to add it to the docs. Save any surface as a template and insert it into another conversation with `/ui-template`.
-
-</details>
-
----
-
-### Agent UI setting — When the agent reaches for a panel
-
-The agent reaches for these surfaces on its own when one clearly beats a text answer (Proactive, the default): a diagram when it explains or proposes a system with four or more interacting parts, a run-plan checklist for a plan of four or more steps it will carry out, a table to compare three or more options, one form when it needs two or more decisions from you, a chart for numbers, a review before multi-file or risky edits, and sequence diagrams, data models, state machines and timelines where they fit.
-
-<details>
-<summary><kbd>More</kbd> <strong>Proactive, When asked and Off</strong></summary>
-
-<br>
-
-Never for short answers, small edits or when you want text only; an open surface is updated rather than shown again, and at most one new one per reply. Configuration → Agent UI switches between Proactive, **When asked** (only when you ask for one) and **Off** (the agent has no `gentle_ui` tool; surfaces already shown stay and Insert UI template still works). Every open tab follows a change from its next turn; saved in the app's `settings.json` (`genuiMode`).
-
-</details>
+**[Docs →](docs/features.md#generative-ui)**
 
 <p align="right"><a href="#top">Back to top ↑</a></p>
 
@@ -492,94 +194,18 @@ Never for short answers, small edits or when you want text only; an open surface
 
 ## Agents and control
 
-### Agents (⌘⇧A) — Every helper, live
+### Agents, profiles and permissions — You stay in charge
 
-Gentle Agents helpers: status, last step and the thread (Activity tab). With Gentle Shell 4.8+ the list comes from its Desktop channel (`list_subagents` and live `agents_update`), with each helper's model, tokens and cost, and **Stop** cancels it host-side (`cancel_subagent`); the thread, prompt and live progress still come from Shell's `gentle-agents` activity widget, joined by task id.
+Everything Gentle Shell lets you decide in the terminal, on native screens.
 
-The activity rail's **Agents** tool docks the same list in the right sidebar, beside Files and Engram: a live header (`N active · N done` and what they spent) and one row per helper of the shown tab's agent (status, agent and label, `model · effort`, tokens, cost, time). Click a row to read that helper's activity right there; the arrow goes back to the list.
+- **Agents (`⌘⇧A`)**: every helper live, with its model, tokens, cost and thread, and a Stop button; background jobs in their own tab.
+- **Profiles**: model, effort and Fast tier per agent, saved through Gentle Shell itself.
+- **Permissions**: Normal, Auto, YOLO or Super YOLO, applied to the live session; review mode (receipt-driven development) one click away.
+- **Providers (🔑)**: sign in with a subscription or an API key from the app, as `/login` does.
+- **Usage & stats**: subscription windows and local token and cost stats.
+- **Where agents run**: keep the app native and run agents, terminals and git on WSL2, a Linux VM or a container.
 
-<details>
-<summary><kbd>More</kbd> <strong>Desktop channel, jobs and background subagents</strong></summary>
-
-<br>
-
-With an older Shell the list falls back to that widget alone (time, turns, tools) and "Ask to stop", which asks el Gentleman to run `subagent_cancel`. The Jobs tab lists every background job, newest first, with a cancel button on running ones when Shell offers `cancel_job`. Configuration → Background subagents (Off / On) runs Gentle Shell's own `/gentle:background-subagents enable|disable` in the active agent tab: with it on, helpers start in the background and their answers arrive when they finish. The row shows which source decides (project file, global file, `GENTLE_PI_BACKGROUND_SUBAGENTS`, default), in the shell's order.
-
-</details>
-
----
-
-### Profiles — Model and effort per agent
-
-`/gentle:profiles` rebuilt: profiles, per-agent model, effort and Fast tier. Supports Use in this session, Make default, Publish and Clear binding. With Gentle Shell 4.8+ every edit is a `set_config` through its Desktop channel, guarded by the store's revision (a concurrent change is re-read, never overwritten), and Make default / Use in this session run Shell's own `apply_profile`, showing its confirmation exactly; an older Shell keeps the direct file writes.
-
-<details>
-<summary><kbd>More</kbd> <strong>Editing, pickers and import/export</strong></summary>
-
-<br>
-
-A route's model picker searches by name, id or provider (every word must match: `bridge opus`), groups models by provider, and takes ↑/↓, Enter and Esc; a custom model id is the last row. Both the route and composer pickers follow the terminal selector's order: the session's current model first, then the default if available, then the rest by provider name (an approximation of the terminal's locale-aware comparison), preserving catalog order within each provider. Profiles takes the list and its order when the screen opens, so a default that arrives later shows there after reopening it. The default comes from the tab's Gentle Shell (5.0.0+) via `list_agent_definitions` and reflects the agent home's settings, not a project `.pi/settings.json` override. Older backends, or backends that don't return a usable default, skip that entry in the ordering. The effort menu opens in the same style. ⬇ / ⬆ next to the profile list import and export one profile in Gentle Shell's export format (`gentle-pi.agent_model_profile`): export suggests `profiles.export.json` in the config home, the file `/gentle:profiles import` reads in a terminal; importing a name that exists asks before replacing it.
-
-A profile Gentle Shell binds to a Claude account in `claude-profile-accounts.json` shows "Claude: <account>" under its name ("not configured" when the file has no such account), and Configuration › Claude bridge lists the accounts with the profiles bound to each. Only the account names are read, never the tokens; Usage and the plan-limits chip still show one Claude plan, since Gentle Shell doesn't say which account a window belongs to.
-
-</details>
-
----
-
-### Permissions — Normal, Auto, YOLO or Super YOLO
-
-Normal / Auto / YOLO / Super YOLO picker. With Gentle Shell 4.8+ the live mode and the default come from Shell (`get_permission_mode`), and the choice applies to the live session through `set_permission_mode` (and is saved as the default), with no restart; an older Shell gets the previous behavior: the app reads and saves `permission-mode.json` and starts a new session.
-
-<details>
-<summary><kbd>More</kbd> <strong>Live modes and older Shells</strong></summary>
-
-<br>
-
-With a Gentle Shell newer than 4.8.0, a mode changed in the terminal (`/gentle:mode`, `/gentle:yolo`) moves the chip too, and an edit to the profiles made outside the app (an editor, `/gentle:profiles`) reaches an open Profiles screen.
-
-</details>
-
----
-
-### Review mode — Receipt-driven development, one click away
-
-Beside the permission chip, with a Gentle Shell newer than 4.8.0: "Review on / off" for receipt-driven development, what decides it (the default, this repository, or machine-wide), and Turn on / Turn off for this repository or for all of them. Gentle Shell's own confirmation is shown as sent and nothing changes until you approve it. Hidden on 4.8.0 or without `gentle-ai`.
-
----
-
-### Where agents run — WSL2, a Linux VM or a container
-
-Configuration → General → **Where agents run** keeps the app as the native frontend and runs your agents, terminals, git and Setup elsewhere: on **WSL** (Windows: pick a distro; the ones with `gentle-shell` are marked, and the default one that has it is suggested) or through a **Command** that reaches another environment (OrbStack `orb -m dev --`, Lima `limactl shell dev`, a container `docker exec -i dev`). A project opened from `\\wsl.localhost\<distro>\` always runs in that distro. Setup checks Node.js, Gentle Shell and your providers there and opens a terminal there to fix what's missing; signing in to a provider is `/login` in that terminal. Engram, Maestro, Gentle Tower and the music player install and run there too. In WSL, Configuration, sessions and usage read the distro's own Gentle Shell home. Open agent tabs stay where they started.
-
----
-
-### Providers (🔑) — Sign in once, from the app
-
-Sign in with a subscription (Claude Pro/Max, ChatGPT, Copilot, …) or an API key (DeepSeek, OpenAI, Gemini, …), or sign out. It runs Pi's own `ModelRuntime.login` through a small Node helper, and Pi writes `auth.json` as `/login` does.
-
-<details>
-<summary><kbd>More</kbd> <strong>How sign-in works</strong></summary>
-
-<br>
-
-A running backend only reads credentials when it starts, so signing in or out restarts the open agent tabs and resumes their conversations (a tab mid-turn waits for the turn to end); the model picker then lists that provider's models.
-
-</details>
-
----
-
-### Usage & stats — Subscription windows and local cost
-
-Subscription windows and local token/cost stats, in place of `/gentle:usage` and `/gentle:stats`. With Gentle Shell 4.8+ the windows come from Shell itself (`get/refresh_subscription_usage` and `rate_limit` events), Claude's 5h/7d included; an older Shell keeps the app's own ChatGPT/Codex and NaN requests. The providers the agent tab's session spends from (its model's, and the ones its profile routes agents to) come first, marked "in use". In the composer, right after the effort picker, a plan-limits chip shows the current model provider's windows in a popover — the plan in the header with a text "See all →" opening this screen, one row per window ordered shortest first (5-hour reads "5-hour limit", a week "Weekly · all models"), with the local reset clock ("resets at 5:30 p.m." today, "resets Sun 6:00 a.m." later), the percent and a thin bar — asked for once the session has a model and hidden while the session reports no limits (on an older Shell the legacy limit chips keep the numbers, and the popover would say "Plan limits need a Gentle Shell newer than 4.8.0" instead). When the profile routes agents to several providers, the chip shows the most pressing one with `+N` and its popover lists every provider with its most-used window, most pressing first.
-
-<details>
-<summary><kbd>More</kbd> <strong>Where the numbers come from</strong></summary>
-
-<br>
-
-With a Shell newer than 4.8 (its `main`), Local stats come from Shell's own `/gentle:stats` aggregation (`get_usage_stats`: totals, models, projects, daily tokens); 4.8 and older keep the app's scan of the session files.
-
-</details>
+**[Docs →](docs/features.md#agents-and-control)**
 
 <p align="right"><a href="#top">Back to top ↑</a></p>
 
@@ -591,84 +217,17 @@ With a Shell newer than 4.8 (its `main`), Local stats come from Shell's own `/ge
 
 ## Build, test and preview
 
-### Gentle Design — The design canvas, in a floating card
+### Browser, devices and design — Check the work without leaving the app
 
-When Gentle Shell's design canvas opens (`/gentle:design`, or the model's `gentle_design` tool), it waits in the title bar's instance tray (see Instances); open it from there and it shows in a floating browser card, bottom-right by default: drag its header to move it, any edge or corner to resize it, double-click the header or use the button to maximize it. A maximized card shows **Restore** in its header; that button, Esc or another double-click puts it back where it was. Esc works with the keyboard on the card or in its page, but the page gets it first: an Esc the site uses (to close its own menu or dialog) stays there. The header's − hides the card in the instance tray, and its ✕ (last in the header) closes it, page and all, like ✕ in the tray. With the keyboard on a card, ⌘K also offers **Maximize**, **Restore**, **Hide** and **Close browser card**.
+What agents build, they can open, drive and check in the app.
 
-<details>
-<summary><kbd>More</kbd> <strong>The card and its web view</strong></summary>
+- **Gentle Design**: the design canvas in a floating card that follows the design live.
+- **Web apps**: dev servers open in the in-app browser (`gentle-open`); agents drive pages with `gentle-browser` and desktop apps with `gentle-screen`.
+- **Devices**: iOS simulators and Android emulators inside the app, live and touchable.
+- **UI testing**: Maestro installed and connected to the agent for you.
+- **Architecture docs**: ADRs, C4 diagrams and runbooks in `docs/`, written and kept current by the agent.
 
-<br>
-
-The page stays live while you resize, and the card lifts while you drag it. The canvas reloads itself as artboards change, so the card follows the design live; comments and Implement on the canvas go back to the conversation as usual. Reload, open in your browser and hide are in its header; it closes when the canvas stops. The page is the system's web view: WKWebView on macOS, WebView2 on Windows (in a popup that follows the window, since GPUI draws above child windows; rounded on Windows 11), WebKitGTK on Linux under X11. Wayland has no child windows, so on a Wayland session the app's window runs on XWayland (GNOME, KDE and most compositors provide it) and the page embeds as on X11. Terminals and agents keep the Wayland session; a browser the app has to start runs on XWayland too. Where the compositor scales X11 apps itself (GNOME by default), fractional scaling (125%, 150%) can look soft: GNOME's `xwayland-native-scaling` experimental feature and KDE's "Legacy applications: Apply scaling themselves" avoid it. Input methods (IBus, Fcitx) reach the window through XIM. To keep the window on Wayland, start the app with `GENTLE_SHELL_GPUI_WAYLAND=1`: the card then says it needs X11 and the canvas stays in your browser, as on a Wayland session without XWayland. The app opens the canvas itself, in its card or, when pages open in your browser (Configuration › Devices › Browser), in the browser you chose (again each time the agent opens it after you closed its tab), so agent tabs ask Gentle Shell not to open a browser tab of its own; Gentle Shell 5.0.0 and older still open one, since they have no such setting. The choice applies to agent tabs started after it. The embedded page draws above the app's own menus, so it hides while a screen (palette, settings, …) is open.
-
-</details>
-
----
-
-### Web apps — Dev servers in the in-app browser
-
-The in-app browser is not only for Gentle Design. `gentle-open <url>` is a shim installed at startup on the PATH the agents receive, so the model can open any http(s) page from its shell tool; the app forwards it to the running window through the single-instance server and keeps it in the instance tray.
-
-<details>
-<summary><kbd>More</kbd> <strong><code>gentle-open</code>, loopback URLs and cards</strong></summary>
-
-<br>
-
-A loopback dev-server URL printed by a shell tool (`http://localhost:5173`, `127.0.0.1`, `[::1]`) goes to the tray too. `/web <url>` from the composer shows the card at once. **Each different URL gets its own card**; the same URL reuses it. Web and device cards tile side by side (the hybrid web + mobile case), and the design canvas keeps its own card too. Public URLs need the explicit tool.
-
-</details>
-
-**Agents drive pages too**, like Tern's browser: `gentle-browser` (and the `browser` tool every agent gets) opens a named page in a card, reads it as an outline with refs, clicks, fills, types, presses keys, waits for text, runs JavaScript and takes screenshots that show in the conversation. The card says when an agent is driving it; **Take over** hands it back. Its profile button picks where the page keeps cookies and sign-ins: Shared (yours), the repository, Agent (the default for pages agents open), Private, or a profile you name; **Clear website data…** signs a profile out.
-
-**And desktop apps**: `gentle-screen` (and the `screen` tool) launches an app an agent built, lists its windows, takes screenshots that show in the conversation, and clicks, types, presses keys and scrolls in it, so the agent checks its own work. Input only reaches apps `gentle-screen launch` started (and their child processes), never one you're using. macOS asks once to let Gentle Shell record the screen and control the computer (Accessibility); Linux needs X11 (or XWayland).
-
-**Extensions ask for secrets in the app**: `gentle-secret` shows a masked dialog over the conversation that asked (with a reveal button, a character counter and an optional "also save to the vault" checkbox), so a credential never goes through the chat. The secret only goes to the command that asked; the model's text in the dialog is shown as plain text, and `gentle-browser` and `gentle-screen` can't read or drive it.
-
----
-
-### Devices — Simulators and emulators inside the app
-
-iOS simulators and Android emulators inside the app, live and touchable, as tabs in a device panel docked at the right (or floating; a button switches). Configuration → Devices: **Use devices** installs Expo's device hub (the one T3 Code uses) into the app's folder; the panel's + lists every simulator and emulator and boots the one you pick headless, with its screen streamed live and touch, keyboard and hardware buttons.
-
-<details>
-<summary><kbd>More</kbd> <strong>Device hub, agents and the panel</strong></summary>
-
-<br>
-
-**Agents can use devices** gives new agent sessions `gentle-device` (open a device in the panel) and `agent-device` (launch apps, tap, type, take screenshots), and tells them to use only those, so a device never opens in a separate Simulator or emulator window. A device an agent starts with its own `simctl boot` or `emulator -avd` still opens in the panel. Every agent is also told to open web pages with `gentle-open`, in the app's browser. The ⏻ in the panel header shuts down the device you're looking at; closing its tab leaves it running (agents may still use it). Devices the app booted are shut down when it quits. Needs Node 22.12+; iOS needs Apple silicon and Xcode; Android needs the SDK and, for emulator video, ffmpeg (the section offers the install command).
-
-</details>
-
----
-
-### UI testing (Maestro) — Maestro, installed and connected for you
-
-Settings → UI testing · Maestro shows what is installed (CLI, Java, whether the agent has the tools) and does everything from there: Install (or Connect to the agent when Maestro is already there), Test connection (starts the server the way the agent would: `maestro: connected, 10 tools`), Disconnect, Remove (disconnects and deletes the Maestro and Java the app installed; your own installs stay), with a live log.
-
-<details>
-<summary><kbd>More</kbd> <strong>Install, connect and remove</strong></summary>
-
-<br>
-
-Connecting or disconnecting reloads open tabs once their turn ends, so the agent picks the change up. The app puts a Java runtime (Temurin 21 JRE from Adoptium, only when there is no Java 17+) and the Maestro CLI (GitHub release, ~350 MB) in its own toolchain folder, both checksum-verified and without `sudo`, on macOS, Linux and Windows. Then it runs `gentle-shell mcp add maestro`, so the agent gets Maestro's tools (`mcp__maestro__*`) in new sessions (or after `/reload`): `list_devices`, `take_screenshot`, `inspect_screen` and `run` (Maestro commands and flows: launch apps, tap, type, swipe, assert), on Android emulators, iOS simulators and web pages (a Chromium Maestro manages; web support is beta in Maestro). The `maestro` command is also on the agent's shell PATH.
-
-</details>
-
----
-
-### Architecture docs (⌘K) — Docs as code, kept current
-
-One screen for documentation as code in the workspace's `docs/`: ADRs, C4 diagrams, data model, states, flows, runbooks and more, written and kept current by the agent through the [`architecture-docs` skill](https://github.com/ismaelosuna7824/gentle-architecture-docs).
-
-<details>
-<summary><kbd>More</kbd> <strong>The architecture-docs skill</strong></summary>
-
-<br>
-
-It installs what is missing (the skill into Gentle Shell, the diagram renderer into the app), starts agent tabs that document the project, a feature, a decision (ADR) or what the code changed, and lists every document as current, stale, unverified or with issues (the skill's `docs-check`), each opening on click.
-
-</details>
+**[Docs →](docs/features.md#build-test-and-preview)**
 
 <p align="right"><a href="#top">Back to top ↑</a></p>
 
@@ -680,73 +239,16 @@ It installs what is missing (the skill into Gentle Shell, the diagram renderer i
 
 ## Make it yours
 
-### Configuration — Your Gentle Shell setup, in one place
+### Configuration and themes — Your setup, in one place
 
-Your existing Gentle Shell setup: home, models, profiles, sign-ins, permission mode, persona, MCP, packages (install and remove), the Claude bridge's plan when `pi-claude-bridge` is already installed (the app doesn't offer it otherwise), and the theme picker: Gentle Shell's themes, your Pi themes (`<agent dir>/themes/`), popular terminal schemes, the solid **Studio** and **Studio Light** (a sober, high-contrast pair whose panes stay opaque at any transparency, for a professional, glass-free look), the warm solid **Clay** and **Clay Light** (a calm, cream-and-graphite pair with a terracotta accent, also opaque at any transparency) and **OLED Black** (true black that stays solid at any transparency, so an OLED screen keeps those pixels off; soft pearl text and the Gentle rose), applied app-wide and to terminals, remembered across launches.
+Your existing Gentle Shell setup (home, models, profiles, sign-ins, permission mode, persona, MCP and packages) in one Configuration screen, plus the app's own look.
 
-<details>
-<summary><kbd>More</kbd> <strong>Themes, transparency, interface size and more</strong></summary>
+- **Themes and glass**: Gentle Shell's themes, your Pi themes and popular terminal schemes, with transparency, opacity and interface size.
+- **Animated backgrounds**: live scenes behind the glass (13 ship, from koi ponds to neon rain), or ask an agent to write one.
+- **Music (♪)**: endless music composed live by gentle-stream, from lo-fi to chiptune.
+- **Water reminder**: every so often, pixel drops fill a glass to remind you to drink some water.
 
-<br>
-
-Three sliders, 0–100% each, set the glass. **Transparency** (default 60%; 15% on Linux, where the desktop usually isn't blurred behind the window) sets how much of the blurred desktop, or the theme's own background, shows through the window, panes included, as in Tern. **Opacity** (default 0%) makes the areas that hold text (panes, sidebars, the composer, code, diffs, terminals) more solid on top of that: raise it if text is hard to read over a bright or busy desktop; at 100% every theme meets WCAG AA contrast (4.5:1 for text, 3:1 for hints, status colors and field borders) whatever is behind the window, and a too-dim theme color is brightened (or darkened) just enough to read on its glass. **Blur** (default 0%) softens the theme's background picture (blurred once, in the background; animated scenes are faded instead, and themes without a picture have nothing to blur). Menus, the palette and screens such as Profiles stay solid at any setting, and a theme can ask for fully solid surfaces itself (`"solid": true`, as Studio does) so Transparency and Opacity have no visible effect on it. **Interface size** (80–150%, default 100%, in 10% steps; ⌘= or ⌘+ bigger, ⌘- smaller, ⌘0 back to 100%, Ctrl on Windows and Linux, also in the app menu) scales text, spacing, the window chrome, screens and terminals in every window, remembered across launches (`interfaceScale` in the app's `settings.json`; a hand-set `1.25` matches a desktop scaled to 125% that the app doesn't see, as under WSLg). **Fonts** (Configuration › Appearance): pick the interface font, the code font (monospace text in the interface: paths, cards, the editor, diffs) and the terminal font from a searchable list of the fonts installed on your machine, with the monospace ones first for code and terminal. Code and terminal also get a size each (in px at 100 %, next to the picker); the interface text follows Interface size. With nothing chosen each keeps today's default, and the terminal follows the code font's family (not its size) unless you give it its own. The Reading Desk above the rows previews a family while you hover it or move to it with the arrow keys, without changing the app; a click or Enter applies it at once, a size applies on Enter or when you leave the field (Esc puts the old one back), and a toast lets you undo the change. Choices are remembered (`interfaceFont`, `codeFont`, `terminalFont`, `codeFontSize` and `terminalFontSize` in `settings.json`). For terminal icons, install a Nerd Font yourself (the app doesn't download one) and choose it as the terminal font. **Setup & requirements** is the first-run checklist, always here: the same checks, installs, terminal commands and sign-in. When a newer Gentle Shell is published, a card offers Update now (runs `gentle-shell upgrade`), Release notes and Skip this version. While it runs, the button shows a spinner and the elapsed time (`Updating… 1:42`, also on Update Pi), with a note that it can take several minutes and that open tabs restart when it ends. When the upgrade ends the card says how it went, from what the app actually runs afterwards: installed (open agent tabs restart on it and resume their conversations; a tab mid-turn switches when the turn ends), installed but an older launcher still comes first (with the command to remove it), or failed (with Gentle Shell's output). With a Gentle Shell newer than 4.8 (its `main`), the active agent tab's Shell answers whether there is one (`get_update_status`; the header's reload looks it up again), and also shows a newer Pi or `main` commit with the command to run, and marks packages with a newer version (**update**) with an **Update packages** button (`gentle-shell update --extensions`). Otherwise the check mirrors the launcher's own startup check: npm `gentle-pi/latest`, stable versions only, with the cache and the skipped version shared with the terminal in `~/.gentle-shell/config.json`; a "newer" answer holds for a day, a "nothing newer" is asked again after an hour, so a release shows the same day. When a newer **Engram** is out (its GitHub releases), a second card offers Update now (`brew upgrade` for Homebrew's Engram, else the release binary), Release notes and Skip this version. Agent tabs run Gentle Shell's self-contained install when there is one (`~/.gentle-shell/bin/gentle-shell`; `%LOCALAPPDATA%\gentle-shell\bin\gentle-shell.cmd` on Windows), which `gentle-shell upgrade` sets up since 4.7, ahead of an older global `gentle-pi` on your PATH; otherwise whichever `gentle-shell` is on your PATH, so updating outside the app works too.
-
-**Gentle Shell updated outside the app** (`gentle-shell upgrade` in a terminal, gentle-ai's installer): new agent tabs start on it, and when the window comes to the front, and every minute while it is there, a notice names the version now installed and offers **Restart tabs** for the open tabs still on the previous one; they resume their conversations, and a tab mid-turn switches when the turn ends. Each installed version is offered once. Agents running in WSL, a VM or a container are asked again at most every 10 minutes.
-
-**Typing kisses** (Configuration › Appearance): Auto, the default, lets the composer blow small pixel kisses and hearts from the caret as you type, none while the system asks to reduce motion; Off stops them for this app only (`composerParticles` in `settings.json`).
-
-**Panel borders** (Configuration › Appearance): Neutral, the default, outlines panes, sidebars and docks with a thin light line over dark themes (dark over light ones), as in Tern. Theme uses the theme's border color instead, Custom a color you pick beside it, and Off separates them with space only (`panelBorders` and `panelBorderColor` in `settings.json`). A split's focused pane keeps its petal edge either way.
-
-**About** (Configuration › About): the app's version and license, links to this repository and its issues, everyone who has committed to it, from [CREDITS.md](CREDITS.md) (generated from the git history and built into the app, so no network call), and where the third-party licenses are.
-
-</details>
-
----
-
-### Animated theme backgrounds — Live scenes behind the glass
-
-Like Claude Desktop's custom themes: an app theme can put an animated scene behind the glass panes, plus a sky gradient or an image (animated GIFs play). A scene is JavaScript run in a sandbox (embedded QuickJS: no files, network or timers; each frame is time-boxed and memory is capped), drawing pixels (shapes, text, glows, gradients) or ASCII cells and sprites.
-
-<details>
-<summary><kbd>More</kbd> <strong>Scenes, sandbox and sharing</strong></summary>
-
-<br>
-
-13 themes ship with scenes (Aurora, Petals, and Moonlit, Koi Pond, Sakura Dusk, Neon Rain, Jellyfish, Lantern Night, Fireflies, Snow Cabin, Star Voyage, Honu Lagoon and Cloud Drift adapted from [claude-desktop-themes](https://github.com/0toshigami/claude-desktop-themes), MIT), whose live wallpapers also run unchanged. Ask any agent for one ("a theme with koi in a pond, in my colors"): every agent is pointed at `<data dir>/gentle-shell-gpui/themes/GUIDE.md` and writes the theme and its scene there; a failing scene leaves `scene-error.txt` with the error and line. Theme folders are watched, so new or edited themes appear within seconds. **Share** saves a theme as one `.gentletheme` file (scene and image inside); import one with **Import…**, a link, or by dropping it on Configuration › Appearance › Theme. Cost: a scene's script runs on its own thread and is held under 8% of one core (heavier scenes show fewer frames, down to 8 fps); scenes move only while the window is in front and hold still with reduced motion. **Scene motion**: Calm (default, up to 12 fps; about 10% of one core on an M-series Mac, measured), Smooth (up to 24 fps; about 16%), Still (no cost).
-
-**Decorations** (Configuration › Appearance › Theme, for a theme with a backdrop): Hide drops the theme's sky, picture, scene and picture effects and keeps its colors; the scene stops, so it costs nothing. Show brings the same backdrop back. The choice applies to every theme and is kept across restarts (`themeDecorations` in `settings.json`).
-
-</details>
-
----
-
-### Music (♪) — Endless music, composed live
-
-Gentle Shell's `/gentle:music` player, gentle-stream, in the title bar: endless music composed live (lo-fi by default, plus ambient, jazz, synthwave, chiptune, rock and more). The app drives it through `gentle-stream ctl … --json` (gentle-stream#29); a player installed before that (Gentle Shell's own `/gentle:music` pin, as of 4.8.0) is shown in Configuration → Music as too old, and Install puts the current one in the app's own folder (uv, Python 3.13 and the player, about 150 MB; sampled instruments are an optional 120 MB).
-
-<details>
-<summary><kbd>More</kbd> <strong>The player and its install</strong></summary>
-
-<br>
-
-The ♪ button opens a small player: the piece and its key and tempo, a live rose spectrum, play/pause, next piece, volume, and a mood field ("rainy night in a small café", any language) that recomposes the music at the next bar. A mood is one call to Gentle Shell's default model (its tokens and cost show after). The music keeps playing with the player closed; quitting the app stops music the app started. macOS and Linux.
-
-</details>
-
----
-
-### Water reminder — Time for some water
-
-From the moment the app opens, every so often (20 min to 2 hours, 1 hour by default) pixel water drops rain over the window, splash where they land and fill a glass on a card that says it's time for some water; then it all fades by itself.
-
-<details>
-<summary><kbd>More</kbd> <strong>Timing and settings</strong></summary>
-
-<br>
-
-On by default; Configuration → Water reminder turns it off, changes how often (it keeps counting from when the app opened) and has Show it now. Saved in the app's `settings.json` (`hydration`). With reduced motion only the card shows.
-
-</details>
+**[Docs →](docs/features.md#make-it-yours)**
 
 <p align="right"><a href="#top">Back to top ↑</a></p>
 
@@ -758,95 +260,39 @@ On by default; Configuration → Water reminder turns it off, changes how often 
 
 ## Get started
 
-### Requirements
+### Download — Easiest, no build needed
 
-- Gentle Shell: `npm install -g gentle-pi --allow-scripts=gentle-pi` (npm 11 blocks its postinstall otherwise), then `gentle-shell setup` once. Setup installs Engram through Homebrew; on macOS that may first need `brew trust gentleman-programming/tap`. On Windows, a Gentle Shell installed from the `gentle-ai` TUI (`%LOCALAPPDATA%\gentle-shell\install`) is found and used as it is, with its own Node, homes and config; gentle-ai keeps updating it.
-- Node.js on your PATH (not needed for gentle-ai's managed install on Windows). The app merges in your login shell's PATH, so nvm, fnm and mise work even when you launch the app from Finder; on Windows it reads the PATH saved in the registry, so tools installed after the app started are found too.
-- Rust 1.88 or newer.
-- Linux also needs the GPUI system libraries and WebKitGTK (the in-app browser), for example on Debian or Ubuntu: `libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev libwebkit2gtk-4.1-dev libgtk-3-dev`.
+**[Download the latest release →](https://github.com/Gentleman-Programming/gentle-shell-gpui/releases/latest)**
+
+| Your computer | Download | Then |
+| --- | --- | --- |
+| **macOS** | `gentle-shell-gpui-<version>-macos-aarch64.dmg` (Apple silicon) or `…-macos-x86_64.dmg` (Intel) | Open it and drag **Gentle Shell** onto **Applications**. The app is not notarized, so the first launch is blocked: right-click the app → **Open** → **Open**. |
+| **Windows** | `gentle-shell-gpui-<version>-windows-x86_64-setup.exe` | Run it; it installs for your user only, without admin rights. If SmartScreen warns: **More info** → **Run anyway**. |
+| **Linux** | `gentle-shell-gpui-<version>-linux-x86_64.tar.gz` | Extract it and run `gentle-shell-gpui-<version>/gentle-shell-gpui`. It needs WebKitGTK 4.1 (`libwebkit2gtk-4.1-0` on Debian or Ubuntu). |
+
+To check a download, compare its SHA-256 with `SHA256SUMS` in the same release. Later versions install from inside the app.
+
+---
 
 ### First run — Setup checks what's missing
 
-On first launch, or whenever something required is missing, a setup screen checks what the app needs on this system: Node.js ≥ 22.19 with npm, Go on Windows (gentle-pi builds Gentle AI with it), Gentle Shell (`gentle-pi`, with Pi inside), its one-time setup, and a signed-in provider; then Git, and optionally Engram (memory). What can be installed without your password is installed in place with a live log: Node 22 LTS from nodejs.org (checksum-verified) into the app's own folder when yours is missing or too old, gentle-pi into a user-owned npm prefix when the global one needs root, and Gentle Shell's setup itself. What needs `sudo` or an interactive login opens in a terminal tab with the command typed. Nothing touches your system Node or shell profile: the app adds its folders to the PATH it gives Gentle Shell. Install everything runs the missing steps in order; tabs that couldn't start retry once it's done. A step just installed shows Checking until the app has looked at it again; Node's first run gets two minutes to answer (an antivirus may scan the new files first), and a tool that doesn't answer in time is reported as such, not as missing. While it installs, no agent tab starts (it says "Waiting for setup to finish…"): Gentle Shell would set its home up a second time alongside. Reopen it any time from ⌘K → Setup & requirements or Configuration → Gentle Shell.
+On first launch a setup screen checks what the app needs: Node.js, Gentle Shell (`gentle-pi`) and its one-time setup, a signed-in provider, Git, and optionally Engram. What can be installed without your password is installed in place with a live log; what needs `sudo` opens in a terminal tab with the command typed. Nothing touches your system Node or shell profile.
 
-### Easiest: download a release
+---
 
-Download the asset for your system from [Releases](https://github.com/Gentleman-Programming/gentle-shell-gpui/releases) (names under [Packages and releases](#packages-and-releases)).
+### From source
 
-- **macOS:** open `gentle-shell-gpui-<version>-macos-aarch64.dmg` (Apple silicon) or `…-macos-x86_64.dmg` (Intel) and drag **Gentle Shell** onto **Applications**. The app is ad-hoc signed, not notarized, so the first launch is blocked: right-click the app → **Open** → **Open**, or allow it in System Settings → Privacy & Security → **Open Anyway**. From a terminal, `xattr -dr com.apple.quarantine /Applications/"Gentle Shell.app"` does the same. Later versions install from inside the app ([Updating the app](#updating-the-app)).
-- **Windows:** run `gentle-shell-gpui-<version>-windows-x86_64-setup.exe`. It installs for your user only (no admin rights) into `%LOCALAPPDATA%\Programs\Gentle Shell`, adds Gentle Shell to the Start menu (and the desktop if you tick it) and to Apps → Installed apps for uninstalling, and puts the `gsd` command on your user PATH; installing a newer setup over it upgrades in place. SmartScreen may warn about an unknown publisher: **More info** → **Run anyway**. The `…-windows-x86_64.zip` holds the bare exe (the in-app updater uses it). Windows release builds link the MSVC C runtime statically, so the installer, portable executable and in-app updates do not need a separate Visual C++ Redistributable. The in-app browser uses the Microsoft Edge WebView2 Runtime, which Windows 11 and updated Windows 10 already have.
-- **Linux:** extract the tarball and run `gentle-shell-gpui-<version>/gentle-shell-gpui`. Open the command palette (Ctrl+K) and choose **Install desktop entry** to add the app and its icon to your launcher. Choose **Remove desktop entry** to remove the app-managed launcher and icon. A matching older, unmarked launcher and an existing unmarked icon are left in place; files that conflict with the installation are not overwritten. The app links WebKitGTK 4.1 for its in-app browser: on Debian or Ubuntu (22.04 or newer) `sudo apt install libwebkit2gtk-4.1-0` if it isn't installed yet.
-
-### From source (no release installed)
-
-1. Install the [requirements](#requirements): Gentle Shell, Node.js, Rust (`curl https://sh.rustup.rs -sSf | sh`), and on Linux the system libraries.
-2. Build and run:
-
-   ```bash
-   git clone https://github.com/Gentleman-Programming/gentle-shell-gpui.git
-   cd gentle-shell-gpui
-   cargo run --release -- .
-   ```
-
-   The first build takes a few minutes. `.` opens the current folder as a workspace; pass any folder instead, or nothing to reopen the last workspace (with none saved, the folder explorer opens to pick one). `--prompt "first message"` starts a new agent tab with that message.
-3. Optional, macOS: to run it as a normal app (rose icon in the Dock, Finder, Spotlight), bundle it and copy it to `~/Applications`:
-
-   ```bash
-   packaging/macos/bundle.sh aarch64-apple-darwin 0.1.0   # x86_64-apple-darwin on Intel
-   cp -R "dist/Gentle Shell.app" ~/Applications/
-   open ~/Applications/"Gentle Shell.app"
-   ```
-
-A build from source never updates itself; `git pull` and run `cargo run --release` again.
-
-### Options
+Needs Gentle Shell, Node.js and Rust 1.88 or newer ([requirements](docs/install.md#requirements)).
 
 ```bash
-cargo run --release -- [FOLDER] [--prompt "first message"]
+git clone https://github.com/Gentleman-Programming/gentle-shell-gpui.git
+cd gentle-shell-gpui
+cargo run --release -- .
 ```
 
-| Variable | Effect |
-| --- | --- |
-| `GENTLE_SHELL_BIN` | Path of the launcher to use instead of `gentle-shell` on `PATH`. |
-| `GENTLE_SHELL_ARGS` | Launcher options placed before `--mode rpc`, such as `--link` or `--home "<dir>"` (quote paths with spaces). The app also uses them to find `auth.json` and the config home. |
+`.` opens the current folder as a workspace; `--prompt "first message"` starts a new agent tab with that message.
 
-Only one app runs per user, whatever the build: a second launch hands its folder and `--prompt` to the running window and exits.
-
-Gentle Shell's own variables (`GENTLE_PI_CONFIG_HOME`, `GENTLE_SHELL_NO_AUTO_SETUP`, provider API keys, and the rest) pass through to the backend.
-
-### Updating the app
-
-On startup (at most every 6 hours) the app checks this repo's GitHub releases and shows an **Update** pill in the title bar when a newer version exists. Configuration → App shows the current version and has Check for updates, Release notes, **Download & install** and Skip this version. Nothing installs without your click; the download is verified against the release's `SHA256SUMS` first. Then **Restart now** saves your workspaces, quits and opens the new version.
-
-- macOS: the `.app` is replaced in place; if its folder isn't writable (e.g. `/Applications` without permission) the app says so. Builds run with `cargo run` don't self-update.
-- Windows: the old exe is kept as `gentle-shell-gpui.exe.old` until the next start.
-- Linux: the binary is replaced in place, keeping its permissions.
-
-The check cache and the skipped version are in `<data dir>/gentle-shell-gpui/app-update.json`.
-
-<p align="right"><a href="#top">Back to top ↑</a></p>
-
-<p align="center">
-  <img src="docs/assets/brand/terminal-divider.svg" width="480" alt="">
-</p>
-
-<a id="known-gaps"></a>
-
-## Known gaps
-
-Known gaps and things not tested yet, so you know what to expect:
-
-- **First release:** v0.1.0 is the first one, so the in-app updater (download, checksum, replace, restart) can only be tested end to end once v0.1.1 exists. The Windows and Linux builds first compile in that release's CI; they have only been type-checked on macOS.
-- **Signing:** macOS builds are ad-hoc signed, not notarized, and Windows builds are unsigned, hence the first-launch warnings above.
-- **Claude usage on older Shells:** before Gentle Shell 4.8, Usage & stats shows nothing for Claude through `pi-claude-bridge` (Shell kept those 5h/7d windows in its terminal UI); the app sees only the bridge's high-usage warnings (the composer's `7d 57%` chip).
-- **Desktop channel, untested paths:** the screens were clicked through against a real Gentle Shell 4.8.0 (permissions live, jobs and helpers with cancel, profiles save / apply / Make default with Shell's confirmation, usage, design canvas, music via `ctl --json`), but not the fallback against a Shell older than 4.8 (covered only by unit tests), nor Claude's live 5h/7d windows (they arrive from response headers of a signed-in Claude session).
-- **Commit message generation** has no timeout or cancel; if `gentle-shell` hangs, the spinner stays.
-- **Symlinked folders:** a workspace opened through a symlink shows no change markers in the file tree (git reports the real path).
-- **Submodules** in the Branches tab are shown but have no actions.
-- **Hidden tabs** restored at launch are not built at all until they are first shown (no terminal, file read, canvas or agent view exists for them), and an agent's backend starts only then. Until shown they appear in the tab strip and sidebar with a title from what was saved (the file name, or the kind and folder); a tab whose file has since been deleted disappears the first time it is shown.
-- **Tabs whose folder is gone** (a removed worktree, an unplugged drive) keep that folder. An agent tab says "Folder not found" with the path and starts nothing: its conversation resumes there once the folder is back (**Try again**), and never elsewhere; **New conversation in workspace** starts an empty one in the workspace folder, and **Close tab** closes it. A terminal, Git or Tower pane opens in the workspace folder instead, with a notice naming the missing one, and is still saved with its own.
-- **Markdown preview:** `#anchor` links do nothing, and a link to another `.md` file replaces the pane with no way back (open the previous one from the file tree).
-- **Visual checks:** several screens were only checked from code, not on screen: the chips' cards, the App section of Configuration, the update pill, the Background subagents switch, and the Changes / Branches tabs with real repositories.
+**[Install guide →](docs/install.md)** — requirements, options, updating, and packages.
 
 <p align="right"><a href="#top">Back to top ↑</a></p>
 
@@ -860,6 +306,8 @@ Known gaps and things not tested yet, so you know what to expect:
 
 | Destination | Purpose |
 | --- | --- |
+| [Features](docs/features.md) | Everything the app does, screen by screen, and its known gaps. |
+| [Install](docs/install.md) | Requirements, first run, building from source, options, updating and packages. |
 | [Documentation index](docs/README.md) | What to read for what you're doing. |
 | [Architecture](docs/architecture.md) | Boundaries, dependency rules, testing, and where each thing goes. |
 | [Design system](docs/design-system.md) | Colors, typography, components, animations and screen patterns. |
@@ -867,57 +315,6 @@ Known gaps and things not tested yet, so you know what to expect:
 | [Development](docs/development.md) | Building, isolated testing, CI and releases. |
 | [Decisions (ADRs)](docs/adr/) | Why things are the way they are. |
 | [AGENTS.md](AGENTS.md) | The short entry point for new developers and AI agents. |
-
-<details>
-<summary><kbd>More</kbd> <strong>Crates and modules</strong> — what lives where</summary>
-
-<br>
-
-The app is a modular monolith organized by feature.
-
-| Crate / module | Role |
-| --- | --- |
-| `crates/core` | Pure logic with no GPUI or IO (`gentle-core`): transcript and subagent activity, tool summaries, permission mode / jobs / ODD phase, slash-command routing, notifications policy, profiles routing, usage parsing, git parsers, session summaries, fuzzy ranking, versions. |
-| `crates/pi-rpc` | Launcher and home resolution (matching Gentle Shell's launcher, bundled installs included), the JSONL client, typed extension UI requests, the sign-in helper, and the typed Gentle Desktop RPC channel (`desktop_rpc`). |
-| `crates/app/src/main.rs`, `app/`, `cli.rs` | Startup, the composition root (GPUI, keys, menus, window) and the command line. |
-| `crates/app/src/features/` | One folder per feature: `session` (one tab), `workspace` (window, tabs, screens), `welcome`, `onboarding`, `setup`, `providers`, `profiles`, `settings`, `usage`, `sessions`, `palette`, `memory`, `git`, `files`, `terminal`, `browser`, `devices`, `notices`, `alerts`, `updates`, `app_update`, `workspaces`. |
-| `crates/app/src/shared/` | `ui.rs` (design system), `floating.rs` (shared card geometry and drag), `themes.rs` (theme catalog, persistence and hot reload), `backdrop/` (theme backdrops: the sandboxed scene runtime, its JS kit and painter, sharing), `banner.rs`, `assets.rs`, `surge.rs`, `pane.rs`, `gentle_state.rs`. |
-| `crates/app/src/platform/` | Single instance and OS-specific icons. |
-
-```bash
-cargo test
-```
-
-</details>
-
-<a id="packages-and-releases"></a>
-
-<details>
-<summary><kbd>More</kbd> <strong>Packages and releases</strong> — local packages, build profiles, workflows and cutting a release</summary>
-
-<br>
-
-The app icon (the Gentle Shell pixel rose) lives in `packaging/icons/`. `generate.py` builds it from the `ROSE` art in `crates/app/src/shared/banner.rs`; run `packaging/icons/generate.sh` on macOS after editing and commit the outputs (`AppIcon.icns`, `icon.ico`, PNGs). A bare `cargo run` shows a generic icon in the Dock; the bundled app shows the rose.
-
-Build packages locally:
-
-- macOS: `packaging/macos/bundle.sh aarch64-apple-darwin 0.1.0` → `dist/Gentle Shell.app`, `dist/gentle-shell-gpui-0.1.0-macos-aarch64.zip` and `.dmg` (`x86_64-apple-darwin` for Intel; it cross-compiles from Apple silicon). `GENTLE_BIN=<path>` packages an existing build instead.
-- Linux: `packaging/linux/package.sh x86_64-unknown-linux-gnu 0.1.0` → `dist/gentle-shell-gpui-0.1.0-linux-x86_64.tar.gz`.
-- Windows: the icon and version info are embedded in the exe by `crates/app/build.rs`; the installer is `packaging/windows/installer.iss` (Inno Setup 6: `ISCC /DAppVersion=<v> /DSourceExe=<exe> /DOutputDir=dist /DIconFile=packaging\icons\icon.ico packaging\windows\installer.iss`).
-
-Build profiles: `cargo run --release` uses Cargo's default release settings, so local optimized builds stay quick. Packages use `--profile dist` (thin LTO, one codegen unit, stripped): about a third smaller, much slower to build. The scripts and the Release workflow build `dist`.
-
-Workflows: **CI** runs clippy and the tests on macOS, Linux and Windows for pushes to `main` and pull requests (Markdown-only changes skip it). **Release** builds and publishes packages for `v*` tags. **Cache warm** builds the `dist` profile on `main` only when `Cargo.lock`, a `Cargo.toml` or the release workflows change, and saves the dependency cache that tag builds restore (GitHub doesn't let one tag reuse another tag's cache).
-
-Cut a release:
-
-1. Run `scripts/credits.sh` (from a full clone) and commit `CREDITS.md` if it changed. Then bump `version` under `[workspace.package]` in the root `Cargo.toml`, run `cargo check` so `Cargo.lock` updates, and commit.
-2. Optional dry run: Actions → Release → Run workflow. It builds all four targets and uploads the assets and `SHA256SUMS` as an artifact without publishing.
-3. `git tag v0.2.0 && git push origin main v0.2.0`. The Release workflow checks the tag against the workspace version, builds macOS (arm64 and x86_64), Windows and Linux, writes `SHA256SUMS` and publishes the GitHub release with generated notes. A version with `-` (`0.2.0-rc.1`) is a prerelease.
-
-Assets: `gentle-shell-gpui-<v>-macos-aarch64.dmg` / `.zip` and `…-macos-x86_64.dmg` / `.zip` (the same ad-hoc signed `Gentle Shell.app`: the DMG to install by dragging, the zip for the in-app updater), `…-windows-x86_64-setup.exe` (the installer) and `…-windows-x86_64.zip` (the bare exe, for the in-app updater), `…-linux-x86_64.tar.gz` (binary, `.desktop`, icon) and `SHA256SUMS`. The in-app updater relies on these names.
-
-</details>
 
 <p align="right"><a href="#top">Back to top ↑</a></p>
 
@@ -950,6 +347,22 @@ Everyone who has committed to this repository is credited in [CREDITS.md](CREDIT
 - Open an [issue](https://github.com/Gentleman-Programming/gentle-shell-gpui/issues) with what's needed to reproduce or understand the idea.
 - Before a pull request, read [`docs/development.md`](docs/development.md) and [`AGENTS.md`](AGENTS.md).
 - Follow [Gentleman Programming](https://github.com/Gentleman-Programming) for the wider ecosystem: [Gentle Shell](https://github.com/Gentleman-Programming/gentle-shell), Gentle AI and Engram.
+
+<p align="right"><a href="#top">Back to top ↑</a></p>
+
+<p align="center">
+  <img src="docs/assets/brand/terminal-divider.svg" width="480" alt="">
+</p>
+
+## About the author
+
+`gentle-shell-gpui` is part of [Gentleman Programming](https://github.com/Gentleman-Programming), the ecosystem built by [Alan Buscaglia](https://github.com/Gentleman-Programming) around one practical belief: capable agents are more useful when the human's intent, review load and delivery judgment stay visible all the way through the work.
+
+<p align="center">
+  <a href="https://gentlemanprogramming.com/"><img src="https://img.shields.io/badge/Website-Gentleman%20Programming-F095C8?style=for-the-badge&labelColor=1A1218" alt="Gentleman Programming website"></a>
+  <a href="https://www.youtube.com/c/GentlemanProgramming"><img src="https://img.shields.io/badge/YouTube-Gentleman%20Programming-D7A0B8?style=for-the-badge&labelColor=1A1218" alt="Gentleman Programming YouTube"></a>
+  <a href="https://github.com/Gentleman-Programming"><img src="https://img.shields.io/badge/GitHub-Gentleman--Programming-F095C8?style=for-the-badge&labelColor=1A1218" alt="Gentleman Programming GitHub"></a>
+</p>
 
 <p align="right"><a href="#top">Back to top ↑</a></p>
 

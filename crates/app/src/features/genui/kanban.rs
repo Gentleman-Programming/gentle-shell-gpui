@@ -6,6 +6,7 @@
 //! dispatches a subagent for it; a card with an `agentId` shows that
 //! subagent's live status, and its details can stop it.
 
+use crate::shared::button::ActionButton;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -13,7 +14,6 @@ use std::rc::Rc;
 use gentle_core::genui::edits::{Editable as _, Edits};
 use gentle_core::genui::kanban::{Board, Card, CardPatch, Change, drop_index};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -1008,10 +1008,9 @@ impl PanelView {
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         let button = |id: &'static str, icon: IconName, label: String| {
-            Button::new(id)
-                .ghost()
+            ActionButton::new(id)
+                .secondary()
                 .xsmall()
-                .text_color(ui::muted())
                 .icon(Icon::new(icon))
                 .label(label)
         };
@@ -1052,7 +1051,7 @@ impl PanelView {
                             )
                             .child(
                                 div().debug_selector(|| "genui-card-save".into()).child(
-                                    Button::new("genui-card-save")
+                                    ActionButton::new("genui-card-save")
                                         .primary()
                                         .xsmall()
                                         .label(language::text(cx, "genui.kanban.save"))

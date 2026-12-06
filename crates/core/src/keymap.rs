@@ -61,7 +61,19 @@ impl Default for Keymap {
     }
 }
 
-const MODIFIERS: [&str; 7] = ["cmd", "ctrl", "alt", "shift", "fn", "function", "secondary"];
+/// `super` and `win` are other names of `cmd`: the keys the app binds off
+/// macOS with Super as its command key are written that way.
+const MODIFIERS: [&str; 9] = [
+    "cmd",
+    "super",
+    "win",
+    "ctrl",
+    "alt",
+    "shift",
+    "fn",
+    "function",
+    "secondary",
+];
 
 /// Parse the file's text. Never fails: problems land in `errors`.
 pub fn parse(text: &str) -> Keymap {
@@ -1451,6 +1463,8 @@ mod tests {
             "shift-;",
             "f2",
             "alt-enter",
+            "super-shift-t",
+            "win-k",
         ] {
             assert_eq!(validate_keys(ok), Ok(()), "{ok}");
         }

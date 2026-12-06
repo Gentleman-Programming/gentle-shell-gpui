@@ -17,6 +17,8 @@
 //! while a screen covers the window. It stays up while the card is dragged:
 //! AppKit keeps sending the drag to the view the mouse went down in.
 
+use crate::shared::button::ActionButton;
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gentle_core::browser::{CardLayout, LAYOUT_KEY, Profile};
@@ -24,7 +26,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -32,6 +33,7 @@ use gpui_kit::*;
 
 use crate::shared::floating::{self, CardState, DragKind, Mode};
 use crate::shared::language;
+use crate::shared::pane::{PaneId, PaneItem, PaneKind};
 use crate::shared::ui;
 
 pub mod automation;
@@ -118,6 +120,70 @@ type Escapes = async_channel::Sender<()>;
 struct Relays {
     popups: Option<Popups>,
     escapes: Option<Escapes>,
+}
+
+/// Host input only. Never exposed to `relay`, `isolate` or page automation.
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+struct PaneLeader {
+    prefix: Rc<std::cell::RefCell<Option<String>>>,
+    /// Must not touch the app: AppKit calls the monitor whenever it likes,
+    /// even while the app is mid-update. It only schedules the workspace.
+    enter: Rc<dyn Fn(Keystroke)>,
+}
+
+/// A surface's current binding, shared with its native view's monitor, so
+/// binding or rebinding reaches a page that is already live.
+#[cfg(target_os = "macos")]
+type PaneLeaderSlot = Rc<std::cell::RefCell<Option<PaneLeader>>>;
+
+#[cfg(target_os = "macos")]
+impl PaneLeader {
+    /// A key-down in the page: true when it is the leader, which the page
+    /// then never sees; the workspace enters its guide afterwards.
+    fn pressed(&self, modifiers: Modifiers, chars: &str, repeat: bool, composing: bool) -> bool {
+        let prefix = self.prefix.borrow().clone();
+        let Some(key) =
+            native_leader_stroke(modifiers, chars, repeat, composing, prefix.as_deref())
+        else {
+            return false;
+        };
+        (self.enter)(key);
+        true
+    }
+}
+
+/// The keystroke a page's native key-down is, when it is the configured
+/// leader (`prefix`; `None` turns the leader off). Every other key stays in
+/// the page. `chars` is the key ignoring modifiers.
+#[cfg(any(target_os = "macos", test))]
+fn native_leader_stroke(
+    modifiers: Modifiers,
+    chars: &str,
+    repeat: bool,
+    composing: bool,
+    prefix: Option<&str>,
+) -> Option<Keystroke> {
+    let prefix = prefix?;
+    if repeat || composing {
+        return None;
+    }
+    let chars = chars.to_lowercase();
+    let key = match chars.as_str() {
+        " " => "space",
+        "\r" => "enter",
+        "\t" => "tab",
+        "\u{1b}" => "escape",
+        "\u{7f}" => "backspace",
+        key if key.chars().count() == 1 => key,
+        _ => return None,
+    };
+    let key = Keystroke {
+        modifiers,
+        key: key.into(),
+        key_char: None,
+    };
+    crate::app::matches_leader(&key, prefix).then_some(key)
 }
 
 /// The web view keeps the keyboard, so Esc inside a page never reaches the
@@ -422,12 +488,29 @@ pub const CONTEXT: &str = "BrowserCard";
 actions!(browser, [RestoreCard]);
 
 pub enum BrowserEvent {
+    /// A blank card submitted a web address; the workspace resolves duplicates.
+    OpenAddress(String),
     /// The card's − button: send it to the instance tray.
     Hide,
     /// The card's X button: close it, page and all (as the tray's X).
     Close,
+    /// Toggle the workspace split's zoom for this promoted page.
+    ZoomPane,
+    /// Tile this live page beside the focused workspace pane.
+    Promote,
+    /// A docked card was dropped on this header.
+    ReorderDock(EntityId),
     /// Docked or floated: the window lays its cards out again.
     Layout,
+}
+
+#[derive(Clone)]
+struct DockDrag(Entity<BrowserPanel>);
+
+impl Render for DockDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        ui::chip(self.0.read(cx).title(cx), ui::petal())
+    }
 }
 
 // ── Profiles the user named ──────────────────────────────────────────────────
@@ -477,8 +560,15 @@ fn add_named_profile(name: &str, cx: &mut App) {
     cx.set_global(NamedProfiles(names));
 }
 
+struct AddressField {
+    input: Entity<InputState>,
+    invalid: bool,
+    _enter: Subscription,
+}
+
 pub struct BrowserPanel {
     url: String,
+    address_field: Option<AddressField>,
     /// What the header calls this page. `None` derives it from the URL (the
     /// host), so any web app can use the card, not only Gentle Design.
     label: Option<String>,
@@ -491,10 +581,18 @@ pub struct BrowserPanel {
     repository: Option<String>,
     /// The profile chooser over the page, while it is open.
     choosing: Option<Choosing>,
+    /// Window coordinates supplied by GPUI layout, not saved card geometry.
+    pub(crate) geometry: Rc<CardGeometry>,
     /// A screen covers the window (see [`Self::set_covered`]).
     screen_covered: bool,
     /// Docked in the window's right column, or floating over the window.
     mode: Mode,
+    /// While set, the split tree owns placement instead of the card layout.
+    pane: Option<PaneId>,
+    // The tree owns pane zoom; reflect its presentation in the header.
+    pane_zoomed: bool,
+    /// Sticky pane mode's selection is on this card.
+    pane_mode_marked: bool,
     responsive_floating: bool,
     responsive_suspended: bool,
     requested_at: Instant,
@@ -508,7 +606,60 @@ pub struct BrowserPanel {
     _escapes: Task<()>,
 }
 
+#[derive(Default)]
+pub(crate) struct CardGeometry {
+    /// Where GPUI drew the card this frame; `None` when it was not drawn
+    /// (the workspace clears it before each frame and under a screen).
+    pub card: Cell<Option<Bounds<Pixels>>>,
+    pub page: Cell<Option<Bounds<Pixels>>>,
+    pub tooltip: Cell<Option<Bounds<Pixels>>>,
+}
+
+impl CardGeometry {
+    fn measure(self: &Rc<Self>, record: fn(&Self, Bounds<Pixels>)) -> impl IntoElement + use<> {
+        let geometry = self.clone();
+        canvas(
+            move |bounds, _, _| record(&geometry, bounds),
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    fn measure_card(self: &Rc<Self>) -> impl IntoElement + use<> {
+        self.measure(|geometry, bounds| {
+            geometry.card.set(Some(bounds));
+            // The body and any tooltip are laid out after the card. Only use
+            // this frame's measurements, never yesterday's dismissed tooltip.
+            geometry.page.set(None);
+            geometry.tooltip.set(None);
+        })
+    }
+}
+
+/// Keep GPUI's tooltip placement and lifetime; measure the element it actually
+/// draws (including when the window edge forces it to the other side).
+struct HeaderTooltip {
+    tip: AnyView,
+    geometry: Rc<CardGeometry>,
+}
+
+impl Render for HeaderTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().relative().child(self.tip.clone()).child(
+            self.geometry
+                .measure(|g, bounds| g.tooltip.set(Some(bounds))),
+        )
+    }
+}
+
 impl EventEmitter<BrowserEvent> for BrowserPanel {}
+
+impl Focusable for BrowserPanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
 
 impl BrowserPanel {
     pub fn new(url: String, label: Option<String>, cx: &mut Context<Self>) -> Self {
@@ -533,12 +684,17 @@ impl BrowserPanel {
             driven: false,
             repository: None,
             choosing: None,
+            address_field: None,
+            geometry: Rc::default(),
             screen_covered: false,
             mode: if card_layout(cx).docked {
                 Mode::Docked
             } else {
                 Mode::Floating
             },
+            pane: None,
+            pane_zoomed: false,
+            pane_mode_marked: false,
             responsive_floating: false,
             responsive_suspended: false,
             requested_at: Instant::now(),
@@ -549,8 +705,113 @@ impl BrowserPanel {
         }
     }
 
+    /// A user-requested card starts beside the chat, independently of the
+    /// saved placement. Its native view is not laid out until it has a URL.
+    pub fn blank(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut panel = Self::new(String::new(), None, cx);
+        panel.mode = Mode::Docked;
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(language::text(cx, "browser.address_placeholder"))
+        });
+        let focus = input.read(cx).focus_handle(cx);
+        window.defer(cx, move |window, cx| focus.focus(window, cx));
+        let enter = cx.subscribe(&input, |this, input, event, cx| {
+            if this.driven || !matches!(event, InputEvent::PressEnter { .. }) {
+                return;
+            }
+            let url = input.read(cx).value();
+            if gentle_core::web_browsers::is_web_url(&url)
+                && url
+                    .parse::<wry::http::Uri>()
+                    .ok()
+                    .is_some_and(|uri| uri.host().is_some_and(|host| !host.is_empty()))
+            {
+                cx.emit(BrowserEvent::OpenAddress(url.to_string()));
+            } else if let Some(field) = &mut this.address_field {
+                field.invalid = true;
+                cx.notify();
+            }
+        });
+        panel.address_field = Some(AddressField {
+            input,
+            invalid: false,
+            _enter: enter,
+        });
+        panel
+    }
+
+    /// Bind the native page to its owning workspace and no other surface.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn bind_pane_leader(&self, enter: impl Fn(Keystroke) + 'static, cx: &mut App) {
+        let prefix = crate::app::native_leader_setting(cx);
+        self.surface.update(cx, |surface, _| {
+            surface.set_pane_leader(PaneLeader {
+                prefix,
+                enter: Rc::new(enter),
+            })
+        });
+    }
+
+    /// What the page's native monitor does with a key-down, for tests.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn press_in_page(&self, modifiers: Modifiers, chars: &str, cx: &App) -> bool {
+        let leader = self.surface.read(cx).pane_leader.borrow().clone();
+        leader.is_some_and(|leader| leader.pressed(modifiers, chars, false, false))
+    }
+
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// The card as drawn this frame, while it is a navigation target of its
+    /// own: a promoted page navigates as its pane leaf instead. Whether its
+    /// native page is concealed (by a card or tooltip above) does not matter.
+    pub(crate) fn navigation_bounds(&self) -> Option<Bounds<Pixels>> {
+        let bounds = self.geometry.card.get()?;
+        (self.pane.is_none() && !self.responsive_suspended && !bounds.is_empty()).then_some(bounds)
+    }
+
+    pub(crate) fn pane_mode_marked(&self) -> bool {
+        self.pane_mode_marked
+    }
+
+    pub(crate) fn set_pane_mode_marked(&mut self, marked: bool, cx: &mut Context<Self>) {
+        if self.pane_mode_marked != marked {
+            self.pane_mode_marked = marked;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn pane(&self) -> Option<PaneId> {
+        self.pane
+    }
+
+    pub(crate) fn set_pane(&mut self, pane: Option<PaneId>, cx: &mut Context<Self>) {
+        self.pane = pane;
+        self.pane_zoomed = false;
+        self.restore(cx);
+        self.responsive_floating = false;
+        self.responsive_suspended = false;
+        cx.notify();
+    }
+
+    pub(crate) fn set_pane_zoomed(&mut self, zoomed: bool, cx: &mut Context<Self>) {
+        if self.pane_zoomed != zoomed {
+            self.pane_zoomed = zoomed;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn pane_item(panel: &Entity<Self>, cx: &App) -> PaneItem {
+        let title = panel.clone();
+        PaneItem {
+            kind: PaneKind::Browser,
+            view: panel.clone().into(),
+            focus: panel.read(cx).focus_handle(cx),
+            title: Rc::new(move |cx| title.read(cx).title(cx).into()),
+            unsaved: None,
+        }
     }
 
     pub fn mode(&self) -> Mode {
@@ -589,7 +850,8 @@ impl BrowserPanel {
         area: (f32, f32, f32),
         cx: &mut Context<Self>,
     ) {
-        let area_changed = floating && self.card.set_area(area);
+        // A maximized card lives in the window layer, not the responsive slot.
+        let area_changed = floating && !self.card.maximized() && self.card.set_area(area);
         if area_changed
             || self.responsive_floating != floating
             || self.responsive_suspended != suspended
@@ -686,6 +948,7 @@ impl BrowserPanel {
             .update(cx, |surface, cx| surface.navigate(url.clone(), cx));
         self.url = url;
         self.label = label;
+        self.address_field = None;
         cx.notify();
     }
 
@@ -764,6 +1027,7 @@ impl BrowserPanel {
     /// process behind it, so a hidden page costs nothing. Showing it again
     /// builds a fresh view on [`Self::url`].
     pub fn hide(&mut self, cx: &mut Context<Self>) {
+        self.restore(cx);
         self.surface.update(cx, |surface, cx| surface.hide(cx));
     }
 
@@ -773,7 +1037,10 @@ impl BrowserPanel {
     }
 
     /// What the header and the tray call this page.
-    pub fn title(&self) -> String {
+    pub fn title(&self, cx: &App) -> String {
+        if self.address_field.is_some() {
+            return language::text(cx, "browser.new_page");
+        }
         match (&self.label, design_slug(&self.url)) {
             (Some(_), Some(slug)) => format!("Design · {slug}"),
             (Some(label), None) => label.clone(),
@@ -794,10 +1061,10 @@ impl BrowserPanel {
         self.focus.contains_focused(window, cx) || self.surface.read(cx).has_keyboard()
     }
 
-    /// Fill the window (a floating card; a docked one stays in its column).
+    /// Fill the window without changing the card's frame or dock preference.
     /// The card takes the keyboard, so Esc restores it.
     pub fn maximize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mode() == Mode::Floating && !self.card.maximized() {
+        if self.pane.is_none() && !self.card.maximized() {
             self.card.toggle_maximized();
             window.focus(&self.focus, cx);
             cx.notify();
@@ -817,6 +1084,15 @@ impl BrowserPanel {
     fn toggle_maximized(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.restore(cx) {
             self.maximize(window, cx);
+        }
+    }
+
+    /// The header's Zoom action: pane zoom when promoted, else maximization.
+    pub(crate) fn toggle_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pane.is_some() {
+            cx.emit(BrowserEvent::ZoomPane);
+        } else {
+            self.toggle_maximized(window, cx);
         }
     }
 
@@ -856,8 +1132,26 @@ impl BrowserPanel {
         }
     }
 
+    fn tipped(&self, control: impl IntoElement, label: impl Into<SharedString>) -> Stateful<Div> {
+        let geometry = self.geometry.clone();
+        let label = label.into();
+        let selector = label.clone();
+        div()
+            .id(label.clone())
+            .debug_selector(move || selector.to_string())
+            .child(control)
+            .tooltip(move |window, cx| {
+                let tip = ui::tooltip(label.clone()).build(window, cx);
+                cx.new(|_| HeaderTooltip {
+                    tip,
+                    geometry: geometry.clone(),
+                })
+                .into()
+            })
+    }
+
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = self.title();
+        let title = self.title(cx);
         let icon = if self.label.is_some() {
             IconName::Palette
         } else {
@@ -870,21 +1164,26 @@ impl BrowserPanel {
             .to_string();
         let url = self.url.clone();
         let maximized = self.card.maximized();
-        let docked = self.mode() == Mode::Docked;
-        let preferred_docked = self.mode == Mode::Docked;
+        let zoomed = maximized || self.pane_zoomed;
+        let id = cx.entity_id().as_u64();
+        let in_pane = self.pane.is_some();
+        let docked = !in_pane && self.mode() == Mode::Docked;
+        let floating = !in_pane && !docked;
+        let preferred_docked = !in_pane && self.mode == Mode::Docked;
         let profile = self.profile(cx);
         let profile_label = profile
             .name_part()
             .unwrap_or_else(|| language::text(cx, profile.label_key()));
         h_flex()
             .id("browser-header")
-            .h(rems(floating::HEADER / 16.))
+            .min_h(rems(floating::HEADER / 16.))
             .flex_shrink_0()
-            .px_3()
-            .gap_2()
+            .px_2()
+            .gap_1()
             .items_center()
-            // A docked card stays in its column: no moving, no maximizing.
-            .when(!docked, |header| {
+            .capture_any_mouse_down(cx.listener(|this, _, window, cx| this.focus.focus(window, cx)))
+            // Only a floating card moves freely.
+            .when(floating, |header| {
                 header.cursor(CursorStyle::OpenHand).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -896,51 +1195,89 @@ impl BrowserPanel {
                     }),
                 )
             })
-            .child(Icon::new(icon).small().text_color(ui::petal()))
+            .when(docked && !zoomed, |header| {
+                let panel = cx.entity();
+                let id = panel.entity_id().as_u64();
+                header
+                    .drag_over::<DockDrag>(|s, _, _, _| s.bg(ui::surface_hover()))
+                    .on_drop(cx.listener(|_, drag: &DockDrag, _, cx| {
+                        cx.emit(BrowserEvent::ReorderDock(drag.0.entity_id()));
+                    }))
+                    .child(
+                        div()
+                            .id("browser-dock-grip")
+                            .debug_selector(move || format!("browser-dock-grip-{id}"))
+                            .flex_none()
+                            .cursor(CursorStyle::OpenHand)
+                            .on_drag(DockDrag(panel), |drag, _, _, cx| cx.new(|_| drag.clone()))
+                            .child(
+                                Icon::new(IconName::GripVertical)
+                                    .small()
+                                    .text_color(ui::petal()),
+                            )
+                            .map(|grip| {
+                                self.tipped(grip, language::text(cx, "browser.dock_grip_tip"))
+                            }),
+                    )
+            })
+            .when(!docked || zoomed, |header| {
+                header.child(Icon::new(icon).small().text_color(ui::petal()))
+            })
             .child(
                 // In a narrow card the title gives way before the buttons.
-                div()
-                    .min_w_0()
-                    .text_size(rems(12.5 / 16.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(ui::fg())
-                    .truncate()
-                    .child(title),
-            )
-            .child(
-                div()
-                    .min_w_0()
+                h_flex()
                     .flex_1()
-                    .truncate()
-                    .font_family(ui::mono())
-                    .text_size(ui::code_rems(10.5))
-                    .text_color(ui::faint())
-                    .child(address),
+                    .min_w_0()
+                    .gap_1()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(rems(12.5 / 16.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ui::fg())
+                            .truncate()
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .font_family(ui::mono())
+                            .text_size(ui::code_rems(10.5))
+                            .text_color(ui::faint())
+                            .child(address),
+                    ),
             )
             .child(
                 // Buttons keep their mouse-down from starting a drag.
                 h_flex()
-                    .flex_none()
+                    .min_w_0()
+                    .flex_wrap()
+                    .justify_end()
                     .gap_0p5()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .when(self.driven, |row| {
                         row.child(
-                            Button::new("browser-take-over")
-                                .ghost()
+                            ActionButton::new("browser-take-over")
+                                .secondary()
                                 .xsmall()
                                 .icon(Icon::new(IconName::Bot).text_color(ui::accent()))
                                 .label(language::text(cx, "browser.take_over"))
-                                .tooltip(language::text(cx, "browser.take_over_tip"))
-                                .on_click(cx.listener(|this, _, _, cx| this.set_driven(false, cx))),
+                                .on_click(cx.listener(|this, _, _, cx| this.set_driven(false, cx)))
+                                .map(|button| {
+                                    self.tipped(button, language::text(cx, "browser.take_over_tip"))
+                                }),
                         )
                     })
                     .child(
-                        Button::new("browser-profile")
-                            .ghost()
+                        ActionButton::new("browser-profile")
+                            .disabled(self.address_field.is_some())
+                            .secondary()
                             .xsmall()
                             .icon(Icon::new(IconName::User))
                             .label(profile_label)
-                            .tooltip(language::text(cx, "browser.profile_tip"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let next = if this.choosing.is_some() {
                                     None
@@ -948,93 +1285,141 @@ impl BrowserPanel {
                                     Some(Choosing::List)
                                 };
                                 this.choose(next, cx);
-                            })),
+                            }))
+                            .map(|button| {
+                                self.tipped(button, language::text(cx, "browser.profile_tip"))
+                            }),
                     )
                     .child(
-                        Button::new("browser-reload")
+                        ActionButton::new("browser-reload")
+                            .disabled(self.address_field.is_some())
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(IconName::RotateCw))
-                            .tooltip(language::text(cx, "browser.reload"))
-                            .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
+                            .map(|button| {
+                                self.tipped(button, language::text(cx, "browser.reload"))
+                            }),
                     )
                     .child(
-                        Button::new("browser-external")
+                        ActionButton::new("browser-external")
+                            .disabled(self.address_field.is_some())
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(IconName::ArrowUpRight))
-                            .tooltip(language::text(cx, "browser.open_external"))
-                            .on_click(move |_, _, cx| external::open(&url, cx)),
+                            .on_click(move |_, _, cx| external::open(&url, cx))
+                            .map(|button| {
+                                self.tipped(button, language::text(cx, "browser.open_external"))
+                            }),
                     )
-                    .child(
-                        Button::new("browser-dock")
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(if preferred_docked {
-                                IconName::PictureInPicture2
-                            } else {
-                                IconName::PanelRight
-                            }))
-                            .tooltip(if preferred_docked {
-                                if docked {
-                                    language::text(cx, "browser.mode.float")
-                                } else {
-                                    language::text(cx, "browser.mode.keep_floating")
-                                }
-                            } else {
-                                language::text(cx, "browser.mode.dock")
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_mode(
-                                    if preferred_docked {
-                                        Mode::Floating
-                                    } else {
-                                        Mode::Docked
-                                    },
-                                    cx,
-                                )
-                            })),
-                    )
-                    .when(!docked, |row| {
-                        // Maximized, the way back is named: an icon among
-                        // the others is easy to miss with the page this big.
+                    .when(!in_pane, |row| {
                         row.child(
-                            if maximized {
-                                Button::new("browser-maximize")
+                            div().debug_selector(|| "browser-to-pane".into()).child(
+                                ActionButton::new("browser-pane")
                                     .ghost()
                                     .xsmall()
-                                    .icon(Icon::new(IconName::Minimize2))
-                                    .label(language::text(cx, "browser.restore"))
-                                    .tooltip(language::text(cx, "browser.restore_tip"))
-                            } else {
-                                Button::new("browser-maximize")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(Icon::new(IconName::Maximize2))
-                                    .tooltip(language::text(cx, "browser.maximize"))
-                            }
-                            .on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.toggle_maximized(window, cx)
-                                }),
+                                    .icon(Icon::new(IconName::Columns2))
+                                    .on_click(
+                                        cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::Promote)),
+                                    )
+                                    .map(|button| {
+                                        self.tipped(button, language::text(cx, "browser.to_pane"))
+                                    }),
                             ),
                         )
                     })
                     .child(
-                        Button::new("browser-hide")
+                        div().debug_selector(|| "browser-dock-toggle".into()).child(
+                            ActionButton::new("browser-dock")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(if preferred_docked {
+                                    IconName::PictureInPicture2
+                                } else {
+                                    IconName::PanelRight
+                                }))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_mode(
+                                        if preferred_docked {
+                                            Mode::Floating
+                                        } else {
+                                            Mode::Docked
+                                        },
+                                        cx,
+                                    )
+                                }))
+                                .map(|button| {
+                                    self.tipped(
+                                        button,
+                                        language::text(
+                                            cx,
+                                            if !preferred_docked {
+                                                "browser.mode.dock"
+                                            } else if docked {
+                                                "browser.mode.float"
+                                            } else {
+                                                "browser.mode.keep_floating"
+                                            },
+                                        ),
+                                    )
+                                }),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(move || format!("browser-zoom-{id}"))
+                            .child(
+                                // Zoomed, the way back is named: an icon among
+                                // the others is easy to miss with the page this big.
+                                if zoomed {
+                                    ActionButton::new("browser-maximize")
+                                        .secondary()
+                                        .xsmall()
+                                        .icon(Icon::new(IconName::Minimize2))
+                                        .label(language::text(cx, "browser.restore"))
+                                } else {
+                                    ActionButton::new("browser-maximize")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::new(IconName::Maximize2))
+                                }
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.toggle_zoom(window, cx)),
+                                )
+                                .map(|button| {
+                                    self.tipped(
+                                        button,
+                                        language::text(
+                                            cx,
+                                            if maximized {
+                                                "browser.restore_tip"
+                                            } else if zoomed {
+                                                "browser.restore_layout"
+                                            } else {
+                                                "browser.zoom"
+                                            },
+                                        ),
+                                    )
+                                }),
+                            ),
+                    )
+                    .child(
+                        ActionButton::new("browser-hide")
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(IconName::Minus))
-                            .tooltip(language::text(cx, "browser.hide_tip"))
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::Hide))),
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::Hide)))
+                            .map(|button| {
+                                self.tipped(button, language::text(cx, "browser.hide_tip"))
+                            }),
                     )
                     .child(
-                        Button::new("browser-close")
+                        ActionButton::new("browser-close")
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(IconName::X))
-                            .tooltip(language::text(cx, "browser.close"))
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::Close))),
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::Close)))
+                            .map(|button| self.tipped(button, language::text(cx, "browser.close"))),
                     ),
             )
     }
@@ -1048,9 +1433,32 @@ impl BrowserPanel {
             .rounded(px(floating::BODY_RADIUS))
             .bg(ui::well())
             .overflow_hidden()
-            .map(|body| match &self.choosing {
-                Some(choosing) => body.child(self.chooser(choosing, cx)),
-                None => body.child(self.surface.clone()),
+            .map(|body| match (&self.address_field, &self.choosing) {
+                (Some(field), _) => body.child(
+                    v_flex()
+                        .p_3()
+                        .gap_1()
+                        .child(
+                            ui::field()
+                                .w_full()
+                                .child(Input::new(&field.input).appearance(false).small()),
+                        )
+                        .when(field.invalid, |col| {
+                            col.child(
+                                div()
+                                    .debug_selector(|| "address-error".into())
+                                    .whitespace_nowrap()
+                                    .text_xs()
+                                    .text_color(ui::danger())
+                                    .child(language::text(cx, "browser.address_error")),
+                            )
+                        }),
+                ),
+                (_, Some(choosing)) => body.child(self.chooser(choosing, cx)),
+                _ => body
+                    .relative()
+                    .child(self.surface.clone())
+                    .child(self.geometry.measure(|g, bounds| g.page.set(Some(bounds)))),
             })
     }
 
@@ -1077,8 +1485,8 @@ impl BrowserPanel {
                             .name_part()
                             .map_or_else(|| kind.clone(), |name| format!("{name} · {kind}"));
                         let selected = profile == current;
-                        Button::new(("browser-profile-pick", ix))
-                            .ghost()
+                        ActionButton::new(("browser-profile-pick", ix))
+                            .secondary()
                             .small()
                             .icon(Icon::new(if selected {
                                 IconName::Check
@@ -1093,8 +1501,8 @@ impl BrowserPanel {
                 pane.child(note(language::text(cx, "browser.profiles.note")))
                     .children(rows)
                     .child(
-                        Button::new("browser-profile-new")
-                            .ghost()
+                        ActionButton::new("browser-profile-new")
+                            .secondary()
                             .small()
                             .icon(Icon::new(IconName::Plus))
                             .label(language::text(cx, "browser.profiles.new"))
@@ -1103,8 +1511,8 @@ impl BrowserPanel {
                             ),
                     )
                     .child(
-                        Button::new("browser-profile-clear")
-                            .ghost()
+                        ActionButton::new("browser-profile-clear")
+                            .secondary()
                             .small()
                             .icon(Icon::new(IconName::Trash))
                             .label(language::text(cx, "browser.profiles.clear"))
@@ -1116,11 +1524,15 @@ impl BrowserPanel {
             }
             Choosing::Naming { input, .. } => pane
                 .child(note(language::text(cx, "browser.profiles.naming_note")))
-                .child(Input::new(input).small())
+                .child(
+                    ui::field()
+                        .w_full()
+                        .child(Input::new(input).appearance(false).small()),
+                )
                 .child(
                     h_flex().pt_1().child(
-                        Button::new("browser-profile-cancel")
-                            .ghost()
+                        ActionButton::new("browser-profile-cancel")
+                            .secondary()
                             .small()
                             .label(language::text(cx, "browser.cancel"))
                             .on_click(
@@ -1145,15 +1557,15 @@ impl BrowserPanel {
                         .pt_1()
                         .gap_1()
                         .child(
-                            Button::new("browser-clear-ok")
+                            ActionButton::new("browser-clear-ok")
                                 .danger()
                                 .small()
                                 .label(language::text(cx, "browser.profiles.clear_ok"))
                                 .on_click(cx.listener(|this, _, _, cx| this.clear_data(cx))),
                         )
                         .child(
-                            Button::new("browser-clear-cancel")
-                                .ghost()
+                            ActionButton::new("browser-clear-cancel")
+                                .secondary()
                                 .small()
                                 .label(language::text(cx, "browser.cancel"))
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1166,6 +1578,14 @@ impl BrowserPanel {
         }
     }
 
+    /// Pane mode's selection: the focused pane's petal edge.
+    fn marked(&self, card: Div) -> Div {
+        card.when(self.pane_mode_marked, |card| {
+            card.border_color(ui::petal().opacity(0.45))
+                .debug_selector(|| "browser-card-marked".into())
+        })
+    }
+
     /// The bands along the card's edges and corners that resize it.
     fn grips(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         floating::grips(&self.card, cx, "browser-grip", |this, kind, start, cx| {
@@ -1176,19 +1596,30 @@ impl BrowserPanel {
 
 impl Render for BrowserPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.mode() == Mode::Docked {
-            // The window puts it in its right column and sizes it; the
-            // column's divider changes the width.
+        let zoom = cx.listener(
+            |this, _: &crate::features::workspace::TogglePaneZoom, window, cx| {
+                this.toggle_zoom(window, cx)
+            },
+        );
+        if self.pane.is_some() || (self.mode() == Mode::Docked && !self.card.maximized()) {
+            // The dock or split tree owns the panel's bounds and dividers.
             return v_flex()
                 .track_focus(&self.focus)
                 .key_context(CONTEXT)
                 .on_action(cx.listener(Self::on_restore))
+                .on_action(zoom)
                 .size_full()
                 .rounded_xl()
                 .bg(ui::panel())
-                .border_1()
-                .border_color(crate::shared::panel_borders::edge(cx))
+                .when(self.pane.is_none(), |panel| {
+                    panel
+                        .border_1()
+                        .border_color(crate::shared::panel_borders::edge(cx))
+                })
+                .map(|panel| self.marked(panel))
                 .overflow_hidden()
+                .relative()
+                .child(self.geometry.measure_card())
                 .child(self.header(cx))
                 .child(self.body(cx))
                 .into_any_element();
@@ -1198,12 +1629,15 @@ impl Render for BrowserPanel {
             .track_focus(&self.focus)
             .key_context(CONTEXT)
             .on_action(cx.listener(Self::on_restore))
+            .on_action(zoom)
             .absolute()
             .flex()
             .flex_col()
             .occlude()
             .shadow(floating::shadow(self.card.dragging()))
             .map(|card| floating::position(&self.card, card))
+            .map(|card| self.marked(card))
+            .child(self.geometry.measure_card())
             .child(self.header(cx))
             .child(self.body(cx))
             .children(self.grips(cx));
@@ -1235,6 +1669,113 @@ mod tests {
         BrowserPanel, CONTEXT, CanvasNotice, RestoreCard, canvas_notice, design_slug, host_label,
     };
 
+    /// The native page monitor's rule: the configured prefix, with or
+    /// without modifiers, goes to the workspace; any other key, a repeat, a
+    /// key while an input method composes, and every key with the leader
+    /// off stay in the page.
+    #[test]
+    fn browser_page_leader_matches_only_the_configured_prefix() {
+        use super::native_leader_stroke as stroke;
+        use gpui_kit::Modifiers;
+        let ctrl = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        let none = Modifiers::default();
+        let key = |m, c, prefix| stroke(m, c, false, false, prefix).map(|k| k.key);
+        assert_eq!(key(ctrl, "a", Some("ctrl-a")), Some("a".into()));
+        assert_eq!(key(ctrl, " ", Some("ctrl-space")), Some("space".into()));
+        assert_eq!(
+            key(none, " ", Some("space")),
+            Some("space".into()),
+            "unmodified"
+        );
+        assert_eq!(
+            key(none, "a", Some("space")),
+            None,
+            "typing stays in the page"
+        );
+        assert_eq!(key(ctrl, "b", Some("ctrl-a")), None);
+        assert_eq!(key(none, "a", Some("ctrl-a")), None);
+        assert_eq!(key(ctrl, "a", None), None, "leader off");
+        assert_eq!(key(none, " ", None), None);
+        assert!(
+            stroke(none, " ", true, false, Some("space")).is_none(),
+            "repeat"
+        );
+        assert!(
+            stroke(none, " ", false, true, Some("space")).is_none(),
+            "IME"
+        );
+        assert!(
+            stroke(ctrl, "a", false, true, Some("ctrl-a")).is_none(),
+            "IME"
+        );
+    }
+
+    /// A page's native monitor follows the surface's current binding: one
+    /// built before the binding gets it, and a rebind replaces the old one.
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn browser_page_leader_rebinds_a_live_monitor(cx: &mut TestAppContext) {
+        use super::PaneLeader;
+        use gpui_kit::{AppContext as _, Modifiers};
+        cx.update(gpui_kit::init);
+        let surface = cx.new(|_| super::WebSurface::new("about:blank".into(), None));
+        let calls = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let leader = |name: &'static str| PaneLeader {
+            prefix: Rc::new(std::cell::RefCell::new(Some("ctrl-a".into()))),
+            enter: {
+                let calls = calls.clone();
+                Rc::new(move |_| calls.borrow_mut().push(name))
+            },
+        };
+        let ctrl = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        cx.update(|cx| {
+            // What a native view built before any binding holds.
+            let monitor = surface.read(cx).pane_leader.clone();
+            surface.update(cx, |surface, _| surface.set_pane_leader(leader("old")));
+            surface.update(cx, |surface, _| surface.set_pane_leader(leader("new")));
+            let bound = monitor.borrow().clone().unwrap();
+            assert!(bound.pressed(ctrl, "a", false, false));
+        });
+        assert_eq!(
+            *calls.borrow(),
+            ["new"],
+            "the rebind replaces the stale binding"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn browser_pane_leader_only_forwards_the_live_prefix(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let calls = Rc::new(Cell::new(0));
+        let (panel, cx) =
+            cx.add_window_view(|_, cx| BrowserPanel::new("about:blank".into(), None, cx));
+        panel.update_in(cx, |panel, _, cx| {
+            let calls = calls.clone();
+            panel.bind_pane_leader(move |_| calls.set(calls.get() + 1), cx);
+            let leader = panel.surface.read(cx).pane_leader.borrow().clone().unwrap();
+            let setting = crate::app::native_leader_setting(cx);
+            let press = |key| {
+                let key = gpui_kit::Keystroke::parse(key).unwrap();
+                let chars = if key.key == "space" { " " } else { &key.key };
+                leader.pressed(key.modifiers, chars, false, false)
+            };
+            *setting.borrow_mut() = Some("ctrl-a".into());
+            assert!(!press("a"));
+            assert!(!press("ctrl-space"));
+            assert!(press("ctrl-a"));
+            *setting.borrow_mut() = None;
+            assert!(!press("ctrl-a"));
+        });
+        assert_eq!(calls.get(), 1);
+    }
+
     /// Esc on a maximized card restores it and goes no further; on a card
     /// at its size it goes on to the window (whose Esc closes a screen).
     #[gpui::test]
@@ -1255,6 +1796,31 @@ mod tests {
         cx.simulate_keystrokes("escape");
         assert!(!panel.read_with(cx, |panel, _| panel.is_maximized()));
         assert_eq!(passed_on.get(), 1);
+    }
+
+    #[gpui::test]
+    fn browser_occlusion_measures_the_drawn_header_tooltip(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, point, px};
+        cx.update(gpui_kit::init);
+        let (panel, cx) =
+            cx.add_window_view(|_, cx| BrowserPanel::new("http://localhost/".into(), None, cx));
+        let geometry = panel.read_with(cx, |panel, _| panel.geometry.clone());
+        let reload = cx.debug_bounds("Reload").expect("reload button");
+        assert!(geometry.tooltip.get().is_none());
+        cx.simulate_mouse_move(reload.center(), None, Modifiers::none());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        let tip = geometry
+            .tooltip
+            .get()
+            .expect("drawn tooltip has window bounds");
+        assert!(tip.size.width > px(0.) && tip.size.height > px(0.));
+        cx.simulate_mouse_move(point(px(0.), px(0.)), None, Modifiers::none());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        assert!(geometry.tooltip.get().is_none(), "dismissal frees the page");
     }
 
     #[test]
