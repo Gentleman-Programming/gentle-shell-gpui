@@ -1,9 +1,31 @@
-//! What the switcher reads from disk: files under the workspace root and
-//! local git branches (with the worktree each is checked out in); plus
-//! `git switch` for the branch rows.
+//! What the switcher reads from disk: files under the workspace root,
+//! local git branches (with the worktree each is checked out in) and the
+//! subfolders of a typed path; plus `git switch` for the branch rows.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+use gentle_core::explorer::Entry;
+
+/// At most this many entries of a typed path's folder are read.
+const MAX_FOLDER_ENTRIES: usize = 5_000;
+
+/// `dir`'s subfolders (symlinks to folders included); `None` when it can't
+/// be read (missing, a file, no permission).
+pub(super) fn list_folders(dir: &Path) -> Option<Vec<Entry>> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    Some(
+        entries
+            .flatten()
+            .take(MAX_FOLDER_ENTRIES)
+            .filter(|item| item.path().is_dir())
+            .map(|item| Entry {
+                name: item.file_name().to_string_lossy().into_owned(),
+                is_dir: true,
+            })
+            .collect(),
+    )
+}
 
 /// Files under `root`, relative, honoring `.gitignore`; at most `cap`. The
 /// switcher's file list and the composer's `@` search read the folder this

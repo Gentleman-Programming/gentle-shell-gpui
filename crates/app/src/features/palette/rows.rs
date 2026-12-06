@@ -1,18 +1,21 @@
 //! Matching: the rows and group headers shown for the current query and
 //! category, from each source.
 
-use gpui_kit::App;
+use std::path::PathBuf;
+
 use gpui_kit::assets::IconName;
+use gpui_kit::{App, Context};
 
 use crate::shared::language;
 use crate::shared::ui;
+use gentle_core::folder_path::FolderQuery;
 use gentle_core::fuzzy::{Needle, fuzzy_score, rank_files};
 
 use super::{Branch, Category, Line, PaletteAction, PaletteView, Row, TabRow, WorkspaceRow};
 
 impl PaletteView {
     /// Re-match the rows against the current query and category.
-    pub(super) fn refresh_rows(&mut self, cx: &App) {
+    pub(super) fn refresh_rows(&mut self, cx: &mut Context<Self>) {
         let query = self.query.read(cx).value();
         if query.trim() != self.needle.text {
             self.needle = Needle::new(&query);
@@ -20,7 +23,10 @@ impl PaletteView {
         let typed = !self.needle.text.is_empty();
         let all = self.category == Category::All;
         let mut rows = Vec::new();
-        if matches!(self.category, Category::All | Category::Workspaces) {
+        if let Some(folder) = self.folder_query(cx) {
+            self.list_folder(PathBuf::from(&folder.dir), cx);
+            rows.extend(self.folder_rows(&folder, cx));
+        } else if matches!(self.category, Category::All | Category::Workspaces) {
             rows.extend(self.workspace_rows(all, cx));
         }
         if matches!(self.category, Category::All | Category::Commands) {
@@ -202,6 +208,77 @@ impl PaletteView {
         rows
     }
 
+    /// A typed path's rows: the listed folder itself while no filter is
+    /// typed, then its subfolders that match; or one row, never run, saying
+    /// the folder isn't there or nothing matches. None while it is read.
+    fn folder_rows(&self, folder: &FolderQuery, cx: &App) -> Vec<Row> {
+        let dir = PathBuf::from(&folder.dir);
+        let Some(read) = self.folders.get(&dir) else {
+            return Vec::new();
+        };
+        let group = language::text(cx, "palette.group.folders");
+        let row = |icon, title: String, detail: String, action, pending| Row {
+            icon,
+            title,
+            meta: String::new(),
+            detail,
+            group: group.clone(),
+            action,
+            pending,
+            workspace: None,
+            current: false,
+        };
+        let Some(entries) = read else {
+            return vec![row(
+                IconName::Folder,
+                format!(
+                    "{} {}",
+                    language::text(cx, "palette.folder.missing"),
+                    folder.prefix
+                ),
+                String::new(),
+                PaletteAction::OpenFolder(dir),
+                true,
+            )];
+        };
+        let mut rows = Vec::new();
+        if folder.filter.is_empty() {
+            rows.push(row(
+                IconName::FolderOpen,
+                folder.prefix.clone(),
+                language::text(cx, "palette.folder.open_this"),
+                PaletteAction::OpenFolder(dir.clone()),
+                false,
+            ));
+        }
+        let shown = gentle_core::explorer::visible(entries, &folder.filter);
+        if shown.is_empty() && !folder.filter.is_empty() {
+            rows.push(row(
+                IconName::Folder,
+                format!(
+                    "{} \u{201c}{}\u{201d} {} {}",
+                    language::text(cx, "palette.folder.no_match"),
+                    folder.filter,
+                    language::text(cx, "palette.workspaces.in"),
+                    folder.prefix
+                ),
+                String::new(),
+                PaletteAction::OpenFolder(dir.clone()),
+                true,
+            ));
+        }
+        rows.extend(shown.into_iter().map(|entry| {
+            row(
+                IconName::Folder,
+                entry.name.clone(),
+                folder.prefix.clone(),
+                PaletteAction::OpenFolder(dir.join(&entry.name)),
+                false,
+            )
+        }));
+        rows
+    }
+
     fn command_rows(&self, cap: usize) -> Vec<Row> {
         let query = self.needle.command.as_str();
         let mut scored: Vec<(usize, usize, &Row)> = self
@@ -355,6 +432,7 @@ mod tests {
             workspaces,
             recent,
             root: std::env::temp_dir(),
+            cwd: std::env::temp_dir(),
             category,
             tab_layout: TabLayout::Horizontal,
             browser_card: None,

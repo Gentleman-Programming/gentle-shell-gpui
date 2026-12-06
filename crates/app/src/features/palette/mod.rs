@@ -2,15 +2,21 @@
 //! categories — the app's screens and pane commands plus every Gentle Shell
 //! slash command the backend reports, the window's workspaces (switch,
 //! rename, delete, create), files under the workspace root and git branches.
+//! On Workspaces a typed path (`~/code`, `./app`) lists folders instead, Tab
+//! completing one and Shift+Tab going up.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 
+use gentle_core::backend::Backend;
 use gentle_core::command_key;
 use gentle_core::commands::Screen;
+use gentle_core::explorer::Entry;
+use gentle_core::folder_path::{self, FolderQuery};
 use gentle_core::fuzzy::{FileEntry, Needle};
 
 use crate::features::workspaces::{LayoutPreset, TabLayout};
@@ -27,7 +33,7 @@ mod view;
 use commands::{card_rows, command_row, screen_rows};
 pub use sources::switch_branch;
 pub(crate) use sources::walk_files;
-use sources::{Branch, list_branches};
+use sources::{Branch, list_branches, list_folders};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PaletteAction {
@@ -131,7 +137,8 @@ pub enum PaletteAction {
     CreateWorkspace {
         name: String,
     },
-    /// Show the workspace at a recent folder, creating it when there is none.
+    /// Show the workspace at a folder (a recent one or a typed path),
+    /// creating it when there is none.
     OpenFolder(PathBuf),
     OpenFile(PathBuf),
     /// Asks for confirmation before running `git switch`.
@@ -262,6 +269,8 @@ pub struct PaletteInput {
     pub recent: Vec<PathBuf>,
     /// The current workspace's root, for files and branches.
     pub root: PathBuf,
+    /// The focused pane's folder: where a typed `./` or `../` path starts.
+    pub cwd: PathBuf,
     pub category: Category,
     /// Current window tab placement; determines the available view command.
     pub tab_layout: TabLayout,
@@ -302,6 +311,15 @@ pub struct PaletteView {
     root: PathBuf,
     files: Option<Vec<FileEntry>>,
     branches: Option<Vec<Branch>>,
+    /// Where a typed relative path starts, `~` and the backend a typed
+    /// absolute path is read in.
+    cwd: PathBuf,
+    home: String,
+    backend: Backend,
+    /// The subfolders of each folder a typed path listed (`None`: it can't
+    /// be read), and the folder being read now.
+    folders: HashMap<PathBuf, Option<Vec<Entry>>>,
+    listing: Option<(PathBuf, Task<()>)>,
     renaming: Option<(usize, Entity<InputState>)>,
     /// The query as last matched.
     needle: Needle,
@@ -384,6 +402,13 @@ impl PaletteView {
             root: input.root,
             files: None,
             branches: None,
+            cwd: input.cwd,
+            home: dirs::home_dir()
+                .map(|home| home.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            backend: crate::features::backend::saved(),
+            folders: HashMap::new(),
+            listing: None,
             renaming: None,
             needle: Needle::default(),
             rows: Vec::new(),
@@ -413,6 +438,48 @@ impl PaletteView {
 
     pub fn category(&self) -> Category {
         self.category
+    }
+
+    /// The folder path typed on Workspaces; `None` for a workspace name or
+    /// in any other category.
+    fn folder_query(&self, cx: &App) -> Option<FolderQuery> {
+        if self.category != Category::Workspaces {
+            return None;
+        }
+        folder_path::query(
+            &self.query.read(cx).value(),
+            &self.home,
+            &self.cwd.to_string_lossy(),
+            &self.backend,
+            cfg!(windows),
+        )
+    }
+
+    /// Read `dir`'s subfolders off the UI thread, unless they are known or
+    /// being read; the rows follow when they arrive.
+    fn list_folder(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        if self.folders.contains_key(&dir)
+            || self.listing.as_ref().is_some_and(|(at, _)| *at == dir)
+        {
+            return;
+        }
+        let at = dir.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let read = cx
+                .background_executor()
+                .spawn({
+                    let at = at.clone();
+                    async move { list_folders(&at) }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.folders.insert(at, read);
+                this.refresh_rows(cx);
+                cx.notify();
+            });
+        });
+        // A folder no longer typed is not waited for.
+        self.listing = Some((dir, task));
     }
 
     pub fn set_category(
