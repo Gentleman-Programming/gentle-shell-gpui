@@ -506,9 +506,272 @@ impl SidebarSlide {
     }
 }
 
+/// Rename project group `from` to `to` (trimmed) in every membership and
+/// in the folded names. A name already in use merges both groups. An empty
+/// name or the same one changes nothing. Whether any membership changed.
+pub fn rename_project_group<'a>(
+    memberships: impl IntoIterator<Item = &'a mut Option<String>>,
+    collapsed: &mut Vec<String>,
+    from: &str,
+    to: &str,
+) -> bool {
+    let to = to.trim();
+    if to.is_empty() || to == from {
+        return false;
+    }
+    let mut changed = false;
+    for group in memberships {
+        if group.as_deref() == Some(from) {
+            *group = Some(to.to_string());
+            changed = true;
+        }
+    }
+    if collapsed.iter().any(|name| name == from) {
+        collapsed.retain(|name| name != from && name != to);
+        collapsed.push(to.to_string());
+    }
+    changed
+}
+
+/// Free every member of project group `name` and forget its fold. The
+/// workspaces themselves stay. Whether any membership changed.
+pub fn ungroup_project<'a>(
+    memberships: impl IntoIterator<Item = &'a mut Option<String>>,
+    collapsed: &mut Vec<String>,
+    name: &str,
+) -> bool {
+    let mut changed = false;
+    for group in memberships {
+        if group.as_deref() == Some(name) {
+            *group = None;
+            changed = true;
+        }
+    }
+    collapsed.retain(|entry| entry != name);
+    changed
+}
+
+/// The largest image a project group logo may be.
+pub const LOGO_MAX_BYTES: usize = 1024 * 1024;
+
+/// The extension a project group logo is saved with, read from its bytes:
+/// PNG, JPEG, GIF, WebP, ICO or SVG. Anything else, or an image larger than
+/// [`LOGO_MAX_BYTES`], is not a logo.
+pub fn logo_extension(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.is_empty() || bytes.len() > LOGO_MAX_BYTES {
+        return None;
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("jpg");
+    }
+    if bytes.starts_with(b"GIF8") {
+        return Some("gif");
+    }
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return Some("webp");
+    }
+    if bytes.starts_with(&[0, 0, 1, 0]) {
+        return Some("ico");
+    }
+    let head = &bytes[..bytes.len().min(1024)];
+    let head = String::from_utf8_lossy(head);
+    let head = head.trim_start_matches('\u{feff}').trim_start();
+    if head.starts_with('<') && head.contains("<svg") {
+        return Some("svg");
+    }
+    None
+}
+
+/// A section of the sidebar in workspace order. A group takes its first
+/// member's position, without changing any workspace's stored index.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProjectSection<'a> {
+    Workspace(usize),
+    Group { name: &'a str, members: Vec<usize> },
+}
+
+impl ProjectSection<'_> {
+    pub fn visible_members(&self, collapsed: &[String], searching: bool) -> &[usize] {
+        match self {
+            Self::Workspace(index) => std::slice::from_ref(index),
+            Self::Group { name, members } => {
+                if !searching && collapsed.iter().any(|entry| entry == name) {
+                    &[]
+                } else {
+                    members
+                }
+            }
+        }
+    }
+}
+
+pub fn project_sections<'a>(
+    memberships: impl IntoIterator<Item = Option<&'a str>>,
+) -> Vec<ProjectSection<'a>> {
+    let mut sections = Vec::new();
+    let mut groups = std::collections::HashMap::new();
+    for (index, group) in memberships.into_iter().enumerate() {
+        let Some(name) = group else {
+            sections.push(ProjectSection::Workspace(index));
+            continue;
+        };
+        let next = sections.len();
+        let position = *groups.entry(name).or_insert(next);
+        if position == next {
+            sections.push(ProjectSection::Group {
+                name,
+                members: vec![index],
+            });
+        } else if let ProjectSection::Group { members, .. } = &mut sections[position] {
+            members.push(index);
+        }
+    }
+    sections
+}
+
+/// Workspace indexes in the order the sidebar draws them, folded groups
+/// included: the order "next workspace" and the numbered shortcuts follow.
+pub fn sidebar_order<'a>(memberships: impl IntoIterator<Item = Option<&'a str>>) -> Vec<usize> {
+    project_sections(memberships)
+        .iter()
+        .flat_map(|section| section.visible_members(&[], true))
+        .copied()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn members(names: &[Option<&str>]) -> Vec<Option<String>> {
+        names.iter().map(|name| name.map(str::to_string)).collect()
+    }
+
+    #[test]
+    fn renaming_a_project_group_moves_its_members_and_fold() {
+        let mut groups = members(&[Some("Old"), None, Some("Old"), Some("Other")]);
+        let mut collapsed = vec!["Old".to_string()];
+        assert!(rename_project_group(
+            groups.iter_mut(),
+            &mut collapsed,
+            "Old",
+            " New "
+        ));
+        assert_eq!(
+            groups,
+            members(&[Some("New"), None, Some("New"), Some("Other")])
+        );
+        assert_eq!(collapsed, vec!["New".to_string()]);
+    }
+
+    #[test]
+    fn renaming_onto_an_existing_group_merges_without_duplicates() {
+        let mut groups = members(&[Some("A"), Some("B")]);
+        let mut collapsed = vec!["A".to_string(), "B".to_string()];
+        assert!(rename_project_group(
+            groups.iter_mut(),
+            &mut collapsed,
+            "A",
+            "B"
+        ));
+        assert_eq!(groups, members(&[Some("B"), Some("B")]));
+        assert_eq!(collapsed, vec!["B".to_string()]);
+    }
+
+    #[test]
+    fn an_empty_or_unchanged_group_name_changes_nothing() {
+        let mut groups = members(&[Some("A")]);
+        let mut collapsed = vec!["A".to_string()];
+        assert!(!rename_project_group(
+            groups.iter_mut(),
+            &mut collapsed,
+            "A",
+            "  "
+        ));
+        assert!(!rename_project_group(
+            groups.iter_mut(),
+            &mut collapsed,
+            "A",
+            "A"
+        ));
+        assert_eq!(groups, members(&[Some("A")]));
+        assert_eq!(collapsed, vec!["A".to_string()]);
+    }
+
+    #[test]
+    fn ungrouping_frees_only_that_groups_members() {
+        let mut groups = members(&[Some("A"), Some("B"), Some("A")]);
+        let mut collapsed = vec!["A".to_string(), "B".to_string()];
+        assert!(ungroup_project(groups.iter_mut(), &mut collapsed, "A"));
+        assert_eq!(groups, members(&[None, Some("B"), None]));
+        assert_eq!(collapsed, vec!["B".to_string()]);
+        assert!(!ungroup_project(
+            groups.iter_mut(),
+            &mut collapsed,
+            "Missing"
+        ));
+    }
+
+    #[test]
+    fn a_logo_is_recognized_by_its_bytes_not_its_name() {
+        assert_eq!(logo_extension(b"\x89PNG\r\n\x1a\nrest"), Some("png"));
+        assert_eq!(logo_extension(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("jpg"));
+        assert_eq!(logo_extension(b"GIF89a..."), Some("gif"));
+        assert_eq!(logo_extension(b"RIFF\0\0\0\0WEBPVP8 "), Some("webp"));
+        assert_eq!(logo_extension(&[0, 0, 1, 0, 1, 0]), Some("ico"));
+        assert_eq!(
+            logo_extension(b"\xEF\xBB\xBF<?xml version=\"1.0\"?>\n<svg xmlns=\"x\"></svg>"),
+            Some("svg")
+        );
+        assert_eq!(logo_extension(b"just some text"), None);
+        assert_eq!(logo_extension(b""), None);
+        let mut big = b"\x89PNG\r\n\x1a\n".to_vec();
+        big.resize(LOGO_MAX_BYTES + 1, 0);
+        assert_eq!(logo_extension(&big), None);
+    }
+
+    #[test]
+    fn sidebar_groups_sibling_workspaces_at_the_first_members_position() {
+        let sections =
+            project_sections([None, Some("Example"), None, Some("Example"), Some("Other")]);
+        assert_eq!(
+            sections,
+            vec![
+                ProjectSection::Workspace(0),
+                ProjectSection::Group {
+                    name: "Example",
+                    members: vec![1, 3]
+                },
+                ProjectSection::Workspace(2),
+                ProjectSection::Group {
+                    name: "Other",
+                    members: vec![4]
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn folded_project_members_are_hidden_unless_searching() {
+        let sections = project_sections([Some("Example"), None, Some("Example")]);
+        let folded = vec!["Example".to_string()];
+        assert!(sections[0].visible_members(&folded, false).is_empty());
+        assert_eq!(sections[0].visible_members(&folded, true), &[0, 2]);
+        assert_eq!(sections[0].visible_members(&[], false), &[0, 2]);
+        assert_eq!(sections[1].visible_members(&folded, false), &[1]);
+    }
+
+    #[test]
+    fn sidebar_order_lists_each_group_at_its_first_members_place() {
+        assert_eq!(
+            sidebar_order([Some("A"), None, Some("A"), Some("B"), None, Some("B")]),
+            vec![0, 2, 1, 3, 5, 4]
+        );
+        assert_eq!(sidebar_order([None, None]), vec![0, 1]);
+    }
 
     #[test]
     fn last_tab_close_round_trips_and_unknown_values_ask() {

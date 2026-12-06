@@ -162,7 +162,10 @@ impl Workspace {
     /// The tabs on screen, in the order the Accordion draws them.
     fn listed_tabs(&self, cx: &App) -> Vec<TabEntry> {
         let searching = self.searching(cx);
-        (0..self.spaces.len())
+        self.sidebar_project_sections()
+            .iter()
+            .flat_map(|section| section.visible_members(&self.collapsed_project_groups, searching))
+            .copied()
             .filter(|space| searching || self.sidebar_space_listed(*space))
             .flat_map(|space| self.visible_tabs(space, cx))
             .collect()

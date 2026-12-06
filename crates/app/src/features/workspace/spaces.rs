@@ -151,10 +151,24 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let all = vec![true; self.spaces.len()];
-        if let Some(index) = gentle_core::workspaces::step(&all, self.current, forward) {
-            self.switch_workspace(index, window, cx);
+        let order = self.workspace_sidebar_order();
+        let Some(at) = order.iter().position(|&index| index == self.current) else {
+            return;
+        };
+        let all = vec![true; order.len()];
+        if let Some(step) = gentle_core::workspaces::step(&all, at, forward) {
+            self.switch_workspace(order[step], window, cx);
         }
+    }
+
+    /// Workspace indexes in the order the sidebar draws them: a project
+    /// group's members together, at its first member's place.
+    fn workspace_sidebar_order(&self) -> Vec<usize> {
+        gentle_core::workspaces::sidebar_order(
+            self.spaces
+                .iter()
+                .map(|space| space.project_group.as_deref()),
+        )
     }
 
     /// Workspace `n` (1-based) in sidebar order; 9 is the last one. Nothing
@@ -165,12 +179,15 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let index = if n == 9 {
-            self.spaces.len().saturating_sub(1)
+        let order = self.workspace_sidebar_order();
+        let at = if n == 9 {
+            order.len().saturating_sub(1)
         } else {
             n.saturating_sub(1)
         };
-        self.switch_workspace(index, window, cx);
+        if let Some(&index) = order.get(at) {
+            self.switch_workspace(index, window, cx);
+        }
     }
 
     pub(super) fn create_workspace(

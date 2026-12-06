@@ -117,6 +117,7 @@ impl Workspace {
                     last_active: space.last_active,
                     badge: space.badge,
                     sidebar_expanded: space.sidebar_expanded,
+                    project_group: space.project_group.clone(),
                 }
             })
             .collect();
@@ -132,6 +133,18 @@ impl Workspace {
             tabs_sidebar_hidden: self.tabs_sidebar_hidden,
             presentation: Some(self.presentation_snapshot(cx)),
             recent_folders: self.recent_folders.clone(),
+            collapsed_project_groups: self
+                .collapsed_project_groups
+                .iter()
+                .filter(|name| self.project_group_exists(name))
+                .cloned()
+                .collect(),
+            project_groups: self
+                .project_group_styles
+                .iter()
+                .filter(|style| !style.is_default() && self.project_group_exists(&style.name))
+                .cloned()
+                .collect(),
         }
     }
 
