@@ -77,6 +77,19 @@ fn parse_commands(data: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The messages Pi's `clear_queue` took out of the queue, joined as Pi's own
+/// Esc joins them: steering first, then follow-ups, a blank line apart. Pi
+/// returns their text only; images queued with them are not returned.
+fn queued_text(data: &Value) -> String {
+    ["steering", "followUp"]
+        .into_iter()
+        .filter_map(|key| data[key].as_array())
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 impl SessionView {
     pub(super) fn process(&self) -> Option<Arc<PiProcess>> {
         match &self.backend.status {
@@ -1093,8 +1106,20 @@ impl SessionView {
 
     /// Stop what is running: a `!command` with `abort_bash` (its `bash`
     /// response then settles the card), the turn with `abort` (the activity
-    /// line reads "stopping…" until it ends).
+    /// line reads "stopping…" until it ends). Messages queued for the turn
+    /// come out of the queue and wait in the composer, unsent, ahead of the
+    /// draft, as Pi's own Esc puts them back.
     pub(super) fn stop(&mut self, cx: &mut Context<Self>) {
+        self.stop_then(false, cx);
+    }
+
+    /// [`Self::stop`], but the queued messages go as a new prompt once the
+    /// turn has stopped: Esc twice, to interrupt the agent with them.
+    pub(super) fn stop_and_send_queued(&mut self, cx: &mut Context<Self>) {
+        self.stop_then(true, cx);
+    }
+
+    fn stop_then(&mut self, send_queued: bool, cx: &mut Context<Self>) {
         if self.transcript.shells_running() {
             self.request(json!({"type": "abort_bash"}), cx, |this, result, _| {
                 this.report(result);
@@ -1103,11 +1128,43 @@ impl SessionView {
         if self.busy() {
             self.live.stopping = self.turn_since();
             cx.notify();
-            // Pi's Esc: drop queued messages first so abort does not resume them.
-            self.request(json!({"type": "clear_queue"}), cx, |_, _, _| {});
-            self.request(json!({"type": "abort"}), cx, |this, result, _| {
-                this.report(result);
-            });
+            // Pi's Esc: take the queued messages out first so abort does not
+            // resume them. A failed clear leaves them queued: abort resumes
+            // them then, so nothing is lost.
+            self.request(
+                json!({"type": "clear_queue"}),
+                cx,
+                move |this, result, cx| {
+                    let queued = result.map(|data| queued_text(&data)).unwrap_or_default();
+                    this.request(json!({"type": "abort"}), cx, move |this, result, cx| {
+                        let stopped = this.report(result).is_some();
+                        if queued.is_empty() {
+                            return;
+                        }
+                        if stopped && send_queued {
+                            // Pi answers `abort` once its turn has ended, maybe
+                            // before this tab has seen that turn end: a new
+                            // prompt, never a steer.
+                            this.send_prompt_as(queued, Vec::new(), false, cx);
+                        } else {
+                            // Not asked to send them, or the turn may still run
+                            // and a send could steer it: the messages wait in
+                            // the composer, unsent, ahead of the draft.
+                            this.in_window(cx, move |this, window, cx| {
+                                let draft = this.composer.read(cx).value().to_string();
+                                let text = [queued.as_str(), draft.as_str()]
+                                    .into_iter()
+                                    .filter(|part| !part.trim().is_empty())
+                                    .collect::<Vec<_>>()
+                                    .join("\n\n");
+                                let end = text.len();
+                                this.set_composer_text(text, end, window, cx);
+                                cx.notify();
+                            });
+                        }
+                    });
+                },
+            );
         }
     }
 
@@ -1340,6 +1397,17 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) {
         let steer = self.transcript.running;
+        self.send_prompt_as(text, images, steer, cx);
+    }
+
+    /// RPC `prompt` with `images`, steering the running turn when `steer`.
+    fn send_prompt_as(
+        &mut self,
+        text: String,
+        images: Vec<attachments::Attachment>,
+        steer: bool,
+        cx: &mut Context<Self>,
+    ) {
         let command = attachments::prompt_command(&text, &images, steer);
         for image in &images {
             self.image_cache.insert(image);

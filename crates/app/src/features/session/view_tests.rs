@@ -4333,6 +4333,151 @@ fn double_escape_stops_the_running_turn(cx: &mut TestAppContext) {
     assert_eq!(stopping(cx), None);
 }
 
+/// [`running_tab_with_escape`] on a [`FAKE_BACKEND`] whose `clear_queue`
+/// returns `queue` (Pi's `{steering, followUp}`), stopped with Esc twice: the
+/// backend has read and answered everything that stop sent, the answers' own
+/// follow-ups included.
+#[cfg(unix)]
+fn double_escape_with_queue(
+    cx: &mut TestAppContext,
+    queue: Value,
+    abort_fails: bool,
+) -> (Entity<SessionView>, &mut VisualTestContext, Backend) {
+    stopped_with_queue(cx, queue, abort_fails, false)
+}
+
+/// [`double_escape_with_queue`], or stopped with ⌘. when `stop_key`.
+#[cfg(unix)]
+fn stopped_with_queue(
+    cx: &mut TestAppContext,
+    queue: Value,
+    abort_fails: bool,
+    stop_key: bool,
+) -> (Entity<SessionView>, &mut VisualTestContext, Backend) {
+    let (view, cx) = running_tab_with_escape(cx);
+    let backend = Backend::start(&view, cx);
+    std::fs::write(backend.dir.join("queue.json"), queue.to_string()).unwrap();
+    if abort_fails {
+        std::fs::write(backend.dir.join("abort-fails"), "").unwrap();
+    }
+    if stop_key {
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| view.on_stop(&super::Stop, window, cx));
+        });
+    } else {
+        press_escape(cx);
+        press_escape(cx);
+    }
+    backend.settle(&view, cx, |read| read.iter().any(|kind| kind == "abort"));
+    // A second marker: what the abort's answer sent is read by now too.
+    backend.settle(&view, cx, |_| true);
+    (view, cx, backend)
+}
+
+/// Every command the backend read, in order, but the test's markers.
+#[cfg(unix)]
+fn read_commands(backend: &Backend) -> Vec<Value> {
+    std::fs::read_to_string(&backend.log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|command| command["type"] != "marker")
+        .collect()
+}
+
+/// Esc twice with messages queued does what Gentle Shell's Esc does with
+/// them: it takes them out of the queue, stops the turn and, once stopped,
+/// sends them (steering first, then follow-ups, a blank line apart) as a new
+/// prompt of the user's, not as a steer. The draft stays.
+#[cfg(unix)]
+#[gpui::test]
+fn double_escape_sends_the_queued_messages_after_stopping(cx: &mut TestAppContext) {
+    let queue = json!({"steering": ["change course"], "followUp": ["then sum up"]});
+    let (view, cx, backend) = double_escape_with_queue(cx, queue, false);
+    let commands = read_commands(&backend);
+    backend.stop(&view, cx);
+
+    let kinds: Vec<&str> = commands
+        .iter()
+        .filter_map(|command| command["type"].as_str())
+        .filter(|kind| matches!(*kind, "clear_queue" | "abort" | "prompt"))
+        .collect();
+    assert_eq!(kinds, ["clear_queue", "abort", "prompt"]);
+    let prompt = commands.iter().find(|c| c["type"] == "prompt").unwrap();
+    assert_eq!(prompt["message"], "change course\n\nthen sum up");
+    assert!(prompt.get("streamingBehavior").is_none(), "not a steer");
+    assert!(
+        view.read_with(cx, |view, _| view
+            .live
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.text == "change course\n\nthen sum up")),
+        "it shows as the user's message"
+    );
+    assert_eq!(composer_text(&view, cx), "draft");
+}
+
+/// With nothing queued, Esc twice only stops: no prompt follows.
+#[cfg(unix)]
+#[gpui::test]
+fn double_escape_with_nothing_queued_only_stops(cx: &mut TestAppContext) {
+    let queue = json!({"steering": [], "followUp": []});
+    let (view, cx, backend) = double_escape_with_queue(cx, queue, false);
+    let commands = read_commands(&backend);
+    backend.stop(&view, cx);
+
+    let kinds: Vec<&str> = commands
+        .iter()
+        .filter_map(|command| command["type"].as_str())
+        .filter(|kind| matches!(*kind, "clear_queue" | "abort" | "prompt"))
+        .collect();
+    assert_eq!(kinds, ["clear_queue", "abort"]);
+    assert!(view.read_with(cx, |view, _| view.live.pending.is_none()));
+    assert_eq!(composer_text(&view, cx), "draft");
+}
+
+/// When the abort fails the queued messages are not lost and not sent: they
+/// go back to the composer, ahead of the draft, as Pi's own Esc puts them.
+#[cfg(unix)]
+#[gpui::test]
+fn queued_messages_go_back_to_the_composer_when_the_abort_fails(cx: &mut TestAppContext) {
+    let queue = json!({"steering": ["change course"], "followUp": ["then sum up"]});
+    let (view, cx, backend) = double_escape_with_queue(cx, queue, true);
+    let commands = read_commands(&backend);
+    backend.stop(&view, cx);
+
+    assert!(
+        !commands.iter().any(|c| c["type"] == "prompt"),
+        "nothing sent"
+    );
+    assert_eq!(
+        composer_text(&view, cx),
+        "change course\n\nthen sum up\n\ndraft"
+    );
+}
+
+/// ⌘. (like the Stop button) stops without sending what was queued: the
+/// messages wait in the composer, ahead of the draft, for the user to send.
+#[cfg(unix)]
+#[gpui::test]
+fn the_stop_key_puts_the_queued_messages_back_in_the_composer(cx: &mut TestAppContext) {
+    let queue = json!({"steering": ["change course"], "followUp": ["then sum up"]});
+    let (view, cx, backend) = stopped_with_queue(cx, queue, false, true);
+    let commands = read_commands(&backend);
+    backend.stop(&view, cx);
+
+    let kinds: Vec<&str> = commands
+        .iter()
+        .filter_map(|command| command["type"].as_str())
+        .filter(|kind| matches!(*kind, "clear_queue" | "abort" | "prompt"))
+        .collect();
+    assert_eq!(kinds, ["clear_queue", "abort"], "nothing sent");
+    assert_eq!(
+        composer_text(&view, cx),
+        "change course\n\nthen sum up\n\ndraft"
+    );
+}
+
 /// Counts the tab's requests to close its pane; they count while the
 /// subscription lives.
 fn close_requests(
@@ -5503,13 +5648,21 @@ fn a_long_paste_keeps_its_chip(cx: &mut TestAppContext) {
 
 /// A stand-in for `gentle-shell --mode rpc`: it appends every command it
 /// reads to the file named by its first argument and answers each with
-/// success; `get_messages` returns a conversation of one user message.
+/// success; `get_messages` returns a conversation of one user message,
+/// `clear_queue` the contents of `queue.json` beside that file (if any), and
+/// `abort` fails while an `abort-fails` file is there.
 #[cfg(unix)]
 const FAKE_BACKEND: &str = r#"while IFS= read -r line; do
   printf '%s\n' "$line" >> "$1"
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   case "$line" in
     *'"type":"get_messages"'*) data='{"messages":[{"role":"user","content":"hello"}]}' ;;
+    *'"type":"clear_queue"'*) data=$(cat "${1%/*}/queue.json" 2>/dev/null) || data='{}' ;;
+    *'"type":"abort"'*) if [ -e "${1%/*}/abort-fails" ]; then
+        printf '{"type":"response","id":"%s","success":false,"error":"abort failed"}\n' "$id"
+        continue
+      fi
+      data='{}' ;;
     *) data='{}' ;;
   esac
   printf '{"type":"response","id":"%s","success":true,"data":%s}\n' "$id" "$data"
@@ -5528,12 +5681,18 @@ impl Backend {
     fn start(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> Self {
         // The answers come from the process's reader thread.
         cx.executor().allow_parking();
+        // Tests run in parallel and the clock can read the same for two of
+        // them: the count keeps each backend's folder its own.
+        static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("gs-fake-backend-{}-{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "gs-fake-backend-{}-{nanos}-{n}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join("commands.jsonl");
         let spec = pi_rpc::LaunchSpec {

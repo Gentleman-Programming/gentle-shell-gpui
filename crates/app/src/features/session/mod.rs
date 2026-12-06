@@ -1025,7 +1025,7 @@ impl SessionView {
             .is_some_and(|at| now.duration_since(at) < ESCAPE_SETTLE);
         let stoppable = self.stoppable() && !settling;
         match self.live.escape_stop.press(now, stoppable, held) {
-            Outcome::Close => self.stop(cx),
+            Outcome::Close => self.stop_and_send_queued(cx),
             Outcome::Hint => {
                 self.live.close_hints += 1;
                 cx.spawn(async move |this, cx| {
