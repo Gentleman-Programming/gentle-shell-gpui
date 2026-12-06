@@ -561,6 +561,11 @@ impl SessionView {
         self.remote.as_ref().map(|at| at.machine_name.as_str())
     }
 
+    /// The other machine's session a remote tab follows.
+    pub fn remote_session(&self) -> Option<&crate::features::remote::SessionRef> {
+        self.remote.as_ref()
+    }
+
     /// Whether a remote tab waits for its machine to be reachable again.
     #[cfg(all(test, unix))]
     pub(crate) fn reconnecting(&self) -> bool {

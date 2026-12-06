@@ -586,6 +586,26 @@ impl SessionView {
             send.request.prompt_command(),
             cx,
             move |this, result, cx| {
+                // A host from before it relayed the Desktop channel: say so,
+                // instead of blaming this machine's Gentle Shell.
+                if let (Err(why), Some(at)) = (&result, &this.remote)
+                    && method == DesktopMethod::Capabilities
+                    && why.to_string().starts_with("unknown message type")
+                {
+                    let mut applied = this.desktop.outer(generation, false);
+                    applied.report = None;
+                    this.transcript.notice(
+                        NoticeLevel::Warning,
+                        format!(
+                            "{}'s gentle-shell-server can't relay Gentle Desktop yet, so \
+                             Profiles and the permission mode stay unavailable in this tab: \
+                             update it there.",
+                            at.machine_name
+                        ),
+                    );
+                    this.apply_desktop(applied, cx);
+                    return;
+                }
                 // `handled` only means the prompt was accepted; nothing but that
                 // keeps the request waiting for its widget record.
                 let handled = result.is_ok_and(|data| data["disposition"] == "handled");
@@ -768,11 +788,6 @@ impl SessionView {
                     .collect();
                 // The window shows which skills an agent has (Architecture docs).
                 this.sync_chrome(cx);
-                // The Desktop channel answers the window of the agent's own
-                // machine: a host doesn't relay it.
-                if this.remote.is_some() {
-                    return;
-                }
                 let applied = this.desktop.ready(registered);
                 if matches!(applied.report, Some(desktop::Report::MissingExtension)) {
                     // A Shell without Desktop RPC: the picker keeps the

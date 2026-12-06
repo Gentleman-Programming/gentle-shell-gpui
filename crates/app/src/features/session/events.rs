@@ -647,14 +647,7 @@ impl SessionView {
             .iter()
             .position(|dialog| dialog.id == id)
             .ok_or("that question was already answered, or it expired")?;
-        let fits = match (&self.extension.dialogs[index].method, &answer) {
-            (_, UiAnswer::Cancelled) => true,
-            (UiMethod::Confirm { .. }, UiAnswer::Confirmed(_)) => true,
-            (UiMethod::Select { options, .. }, UiAnswer::Value(value)) => options.contains(value),
-            (UiMethod::Input { .. } | UiMethod::Editor { .. }, UiAnswer::Value(_)) => true,
-            _ => false,
-        };
-        if !fits {
+        if !self.extension.dialogs[index].method.accepts(&answer) {
             return Err("that answer does not fit the question");
         }
         self.answer_dialog_at(index, answer, window, cx);

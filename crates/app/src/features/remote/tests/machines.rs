@@ -12,7 +12,8 @@ use pi_rpc::remote::{CODE_LIFETIME, Connection, Host, Identity, Listener, Pairin
 use serde_json::json;
 
 use super::super::{
-    MachineState, Remote, add_machine, get, new_pairing, remove_machine, rename_machine, set,
+    MachineState, Remote, add_machine, add_server, get, new_pairing, remove_machine,
+    rename_machine, set,
 };
 use super::{Scratch, free_port, on, shown_link};
 
@@ -368,6 +369,37 @@ fn renaming_a_machine_saves_its_new_name(cx: &mut TestAppContext) {
     );
     cx.update(|cx| assert_eq!(get(cx).unwrap().machines()[0].saved.name, "Studio"));
     assert_eq!(saved(&scratch)[0].name, "Studio");
+}
+
+#[gpui_kit::test]
+fn adding_a_server_already_listed_says_so_and_keeps_one(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("machines-server-again");
+    let listed = gentle_core::remote_machines::ServerAddress::parse("tailscale://build-box")
+        .unwrap()
+        .machine();
+    std::fs::create_dir_all(scratch.0.join("remote")).unwrap();
+    std::fs::write(
+        scratch.0.join("remote/machines.json"),
+        remote_machines::to_text(std::slice::from_ref(&listed)),
+    )
+    .unwrap();
+    start(&scratch, cx);
+    let before = cx.update(|cx| get(cx).unwrap().adds());
+
+    // The same server, its default port spelled out this time.
+    cx.update(|cx| add_server("tailscale://build-box:47471", cx));
+    cx.update(|cx| {
+        let remote = get(cx).unwrap();
+        assert!(!remote.adding_machine());
+        assert_eq!(remote.add_machine_error(), None);
+        assert_eq!(
+            remote.added_machine(),
+            Some("build-box is already in your machines.")
+        );
+        assert_eq!(remote.adds(), before + 1);
+        assert_eq!(remote.machines().len(), 1);
+    });
+    assert_eq!(saved(&scratch), vec![listed]);
 }
 
 #[gpui_kit::test]

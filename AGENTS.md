@@ -24,6 +24,7 @@ Before every commit: `fmt`, `clippy` and `test` must pass. CI runs `clippy` and 
 | A new screen or feature | `crates/app/src/features/<name>/` (its own folder, `mod.rs` as the entry) |
 | Pure logic: parsers, rules, calculations, formatting | `crates/core/src/` (`gentle-core`), with its tests |
 | Talking to the Gentle Shell process, resolving its launcher or its homes | `crates/pi-rpc/src/` |
+| The headless server (sessions with no window, reached over SSH; its CLI and service) | `crates/server/src/` (`gentle-shell-server`, no GPUI) |
 | A visual piece used by several screens | `crates/app/src/shared/` (mostly `ui.rs`) |
 | Something specific to one operating system | `crates/app/src/platform/` |
 

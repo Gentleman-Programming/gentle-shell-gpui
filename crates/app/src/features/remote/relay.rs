@@ -29,6 +29,7 @@
 //! `detached` the device gets then.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -65,6 +66,9 @@ pub(super) struct Relay {
     peers: Vec<Peer>,
     /// Numbers peers and attachments.
     counter: u64,
+    /// Agent tabs devices asked to open, until the tab is built: the peer,
+    /// the device's id and the folder.
+    opening: Vec<(u64, String, PathBuf)>,
 }
 
 struct Session {
@@ -194,6 +198,14 @@ fn relay_mut(cx: &mut App) -> Option<&mut Relay> {
     }
 }
 
+/// The id devices know the tab `view` by: this run's mark, then the view's
+/// entity id, so a device still following a tab from before the app
+/// restarted never takes a new tab that reuses the number.
+pub(crate) fn session_id(view: EntityId) -> String {
+    static RUN: std::sync::LazyLock<String> = std::sync::LazyLock::new(wire::run_id);
+    format!("{}-{}", *RUN, view.as_u64())
+}
+
 /// Follow every agent tab built from now on as a session.
 pub(super) fn observe_sessions(cx: &mut App) -> Subscription {
     cx.observe_new(|view: &mut SessionView, window, cx| {
@@ -202,7 +214,7 @@ pub(super) fn observe_sessions(cx: &mut App) -> Subscription {
             return;
         };
         let entity = cx.entity();
-        let id = entity.entity_id().as_u64().to_string();
+        let id = session_id(entity.entity_id());
         let session = Session {
             id: id.clone(),
             view: entity.downgrade(),
@@ -211,18 +223,27 @@ pub(super) fn observe_sessions(cx: &mut App) -> Subscription {
         };
         cx.subscribe_self(|view, event, cx| {
             if matches!(event, SessionEvent::ChromeChanged) {
-                retitle(
-                    &cx.entity().entity_id().as_u64().to_string(),
-                    view.title(),
-                    cx,
-                );
+                retitle(&session_id(cx.entity().entity_id()), view.title(), cx);
             }
         })
         .detach();
         cx.on_release(move |_, cx| release(&id, cx)).detach();
+        // A tab a device asked for: tell it which session it is.
+        let cwd = dunce::canonicalize(view.cwd()).unwrap_or_else(|_| view.cwd().clone());
         if let Some(relay) = relay_mut(cx) {
             relay.sessions.push(session);
             relay.announce();
+            if let Some(at) = relay
+                .opening
+                .iter()
+                .position(|(_, _, folder)| *folder == cwd)
+            {
+                let (peer, asked, _) = relay.opening.remove(at);
+                if let Some(peer) = relay.peer(peer) {
+                    let id = session_id(entity.entity_id());
+                    let _ = peer.connection.send(&wire::opened(&asked, &id));
+                }
+            }
         }
     })
 }
@@ -347,22 +368,16 @@ fn act(number: u64, message: DeviceMessage, cx: &mut App) -> Result<Option<Value
             session,
             id,
             command,
-        } => {
-            let attachment = relay
-                .peer(number)
-                .and_then(|peer| peer.attached.iter().find(|a| a.session == session))
-                .ok_or(NOT_ATTACHED)?;
-            let process = attachment
-                .process
-                .upgrade()
-                .ok_or("that session's agent stopped")?;
-            // Held while the command is written, so its response can't reach
-            // the forwarder before its id is known.
-            let mut pending = attachment.pending.lock().unwrap();
-            let ours = process.relay(command).map_err(|err| format!("{err:#}"))?;
-            pending.insert(ours, id);
-            Ok(None)
-        }
+        } => request(relay, number, &session, id, |_| Ok(command)),
+        // Tagged with the attachment, so its answer reaches only it, and
+        // this window's tab leaves it alone.
+        DeviceMessage::Desktop {
+            session,
+            id,
+            payload,
+        } => request(relay, number, &session, id, |tag| {
+            wire::desktop_command(&payload, tag)
+        }),
         DeviceMessage::Answer {
             session,
             id,
@@ -386,7 +401,86 @@ fn act(number: u64, message: DeviceMessage, cx: &mut App) -> Result<Option<Value
                 .map(|()| None)
                 .map_err(str::to_string)
         }
+        // A device opens an agent tab in this window, in a folder it may
+        // pick by browsing, or closes one: it can already drive any tab
+        // here, so this gives it nothing more.
+        DeviceMessage::Open { id, cwd } => {
+            let folder = wire::resolve_folder(&cwd, dirs::home_dir().as_deref())?;
+            let window = cx
+                .active_window()
+                .or_else(|| cx.windows().first().copied())
+                .ok_or("this machine has no window open")?;
+            cx.global_mut::<Remote>()
+                .relay
+                .opening
+                .push((number, id, folder.clone()));
+            window
+                .update(cx, |_, window, cx| {
+                    window.dispatch_action(Box::new(super::StartAgent(folder)), cx)
+                })
+                .map_err(|_| "this machine has no window open".to_string())?;
+            Ok(None)
+        }
+        DeviceMessage::Browse { id, path } => {
+            let connection = relay
+                .peer(number)
+                .map(|peer| peer.connection.clone())
+                .ok_or(NOT_ATTACHED)?;
+            // Off the UI thread: a large or slow folder doesn't stall it.
+            cx.background_executor()
+                .spawn(async move {
+                    let reply = match wire::read_folder(&path, dirs::home_dir().as_deref()) {
+                        Ok((path, entries)) => wire::folder(&id, &path, &entries),
+                        Err(why) => wire::error(&json!({ "id": id }), &why),
+                    };
+                    let _ = connection.send(&reply);
+                })
+                .detach();
+            Ok(None)
+        }
+        DeviceMessage::Close { session } => {
+            let (window, view) = relay
+                .sessions
+                .iter()
+                .find(|s| s.id == session)
+                .map(|s| (s.window, s.view.entity_id()))
+                .ok_or(NO_SESSION)?;
+            let id = view.as_u64();
+            window
+                .update(cx, |_, window, cx| {
+                    window.dispatch_action(Box::new(super::CloseAgent(id)), cx)
+                })
+                .map_err(|_| NO_SESSION.to_string())?;
+            Ok(None)
+        }
     }
+}
+
+/// Write device `number`'s command to attached `session`'s backend, its
+/// response to come back under the device's `id`; `command` is given the
+/// attachment's number.
+fn request(
+    relay: &mut Relay,
+    number: u64,
+    session: &str,
+    id: String,
+    command: impl FnOnce(u64) -> Result<Value, String>,
+) -> Result<Option<Value>, String> {
+    let attachment = relay
+        .peer(number)
+        .and_then(|peer| peer.attached.iter().find(|a| a.session == session))
+        .ok_or(NOT_ATTACHED)?;
+    let command = command(attachment.number)?;
+    let process = attachment
+        .process
+        .upgrade()
+        .ok_or("that session's agent stopped")?;
+    // Held while the command is written, so its response can't reach the
+    // forwarder before its id is known.
+    let mut pending = attachment.pending.lock().unwrap();
+    let ours = process.relay(command).map_err(|err| format!("{err:#}"))?;
+    pending.insert(ours, id);
+    Ok(None)
 }
 
 /// Attach device `number` to `session`: a tap on its backend, and the
@@ -423,6 +517,7 @@ fn attach(number: u64, session: String, cx: &mut App) -> Result<(), String> {
     let gate = Gate::default();
     let forwarder = Forwarder {
         session: session.clone(),
+        tag: serial,
         connection,
         records,
         pending: pending.clone(),
@@ -485,6 +580,8 @@ fn ended(number: u64, serial: u64, end: End, cx: &mut App) {
 /// Moves one session's records to one device.
 struct Forwarder {
     session: String,
+    /// The attachment's number: its Desktop requests' tag.
+    tag: u64,
     connection: Arc<Connection>,
     records: async_channel::Receiver<Value>,
     pending: Pending,
@@ -585,6 +682,11 @@ impl Forwarder {
             Some("extension_ui_response") => {
                 wire::resolved(&self.session, record["id"].as_str().unwrap_or_default())
             }
+            // A Desktop answer reaches only the attachment that asked.
+            Some("extension_ui_request") => match wire::desktop_record(record, self.tag) {
+                Some(record) => wire::event(&self.session, record),
+                None => return Ok(()),
+            },
             _ => wire::event(&self.session, record),
         };
         self.send(&message).await
@@ -665,6 +767,7 @@ mod tests {
         };
         let forwarder = Forwarder {
             session: "s".into(),
+            tag: 1,
             connection: connection.clone(),
             records,
             pending: attachment.pending.clone(),

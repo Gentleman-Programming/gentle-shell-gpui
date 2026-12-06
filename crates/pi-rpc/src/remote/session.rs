@@ -257,8 +257,20 @@ impl RemoteSession {
         }
     }
 
+    /// `command` as the relay message it makes: a Desktop channel prompt as
+    /// `desktop`, which the host keeps apart from other clients', anything
+    /// else as `request`.
     fn send_request(&self, command: Value) -> Result<async_channel::Receiver<Response>> {
         let id = format!("d-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        let desktop = (command["type"] == "prompt")
+            .then(|| command["message"].as_str())
+            .flatten()
+            .and_then(|text| text.strip_prefix(crate::desktop_rpc::PROMPT_COMMAND))
+            .and_then(|rest| rest.strip_prefix(' '));
+        let message = match desktop {
+            Some(payload) => wire::desktop(&self.session, &id, payload),
+            None => wire::request(&self.session, &id, command),
+        };
         let mut link = self.state.lock().unwrap();
         let connection = link
             .connection
@@ -266,7 +278,7 @@ impl RemoteSession {
             .ok_or_else(|| anyhow!("not connected to the other machine"))?;
         let (tx, rx) = async_channel::bounded(1);
         link.pending.insert(id.clone(), tx);
-        if let Err(error) = connection.send(&wire::request(&self.session, &id, command)) {
+        if let Err(error) = connection.send(&message) {
             link.pending.remove(&id);
             return Err(error);
         }

@@ -366,10 +366,11 @@ impl Host {
 /// `pre_exec`, or one that sets `PATH` for a bare program name). Such a child
 /// holds a copy of every descriptor until it execs, close-on-exec ones
 /// included, so a listener dropped meanwhile would keep its port. A macOS
-/// that doesn't know the flag ignores it or refuses it, and listening goes on
-/// as before.
+/// that doesn't know the flag (before macOS 27) ignores it or refuses it, and
+/// listening goes on as before: there the port is free once such a child
+/// execs. Whether the flag took.
 #[cfg(target_os = "macos")]
-fn close_on_fork(socket: &TcpListener) {
+pub(super) fn close_on_fork(socket: &TcpListener) -> bool {
     use std::ffi::c_int;
     use std::os::fd::AsRawFd as _;
     unsafe extern "C" {
@@ -384,14 +385,16 @@ fn close_on_fork(socket: &TcpListener) {
     // only read and set its descriptor flags.
     unsafe {
         let flags = fcntl(fd, F_GETFD);
-        if flags != -1 {
-            fcntl(fd, F_SETFD, flags | FD_CLOFORK);
-        }
+        flags != -1
+            && fcntl(fd, F_SETFD, flags | FD_CLOFORK) != -1
+            && fcntl(fd, F_GETFD) & FD_CLOFORK != 0
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn close_on_fork(_: &TcpListener) {}
+fn close_on_fork(_: &TcpListener) -> bool {
+    false
+}
 
 /// Tell the peer why it is refused; the error for the host's side.
 fn refuse(session: &mut Handshake, reason: &str) -> anyhow::Error {

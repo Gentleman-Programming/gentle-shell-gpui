@@ -896,7 +896,17 @@ fn dropping_the_listener_frees_its_port_and_delivers_nothing_more() {
     let mut session = raw_session(&host, &listener, &phone);
     let connections = listener.connections();
     drop(listener);
-    let again = host.listen(address).unwrap();
+    // Another test's child may fork while this listener is open and hold
+    // its descriptor until it execs, a moment later, where the system has no
+    // close-on-fork flag (`host::close_on_fork`, before macOS 27).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let again = loop {
+        match host.listen(address) {
+            Ok(again) => break again,
+            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Err(error) => panic!("the port stayed taken: {error:#}"),
+        }
+    };
     assert_eq!(again.local_addr(), address);
 
     session
@@ -916,6 +926,13 @@ fn dropping_the_listener_frees_its_port_while_a_forked_child_waits_to_exec() {
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt as _;
 
+    // Only a system with the close-on-fork flag can keep the listener out
+    // of a child that waits to exec (macOS 27 and later).
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    if !super::host::close_on_fork(&probe) {
+        eprintln!("skipped: this macOS has no FD_CLOFORK");
+        return;
+    }
     let temp = TempDir::new("listener-fork");
     let (_host, listener) = start(&temp.join("host"));
     let address = listener.local_addr();

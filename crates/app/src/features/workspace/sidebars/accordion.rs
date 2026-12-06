@@ -20,7 +20,7 @@ impl Workspace {
             .child(self.workspace_section(cx));
         let query = self.tab_search.read(cx).value().trim().to_lowercase();
         let mut matches = 0;
-        for space in self.sidebar_spaces() {
+        for space in self.sidebar_spaces(cx) {
             let tabs = self.visible_tabs(space.index, cx);
             if searching && tabs.is_empty() && !space.name.to_lowercase().contains(&query) {
                 continue;
@@ -50,15 +50,17 @@ impl Workspace {
             }
             list = list.child(guide);
         }
-        if searching && matches == 0 {
+        let machines = self.machines_section(cx);
+        if searching && matches == 0 && machines.is_none() {
             list = list.child(Self::quiet_row("No matching workspaces or sessions", 0.));
         }
+        list = list.children(machines);
         v_flex()
             .size_full()
             .pt_2()
             .child(self.sidebar_search(cx))
             .child(list)
-            .child(self.global_activity_row())
+            .children(self.global_activity_row())
             .child(self.new_tab_tiles(("sidebar-add-agent", "sidebar-add-terminal"), cx))
             .into_any_element()
     }

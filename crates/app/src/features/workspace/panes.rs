@@ -754,6 +754,12 @@ impl Workspace {
         }
         self.focus_active(window, cx);
         self.start_shown(window, cx);
+        // One selection: the tab shown selects its machine (another
+        // machine's session) or its workspace (this computer).
+        self.selected_machine = self.spaces[space_index]
+            .tabs
+            .get(self.spaces[space_index].active)
+            .and_then(|tab| self.tab_machine(&tab.state, cx));
         self.schedule_save(cx);
         cx.notify();
     }

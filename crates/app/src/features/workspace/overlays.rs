@@ -326,6 +326,16 @@ impl Workspace {
                 self.create_workspace(Some(name), root, window, cx);
             }
             PaletteAction::OpenFolder(folder) => self.show_folder(folder, window, cx),
+            PaletteAction::SelectMachine(fingerprint) => {
+                self.selected_machine = Some(fingerprint);
+                cx.notify();
+            }
+            PaletteAction::OpenRemoteSession(at) => {
+                self.on_open_remote_session(&crate::features::remote::OpenSession(at), window, cx)
+            }
+            PaletteAction::NewRemoteSession(fingerprint) => {
+                self.open_remote_explorer(fingerprint, window, cx)
+            }
             PaletteAction::OpenFile(path) => self.open_file(path, window, cx),
             PaletteAction::SwitchBranch(branch) => self.confirm_switch_branch(branch, window, cx),
             PaletteAction::OpenWorktree(folder) => self.open_agent_tab(folder, window, cx),
@@ -335,11 +345,25 @@ impl Workspace {
         }
     }
 
-    /// The folder explorer (⌘O / Ctrl+O), from the focused pane's folder.
+    /// The folder explorer (⌘O / Ctrl+O), from the focused pane's folder; on
+    /// the machine selected in the sidebar's Machines instead, when it is.
     pub(super) fn open_explorer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((Overlay::Explorer(_), _)) = &self.overlay {
             self.close_overlay(window, cx);
             return;
+        }
+        if let Some(fingerprint) = self.selected_machine.clone() {
+            if crate::features::remote::get(cx).is_some_and(|state| {
+                state
+                    .machines()
+                    .iter()
+                    .any(|m| m.saved.fingerprint == fingerprint)
+            }) {
+                self.open_remote_explorer(fingerprint, window, cx);
+                return;
+            }
+            // Removed since: back to this computer.
+            self.selected_machine = None;
         }
         let dir = self.active_cwd(cx);
         let recent = self.recent_folders();
@@ -364,6 +388,94 @@ impl Workspace {
             },
         );
         self.show_overlay(Overlay::Explorer(view), subscription, window, cx);
+    }
+
+    /// The folder explorer on the machine whose key is `fingerprint`: its
+    /// folders, read through its connection; opening one starts a session
+    /// there, which opens as a tab once it has started. Why not, when the
+    /// machine can't.
+    pub(super) fn open_remote_explorer(
+        &mut self,
+        fingerprint: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let machine = crate::features::remote::get(cx).and_then(|state| {
+            let machine = state
+                .machines()
+                .iter()
+                .find(|m| m.saved.fingerprint == fingerprint)?;
+            Some((
+                machine.saved.name.clone(),
+                machine.state == crate::features::remote::MachineState::Connected,
+            ))
+        });
+        let why = match machine {
+            None => return,
+            Some((name, false)) => Some(format!("{name} isn't connected right now.")),
+            Some((name, true)) => {
+                let view = cx.new(|cx| ExplorerView::remote(fingerprint.clone(), name, window, cx));
+                let subscription = cx.subscribe_in(
+                    &view,
+                    window,
+                    move |this, _, event: &ExplorerEvent, window, cx| {
+                        this.close_overlay(window, cx);
+                        if let ExplorerEvent::OpenAgent(folder) = event {
+                            let folder = crate::features::explorer::remote_path(folder);
+                            if let Err(why) =
+                                crate::features::remote::open_session(&fingerprint, &folder, cx)
+                            {
+                                window.push_notification(Notification::warning(why), cx);
+                            }
+                        }
+                    },
+                );
+                self.show_overlay(Overlay::Explorer(view), subscription, window, cx);
+                None
+            }
+        };
+        if let Some(why) = why {
+            window.push_notification(Notification::warning(why), cx);
+        }
+    }
+
+    pub(super) fn on_browse_machine(
+        &mut self,
+        action: &crate::features::remote::BrowseMachine,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_remote_explorer(action.0.clone(), window, cx);
+    }
+
+    /// A paired device asked for an agent tab in `folder`: the workspace
+    /// rooted there shows, created when missing, with a new agent tab.
+    pub(super) fn on_start_agent(
+        &mut self,
+        action: &crate::features::remote::StartAgent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let folder = action.0.clone();
+        self.show_folder(folder.clone(), window, cx);
+        self.open_tab(PaneKind::Agent, folder, None, None, window, cx);
+    }
+
+    /// A paired device asked to close the agent tab of session `id`: its
+    /// pane closes as its close button would.
+    pub(super) fn on_close_agent(
+        &mut self,
+        action: &crate::features::remote::CloseAgent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.panes.iter().find_map(|(id, pane)| {
+            let session = pane.session.as_ref()?;
+            (session.entity_id().as_u64() == action.0).then_some(*id)
+        });
+        if let Some(pane) = pane {
+            self.close_pane(pane, window, cx);
+        }
     }
 
     /// Show the workspace rooted at `folder`, creating it (a new workspace
@@ -800,6 +912,14 @@ impl Workspace {
         self.open_settings(window, cx);
         if let Some((Overlay::Settings(view), _)) = &self.overlay {
             view.update(cx, |view, cx| view.show_bug_report(hint, window, cx));
+        }
+    }
+
+    /// Configuration on Remote access.
+    pub(super) fn open_remote_access(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(window, cx);
+        if let Some((Overlay::Settings(view), _)) = &self.overlay {
+            view.update(cx, |view, cx| view.show_remote_access(cx));
         }
     }
 

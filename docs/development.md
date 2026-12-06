@@ -148,6 +148,24 @@ On Linux the settings are in `~/.local/share/gentle-shell-gpui/`; on Windows (Po
 
 What stays shared: agent tabs run your real Gentle Shell, so sessions, memories and sign-ins are the real ones, and an agent edits the folder you open (hence the empty `mktemp -d` folder above). The toolchain the app installs (Maestro, Java, music, the diagram renderer) isn't in the new folder; link it if a test needs it: `ln -s "$HOME/Library/Application Support/gentle-shell-gpui/toolchain" "$sandbox/toolchain"`.
 
+### The headless server (`gentle-shell-server`)
+
+`crates/server` builds `target/<profile>/gentle-shell-server`. Its state (socket, log) goes to `$GENTLE_SHELL_SERVER_DIR` when set, so a test server never meets your real one:
+
+```bash
+cargo build --release -p gentle-shell-server -p gentle-shell-gpui
+export GENTLE_SHELL_SERVER_DIR="$(mktemp -d)"
+./target/release/gentle-shell-server start     # or `run` in the foreground
+./target/release/gentle-shell-server status
+./target/release/gentle-shell-server stop
+```
+
+To reach a server from the app over SSH, install the binary on the other machine (`packaging/server/install.sh` or `install.ps1` from a release, or copy it into `~/.local/bin` or anywhere on its PATH), check that `ssh user@host gentle-shell-server version` works without a prompt, then in an isolated app (above) add `ssh://user@host` under Configuration → Remote access → Machines. `localhost` works too when this machine runs sshd. `gentle-shell-server install` keeps it running (systemd on Linux, launchd on macOS, the Run key on Windows). `cargo test -p gentle-shell-server` drives a server end to end through `stdio` (with a stand-in agent on Unix) and through its local endpoint on every system.
+
+To try the install script before a release, package a server and point the script at the folder: `GENTLE_SERVER_BIN=target/release/gentle-shell-server packaging/server/package.sh aarch64-apple-darwin 9.9.9`, `(cd dist && shasum -a 256 gentle-shell-server-9.9.9-*.tar.gz > SHA256SUMS)`, then `GENTLE_SHELL_SERVER_BASE_URL=file://$PWD/dist sh packaging/server/install.sh --version 9.9.9 --prefix "$(mktemp -d)"`.
+
+Over Tailscale instead: on the server machine (Tailscale up), `gentle-shell-server start --tailnet` (or `install --tailnet` on Linux), then add `tailscale://<its MagicDNS name>` in the app; this computer must be on the same tailnet, signed in as the server machine's owner. Without a real tailnet, `GENTLE_SHELL_TAILSCALE=<script>` stands in for the `tailscale` CLI, as the server's tests do.
+
 ### Temporary HOME (first run)
 
 ```bash
@@ -294,21 +312,23 @@ It ignores the crates that move with GPUI: `gpui-kit` and `resvg`/`fontdb`/`gtk`
 
 ## Releases
 
-Assets produced by `release.yml` (the updater consumes these names):
+Assets produced by `release.yml` (the updater consumes the `gentle-shell-gpui-*` names; `install.sh` and `install.ps1` the `gentle-shell-server-*` ones):
 
 | Platform | Runner / target | Assets |
 | --- | --- | --- |
-| macOS Apple silicon | `macos-latest`, `aarch64-apple-darwin` | `gentle-shell-gpui-<v>-macos-aarch64.dmg`, `.zip` |
-| macOS Intel | `macos-latest` (cross-compiled), `x86_64-apple-darwin` | `gentle-shell-gpui-<v>-macos-x86_64.dmg`, `.zip` |
-| Windows | `windows-latest`, `x86_64-pc-windows-msvc` | `gentle-shell-gpui-<v>-windows-x86_64.zip` (exe), `…-windows-x86_64-setup.exe` |
+| macOS Apple silicon | `macos-latest`, `aarch64-apple-darwin` | `gentle-shell-gpui-<v>-macos-aarch64.dmg`, `.zip`; `gentle-shell-server-<v>-macos-aarch64.tar.gz` |
+| macOS Intel | `macos-latest` (cross-compiled), `x86_64-apple-darwin` | `gentle-shell-gpui-<v>-macos-x86_64.dmg`, `.zip`; `gentle-shell-server-<v>-macos-x86_64.tar.gz` |
+| Windows | `windows-latest`, `x86_64-pc-windows-msvc` | `gentle-shell-gpui-<v>-windows-x86_64.zip` (exe), `…-windows-x86_64-setup.exe`; `gentle-shell-server-<v>-windows-x86_64.zip` |
 | Linux | `ubuntu-22.04`, `x86_64-unknown-linux-gnu` | `gentle-shell-gpui-<v>-linux-x86_64.tar.gz` |
-| All | `ubuntu-latest` | `SHA256SUMS` (`sha256sum` of the seven assets) |
+| Linux server | `ubuntu-24.04` / `ubuntu-24.04-arm`, `x86_64`/`aarch64-unknown-linux-musl` | `gentle-shell-server-<v>-linux-x86_64.tar.gz`, `…-linux-aarch64.tar.gz` (static) |
+| All | `ubuntu-latest` | `install.sh`, `install.ps1` (copied from `packaging/server/`), `SHA256SUMS` (`sha256sum` of the fourteen files) |
 
 Workflow steps:
 
 1. `version`: reads `[workspace.package] version` from `Cargo.toml`. On a tag, it fails if `GITHUB_REF_NAME != v<version>`; on `workflow_dispatch`, the optional `version` input must match.
-2. `build`: restores the `dist-<target>` cache (`save-if: false`), installs libraries on Linux and packages: `packaging/macos/bundle.sh <target> <v>` (with `MACOSX_DEPLOYMENT_TARGET=11.0`, ad hoc signing `codesign --sign -`, zip with `ditto` without `._*`, DMG with a shortcut to `/Applications`), `packaging/linux/package.sh <target> <v>` (binary, `.desktop`, `icon-512.png`), and on Windows `cargo build --profile dist`, `Compress-Archive` and `ISCC` on `packaging/windows/installer.iss` (installs Inno Setup with `choco` if missing).
-3. `release`: checks that all seven assets are present, writes `SHA256SUMS` and, only on `push`, publishes with `gh release create --verify-tag --generate-notes`, title `Gentle Shell <v>`. A version with `-` (`0.2.0-rc.1`) is published as `--prerelease`. On `workflow_dispatch` it uploads everything as a `release-dry-run-<v>` artifact without publishing.
+2. `build`: restores the `dist-<target>` cache (`save-if: false`), installs libraries on Linux and packages: `packaging/macos/bundle.sh <target> <v>` (with `MACOSX_DEPLOYMENT_TARGET=11.0`, ad hoc signing `codesign --sign -`, zip with `ditto` without `._*`, DMG with a shortcut to `/Applications`) and `packaging/server/package.sh <target> <v>` (the server, ad hoc signed, with its README), `packaging/linux/package.sh <target> <v>` (binary, `.desktop`, `icon-512.png`), and on Windows `cargo build --profile dist`, `Compress-Archive`, `ISCC` on `packaging/windows/installer.iss` (installs Inno Setup with `choco` if missing) and `packaging/server/package.ps1` (the server, static CRT, checked like the app).
+3. `server-linux`: on a native runner per architecture, installs `musl-tools` (ring's C code) and runs `packaging/server/package.sh` for the `*-unknown-linux-musl` target; fails unless `file` says the binary is statically linked, and runs it once.
+4. `release`: copies the two install scripts, checks that all fourteen files are present, writes `SHA256SUMS` and, only on `push`, publishes with `gh release create --verify-tag --generate-notes`, title `Gentle Shell <v>`. A version with `-` (`0.2.0-rc.1`) is published as `--prerelease`. On `workflow_dispatch` it uploads everything as a `release-dry-run-<v>` artifact without publishing.
 
 ### Cutting a release
 
@@ -318,7 +338,7 @@ Workflow steps:
 4. Wait for CI on `main` to pass (and Cache warm, which triggers because `Cargo.lock` changed, so the tag reuses the cache).
 5. Optional: dry run from Actions → Release → Run workflow.
 6. `git tag vX.Y.Z && git push origin vX.Y.Z`.
-7. Check that the release has all eight files.
+7. Check that the release has all fifteen files (`SHA256SUMS` included).
 
 ### How the updater consumes them
 

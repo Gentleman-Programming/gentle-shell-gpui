@@ -28,6 +28,11 @@
 //! empty line is a keepalive each end sends on its own (the bounds are in
 //! `remote/connection.rs`). What they say then is the session relay
 //! ([`relay`]).
+//!
+//! A headless server (`gentle-shell-server`) speaks the same relay without
+//! TLS or pairing ([`plain`]): over its owner-only local socket, and from
+//! other machines over SSH ([`ssh`]) or Tailscale ([`tailnet`]), which
+//! already authenticate and encrypt.
 
 mod client;
 mod connection;
@@ -35,14 +40,17 @@ mod devices;
 mod host;
 mod identity;
 mod pairing;
+pub mod plain;
 pub mod relay;
 mod session;
+pub mod ssh;
+pub mod tailnet;
 #[cfg(test)]
 mod tests;
 mod tls;
 
 pub use client::{Unreachable, connect, pair};
-pub use connection::Connection;
+pub use connection::{Connection, Stream};
 pub use devices::Device;
 pub use host::{Host, Listener};
 pub use identity::Identity;

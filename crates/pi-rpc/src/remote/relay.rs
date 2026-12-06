@@ -12,17 +12,39 @@
 //! - `{"type":"detach","session":"…"}`: the host answers `detached`.
 //! - `{"type":"request","session":"…","id":"…","command":{…}}`: any RPC
 //!   command of an attached session; the host answers `response` with the
-//!   device's `id`. Answers to questions go in `answer`, and prompts the
-//!   window's own channels correlate (`/gentle:desktop`, `/gentle-ui:event`)
-//!   are not relayed.
+//!   device's `id`. Answers to questions go in `answer`, Desktop channel
+//!   requests in `desktop`, and prompts the window's own channels correlate
+//!   (`/gentle:desktop`, `/gentle-ui:event`) are not relayed.
+//! - `{"type":"desktop","session":"…","id":"…","payload":"…"}`: one Gentle
+//!   Desktop request (the JSON document a `/gentle:desktop` prompt carries)
+//!   to an attached session. The host tags its `requestId` per attachment
+//!   and sends the prompt, answering `response` with the device's `id`; the
+//!   widget record that answers it reaches only this attachment, with its
+//!   `requestId` back as sent. Another client's answers never reach it.
 //! - `{"type":"answer","session":"…","id":"…","confirmed":true}` (or
 //!   `"value":"…"`, or `"cancelled":true`): answers the attached session's
 //!   question `id`. The first answer wins, from the window or any device.
+//! - `{"type":"open","id":"…","cwd":"…"}`: start a session in the host's
+//!   folder `cwd`; the host answers `opened` with the device's `id`. A
+//!   headless server (`gentle-shell-server`) starts an agent; the app's
+//!   window opens an agent tab there, which it lists like its others.
+//! - `{"type":"close","session":"…"}`: stop the session's agent; every
+//!   device attached to it gets `detached`. The app's window closes the
+//!   session's tab, asking first while its agent works.
+//! - `{"type":"browse","id":"…","path":"…"}`: list the host's folder `path`
+//!   (`~` or empty is the account's home); the host answers `folder` with
+//!   the device's `id`, so a device can pick where to `open`.
 //!
 //! The host sends:
 //!
 //! - `{"type":"sessions","sessions":[{"id":"…","title":"…"}]}`: on `list`,
 //!   and whenever a session opens, closes or is renamed.
+//! - `{"type":"opened","id":"…","session":"…"}`: the session `open` `id`
+//!   started, listed before this.
+//! - `{"type":"folder","id":"…","path":"…","entries":[{"name":"…","dir":true,"repo":false}]}`:
+//!   what `browse` `id` found: the folder's absolute path (with `/`
+//!   between its parts, on any system) and its entries, at most
+//!   [`FOLDER_LIMIT`].
 //! - `{"type":"snapshot","session":"…","messages":[…],"state":{…},"questions":[…]}`:
 //!   the backend's `get_messages` and `get_state` data and the open
 //!   questions (`extension_ui_request` records).
@@ -41,11 +63,18 @@
 //!   is handled. Connecting again may succeed.
 
 use crate::UiAnswer;
-use crate::desktop_rpc::PROMPT_COMMAND;
+use crate::desktop_rpc::{MAX_REQUEST_BYTES, PROMPT_COMMAND};
 use serde_json::{Map, Value, json};
+use std::path::{Path, PathBuf};
 
 /// The longest session or request id a device may send.
 const ID_LIMIT: usize = 256;
+
+/// The longest folder a device may ask a session to start in.
+const PATH_LIMIT: usize = 4096;
+
+/// The most entries a `folder` lists.
+pub const FOLDER_LIMIT: usize = 5_000;
 
 /// Prompts a device may not send, because their answers reach the window by
 /// a channel of its own: the Desktop channel's requests, and the generative
@@ -75,6 +104,25 @@ pub enum DeviceMessage {
         id: String,
         answer: UiAnswer,
     },
+    /// `payload` is a JSON object with a text `requestId`.
+    Desktop {
+        session: String,
+        id: String,
+        payload: String,
+    },
+    /// `cwd` is not empty; the host checks it is a folder.
+    Open {
+        id: String,
+        cwd: String,
+    },
+    /// `path` may be empty: the home.
+    Browse {
+        id: String,
+        path: String,
+    },
+    Close {
+        session: String,
+    },
 }
 
 impl DeviceMessage {
@@ -95,10 +143,37 @@ impl DeviceMessage {
                 id: id(message, "id")?,
                 command: command(&message["command"])?,
             },
+            "desktop" => Self::Desktop {
+                session: id(message, "session")?,
+                id: id(message, "id")?,
+                payload: desktop_payload(message)?,
+            },
             "answer" => Self::Answer {
                 session: id(message, "session")?,
                 id: id(message, "id")?,
                 answer: answer(message)?,
+            },
+            "open" => Self::Open {
+                id: id(message, "id")?,
+                cwd: match message["cwd"].as_str() {
+                    Some(cwd) if !cwd.trim().is_empty() && cwd.len() <= PATH_LIMIT => {
+                        cwd.to_string()
+                    }
+                    _ => return Err(format!("cwd must be a folder of 1 to {PATH_LIMIT} bytes")),
+                },
+            },
+            "browse" => Self::Browse {
+                id: id(message, "id")?,
+                path: match message.get("path").filter(|path| !path.is_null()) {
+                    None => String::new(),
+                    Some(Value::String(path)) if path.len() <= PATH_LIMIT => path.clone(),
+                    Some(_) => {
+                        return Err(format!("path must be text of up to {PATH_LIMIT} bytes"));
+                    }
+                },
+            },
+            "close" => Self::Close {
+                session: id(message, "session")?,
             },
             other => return Err(format!("unknown message type {other:?}")),
         })
@@ -111,6 +186,92 @@ fn id(message: &Value, field: &str) -> Result<String, String> {
         Some(id) if !id.is_empty() && id.len() <= ID_LIMIT => Ok(id.to_string()),
         _ => Err(format!("{field} must be text of 1 to {ID_LIMIT} bytes")),
     }
+}
+
+/// A `desktop` message's payload: a JSON object of at most
+/// [`MAX_REQUEST_BYTES`] whose `requestId` leaves room for the host's tag.
+fn desktop_payload(message: &Value) -> Result<String, String> {
+    let payload = message["payload"]
+        .as_str()
+        .ok_or("a desktop request needs a payload")?;
+    if payload.len() > MAX_REQUEST_BYTES {
+        return Err(format!(
+            "a desktop payload must be at most {MAX_REQUEST_BYTES} bytes"
+        ));
+    }
+    let document: Value = serde_json::from_str(payload)
+        .map_err(|_| "a desktop payload must be a JSON object".to_string())?;
+    match document["requestId"].as_str() {
+        Some(id) if !id.is_empty() && id.len() <= DESKTOP_ID_LIMIT => Ok(payload.to_string()),
+        _ => Err(format!(
+            "a desktop payload's requestId must be text of 1 to {DESKTOP_ID_LIMIT} bytes"
+        )),
+    }
+}
+
+/// The longest `requestId` a device's Desktop request may carry: the host's
+/// tag goes before it, within the server's 128.
+const DESKTOP_ID_LIMIT: usize = 64;
+
+/// A mark for one run of a host, to put before its session ids: a device
+/// still following a session from before the host restarted never takes a
+/// new session that got the same number for it. The clock, in hex.
+pub fn run_id() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    format!("{:x}", now.as_nanos() & 0xffff_ffff_ffff)
+}
+
+/// What a host puts before the `requestId` of the Desktop requests it
+/// relays: its window's own requests never start so, which is how a window
+/// sharing the backend tells them apart
+/// ([`crate::desktop_rpc::is_relayed_request`]).
+pub const RELAYED_REQUEST: &str = crate::desktop_rpc::RELAYED_REQUEST;
+
+/// The prompt that sends attachment `tag`'s Desktop `payload` (checked by
+/// [`DeviceMessage::parse`]) to the backend, its `requestId` tagged.
+pub fn desktop_command(payload: &str, tag: u64) -> Result<Value, String> {
+    let mut document: Map<String, Value> = serde_json::from_str(payload)
+        .map_err(|_| "a desktop payload must be a JSON object".to_string())?;
+    let request = document
+        .get("requestId")
+        .and_then(Value::as_str)
+        .ok_or("a desktop payload needs a requestId")?;
+    let tagged = format!("{RELAYED_REQUEST}{tag}-{request}");
+    document.insert("requestId".into(), Value::String(tagged));
+    Ok(json!({
+        "type": "prompt",
+        "message": format!("{PROMPT_COMMAND} {}", Value::Object(document)),
+    }))
+}
+
+/// What attachment `tag` gets of the backend's `record`: a Desktop widget
+/// that answers one of its own requests, with the `requestId` as it sent
+/// it; nothing for one answering anyone else's; anything else as it is.
+pub fn desktop_record(mut record: Value, tag: u64) -> Option<Value> {
+    let widget = record["type"] == "extension_ui_request"
+        && record["method"] == "setWidget"
+        && record["widgetKey"] == crate::desktop_rpc::WIDGET_KEY;
+    let line = match &record["widgetLines"] {
+        Value::Array(lines) if widget && lines.len() == 1 => lines[0].as_str(),
+        _ => None,
+    };
+    let Some(line) = line else {
+        return Some(record);
+    };
+    let Ok(Value::Object(mut document)) = serde_json::from_str::<Value>(line) else {
+        return Some(record);
+    };
+    // Events carry no requestId: every client follows them.
+    let Some(request) = document.get("requestId") else {
+        return Some(record);
+    };
+    let mine = format!("{RELAYED_REQUEST}{tag}-");
+    let restored = request.as_str()?.strip_prefix(&mine)?.to_string();
+    document.insert("requestId".into(), Value::String(restored));
+    record["widgetLines"] = json!([Value::Object(document).to_string()]);
+    Some(record)
 }
 
 fn command(command: &Value) -> Result<Value, String> {
@@ -172,6 +333,120 @@ pub fn sessions(list: &[(String, String)]) -> Value {
     json!({"type": "sessions", "sessions": list})
 }
 
+/// `opened`: the session a device's `open` (its `id`) started.
+pub fn opened(id: &str, session: &str) -> Value {
+    json!({"type": "opened", "id": id, "session": session})
+}
+
+/// `open`, from a device: a new session in the host's folder `cwd`, which
+/// the host answers `opened` under `id`.
+pub fn open(id: &str, cwd: &str) -> Value {
+    json!({"type": "open", "id": id, "cwd": cwd})
+}
+
+/// `close`, from a device: stop the session's agent.
+pub fn close(session: &str) -> Value {
+    json!({"type": "close", "session": session})
+}
+
+/// `browse`, from a device: list the host's folder `path` (empty or `~`:
+/// the home), which the host answers `folder` under `id`.
+pub fn browse(id: &str, path: &str) -> Value {
+    json!({"type": "browse", "id": id, "path": path})
+}
+
+/// One entry of a `folder`: its name, whether it is a folder (links
+/// followed) and, for a folder, whether it holds a git repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderEntry {
+    pub name: String,
+    pub dir: bool,
+    pub repo: bool,
+}
+
+/// `folder`: what `browse` `id` found in `path`.
+pub fn folder(id: &str, path: &str, entries: &[FolderEntry]) -> Value {
+    let entries: Vec<Value> = entries
+        .iter()
+        .take(FOLDER_LIMIT)
+        .map(|e| json!({"name": e.name, "dir": e.dir, "repo": e.repo}))
+        .collect();
+    json!({"type": "folder", "id": id, "path": path, "entries": entries})
+}
+
+/// `cwd` as typed, with `~` as `home`, when it is a folder: its absolute
+/// path (without Windows' `\\?\` prefix, which tools started there may not
+/// take); why not, otherwise.
+pub fn resolve_folder(cwd: &str, home: Option<&Path>) -> Result<PathBuf, String> {
+    let cwd = cwd.trim();
+    let path = match (cwd.strip_prefix('~'), home) {
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            home.join(rest.trim_start_matches(['/', '\\']))
+        }
+        _ => PathBuf::from(cwd),
+    };
+    if !path.is_absolute() {
+        return Err(format!(
+            "{cwd} is not an absolute folder (start it with / or ~)"
+        ));
+    }
+    match dunce::canonicalize(&path) {
+        Ok(path) if path.is_dir() => Ok(path),
+        Ok(_) => Err(format!("{cwd} is not a folder")),
+        Err(error) => Err(format!("{cwd}: {error}")),
+    }
+}
+
+/// What `browse` answers for `path` (empty is `home`): the folder's
+/// absolute path with `/` between its parts, and its entries, at most
+/// [`FOLDER_LIMIT`], links followed, folders holding a `.git` marked as
+/// repositories.
+pub fn read_folder(path: &str, home: Option<&Path>) -> Result<(String, Vec<FolderEntry>), String> {
+    let path = if path.trim().is_empty() { "~" } else { path };
+    let dir = resolve_folder(path, home)?;
+    let entries = std::fs::read_dir(&dir)
+        .map_err(|error| format!("{}: {error}", dir.display()))?
+        .flatten()
+        .take(FOLDER_LIMIT)
+        .map(|item| {
+            let at = item.path();
+            let dir = at.is_dir();
+            FolderEntry {
+                name: item.file_name().to_string_lossy().into_owned(),
+                dir,
+                repo: dir && at.join(".git").exists(),
+            }
+        })
+        .collect();
+    let shown = dir.to_string_lossy();
+    let shown = if cfg!(windows) {
+        shown.replace('\\', "/")
+    } else {
+        shown.into_owned()
+    };
+    Ok((shown, entries))
+}
+
+/// A `folder` message's path and entries; entries without a name are
+/// skipped. `None` when it has no path.
+pub fn parse_folder(message: &Value) -> Option<(String, Vec<FolderEntry>)> {
+    let path = message["path"].as_str()?.to_string();
+    let entries = message["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(FOLDER_LIMIT)
+        .filter_map(|e| {
+            Some(FolderEntry {
+                name: e["name"].as_str().filter(|n| !n.is_empty())?.to_string(),
+                dir: e["dir"].as_bool().unwrap_or(false),
+                repo: e["repo"].as_bool().unwrap_or(false),
+            })
+        })
+        .collect();
+    Some((path, entries))
+}
+
 pub fn snapshot(session: &str, messages: Value, state: Value, questions: Vec<Value>) -> Value {
     json!({"type": "snapshot", "session": session, "messages": messages, "state": state,
         "questions": questions})
@@ -215,6 +490,12 @@ pub fn request(session: &str, id: &str, command: Value) -> Value {
     json!({"type": "request", "session": session, "id": id, "command": command})
 }
 
+/// `desktop`, from a device: the Desktop request `payload` under the
+/// device's `id`.
+pub fn desktop(session: &str, id: &str, payload: &str) -> Value {
+    json!({"type": "desktop", "session": session, "id": id, "payload": payload})
+}
+
 /// `answer`, from a device, to the question `id`.
 pub fn answer_to(session: &str, id: &str, answer: &UiAnswer) -> Value {
     let mut message = json!({"type": "answer", "session": session, "id": id});
@@ -241,6 +522,27 @@ pub fn error(message: &Value, reason: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browse_takes_an_optional_path_and_folder_round_trips() {
+        let Ok(DeviceMessage::Browse { id, path }) =
+            DeviceMessage::parse(&json!({"type": "browse", "id": "b"}))
+        else {
+            panic!("a browse without a path is the home");
+        };
+        assert_eq!((id.as_str(), path.as_str()), ("b", ""));
+        assert!(DeviceMessage::parse(&json!({"type": "browse", "id": "b", "path": 3})).is_err());
+        let entries = [FolderEntry {
+            name: "app".into(),
+            dir: true,
+            repo: true,
+        }];
+        let sent = folder("b", "/home/me", &entries);
+        assert_eq!(
+            parse_folder(&sent),
+            Some(("/home/me".to_string(), entries.to_vec()))
+        );
+    }
 
     #[test]
     fn valid_messages_parse_and_commands_lose_their_id() {
@@ -429,5 +731,73 @@ mod tests {
         assert!(DeviceMessage::parse(&multibyte).is_ok());
         let steer = req(json!({"type": "steer", "message": "/gentle:desktop"}));
         assert!(DeviceMessage::parse(&steer).is_err());
+    }
+
+    /// The widget record the backend writes for one Desktop document.
+    fn widget(document: Value) -> Value {
+        json!({"type": "extension_ui_request", "id": "w", "method": "setWidget",
+            "widgetKey": crate::desktop_rpc::WIDGET_KEY,
+            "widgetLines": [document.to_string()]})
+    }
+
+    fn line(record: &Value) -> Value {
+        serde_json::from_str(record["widgetLines"][0].as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_desktop_answer_reaches_only_the_attachment_that_asked_with_its_own_id() {
+        let payload = json!({"schema": "s", "requestId": "desktop-3", "method": "get_config",
+            "params": {"store": "profiles"}})
+        .to_string();
+        let message = desktop("7", "d-1", &payload);
+        let Ok(DeviceMessage::Desktop { payload, .. }) = DeviceMessage::parse(&message) else {
+            panic!("refused");
+        };
+        let command = desktop_command(&payload, 4).unwrap();
+        let sent = command["message"].as_str().unwrap();
+        let document: Value =
+            serde_json::from_str(sent.strip_prefix("/gentle:desktop ").unwrap()).unwrap();
+        assert_eq!(document["requestId"], "relay-4-desktop-3");
+        assert_eq!(document["params"]["store"], "profiles");
+
+        let answer = widget(json!({"requestId": "relay-4-desktop-3", "ok": true, "data": {}}));
+        let mine = desktop_record(answer.clone(), 4).unwrap();
+        assert_eq!(line(&mine)["requestId"], "desktop-3");
+        // Attachment 14's tag starts like 4's: still not its answer.
+        assert!(desktop_record(answer.clone(), 14).is_none());
+        assert!(desktop_record(answer, 40).is_none());
+        // The window's own answers and unparseable-request errors are no
+        // device's.
+        let window = widget(json!({"requestId": "desktop-3", "ok": true}));
+        assert!(desktop_record(window, 4).is_none());
+        let unparsed = widget(json!({"requestId": null, "ok": false}));
+        assert!(desktop_record(unparsed, 4).is_none());
+        // Events and other records reach every attachment unchanged.
+        let event = widget(json!({"seq": 9, "event": "config_changed"}));
+        assert_eq!(desktop_record(event.clone(), 4), Some(event));
+        let status = json!({"type": "extension_ui_request", "id": "s", "method": "setStatus"});
+        assert_eq!(desktop_record(status.clone(), 4), Some(status));
+    }
+
+    #[test]
+    fn a_desktop_payload_must_be_an_object_with_a_short_request_id() {
+        for payload in [
+            json!("not json"),
+            json!("[]"),
+            json!("{}"),
+            json!(r#"{"requestId": 3}"#),
+            json!(r#"{"requestId": ""}"#),
+            json!(format!(r#"{{"requestId": "{}"}}"#, "x".repeat(65))),
+            json!(format!(
+                r#"{{"requestId": "a", "pad": "{}"}}"#,
+                "x".repeat(MAX_REQUEST_BYTES)
+            )),
+            json!(3),
+        ] {
+            let message = json!({"type": "desktop", "session": "7", "id": "1", "payload": payload});
+            assert!(DeviceMessage::parse(&message).is_err(), "{payload}");
+        }
+        let longest = format!(r#"{{"requestId": "{}"}}"#, "x".repeat(64));
+        assert!(DeviceMessage::parse(&desktop("7", "1", &longest)).is_ok());
     }
 }

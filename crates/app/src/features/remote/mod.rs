@@ -36,12 +36,13 @@ mod tests;
 
 pub use gentle_core::remote_machines::Machine as SavedMachine;
 pub use machines::{
-    Machine, State as MachineState, add as add_machine, follow, remove as remove_machine,
-    rename as rename_machine,
+    AddVia, Machine, State as MachineState, add as add_machine, add_server, browse,
+    close as close_session, follow, open_session, opening as opening_session,
+    remove as remove_machine, rename as rename_machine,
 };
 
 /// One of a machine's sessions, as a tab follows it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionRef {
     /// The machine's key fingerprint.
     pub machine: String,
@@ -55,6 +56,25 @@ pub struct SessionRef {
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = remote, no_json)]
 pub struct OpenSession(pub SessionRef);
+
+/// Browse the folders of the machine whose key it is, to start a session in
+/// one (the folder explorer, on that machine).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = remote, no_json)]
+pub struct BrowseMachine(pub String);
+
+/// A paired device asked this window for an agent tab in this folder: the
+/// workspace rooted there shows (created when missing) with a new agent tab.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = remote, no_json)]
+pub struct StartAgent(pub std::path::PathBuf);
+
+/// A paired device asked this window to close the agent tab whose session
+/// is this id (its view's entity id): its pane closes as its close button
+/// would, asking here first while its agent works.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = remote, no_json)]
+pub struct CloseAgent(pub u64);
 
 /// Why a remote tab's Files, Git, Terminal and Browser show nothing: they
 /// read this computer, and its agent runs on `machine`.
@@ -228,6 +248,21 @@ impl Remote {
     /// Why the last machine could not be added.
     pub fn add_machine_error(&self) -> Option<&str> {
         self.machines.add_error.as_deref()
+    }
+
+    /// Which form the last add came from.
+    pub fn add_via(&self) -> AddVia {
+        self.machines.add_via
+    }
+
+    /// What the last add that worked did.
+    pub fn added_machine(&self) -> Option<&str> {
+        self.machines.added.as_deref()
+    }
+
+    /// How many adds have worked; it changes with each.
+    pub fn adds(&self) -> u64 {
+        self.machines.adds
     }
 
     /// How many admitted connections are open.

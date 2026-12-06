@@ -248,8 +248,9 @@ fn a_pasted_path_goes_there_on_enter(cx: &mut TestAppContext) {
     cx.run_until_parked();
     view.read_with(cx, |this, _| {
         assert_eq!(this.typed.as_deref(), Some(root.0.join("repo").as_path()));
-        assert!(this.shown.is_empty());
-        assert_eq!(this.target(), None);
+        // It completes from its folder: the folder it names comes first.
+        assert_eq!(this.selected_entry().map(|e| e.name.as_str()), Some("repo"));
+        assert_eq!(this.target(), Some(root.0.join("repo")));
     });
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
