@@ -334,7 +334,7 @@ fn handle(number: u64, message: &Value, cx: &mut App) -> bool {
     if relay_mut(cx).and_then(|relay| relay.peer(number)).is_none() {
         return false;
     }
-    let reply = match DeviceMessage::parse(message) {
+    let reply = match DeviceMessage::parse(message, wire::Host::Window) {
         Ok(parsed) => act(number, parsed, cx),
         Err(reason) => Err(reason),
     };
@@ -404,7 +404,12 @@ fn act(number: u64, message: DeviceMessage, cx: &mut App) -> Result<Option<Value
         // A device opens an agent tab in this window, in a folder it may
         // pick by browsing, or closes one: it can already drive any tab
         // here, so this gives it nothing more.
-        DeviceMessage::Open { id, cwd } => {
+        DeviceMessage::Open {
+            id,
+            cwd,
+            launch: None,
+            resume: None,
+        } => {
             let folder = wire::resolve_folder(&cwd, dirs::home_dir().as_deref())?;
             let window = cx
                 .active_window()
@@ -421,6 +426,8 @@ fn act(number: u64, message: DeviceMessage, cx: &mut App) -> Result<Option<Value
                 .map_err(|_| "this machine has no window open".to_string())?;
             Ok(None)
         }
+        DeviceMessage::Open { .. } => Err("this window starts its agents as it chooses".into()),
+        DeviceMessage::Restart { .. } => Err("this window restarts its own agents".into()),
         DeviceMessage::Browse { id, path } => {
             let connection = relay
                 .peer(number)
@@ -499,10 +506,13 @@ fn attach(number: u64, session: String, cx: &mut App) -> Result<(), String> {
         .find(|s| s.id == session)
         .and_then(|s| s.view.upgrade())
         .ok_or(NO_SESSION)?;
-    let process = view
-        .read(cx)
-        .process()
-        .ok_or("that session's agent is not running")?;
+    let view = view.read(cx);
+    let process = view.process().ok_or(if view.served().is_some() {
+        "that session's agent runs in this machine's gentle-shell-server: add the machine \
+         by its SSH or tailnet address to reach it"
+    } else {
+        "that session's agent is not running"
+    })?;
     let (sink, records) = async_channel::bounded(DEVICE_BACKLOG);
     process.tap(sink);
     let asked = (|| {

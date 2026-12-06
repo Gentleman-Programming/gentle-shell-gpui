@@ -1,6 +1,35 @@
 # Remote work
 
-How Gentle Shell Desktop runs agents on another machine: a headless `gentle-shell-server` (a build box, a cloud VM, a Linux PC with no one at it) or another computer's open app. This page is the overview, with diagrams. The exact messages, files and edge cases are in [`integrations.md`](integrations.md#remote-access-featuresremote); how to try it without touching your real app is in [`development.md`](development.md#isolated-testing).
+How Gentle Shell Desktop runs agents in a `gentle-shell-server` that outlives the app: on this computer for its local tabs, and on another machine (a build box, a cloud VM, a Linux PC with no one at it), or in another computer's open app. This page is the overview, with diagrams. The exact messages, files and edge cases are in [`integrations.md`](integrations.md#remote-access-featuresremote); how to try it without touching your real app is in [`development.md`](development.md#isolated-testing).
+
+## This computer's agents
+
+Like Rex, one server per account owns the agents, and the app is only a client: a local agent tab asks this computer's server to start its agent (`open`) and follows it (`attach`). The server finds `gentle-shell` itself and adds only what the tab gives it: variables from a fixed list (`relay::LAUNCH_ENV`: the Agent UI mode, where design pages open, the canvas, the app's instance record; never others such as `NODE_OPTIONS`), and the app's instructions, Pi extensions and toolchain folders, which only a client on this machine may send. Quitting or closing the window doesn't stop it; the next app start reattaches each saved tab to the same session. **This machine** is first under Machines.
+
+```mermaid
+sequenceDiagram
+  participant Tab as Local tab
+  participant App as App (machines.rs)
+  participant Bridge as gentle-shell-server stdio<br/>(beside the app)
+  participant Server as gentle-shell-server run
+  participant Agent as gentle-shell --mode rpc
+  App->>Bridge: spawn, hello (older server? stop_server, start ours)
+  Bridge->>Server: local socket (starts it when none runs)
+  Tab->>App: start: variables, the app's options, resume file
+  App->>Server: open {cwd, launch, resume}
+  Server->>Agent: spawn
+  Server-->>App: opened {session}
+  Tab->>Server: attach → snapshot, events
+  Note over Tab,Server: Restart, /reload, a folder change: restart {session, launch, resume}
+  Note over App,Agent: App quits: detach; the agent keeps running
+```
+
+- **Files, Git, Terminal and Browser** stay: the folder is on this computer. Only other machines' tabs are conversation-only.
+- **Agent UI** events go through the server tagged per attachment (`reply`), like the Desktop channel: only the client that sent one gets its outcome.
+- **Closing a tab** detaches; the agent goes on and is listed under This machine, where opening it gives a local tab again and × stops it. Quitting says how many agents keep working there, and where to stop them.
+- **Without the server** (none beside the app nor on the PATH, or it doesn't answer within 15 s), a tab runs its agent inside the app as before.
+- **Versions:** an app newer than the running server stops it (its sessions come back, restored) and starts its own. The installers and the updater put the server beside the app.
+- **WSL and containers** (the `wsl` and command backends) still run their agents from the app for now. Where they are headed: a WSL distro or a container is just another machine, reached by the same transport as SSH with another prefix (`wsl.exe -d <distro> -- gentle-shell-server stdio`, `docker exec -i <container> gentle-shell-server stdio`), listed under Machines with its own server inside, which outlives the app like any other host. Nothing here should assume a machine is reached only by SSH or Tailscale.
 
 ## The pieces
 
