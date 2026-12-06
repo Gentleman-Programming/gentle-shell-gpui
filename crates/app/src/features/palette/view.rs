@@ -231,13 +231,15 @@ impl PaletteView {
         let loading = match self.category {
             Category::Files => self.files.is_none(),
             Category::Branches => self.branches.is_none(),
+            // A typed path's rows wait for its folder to be read.
+            Category::Workspaces => self.folder_query(cx).is_some(),
             _ => false,
         };
         let text = if loading {
-            if self.category == Category::Files {
-                language::text(cx, "palette.empty.indexing_files")
-            } else {
-                language::text(cx, "palette.empty.reading_branches")
+            match self.category {
+                Category::Files => language::text(cx, "palette.empty.indexing_files"),
+                Category::Workspaces => language::text(cx, "palette.empty.reading_folder"),
+                _ => language::text(cx, "palette.empty.reading_branches"),
             }
         } else if self.category == Category::Branches && self.needle.text.is_empty() {
             language::text(cx, "palette.empty.no_branches")
@@ -295,6 +297,7 @@ fn activity_badge(activity: Activity, cx: &App) -> Option<Div> {
 impl Render for PaletteView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let empty = self.rows.is_empty();
+        let typing_path = self.folder_query(cx).is_some();
         let mut list = v_flex()
             .id("palette-list")
             .flex_1()
@@ -380,28 +383,51 @@ impl Render for PaletteView {
                     .border_t_1()
                     .border_color(ui::border())
                     .child(
-                        ui::hint_row([
-                            ui::hint(
-                                ["↑", "↓"].map(ui::kbd),
-                                language::text(cx, "palette.footer.navigate"),
-                            ),
-                            ui::hint(
-                                [ui::key_button("palette-run", "↵")
-                                    .debug_selector(|| "palette-run".into())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.press_enter(window, cx)
-                                    }))],
-                                language::text(cx, "palette.footer.run"),
-                            ),
-                            ui::hint(
-                                ["←", "→"].map(ui::kbd),
-                                language::text(cx, "palette.footer.category"),
-                            ),
-                            ui::hint(
+                        ui::hint_row(
+                            [
+                                ui::hint(
+                                    ["↑", "↓"].map(ui::kbd),
+                                    language::text(cx, "palette.footer.navigate"),
+                                ),
+                                ui::hint(
+                                    [ui::key_button("palette-run", "↵")
+                                        .debug_selector(|| "palette-run".into())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.press_enter(window, cx)
+                                        }))],
+                                    language::text(cx, "palette.footer.run"),
+                                ),
+                            ]
+                            .into_iter()
+                            .chain(if typing_path {
+                                // Tab completes the path instead of switching
+                                // category; ←/→ move the caret in it.
+                                vec![
+                                    ui::hint(
+                                        [ui::kbd("⇥")],
+                                        language::text(cx, "palette.footer.complete"),
+                                    )
+                                    .debug_selector(|| "palette-hint-complete".into()),
+                                    ui::hint(
+                                        ["⇧", "⇥"].map(ui::kbd),
+                                        language::text(cx, "palette.footer.parent"),
+                                    )
+                                    .debug_selector(|| "palette-hint-parent".into()),
+                                ]
+                            } else {
+                                vec![
+                                    ui::hint(
+                                        ["←", "→"].map(ui::kbd),
+                                        language::text(cx, "palette.footer.category"),
+                                    )
+                                    .debug_selector(|| "palette-hint-category".into()),
+                                ]
+                            })
+                            .chain([ui::hint(
                                 self.switch_keys.iter().map(|k| ui::kbd(k.clone())),
                                 language::text(cx, "palette.footer.switch_workspaces"),
-                            ),
-                        ])
+                            )]),
+                        )
                         .debug_selector(|| "palette-hints".into()),
                     )
                     .child(ui::hint(
