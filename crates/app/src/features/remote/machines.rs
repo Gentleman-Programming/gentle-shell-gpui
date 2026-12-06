@@ -329,10 +329,13 @@ fn set_state(fingerprint: &str, state: State, cx: &mut App) {
 /// `connection` to the machine is up: it is asked for its sessions, and
 /// the tabs following them attach again.
 fn attached(fingerprint: &str, connection: Arc<Connection>, cx: &mut App) {
-    let Some(machine) = machine(fingerprint, cx) else {
+    let _ = connection.send(&json!({"type": "list"}));
+    if fingerprint == remote_machines::THIS_MACHINE {
+        super::this_machine_connected(&connection, cx);
+    }
+    let Some(machine) = self::machine(fingerprint, cx) else {
         return;
     };
-    let _ = connection.send(&json!({"type": "list"}));
     for follower in machine.followers() {
         follower.attach(connection.clone());
     }
@@ -345,6 +348,10 @@ fn attached(fingerprint: &str, connection: Arc<Connection>, cx: &mut App) {
 /// Give `message` from the machine to whom it is for: its session list to
 /// the machine, a session's messages to the tabs following that session.
 fn route(fingerprint: &str, message: &Value, cx: &mut App) {
+    // What this machine's server says of its host.
+    if fingerprint == remote_machines::THIS_MACHINE && super::heard_from_this_machine(message, cx) {
+        return;
+    }
     let Some(machine) = machine(fingerprint, cx) else {
         return;
     };
@@ -546,6 +553,9 @@ pub fn opening(fingerprint: &str, cx: &App) -> bool {
 
 /// The connection to the machine is gone: its tabs show they reconnect.
 fn lost(fingerprint: &str, cx: &mut App) {
+    if fingerprint == remote_machines::THIS_MACHINE {
+        super::this_machine_lost(cx);
+    }
     let Some(machine) = machine(fingerprint, cx) else {
         return;
     };
@@ -566,6 +576,23 @@ fn lost(fingerprint: &str, cx: &mut App) {
         follower.lost();
     }
     cx.refresh_windows();
+}
+
+/// Send `message` to this machine's server; why not when it isn't
+/// connected.
+pub(super) fn tell_this_machine(message: &Value, cx: &App) -> Result<(), String> {
+    cx.try_global::<Remote>()
+        .and_then(|remote| {
+            remote
+                .machines
+                .list
+                .iter()
+                .find(|machine| machine.saved.is_this_machine())
+        })
+        .and_then(|machine| machine.connection.clone())
+        .ok_or("this machine's gentle-shell-server isn't connected")?
+        .send(message)
+        .map_err(|err| format!("{err:#}"))
 }
 
 /// How this machine's server stands; `None` when the app doesn't reach it

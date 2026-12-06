@@ -1,19 +1,17 @@
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
 
 use gentle_core::remote_host::RemoteHost;
 use gpui_kit::TestAppContext;
-use pi_rpc::remote::{Identity, PairingLink};
+use pi_rpc::remote::Device;
+use pi_rpc::remote::relay::{self as wire, HostSetting, Hosting};
+use serde_json::json;
 
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
-use super::{KEY, Remote, get, listening, load, new_pairing, revoke, set};
+use super::{KEY, get, heard_from_this_machine, listening, load, set};
 use crate::shared::themes;
 
 mod machines;
-#[cfg(unix)]
-mod relay;
-#[cfg(unix)]
 mod remote_tabs;
 
 /// A fresh folder for one test's settings and host files, removed after.
@@ -51,10 +49,6 @@ fn free_port() -> u16 {
     super::test_port()
 }
 
-fn port_is_free(port: u16) -> bool {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
-}
-
 fn on(port: u16) -> RemoteHost {
     RemoteHost {
         enabled: true,
@@ -68,30 +62,23 @@ fn local(port: u16) -> SocketAddr {
     (Ipv4Addr::LOCALHOST, port).into()
 }
 
-/// Run the app until `done` holds, while the host's threads work.
-fn wait_until(cx: &mut TestAppContext, done: impl Fn(&Remote) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        cx.run_until_parked();
-        if cx.update(|cx| done(get(cx).unwrap())) {
-            return;
-        }
-        assert!(Instant::now() < deadline, "timed out");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+/// This machine's server says `message`; whether the app took it as about
+/// its host.
+fn hear(message: serde_json::Value, cx: &mut TestAppContext) -> bool {
+    cx.update(|cx| heard_from_this_machine(&message, cx))
 }
 
-/// The relay refuses the generative UI's event prompts by the command the
-/// window's generative UI sends: `pi-rpc` can't depend on `gentle-core`,
-/// so it spells the command itself.
-#[test]
-fn the_relay_refuses_the_generative_ui_event_command() {
-    let command = format!("/{}", gentle_core::genui::EVENT_COMMAND);
-    assert!(
-        pi_rpc::remote::relay::WINDOW_PROMPTS.contains(&command.as_str()),
-        "{command} is not among {:?}",
-        pi_rpc::remote::relay::WINDOW_PROMPTS
-    );
+/// The server says it listens as `setting` asks, or why not.
+fn hosting(setting: &RemoteHost, error: Option<&str>) -> serde_json::Value {
+    wire::hosting(&Hosting {
+        setting: HostSetting {
+            enabled: setting.enabled,
+            address: setting.listen,
+            port: setting.port,
+        },
+        listening: (setting.enabled && error.is_none()).then(|| setting.socket_addr()),
+        error: error.map(str::to_string),
+    })
 }
 
 /// The relay tags the generative UI's events and routes their outcome by
@@ -123,241 +110,111 @@ fn the_server_allows_the_variables_a_tab_sets() {
 }
 
 #[gpui_kit::test]
-fn switching_on_listens_and_switching_off_frees_the_port(cx: &mut TestAppContext) {
-    let scratch = Scratch::new("toggle");
+fn the_host_shows_what_this_machines_server_says(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("hosting");
     scratch.start(cx);
-    cx.update(|cx| assert_eq!(listening(cx), None));
-
     let port = free_port();
-    cx.update(|cx| set(on(port), cx));
-    cx.update(|cx| assert_eq!(listening(cx), Some(local(port))));
-    cx.update(|cx| assert_eq!(get(cx).unwrap().save_error(), None));
-    assert!(!port_is_free(port));
-    // The host's files live in `<app data dir>/remote`.
-    assert!(scratch.0.join("remote").is_dir());
-    cx.run_until_parked();
-    assert_eq!(
-        themes::read_key(&scratch.settings(), KEY),
-        Some(on(port).to_json())
-    );
-
-    // Another port: the host moves there and frees the first.
-    let other = free_port();
-    cx.update(|cx| {
-        set(
-            RemoteHost {
-                port: other,
-                ..on(port)
-            },
-            cx,
-        )
-    });
-    cx.update(|cx| assert_eq!(listening(cx), Some(local(other))));
-    assert!(port_is_free(port));
-
-    cx.update(|cx| {
-        set(
-            RemoteHost {
-                enabled: false,
-                port: other,
-                ..on(port)
-            },
-            cx,
-        )
-    });
-    cx.update(|cx| assert_eq!(listening(cx), None));
-    assert!(port_is_free(other));
-    cx.run_until_parked();
-    assert_eq!(
-        themes::read_key(&scratch.settings(), KEY).unwrap()["enabled"],
-        false
-    );
-}
-
-#[gpui_kit::test]
-fn a_host_saved_on_listens_at_startup(cx: &mut TestAppContext) {
-    let scratch = Scratch::new("startup");
-    let port = free_port();
-    themes::write_key(&scratch.settings(), KEY, on(port).to_json()).unwrap();
-    scratch.start(cx);
-    cx.update(|cx| assert_eq!(listening(cx), Some(local(port))));
-    assert!(!port_is_free(port));
-}
-
-#[gpui_kit::test]
-fn a_failed_listen_keeps_its_error_and_nothing_listens(cx: &mut TestAppContext) {
-    let scratch = Scratch::new("taken");
-    scratch.start(cx);
-    let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let port = taken.local_addr().unwrap().port();
-
+    // On, before the server answers: it says the server isn't there.
     cx.update(|cx| set(on(port), cx));
     cx.update(|cx| {
         let remote = get(cx).unwrap();
-        // Never another port or address instead.
         assert_eq!(remote.listening(), None);
-        let error = remote.error().expect("the error is kept");
         assert!(
-            error.starts_with(&format!("could not listen on 127.0.0.1:{port}")),
-            "{error}"
+            remote
+                .error()
+                .is_some_and(|e| e.contains("gentle-shell-server"))
         );
-        // The choice stays as the person made it.
-        assert!(remote.setting().enabled);
     });
-}
 
-#[gpui_kit::test]
-fn a_paired_device_is_listed_until_it_is_revoked(cx: &mut TestAppContext) {
-    // The host's threads wake the app's tasks.
-    cx.executor().allow_parking();
-    let scratch = Scratch::new("pair");
-    scratch.start(cx);
-    let port = free_port();
-    cx.update(|cx| set(on(port), cx));
-    cx.update(new_pairing);
-    let link = cx.update(|cx| match get(cx).unwrap().pairing() {
-        Some(Ok(pairing)) => pairing.link.clone(),
-        other => panic!("no pairing code: {:?}", other.map(|p| p.as_ref().err())),
-    });
-    let link = PairingLink::parse(&link).unwrap();
-    assert_eq!((link.host.as_str(), link.port), ("127.0.0.1", port));
-
-    let phone = Identity::load_or_create(&scratch.0.join("phone")).unwrap();
-    let connection = pi_rpc::remote::pair(&link, "Phone", &phone).unwrap();
-    wait_until(cx, |remote| remote.connections() == 1);
+    assert!(hear(hosting(&on(port), None), cx));
     cx.update(|cx| {
-        let devices = get(cx).unwrap().devices();
-        assert_eq!(devices.len(), 1);
-        assert_eq!(devices[0].name, "Phone");
-        assert_eq!(devices[0].key, phone.public_key());
+        assert_eq!(listening(cx), Some(local(port)));
+        assert_eq!(get(cx).unwrap().error(), None);
+    });
+    assert!(hear(hosting(&on(port), Some("address in use")), cx));
+    cx.update(|cx| {
+        assert_eq!(listening(cx), None);
+        assert_eq!(get(cx).unwrap().error(), Some("address in use"));
     });
 
-    // A connection is let go when its peer leaves.
-    drop(connection);
-    wait_until(cx, |remote| remote.connections() == 0);
-
-    cx.update(|cx| revoke(&phone.public_key(), cx));
+    // Its device list replaces the one shown, and an error of its host
+    // (no session, no id) shows above it until the next list.
+    let device = Device {
+        name: "Phone".into(),
+        key: "ed25519:abc".into(),
+        added: 1,
+    };
+    assert!(hear(wire::devices(std::slice::from_ref(&device)), cx));
+    assert!(hear(
+        json!({"type": "error", "message": "could not revoke"}),
+        cx
+    ));
+    cx.update(|cx| {
+        let remote = get(cx).unwrap();
+        assert_eq!(remote.devices(), std::slice::from_ref(&device));
+        assert_eq!(remote.devices_error(), Some("could not revoke"));
+    });
+    assert!(hear(wire::devices(&[]), cx));
     cx.update(|cx| {
         let remote = get(cx).unwrap();
         assert!(remote.devices().is_empty());
         assert_eq!(remote.devices_error(), None);
     });
+
+    // A session's messages are not about the host.
+    assert!(!hear(
+        json!({"type": "error", "session": "s1", "message": "gone"}),
+        cx
+    ));
+    assert!(!hear(json!({"type": "sessions", "sessions": []}), cx));
 }
 
-fn shown_link(cx: &mut TestAppContext) -> String {
+#[gpui_kit::test]
+fn only_the_code_asked_for_last_shows(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("codes");
+    scratch.start(cx);
+    let port = free_port();
+    cx.update(|cx| set(on(port), cx));
+    hear(hosting(&on(port), None), cx);
+    let link = "gentle-shell://pair?v=1&host=127.0.0.1&port=1&code=c&fp=f";
+    // Nothing asked for: an answer is not this app's.
+    assert!(!hear(wire::pairing("pair-1", link), cx));
+    cx.update(|cx| assert!(get(cx).unwrap().pairing().is_none()));
+
+    // Asked for (unanswered without a server), then answered.
+    cx.update(|cx| {
+        let remote = cx.global_mut::<super::Remote>();
+        remote.pairing_id = Some("pair-7".into());
+    });
+    assert!(!hear(wire::pairing("pair-6", link), cx));
+    assert!(hear(wire::pairing("pair-7", link), cx));
     cx.update(|cx| match get(cx).unwrap().pairing() {
-        Some(Ok(pairing)) => pairing.link.clone(),
-        _ => panic!("no pairing code on screen"),
-    })
-}
+        Some(Ok(pairing)) => assert_eq!(pairing.link, link),
+        other => panic!("no code: {:?}", other.map(|p| p.as_ref().err())),
+    });
 
-#[gpui_kit::test]
-fn a_code_dies_when_the_host_is_switched_off(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
-    let scratch = Scratch::new("stale-code");
-    scratch.start(cx);
-    let port = free_port();
-    cx.update(|cx| set(on(port), cx));
-    cx.update(new_pairing);
-    let link = shown_link(cx);
-
-    // Off and on again: the code left the screen, so it must not pair.
+    // A new setting takes it off the screen; the server retires it.
     cx.update(|cx| {
         set(
             RemoteHost {
-                enabled: false,
+                reach: "studio".into(),
                 ..on(port)
             },
             cx,
         )
     });
-    cx.update(|cx| set(on(port), cx));
-    cx.update(|cx| assert_eq!(listening(cx), Some(local(port))));
-    let late = Identity::load_or_create(&scratch.0.join("late")).unwrap();
-    assert_host_refuses_code(&link, &late);
-    cx.update(|cx| assert!(get(cx).unwrap().devices().is_empty()));
-}
+    cx.update(|cx| assert!(get(cx).unwrap().pairing().is_none()));
 
-/// Pairing with `link` is refused by the host for its code, not lost to a
-/// connection failure.
-fn assert_host_refuses_code(link: &str, device: &Identity) {
-    let refused = pi_rpc::remote::pair(&PairingLink::parse(link).unwrap(), "Late", device)
-        .err()
-        .expect("the old code paired");
-    let refused = format!("{refused:#}");
-    assert!(
-        refused.contains("refused") && refused.contains("pairing code"),
-        "{refused}"
-    );
-}
-
-#[gpui_kit::test]
-fn a_code_dies_when_only_the_reach_address_changes(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
-    let scratch = Scratch::new("reach-code");
-    scratch.start(cx);
-    let port = free_port();
-    cx.update(|cx| set(on(port), cx));
-    cx.update(new_pairing);
-    let link = shown_link(cx);
-
-    cx.update(|cx| {
-        set(
-            RemoteHost {
-                reach: "localhost".into(),
-                ..on(port)
-            },
-            cx,
-        )
+    // Refused, it says why.
+    cx.update(|cx| cx.global_mut::<super::Remote>().pairing_id = Some("pair-8".into()));
+    assert!(hear(
+        json!({"type": "error", "id": "pair-8", "message": "the pairing host isn't listening"}),
+        cx
+    ));
+    cx.update(|cx| match get(cx).unwrap().pairing() {
+        Some(Err(why)) => assert_eq!(why, "the pairing host isn't listening"),
+        _ => panic!("no reason shown"),
     });
-    cx.update(|cx| {
-        let remote = get(cx).unwrap();
-        assert!(remote.pairing().is_none());
-        assert_eq!(remote.listening(), Some(local(port)));
-    });
-    let late = Identity::load_or_create(&scratch.0.join("late")).unwrap();
-    assert_host_refuses_code(&link, &late);
-    cx.update(|cx| {
-        let remote = get(cx).unwrap();
-        assert_eq!(remote.listening(), Some(local(port)));
-        assert!(remote.devices().is_empty());
-    });
-}
-
-#[gpui_kit::test]
-fn switching_off_closes_a_connected_peer(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
-    let scratch = Scratch::new("off-peer");
-    scratch.start(cx);
-    let port = free_port();
-    cx.update(|cx| set(on(port), cx));
-    cx.update(new_pairing);
-    let link = PairingLink::parse(&shown_link(cx)).unwrap();
-    let phone = Identity::load_or_create(&scratch.0.join("phone")).unwrap();
-    let connection = pi_rpc::remote::pair(&link, "Phone", &phone).unwrap();
-    wait_until(cx, |remote| remote.connections() == 1);
-
-    cx.update(|cx| {
-        set(
-            RemoteHost {
-                enabled: false,
-                ..on(port)
-            },
-            cx,
-        )
-    });
-    cx.update(|cx| assert_eq!(get(cx).unwrap().connections(), 0));
-    // The peer sees its connection close.
-    let incoming = connection.incoming();
-    let (closed, wait) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        while incoming.recv_blocking().is_ok() {}
-        let _ = closed.send(());
-    });
-    assert!(
-        wait.recv_timeout(Duration::from_secs(10)).is_ok(),
-        "the peer's connection stayed open"
-    );
 }
 
 #[gpui_kit::test]
@@ -373,77 +230,8 @@ fn a_failed_save_is_kept_and_the_choice_still_applies(cx: &mut TestAppContext) {
     cx.update(|cx| {
         let remote = get(cx).unwrap();
         assert!(remote.save_error().is_some_and(|e| !e.is_empty()));
-        assert_eq!(remote.listening(), Some(local(port)));
+        assert_eq!(remote.setting(), &on(port));
     });
-
-    cx.update(|cx| {
-        set(
-            RemoteHost {
-                enabled: false,
-                ..on(port)
-            },
-            cx,
-        )
-    });
-    cx.update(|cx| {
-        let remote = get(cx).unwrap();
-        assert!(remote.save_error().is_some_and(|e| !e.is_empty()));
-        assert_eq!(remote.listening(), None);
-        assert!(!remote.setting().enabled);
-    });
-}
-
-#[gpui_kit::test]
-fn switching_on_again_after_a_failed_listen_retries(cx: &mut TestAppContext) {
-    let scratch = Scratch::new("retry");
-    scratch.start(cx);
-    let port = free_port();
-    let busy = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
-    cx.update(|cx| set(on(port), cx));
-    cx.update(|cx| assert_eq!(listening(cx), None));
-
-    // The port is free now: choosing On again listens.
-    drop(busy);
-    cx.update(|cx| set(on(port), cx));
-    cx.update(|cx| assert_eq!(listening(cx), Some(local(port))));
-}
-
-#[gpui_kit::test]
-fn a_code_dies_across_an_app_restart(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
-    let scratch = Scratch::new("restart-code");
-    scratch.start(cx);
-    let port = free_port();
-    cx.update(|cx| set(on(port), cx));
-    cx.update(new_pairing);
-    let link = shown_link(cx);
-    scratch.start(cx);
-    cx.update(|cx| assert_eq!(listening(cx), Some(local(port))));
-    let late = Identity::load_or_create(&scratch.0.join("late")).unwrap();
-    assert_host_refuses_code(&link, &late);
-}
-
-#[gpui_kit::test]
-fn a_code_dies_when_only_the_listen_address_changes(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
-    let scratch = Scratch::new("listen-code");
-    scratch.start(cx);
-    let port = free_port();
-    cx.update(|cx| set(on(port), cx));
-    cx.update(new_pairing);
-    let link = shown_link(cx);
-    cx.update(|cx| {
-        set(
-            RemoteHost {
-                listen: Ipv4Addr::UNSPECIFIED.into(),
-                ..on(port)
-            },
-            cx,
-        )
-    });
-    cx.update(|cx| assert_eq!(listening(cx).map(|a| a.port()), Some(port)));
-    let late = Identity::load_or_create(&scratch.0.join("late")).unwrap();
-    assert_host_refuses_code(&link, &late);
 }
 
 #[gpui_kit::test]

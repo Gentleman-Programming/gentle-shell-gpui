@@ -1,5 +1,5 @@
-//! Remote hosts: a machine running the app accepts other machines' devices
-//! over the network, and a device reaches a host it paired with.
+//! Remote hosts: a machine's `gentle-shell-server` accepts other machines'
+//! devices over the network, and a device reaches a host it paired with.
 //!
 //! Trust follows SSH: each host has its own Ed25519 key ([`Identity`]) and its
 //! own list of paired devices ([`Device`]); each device pins the host's key

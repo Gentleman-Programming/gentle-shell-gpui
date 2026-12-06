@@ -622,36 +622,13 @@ impl SessionView {
     }
 
     /// Answer the front dialog and show the next one.
-    pub(super) fn answer_dialog(
+    pub(crate) fn answer_dialog(
         &mut self,
         answer: UiAnswer,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.answer_dialog_at(0, answer, window, cx);
-    }
-
-    /// Answer the dialog `id` for a paired device, as the window would: the
-    /// first answer wins, so one already answered (or expired) is refused,
-    /// and so is an answer that doesn't fit the question.
-    pub(crate) fn answer_remote(
-        &mut self,
-        id: &str,
-        answer: UiAnswer,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<(), &'static str> {
-        let index = self
-            .extension
-            .dialogs
-            .iter()
-            .position(|dialog| dialog.id == id)
-            .ok_or("that question was already answered, or it expired")?;
-        if !self.extension.dialogs[index].method.accepts(&answer) {
-            return Err("that answer does not fit the question");
-        }
-        self.answer_dialog_at(index, answer, window, cx);
-        Ok(())
     }
 
     fn answer_dialog_at(

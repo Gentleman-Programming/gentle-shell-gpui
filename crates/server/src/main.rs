@@ -22,6 +22,7 @@
 mod bridge;
 mod host;
 mod local;
+mod pairing;
 mod paths;
 mod saved;
 mod service;

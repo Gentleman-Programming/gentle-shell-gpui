@@ -1,36 +1,31 @@
 //! Remote access: this machine as a host other machines reach. On or off,
 //! where it listens and the address others dial live in Configuration →
 //! Remote access and in the app's `settings.json` (`remoteHost`, modeled by
-//! `gentle_core::remote_host`). While it is on the app listens with
-//! `pi_rpc::remote::Host`, whose identity and paired devices live in
-//! `<app data dir>/remote`. The title bar shows a Host chip while it listens.
-//!
-//! Connections that authenticate are served by the session relay
-//! (`relay.rs`) until they close: a paired device lists the agent tabs,
-//! follows one and drives it. Switching the host off, or moving it to
-//! another address or port, detaches the devices and closes their
-//! connections with the listener.
+//! `gentle_core::remote_host`). This machine's `gentle-shell-server` hosts:
+//! the app gives it the setting whenever it connects and when it changes,
+//! asks it for pairing codes and its paired devices, and shows what it
+//! answers. The server keeps listening after the app quits, so a paired
+//! device reaches the agents running here. The title bar shows a Host chip
+//! while it listens.
 //!
 //! The other way round, this computer reaches machines it paired with
 //! (`machines.rs`): each is added from its pairing link, saved next to this
 //! computer's identity and kept connected while the app is open. Their
-//! sessions open as conversation-only tabs ([`OpenSession`]), which are
-//! never saved nor listed to this machine's own devices.
+//! sessions open as conversation-only tabs ([`OpenSession`]).
 
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::time::SystemTime;
 
 use gentle_core::remote_host::RemoteHost;
 use gpui_kit::*;
-use pi_rpc::remote::{Device, Host, Listener};
+use pi_rpc::remote::Device;
+use pi_rpc::remote::relay::{self as wire, HostSetting, Hosting};
+use serde_json::Value;
 
 use crate::shared::{data_dir, qr::Qr, themes};
 
 mod machines;
-mod relay;
 #[cfg(test)]
 mod tests;
 
@@ -62,19 +57,6 @@ pub struct OpenSession(pub SessionRef);
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = remote, no_json)]
 pub struct BrowseMachine(pub String);
-
-/// A paired device asked this window for an agent tab in this folder: the
-/// workspace rooted there shows (created when missing) with a new agent tab.
-#[derive(Clone, Debug, PartialEq, Action)]
-#[action(namespace = remote, no_json)]
-pub struct StartAgent(pub std::path::PathBuf);
-
-/// A paired device asked this window to close the agent tab whose session
-/// is this id (its view's entity id): its pane closes as its close button
-/// would, asking here first while its agent works.
-#[derive(Clone, Debug, PartialEq, Action)]
-#[action(namespace = remote, no_json)]
-pub struct CloseAgent(pub u64);
 
 /// The color a session status of `tone` is drawn in.
 pub fn status_color(tone: gentle_core::remote_machines::Tone) -> gpui_kit::Hsla {
@@ -130,30 +112,26 @@ pub struct Pairing {
 
 pub struct Remote {
     setting: RemoteHost,
-    /// `<app data dir>/remote`; `None` when the system has no data dir.
-    dir: Option<PathBuf>,
     /// The app's `settings.json`, where the setting is saved.
     store: Option<PathBuf>,
-    /// Opened when the host is first switched on, or at startup when it was
-    /// paired before.
-    host: Option<Arc<Host>>,
-    listener: Option<Listener>,
-    /// Why the host is not listening although it is on.
-    error: Option<String>,
     /// Why the last change could not be saved: it applies until the app
     /// closes, and the saved value is read at the next start.
     save_error: Option<String>,
-    /// The code minted last, or why it could not be.
+    /// How this machine's server says its host stands; `None` while the
+    /// server isn't connected.
+    hosting: Option<Hosting>,
+    /// The code asked for last, or why it could not be minted; `None` while
+    /// the server mints it too.
     pairing: Option<Result<Pairing, String>>,
+    /// The `pair` id of the code asked for last.
+    pairing_id: Option<String>,
+    pairings: u64,
     devices: Vec<Device>,
-    /// Why the device list could not be read or a device revoked.
+    /// Why the server could not do what was asked of its host (read the
+    /// devices, revoke one, apply the setting).
     devices_error: Option<String>,
-    /// The agent tabs and the devices connected.
-    relay: relay::Relay,
     /// The machines this computer reaches.
     machines: machines::Machines,
-    _sessions: Subscription,
-    _accept: Task<()>,
 }
 
 impl Global for Remote {}
@@ -193,7 +171,7 @@ pub(crate) fn this_machine_server() -> anyhow::Result<(PathBuf, Vec<(String, std
     Ok((program, env))
 }
 
-/// Read the saved setting and listen when it is on.
+/// Read the saved setting and reach this machine's server, which hosts.
 pub fn init(cx: &mut App) {
     load(
         themes::store_path(),
@@ -203,42 +181,27 @@ pub fn init(cx: &mut App) {
     );
 }
 
-/// [`init`] with the settings file and the host's directory given; this
-/// machine's server is reached when `this_machine`.
+/// [`init`] with the settings file and this computer's identity folder
+/// given; this machine's server is reached when `this_machine`.
 pub(crate) fn load(store: Option<PathBuf>, dir: Option<PathBuf>, this_machine: bool, cx: &mut App) {
     let host_name = sysinfo::System::host_name().unwrap_or_default();
     let saved = store
         .as_deref()
         .and_then(|path| themes::read_key(path, KEY));
     let setting = RemoteHost::from_json(saved.as_ref(), &host_name);
-    // A host paired before shows its devices even while it is off.
-    let host_files_exist = dir.as_deref().is_some_and(Path::exists);
-    let sessions = relay::observe_sessions(cx);
-    let machines = machines::Machines::load(dir.clone(), this_machine, cx);
+    let machines = machines::Machines::load(dir, this_machine, cx);
     cx.set_global(Remote {
         setting,
-        dir,
         store,
-        host: None,
-        listener: None,
-        error: None,
         save_error: None,
+        hosting: None,
         pairing: None,
+        pairing_id: None,
+        pairings: 0,
         devices: Vec::new(),
         devices_error: None,
-        relay: relay::Relay::default(),
         machines,
-        _sessions: sessions,
-        _accept: Task::ready(()),
     });
-    if host_files_exist {
-        let remote = cx.global_mut::<Remote>();
-        if let Err(err) = remote.open_host() {
-            remote.devices_error = Some(err);
-        }
-        remote.read_devices();
-    }
-    restart(cx);
 }
 
 pub fn get(cx: &App) -> Option<&Remote> {
@@ -256,11 +219,19 @@ impl Remote {
     }
 
     pub fn listening(&self) -> Option<SocketAddr> {
-        self.listener.as_ref().map(Listener::local_addr)
+        self.hosting.as_ref()?.listening
     }
 
+    /// Why it isn't listening although it is on: the server's reason, or
+    /// that the server isn't connected.
     pub fn error(&self) -> Option<&str> {
-        self.error.as_deref()
+        match &self.hosting {
+            Some(hosting) => hosting.error.as_deref(),
+            None => self
+                .setting
+                .enabled
+                .then_some("this machine's gentle-shell-server isn't connected"),
+        }
     }
 
     pub fn save_error(&self) -> Option<&str> {
@@ -314,77 +285,21 @@ impl Remote {
         self.machines.adds
     }
 
-    /// How many admitted connections are open.
-    #[cfg(test)]
-    pub fn connections(&self) -> usize {
-        self.relay.peers()
-    }
-
-    fn open_host(&mut self) -> Result<Arc<Host>, String> {
-        if let Some(host) = &self.host {
-            return Ok(host.clone());
-        }
-        let dir = self
-            .dir
-            .as_deref()
-            .ok_or("This system has no data folder for the host's files.")?;
-        let host = Host::open(dir).map_err(|err| format!("{err:#}"))?;
-        self.host = Some(host.clone());
-        Ok(host)
-    }
-
-    /// Read the device list again; whether it could be read.
-    fn read_devices(&mut self) -> bool {
-        let Some(host) = &self.host else {
-            return false;
-        };
-        match host.devices() {
-            Ok(devices) => {
-                self.devices = devices;
-                self.devices_error = None;
-                true
-            }
-            Err(err) => {
-                self.devices_error = Some(format!("{err:#}"));
-                false
-            }
-        }
-    }
-
-    /// Stop listening, detach the devices and close their connections.
-    fn stop(&mut self) {
-        self._accept = Task::ready(());
-        self.listener = None;
-        self.relay.stop();
-        self.error = None;
-        self.retire_code();
-    }
-
-    /// Take the code minted last off the screen so it can no longer pair.
-    /// It lives in the host until it is used or expires, and the host has no
-    /// way to cancel it, so a new code that is never shown replaces it:
-    /// 128 random bits nobody holds. The listener and its connections keep
-    /// running. When that fails, the screen says so.
-    fn retire_code(&mut self) {
-        if self.pairing.take().is_none() {
-            return;
-        }
-        let Some(host) = &self.host else {
-            return;
-        };
-        // Any valid address and port: the link is dropped.
-        if let Err(err) = host.pairing_link("localhost", 1, SystemTime::now()) {
-            self.pairing = Some(Err(format!(
-                "The last pairing code could not be retired and works until it \
-                 expires: {err:#}"
-            )));
+    /// The setting as the server takes it.
+    fn host_setting(&self) -> HostSetting {
+        HostSetting {
+            enabled: self.setting.enabled,
+            address: self.setting.listen,
+            port: self.setting.port,
         }
     }
 }
 
-/// Save a new setting and apply it: switching on listens, switching off
-/// stops, and a new address or port listens there instead. The caller has
-/// validated it (`gentle_core::remote_host`).
+/// Save a new setting and give it to this machine's server: switching on
+/// listens, switching off stops, and a new address or port listens there
+/// instead. A code on screen goes: the server retires it, as it carries the
+/// old address or port. The caller has validated it
+/// (`gentle_core::remote_host`).
 pub fn set(setting: RemoteHost, cx: &mut App) {
     if !cx.has_global::<Remote>() {
         return;
@@ -392,16 +307,13 @@ pub fn set(setting: RemoteHost, cx: &mut App) {
     let remote = cx.global_mut::<Remote>();
     // The same value again only matters when it is on and not listening:
     // choosing On after a failed listen tries once more.
-    let retry = setting.enabled && remote.listener.is_none();
+    let retry = setting.enabled && remote.listening().is_none();
     if remote.setting == setting && !retry {
         return;
     }
-    let relisten = retry
-        || remote.setting.enabled != setting.enabled
-        || remote.setting.socket_addr() != setting.socket_addr();
     remote.setting = setting.clone();
-    // A code on screen carries the old address or port.
-    remote.retire_code();
+    remote.pairing = None;
+    remote.pairing_id = None;
     // Written here, in order: two saves on other threads could land
     // swapped and leave the earlier choice on disk.
     if let Some(path) = &remote.store {
@@ -409,92 +321,109 @@ pub fn set(setting: RemoteHost, cx: &mut App) {
             .err()
             .map(|err| err.to_string());
     }
-    if relisten {
-        restart(cx);
-    } else {
-        cx.refresh_windows();
-    }
-}
-
-/// Stop listening, then listen again when the setting is on. A failure is
-/// kept for Configuration to show; nothing else is tried.
-fn restart(cx: &mut App) {
-    let remote = cx.global_mut::<Remote>();
-    remote.stop();
-    let incoming = if remote.setting.enabled {
-        let address = remote.setting.socket_addr();
-        match remote
-            .open_host()
-            .and_then(|host| host.listen(address).map_err(|err| format!("{err:#}")))
-        {
-            Ok(listener) => {
-                let incoming = listener.connections();
-                remote.listener = Some(listener);
-                remote.read_devices();
-                Some(incoming)
-            }
-            Err(err) => {
-                remote.error = Some(err);
-                None
-            }
-        }
-    } else {
-        None
-    };
-    if let Some(incoming) = incoming {
-        let accept = cx.spawn(async move |cx| {
-            while let Ok(connection) = incoming.recv().await {
-                cx.update(|cx| relay::admit(connection, cx));
-            }
-        });
-        cx.global_mut::<Remote>()._accept = accept;
-    }
+    let message = wire::host(Some(&remote.host_setting()));
+    // Not connected: it gets the setting when it connects.
+    let _ = machines::tell_this_machine(&message, cx);
     cx.refresh_windows();
 }
 
-/// Mint a pairing code for the address others reach this machine by and the
-/// port it listens on. Only while listening.
+/// This machine's server connected: it gets the setting, which it saves
+/// and listens by, and is asked for its devices.
+pub(crate) fn this_machine_connected(connection: &pi_rpc::remote::Connection, cx: &App) {
+    let Some(remote) = get(cx) else {
+        return;
+    };
+    let _ = connection.send(&wire::host(Some(&remote.host_setting())));
+    let _ = connection.send(&serde_json::json!({"type": "devices"}));
+}
+
+/// This machine's server went: nothing listens that the app can tell.
+pub(crate) fn this_machine_lost(cx: &mut App) {
+    if !cx.has_global::<Remote>() {
+        return;
+    }
+    let remote = cx.global_mut::<Remote>();
+    remote.hosting = None;
+    if remote.pairing_id.take().is_some() {
+        remote.pairing = None;
+    }
+}
+
+/// Take `message` from this machine's server when it is about its host;
+/// whether it was.
+pub(crate) fn heard_from_this_machine(message: &Value, cx: &mut App) -> bool {
+    if !cx.has_global::<Remote>() {
+        return false;
+    }
+    let remote = cx.global_mut::<Remote>();
+    let id = message["id"].as_str();
+    let asked = id.is_some() && id == remote.pairing_id.as_deref();
+    match message["type"].as_str() {
+        Some("hosting") => remote.hosting = wire::parse_hosting(message),
+        Some("devices") => {
+            remote.devices = wire::parse_devices(message);
+            remote.devices_error = None;
+        }
+        Some("pairing") if asked => {
+            remote.pairing_id = None;
+            let link = message["link"].as_str().unwrap_or_default().to_string();
+            remote.pairing = Some(match Qr::new(&link) {
+                Some(qr) => Ok(Pairing {
+                    link,
+                    qr: Rc::new(qr),
+                }),
+                None => Err("The pairing link is too long for a QR code.".into()),
+            });
+        }
+        Some("error") if asked => {
+            remote.pairing_id = None;
+            remote.pairing = Some(Err(message["message"]
+                .as_str()
+                .unwrap_or("this machine's server could not make a code")
+                .to_string()));
+        }
+        // What it refused of its host has neither a session nor an id.
+        Some("error") if message.get("session").is_none() && id.is_none() => {
+            remote.devices_error = message["message"].as_str().map(str::to_string);
+        }
+        _ => return false,
+    }
+    cx.refresh_windows();
+    true
+}
+
+/// Ask this machine's server for a pairing code for the address others
+/// reach this machine by and the port it listens on. Only while listening.
 pub fn new_pairing(cx: &mut App) {
     if !cx.has_global::<Remote>() {
         return;
     }
     let remote = cx.global_mut::<Remote>();
-    let (Some(host), Some(address)) = (remote.host.clone(), remote.listening()) else {
+    if remote.listening().is_none() {
         return;
-    };
-    let pairing = host
-        .pairing_link(&remote.setting.reach, address.port(), SystemTime::now())
-        .map_err(|err| format!("{err:#}"))
-        .and_then(|link| {
-            let link = link.to_string();
-            let qr = Qr::new(&link).ok_or("The pairing link is too long for a QR code.")?;
-            Ok(Pairing {
-                link,
-                qr: Rc::new(qr),
-            })
-        });
-    remote.pairing = Some(pairing);
+    }
+    remote.pairings += 1;
+    let id = format!("pair-{}", remote.pairings);
+    let message = wire::pair(&id, &remote.setting.reach);
+    remote.pairing_id = Some(id);
+    remote.pairing = None;
+    if let Err(error) = machines::tell_this_machine(&message, cx) {
+        let remote = cx.global_mut::<Remote>();
+        remote.pairing_id = None;
+        remote.pairing = Some(Err(error));
+    }
     cx.refresh_windows();
 }
 
-/// Remove the device with public key `key`; its live connections close,
-/// and nothing it sent that is still waiting is acted on. What it already
-/// started (a run, a shell command) keeps going until it ends or the window
-/// stops it.
+/// Remove the device with public key `key`: the server closes its
+/// connections and refuses its next one. What it already started (a run,
+/// a shell command) keeps going until it ends or is stopped here.
 pub fn revoke(key: &str, cx: &mut App) {
     if !cx.has_global::<Remote>() {
         return;
     }
-    let remote = cx.global_mut::<Remote>();
-    let Some(host) = remote.host.clone() else {
-        return;
-    };
-    match host.revoke(key) {
-        Ok(_) => {
-            remote.relay.revoke(key);
-            remote.read_devices();
-        }
-        Err(err) => remote.devices_error = Some(format!("{err:#}")),
+    if let Err(error) = machines::tell_this_machine(&wire::revoke(key), cx) {
+        cx.global_mut::<Remote>().devices_error = Some(error);
     }
     cx.refresh_windows();
 }

@@ -12,20 +12,19 @@ use pi_rpc::remote::{CODE_LIFETIME, Connection, Host, Identity, Listener, Pairin
 use serde_json::json;
 
 use super::super::{
-    MachineState, Remote, add_machine, add_server, get, new_pairing, remove_machine,
-    rename_machine, set,
+    MachineState, Remote, add_machine, add_server, get, remove_machine, rename_machine,
 };
-use super::{Scratch, free_port, on, shown_link};
+use super::{Scratch, free_port};
 
 /// Another machine hosting, with its own identity and devices.
-struct Other {
-    host: Arc<Host>,
+pub(super) struct Other {
+    pub(super) host: Arc<Host>,
     port: u16,
     listener: Option<Listener>,
 }
 
 impl Other {
-    fn new(scratch: &Scratch, name: &str) -> Self {
+    pub(super) fn new(scratch: &Scratch, name: &str) -> Self {
         let host = Host::open(&scratch.0.join(name)).unwrap();
         let port = free_port();
         let mut other = Self {
@@ -37,14 +36,14 @@ impl Other {
         other
     }
 
-    fn listen(&mut self) {
+    pub(super) fn listen(&mut self) {
         let address = (Ipv4Addr::LOCALHOST, self.port).into();
         self.listener = Some(self.host.listen(address).unwrap());
     }
 
     /// Stop hosting: the listener goes, and connections it had not handed
     /// over with it.
-    fn stop(&mut self) {
+    pub(super) fn stop(&mut self) {
         self.listener = None;
     }
 
@@ -55,12 +54,12 @@ impl Other {
             .to_string()
     }
 
-    fn link(&self) -> String {
+    pub(super) fn link(&self) -> String {
         self.link_issued(SystemTime::now())
     }
 
     /// The next connection this machine admits.
-    fn admitted(&self, cx: &mut TestAppContext) -> Connection {
+    pub(super) fn admitted(&self, cx: &mut TestAppContext) -> Connection {
         let connections = self.listener.as_ref().unwrap().connections();
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -400,18 +399,4 @@ fn adding_a_server_already_listed_says_so_and_keeps_one(cx: &mut TestAppContext)
         assert_eq!(remote.machines().len(), 1);
     });
     assert_eq!(saved(&scratch), vec![listed]);
-}
-
-#[gpui_kit::test]
-fn this_apps_own_host_can_be_added_as_a_machine(cx: &mut TestAppContext) {
-    let scratch = Scratch::new("machines-self");
-    start(&scratch, cx);
-    cx.update(|cx| set(on(free_port()), cx));
-    cx.update(new_pairing);
-    let link = shown_link(cx);
-    assert_eq!(add(&link, cx), None);
-    connected(cx);
-    wait_for(cx, "the host's own connection", |remote| {
-        remote.connections() == 1
-    });
 }

@@ -448,36 +448,6 @@ impl Workspace {
         self.open_remote_explorer(action.0.clone(), window, cx);
     }
 
-    /// A paired device asked for an agent tab in `folder`: the workspace
-    /// rooted there shows, created when missing, with a new agent tab.
-    pub(super) fn on_start_agent(
-        &mut self,
-        action: &crate::features::remote::StartAgent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let folder = action.0.clone();
-        self.show_folder(folder.clone(), window, cx);
-        self.open_tab(PaneKind::Agent, folder, None, None, window, cx);
-    }
-
-    /// A paired device asked to close the agent tab of session `id`: its
-    /// pane closes as its close button would.
-    pub(super) fn on_close_agent(
-        &mut self,
-        action: &crate::features::remote::CloseAgent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let pane = self.panes.iter().find_map(|(id, pane)| {
-            let session = pane.session.as_ref()?;
-            (session.entity_id().as_u64() == action.0).then_some(*id)
-        });
-        if let Some(pane) = pane {
-            self.close_pane(pane, window, cx);
-        }
-    }
-
     /// Show the workspace rooted at `folder`, creating it (a new workspace
     /// opens with an agent tab). `gsd <folder>` and the explorer both land here.
     pub(super) fn show_folder(

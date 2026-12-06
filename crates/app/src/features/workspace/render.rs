@@ -356,8 +356,6 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_new_tab))
             .on_action(cx.listener(Self::on_open_remote_session))
             .on_action(cx.listener(Self::on_browse_machine))
-            .on_action(cx.listener(Self::on_start_agent))
-            .on_action(cx.listener(Self::on_close_agent))
             .on_action(cx.listener(Self::on_show_in_pane))
             .on_action(cx.listener(Self::on_close_viewer))
             .on_action(cx.listener(Self::on_open_commit_diff))
@@ -1095,17 +1093,29 @@ mod tests {
     }
 
     fn host(enabled: bool) -> RemoteHost {
-        let port = crate::features::remote::test_port();
         RemoteHost {
             enabled,
             listen: Ipv4Addr::LOCALHOST.into(),
-            port,
+            port: 47470,
             reach: "127.0.0.1".into(),
         }
     }
 
+    /// Choose `setting`, and hear this machine's server listen as it says.
     fn set(setting: RemoteHost, cx: &mut VisualTestContext) {
-        cx.update(|_, cx| remote::set(setting, cx));
+        cx.update(|_, cx| {
+            let hosting = pi_rpc::remote::relay::Hosting {
+                setting: pi_rpc::remote::relay::HostSetting {
+                    enabled: setting.enabled,
+                    address: setting.listen,
+                    port: setting.port,
+                },
+                listening: setting.enabled.then(|| setting.socket_addr()),
+                error: None,
+            };
+            remote::set(setting, cx);
+            remote::heard_from_this_machine(&pi_rpc::remote::relay::hosting(&hosting), cx);
+        });
         draw(cx);
     }
 
