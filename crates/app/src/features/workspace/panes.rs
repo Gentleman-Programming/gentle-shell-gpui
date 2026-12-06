@@ -5,9 +5,9 @@ use crate::shared::language;
 
 impl Workspace {
     /// Puts a freshly built file, diff or history pane in the current tab: it
-    /// replaces the tab's existing pane of the same kind, else splits the
-    /// largest pane along its long side, else (no room for two panes) gets
-    /// its own tab.
+    /// replaces a pane of the same kind without unsaved changes, else splits
+    /// the largest pane along its long side, else (no room for two panes)
+    /// gets its own tab.
     pub(super) fn place_preview(
         &mut self,
         new: PaneId,
@@ -22,10 +22,9 @@ impl Workspace {
         let tree = tab.built_tree().unwrap();
         let preview = tree.leaves().into_iter().find(|id| {
             *id != new
-                && self
-                    .panes
-                    .get(id)
-                    .is_some_and(|p| Some(p.item.kind) == kind)
+                && self.panes.get(id).is_some_and(|p| {
+                    Some(p.item.kind) == kind && !p.item.unsaved.as_ref().is_some_and(|u| u(cx))
+                })
         });
         if let Some(old) = preview
             && let Some(pane) = self.panes.remove(&new)
@@ -1628,16 +1627,78 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::rc::Rc;
 
     use gpui_kit::component::WindowExt as _;
-    use gpui_kit::{Context, EntityId, TestAppContext, Window};
+    use gpui_kit::{AppContext as _, Context, EntityId, TestAppContext, Window};
 
+    use super::super::Invisible;
     use super::super::tab_panel::tests::with_workspace;
     use super::{
         DropZone, PaneId, PaneKind, PaneTree, SavedPane, SavedTab, Space, SplitAxis, Tab, TabState,
         Workspace,
     };
     use crate::features::palette::PaletteAction;
+    use crate::shared::pane::PaneItem;
+
+    fn file_preview(
+        ws: &mut Workspace,
+        name: &'static str,
+        dirty: bool,
+        cx: &mut Context<Workspace>,
+    ) -> PaneId {
+        let item = PaneItem {
+            kind: PaneKind::File,
+            view: cx.new(|_| Invisible).into(),
+            focus: cx.focus_handle(),
+            title: Rc::new(move |_| name.into()),
+            unsaved: Some(Rc::new(move |_| dirty)),
+        };
+        ws.file_pane(item, ws.root().join(name), cx)
+    }
+
+    #[gpui::test]
+    fn a_new_preview_keeps_the_unsaved_editor_open(cx: &mut TestAppContext) {
+        let space = Space::new("A".into(), std::env::temp_dir());
+        with_workspace(cx, vec![space], 0, |ws, window, cx| {
+            let editor = file_preview(ws, "a.txt", true, cx);
+            ws.push_pane_tab(editor, window, cx);
+            let original_view = ws.panes[&editor].item.view.entity_id();
+
+            let preview = file_preview(ws, "b.txt", false, cx);
+            ws.place_preview(preview, window, cx);
+
+            assert_eq!(
+                ws.panes[&editor].item.view.entity_id(),
+                original_view,
+                "the unsaved editor was replaced"
+            );
+            assert!(
+                ws.space()
+                    .unwrap()
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.leaves().contains(&editor))
+            );
+            assert_eq!(ws.focused_pane(), Some(preview));
+        });
+    }
+
+    #[gpui::test]
+    fn a_new_preview_reuses_a_clean_editor(cx: &mut TestAppContext) {
+        let space = Space::new("A".into(), std::env::temp_dir());
+        with_workspace(cx, vec![space], 0, |ws, window, cx| {
+            let editor = file_preview(ws, "a.txt", false, cx);
+            ws.push_pane_tab(editor, window, cx);
+            let preview = file_preview(ws, "b.txt", false, cx);
+            let preview_view = ws.panes[&preview].item.view.entity_id();
+
+            ws.place_preview(preview, window, cx);
+
+            assert_eq!(ws.tab().unwrap().leaves(), vec![editor]);
+            assert_eq!(ws.panes[&editor].item.view.entity_id(), preview_view);
+        });
+    }
 
     /// A new terminal tab, shown: its id and its pane.
     fn open_terminal_tab(
