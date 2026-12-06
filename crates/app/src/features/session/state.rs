@@ -1196,6 +1196,11 @@ pub(in crate::features::session) mod desktop {
             self.config.session_profile()
         }
 
+        /// The profile currently used for routing, including an inherited one.
+        pub(in crate::features::session) fn effective_session_profile(&self) -> Option<&str> {
+            self.config.effective_session_profile()
+        }
+
         /// Record a binding made or cleared outside `apply_profile`.
         pub(in crate::features::session) fn set_session_profile(
             &mut self,
@@ -3974,6 +3979,16 @@ pub(in crate::features::session) mod desktop {
             pub(in crate::features::session) fn session_profile(&self) -> Option<&str> {
                 if self.offers(DesktopMethod::GetProfileBinding) {
                     return self.binding.as_ref()?.explicit_profile();
+                }
+                self.session_profile.as_deref()
+            }
+
+            /// Read the effective name without treating inherited or live
+            /// routing as an explicit binding. Fall back to the recorded
+            /// session profile only when the peer does not offer the read.
+            pub(in crate::features::session) fn effective_session_profile(&self) -> Option<&str> {
+                if self.offers(DesktopMethod::GetProfileBinding) {
+                    return self.binding.as_ref()?.profile.as_deref();
                 }
                 self.session_profile.as_deref()
             }
@@ -8112,23 +8127,26 @@ mod tests {
         assert!(desktop.binding_clear_supported());
         // Read once the probe lands; nothing is known before it answers.
         assert_eq!(desktop.session_profile(), None);
+        assert_eq!(desktop.effective_session_profile(), None);
         answer_config(
             &mut desktop,
             DesktopMethod::GetProfileBinding,
             json!({"kind": "explicit", "profile": "fast", "origin": "session"}),
         );
         assert_eq!(desktop.session_profile(), Some("fast"));
+        assert_eq!(desktop.effective_session_profile(), Some("fast"));
         assert!(
             desktop.take_config_outcomes().is_empty(),
             "the slice's own read"
         );
 
-        // A profile inherited from a layer is not this session's binding.
+        // An inherited profile is effective but is not an explicit binding.
         let _ = desktop.config_apply(&binding_event(
             2,
             json!({"kind": "inherited", "profile": "team", "origin": "repo", "source": "external"}),
         ));
         assert_eq!(desktop.session_profile(), None);
+        assert_eq!(desktop.effective_session_profile(), Some("team"));
         let _ = desktop.config_apply(&binding_event(
             3,
             json!({"kind": "explicit", "profile": "deep", "origin": "session", "source": "external"}),
@@ -8152,13 +8170,22 @@ mod tests {
             json!({"kind": "follow", "profile": "team", "origin": "local"}),
         );
         assert_eq!(desktop.session_profile(), None);
+        assert_eq!(desktop.effective_session_profile(), Some("team"));
 
         // A local record never overrides what Gentle Shell says.
         desktop.set_session_profile(Some("stale".into()));
         assert_eq!(desktop.session_profile(), None);
+        assert_eq!(desktop.effective_session_profile(), Some("team"));
+        let _ = desktop.config_apply(&binding_event(
+            5,
+            json!({"kind": "live", "profile": "shared", "origin": "global", "source": "external"}),
+        ));
+        assert_eq!(desktop.session_profile(), None);
+        assert_eq!(desktop.effective_session_profile(), Some("shared"));
 
         desktop.reset();
         assert_eq!(desktop.session_profile(), None);
+        assert_eq!(desktop.effective_session_profile(), None);
     }
 
     #[test]
@@ -8177,6 +8204,7 @@ mod tests {
                    "binding": {"kind": "inherited", "profile": null, "origin": null}}),
         );
         assert_eq!(desktop.session_profile(), None);
+        assert_eq!(desktop.effective_session_profile(), None);
         let outcomes = desktop.take_config_outcomes();
         let [(answered, ConfigOutcome::Cleared(result))] = &outcomes[..] else {
             panic!("one cleared outcome, got {outcomes:?}")
@@ -8209,8 +8237,10 @@ mod tests {
             Err(ConfigFailure::Unsupported)
         );
         assert!(desktop.config_pump().sends.is_empty(), "nothing is read");
+        assert_eq!(desktop.effective_session_profile(), None);
         desktop.set_session_profile(Some("deep".into()));
         assert_eq!(desktop.session_profile(), Some("deep"));
+        assert_eq!(desktop.effective_session_profile(), Some("deep"));
         // An event it never advertised is ignored.
         let _ = desktop.config_apply(&binding_event(
             2,

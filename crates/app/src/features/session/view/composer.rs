@@ -656,7 +656,7 @@ impl SessionView {
             .tooltip(language::text(cx, "session.composer.attach_tooltip"))
             .disabled(!ready)
             .on_click(cx.listener(|this, _, window, cx| this.pick_attachments(window, cx)));
-        // The model, effort and plan chips every style keeps together.
+        // The controls every composer style keeps together.
         let controls = h_flex()
             .min_w_0()
             .flex_shrink(1.)
@@ -673,14 +673,40 @@ impl SessionView {
                 self.models.current.as_ref().is_some_and(|m| m.reasoning),
                 |this| this.child(self.render_effort_picker(collapse, cx)),
             )
+            .when_some(
+                self.desktop
+                    .effective_session_profile()
+                    .filter(|_| !collapse),
+                |this, name| {
+                    let name = SharedString::from(name.to_owned());
+                    this.child(
+                        div()
+                            .id("composer-profile-name")
+                            .debug_selector({
+                                let name = name.clone();
+                                move || format!("composer-profile:{name}")
+                            })
+                            .min_w_0()
+                            .max_w(rems(120. / 16.))
+                            .flex_shrink(1.)
+                            .truncate()
+                            .text_xs()
+                            .text_color(ui::muted())
+                            .tooltip({
+                                let name = name.clone();
+                                move |window, cx| Tooltip::new(name.clone()).build(window, cx)
+                            })
+                            .child(name),
+                    )
+                },
+            )
             .when(
                 crate::features::session::todo_style::style(cx)
                     == gentle_core::todo_view::TodoStyle::Chip,
                 |this| this.children(self.render_todo_chip(collapse, cx)),
             )
-            // The plan-limits chip keeps its width; the model picker before
-            // it is the one that shrinks in a narrow pane, where the chip
-            // drops its "+N more providers".
+            // The plan-limits chip keeps its width; the model and profile can
+            // shrink. In a narrow pane the chip drops its "+N more providers".
             .when_some(
                 self.render_plan_limits_chip(legacy_chips_shown, narrow, cx),
                 |this, chip| this.child(div().flex_shrink_0().child(chip)),
@@ -1246,4 +1272,49 @@ fn pasted_card(n: usize, paste: &PastedText, unit: &str) -> Div {
 fn stop_tip(cx: &App) -> SharedString {
     let stop = language::text(cx, "session.composer.stop");
     ui::with_action_keys(&stop, &Stop, Some(CONTEXT), cx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SessionView;
+    use gpui_kit::{TestAppContext, px, size};
+
+    #[::gpui::test]
+    fn composer_profile_name_yields_in_tiny_panes_and_returns(cx: &mut TestAppContext) {
+        const NAME: &str = "a-long-session-profile-name-for-the-team";
+        const LABEL: &str = "composer-profile:a-long-session-profile-name-for-the-team";
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut view = SessionView::new(std::env::temp_dir(), None, window, cx, false);
+            view.backend.started = true;
+            view
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(LABEL).is_none());
+        view.update(cx, |view, cx| {
+            view.set_session_profile(Some(NAME.into()), cx)
+        });
+
+        for scale in [0.8, 1., 1.5] {
+            for (width, visible) in [(900., true), (500., true), (390., false), (900., true)] {
+                cx.simulate_resize(size(px(width * scale), px(800.)));
+                cx.update(|window, _| window.set_rem_size(px(16. * scale)));
+                view.update(cx, |_, cx| cx.notify());
+                cx.run_until_parked();
+                let bounds = cx.debug_bounds(LABEL);
+                assert_eq!(bounds.is_some(), visible, "width {width} at {scale}");
+                if let Some(bounds) = bounds {
+                    assert!(bounds.size.width > px(0.));
+                    assert!(bounds.size.width <= px(120. * scale));
+                }
+            }
+        }
+
+        view.update(cx, |view, cx| view.set_session_profile(None, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(LABEL).is_none());
+    }
 }
