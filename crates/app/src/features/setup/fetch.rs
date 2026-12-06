@@ -772,7 +772,7 @@ pub fn download_uv(
         words,
     )?;
     if digest != sha256 {
-        return Err(format!("{name} {}", words.uv_pinned_checksum));
+        return Err(format!("{name} {}", words.error_pinned_checksum));
     }
     let unpacked = staging.0.join("unpacked");
     extract(&archive, &unpacked, words)?;

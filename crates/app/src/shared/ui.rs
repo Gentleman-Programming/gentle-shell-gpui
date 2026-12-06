@@ -820,7 +820,17 @@ pub fn action_keys(
     let keys: Vec<String> = shown
         .keystrokes()
         .iter()
-        .map(|key| Kbd::format(key.as_keystroke()))
+        .map(|key| {
+            let key = key.as_keystroke();
+            let text = Kbd::format(key);
+            // The Kit names the platform key `Win` off macOS; Linux calls it
+            // Super (the command key setting can bind it).
+            if cfg!(target_os = "linux") && key.modifiers.platform {
+                text.replacen("Win", "Super", 1)
+            } else {
+                text
+            }
+        })
         .collect();
     Some(keys.join(" ").into())
 }

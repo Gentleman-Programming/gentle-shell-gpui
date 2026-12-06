@@ -366,7 +366,12 @@ impl Workspace {
                 this.close_overlay(window, cx);
                 match event {
                     ExplorerEvent::OpenAgent(folder) => {
-                        this.show_folder(folder.clone(), window, cx)
+                        this.show_folder(folder.clone(), window, cx);
+                        // "Open Gentle Shell in this folder": a workspace that
+                        // has no agent yet gets one; one that has is shown.
+                        if !this.agent_tabs().contains(&true) {
+                            this.open_tab(PaneKind::Agent, folder.clone(), None, None, window, cx);
+                        }
                     }
                     ExplorerEvent::OpenTerminal(folder) => {
                         this.show_folder(folder.clone(), window, cx);
@@ -380,8 +385,9 @@ impl Workspace {
         self.show_overlay(Overlay::Explorer(view), subscription, window, cx);
     }
 
-    /// Show the workspace rooted at `folder`, creating it (a new workspace
-    /// opens with an agent tab). `gsd <folder>` and the explorer both land here.
+    /// Show the workspace rooted at `folder`, creating it empty when there's
+    /// none: the caller opens the tab it wants. `gsd <folder>` and the
+    /// explorer both land here.
     pub(super) fn show_folder(
         &mut self,
         folder: PathBuf,

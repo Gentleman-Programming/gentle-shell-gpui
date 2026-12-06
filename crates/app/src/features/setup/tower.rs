@@ -1,12 +1,13 @@
 //! Gentle Tower's web app, built here when Gentle Shell shipped without it.
 //! gentle-pi 4.9.0's npm package left `web/tower/dist` out (its
 //! `web/tower/.gitignore` ignores `dist/`, and npm honors nested ignore
-//! files), so `gentle-shell tower` reports "the web app is not built". Until
-//! a release ships it, this downloads the same version's source from GitHub,
-//! builds the web app with the Node Gentle Shell runs on (pnpm through npx,
-//! the package's own `build:tower` steps) and puts `dist` where the server
-//! looks for it. Nothing else in the install changes; on macOS, Linux and
-//! Windows alike.
+//! files), so `gentle-shell tower` reports "the web app is not built"; 5.0.0
+//! and later ship it. For such a release this downloads its source from
+//! GitHub at the commit `gentle_core::tower` pins, refuses it unless it
+//! matches the pinned SHA-256, builds the web app with the Node Gentle Shell
+//! runs on (pnpm through npx, the package's own `build:tower` steps) and puts
+//! `dist` where the server looks for it. A version without a pin is refused.
+//! Nothing else in the install changes; on macOS, Linux and Windows alike.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,9 +19,8 @@ use super::{Log, Words, toolchain_dir};
 use crate::features::app_update::extract_tar_gz;
 use crate::features::backend;
 use gentle_core::backend::Backend;
+use gentle_core::tower::Source;
 
-const REPO_TARBALL: &str =
-    "https://codeload.github.com/Gentleman-Programming/gentle-shell/tar.gz/refs/tags";
 /// pnpm major the package builds Tower with (`packageManager`).
 const PNPM: &str = "pnpm@10";
 
@@ -118,9 +118,9 @@ fn remote_status(choice: &Backend) -> Option<TowerStatus> {
     })
 }
 
-/// Builds Tower in a backend: the source downloaded here, copied there,
-/// built with that backend's Node (pnpm through npx) and put in its
-/// package, in one step.
+/// Builds Tower in a backend: the source downloaded and verified here,
+/// copied there, built with that backend's Node (pnpm through npx) and put
+/// in its package, in one step.
 const REMOTE_BUILD: &str = r#"set -e; d="$(mktemp -d)"; trap 'rm -rf "$d"' EXIT; tar -xzf "$1" -C "$d"; rm -f "$1"; cd "$d"/*/web/tower; npx -y pnpm@10 install --frozen-lockfile; npx -y pnpm@10 build; test -f dist/index.html; w="$2/web/tower"; mkdir -p "$w"; rm -rf "$w/.dist-$$"; cp -R dist "$w/.dist-$$"; rm -rf "$w/dist"; mv "$w/.dist-$$" "$w/dist""#;
 
 fn remote_install(choice: &Backend, log: &Log, words: &Words) -> Result<(), String> {
@@ -134,15 +134,11 @@ fn remote_install(choice: &Backend, log: &Log, words: &Words) -> Result<(), Stri
     let (Some(package), Some(version)) = (found.package, found.version) else {
         return Err(format!("{} {label}.", words.tower_no_version_in));
     };
+    let source = pinned_source(&version, words)?;
     let toolchain = toolchain_dir().ok_or_else(|| words.no_data_dir.clone())?;
     fs::create_dir_all(&toolchain).map_err(|e| e.to_string())?;
     let staging = Staging::new(&toolchain, "tower", words)?;
-    log(format!(
-        "{} {version} {}",
-        words.tower_downloading_source, words.tower_from_github
-    ));
-    let archive = staging.0.join("source.tar.gz");
-    download(&format!("{REPO_TARBALL}/v{version}"), &archive, log, words)?;
+    let archive = download_source(source, &staging.0, log, words)?;
     let there = format!(
         "{}/tower-source-{version}.tar.gz",
         backend::toolchain(choice).ok_or_else(|| format!("{} {label}.", words.error_reach))?
@@ -158,6 +154,40 @@ fn remote_install(choice: &Backend, log: &Log, words: &Words) -> Result<(), Stri
     run_logged(command, words.tower_build_job.as_str(), log, words)?;
     log(format!("{} {package}/web/tower.", words.tower_ready));
     Ok(())
+}
+
+/// The pinned source of Gentle Shell `version`, or the refusal to build an
+/// unverified one.
+fn pinned_source(version: &str, words: &Words) -> Result<&'static Source, String> {
+    gentle_core::tower::source(version).ok_or_else(|| {
+        format!(
+            "{} {version} {}",
+            words.tower_unpinned_prefix, words.tower_unpinned_suffix
+        )
+    })
+}
+
+/// Downloads `source` into `dir` and checks it against its pinned SHA-256
+/// before anything unpacks or builds it; returns the archive.
+fn download_source(
+    source: &Source,
+    dir: &Path,
+    log: &Log,
+    words: &Words,
+) -> Result<PathBuf, String> {
+    log(format!(
+        "{} {} {}",
+        words.tower_downloading_source, source.version, words.tower_from_github
+    ));
+    let archive = dir.join("source.tar.gz");
+    let digest = download(&source.url(), &archive, log, words)?;
+    if !source.verifies(&digest) {
+        return Err(format!(
+            "{} {} {}",
+            words.tower_source_of_shell, source.version, words.error_pinned_checksum
+        ));
+    }
+    Ok(archive)
 }
 
 /// npm's `npx` script beside `node`: `lib/node_modules/npm` on macOS and
@@ -233,6 +263,7 @@ pub fn install(log: &Log, words: &Words) -> Result<(), String> {
         return Ok(());
     }
     let version = version_of(&package).ok_or_else(|| words.tower_no_version.clone())?;
+    let source = pinned_source(&version, words)?;
     let node = match &spec.bundled {
         Some(bundled) => bundled.node.clone(),
         None => pi_rpc::resolve_node(&home).map_err(|e| format!("{e:#}"))?,
@@ -241,17 +272,12 @@ pub fn install(log: &Log, words: &Words) -> Result<(), String> {
     fs::create_dir_all(&toolchain).map_err(|e| e.to_string())?;
     let staging = Staging::new(&toolchain, "tower", words)?;
 
-    log(format!(
-        "{} {version} {}",
-        words.tower_downloading_source, words.tower_from_github
-    ));
-    let archive = staging.0.join("source.tar.gz");
-    download(&format!("{REPO_TARBALL}/v{version}"), &archive, log, words)?;
-    let source = staging.0.join("source");
-    extract_tar_gz(&archive, &source)
+    let archive = download_source(source, &staging.0, log, words)?;
+    let unpacked = staging.0.join("source");
+    extract_tar_gz(&archive, &unpacked)
         .map_err(|e| format!("{} {e}", words.tower_cant_unpack_source))?;
-    // GitHub's tarball has one top folder (`gentle-shell-<version>`).
-    let tower = fs::read_dir(&source)
+    // GitHub's tarball has one top folder (`gentle-shell-<commit>`).
+    let tower = fs::read_dir(&unpacked)
         .map_err(|e| e.to_string())?
         .filter_map(Result::ok)
         .map(|entry| entry.path().join("web").join("tower"))

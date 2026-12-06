@@ -9,6 +9,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 
+use gentle_core::command_key;
 use gentle_core::commands::Screen;
 use gentle_core::fuzzy::{FileEntry, Needle};
 
@@ -309,6 +310,8 @@ pub struct PaletteView {
     rows: Vec<Row>,
     lines: Vec<Line>,
     scroll: ScrollHandle,
+    /// The workspace switcher's keys, one cap each, for the footer.
+    switch_keys: Vec<SharedString>,
     _subscriptions: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
 }
@@ -386,6 +389,7 @@ impl PaletteView {
             rows: Vec::new(),
             lines: Vec::new(),
             scroll: ScrollHandle::new(),
+            switch_keys: switch_keys(cx),
             _subscriptions: vec![subscription],
             _tasks: vec![files, branches],
         };
@@ -437,4 +441,18 @@ impl PaletteView {
         self.refresh_rows(cx);
         cx.notify();
     }
+}
+
+/// The workspace switcher's keys as caps: ⌃ ⌘ K on a Mac; elsewhere Ctrl Alt
+/// K, with the command key chosen in Ctrl's place (Super Alt K).
+fn switch_keys(cx: &App) -> Vec<SharedString> {
+    if cfg!(target_os = "macos") {
+        return ["⌃", "⌘", "K"].map(SharedString::from).to_vec();
+    }
+    let (command, desktop) = crate::shared::command_key::current(cx);
+    let keys = command_key::keys("ctrl-cmd-k", "ctrl-alt-k", command, desktop);
+    command_key::display(&keys, desktop)
+        .split('+')
+        .map(|cap| SharedString::from(cap.to_owned()))
+        .collect()
 }

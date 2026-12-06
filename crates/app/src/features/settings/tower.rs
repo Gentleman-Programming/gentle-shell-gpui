@@ -113,6 +113,12 @@ impl SettingsView {
             );
         };
         let busy = self.tower.busy;
+        // Missing, and no pinned source to build it from: only an update of
+        // Gentle Shell brings it, so there is nothing to enable.
+        let unpinned = (!status.built)
+            .then_some(status.version.as_deref())
+            .flatten()
+            .filter(|version| gentle_core::tower::source(version).is_none());
         let (state, color) = match (&status.package, status.built) {
             (None, _) => (
                 language::text(cx, "settings.integrations.tower.shell_missing"),
@@ -154,18 +160,31 @@ impl SettingsView {
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, _, cx| this.refresh_tower(cx))),
                     )
-                    .when(status.package.is_some() && !status.built, |d| {
-                        d.child(
-                            ActionButton::new("tower-enable")
-                                .small()
-                                .primary()
-                                .icon(Icon::new(IconName::ArrowDown))
-                                .label(language::text(cx, "settings.integrations.tower.enable"))
-                                .disabled(busy)
-                                .on_click(cx.listener(|this, _, _, cx| this.enable_tower(cx))),
-                        )
-                    }),
+                    .when(
+                        status.package.is_some() && !status.built && unpinned.is_none(),
+                        |d| {
+                            d.child(
+                                ActionButton::new("tower-enable")
+                                    .small()
+                                    .primary()
+                                    .icon(Icon::new(IconName::ArrowDown))
+                                    .label(language::text(cx, "settings.integrations.tower.enable"))
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, _, cx| this.enable_tower(cx))),
+                            )
+                        },
+                    ),
             )
+            .when_some(unpinned, |d, version| {
+                d.child(div().pt_2().child(note(
+                    Tone::Warning,
+                    format!(
+                        "{} {version} {}",
+                        language::text(cx, "setup.tower.unpinned_prefix"),
+                        language::text(cx, "setup.tower.unpinned_suffix")
+                    ),
+                )))
+            })
             .when(busy, |d| {
                 d.child(
                     h_flex()

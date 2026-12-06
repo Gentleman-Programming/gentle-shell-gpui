@@ -818,15 +818,16 @@ fn glass_row(
 }
 
 /// Interface size: smaller and bigger a step at a time (also via the
-/// platform's shortcut keys), back to 100 %, and the size now.
+/// command key's shortcuts), back to 100 %, and the size now.
 fn interface_size_row(size: u16, cx: &App) -> Div {
+    use crate::app::shortcuts::command_hint;
     let keys = format!(
         "{} {} · {} {} · {} {}",
-        ui::shortcut("="),
+        command_hint("=", cx),
         language::text(cx, "settings.appearance.theme.size_keys_bigger"),
-        ui::shortcut("-"),
+        command_hint("-", cx),
         language::text(cx, "settings.appearance.theme.size_keys_smaller"),
-        ui::shortcut("0"),
+        command_hint("0", cx),
         language::text(cx, "settings.appearance.theme.size_keys_resets")
     );
     setting(

@@ -318,6 +318,7 @@ impl Render for TowerView {
             State::Building(line) => v_flex()
                 .gap_3()
                 .items_center()
+                .w_full()
                 .max_w(rems(36.))
                 .child(ui::spinner(gpui_kit::component::Size::Medium, ui::muted()))
                 .child(
@@ -339,6 +340,7 @@ impl Render for TowerView {
                 v_flex()
                     .gap_3()
                     .items_center()
+                    .w_full()
                     .max_w(rems(36.))
                     .child(div().text_sm().text_color(ui::fg()).child(if missing_web {
                         language::text(cx, "tower.failed.missing_web")

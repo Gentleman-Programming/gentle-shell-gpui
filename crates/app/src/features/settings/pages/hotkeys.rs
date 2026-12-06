@@ -7,16 +7,18 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 
 use crate::app::shortcuts::{self, Shortcut};
-use crate::shared::{language, ui};
+use crate::shared::{command_key, language, ui};
+use gentle_core::command_key::{CommandKey, Desktop};
 
 use super::super::{SettingsView, layout::section};
 
 pub(super) fn render(view: &SettingsView, cx: &App) -> Div {
     let query = view.shortcut_search.read(cx).value().to_string();
+    let command = command_key::current(cx);
     let rows = shortcuts::catalog();
     let matches: Vec<_> = rows
         .into_iter()
-        .filter(|row| row.matches_titled(&row.title(cx), &query))
+        .filter(|row| row.matches_titled(&row.title(cx), &query, command))
         .collect();
     let platform = if cfg!(target_os = "macos") {
         "macOS"
@@ -105,8 +107,11 @@ pub(super) fn render(view: &SettingsView, cx: &App) -> Div {
             .collect();
         if !group_rows.is_empty() {
             body = body.child(
-                section(icon, language::text(cx, title))
-                    .children(group_rows.into_iter().map(|row| shortcut_row(row, cx))),
+                section(icon, language::text(cx, title)).children(
+                    group_rows
+                        .into_iter()
+                        .map(|row| shortcut_row(row, command, cx)),
+                ),
             );
         }
     }
@@ -119,7 +124,7 @@ pub(super) fn render(view: &SettingsView, cx: &App) -> Div {
     )
 }
 
-fn shortcut_row(shortcut: Shortcut, cx: &App) -> Div {
+fn shortcut_row(shortcut: Shortcut, command: (CommandKey, Desktop), cx: &App) -> Div {
     h_flex()
         .min_w_0()
         .gap_2()
@@ -147,6 +152,6 @@ fn shortcut_row(shortcut: Shortcut, cx: &App) -> Div {
                 .font_family(ui::mono())
                 .text_xs()
                 .text_color(ui::fg())
-                .child(shortcut.display()),
+                .child(shortcut.display(command)),
         )
 }
