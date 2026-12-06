@@ -5620,6 +5620,132 @@ impl Backend {
     }
 }
 
+fn show_select(
+    view: &Entity<SessionView>,
+    cx: &mut VisualTestContext,
+    title: String,
+    options: &[&str],
+) {
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            vec![pi_rpc::Incoming::Ui(UiRequest {
+                id: "review".into(),
+                timeout: None,
+                method: UiMethod::Select {
+                    title,
+                    options: options.iter().map(|s| (*s).into()).collect(),
+                },
+            })],
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn extension_select_short_fits_without_scrolling(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    cx.simulate_resize(gpui_kit::size(px(900.), px(560.)));
+    show_select(&view, cx, "Pick one".into(), &["First", "Second"]);
+    let card = cx.debug_bounds("extension-dialog").unwrap();
+    let first = cx.debug_bounds("dialog-option-0").unwrap();
+    let last = cx.debug_bounds("dialog-option-1").unwrap();
+    let cancel = cx.debug_bounds("dialog-cancel").unwrap();
+    assert!(card.top() >= px(0.) && card.bottom() <= px(560.));
+    assert!(card.top() < first.top() && first.bottom() <= last.top());
+    assert!(last.bottom() < cancel.top() && cancel.bottom() < card.bottom());
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn extension_select_long_consent_scrolls_and_returns_original_option(cx: &mut TestAppContext) {
+    // A lower split: the window is taller than the space the session owns.
+    struct LowerPane(Entity<SessionView>);
+    impl Render for LowerPane {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            v_flex()
+                .size_full()
+                .justify_end()
+                .child(div().h(px(360.)).child(self.0.clone()))
+        }
+    }
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (host, cx) = cx.add_window_view(|window, cx| {
+        LowerPane(cx.new(|cx| {
+            let mut view = SessionView::new(std::env::temp_dir(), None, window, cx, false);
+            view.backend.started = true;
+            view
+        }))
+    });
+    let view = host.read_with(cx, |host, _| host.0.clone());
+    cx.simulate_resize(gpui_kit::size(px(900.), px(560.)));
+    cx.run_until_parked();
+    let composer = bounds(cx, "composer-box");
+    let options = [
+        "1. Review this change\nEffect: Reviews only this change; later medium- or high-risk changes ask again, and delivery needs separate approval.",
+        "2. Skip this time\nEffect: Skips only this change; no review record is created, and future reviews stay enabled.",
+        "3. Review and allow this session\nEffect: Reviews this change and allows later reviews in this session and repository; revoke anytime.",
+    ];
+    let title = format!(
+        "Review this candidate?\n\nReason: Shared access policy changed\nValue: Independent review before delivery\nRisk: Medium\nTarget: sha256:{}\nProjection: Current candidate only\n\nRisk evidence:\n- Changes a shared policy\n- Affects later reviews\n- Needs separate delivery approval\n\nOwnership: {}\nOff-path note: Check the projection before continuing\nCommand: git diff --stat",
+        "a".repeat(64),
+        "The candidate belongs to this repository; session consent does not authorize delivery. "
+            .repeat(7)
+    );
+    show_select(&view, cx, title, &options);
+    let pane = cx.debug_bounds(super::view::DROP_TARGET).unwrap();
+    let card = cx.debug_bounds("extension-dialog").unwrap();
+    let cancel = cx.debug_bounds("dialog-cancel").unwrap();
+    assert_eq!(pane.size.height, px(360.));
+    assert_eq!(bounds(cx, "composer-box"), composer);
+    assert!(
+        card.top() >= pane.top()
+            && card.bottom() <= composer.top()
+            && cancel.bottom() <= pane.bottom(),
+        "dialog {}..{}, Cancel {}..{}, pane {}..{}",
+        card.top(),
+        card.bottom(),
+        cancel.top(),
+        cancel.bottom(),
+        pane.top(),
+        pane.bottom()
+    );
+    cx.simulate_event(gpui_kit::ScrollEvent {
+        position: card.center(),
+        delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-2000.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert_eq!(bounds(cx, "dialog-cancel"), cancel);
+    let third = cx
+        .debug_bounds("dialog-option-2")
+        .expect("third option after scrolling");
+    assert!(
+        third.top() >= card.top() && third.bottom() <= cancel.top(),
+        "third: {third:?}, Cancel: {cancel:?}"
+    );
+    let backend = Backend::start(&view, cx);
+    click(cx, "dialog-option-2");
+    backend.settle(&view, cx, |read| {
+        read.iter().any(|kind| kind == "extension_ui_response")
+    });
+    let log = std::fs::read_to_string(&backend.log).unwrap();
+    backend.stop(&view, cx);
+    let reply = log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|record| record["type"] == "extension_ui_response")
+        .unwrap();
+    assert_eq!(
+        reply,
+        json!({"type":"extension_ui_response", "id":"review", "value":options[2]})
+    );
+}
+
 #[cfg(unix)]
 fn user_texts(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> Vec<String> {
     view.read_with(cx, |view, _| {

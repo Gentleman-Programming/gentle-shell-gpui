@@ -405,15 +405,9 @@ impl SessionView {
                         .autohide(false)
                 }
             };
-            self.toast_then(
-                note,
-                |this, cx| {
-                    if !this.todo.open {
-                        this.toggle_todo(cx);
-                    }
-                },
-                cx,
-            );
+            // A click only shows the agent: unfolding the list here left it
+            // open on every later visit to that tab.
+            self.toast(note, cx);
         }
     }
 

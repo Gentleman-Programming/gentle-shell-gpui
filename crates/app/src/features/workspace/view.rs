@@ -2360,7 +2360,7 @@ pub(super) mod tests {
 
     /// A toast an agent raised, clicked while another workspace shows: the
     /// window shows that agent (its workspace, its tab, its pane, focused)
-    /// and its task list unfolds, as the toast did before.
+    /// and its task list stays folded, so it isn't left open for later visits.
     #[gpui::test]
     fn toast_opens_agent_in_another_workspace(cx: &mut TestAppContext) {
         if isolated("features::workspace::view::tests::toast_opens_agent_in_another_workspace") {
@@ -2377,7 +2377,7 @@ pub(super) mod tests {
         click_toast(cx, toast);
         wcx.run_until_parked();
 
-        assert!(session.read_with(&wcx, |s, _| s.todo_open()));
+        assert!(!session.read_with(&wcx, |s, _| s.todo_open()));
         wcx.update(|window, cx| {
             let ws = workspace.read(cx);
             assert_eq!(ws.current, 0, "the agent's workspace");

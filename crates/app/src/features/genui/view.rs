@@ -134,8 +134,8 @@ impl Render for DiagramView {
         // Ask for the next frame only while something moves.
         let reduce = cx.reduce_motion();
         let motion_now = backdrop::motion_now(cx);
-        let active = window.is_window_active();
-        let marches = motion::may_move(active, reduce, motion_now);
+        let lets_move = backdrop::window_lets_move(window, cx);
+        let marches = motion::may_move(lets_move, reduce, motion_now);
         let visible = self.visible(rem);
         let marching_on_screen = self
             .working
@@ -144,7 +144,7 @@ impl Render for DiagramView {
             .zip(&shown.edges)
             .any(|(e, (p, _))| paint::animated(e.style) && p.bounds().intersects(&visible));
         if let Some(delay) =
-            motion::frame_delay(tweening, marching_on_screen, active, reduce, motion_now)
+            motion::frame_delay(tweening, marching_on_screen, lets_move, reduce, motion_now)
         {
             ui::request_frame_in(delay, window, cx);
         }

@@ -10,6 +10,7 @@ use std::rc::Rc;
 use gentle_core::{interface_size, keymap};
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::*;
+use shortcuts::command;
 
 use crate::features::workspace::{
     ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4, ActivateTab5, ActivateTab6,
@@ -145,6 +146,7 @@ pub fn run(
         crate::features::session::todo_style::init(cx);
         crate::features::session::thinking_view::init(cx);
         crate::shared::vim_keys::init(cx);
+        crate::shared::command_key::init(cx);
         crate::features::backend::init(cx);
         workspace::last_tab::init(cx);
         workspace::tab_order::init(cx);
@@ -384,6 +386,22 @@ pub fn bind_keys(cx: &mut App) -> Vec<String> {
     bind_keys_from(crate::shared::keymap::load(), cx)
 }
 
+/// The user's keymap as last read, so the command key setting binds the
+/// keys again without reading the file.
+struct LoadedKeymap(keymap::Keymap);
+
+impl Global for LoadedKeymap {}
+
+/// Bind every shortcut again from the keymap read last (the command key
+/// changed). What was wrong in the file was reported when it was read.
+pub fn rebind_keys(cx: &mut App) {
+    let user = cx
+        .try_global::<LoadedKeymap>()
+        .map(|loaded| loaded.0.clone())
+        .unwrap_or_default();
+    bind_keys_from(user, cx);
+}
+
 /// [`bind_keys`] with the user's keymap given, so tests don't need the file.
 pub(crate) fn bind_keys_from(user: keymap::Keymap, cx: &mut App) -> Vec<String> {
     if cx.has_global::<Foreign>() {
@@ -458,6 +476,7 @@ pub(crate) fn bind_keys_from(user: keymap::Keymap, cx: &mut App) -> Vec<String> 
     {
         messages.push(issue.describe());
     }
+    cx.set_global(LoadedKeymap(user));
     messages
 }
 
@@ -532,76 +551,79 @@ pub fn keymap_template(leader: &Option<String>, cx: &App) -> String {
 
 crate::app::shortcuts::define_shortcuts! {
     bind_app_shortcuts, shortcut_catalog;
-    ("Workspaces & tabs", "New agent tab", if cfg!(target_os = "macos") { "cmd-t" } else { "ctrl-t" }, NewTab, None),
+    // `command(mac, other)`: a ⌘ chord, spelled with Ctrl off macOS, where
+    // on Linux Configuration › Keyboard › Command key can move it to Super
+    // (`gentle_core::command_key`). Other keys are the same with either.
+    ("Workspaces & tabs", "New agent tab", command("cmd-t", "ctrl-t"), NewTab, None),
     ("Workspaces & tabs", "Toggle floating terminal", "ctrl-`", workspace::ToggleFloatingTerminal, None),
-    ("Workspaces & tabs", "New terminal tab", if cfg!(target_os = "macos") { "cmd-shift-t" } else { "ctrl-shift-t" }, NewTerminalTab, None),
-    ("Workspaces & tabs", "New canvas tab", if cfg!(target_os = "macos") { "cmd-shift-e" } else { "ctrl-alt-shift-e" }, NewCanvasTab, None),
-    ("Workspaces & tabs", "Close pane", if cfg!(target_os = "macos") { "cmd-w" } else { "ctrl-w" }, ClosePane, None),
-    ("Workspaces & tabs", "Close tab", if cfg!(target_os = "macos") { "cmd-shift-w" } else { "ctrl-shift-w" }, CloseTab, None),
-    ("Workspaces & tabs", "Reopen closed pane or tab", if cfg!(target_os = "macos") { "cmd-alt-t" } else { "ctrl-alt-shift-t" }, ReopenClosed, None),
+    ("Workspaces & tabs", "New terminal tab", command("cmd-shift-t", "ctrl-shift-t"), NewTerminalTab, None),
+    ("Workspaces & tabs", "New canvas tab", command("cmd-shift-e", "ctrl-alt-shift-e"), NewCanvasTab, None),
+    ("Workspaces & tabs", "Close pane", command("cmd-w", "ctrl-w"), ClosePane, None),
+    ("Workspaces & tabs", "Close tab", command("cmd-shift-w", "ctrl-shift-w"), CloseTab, None),
+    ("Workspaces & tabs", "Reopen closed pane or tab", command("cmd-alt-t", "ctrl-alt-shift-t"), ReopenClosed, None),
     ("Workspaces & tabs", "Next tab", "ctrl-tab", NextTab, None),
     ("Workspaces & tabs", "Previous tab", "ctrl-shift-tab", PrevTab, None),
-    ("Workspaces & tabs", "Tile pane", if cfg!(target_os = "macos") { "cmd-d" } else { "ctrl-shift-d" }, TilePane, None),
-    ("Workspaces & tabs", "Split down", if cfg!(target_os = "macos") { "cmd-shift-d" } else { "ctrl-shift-e" }, SplitDown, None),
-    ("Workspaces & tabs", "Focus next pane", if cfg!(target_os = "macos") { "cmd-]" } else { "ctrl-]" }, FocusNextPane, None),
-    ("Workspaces & tabs", "Focus previous pane", if cfg!(target_os = "macos") { "cmd-[" } else { "ctrl-[" }, FocusPrevPane, None),
+    ("Workspaces & tabs", "Tile pane", command("cmd-d", "ctrl-shift-d"), TilePane, None),
+    ("Workspaces & tabs", "Split down", command("cmd-shift-d", "ctrl-shift-e"), SplitDown, None),
+    ("Workspaces & tabs", "Focus next pane", command("cmd-]", "ctrl-]"), FocusNextPane, None),
+    ("Workspaces & tabs", "Focus previous pane", command("cmd-[", "ctrl-["), FocusPrevPane, None),
     #[cfg(not(target_os = "macos"))]
     ("Workspaces & tabs", "Focus next pane (alternative)", "f6", FocusNextPane, None),
     #[cfg(not(target_os = "macos"))]
     ("Workspaces & tabs", "Focus previous pane (alternative)", "shift-f6", FocusPrevPane, None),
-    ("Navigation", "Toggle Files sidebar", if cfg!(target_os = "macos") { "cmd-b" } else { "ctrl-b" }, ToggleSidebar, None),
-    ("Workspaces & tabs", "Go to tab 1", if cfg!(target_os = "macos") { "cmd-1" } else { "ctrl-1" }, ActivateTab1, None),
-    ("Workspaces & tabs", "Go to tab 2", if cfg!(target_os = "macos") { "cmd-2" } else { "ctrl-2" }, ActivateTab2, None),
-    ("Workspaces & tabs", "Go to tab 3", if cfg!(target_os = "macos") { "cmd-3" } else { "ctrl-3" }, ActivateTab3, None),
-    ("Workspaces & tabs", "Go to tab 4", if cfg!(target_os = "macos") { "cmd-4" } else { "ctrl-4" }, ActivateTab4, None),
-    ("Workspaces & tabs", "Go to tab 5", if cfg!(target_os = "macos") { "cmd-5" } else { "ctrl-5" }, ActivateTab5, None),
-    ("Workspaces & tabs", "Go to tab 6", if cfg!(target_os = "macos") { "cmd-6" } else { "ctrl-6" }, ActivateTab6, None),
-    ("Workspaces & tabs", "Go to tab 7", if cfg!(target_os = "macos") { "cmd-7" } else { "ctrl-7" }, ActivateTab7, None),
-    ("Workspaces & tabs", "Go to tab 8", if cfg!(target_os = "macos") { "cmd-8" } else { "ctrl-8" }, ActivateTab8, None),
-    ("Workspaces & tabs", "Go to last tab", if cfg!(target_os = "macos") { "cmd-9" } else { "ctrl-9" }, ActivateTab9, None),
+    ("Navigation", "Toggle Files sidebar", command("cmd-b", "ctrl-b"), ToggleSidebar, None),
+    ("Workspaces & tabs", "Go to tab 1", command("cmd-1", "ctrl-1"), ActivateTab1, None),
+    ("Workspaces & tabs", "Go to tab 2", command("cmd-2", "ctrl-2"), ActivateTab2, None),
+    ("Workspaces & tabs", "Go to tab 3", command("cmd-3", "ctrl-3"), ActivateTab3, None),
+    ("Workspaces & tabs", "Go to tab 4", command("cmd-4", "ctrl-4"), ActivateTab4, None),
+    ("Workspaces & tabs", "Go to tab 5", command("cmd-5", "ctrl-5"), ActivateTab5, None),
+    ("Workspaces & tabs", "Go to tab 6", command("cmd-6", "ctrl-6"), ActivateTab6, None),
+    ("Workspaces & tabs", "Go to tab 7", command("cmd-7", "ctrl-7"), ActivateTab7, None),
+    ("Workspaces & tabs", "Go to tab 8", command("cmd-8", "ctrl-8"), ActivateTab8, None),
+    ("Workspaces & tabs", "Go to last tab", command("cmd-9", "ctrl-9"), ActivateTab9, None),
     // Beside the panes' ⌘] / ⌘[: ⌃⌘ moves between workspaces (like ⌃⌘K, the
     // switcher) and ⌥⌘ between agent tabs; ⌘⌥↑/↓ add a text field's cursors.
     // Off macOS Page Down / Up: Ctrl+Alt+[ is AltGr+[ on Windows (a character
     // on Spanish and German layouts) and Ctrl+Alt+↑/↓ switch desktops on Linux.
-    ("Workspaces & tabs", "Next workspace", if cfg!(target_os = "macos") { "ctrl-cmd-]" } else { "ctrl-alt-pagedown" }, NextWorkspace, None),
-    ("Workspaces & tabs", "Previous workspace", if cfg!(target_os = "macos") { "ctrl-cmd-[" } else { "ctrl-alt-pageup" }, PrevWorkspace, None),
-    ("Workspaces & tabs", "Next agent", if cfg!(target_os = "macos") { "alt-cmd-]" } else { "ctrl-shift-pagedown" }, NextAgent, None),
-    ("Workspaces & tabs", "Previous agent", if cfg!(target_os = "macos") { "alt-cmd-[" } else { "ctrl-shift-pageup" }, PrevAgent, None),
+    ("Workspaces & tabs", "Next workspace", command("ctrl-cmd-]", "ctrl-alt-pagedown"), NextWorkspace, None),
+    ("Workspaces & tabs", "Previous workspace", command("ctrl-cmd-[", "ctrl-alt-pageup"), PrevWorkspace, None),
+    ("Workspaces & tabs", "Next agent", command("alt-cmd-]", "ctrl-shift-pagedown"), NextAgent, None),
+    ("Workspaces & tabs", "Previous agent", command("alt-cmd-[", "ctrl-shift-pageup"), PrevAgent, None),
     // Workspace N: ⌃⌘1…9; off macOS Alt+1…9 (Ctrl+Alt+digit is AltGr, which
     // types @ or # on many layouts).
-    ("Workspaces & tabs", "Go to workspace 1", if cfg!(target_os = "macos") { "ctrl-cmd-1" } else { "alt-1" }, GoToWorkspace1, None),
-    ("Workspaces & tabs", "Go to workspace 2", if cfg!(target_os = "macos") { "ctrl-cmd-2" } else { "alt-2" }, GoToWorkspace2, None),
-    ("Workspaces & tabs", "Go to workspace 3", if cfg!(target_os = "macos") { "ctrl-cmd-3" } else { "alt-3" }, GoToWorkspace3, None),
-    ("Workspaces & tabs", "Go to workspace 4", if cfg!(target_os = "macos") { "ctrl-cmd-4" } else { "alt-4" }, GoToWorkspace4, None),
-    ("Workspaces & tabs", "Go to workspace 5", if cfg!(target_os = "macos") { "ctrl-cmd-5" } else { "alt-5" }, GoToWorkspace5, None),
-    ("Workspaces & tabs", "Go to workspace 6", if cfg!(target_os = "macos") { "ctrl-cmd-6" } else { "alt-6" }, GoToWorkspace6, None),
-    ("Workspaces & tabs", "Go to workspace 7", if cfg!(target_os = "macos") { "ctrl-cmd-7" } else { "alt-7" }, GoToWorkspace7, None),
-    ("Workspaces & tabs", "Go to workspace 8", if cfg!(target_os = "macos") { "ctrl-cmd-8" } else { "alt-8" }, GoToWorkspace8, None),
-    ("Workspaces & tabs", "Go to last workspace", if cfg!(target_os = "macos") { "ctrl-cmd-9" } else { "alt-9" }, GoToWorkspace9, None),
+    ("Workspaces & tabs", "Go to workspace 1", command("ctrl-cmd-1", "alt-1"), GoToWorkspace1, None),
+    ("Workspaces & tabs", "Go to workspace 2", command("ctrl-cmd-2", "alt-2"), GoToWorkspace2, None),
+    ("Workspaces & tabs", "Go to workspace 3", command("ctrl-cmd-3", "alt-3"), GoToWorkspace3, None),
+    ("Workspaces & tabs", "Go to workspace 4", command("ctrl-cmd-4", "alt-4"), GoToWorkspace4, None),
+    ("Workspaces & tabs", "Go to workspace 5", command("ctrl-cmd-5", "alt-5"), GoToWorkspace5, None),
+    ("Workspaces & tabs", "Go to workspace 6", command("ctrl-cmd-6", "alt-6"), GoToWorkspace6, None),
+    ("Workspaces & tabs", "Go to workspace 7", command("ctrl-cmd-7", "alt-7"), GoToWorkspace7, None),
+    ("Workspaces & tabs", "Go to workspace 8", command("ctrl-cmd-8", "alt-8"), GoToWorkspace8, None),
+    ("Workspaces & tabs", "Go to last workspace", command("ctrl-cmd-9", "alt-9"), GoToWorkspace9, None),
     // Focus chords. Off macOS never bind plain ctrl-letter globally:
     // ctrl-l is the terminal's clear screen.
-    ("Navigation", "Focus composer", if cfg!(target_os = "macos") { "cmd-l" } else { "ctrl-shift-l" }, FocusComposer, None),
-    ("Navigation", "Focus Files", if cfg!(target_os = "macos") { "cmd-shift-b" } else { "ctrl-shift-b" }, FocusFiles, None),
-    ("Navigation", "Focus Changes", if cfg!(target_os = "macos") { "cmd-shift-g" } else { "ctrl-shift-g" }, FocusChanges, None),
-    ("Navigation", "Quit application", if cfg!(target_os = "macos") { "cmd-q" } else { "ctrl-q" }, Quit, None),
+    ("Navigation", "Focus composer", command("cmd-l", "ctrl-shift-l"), FocusComposer, None),
+    ("Navigation", "Focus Files", command("cmd-shift-b", "ctrl-shift-b"), FocusFiles, None),
+    ("Navigation", "Focus Changes", command("cmd-shift-g", "ctrl-shift-g"), FocusChanges, None),
+    ("Navigation", "Quit application", command("cmd-q", "ctrl-q"), Quit, None),
     ("Navigation", "Close overlay", "escape", workspace::CloseOverlay, Some("GentleWorkspace")),
     ("Navigation", "Restore maximized browser card", "escape", crate::features::browser::RestoreCard, Some(crate::features::browser::CONTEXT)),
     ("Agents", "Dismiss, or press twice to stop the response", "escape", session::Abort, Some("GentleSession && !pane_mode")),
-    ("Agents", "Stop response", if cfg!(target_os = "macos") { "cmd-." } else { "ctrl-." }, session::Stop, Some(session::CONTEXT)),
-    ("Agents", "Toggle Agents panel", if cfg!(target_os = "macos") { "cmd-shift-a" } else { "ctrl-shift-a" }, session::ToggleAgents, Some(session::CONTEXT)),
+    ("Agents", "Stop response", command("cmd-.", "ctrl-."), session::Stop, Some(session::CONTEXT)),
+    ("Agents", "Toggle Agents panel", command("cmd-shift-a", "ctrl-shift-a"), session::ToggleAgents, Some(session::CONTEXT)),
     // ⌘N in an agent: a new session in a new agent tab, as ⌘T, never in
     // place of the conversation it shows.
-    ("Agents", "New session (new tab)", if cfg!(target_os = "macos") { "cmd-n" } else { "ctrl-n" }, NewTab, Some(session::CONTEXT)),
-    ("Navigation", "Command palette", if cfg!(target_os = "macos") { "cmd-k" } else { "ctrl-k" }, workspace::OpenPalette, None),
-    ("Navigation", "Open folder", if cfg!(target_os = "macos") { "cmd-o" } else { "ctrl-o" }, workspace::OpenExplorer, None),
-    ("Navigation", "Switch workspace", if cfg!(target_os = "macos") { "ctrl-cmd-k" } else { "ctrl-alt-k" }, workspace::OpenWorkspaces, None),
-    ("Navigation", "Sessions", if cfg!(target_os = "macos") { "cmd-shift-o" } else { "ctrl-shift-o" }, workspace::OpenSessions, None),
-    ("Navigation", "Configuration", if cfg!(target_os = "macos") { "cmd-," } else { "ctrl-," }, workspace::OpenSettings, None),
-    ("Interface", "", if cfg!(target_os = "macos") { "cmd-=" } else { "ctrl-=" }, ZoomIn, None),
-    ("Interface", "Zoom in", if cfg!(target_os = "macos") { "cmd-+" } else { "ctrl-+" }, ZoomIn, None),
-    ("Interface", "", if cfg!(target_os = "macos") { "cmd-shift-=" } else { "ctrl-shift-=" }, ZoomIn, None),
-    ("Interface", "Zoom out", if cfg!(target_os = "macos") { "cmd--" } else { "ctrl--" }, ZoomOut, None),
-    ("Interface", "Reset zoom", if cfg!(target_os = "macos") { "cmd-0" } else { "ctrl-0" }, ActualSize, None),
+    ("Agents", "New session (new tab)", command("cmd-n", "ctrl-n"), NewTab, Some(session::CONTEXT)),
+    ("Navigation", "Command palette", command("cmd-k", "ctrl-k"), workspace::OpenPalette, None),
+    ("Navigation", "Open folder", command("cmd-o", "ctrl-o"), workspace::OpenExplorer, None),
+    ("Navigation", "Switch workspace", command("ctrl-cmd-k", "ctrl-alt-k"), workspace::OpenWorkspaces, None),
+    ("Navigation", "Sessions", command("cmd-shift-o", "ctrl-shift-o"), workspace::OpenSessions, None),
+    ("Navigation", "Configuration", command("cmd-,", "ctrl-,"), workspace::OpenSettings, None),
+    ("Interface", "", command("cmd-=", "ctrl-="), ZoomIn, None),
+    ("Interface", "Zoom in", command("cmd-+", "ctrl-+"), ZoomIn, None),
+    ("Interface", "", command("cmd-shift-=", "ctrl-shift-="), ZoomIn, None),
+    ("Interface", "Zoom out", command("cmd--", "ctrl--"), ZoomOut, None),
+    ("Interface", "Reset zoom", command("cmd-0", "ctrl-0"), ActualSize, None),
     // Ctrl+Insert / Shift+Insert, the Windows and Linux alternatives to
     // Ctrl+C / Ctrl+V in text: Copy copies what Ctrl+C would (the focused
     // text field's selection, or text selected in the conversation), Paste
@@ -1553,5 +1575,75 @@ mod tests {
         };
         assert_eq!(resolve(cx, new_session), [NewTab.name()]);
         assert_eq!(resolve(cx, new_tab), [NewTab.name()]);
+    }
+
+    /// With Super as the command key the app's shortcuts answer to Super and
+    /// their Ctrl chords reach terminals and the composer; a chord the
+    /// desktop keeps stays on Ctrl, and choosing Ctrl again binds the keys
+    /// back at once. The desktop is GNOME whatever the system running this.
+    #[gpui::test]
+    fn super_as_the_command_key_frees_ctrl_and_moves_back(cx: &mut gpui_kit::TestAppContext) {
+        use gentle_core::command_key::{CommandKey, Desktop};
+        use gpui::{KeyContext, Keystroke};
+        use gpui_kit::Action as _;
+
+        use crate::features::session;
+        use crate::features::workspace::{ClosePane, NewTab, NewTerminalTab, OpenPalette};
+        use crate::shared::command_key;
+
+        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            command_key::set_for_test(CommandKey::Super, Desktop::Gnome, cx);
+            bind_keys_from(keymap::Keymap::default(), cx);
+        });
+        let workspace = KeyContext::parse("GentleWorkspace").unwrap();
+        let in_agent = [
+            workspace.clone(),
+            KeyContext::parse(session::CONTEXT).unwrap(),
+        ];
+        let in_terminal = [workspace, KeyContext::parse("Terminal").unwrap()];
+        let resolve =
+            |cx: &mut gpui_kit::TestAppContext, keys: &'static str, stack: &[KeyContext]| {
+                let input = [Keystroke::parse(keys).unwrap()];
+                cx.update(|cx| {
+                    cx.key_bindings()
+                        .borrow()
+                        .bindings_for_input(&input, stack)
+                        .0
+                        .iter()
+                        .map(|b| b.action().name().to_string())
+                        .collect::<Vec<_>>()
+                })
+            };
+        let app_actions = [
+            OpenPalette.name(),
+            ClosePane.name(),
+            NewTab.name(),
+            NewTerminalTab.name(),
+            session::Stop.name(),
+        ];
+        for stack in [&in_agent[..], &in_terminal[..]] {
+            for keys in ["ctrl-k", "ctrl-w", "ctrl-t", "ctrl-shift-t", "ctrl-."] {
+                let run = resolve(cx, keys, stack);
+                assert!(
+                    !run.iter().any(|name| app_actions.contains(&name.as_str())),
+                    "{keys} still runs {run:?}"
+                );
+            }
+            assert_eq!(resolve(cx, "super-k", stack), [OpenPalette.name()]);
+            assert_eq!(resolve(cx, "super-w", stack), [ClosePane.name()]);
+            assert_eq!(resolve(cx, "super-shift-t", stack), [NewTerminalTab.name()]);
+        }
+        assert_eq!(resolve(cx, "super-.", &in_agent), [session::Stop.name()]);
+        // GNOME's Super+N focuses a notification: a new session stays on Ctrl+N.
+        assert_eq!(resolve(cx, "ctrl-n", &in_agent), [NewTab.name()]);
+        assert!(resolve(cx, "super-n", &in_agent).is_empty());
+
+        cx.update(|cx| {
+            command_key::set_for_test(CommandKey::Ctrl, Desktop::Gnome, cx);
+            super::rebind_keys(cx);
+        });
+        assert_eq!(resolve(cx, "ctrl-k", &in_agent), [OpenPalette.name()]);
+        assert!(resolve(cx, "super-k", &in_agent).is_empty());
     }
 }

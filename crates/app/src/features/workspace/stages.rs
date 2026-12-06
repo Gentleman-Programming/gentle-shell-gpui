@@ -1835,6 +1835,37 @@ mod tests {
         Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
     }
 
+    /// Toasts draw over the page; its native view would hide them, so it
+    /// hides while one is up and comes back when they are gone.
+    #[gpui::test]
+    fn a_toast_hides_the_page_under_it(cx: &mut TestAppContext) {
+        use super::super::view::tests::workspace_window;
+        use gpui_kit::VisualTestContext;
+        use gpui_kit::component::{WindowExt as _, notification::Notification};
+
+        let (workspace, mut cx) = workspace_window(cx);
+        let page = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_web("about:blank#toast".into(), None, true, window, cx);
+                ws.stage_for("about:blank#toast", cx).unwrap().1
+            })
+        });
+        let covered = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            page.read_with(cx, |p, cx| p.surface().read(cx).is_covered())
+        };
+        assert!(!covered(&mut cx), "nothing is over the page yet");
+        cx.update(|window, cx| {
+            window.push_notification(Notification::warning("Blocked: T12").autohide(false), cx)
+        });
+        assert!(covered(&mut cx), "the page must not draw over the toast");
+        cx.update(|window, cx| window.clear_notifications(cx));
+        // It still draws while it slides out.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        assert!(!covered(&mut cx), "the page comes back with the toast gone");
+    }
+
     /// Insertion order is deliberately the opposite of paint order: even a
     /// newer dock sits behind the float. Only the float's header overlaps.
     #[gpui::test]

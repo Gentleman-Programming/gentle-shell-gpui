@@ -280,7 +280,7 @@ impl SettingsPage {
                 "settings-nav-keyboard-keymap",
                 "settings.nav.keyboard.keymap",
                 "settings.nav.keyboard.keymap.description",
-                "keyboard keymap keybindings key bindings leader ctrl space reload vim keys navigation lists file",
+                "keyboard keymap keybindings key bindings leader ctrl space reload vim keys navigation lists file command key super windows win meta",
             ),
             Self::KeyboardShortcuts => (
                 C::Keyboard,

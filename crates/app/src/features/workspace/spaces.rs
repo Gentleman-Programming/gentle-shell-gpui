@@ -657,6 +657,48 @@ mod tests {
         assert_eq!(roots.borrow().as_slice(), std::slice::from_ref(&folder.0));
     }
 
+    /// Open here (⌘↵) in the explorer opens Gentle Shell in that folder: a
+    /// new workspace comes with an agent tab, shown; choosing the same folder
+    /// again shows that agent instead of opening a second one.
+    #[gpui::test]
+    fn open_here_opens_an_agent_in_the_folder(cx: &mut TestAppContext) {
+        let folder = Folder::new("open-here");
+        // A folder that's gone, so the agent starts no backend.
+        let chosen = folder.0.join("gone");
+        type Captured = Entity<Workspace>;
+        let captured: Rc<RefCell<Option<Captured>>> = Rc::default();
+        let out = captured.clone();
+        with_workspace(cx, Vec::new(), 0, move |_, _, cx| {
+            *out.borrow_mut() = Some(cx.entity());
+        });
+        let workspace = captured.borrow_mut().take().unwrap();
+        for _ in 0..2 {
+            cx.update(|cx| {
+                let window = cx.windows()[0];
+                window
+                    .update(cx, |_, window, cx| {
+                        workspace.update(cx, |ws, cx| ws.open_explorer(window, cx))
+                    })
+                    .unwrap();
+                let Some((Overlay::Explorer(view), _)) = &workspace.read(cx).overlay else {
+                    panic!("the explorer must be open");
+                };
+                let chosen = chosen.clone();
+                view.clone()
+                    .update(cx, |_, cx| cx.emit(ExplorerEvent::OpenAgent(chosen)));
+            });
+            cx.run_until_parked();
+            cx.read(|cx| {
+                let ws = workspace.read(cx);
+                assert_eq!(ws.spaces.len(), 1);
+                assert_eq!(ws.spaces[ws.current].tabs.len(), 1, "one agent, never two");
+                let pane = ws.focused_pane().expect("the agent is shown");
+                assert_eq!(ws.panes[&pane].item.kind, PaneKind::Agent);
+                assert!(ws.overlay.is_none());
+            });
+        }
+    }
+
     /// A tab opened with its own folder while no workspace is open (a file
     /// from the explorer, a resumed session, a setup terminal) makes that
     /// folder the first workspace.

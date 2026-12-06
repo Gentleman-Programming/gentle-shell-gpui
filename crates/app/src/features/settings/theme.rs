@@ -21,7 +21,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::SettingsView;
-use super::layout::{Tone, note, section, setting};
+use super::layout::{Tone, note, section, setting, switch};
 use crate::shared::backdrop::{self, SHARE_EXTENSION};
 use crate::shared::{language, themes, ui};
 
@@ -287,8 +287,8 @@ impl SettingsView {
     }
 
     /// Visual effects: the window's glass (Transparency, Blur and Opacity
-    /// sliders), the theme's decorations and scene motion, typing kisses
-    /// and the panel edges.
+    /// sliders), the theme's decorations and scene motion, motion in the
+    /// background, typing kisses and the panel edges.
     pub(super) fn effects_section(&self, cx: &mut Context<Self>) -> Div {
         let state = cx.global::<themes::Themes>();
         let glass = state.glass;
@@ -399,6 +399,19 @@ impl SettingsView {
                     ),
             ))
         })
+        // Always offered: it covers Agent UI motion too, not only scenes.
+        .child(setting(
+            language::text(cx, "settings.appearance.theme.animate_unfocused"),
+            Some(language::text(cx, "settings.appearance.theme.animate_unfocused_hint").into()),
+            switch(
+                "animate-unfocused",
+                backdrop::animate_unfocused(cx),
+                cx.listener(|_, on: &bool, _, cx| {
+                    backdrop::set_animate_unfocused(*on, cx);
+                    cx.notify();
+                }),
+            ),
+        ))
         .child({
             let choice = crate::shared::kisses::typing(cx);
             let labels: Vec<String> = TypingKisses::ALL
@@ -805,15 +818,16 @@ fn glass_row(
 }
 
 /// Interface size: smaller and bigger a step at a time (also via the
-/// platform's shortcut keys), back to 100 %, and the size now.
+/// command key's shortcuts), back to 100 %, and the size now.
 fn interface_size_row(size: u16, cx: &App) -> Div {
+    use crate::app::shortcuts::command_hint;
     let keys = format!(
         "{} {} · {} {} · {} {}",
-        ui::shortcut("="),
+        command_hint("=", cx),
         language::text(cx, "settings.appearance.theme.size_keys_bigger"),
-        ui::shortcut("-"),
+        command_hint("-", cx),
         language::text(cx, "settings.appearance.theme.size_keys_smaller"),
-        ui::shortcut("0"),
+        command_hint("0", cx),
         language::text(cx, "settings.appearance.theme.size_keys_resets")
     );
     setting(

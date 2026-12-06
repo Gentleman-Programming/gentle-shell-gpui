@@ -3,8 +3,9 @@
 //! sandboxed in [`scene`]. The panes are glass, so it shows through them at
 //! the window's transparency.
 //!
-//! The scene moves only while the window is focused, and holds still with
-//! reduced motion or a speed of 0. With the decorations hidden
+//! The scene moves only while the window is focused (or behind it too, when
+//! the person keeps motion running: [`animate_unfocused`]), and holds still
+//! with reduced motion or a speed of 0. With the decorations hidden
 //! ([`ThemeDecorations`]) nothing draws and no scene runs.
 
 mod effects;
@@ -254,8 +255,25 @@ impl Global for PowerNow {}
 /// How often the power state is read again.
 const POWER_POLL: Duration = Duration::from_secs(20);
 
-/// Read the saved motion and decorations choices, and keep following the
-/// power state.
+/// Whether motion keeps running while the window is in the background, the
+/// person's choice in Configuration › Appearance, saved as
+/// `animateWhenUnfocused` (`true` or `false`) in the app's settings file.
+/// Missing means off: motion rests while the window is behind.
+const UNFOCUSED_KEY: &str = "animateWhenUnfocused";
+
+struct UnfocusedChoice(bool);
+
+impl Global for UnfocusedChoice {}
+
+/// The saved [`UNFOCUSED_KEY`]: off unless it is `true`.
+fn read_animate_unfocused(path: &std::path::Path) -> bool {
+    crate::shared::themes::read_key(path, UNFOCUSED_KEY)
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false)
+}
+
+/// Read the saved motion, decorations and background motion choices, and
+/// keep following the power state.
 pub fn init(cx: &mut App) {
     let store = crate::shared::themes::store_path();
     let saved = store
@@ -275,6 +293,9 @@ pub fn init(cx: &mut App) {
     cx.set_global(DecorationsChoice(ThemeDecorations::from_json(
         decorations.as_ref(),
     )));
+    cx.set_global(UnfocusedChoice(
+        store.as_deref().is_some_and(read_animate_unfocused),
+    ));
     cx.set_global(PowerNow(power::current()));
     cx.spawn(async move |cx| {
         loop {
@@ -343,6 +364,58 @@ pub fn set_motion(motion: Motion, cx: &mut App) {
             })
             .detach();
     }
+}
+
+/// Whether motion keeps running while the window is in the background, by
+/// the person's choice.
+pub fn animate_unfocused(cx: &App) -> bool {
+    cx.try_global::<UnfocusedChoice>().is_some_and(|c| c.0)
+}
+
+/// Choose and save whether motion keeps running while the window is in the
+/// background.
+pub fn set_animate_unfocused(on: bool, cx: &mut App) {
+    cx.set_global(UnfocusedChoice(on));
+    cx.refresh_windows();
+    if let Some(path) = crate::shared::themes::store_path() {
+        cx.background_executor()
+            .spawn(async move {
+                let _ = crate::shared::themes::write_key(&path, UNFOCUSED_KEY, on.into());
+            })
+            .detach();
+    }
+}
+
+/// Whether a window lets looping motion run: it is in front, or the person
+/// chose to keep motion going behind it.
+pub fn lets_move(window_active: bool, animate_unfocused: bool) -> bool {
+    window_active || animate_unfocused
+}
+
+/// [`lets_move`] for `window` now.
+pub fn window_lets_move(window: &Window, cx: &App) -> bool {
+    lets_move(window.is_window_active(), animate_unfocused(cx))
+}
+
+/// Whether a scene moves: motion isn't Still, the theme gives it a speed and
+/// the system doesn't ask for reduced motion; then a window in front moves
+/// until it rests for want of input ([`IDLE`]), and a window behind only
+/// when the person keeps motion running there ([`animate_unfocused`]),
+/// where no input ever comes.
+fn scene_moves(
+    motion: Motion,
+    speed: f32,
+    idle: bool,
+    window_active: bool,
+    animate_unfocused: bool,
+    reduce: bool,
+) -> bool {
+    let window_lets_it = if window_active {
+        !idle
+    } else {
+        animate_unfocused
+    };
+    motion != Motion::Still && speed > 0. && window_lets_it && !reduce
 }
 
 /// Whether themes draw their decorations, by the person's choice.
@@ -452,12 +525,29 @@ impl Render for Shell {
             .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _, cx| this.touched(cx)))
             .on_scroll(cx.listener(|this, _: &ScrollEvent, _, cx| this.touched(cx)))
             .children(layer.map(|l| l.element))
-            .child(
-                self.content
-                    .clone()
-                    .cached(StyleRefinement::default().size_full()),
-            )
+            .child(content(&self.content))
     }
+}
+
+/// The workspace inside the shell: cached, so a scene's frames don't render
+/// it again.
+#[cfg(not(windows))]
+fn content(content: &AnyView) -> AnyElement {
+    content
+        .clone()
+        .cached(StyleRefinement::default().size_full())
+        .into_any_element()
+}
+
+/// On Windows the workspace renders with every frame. Windows asks the app
+/// which window control (minimize, maximize, close, title-bar drag) is under
+/// the pointer, and GPUI answers from the control areas painted in the last
+/// frame; a cached view's reused paint leaves those areas out
+/// (`Window::reuse_paint` in GPUI), so while a scene moves the title bar's
+/// buttons stop answering (#543). Cache it here too once GPUI replays them.
+#[cfg(windows)]
+fn content(content: &AnyView) -> AnyElement {
+    content.clone().into_any_element()
 }
 
 /// The backdrop layer, and whether its scene moves.
@@ -474,11 +564,14 @@ fn layer(idle: bool, window: &mut Window, cx: &mut App) -> Option<Layer> {
     let backdrop = shown(cx)?.clone();
     let theme = cx.global::<Themes>().active_theme().clone();
     let motion = motion_now(cx);
-    let moving = motion != Motion::Still
-        && backdrop.speed > 0.
-        && !idle
-        && window.is_window_active()
-        && !cx.reduce_motion();
+    let moving = scene_moves(
+        motion,
+        backdrop.speed,
+        idle,
+        window.is_window_active(),
+        animate_unfocused(cx),
+        cx.reduce_motion(),
+    );
 
     // Kept while the layer renders, so the scene stops with the window or the theme.
     let slot = window.use_keyed_state("theme-backdrop", cx, |_, _| Slot::default());
@@ -1222,5 +1315,69 @@ fn paint_frame(
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
+    use super::{
+        Motion, Power, UNFOCUSED_KEY, eased, lets_move, read_animate_unfocused, scene_moves,
+    };
+
+    #[test]
+    fn a_window_behind_rests_motion_unless_the_person_keeps_it() {
+        // Off (the default): only a window in front lets motion run.
+        assert!(lets_move(true, false));
+        assert!(!lets_move(false, false));
+        // On: a window behind keeps it running too.
+        assert!(lets_move(false, true));
+        assert!(lets_move(true, true));
+    }
+
+    #[test]
+    fn a_scene_behind_moves_only_when_chosen_and_nothing_stops_it() {
+        // (motion, speed, idle, window_active, animate_unfocused, reduce)
+        assert!(!scene_moves(Motion::Calm, 1., false, false, false, false));
+        assert!(scene_moves(Motion::Calm, 1., false, false, true, false));
+        // Reduced motion, Still, saving power or no speed still win.
+        assert!(!scene_moves(Motion::Calm, 1., false, false, true, true));
+        assert!(!scene_moves(Motion::Still, 1., false, false, true, false));
+        let saving = eased(Motion::Fluid, Power::Saving);
+        assert!(!scene_moves(saving, 1., false, false, true, false));
+        assert!(!scene_moves(Motion::Calm, 0., false, false, true, false));
+    }
+
+    #[test]
+    fn a_kept_scene_behind_never_rests_for_want_of_input() {
+        // Nobody touches a window behind: kept moving, it doesn't rest.
+        assert!(scene_moves(Motion::Calm, 1., true, false, true, false));
+        // In front, an untouched window still rests, with or without it.
+        assert!(!scene_moves(Motion::Calm, 1., true, true, true, false));
+        assert!(!scene_moves(Motion::Calm, 1., true, true, false, false));
+        assert!(scene_moves(Motion::Calm, 1., false, true, false, false));
+    }
+
+    #[test]
+    fn animate_when_unfocused_is_off_until_saved_on() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "gentle-backdrop-unfocused-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        // No file, then a file without the key: off.
+        assert!(!read_animate_unfocused(&path));
+        crate::shared::themes::write_key(&path, "theme", "Gentle".into()).unwrap();
+        assert!(!read_animate_unfocused(&path));
+        crate::shared::themes::write_key(&path, UNFOCUSED_KEY, true.into()).unwrap();
+        assert!(read_animate_unfocused(&path));
+        crate::shared::themes::write_key(&path, UNFOCUSED_KEY, false.into()).unwrap();
+        assert!(!read_animate_unfocused(&path));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

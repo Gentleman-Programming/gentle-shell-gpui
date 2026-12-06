@@ -951,6 +951,7 @@ impl SessionView {
         let main = v_flex()
             .w_full()
             .min_w_0()
+            .when(!self.extension.dialogs.is_empty(), |d| d.min_h_0())
             .when_some(super::super::chat_width::cap(COMPOSER_MAX, cx), |d, max| {
                 d.max_w(max)
             })
@@ -964,6 +965,7 @@ impl SessionView {
             // sheet goes first and the box paints over its tucked-in edge.
             .child(
                 div()
+                    .debug_selector(|| "composer-box".into())
                     .relative()
                     .w_full()
                     .min_w_0()

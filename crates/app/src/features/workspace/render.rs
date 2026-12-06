@@ -290,6 +290,9 @@ impl Render for Workspace {
         // them, and swallow the pointer while a pane is dragged over them;
         // device cards stop capturing while covered.
         let covered = self.covered(agents_session.is_some(), window, cx);
+        // Toasts draw over the pages as well; they don't end pane mode or
+        // the leader guide, so they only count for the native views.
+        let pages_covered = covered || !window.notifications(cx).is_empty();
         // A sidebar floating over the panes covers them too, so pane mode
         // ends when one opens.
         let away = covered || active_overlay.is_some() || !window.is_window_active();
@@ -308,7 +311,7 @@ impl Render for Workspace {
         self.sync_tab_list(tabs_listed, window, cx);
         let maximized_id = maximized.as_ref().map(|panel| panel.entity_id());
         self.devices.update(cx, |panel, cx| {
-            let concealed = covered
+            let concealed = pages_covered
                 || maximized_id.is_some()
                 || panel.responsive_suspended()
                 || active_overlay.is_some_and(|kind| kind != responsive::Auxiliary::Devices);
@@ -316,7 +319,7 @@ impl Render for Workspace {
         });
         let workspace = cx.entity().downgrade();
         self.sync_web_views(
-            covered || active_overlay.is_some() || maximized_id.is_some(),
+            pages_covered || active_overlay.is_some() || maximized_id.is_some(),
             cx,
         );
         let (devices_docked, devices_floating, devices_overlay) = {
@@ -501,7 +504,7 @@ impl Render for Workspace {
                         move |_, _, _, cx| {
                             let _ = workspace.update(cx, |this, cx| {
                                 this.set_stages_covered(
-                                    covered,
+                                    pages_covered,
                                     active_overlay,
                                     maximized_id,
                                     browser_pane_zoom,

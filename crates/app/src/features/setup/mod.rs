@@ -126,6 +126,7 @@ pub struct Words {
     error_answered_http: String,
     error_http_for: String,
     error_checksum: String,
+    error_pinned_checksum: String,
     error_no_checksum_prefix: String,
     error_no_checksum_suffix: String,
     error_layout: String,
@@ -291,6 +292,8 @@ pub struct Words {
     tower_dependencies: String,
     tower_no_index: String,
     tower_no_npx: String,
+    tower_unpinned_prefix: String,
+    tower_unpinned_suffix: String,
     // What fetch installs for them: the diagram renderer, Java, Maestro's
     // release and uv.
     merman_downloading: String,
@@ -304,7 +307,6 @@ pub struct Words {
     java_runtime: String,
     uv_no_build: String,
     uv_no_target: String,
-    uv_pinned_checksum: String,
     uv_no_executable: String,
     /// Read where `chmod` exists: the message only has a caller on Unix.
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -362,6 +364,7 @@ impl Words {
             error_answered_http: text("setup.error.answered_http"),
             error_http_for: text("setup.error.http_for"),
             error_checksum: text("setup.error.checksum"),
+            error_pinned_checksum: text("setup.error.pinned_checksum"),
             error_no_checksum_prefix: text("setup.error.no_checksum_prefix"),
             error_no_checksum_suffix: text("setup.error.no_checksum_suffix"),
             error_layout: text("setup.error.layout"),
@@ -518,6 +521,8 @@ impl Words {
             tower_dependencies: text("setup.tower.dependencies"),
             tower_no_index: text("setup.tower.no_index"),
             tower_no_npx: text("setup.tower.no_npx"),
+            tower_unpinned_prefix: text("setup.tower.unpinned_prefix"),
+            tower_unpinned_suffix: text("setup.tower.unpinned_suffix"),
             merman_downloading: text("setup.merman.downloading"),
             merman_no_build: text("setup.merman.no_build"),
             merman_installed: text("setup.merman.installed"),
@@ -529,7 +534,6 @@ impl Words {
             java_runtime: text("setup.java.runtime"),
             uv_no_build: text("setup.uv.no_build"),
             uv_no_target: text("setup.uv.no_target"),
-            uv_pinned_checksum: text("setup.uv.pinned_checksum"),
             uv_no_executable: text("setup.uv.no_executable"),
             uv_cant_chmod: text("setup.uv.cant_chmod"),
         }

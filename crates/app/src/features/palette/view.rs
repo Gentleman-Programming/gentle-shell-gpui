@@ -322,12 +322,6 @@ impl Render for PaletteView {
         if empty {
             list = list.child(self.render_empty(cx));
         }
-        let switch_keys: &[&'static str] = if cfg!(target_os = "macos") {
-            &["⌃", "⌘", "K"]
-        } else {
-            &["Ctrl", "Alt", "K"]
-        };
-
         let panel = v_flex()
             .id("palette")
             .w(rems(680. / 16.))
@@ -404,7 +398,7 @@ impl Render for PaletteView {
                                 language::text(cx, "palette.footer.category"),
                             ),
                             ui::hint(
-                                switch_keys.iter().map(|k| ui::kbd(*k)),
+                                self.switch_keys.iter().map(|k| ui::kbd(k.clone())),
                                 language::text(cx, "palette.footer.switch_workspaces"),
                             ),
                         ])
