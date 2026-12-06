@@ -205,12 +205,25 @@ impl SessionView {
         if request.method.is_dialog() {
             if let Some(timeout) = request.timeout {
                 let id = request.id.clone();
-                cx.spawn(async move |this, cx| {
+                cx.spawn_in(window, async move |this, cx| {
                     cx.background_executor()
                         .timer(Duration::from_millis(timeout))
                         .await;
-                    let _ = this.update(cx, |this, cx| {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        let was_front = this.extension.dialogs.front().is_some_and(|d| d.id == id);
                         this.extension.dialogs.retain(|d| d.id != id);
+                        // The dialog it uncovers is filled even behind a
+                        // secret dialog (`finish_secret` only focuses it), and
+                        // takes the keyboard only from this conversation:
+                        // never from another pane nor from a secret dialog.
+                        if was_front {
+                            this.fill_dialog(window, cx);
+                            if !this.waiting_for_secret()
+                                && this.focus_handle.contains_focused(window, cx)
+                            {
+                                this.focus_dialog(window, cx);
+                            }
+                        }
                         this.sync_chrome(cx);
                         cx.notify();
                     });
@@ -227,8 +240,14 @@ impl SessionView {
                 id: request.id,
                 method: request.method,
             });
+            // A secret dialog keeps the keyboard: this one waits hidden
+            // behind it, filled, and gets focus once it closes
+            // (`finish_secret`).
             if first {
-                self.prepare_dialog(window, cx);
+                self.fill_dialog(window, cx);
+                if !self.waiting_for_secret() {
+                    self.focus_dialog(window, cx);
+                }
             }
             return;
         }
@@ -580,26 +599,37 @@ impl SessionView {
         self.apply_permission(seeded, cx);
     }
 
-    /// Point keyboard focus at the front dialog: its text field, or the
-    /// session itself so typing does not leak into the composer.
+    /// Show the front dialog ready to use: filled, and holding the keyboard.
     fn prepare_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.fill_dialog(window, cx);
+        self.focus_dialog(window, cx);
+    }
+
+    /// Give the front dialog's text field its starting value and
+    /// placeholder (dialogs without one have nothing to fill).
+    fn fill_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (text, placeholder) = match self.extension.dialogs.front().map(|d| &d.method) {
             Some(UiMethod::Input { placeholder, .. }) => (None, placeholder.clone()),
             Some(UiMethod::Editor { prefill, .. }) => (prefill.clone(), None),
-            Some(_) => {
-                window.focus(&self.focus_handle, cx);
-                return;
-            }
-            None => {
-                self.focus_composer(window, cx);
-                return;
-            }
+            _ => return,
         };
         self.dialog_input.update(cx, |state, cx| {
             state.set_value(text.unwrap_or_default(), window, cx);
             state.set_placeholder(placeholder.unwrap_or_default(), window, cx);
-            state.focus(window, cx);
         });
+    }
+
+    /// Point keyboard focus at the front dialog: its text field, or the
+    /// session itself so typing does not leak into the composer; the
+    /// composer when no dialog waits.
+    pub(super) fn focus_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.extension.dialogs.front().map(|d| &d.method) {
+            Some(UiMethod::Input { .. } | UiMethod::Editor { .. }) => self
+                .dialog_input
+                .update(cx, |state, cx| state.focus(window, cx)),
+            Some(_) => window.focus(&self.focus_handle, cx),
+            None => self.focus_composer(window, cx),
+        }
     }
 
     /// Answer the front dialog and show the next one.

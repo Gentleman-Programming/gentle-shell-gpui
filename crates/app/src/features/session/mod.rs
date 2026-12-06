@@ -236,6 +236,9 @@ pub struct SessionView {
     image_cache: attachments::ImageCache,
     extension: state::ExtensionUi,
     dialog_input: Entity<TextareaState>,
+    /// A `gentle-secret` dialog over this conversation (one at a time); it
+    /// comes before the extension dialogs.
+    secret: Option<view::SecretDialog>,
     activity: state::TurnActivity,
     agents_panel: AgentsPanel,
     agents_dock: agents::AgentsDockState,
@@ -523,6 +526,7 @@ impl SessionView {
             image_cache: attachments::ImageCache::default(),
             extension: state::ExtensionUi::default(),
             dialog_input,
+            secret: None,
             activity: state::TurnActivity::default(),
             agents_panel: AgentsPanel::default(),
             agents_dock: agents::AgentsDockState::default(),
@@ -705,7 +709,18 @@ impl SessionView {
 
     /// A dialog (a question, a confirmation) waits for an answer.
     pub fn needs_you(&self) -> bool {
-        !self.extension.dialogs.is_empty()
+        !self.extension.dialogs.is_empty() || self.secret.is_some()
+    }
+
+    /// The agent process's id, while it runs: a `gentle-secret` command
+    /// under it belongs to this conversation.
+    pub fn backend_pid(&self) -> Option<u32> {
+        self.process().map(|process| process.pid())
+    }
+
+    /// A `gentle-secret` dialog is open here.
+    pub fn has_secret_dialog(&self) -> bool {
+        self.secret.is_some()
     }
 
     /// Whether this conversation is on screen with nothing over the window;
@@ -973,7 +988,8 @@ impl SessionView {
         }
     }
 
-    /// Esc: close what's open (the session information card, the effort
+    /// Esc: close what's open (a `gentle-secret` dialog first, answering
+    /// `cancelled`; the session information card, the effort
     /// picker, the Agents panel, then a dialog, then an
     /// expanded generative UI surface that doesn't have the keyboard; the
     /// `/` menu and the model picker close earlier, from the composer), and
@@ -987,7 +1003,10 @@ impl SessionView {
     fn abort(&mut self, _: &Abort, window: &mut Window, cx: &mut Context<Self>) {
         let now = std::time::Instant::now();
         let held = std::mem::replace(&mut self.live.escape_down, true);
-        let closed = if self.usage.context_details_open {
+        let closed = if self.secret.is_some() {
+            self.cancel_secret(window, cx);
+            true
+        } else if self.usage.context_details_open {
             self.usage.context_details_open = false;
             self.usage.session_details_expanded = false;
             self.focus_composer(window, cx);

@@ -66,6 +66,7 @@ mod quit;
 mod render;
 mod responsive;
 mod right_sidebar;
+mod secret;
 mod shell_watch;
 mod sidebar_motion;
 pub mod sidebars;
@@ -616,6 +617,10 @@ pub struct Workspace {
     /// The welcome screen, kept while its "Sign in" shows Providers so closing
     /// Providers returns to it.
     resume_welcome: Option<Entity<WelcomeView>>,
+    /// The screens that stepped aside for secret dialogs
+    /// (`secret::show_secret`), oldest first: the last comes back once no
+    /// secret dialog is open and nothing is shown over the window.
+    secret_parked: Vec<(Overlay, Subscription)>,
     /// While a pane is dragged: the pane under the pointer and where it would
     /// land there.
     drop_hint: Option<(PaneId, DropZone)>,
@@ -831,6 +836,7 @@ impl Workspace {
             browser_dock_drag: None,
             browser_dock_room: Default::default(),
             resume_welcome: None,
+            secret_parked: Vec::new(),
             drop_hint: None,
             pane_mode: false,
             pane_mode_focus: cx.focus_handle(),
