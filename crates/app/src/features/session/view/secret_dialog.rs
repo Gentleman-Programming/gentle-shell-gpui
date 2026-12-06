@@ -330,23 +330,33 @@ impl SessionView {
             .border_color(ui::border())
             .text_size(rems(11. / 16.))
             .text_color(ui::faint())
-            .children(
-                hints
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (key, what, action))| {
-                        h_flex()
-                            .gap_1()
-                            .child(ui::key_button(("secret-key", i), key).on_click(cx.listener(
-                                move |this, _, window, cx| match action {
-                                    KeyAction::Submit => this.submit_secret(false, window, cx),
-                                    KeyAction::Cancel => this.cancel_secret(window, cx),
-                                },
-                            )))
-                            .child(what)
-                    }),
+            // The key hints wrap in a narrow pane; Cancel always stays.
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .flex_wrap()
+                    .gap_x_3()
+                    .gap_y_1()
+                    .children(
+                        hints
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (key, what, action))| {
+                                h_flex()
+                                    .gap_1()
+                                    .child(ui::key_button(("secret-key", i), key).on_click(
+                                        cx.listener(move |this, _, window, cx| match action {
+                                            KeyAction::Submit => {
+                                                this.submit_secret(false, window, cx)
+                                            }
+                                            KeyAction::Cancel => this.cancel_secret(window, cx),
+                                        }),
+                                    ))
+                                    .child(what)
+                            }),
+                    ),
             )
-            .child(div().flex_1())
             .child(
                 Button::new("secret-cancel")
                     .debug_selector(|| "secret-cancel".into())
@@ -440,23 +450,34 @@ impl SessionView {
                         .gap_2()
                         .cursor_pointer()
                         .child(checkbox_box(toggle))
+                        // The label takes the room left by the box; in a
+                        // narrow pane the note wraps under it instead of
+                        // squeezing it.
                         .child(
-                            div()
+                            h_flex()
+                                .flex_1()
                                 .min_w_0()
-                                .whitespace_normal()
-                                .text_size(rems(12. / 16.))
-                                .text_color(ui::fg())
-                                .child(plain_text(secret::segments(&request.label))),
+                                .flex_wrap()
+                                .gap_x_2()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .whitespace_normal()
+                                        .text_size(rems(12. / 16.))
+                                        .text_color(ui::fg())
+                                        .child(plain_text(secret::segments(&request.label))),
+                                )
+                                .when(request.suggested, |this| {
+                                    this.child(
+                                        div()
+                                            .min_w_0()
+                                            .whitespace_normal()
+                                            .text_size(rems(11. / 16.))
+                                            .text_color(ui::faint())
+                                            .child(suggested),
+                                    )
+                                }),
                         )
-                        .when(request.suggested, |this| {
-                            this.child(
-                                div()
-                                    .flex_none()
-                                    .text_size(rems(11. / 16.))
-                                    .text_color(ui::faint())
-                                    .child(suggested),
-                            )
-                        })
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(dialog) = &mut this.secret {
                                 dialog.toggle = !dialog.toggle;
