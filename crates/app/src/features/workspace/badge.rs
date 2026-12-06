@@ -80,15 +80,15 @@ impl Mark {
         }
     }
 
-    /// A project group's mark: its own badge or logo, else its initials.
+    /// A project group's mark: its own badge or logo, else its initials. A
+    /// logo that fails to load (say, its file was removed) shows the badge.
     pub fn group(name: &str, style: Option<&ProjectGroupStyle>) -> Self {
         Self {
             name: name.to_string().into(),
             badge: style.map(|style| style.badge).unwrap_or_default(),
             logo: style
                 .and_then(|style| style.logo.as_deref())
-                .and_then(group_logo_path)
-                .filter(|path| path.is_file()),
+                .and_then(group_logo_path),
         }
     }
 
@@ -104,12 +104,22 @@ impl Mark {
     /// The chosen icon, or the first `letters` initials, about `size` px
     /// tall, in `color`.
     pub fn glyph(&self, size: f32, letters: usize, color: Hsla) -> AnyElement {
-        if let Some(logo) = &self.logo {
-            return img(logo.clone())
-                .size(rems(size * 1.5 / 16.))
-                .rounded(rems(3. / 16.))
-                .into_any_element();
-        }
+        let Some(logo) = &self.logo else {
+            return self.badge_glyph(size, letters, color);
+        };
+        let badge = Self {
+            name: self.name.clone(),
+            badge: self.badge,
+            logo: None,
+        };
+        img(logo.clone())
+            .size(rems(size * 1.5 / 16.))
+            .rounded(rems(3. / 16.))
+            .with_fallback(move || badge.badge_glyph(size, letters, color))
+            .into_any_element()
+    }
+
+    fn badge_glyph(&self, size: f32, letters: usize, color: Hsla) -> AnyElement {
         match self.badge.icon {
             Some(icon) => Icon::new(icon.icon())
                 .size(rems(size * 1.15 / 16.))
@@ -289,7 +299,12 @@ impl Workspace {
                 return;
             };
             let Some(path) = paths.pop() else { return };
-            let Ok(file) = save_group_logo(&path) else {
+            // Reading, hashing and copying the image stays off the UI thread.
+            let saved = cx
+                .background_executor()
+                .spawn(async move { save_group_logo(&path) })
+                .await;
+            let Ok(file) = saved else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
