@@ -32,9 +32,14 @@ fn user_pi_home() -> PathBuf {
 
 /// The launcher's `config.json`, where `gentle-shell home` persists the mode:
 /// `GENTLE_SHELL_CONFIG` when set and non-empty, like the launcher's own
-/// `resolveConfigPath`, else `~/.gentle-shell/config.json`. gentle-ai's
-/// managed install sets its own (`<root>\config\gentle-shell.json`).
+/// `resolveConfigPath`, else `~/.gentle-shell/config.json`. The Gentle
+/// Shell shipped inside the app sets its own (`<app data dir>/shell/
+/// config.json`), and so does gentle-ai's managed install
+/// (`<root>\config\gentle-shell.json`).
 pub fn launcher_config_path() -> PathBuf {
+    if let Some(embedded) = crate::launch::chosen_embedded_install() {
+        return embedded.config_file();
+    }
     match crate::launch::chosen_managed_install() {
         Some(managed) => managed.config_file(),
         None => config_path_in(std::env::var_os("GENTLE_SHELL_CONFIG"), &home_dir()),
@@ -90,8 +95,8 @@ pub fn backend_homes(agent: PathBuf) -> Homes {
 }
 
 /// Order: the backend's homes when agents run there ([`use_backend_homes`]),
-/// gentle-ai's managed install (its own homes, whatever the app
-/// inherited), then `--link`, `--isolated`, `--home <dir>` (from
+/// the Gentle Shell shipped inside the app, then gentle-ai's managed install
+/// (each with its own homes, whatever the app inherited), then `--link`, `--isolated`, `--home <dir>` (from
 /// `GENTLE_SHELL_ARGS`), then `~/.gentle-shell/config.json`, then the
 /// isolated default. Cached until that config file changes.
 pub fn resolve_homes() -> Homes {
@@ -124,6 +129,9 @@ fn memo_by_stamp<T: Clone>(
 }
 
 fn resolve_homes_uncached() -> Homes {
+    if let Some(embedded) = crate::launch::chosen_embedded_install() {
+        return embedded.homes();
+    }
     if let Some(managed) = crate::launch::chosen_managed_install() {
         return managed.homes();
     }

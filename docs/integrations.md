@@ -42,9 +42,12 @@ Common rule: every child process is created with `pi_rpc::command` (never `std::
 
 Program lookup order:
 
-1. `GENTLE_SHELL_BIN`, if not empty.
-2. `bundled_launcher()`: Gentle Shell installed in its own folder, the self-contained install (4.7, the one created by its installer and by `gentle-shell upgrade`) or, on Windows, gentle-ai's managed install. It wins over a global npm `gentle-pi` left on the PATH.
-3. `gentle-shell` on the combined PATH (`which::which_in` with `search_path()`).
+1. `GENTLE_SHELL_BIN`, if not empty: the only way around the embedded Shell (development, pi-rust, a Shell branch).
+2. The Gentle Shell shipped inside the app (`crates/pi-rpc/src/embedded.rs`, see [Embedded Gentle Shell](#embedded-gentle-shell)), when its `shell/` folder is complete.
+3. `bundled_launcher()`: Gentle Shell installed in its own folder, the self-contained install (4.7, the one created by its installer and by `gentle-shell upgrade`) or, on Windows, gentle-ai's managed install. It wins over a global npm `gentle-pi` left on the PATH.
+4. `gentle-shell` on the combined PATH (`which::which_in` with `search_path()`).
+
+Without a `shell/` folder (development builds, releases without the payload) steps 1, 3 and 4 and the homes are exactly as before.
 
 If nothing is found, the error asks for `npm i -g gentle-pi` or `GENTLE_SHELL_BIN`. Whichever launcher is found, `launch_spec` checks whether it belongs to gentle-ai's managed install (see below) and then starts that install's Node instead.
 
@@ -56,7 +59,7 @@ If nothing is found, the error asks for `npm i -g gentle-pi` or `GENTLE_SHELL_BI
 | `env` | `GENTLE_SHELL_INTERACTIVE_HOST=1` (enables `ask_user_question` dialogs and live helper activity) and `PATH` = combined PATH. Managed install: also its own environment (see below). An agent tab adds its own variables (`backend::launch_spec`): the Agent UI mode, the canvas file, and `GENTLE_DESIGN_OPEN_BROWSER=0` whenever the app opens the design canvas itself (see Design canvas). |
 | `cwd` | The tab's folder |
 | `launcher` | The `gentle-shell` command a person runs: what Settings shows and messages name. `program`, except for the managed install (its `bin\gentle-shell.cmd`). |
-| `bundled` | `BundledInstall { node, package, managed }` of a complete self-contained or managed install; `None` for npm/pnpm/yarn **and for an incomplete install** (see [The `gentle-pi` and Pi packages](#the-gentle-pi-and-pi-packages)). `managed_by_gentle_ai()` reads `managed`. |
+| `bundled` | `BundledInstall { node, package, managed, embedded }` of a complete self-contained, managed or embedded install; `None` for npm/pnpm/yarn **and for an incomplete install** (see [The `gentle-pi` and Pi packages](#the-gentle-pi-and-pi-packages)). `managed_by_gentle_ai()` reads `managed`; `embedded()` reads `embedded`. |
 
 Launcher subcommands go through `spec.launcher_command(sub)`: the same program, the arguments before `--mode`, then `sub`, in `cwd` with `env`. Used by `--version` (`run_version`), `upgrade` (`settings/upgrade.rs`, `setup/gentle.rs`), `install`/`remove` (`setup::run_gentle_shell`), `setup` (`setup/gentle.rs`), `mcp` (`setup/maestro.rs`) and the commit message (`files/changes.rs`, `--print`).
 
@@ -81,6 +84,18 @@ Launcher subcommands go through `spec.launcher_command(sub)`: the same program, 
 ```
 
 `resolve_backend` stores it in `spec.bundled`, which `gentle_pi_root` and `pi_package` (see [The `gentle-pi` and Pi packages](#the-gentle-pi-and-pi-packages)), `version_output` and `LoginHelper::spawn` (to use the install's own Node) read.
+
+### Embedded Gentle Shell
+
+The app can ship its own Gentle Shell: a `shell/` folder found from the program's own path (`current_exe()`, links resolved), so the app and the `gentle-shell-server` beside it find the same one. `embedded::install_at` looks in `<exe dir>/shell`, then on macOS in `<exe dir>/../Resources/shell` (`Contents/MacOS` → `Contents/Resources`):
+
+```text
+shell/
+├── node/bin/node                                   # node\node.exe on Windows
+└── node_modules/gentle-pi/bin/gentle-shell.mjs
+```
+
+A folder without that Node or `gentle-shell.mjs` is ignored. `program` is that Node and `args` start with `gentle-shell.mjs` (no generated launcher script: its absolute paths would not survive moving the app); `launcher` is `gentle-shell.mjs`, `bundled` is `{ node, package: shell/node_modules/gentle-pi, managed: false, embedded: true }`. `GENTLE_SHELL_ARGS` doesn't apply. `EmbeddedInstall::env` adds `GENTLE_SHELL_HOME`, `PI_CODING_AGENT_DIR` and `GENTLE_PI_AGENT_HOME` (its agent home), `GENTLE_PI_CONFIG_HOME`, `GENTLE_SHELL_CONFIG`, and `PATH` = its Node's folder, then the combined PATH. `pi_rpc::embedded_install_root()` is its `shell/` folder when it is the one chosen.
 
 ### gentle-ai's managed install (Windows)
 
@@ -144,7 +159,9 @@ Agents, terminals, git and Setup can run on this computer (the default), in a WS
 
 ## Homes: `crates/pi-rpc/src/home.rs`
 
-`resolve_homes() -> Homes { agent, config }` replicates gentle-pi's `resolveHome` (`lib/gentle-shell-launcher.ts`). It is cached until the `Stamp` of the launcher config (`launcher_config_path()`: `GENTLE_SHELL_CONFIG` or `~/.gentle-shell/config.json`) changes.
+`resolve_homes() -> Homes { agent, config }` replicates gentle-pi's `resolveHome` (`lib/gentle-shell-launcher.ts`). It is cached until the `Stamp` of the launcher config (`launcher_config_path()`: the embedded Shell's or the managed install's, else `GENTLE_SHELL_CONFIG` or `~/.gentle-shell/config.json`) changes.
+
+The embedded Gentle Shell, when it is the one chosen (no `GENTLE_SHELL_BIN`, `chosen_embedded_install`), has a home of its own, never `~/.gentle-shell`, so it shares no sessions, settings or `provisioned` state with a Gentle Shell installed separately: `<app data dir>/shell`, laid out like `~/.gentle-shell`, with `agent` = `<home>/agent`, `config` = `<home>/gentle-ai` and the launcher config `<home>/config.json`. The app data dir is `GENTLE_SHELL_GPUI_DATA_DIR` when not empty, else the system data folder's `gentle-shell-gpui` (`~/Library/Application Support`, `$XDG_DATA_HOME` or `~/.local/share`, the roaming AppData known folder), as `data_dir::app` reads it. `gentle-shell-server` computes the same home: an installed one reads the same system folder, and the one an isolated app starts inherits its `GENTLE_SHELL_GPUI_DATA_DIR`, so an isolated app and its server share a home of their own.
 
 gentle-ai's managed install, when it is the launcher chosen without the PATH (`GENTLE_SHELL_BIN` or its own folder, `chosen_managed_install`), fixes both, whatever the app inherited, as its launch environment does: `agent` = `<root>\agent`, `config` = `<root>\config` (not `config\gentle-ai`: it sets `GENTLE_PI_CONFIG_HOME`), and the launcher config is `<root>\config\gentle-shell.json`. A managed install reached only through the PATH is launched correctly but these homes do not follow it; gentle-ai only installs it in its own folder.
 
@@ -160,7 +177,7 @@ Otherwise, `agent` (the Pi directory: `auth.json`, `models.json`, `settings.json
 
 `config` (Gentle AI config: `profiles.json`, `permission-mode.json`, …), in `config_home`:
 
-1. `GENTLE_PI_CONFIG_HOME`, if not empty.
+1. `GENTLE_PI_CONFIG_HOME`, if not empty (the embedded Shell's own home comes first, above).
 2. If there is no `GENTLE_SHELL_BIN` and the self-contained install exists: `<prefix>/config/gentle-ai`.
 3. If the home is isolated and is exactly `~/.gentle-shell/agent`: `~/.gentle-shell/gentle-ai`.
 4. Otherwise: `~/.pi/gentle-ai`.

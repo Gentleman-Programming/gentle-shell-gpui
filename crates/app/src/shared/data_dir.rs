@@ -6,6 +6,11 @@
 //! settings) while Gentle Shell, its homes and sign-ins stay the real ones,
 //! which is how a pull request is tried without setting providers up again
 //! (docs/development.md, Isolated testing).
+//!
+//! With the Gentle Shell shipped inside the app (`shell/`), its homes live
+//! in `<this folder>/shell`: `pi_rpc` reads the same variable, and the
+//! `gentle-shell-server` this app starts inherits it, so an isolated copy
+//! gets a Gentle Shell home of its own (docs/integrations.md, Homes).
 
 use std::path::PathBuf;
 

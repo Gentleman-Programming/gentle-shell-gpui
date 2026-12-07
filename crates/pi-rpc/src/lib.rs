@@ -6,6 +6,7 @@
 //! on Unicode line separators, which are valid inside JSON strings.
 
 pub mod desktop_rpc;
+mod embedded;
 pub mod file_cache;
 mod home;
 mod job;
@@ -25,10 +26,10 @@ pub use job::contain;
 pub use launch::neutral_dir;
 pub use launch::{
     BundledInstall, LaunchOptions, LaunchSpec, PathProbe, backend_version, child_path, command,
-    find_program, forget_cached, forget_versions, managed_install_root, output_within, path_probe,
-    remote_backend, resolve_backend, resolve_backend_with, resolve_node, set_extensions,
-    set_extra_path, set_login_path_file, set_system_prompt, split_args, version_output,
-    version_stderr,
+    embedded_install_root, find_program, forget_cached, forget_versions, managed_install_root,
+    output_within, path_probe, remote_backend, resolve_backend, resolve_backend_with, resolve_node,
+    set_extensions, set_extra_path, set_login_path_file, set_system_prompt, split_args,
+    version_output, version_stderr,
 };
 pub use record::{Record, Response, UiMethod, UiRequest, parse_record};
 
