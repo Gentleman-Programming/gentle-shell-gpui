@@ -76,6 +76,10 @@
 //!   another machine is the host now, at that address. Each is answered
 //!   `machines`, which every client but paired devices also gets on a
 //!   change.
+//! - `{"type":"clients","name":"<this computer>"}`, to a server, from any
+//!   client but a paired device: introduces the client by `name` (optional)
+//!   and asks who is connected; answered `clients` ([`ClientInfo`]), and
+//!   again each time that changes, until it disconnects.
 //!
 //! The host sends:
 //!
@@ -299,6 +303,10 @@ pub enum DeviceMessage {
         reach: String,
     },
     Devices,
+    /// Who is connected, from then on; `name` is the asking client's.
+    Clients {
+        name: Option<String>,
+    },
     Revoke {
         key: String,
     },
@@ -502,6 +510,17 @@ impl DeviceMessage {
                 },
             },
             "devices" => Self::Devices,
+            "clients" => Self::Clients {
+                name: match message.get("name") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(name))
+                        if !name.trim().is_empty() && name.len() <= ID_LIMIT =>
+                    {
+                        Some(name.trim().to_string())
+                    }
+                    Some(_) => return Err(format!("name must be text of 1 to {ID_LIMIT} bytes")),
+                },
+            },
             "revoke" => Self::Revoke {
                 key: id(message, "key")?,
             },
@@ -1103,6 +1122,114 @@ pub fn parse_devices(message: &Value) -> Vec<super::Device> {
         .flatten()
         .filter_map(|device| serde_json::from_value(device.clone()).ok())
         .collect()
+}
+
+/// How a client reached a server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Via {
+    /// A program on the server's own machine (the app).
+    Here,
+    /// `gentle-shell-server stdio` over SSH.
+    Ssh,
+    /// The server's tailnet listener.
+    Tailnet,
+    /// The pairing host, as a device paired with a code.
+    Paired,
+}
+
+impl Via {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Here => "here",
+            Self::Ssh => "ssh",
+            Self::Tailnet => "tailnet",
+            Self::Paired => "paired",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        [Self::Here, Self::Ssh, Self::Tailnet, Self::Paired]
+            .into_iter()
+            .find(|via| via.as_str() == text)
+    }
+}
+
+/// One client connected to a server, in `clients`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientInfo {
+    /// The server's number for it, for this run.
+    pub id: u64,
+    pub via: Via,
+    /// What it calls itself, or its device or Tailscale name.
+    pub name: Option<String>,
+    /// Where it connects from, when the server knows: the SSH client's
+    /// address, the tailnet login and address.
+    pub address: Option<String>,
+    /// Unix milliseconds it connected.
+    pub since: u64,
+    /// The sessions it follows.
+    pub sessions: Vec<String>,
+    /// It is the client this list goes to.
+    pub you: bool,
+}
+
+/// `clients`, to a server: introduce this client as `name` and ask who is
+/// connected.
+pub fn clients_request(name: Option<&str>) -> Value {
+    json!({"type": "clients", "name": name})
+}
+
+/// `clients`, from a server, to the client numbered `you`.
+pub fn clients(list: &[ClientInfo], you: u64) -> Value {
+    let list: Vec<Value> = list
+        .iter()
+        .map(|client| {
+            json!({
+                "id": client.id,
+                "via": client.via.as_str(),
+                "name": client.name,
+                "address": client.address,
+                "since": client.since,
+                "sessions": client.sessions,
+                "you": client.id == you,
+            })
+        })
+        .collect();
+    json!({"type": "clients", "clients": list})
+}
+
+/// A `clients` message read back; entries that can't be read are skipped.
+pub fn parse_clients(message: &Value) -> Vec<ClientInfo> {
+    let text = |value: &Value| value.as_str().map(str::to_string);
+    message["clients"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            Some(ClientInfo {
+                id: entry["id"].as_u64()?,
+                via: Via::parse(entry["via"].as_str()?)?,
+                name: text(&entry["name"]),
+                address: text(&entry["address"]),
+                since: entry["since"].as_u64().unwrap_or_default(),
+                sessions: entry["sessions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(text)
+                    .collect(),
+                you: entry["you"] == true,
+            })
+        })
+        .collect()
+}
+
+/// The line `gentle-shell-server stdio` puts right after its client's hello
+/// when sshd started it: where the SSH client connects from
+/// (`SSH_CONNECTION`'s first field). The server takes it from local
+/// connections only.
+pub fn came_by_ssh(from: Option<&str>) -> Value {
+    json!({"type": "via", "ssh": from})
 }
 
 /// `browse`, from a device: list the host's folder `path` (empty or `~`:

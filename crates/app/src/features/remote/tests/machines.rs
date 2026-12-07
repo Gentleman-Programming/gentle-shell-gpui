@@ -529,6 +529,55 @@ fn the_last_add_replaces_the_outcome_before_it(cx: &mut TestAppContext) {
     assert_eq!(outcome(cx), (Some(ENTER.to_string()), None));
 }
 
+#[gpui_kit::test]
+fn a_machine_says_who_is_connected_to_it_and_forgets_it_when_lost(cx: &mut TestAppContext) {
+    use pi_rpc::remote::relay::{self, ClientInfo, Via};
+
+    let scratch = Scratch::new("machines-clients");
+    start(&scratch, cx);
+    let mut other = Other::new(&scratch, "studio");
+    cx.update(|cx| add_machine(&other.link(), "laptop", cx));
+    let connection = other.admitted(cx);
+    connected(cx);
+
+    // Connected, this computer introduces itself and asks.
+    let incoming = connection.incoming();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let asked = loop {
+        if let Ok(message) = incoming.try_recv()
+            && message["type"] == "clients"
+        {
+            break message;
+        }
+        assert!(Instant::now() < deadline, "never asked who is connected");
+        tick(cx);
+    };
+    let name = sysinfo::System::host_name();
+    assert_eq!(asked["name"].as_str(), name.as_deref().map(str::trim));
+
+    let laptop = ClientInfo {
+        id: 1,
+        via: Via::Ssh,
+        name: Some("laptop".into()),
+        address: Some("10.0.0.5".into()),
+        since: 1,
+        sessions: vec!["s1".into()],
+        you: true,
+    };
+    connection
+        .send(&relay::clients(std::slice::from_ref(&laptop), 1))
+        .unwrap();
+    wait_for(cx, "the list", |remote| {
+        remote.machines()[0].clients.as_deref() == Some(std::slice::from_ref(&laptop))
+    });
+
+    other.stop();
+    drop((incoming, connection));
+    wait_for(cx, "the list to go", |remote| {
+        remote.machines()[0].clients.is_none()
+    });
+}
+
 /// Make host: the machine list kept by one machine, read and changed
 /// through it. Its servers are played by the test over socket pairs.
 #[cfg(unix)]

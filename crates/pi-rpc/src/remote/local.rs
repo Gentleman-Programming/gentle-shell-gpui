@@ -76,6 +76,9 @@ fn attempt(program: &Path, env: &[(String, OsString)]) -> Result<(Connection, Va
     let mut command = crate::command(program);
     command
         .arg("stdio")
+        // Its own machine's app: never taken for an SSH client, even when
+        // a shell over SSH started the app.
+        .env_remove("SSH_CONNECTION")
         .envs(env.iter().map(|(key, value)| (key, value)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

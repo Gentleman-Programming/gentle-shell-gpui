@@ -1,6 +1,7 @@
-//! Remote access: the machines this computer reaches first; then, under
-//! Share this machine, this machine as a host, pairing a device and the
-//! devices paired with it, and whether it is reachable from the tailnet.
+//! Remote access: the machines this computer reaches first, and who is
+//! connected to each; then, under Share this machine, this machine as a
+//! host, pairing a device and the devices paired with it, and whether it is
+//! reachable from the tailnet.
 
 use gpui_kit::component::v_flex;
 use gpui_kit::*;
@@ -12,6 +13,7 @@ pub(super) fn render(view: &SettingsView, cx: &mut Context<SettingsView>) -> Div
     v_flex()
         .gap_3()
         .child(view.remote_machines_section(cx))
+        .child(view.remote_connections_section(cx))
         .child(div().pt_3().child(ui::section_label(language::text(
             cx,
             "settings.remote.share",

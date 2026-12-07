@@ -39,6 +39,7 @@ mod packages;
 mod pages;
 mod reading_desk;
 mod remote;
+mod remote_connections;
 mod runs_on;
 mod services;
 mod shell_config;

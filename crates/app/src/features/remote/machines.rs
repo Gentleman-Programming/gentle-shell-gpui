@@ -102,6 +102,9 @@ pub struct Machine {
     /// When its connection was lost (Unix ms), while it is; `None` while
     /// connected, or before it ever was.
     pub last_seen: Option<u64>,
+    /// Who is connected to its server, as it last said while connected;
+    /// `None` before it said, or from a server too old to say.
+    pub clients: Option<Vec<pi_rpc::remote::relay::ClientInfo>>,
     /// It listed its sessions since it connected: a tab can tell whether
     /// the session it had is still there.
     listed: bool,
@@ -366,6 +369,7 @@ impl Machine {
             close_undo: false,
             os: None,
             last_seen: None,
+            clients: None,
             listed: false,
             opening: None,
             browsing: HashMap::new(),
@@ -441,6 +445,13 @@ fn set_state(fingerprint: &str, state: State, cx: &mut App) {
 /// attach again.
 fn attached(fingerprint: &str, connection: Arc<Connection>, hello: &Value, cx: &mut App) {
     let _ = connection.send(&json!({"type": "list"}));
+    // Who is connected to it, this computer named as it is known here.
+    let name = sysinfo::System::host_name();
+    let _ = connection.send(&pi_rpc::remote::relay::clients_request(
+        name.as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty()),
+    ));
     if fingerprint == remote_machines::THIS_MACHINE {
         super::this_machine_connected(&connection, cx);
     }
@@ -535,6 +546,11 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
     match message["type"].as_str() {
         Some("sessions") => {
             machine.list(pi_rpc::remote::relay::parse_sessions(message));
+            cx.refresh_windows();
+            return;
+        }
+        Some("clients") => {
+            machine.clients = Some(pi_rpc::remote::relay::parse_clients(message));
             cx.refresh_windows();
             return;
         }
@@ -1017,6 +1033,7 @@ fn lost(fingerprint: &str, cx: &mut App) {
     };
     machine.connection = None;
     machine.listed = false;
+    machine.clients = None;
     // Its sessions stay, as last seen: from the first loss, not each retry.
     if machine.last_seen.is_none() && !machine.sessions.is_empty() {
         machine.last_seen = Some(
@@ -1086,6 +1103,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         close_undo: false,
         os: None,
         last_seen: None,
+        clients: None,
         listed: false,
         opening: None,
         browsing: HashMap::new(),

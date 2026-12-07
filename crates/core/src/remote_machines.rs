@@ -654,6 +654,41 @@ pub fn local_agent_error(trouble: ServerTrouble) -> String {
     }
 }
 
+/// `text` with every IP address and e-mail address in it hidden, for a
+/// screen others may see (a stream, a screenshot): an IP keeps only its
+/// kind and a port after it, an e-mail its first letter and its domain.
+/// Words are split on spaces; anything else stays as it is.
+pub fn hide_addresses(text: &str) -> String {
+    use std::net::{IpAddr, SocketAddr};
+    let ip = |ip: IpAddr| match ip {
+        IpAddr::V4(_) => "•••.•••.•••.•••",
+        IpAddr::V6(_) => "••••:••••::••••",
+    };
+    text.split(' ')
+        .map(|word| {
+            if let Ok(address) = word.parse::<IpAddr>() {
+                return ip(address).to_string();
+            }
+            if let Ok(address) = word.parse::<SocketAddr>() {
+                let shown = ip(address.ip());
+                return match address {
+                    SocketAddr::V4(_) => format!("{shown}:{}", address.port()),
+                    SocketAddr::V6(_) => format!("[{shown}]:{}", address.port()),
+                };
+            }
+            if let Some((user, domain)) = word.split_once('@')
+                && let Some(first) = user.chars().next()
+                && domain.contains('.')
+                && !domain.contains('@')
+            {
+                return format!("{first}•••@{domain}");
+            }
+            word.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1135,5 +1170,37 @@ mod tests {
             "This machine's gentle-shell-server didn't answer within 15 s. It starts when none \
              runs; Try again asks it again."
         );
+    }
+
+    #[test]
+    fn hidden_addresses_keep_their_kind_and_nothing_that_identifies_them() {
+        assert_eq!(hide_addresses("187.188.33.171"), "•••.•••.•••.•••");
+        assert_eq!(
+            hide_addresses("nanoosunacore@gmail.com · 100.79.170.51"),
+            "n•••@gmail.com · •••.•••.•••.•••"
+        );
+        assert_eq!(
+            hide_addresses("fd7a:115c:a1e0::6428:1b5d"),
+            "••••:••••::••••"
+        );
+        assert_eq!(
+            hide_addresses("100.79.170.51:47471"),
+            "•••.•••.•••.•••:47471"
+        );
+        assert_eq!(hide_addresses("[fd7a::1]:22"), "[••••:••••::••••]:22");
+    }
+
+    #[test]
+    fn hiding_addresses_leaves_names_and_other_words_alone() {
+        for text in [
+            "MacBook-Pro-de-ismael.local",
+            "ip-172-31-25-212.tailde80e9.ts.net",
+            "gentle-aws",
+            "@handle",
+            "1.2.3",
+            "",
+        ] {
+            assert_eq!(hide_addresses(text), text);
+        }
     }
 }

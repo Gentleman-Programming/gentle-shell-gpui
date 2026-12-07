@@ -10,6 +10,9 @@
 //! - [`row`] and [`pending_row`]: a read-only fact and its value.
 //! - [`note`]: a hint, a warning or an error inside a group.
 //! - [`actions`]: a group's buttons, at its end.
+//! - [`item`]: one entry of a list that is the group itself (a machine, a
+//!   paired device), between row lines; [`list_row`] is a line inside it
+//!   that lights up under the pointer.
 //!
 //! Rows are separated by the thin Settings line (`border().opacity(0.5)`);
 //! no other lines are added.
@@ -293,6 +296,30 @@ pub(super) fn actions() -> Div {
         .justify_end()
         .border_t_1()
         .border_color(row_line())
+}
+
+/// One entry of a group that lists things (a machine, a device): its own
+/// rows, between the group's row lines.
+pub(super) fn item() -> Div {
+    v_flex()
+        .w_full()
+        .py_3()
+        .gap_2()
+        .border_t_1()
+        .border_color(row_line())
+}
+
+/// A line inside an [`item`] (a session, a client) that lights up under the
+/// pointer, its actions at its end.
+pub(super) fn list_row(id: impl Into<ElementId>) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .w_full()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .rounded_lg()
+        .hover(|row| row.bg(ui::surface_hover()))
 }
 
 /// A text field in the app's frame (`ui::field`): the well, the input

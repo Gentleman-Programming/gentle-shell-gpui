@@ -4,7 +4,7 @@
 //! either side closes. It never reads the relay itself: the Desktop and the
 //! server talk through it as if it weren't there.
 
-use std::io::{Read, Write};
+use std::io::{BufRead as _, Read, Write};
 use std::net::Shutdown;
 use std::time::{Duration, Instant};
 
@@ -21,8 +21,24 @@ const START_DEADLINE: Duration = Duration::from_secs(10);
 pub fn stdio(paths: &Paths) -> Result<()> {
     let socket = reach(paths)?;
     let mut to_server = socket.try_clone()?;
+    // Run by sshd: after its client's first line (its hello), the server
+    // hears where that SSH client connects from (`SSH_CONNECTION` is
+    // "client-ip client-port server-ip server-port"), and lists it so.
+    // Before hello, a server from before this would refuse the client.
+    let ssh = std::env::var("SSH_CONNECTION").ok();
     std::thread::spawn(move || {
         let mut stdin = std::io::stdin().lock();
+        if let Some(ssh) = ssh {
+            let mut first = Vec::new();
+            let _ = stdin.read_until(b'\n', &mut first);
+            let mut note =
+                pi_rpc::remote::relay::came_by_ssh(ssh.split_whitespace().next()).to_string();
+            note.push('\n');
+            if to_server.write_all(&first).is_err() || to_server.write_all(note.as_bytes()).is_err()
+            {
+                return;
+            }
+        }
         let _ = copy(&mut stdin, &mut to_server);
         // The Desktop (or ssh) closed: the server sees it and lets go.
         let _ = to_server.shutdown(Shutdown::Write);

@@ -1283,14 +1283,17 @@ fn a_bridge_ends_when_its_client_goes_while_attached_to_a_quiet_agent() {
 }
 
 /// A loopback port nothing listens on, from 20000-29999 (no system hands
-/// those out for port 0), so a parallel test can't take it first; each
-/// call starts further on, so two tests of this run get different ones.
+/// those out for port 0), so a parallel test can't take it first. Each
+/// call starts past the last one's, so two tests asking before either
+/// listens get different ports.
 fn free_port() -> u16 {
-    static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let start = ((std::process::id() + call * 101) % 10_000) as u16;
+    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+    let start = std::process::id() % 10_000;
     (0..10_000)
-        .map(|step| 20_000 + (start + step * 7) % 10_000)
+        .map(|_| {
+            let step = u32::from(NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+            20_000 + ((start + step * 7) % 10_000) as u16
+        })
         .find(|port| std::net::TcpStream::connect(("127.0.0.1", *port)).is_err())
         .expect("a free port")
 }
@@ -1493,6 +1496,111 @@ fn a_device_pairs_with_the_server_and_only_this_machine_manages_pairing() {
     assert!(
         pi_rpc::remote::connect("127.0.0.1", setting.port, &link.fingerprint, &identity).is_err()
     );
+}
+
+/// The clients the next `clients` lists, as (via, name, address, sessions,
+/// you).
+type Listed = Vec<(
+    relay::Via,
+    Option<String>,
+    Option<String>,
+    Vec<String>,
+    bool,
+)>;
+
+fn listed_clients(connection: &Connection) -> Listed {
+    relay::parse_clients(&next(connection, "clients"))
+        .into_iter()
+        .map(|c| (c.via, c.name, c.address, c.sessions, c.you))
+        .collect()
+}
+
+/// The next `clients` that `done` accepts.
+fn clients_until(connection: &Connection, done: impl Fn(&Listed) -> bool) -> Listed {
+    loop {
+        let listed = listed_clients(connection);
+        if done(&listed) {
+            return listed;
+        }
+    }
+}
+
+#[test]
+fn every_client_hears_who_is_connected_and_how() {
+    use pi_rpc::remote::{Identity, PairingLink};
+    use relay::Via;
+
+    let scratch = Scratch::new("clients");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let app = scratch.client();
+    app.send(&relay::clients_request(Some("studio"))).unwrap();
+    assert_eq!(
+        listed_clients(&app),
+        [(Via::Here, Some("studio".into()), None, vec![], true)]
+    );
+
+    // Over SSH: `stdio` says where the SSH client is, after its hello.
+    let child = scratch
+        .command("stdio")
+        .env("SSH_CONNECTION", "10.0.0.5 51000 10.0.0.1 22")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let laptop = Connection::plain(Stream::Child(child), "ssh".into()).unwrap();
+    laptop.send(&plain::hello()).unwrap();
+    plain::check_hello(&plain::first_message(&laptop, Duration::from_secs(20)).unwrap()).unwrap();
+    laptop
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&laptop, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    laptop.send(&relay::attach(&session)).unwrap();
+    next(&laptop, "snapshot");
+    let ssh = (
+        Via::Ssh,
+        None,
+        Some("10.0.0.5".to_string()),
+        vec![session.clone()],
+        false,
+    );
+    let both = clients_until(&app, |listed| listed.len() == 2 && listed[1] == ssh);
+    assert_eq!(both[0].0, Via::Here);
+
+    // A paired device is listed by its name, and may not list.
+    let setting = relay::HostSetting {
+        enabled: true,
+        address: "127.0.0.1".parse().unwrap(),
+        port: free_port(),
+    };
+    app.send(&relay::host(Some(&setting))).unwrap();
+    next(&app, "hosting");
+    app.send(&relay::pair("p1", "localhost")).unwrap();
+    let link = PairingLink::parse(next(&app, "pairing")["link"].as_str().unwrap()).unwrap();
+    let identity = Identity::load_or_create(&scratch.0.join("phone")).unwrap();
+    let (_shown, phone) = pairing_in_background(&link, "Phone", &identity);
+    asked(&app);
+    app.send(&relay::confirm(&identity.public_key())).unwrap();
+    let phone = phone
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+    clients_until(&app, |listed| {
+        listed.contains(&(Via::Paired, Some("Phone".into()), None, vec![], false))
+    });
+    phone.send(&relay::clients_request(None)).unwrap();
+    assert!(
+        next(&phone, "error")["message"]
+            .as_str()
+            .unwrap()
+            .contains("paired device")
+    );
+
+    // Gone, they leave the list.
+    drop((laptop, phone));
+    clients_until(&app, |listed| listed.len() == 1);
 }
 
 /// `gentle-shell-server list` as a person or a script runs it.
