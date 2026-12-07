@@ -297,6 +297,15 @@ impl Render for Workspace {
         // ends when one opens.
         let away = covered || active_overlay.is_some() || !window.is_window_active();
         self.sync_pane_mode(away, window, cx);
+        // The agent on screen needs no bell: what it reported, you see (not
+        // under a card that fills the window). Read before the bell draws,
+        // so its count is already right this frame.
+        if !away
+            && !self.card_maximized(cx)
+            && let Some(id) = self.focused_pane()
+        {
+            self.read_notices_of(id, cx);
+        }
         // The leader guide keeps its own focus; anything that covers the
         // window or takes focus away cancels it (Esc handled in the guide).
         if self.leader.is_some()

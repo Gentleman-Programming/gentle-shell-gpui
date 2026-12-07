@@ -259,11 +259,17 @@ impl Workspace {
                 };
                 // A new conversation in the pane sets apart the notices of
                 // the last one.
+                let waited = pane.needs_you;
                 let changed = pane.sync_chrome(cx) || pane.conversation != conversation;
                 pane.conversation = conversation;
+                // Answered (here or from a paired device): its notices are moot.
+                let answered = waited && !pane.needs_you;
                 if pane.session_file != file {
                     pane.session_file = file;
                     self.schedule_save(cx);
+                }
+                if answered && self.read_notices_of(id, cx) {
+                    cx.notify();
                 }
                 // An agent that just started may have the docs skill.
                 if let Some((Overlay::Docs(view), _)) = &self.overlay {
@@ -826,6 +832,20 @@ impl Workspace {
         }
         self.focus_active(window, cx);
         cx.notify();
+    }
+
+    /// Mark read the notices from the session pane `id` shows now; whether
+    /// any was unread.
+    pub(super) fn read_notices_of(&self, id: PaneId, cx: &mut App) -> bool {
+        let Some(pane) = self.panes.get(&id) else {
+            return false;
+        };
+        let origin = notices::Origin {
+            pane: id,
+            conversation: pane.conversation,
+        };
+        self.notices
+            .update(cx, |store, _| store.mark_read_from(origin))
     }
 
     /// Whether a notice's pane is still open and still shows the session

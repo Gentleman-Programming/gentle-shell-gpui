@@ -64,6 +64,19 @@ impl Notices {
         }
     }
 
+    /// Mark read every notice from `origin`'s session (you are looking at
+    /// it, or it no longer waits on you); whether any was unread.
+    pub fn mark_read_from(&mut self, origin: Origin) -> bool {
+        let mut changed = false;
+        for notice in &mut self.items {
+            if !notice.read && notice.origin == Some(origin) {
+                notice.read = true;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn mark_all_read(&mut self) {
         for notice in &mut self.items {
             notice.read = true;
@@ -184,6 +197,32 @@ mod tests {
         // Opening one entry leaves the others unread.
         store.mark_read(id);
         assert_eq!(store.unread(), 2);
+    }
+
+    #[test]
+    fn seeing_a_session_reads_only_its_notices() {
+        let mut store = Notices::default();
+        let t0 = Instant::now();
+        push_from(&mut store, "needs you", origin(1, 0), t0);
+        push_from(&mut store, "done", origin(1, 0), t0);
+        push_from(&mut store, "done", origin(2, 0), t0);
+        // The pane's earlier conversation is another session.
+        push_from(&mut store, "old", origin(1, 7), t0);
+        assert!(store.mark_read_from(Origin {
+            pane: 1,
+            conversation: 0
+        }));
+        let unread: Vec<_> = store
+            .iter()
+            .filter(|n| !n.read)
+            .map(|n| (n.message.as_str(), n.origin))
+            .collect();
+        assert_eq!(unread, [("old", origin(1, 7)), ("done", origin(2, 0))]);
+        // Nothing left to read there: no change.
+        assert!(!store.mark_read_from(Origin {
+            pane: 1,
+            conversation: 0
+        }));
     }
 
     #[test]
