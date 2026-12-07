@@ -49,6 +49,8 @@ pub mod prompt_history;
 pub mod provider_brand;
 pub mod questionnaire;
 pub mod quit;
+pub mod remote_host;
+pub mod remote_machines;
 pub mod screen;
 pub mod scroll;
 pub mod session_stats;

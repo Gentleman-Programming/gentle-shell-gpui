@@ -2,6 +2,8 @@
 //! headless window, its Desktop channel fed the records Gentle Shell would
 //! send, driven by simulated clicks.
 
+mod conversation_only;
+
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -1078,7 +1080,7 @@ fn segment_cache_evicts_dirty_suffix_and_clears_on_reset(cx: &mut TestAppContext
             json!({"type": "message_start", "message": {"role": "assistant", "content": [{"type": "text", "text": last}]}}),
             json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": last}]}}),
         ];
-        view.handle_batch(events.into_iter().map(Incoming::Event).collect(), window, cx);
+        view.handle_batch(events.into_iter().map(Incoming::Event), window, cx);
     });
     cx.run_until_parked();
     let prefix = view.read_with(cx, |view, _| {
@@ -1662,11 +1664,7 @@ fn assistant_answer_shows_whole_once_the_message_ends(cx: &mut TestAppContext) {
         ),
     ] {
         view.update_in(cx, |view, window, cx| {
-            view.handle_batch(
-                events.into_iter().map(Incoming::Event).collect(),
-                window,
-                cx,
-            );
+            view.handle_batch(events.into_iter().map(Incoming::Event), window, cx);
         });
         view.read_with(cx, |view, _| {
             assert!(matches!(
@@ -5710,7 +5708,8 @@ impl Backend {
         };
         let (process, incoming) = pi_rpc::PiProcess::spawn(&spec).expect("spawn the fake backend");
         view.update(cx, |view, _| {
-            view.backend.status = super::state::BackendStatus::Ready(process);
+            view.backend.status =
+                super::state::BackendStatus::Ready(super::state::Link::Local(process));
         });
         Self { dir, log, incoming }
     }
@@ -5767,8 +5766,8 @@ impl Backend {
                 super::state::BackendStatus::Exited(None),
             )
         });
-        if let super::state::BackendStatus::Ready(process) = status {
-            process.shutdown(std::time::Duration::ZERO);
+        if let super::state::BackendStatus::Ready(link) = status {
+            link.shutdown(std::time::Duration::ZERO);
         }
         while let Ok(incoming) = self.incoming.recv_blocking() {
             if matches!(incoming, pi_rpc::Incoming::Exited(_)) {
@@ -6507,11 +6506,7 @@ fn a_path_the_agent_just_wrote_shows_in_its_answer(cx: &mut TestAppContext) {
     let (view, cx) = tab_in(cx, dir.clone());
     let send = |view: &Entity<SessionView>, cx: &mut VisualTestContext, events: Vec<Value>| {
         view.update_in(cx, |view, window, cx| {
-            view.handle_batch(
-                events.into_iter().map(Incoming::Event).collect(),
-                window,
-                cx,
-            );
+            view.handle_batch(events.into_iter().map(Incoming::Event), window, cx);
         });
         cx.run_until_parked();
     };
@@ -6826,8 +6821,7 @@ fn a_path_keeps_its_menu_over_an_answer_selection(cx: &mut TestAppContext) {
                 json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": text}]}}),
             ]
             .into_iter()
-            .map(pi_rpc::Incoming::Event)
-            .collect(),
+            .map(pi_rpc::Incoming::Event),
             window,
             cx,
         );
@@ -6867,4 +6861,154 @@ fn a_path_keeps_its_menu_over_an_answer_selection(cx: &mut TestAppContext) {
     );
     assert_eq!(warnings(cx), 0, "no copied toast from the answer's menu");
     let _ = std::fs::remove_file(file);
+}
+
+/// A snapshot onto a tab that already shows its conversation (a remote tab
+/// brought up to date after it fell behind, or after a reconnect) continues
+/// that view: the scroll, the cards and code opened, and the composer's
+/// draft stay, and the tab keeps running.
+#[gpui::test]
+fn a_snapshot_of_the_conversation_shown_keeps_the_view(cx: &mut TestAppContext) {
+    use gpui_kit::{ListOffset, px};
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    let messages = |pairs: usize| -> Vec<Value> {
+        (0..pairs)
+            .flat_map(|n| {
+                [
+                    json!({"role": "user", "content": format!("question {n}")}),
+                    json!({"role": "assistant", "stopReason": "stop", "content": [
+                        {"type": "text", "text": format!("answer {n}\n\n{}", "line\n\n".repeat(8))}
+                    ]}),
+                ]
+            })
+            .collect()
+    };
+    let snapshot = |view: &Entity<SessionView>, cx: &mut VisualTestContext, pairs: usize| {
+        // A turn runs while the snapshot is taken: its events may have
+        // been the ones the tab missed.
+        let event = json!({"type": pi_rpc::remote::SNAPSHOT, "messages": messages(pairs),
+            "state": {"sessionName": "s", "isStreaming": pairs > 30}});
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch([Incoming::Event(event)], window, cx);
+        });
+        cx.run_until_parked();
+    };
+    snapshot(&view, cx, 30);
+    assert!(!view.read_with(cx, |view, _| view.transcript.running));
+    view.update(cx, |view, _| {
+        view.expanded.insert(3);
+        view.expanded_code.insert((1, 0, 0));
+    });
+    type_text(&view, cx, "draft");
+    let state = view.read_with(cx, |view, _| view.list.state());
+
+    // Scrolled up: the same place, not the top.
+    state.scroll_to(ListOffset {
+        item_ix: 20,
+        offset_in_item: px(0.),
+    });
+    cx.run_until_parked();
+    let top = state.logical_scroll_top();
+    assert_eq!(top.item_ix, 20);
+    snapshot(&view, cx, 31);
+    assert_eq!(state.logical_scroll_top(), top);
+
+    // At the bottom: still at the bottom, with the new answer.
+    view.read_with(cx, |view, _| view.list.scroll_to_end());
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |view, _| view.list.at_bottom()));
+    snapshot(&view, cx, 32);
+    view.read_with(cx, |view, _| {
+        assert!(view.list.at_bottom());
+        assert_eq!(view.transcript.items.len(), 64);
+        assert!(view.expanded.contains(&3));
+        assert!(view.expanded_code.contains(&(1, 0, 0)));
+        assert!(view.transcript.running);
+        assert!(!view.reconnecting);
+        assert!(!matches!(
+            view.backend.status,
+            super::state::BackendStatus::Exited(_)
+        ));
+    });
+    assert_eq!(composer_text(&view, cx), "draft");
+}
+
+/// A snapshot that doesn't continue the conversation shown (the host
+/// compacted it, or its tab went to another session) starts the view over:
+/// cards and code opened by index would name other items.
+#[gpui::test]
+fn a_snapshot_of_another_conversation_resets_the_view(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    let pair = |n: usize| {
+        [
+            json!({"role": "user", "content": format!("question {n}")}),
+            json!({"role": "assistant", "stopReason": "stop", "content": [
+                {"type": "text", "text": format!("answer {n}")}
+            ]}),
+        ]
+    };
+    let shown: Vec<Value> = (0..10).flat_map(pair).collect();
+    let snapshot = |cx: &mut VisualTestContext, session: &str, messages: &[Value]| {
+        let event = json!({"type": pi_rpc::remote::SNAPSHOT, "messages": messages,
+            "state": {"sessionId": session}});
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch([Incoming::Event(event)], window, cx);
+        });
+        cx.run_until_parked();
+    };
+    let open = |cx: &mut VisualTestContext| {
+        view.update(cx, |view, _| {
+            view.expanded.insert(3);
+            view.expanded_code.insert((1, 0, 0));
+        });
+    };
+    let kept = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            view.expanded.contains(&3) && view.expanded_code.contains(&(1, 0, 0))
+        })
+    };
+    snapshot(cx, "a", &shown);
+    open(cx);
+
+    // The same conversation, one answer further: the view stays.
+    let further: Vec<Value> = (0..11).flat_map(pair).collect();
+    snapshot(cx, "a", &further);
+    assert!(kept(cx));
+
+    // Compacted: its summary replaces the leading messages.
+    let compacted: Vec<Value> = std::iter::once(json!({"role": "user", "content": "summary"}))
+        .chain((5..12).flat_map(pair))
+        .collect();
+    snapshot(cx, "a", &compacted);
+    assert!(!kept(cx));
+    view.read_with(cx, |view, _| assert_eq!(view.transcript.items.len(), 15));
+
+    // Another session, even one that starts with the same messages.
+    open(cx);
+    let forked: Vec<Value> = compacted.iter().cloned().chain(pair(12)).collect();
+    snapshot(cx, "b", &forked);
+    assert!(!kept(cx));
+
+    // A session attached while still empty, whose conversation then grew
+    // by events: its next snapshot continues it.
+    snapshot(cx, "c", &[]);
+    view.update(cx, |view, _| view.apply_messages(&shown));
+    open(cx);
+    snapshot(cx, "c", &further);
+    assert!(kept(cx));
+
+    // Taken mid-turn, the last message was still being written: the next
+    // snapshot brings it finished and still continues the view.
+    let mut partial: Vec<Value> = (0..11).flat_map(pair).collect();
+    partial.push(pair(11)[0].clone());
+    partial.push(json!({"role": "assistant", "content": [{"type": "text", "text": "answ"}]}));
+    snapshot(cx, "d", &partial);
+    open(cx);
+    let finished: Vec<Value> = (0..12).flat_map(pair).collect();
+    snapshot(cx, "d", &finished);
+    assert!(kept(cx));
 }

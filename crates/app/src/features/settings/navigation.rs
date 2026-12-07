@@ -27,6 +27,7 @@ pub(super) enum Category {
     Models,
     Devices,
     Integrations,
+    RemoteAccess,
     Notifications,
     Extensions,
     Updates,
@@ -34,7 +35,7 @@ pub(super) enum Category {
 }
 
 impl Category {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::General,
         Self::Appearance,
         Self::Keyboard,
@@ -42,6 +43,7 @@ impl Category {
         Self::Models,
         Self::Devices,
         Self::Integrations,
+        Self::RemoteAccess,
         Self::Notifications,
         Self::Extensions,
         Self::Updates,
@@ -57,6 +59,7 @@ impl Category {
             Self::Models => "settings-nav-models",
             Self::Devices => "settings-nav-devices",
             Self::Integrations => "settings-nav-integrations",
+            Self::RemoteAccess => "settings-nav-remote-access",
             Self::Notifications => "settings-nav-notifications",
             Self::Extensions => "settings-nav-extensions",
             Self::Updates => "settings-nav-updates",
@@ -74,6 +77,7 @@ impl Category {
             Self::Models => "settings.nav.models",
             Self::Devices => "settings.nav.devices",
             Self::Integrations => "settings.nav.integrations",
+            Self::RemoteAccess => "settings.nav.remote_access",
             Self::Notifications => "settings.nav.notifications",
             Self::Extensions => "settings.nav.extensions",
             Self::Updates => "settings.nav.updates",
@@ -90,6 +94,7 @@ impl Category {
             Self::Models => IconName::Cpu,
             Self::Devices => IconName::Smartphone,
             Self::Integrations => IconName::Bot,
+            Self::RemoteAccess => IconName::Globe,
             Self::Notifications => IconName::Bell,
             Self::Extensions => IconName::Layers,
             Self::Updates => IconName::RefreshCw,
@@ -137,6 +142,7 @@ pub(super) enum SettingsPage {
     IntegrationsMaestro,
     IntegrationsMusic,
     IntegrationsTower,
+    RemoteAccess,
     NotificationsAlerts,
     NotificationsWater,
     Extensions,
@@ -160,7 +166,7 @@ struct PageInfo {
 
 impl SettingsPage {
     /// Every page, in the rail's order.
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 33] = [
         Self::GeneralShell,
         Self::GeneralBackend,
         Self::GeneralWorkspaces,
@@ -184,6 +190,7 @@ impl SettingsPage {
         Self::IntegrationsMaestro,
         Self::IntegrationsMusic,
         Self::IntegrationsTower,
+        Self::RemoteAccess,
         Self::NotificationsAlerts,
         Self::NotificationsWater,
         Self::Extensions,
@@ -358,6 +365,13 @@ impl SettingsPage {
                 "settings.nav.integrations.tower",
                 "settings.nav.integrations.tower.description",
                 "tower gentle tower sessions building floors",
+            ),
+            Self::RemoteAccess => (
+                C::RemoteAccess,
+                "settings-nav-remote-access-page",
+                "settings.nav.remote_access",
+                "settings.nav.remote_access.description",
+                "remote access host hosting listen listening address port reach reachable pair pairing code qr link phone paired devices revoke connections network lan vpn tailscale",
             ),
             Self::NotificationsAlerts => (
                 C::Notifications,
@@ -769,10 +783,12 @@ mod tests {
             }
         }
         assert_eq!(order, Category::ALL, "a category's pages sit together");
-        // Extensions is its own page; the others unfold.
+        // Remote access and Extensions are each their own page; the others
+        // unfold.
         let leaves: Vec<_> = Category::ALL.into_iter().filter(|c| !c.unfolds()).collect();
-        assert_eq!(leaves, [Category::Extensions]);
+        assert_eq!(leaves, [Category::RemoteAccess, Category::Extensions]);
         assert_eq!(SettingsPage::Extensions.parent_label(), None);
+        assert_eq!(SettingsPage::RemoteAccess.parent_label(), None);
         assert_eq!(
             SettingsPage::AppearanceThemes.parent_label(),
             Some("settings.nav.appearance")
@@ -892,6 +908,42 @@ mod tests {
         ] {
             assert_eq!(first(query), Some(owner), "{query:?}");
         }
+    }
+
+    #[test]
+    fn searching_for_remote_access_lands_on_its_page() {
+        for query in [
+            "remote access",
+            "host",
+            "pairing",
+            "qr code",
+            "paired devices",
+            "revoke",
+            "listen port",
+        ] {
+            assert_eq!(first(query), Some(SettingsPage::RemoteAccess), "{query:?}");
+        }
+    }
+
+    #[test]
+    fn where_agents_run_and_devices_keep_their_first_matches() {
+        for (query, owner) in [
+            ("remote vm", SettingsPage::GeneralBackend),
+            ("wsl", SettingsPage::GeneralBackend),
+            ("where agents run", SettingsPage::GeneralBackend),
+            ("phone", SettingsPage::DevicesDevices),
+            ("mcp servers", SettingsPage::IntegrationsMcp),
+            ("notifications", SettingsPage::NotificationsAlerts),
+        ] {
+            assert_eq!(first(query), Some(owner), "{query:?}");
+        }
+        // "devices" (Remote access's "paired devices") lands where it did
+        // without Remote access: Tool placement, which names the Devices tool.
+        let without_remote = SettingsPage::ALL
+            .into_iter()
+            .filter(|page| *page != SettingsPage::RemoteAccess)
+            .find(|page| page.matches_query("devices", &english()));
+        assert_eq!(first("devices"), without_remote);
     }
 
     #[test]

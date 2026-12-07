@@ -2473,10 +2473,13 @@ export default function gentleUi(pi: ExtensionAPI) {
 			}
 			const id = typeof event.id === "string" ? event.id : "";
 			const baseVersion = typeof event.version === "number" ? event.version : undefined;
+			// A relayed event's tag (gentle-shell-server adds it per client): the
+			// outcome carries it back, so only the client that sent it takes it.
+			const reply = typeof event.reply === "string" ? { reply: event.reply } : {};
 			// Every event is answered, whatever its kind: the app's card shows
 			// Sending until then, and Sent, or the error with Retry.
 			const answer = (outcome: { ok: true; current: number } | { ok: false; error: string }) => {
-				ctx.ui.setWidget(OUTCOME_WIDGET, [JSON.stringify({ id, version: baseVersion ?? 0, ...outcome })]);
+				ctx.ui.setWidget(OUTCOME_WIDGET, [JSON.stringify({ id, version: baseVersion ?? 0, ...outcome, ...reply })]);
 				ctx.ui.setWidget(OUTCOME_WIDGET, undefined);
 			};
 			workspaceRoot = ctx.cwd;
@@ -2506,7 +2509,7 @@ export default function gentleUi(pi: ExtensionAPI) {
 					{ customType: EVENT_MESSAGE, display: true, content, details: { ...surface, inserted: true, template, changes: [], summary: [] } },
 					ctx.isIdle() ? { triggerTurn: false } : { deliverAs: "steer" },
 				);
-				ctx.ui.setWidget(OUTCOME_WIDGET, [JSON.stringify({ id: surface.id, version: 0, ok: true, current: 1 })]);
+				ctx.ui.setWidget(OUTCOME_WIDGET, [JSON.stringify({ id: surface.id, version: 0, ok: true, current: 1, ...reply })]);
 				ctx.ui.setWidget(OUTCOME_WIDGET, undefined);
 				return;
 			}

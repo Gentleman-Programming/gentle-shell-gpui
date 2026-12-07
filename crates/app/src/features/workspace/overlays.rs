@@ -196,6 +196,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A palette Tower belongs to the focused pane, not a fallback agent.
+        if matches!(action, PaletteAction::Screen(Screen::Tower)) {
+            self.open_tower(window, cx);
+            return;
+        }
         let needs_agent = matches!(
             action,
             PaletteAction::Agents | PaletteAction::Command(_) | PaletteAction::Screen(_)
@@ -209,10 +214,7 @@ impl Workspace {
             PaletteAction::Sessions => self.open_sessions(window, cx),
             PaletteAction::Profiles => self.open_profiles(window, cx),
             PaletteAction::Usage => self.open_usage(window, cx),
-            PaletteAction::Memory => {
-                let cwd = self.active_cwd(cx);
-                self.open_memory(cwd, Default::default(), window, cx)
-            }
+            PaletteAction::Memory => self.open_memory(None, Default::default(), window, cx),
             PaletteAction::Docs => self.open_docs(window, cx),
             PaletteAction::History => {
                 let cwd = self.active_cwd(cx);
@@ -220,6 +222,7 @@ impl Workspace {
             }
             PaletteAction::Devices => self.devices.update(cx, |panel, cx| panel.show(cx)),
             PaletteAction::Settings => self.open_settings(window, cx),
+            PaletteAction::AddMachine => self.open_remote_access(window, cx),
             PaletteAction::OpenKeymap => self.open_keymap_file(window, cx),
             PaletteAction::ReloadKeymap => self.reload_keymap(window, cx),
             PaletteAction::Setup => self.open_onboarding(None, window, cx),
@@ -340,6 +343,16 @@ impl Workspace {
                 self.create_workspace(Some(name), root, window, cx);
             }
             PaletteAction::OpenFolder(folder) => self.show_folder(folder, window, cx),
+            PaletteAction::SelectMachine(fingerprint) => {
+                self.selected_machine = Some(fingerprint);
+                cx.notify();
+            }
+            PaletteAction::OpenRemoteSession(at) => {
+                self.on_open_remote_session(&crate::features::remote::OpenSession(at), window, cx)
+            }
+            PaletteAction::NewRemoteSession(fingerprint) => {
+                self.open_remote_explorer(fingerprint, window, cx)
+            }
             PaletteAction::OpenFile(path) => self.open_file(path, window, cx),
             PaletteAction::SwitchBranch(branch) => self.confirm_switch_branch(branch, window, cx),
             PaletteAction::OpenWorktree(folder) => self.open_agent_tab(folder, window, cx),
@@ -349,11 +362,25 @@ impl Workspace {
         }
     }
 
-    /// The folder explorer (⌘O / Ctrl+O), from the focused pane's folder.
+    /// The folder explorer (⌘O / Ctrl+O), from the focused pane's folder; on
+    /// the machine selected in the sidebar's Machines instead, when it is.
     pub(super) fn open_explorer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((Overlay::Explorer(_), _)) = &self.overlay {
             self.close_overlay(window, cx);
             return;
+        }
+        if let Some(fingerprint) = self.selected_machine.clone() {
+            if crate::features::remote::get(cx).is_some_and(|state| {
+                state
+                    .machines()
+                    .iter()
+                    .any(|m| m.saved.fingerprint == fingerprint)
+            }) {
+                self.open_remote_explorer(fingerprint, window, cx);
+                return;
+            }
+            // Removed since: back to this computer.
+            self.selected_machine = None;
         }
         let dir = self.active_cwd(cx);
         let recent = self.recent_folders();
@@ -383,6 +410,66 @@ impl Workspace {
             },
         );
         self.show_overlay(Overlay::Explorer(view), subscription, window, cx);
+    }
+
+    /// The folder explorer on the machine whose key is `fingerprint`: its
+    /// folders, read through its connection; opening one starts a session
+    /// there, which opens as a tab once it has started. Why not, when the
+    /// machine can't.
+    pub(super) fn open_remote_explorer(
+        &mut self,
+        fingerprint: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let machine = crate::features::remote::get(cx).and_then(|state| {
+            let machine = state
+                .machines()
+                .iter()
+                .find(|m| m.saved.fingerprint == fingerprint)?;
+            Some((
+                machine.saved.name.clone(),
+                machine.state == crate::features::remote::MachineState::Connected,
+            ))
+        });
+        let why = match machine {
+            None => return,
+            Some((name, false)) => {
+                Some(language::text(cx, "workspace.machines.not_connected").replace("{}", &name))
+            }
+            Some((name, true)) => {
+                let view = cx.new(|cx| ExplorerView::remote(fingerprint.clone(), name, window, cx));
+                let subscription = cx.subscribe_in(
+                    &view,
+                    window,
+                    move |this, _, event: &ExplorerEvent, window, cx| {
+                        this.close_overlay(window, cx);
+                        if let ExplorerEvent::OpenAgent(folder) = event {
+                            let folder = crate::features::explorer::remote_path(folder);
+                            if let Err(why) =
+                                crate::features::remote::open_session(&fingerprint, &folder, cx)
+                            {
+                                window.push_notification(Notification::warning(why), cx);
+                            }
+                        }
+                    },
+                );
+                self.show_overlay(Overlay::Explorer(view), subscription, window, cx);
+                None
+            }
+        };
+        if let Some(why) = why {
+            window.push_notification(Notification::warning(why), cx);
+        }
+    }
+
+    pub(super) fn on_browse_machine(
+        &mut self,
+        action: &crate::features::remote::BrowseMachine,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_remote_explorer(action.0.clone(), window, cx);
     }
 
     /// Show the workspace rooted at `folder`, creating it empty when there's
@@ -467,6 +554,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(screen, Screen::Changes | Screen::Tower | Screen::Resume)
+            && self.refuse_for_remote(session.as_ref(), window, cx)
+        {
+            return;
+        }
         match screen {
             Screen::Model
             | Screen::Thinking
@@ -620,7 +712,18 @@ impl Workspace {
             }
             Screen::Tower => {
                 self.close_overlay(window, cx);
-                self.open_tower(window, cx);
+                let open = self
+                    .panes
+                    .iter()
+                    .find(|(_, pane)| pane.item.kind == PaneKind::Tower)
+                    .map(|(id, _)| *id);
+                if let Some(id) = open {
+                    self.reveal_pane(id, window, cx);
+                } else {
+                    let cwd =
+                        session.map_or_else(|| self.active_cwd(cx), |s| s.read(cx).cwd().clone());
+                    self.open_tab(PaneKind::Tower, cwd, None, None, window, cx);
+                }
             }
         }
     }
@@ -645,18 +748,7 @@ impl Workspace {
     /// Gentle Tower in a tab of its own, so it spans the whole window: the
     /// one already open, wherever it is, else a new tab.
     pub(super) fn open_tower(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let open = self
-            .panes
-            .iter()
-            .find(|(_, pane)| pane.item.kind == PaneKind::Tower)
-            .map(|(id, _)| *id);
-        match open {
-            Some(id) => self.reveal_pane(id, window, cx),
-            None => {
-                let cwd = self.active_cwd(cx);
-                self.open_tab(PaneKind::Tower, cwd, None, None, window, cx);
-            }
-        }
+        self.open_screen(Screen::Tower, None, window, cx);
     }
 
     /// Whether `cwd`'s review is already the overlay (a repeated click, or
@@ -705,6 +797,9 @@ impl Workspace {
     /// pane's own folder (a file's, a terminal's), where no conversation of
     /// the project was recorded.
     pub(super) fn open_sessions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse_for_remote(self.active_session().as_ref(), window, cx) {
+            return;
+        }
         self.start_active_session(window, cx);
         let session = self.active_session();
         let cwd = session
@@ -917,6 +1012,14 @@ impl Workspace {
         }
     }
 
+    /// Configuration on Remote access.
+    pub(super) fn open_remote_access(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(window, cx);
+        if let Some((Overlay::Settings(view), _)) = &self.overlay {
+            view.update(cx, |view, cx| view.show_remote_access(cx));
+        }
+    }
+
     pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.start_active_session(window, cx);
         let cwd = self.active_cwd(cx);
@@ -1029,15 +1132,19 @@ impl Workspace {
         self.show_overlay(Overlay::Docs(view), subscription, window, cx);
     }
 
-    /// The Memory screen for `cwd`'s project, or on `target`'s project and
+    /// The Memory screen for the agent's project, or on `target`'s project and
     /// memory (a session's Engram status).
     pub(super) fn open_memory(
         &mut self,
-        cwd: PathBuf,
+        source: Option<&Entity<SessionView>>,
         target: gentle_core::engram::MemoryTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.refuse_for_remote(source, window, cx) {
+            return;
+        }
+        let cwd = source.map_or_else(|| self.active_cwd(cx), |s| s.read(cx).cwd().clone());
         let view = cx.new(|cx| MemoryView::new(cwd, target, window, cx));
         let subscription = cx.subscribe_in(
             &view,
@@ -1308,6 +1415,7 @@ mod tests {
             path: None,
             session: None,
             title: None,
+            served: None,
         };
         let space = Space::new("A".into(), root.clone());
         with_workspace(cx, vec![space], 0, move |ws, window, cx| {

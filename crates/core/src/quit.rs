@@ -1,8 +1,9 @@
 //! Quitting while work is running: what would stop, and how the question
-//! before quitting says it. Quitting stops every agent tab's backend with
-//! its subagents and background jobs (SIGTERM, then its process group; on
-//! Windows its process tree and the job object) and closes every
-//! terminal's shell with what runs in it.
+//! before quitting says it. Quitting stops every agent tab's backend that
+//! runs in the app with its subagents and background jobs (SIGTERM, then
+//! its process group; on Windows its process tree and the job object) and
+//! closes every terminal's shell with what runs in it. An agent that runs
+//! in this machine's server keeps running: the question says so.
 
 /// What quitting now would interrupt or lose, across every workspace.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -19,6 +20,8 @@ pub struct Running {
     pub terminals: usize,
     /// Files with edits not saved.
     pub unsaved: usize,
+    /// Agents at work or waiting in this machine's server: they go on.
+    pub continuing: usize,
 }
 
 impl Running {
@@ -26,7 +29,17 @@ impl Running {
         *self == Self::default()
     }
 
-    /// The question's text; none when quitting interrupts nothing.
+    /// Whether quitting stops or loses anything (not only agents that go
+    /// on in the server).
+    pub fn interrupts(&self) -> bool {
+        Self {
+            continuing: 0,
+            ..*self
+        } != Self::default()
+    }
+
+    /// The question's text; none when quitting interrupts nothing and no
+    /// agent goes on working.
     pub fn warning(&self) -> Option<String> {
         if self.is_empty() {
             return None;
@@ -64,6 +77,21 @@ impl Running {
         if self.agents_working + self.agents_waiting + self.subagents + self.jobs > 0 {
             sentences.push("Conversations stay on disk.".to_string());
         }
+        if self.continuing > 0 {
+            // Closing a tab ends its agent: its server keeps it a few
+            // minutes first, so reopening the tab brings it back.
+            sentences.push(if self.continuing == 1 {
+                "1 agent keeps working on this computer after you quit. To stop it, close its \
+                 tab."
+                    .to_string()
+            } else {
+                format!(
+                    "{} agents keep working on this computer after you quit. To stop them, \
+                     close their tabs.",
+                    self.continuing
+                )
+            });
+        }
         Some(sentences.join(" "))
     }
 }
@@ -95,6 +123,7 @@ mod tests {
             jobs: 1,
             terminals: 1,
             unsaved: 0,
+            continuing: 0,
         };
         assert_eq!(
             running.warning().as_deref(),
@@ -125,6 +154,35 @@ mod tests {
         assert_eq!(
             unsaved.warning().as_deref(),
             Some("Unsaved edits in 3 files are lost.")
+        );
+    }
+
+    #[test]
+    fn agents_in_the_server_are_said_to_go_on_and_interrupt_nothing() {
+        let going_on = Running {
+            continuing: 2,
+            ..Running::default()
+        };
+        assert!(!going_on.interrupts());
+        assert_eq!(
+            going_on.warning().as_deref(),
+            Some(
+                "2 agents keep working on this computer after you quit. To stop them, close \
+                 their tabs."
+            )
+        );
+        let both = Running {
+            terminals: 1,
+            continuing: 1,
+            ..Running::default()
+        };
+        assert!(both.interrupts());
+        assert_eq!(
+            both.warning().as_deref(),
+            Some(
+                "Quitting stops 1 command running in a terminal. 1 agent keeps working on \
+                 this computer after you quit. To stop it, close its tab."
+            )
         );
     }
 }

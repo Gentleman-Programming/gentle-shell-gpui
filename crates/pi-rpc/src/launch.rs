@@ -215,28 +215,56 @@ fn protected_launcher(launcher: &Path, candidates: &[PathBuf]) -> bool {
 /// the child gets the same PATH so the launcher's `#!/usr/bin/env node`
 /// resolves. gentle-ai's managed install starts its own Node instead.
 pub fn resolve_backend(cwd: &Path) -> Result<LaunchSpec> {
+    resolve_backend_with(cwd, &LaunchOptions::current())
+}
+
+/// What the app adds to every agent it starts: folders first on the PATH
+/// (its toolchain), its instructions (`--append-system-prompt`) and its Pi
+/// extensions (`--extension`). The app sets them for its own launches
+/// ([`set_extra_path`], [`set_system_prompt`], [`set_extensions`]);
+/// `gentle-shell-server` gets them with each local tab it starts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LaunchOptions {
+    pub extra_path: Vec<PathBuf>,
+    pub system_prompt: Option<PathBuf>,
+    pub extensions: Vec<PathBuf>,
+}
+
+impl LaunchOptions {
+    /// The ones set in this process.
+    pub fn current() -> Self {
+        Self {
+            extra_path: EXTRA_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            system_prompt: SYSTEM_PROMPT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            extensions: EXTENSIONS.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        }
+    }
+}
+
+/// [`resolve_backend`] with `options` instead of this process's.
+pub fn resolve_backend_with(cwd: &Path, options: &LaunchOptions) -> Result<LaunchSpec> {
+    let path = || search_path_with(&options.extra_path);
     let launcher = match chosen_launcher() {
         Some(launcher) => launcher,
-        None => find_on_path(|path| which::which_in("gentle-shell", Some(path), cwd).ok())
-            .ok_or_else(|| {
-                anyhow!(
-                    "gentle-shell was not found on your PATH.\n\
-                     Install it with `npm i -g gentle-pi`, or set GENTLE_SHELL_BIN to the launcher."
-                )
-            })?,
+        None => find_on_path_in(path, |path| {
+            which::which_in("gentle-shell", Some(path), cwd).ok()
+        })
+        .ok_or_else(|| {
+            anyhow!(
+                "gentle-shell was not found on your PATH.\n\
+                 Install it with `npm i -g gentle-pi`, or set GENTLE_SHELL_BIN to the launcher."
+            )
+        })?,
     };
-    let path = search_path();
-    let prompt = SYSTEM_PROMPT
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let extensions = EXTENSIONS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     Ok(launch_spec(
         launcher,
         cwd,
-        path,
-        prompt.as_deref(),
-        &extensions,
+        path(),
+        options.system_prompt.as_deref(),
+        &options.extensions,
     ))
 }
 
@@ -1158,6 +1186,14 @@ fn confirm_base(
 /// `find` on the search PATH; when it finds nothing on a saved login PATH
 /// not yet confirmed, once more on a fresh read of it.
 fn find_on_path<T>(find: impl Fn(&OsString) -> Option<T>) -> Option<T> {
+    find_on_path_in(search_path, find)
+}
+
+/// [`find_on_path`] on the PATH `path` gives.
+fn find_on_path_in<T>(
+    path: impl Fn() -> OsString,
+    find: impl Fn(&OsString) -> Option<T>,
+) -> Option<T> {
     let confirm = || {
         let file = LOGIN_PATH_FILE
             .lock()
@@ -1165,7 +1201,7 @@ fn find_on_path<T>(find: impl Fn(&OsString) -> Option<T>) -> Option<T> {
             .clone();
         confirm_base(&BASE_PATH, file, login_source(), login_path);
     };
-    retry_when_changed(search_path, confirm, find)
+    retry_when_changed(path, confirm, find)
 }
 
 /// `find` on `path()`; after a miss, `confirm` (which may read the login
@@ -1265,12 +1301,17 @@ fn merge_dirs(dirs: impl IntoIterator<Item = PathBuf>) -> Option<OsString> {
 }
 
 fn search_path() -> OsString {
-    let base = base_path();
     let extra = EXTRA_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    search_path_with(&extra)
+}
+
+/// The login PATH with `extra` first.
+fn search_path_with(extra: &[PathBuf]) -> OsString {
+    let base = base_path();
     if extra.is_empty() {
         return base;
     }
-    merge_dirs(extra.into_iter().chain(std::env::split_paths(&base))).unwrap_or(base)
+    merge_dirs(extra.iter().cloned().chain(std::env::split_paths(&base))).unwrap_or(base)
 }
 
 /// What the login PATH is read from: the user's shell (`$SHELL`), or on

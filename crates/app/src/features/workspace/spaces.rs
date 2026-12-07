@@ -109,6 +109,37 @@ impl Workspace {
             .collect()
     }
 
+    /// A click on a workspace's row: switch to it; when it is the shown one
+    /// while a machine is selected, make it the selection again. A tab of
+    /// this computer comes back when it has one, and the keyboard returns
+    /// to the window, so ⌘O, ⌘T and the other shortcuts act here.
+    pub(super) fn select_workspace(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if index != self.current {
+            self.switch_workspace(index, window, cx);
+            return;
+        }
+        let space = &self.spaces[index];
+        let shown_remote = space
+            .tabs
+            .get(space.active)
+            .is_some_and(|tab| self.tab_machine(&tab.state, cx).is_some());
+        let local = space
+            .tabs
+            .iter()
+            .rposition(|tab| self.tab_machine(&tab.state, cx).is_none());
+        match local {
+            Some(local) if shown_remote => self.activate(local, window, cx),
+            _ => self.focus_active(window, cx),
+        }
+        self.selected_machine = None;
+        cx.notify();
+    }
+
     pub(super) fn switch_workspace(
         &mut self,
         index: usize,
@@ -133,6 +164,8 @@ impl Workspace {
             // root handle focused so the window-level shortcuts stay
             // reachable there.
             self.focus_active(window, cx);
+            // It is the selection now, not a machine.
+            self.selected_machine = None;
         }
         self.spaces[index].last_active = workspaces::now();
         self.remember_folder(self.spaces[index].root.clone());
@@ -407,8 +440,14 @@ impl Workspace {
         self.forget_closed_in(index);
         for tab in space.tabs {
             for pane in tab.leaves() {
-                // Dropping a session drops its PiProcess, which shuts the backend down.
-                self.drop_pane(pane);
+                // An agent a server runs is left running there, detached,
+                // as "Leave running in background" leaves it; a tab not
+                // built yet never attached. Dropping any other session
+                // drops its PiProcess, which shuts the backend down.
+                if let Some(agent) = self.pane_agent(pane, cx) {
+                    agent.update(cx, |agent, _| agent.leave_running());
+                }
+                self.drop_pane(pane, cx);
             }
         }
         if self.current > index {
@@ -878,6 +917,7 @@ mod tests {
             path: None,
             session: None,
             title: None,
+            served: None,
         };
         let tab = |id, layout: PaneTree<SavedPane>, focused| Tab {
             id,

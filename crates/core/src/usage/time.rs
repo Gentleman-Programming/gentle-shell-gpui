@@ -126,8 +126,33 @@ pub fn format_iso_ms(ms: i64) -> String {
     )
 }
 
-pub(super) fn local_day(ms: i64, offset_secs: i64) -> i64 {
+pub fn local_day(ms: i64, offset_secs: i64) -> i64 {
     (ms.div_euclid(1000) + offset_secs).div_euclid(DAY)
+}
+
+/// The local time of day of `ms` (Unix milliseconds), `offset_secs` from
+/// UTC, on a 12-hour clock: `5:30 p.m.`, `12:05 a.m.`.
+pub fn clock(ms: i64, offset_secs: i64) -> String {
+    let time_of_day = (ms.div_euclid(1000) + offset_secs).rem_euclid(DAY);
+    let (mut hour, minute) = (time_of_day / HOUR, (time_of_day % HOUR) / MINUTE);
+    let meridiem = if hour >= 12 { "p.m." } else { "a.m." };
+    if hour >= 12 {
+        hour -= 12;
+    }
+    if hour == 0 {
+        hour = 12;
+    }
+    format!("{hour}:{minute:02} {meridiem}")
+}
+
+/// "Mar 4" in English, for the remote session status, which is not in the
+/// catalog yet; everything else draws dates with [`short_date`].
+pub fn day_label(day: i64) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (_, month, day) = civil_from_days(day);
+    format!("{} {day}", MONTHS[(month - 1) as usize])
 }
 
 /// The twelve month names, in the catalog (`date.month.1` … `date.month.12`).

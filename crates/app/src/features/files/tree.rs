@@ -240,6 +240,9 @@ pub struct FileTreeView {
     /// The other worktree of the root's repository the focused tab works
     /// in; `None` while it works in the root's.
     followed: Option<PathBuf>,
+    /// Why Files and Git don't apply to the focused tab (it follows another
+    /// machine's session); shown instead of them.
+    unavailable: Option<String>,
     _poll: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -316,6 +319,7 @@ impl FileTreeView {
             ides: Rc::default(),
             _follow: Task::ready(()),
             followed: None,
+            unavailable: None,
             _poll: Task::ready(()),
             _subscriptions: subscriptions,
         };
@@ -460,6 +464,20 @@ impl FileTreeView {
             crate::features::history::GitSection::Branches => Tab::Branches,
         };
         self.set_tab(tab, window, cx);
+    }
+
+    /// Why Files and Git show nothing, while they don't.
+    #[cfg(test)]
+    pub fn unavailable(&self) -> Option<&str> {
+        self.unavailable.as_deref()
+    }
+
+    /// Show `reason` instead of Files and Git, or them again with `None`.
+    pub fn set_unavailable(&mut self, reason: Option<String>, cx: &mut Context<Self>) {
+        if self.unavailable != reason {
+            self.unavailable = reason;
+            cx.notify();
+        }
     }
 
     pub fn is_git_tab(&self) -> bool {
@@ -1703,6 +1721,17 @@ impl FileTreeView {
 
 impl Render for FileTreeView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(reason) = self.unavailable.clone() {
+            return v_flex()
+                .size_full()
+                .min_h_0()
+                .p_4()
+                .gap_2()
+                .text_xs()
+                .text_color(ui::muted())
+                .child(Icon::new(IconName::Monitor).small())
+                .child(reason);
+        }
         let files = self.tab == Tab::Files;
         let tree = cx.entity().downgrade();
         let change_folder = language::text(cx, "files.tree.change_folder");

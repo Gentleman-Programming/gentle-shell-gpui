@@ -176,7 +176,7 @@ impl SessionView {
                 // for, and a path it never saw never counts as gone.
                 let now = this.draft(cx);
                 let no_image_model = this.no_image_model().map(str::to_string);
-                let ready = this.process().is_some();
+                let ready = this.link().is_some();
                 let exists = |path: &Path| there.get(path).copied().unwrap_or(true);
                 let wording = Wording {
                     shell: language::text(cx, SHELL_ATTACHMENTS),
@@ -232,7 +232,7 @@ impl SessionView {
         let typed = self.composer.read(cx).value().trim().to_string();
         let shell = typed.starts_with('!');
         let text = attachments::expand(&typed, &self.pasted);
-        if self.process().is_none() {
+        if self.link().is_none() {
             return;
         }
         self.composer

@@ -76,6 +76,8 @@ mod tab_panel;
 mod tabs;
 mod view;
 mod which_key;
+#[cfg(test)]
+pub(crate) use view::tests::isolated as isolate_test_homes;
 #[cfg(all(test, unix))]
 pub(crate) use view::tests::{isolated_with_shell, settings_capture_window};
 
@@ -635,6 +637,9 @@ pub struct Workspace {
     pane_mode_focus: FocusHandle,
     /// The leader guide, pending until a choice, from whatever focus opened it.
     leader: Option<(Option<FocusHandle>, LeaderSelection)>,
+    /// The machine selected in the sidebar's Machines (its key): ⌘O browses
+    /// its folders instead of this computer's.
+    selected_machine: Option<String>,
     /// The which-key panel for a sequence GPUI holds pending (`gg`); the
     /// leader and pane mode draw their own.
     which_key: Option<which_key::WhichKey>,
@@ -847,6 +852,7 @@ impl Workspace {
             pane_mode: false,
             pane_mode_focus: cx.focus_handle(),
             leader: None,
+            selected_machine: None,
             which_key: None,
             tab_list: sidebars::TabList::new(cx),
             closed: Vec::new(),
@@ -1041,6 +1047,10 @@ impl Workspace {
         let Some(sidebar) = self.sidebar.clone() else {
             return;
         };
+        let unavailable = self
+            .focused_remote(cx)
+            .map(|machine| crate::features::remote::conversation_only(&machine));
+        sidebar.update(cx, |tree, cx| tree.set_unavailable(unavailable, cx));
         let cwd = self.active_cwd(cx);
         if self.sidebar_cwd.as_ref() == Some(&cwd) {
             return;

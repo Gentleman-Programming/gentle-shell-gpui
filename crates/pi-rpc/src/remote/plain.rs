@@ -1,0 +1,93 @@
+//! The opening of a plain connection to a headless server, however it was
+//! reached (its local socket, SSH, the tailnet): each end sends `hello` in
+//! [`PROTOCOL_VERSION`] first; the server's adds its version,
+//! `"closeUndo": true` ([`closes_with_undo`]), the system it runs on
+//! (`"os"`, [`server_os`]) and whether it keeps the machine list (`"host"`,
+//! [`is_host`]; with `"hostMoved"` where the host moved once it stepped
+//! down), and the id of this run of the server (`"instance"`, which a host
+//! compares with its own to tell itself in its machine list), or the
+//! server answers `refused` with why it won't serve this caller.
+
+use super::{Connection, PROTOCOL_VERSION};
+use anyhow::{Result, bail};
+use serde_json::{Value, json};
+use std::sync::mpsc;
+use std::time::Duration;
+
+/// `hello`, as each end sends it first.
+pub fn hello() -> Value {
+    json!({"type": "hello", "version": PROTOCOL_VERSION})
+}
+
+/// The first message `connection` receives, within `deadline`; `None` when
+/// the connection closed or the deadline passed first.
+pub fn first_message(connection: &Connection, deadline: Duration) -> Option<Value> {
+    let incoming = connection.incoming();
+    let (sent, received) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("remote-hello".into())
+        .spawn(move || {
+            let _ = sent.send(incoming.recv_blocking().ok());
+        })
+        .ok()?;
+    received.recv_timeout(deadline).ok().flatten()
+}
+
+/// Whether `message` is a `hello` in this protocol version; why not.
+pub fn check_hello(message: &Value) -> Result<()> {
+    match message["type"].as_str() {
+        Some("hello") if message["version"] == PROTOCOL_VERSION => Ok(()),
+        Some("hello") => bail!("the server speaks protocol version {}", message["version"]),
+        Some("refused") => bail!(
+            "the server refused: {}",
+            message["reason"].as_str().unwrap_or("no reason given")
+        ),
+        _ => bail!("the server sent an unexpected reply"),
+    }
+}
+
+/// Whether the server whose `hello` this is keeps a session closed with
+/// `undo` running for that long (`"closeUndo": true`). One that doesn't
+/// say so stops the agent at once, whatever the `close` asks.
+pub fn closes_with_undo(hello: &Value) -> bool {
+    hello["closeUndo"] == true
+}
+
+/// The system the server whose `hello` this is runs on, as Rust names it
+/// (`"macos"`, `"linux"`, `"windows"`); `None` from one that doesn't say.
+pub fn server_os(hello: &Value) -> Option<&str> {
+    hello["os"].as_str()
+}
+
+/// Whether the server whose `hello` this is is the host: it keeps the
+/// machine list (`make_host`).
+pub fn is_host(hello: &Value) -> bool {
+    hello["host"] == true
+}
+
+/// Send `hello` on `connection` and wait up to `deadline` for the server's.
+pub fn greet(connection: &Connection, deadline: Duration) -> Result<Option<Value>> {
+    connection.send(&hello())?;
+    let Some(reply) = first_message(connection, deadline) else {
+        return Ok(None);
+    };
+    check_hello(&reply)?;
+    Ok(Some(reply))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hello_is_checked_by_type_and_version() {
+        assert!(check_hello(&hello()).is_ok());
+        let newer = json!({"type": "hello", "version": PROTOCOL_VERSION + 1});
+        assert!(check_hello(&newer).is_err());
+        let refused = json!({"type": "refused", "reason": "busy"});
+        assert_eq!(
+            check_hello(&refused).unwrap_err().to_string(),
+            "the server refused: busy"
+        );
+    }
+}

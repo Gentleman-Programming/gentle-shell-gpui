@@ -198,6 +198,24 @@ pub struct SessionView {
     /// This conversation is on screen with nothing over the window (the
     /// workspace says so): its web views may show.
     web_shown: bool,
+    /// Another machine's session this tab follows instead of a backend of
+    /// its own: conversation-only, never saved.
+    remote: Option<crate::features::remote::SessionRef>,
+    /// The connection to that machine was lost and the tab waits for it.
+    reconnecting: bool,
+    /// The session of this machine's server the tab's agent runs in, once
+    /// it does: a restart starts it again there, under the same id.
+    served: Option<String>,
+    /// The next start only follows `served` again (it already runs there),
+    /// instead of starting it again.
+    attach_served: bool,
+    /// "Leave running in background": closing the tab only detaches from
+    /// its server's session, which then lists detached.
+    keep_running: bool,
+    /// The last snapshot of that session: how many of its messages were
+    /// settled (all but the last, which may have been mid-turn), and a hash
+    /// of its session id and them (`rpc::conversation_key`).
+    remote_shown: Option<(usize, u64)>,
     composer: Entity<TextareaState>,
     /// The composer has the keyboard: its border takes the accent.
     composer_focused: bool,
@@ -509,6 +527,12 @@ impl SessionView {
             canvas: None,
             runs_on: None,
             web_shown: false,
+            remote: None,
+            reconnecting: false,
+            served: None,
+            attach_served: false,
+            keep_running: false,
+            remote_shown: None,
             composer,
             composer_focused: false,
             composer_pulse: None,
@@ -605,8 +629,109 @@ impl SessionView {
         self.live_layer.clone()
     }
 
-    /// What the tab is called: [`Self::named_title`], else the folder.
+    /// A tab following another machine's session `at`; `cwd` is the
+    /// workspace's folder. It attaches when first shown.
+    pub fn new_remote(
+        cwd: PathBuf,
+        at: crate::features::remote::SessionRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::new(cwd, None, window, cx, false);
+        this.remote = Some(at);
+        this
+    }
+
+    /// A local tab for the session `id` already running in this machine's
+    /// server, in `cwd`: it follows that agent when first shown.
+    pub fn new_served(
+        cwd: PathBuf,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::new(cwd, None, window, cx, false);
+        this.served = Some(id);
+        this.attach_served = true;
+        this
+    }
+
+    /// The session of this machine's server the tab's agent runs in.
+    pub fn served(&self) -> Option<&str> {
+        self.served.as_deref()
+    }
+
+    /// The server session this tab's agent runs in, as its machine's key
+    /// and the session's id: this machine's, or another machine's server.
+    /// A paired machine's tab isn't one: closing it only detaches.
+    pub fn on_server(&self, cx: &App) -> Option<(String, String)> {
+        match (&self.served, &self.remote) {
+            (Some(served), _) => Some((
+                gentle_core::remote_machines::THIS_MACHINE.to_string(),
+                served.clone(),
+            )),
+            (None, Some(at)) if crate::features::remote::is_server(&at.machine, cx) => {
+                Some((at.machine.clone(), at.session.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Closing the tab leaves its agent running in its server, detached,
+    /// instead of ending it.
+    pub fn leave_running(&mut self) {
+        self.keep_running = true;
+    }
+
+    /// The person closed this tab: an agent its server runs ends there,
+    /// kept running hidden for [`UNDO_CLOSE_SECS`] first so reopening the
+    /// tab follows it again as it was. Unless it was left running.
+    ///
+    /// [`UNDO_CLOSE_SECS`]: pi_rpc::remote::relay::UNDO_CLOSE_SECS
+    pub fn close_agent(&self, cx: &mut App) {
+        if self.keep_running {
+            return;
+        }
+        if let Some((machine, session)) = self.on_server(cx) {
+            let undo = Some(pi_rpc::remote::relay::UNDO_CLOSE_SECS);
+            let _ = crate::features::remote::close_session(&machine, &session, undo, cx);
+        }
+    }
+
+    /// Follow the server session `served` when it still runs there, on the
+    /// first start of a tab restored from the saved workspace.
+    pub fn follow_served(&mut self, served: Option<String>) {
+        self.attach_served = served.is_some();
+        self.served = served;
+    }
+
+    /// Whether the tab follows another machine's session.
+    pub fn is_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    /// The machine a remote tab's session runs on.
+    pub fn remote_machine(&self) -> Option<&str> {
+        self.remote.as_ref().map(|at| at.machine_name.as_str())
+    }
+
+    /// The other machine's session a remote tab follows.
+    pub fn remote_session(&self) -> Option<&crate::features::remote::SessionRef> {
+        self.remote.as_ref()
+    }
+
+    /// Whether a remote tab waits for its machine to be reachable again.
+    #[cfg(test)]
+    pub(crate) fn reconnecting(&self) -> bool {
+        self.reconnecting
+    }
+
+    /// What the tab is called: "<session> · <machine>" for another
+    /// machine's session, else [`Self::named_title`], else the folder.
     pub fn title(&self) -> String {
+        if let Some(at) = &self.remote {
+            return format!("{} · {}", at.title, at.machine_name);
+        }
         self.named_title()
             .unwrap_or_else(|| ui::split_path(&self.cwd).1)
     }

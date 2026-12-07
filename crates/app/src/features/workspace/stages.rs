@@ -433,8 +433,13 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Closing a pane (also as part of a tab or workspace close) closes its stage.
-    pub(super) fn drop_pane(&mut self, id: PaneId) {
+    /// Closing a pane (also as part of a tab or workspace close) closes its
+    /// stage, and ends its agent where a server runs it
+    /// (`SessionView::close_agent`).
+    pub(super) fn drop_pane(&mut self, id: PaneId, cx: &mut App) {
+        if let Some(agent) = self.pane_agent(id, cx) {
+            agent.update(cx, |agent, cx| agent.close_agent(cx));
+        }
         if let Some(pane) = self.panes.remove(&id)
             && pane.item.kind == PaneKind::Browser
         {
@@ -457,6 +462,18 @@ impl Workspace {
             title: panel.title(cx),
             maximized: panel.is_maximized(),
             docked: panel.pane().is_some() || stage.docked(cx),
+        })
+    }
+
+    /// Whether a shown card fills the window, over the panes. A card docked
+    /// again keeps its maximized flag but draws in its column.
+    pub(super) fn card_maximized(&self, cx: &App) -> bool {
+        self.stages.iter().any(|stage| {
+            let panel = stage.panel.read(cx);
+            stage.shown
+                && !panel.responsive_suspended()
+                && panel.mode() == floating::Mode::Floating
+                && panel.is_maximized()
         })
     }
 
@@ -1671,6 +1688,7 @@ mod tests {
                     pane_mode: false,
                     pane_mode_focus: cx.focus_handle(),
                     leader: None,
+                    selected_machine: None,
                     which_key: None,
                     tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                     closed: Vec::new(),
