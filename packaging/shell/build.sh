@@ -151,10 +151,9 @@ fetch_engram() {
 # Unix: it runs in its own process group (job control); the leader is only
 # signalled while it runs (never once `wait` reaped it), and its group after
 # that only while the group still exists. Git Bash: its Windows pid is read
-# while it runs and its tree stopped with `taskkill //T`; Windows keeps no
-# group, so once the leader exited on its own, children it left are found only
-# while their parent pid still names it (taskkill then answers "not found",
-# ignored).
+# while it runs and its tree stopped with `taskkill //T` on timeout; once the
+# leader exited on its own nothing is signalled (its Windows pid may already
+# name another process), so children it left keep running there.
 rpc_start() {
   local seconds="$1" log="$2" home="$work/embedded-home" pid waited=0 global status=0 timed_out=0 winpid=""
   global="$home/npm-global"
@@ -187,12 +186,11 @@ rpc_start() {
     waited=$((waited + 1))
   done
   wait "$pid" 2>/dev/null || status=$?
-  # What it started and left running; the leader itself is gone.
-  if [[ -n "$winpid" ]]; then
-    taskkill //T //F //PID "$winpid" >/dev/null 2>&1 || true
-  else
-    stop_group "$pid"
-  fi
+  # What it started and left running; the leader itself is gone. Under Git
+  # Bash its Windows pid may already name another process, so nothing is
+  # signalled there: leftovers of a launcher that exited on its own are not
+  # stopped on Windows (a timed-out one was stopped as a tree above).
+  [[ -n "$winpid" ]] || stop_group "$pid"
   if [[ "$timed_out" == 0 && "$status" != 0 ]]; then
     echo "the embedded Gentle Shell exited $status in --mode rpc; its output ended with:" >&2
     tail -n 20 "$log" >&2
