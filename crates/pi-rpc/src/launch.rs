@@ -2597,13 +2597,20 @@ mod embedded_tests {
             Some(install.config_file().as_os_str())
         );
         // Its Node first, then the app's PATH, then its global npm commands.
+        // (npm puts global commands in the prefix itself on Windows.)
         let path: Vec<PathBuf> = std::env::split_paths(env_of(&spec, "PATH").unwrap()).collect();
+        let global = PathBuf::from("/data/gentle-shell-gpui/shell/npm-global");
+        let global_bin = if cfg!(windows) {
+            global
+        } else {
+            global.join("bin")
+        };
         assert_eq!(
             path,
             [
                 PathBuf::from("/app/shell/node/bin"),
                 PathBuf::from("/usr/bin"),
-                PathBuf::from("/data/gentle-shell-gpui/shell/npm-global/bin")
+                global_bin
             ]
         );
         // Launcher subcommands reach the launcher, not Pi.
