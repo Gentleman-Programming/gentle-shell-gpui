@@ -65,6 +65,14 @@ pub fn encode(
             .into_bytes(),
         );
     }
+    // A release must reach the application even if the pointer left the
+    // encodable area after a valid press. Clamp only releases to its edge.
+    let limit = if utf8 { 2047 - 33 } else { 255 - 33 };
+    let (col, row) = if release {
+        (col.min(limit), row.min(limit))
+    } else {
+        (col, row)
+    };
     let col = col.checked_add(33)?;
     let row = row.checked_add(33)?;
     let button = if release { (button & !3) | 3 } else { button };
@@ -88,6 +96,15 @@ pub fn encode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_drag_releases_at_the_encodable_edge() {
+        assert!(encode(false, false, 0, 222, 0, false).is_some());
+        assert_eq!(
+            encode(false, false, 0, 223, 0, true),
+            Some(vec![27, 91, 77, 35, 255, 33])
+        );
+    }
 
     #[test]
     fn independent_reported_buttons_and_motion() {
