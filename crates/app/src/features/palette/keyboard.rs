@@ -1,5 +1,7 @@
-//! Keyboard: selection, running a row, cycling categories and the inline
-//! workspace rename.
+//! Keyboard: selection, running a row, cycling categories (or completing a
+//! typed folder path) and the inline workspace rename.
+
+use std::path::Path;
 
 use gpui_kit::component::input::InputState;
 use gpui_kit::*;
@@ -43,6 +45,41 @@ impl PaletteView {
             (index + len - 1) % len
         };
         self.set_category(CATEGORIES[next], window, cx);
+    }
+
+    /// What Tab (Shift+Tab: `back`) does: with a folder path typed, complete
+    /// the selected subfolder (go to the listed folder's parent); else
+    /// cycle the categories.
+    fn press_tab(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(folder) = self.folder_query(cx) else {
+            self.cycle_category(!back, window, cx);
+            return;
+        };
+        let text = if back {
+            folder.parent(&self.home, &self.backend, cfg!(windows))
+        } else {
+            let last = self.rows.len().saturating_sub(1);
+            self.rows
+                .get(self.selected.min(last))
+                .filter(|row| !row.pending)
+                .and_then(|row| match &row.action {
+                    PaletteAction::OpenFolder(path) if path != Path::new(&folder.dir) => {
+                        path.file_name()
+                    }
+                    _ => None,
+                })
+                .map(|name| folder.complete(&name.to_string_lossy()))
+        };
+        let Some(text) = text else {
+            return;
+        };
+        // `set_value` leaves the caret at the end and emits no change.
+        self.query
+            .update(cx, |state, cx| state.set_value(text, window, cx));
+        self.selected = 0;
+        self.scroll.scroll_to_item(0);
+        self.refresh_rows(cx);
+        cx.notify();
     }
 
     pub(super) fn start_rename(
@@ -121,8 +158,9 @@ impl PaletteView {
             "down" if !renaming => self.move_selection(1, cx),
             "p" if modifiers.control && !renaming => self.move_selection(-1, cx),
             "n" if modifiers.control && !renaming => self.move_selection(1, cx),
-            "tab" if !renaming => self.cycle_category(!modifiers.shift, window, cx),
-            // With a query typed, ←/→ keep moving the caret; Tab still switches.
+            "tab" if !renaming => self.press_tab(modifiers.shift, window, cx),
+            // With a query typed, ←/→ keep moving the caret; Tab still switches
+            // (on Workspaces with a path typed, it completes the path instead).
             "left" | "right"
                 if !renaming && !modifiers.modified() && self.query.read(cx).value().is_empty() =>
             {

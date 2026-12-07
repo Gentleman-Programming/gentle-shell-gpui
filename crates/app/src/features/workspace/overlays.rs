@@ -64,6 +64,7 @@ impl Workspace {
             workspaces,
             recent: self.recent_folders_without_workspace(),
             root: self.root(),
+            cwd: self.active_cwd(cx),
             category,
             tab_layout: self.tab_layout,
             browser_card,
