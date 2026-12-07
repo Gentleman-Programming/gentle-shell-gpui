@@ -51,8 +51,31 @@ jobs:
           fi
           echo "version=$workspace" >> "$GITHUB_OUTPUT"
 
+  # The x86_64 macOS app is cross-compiled on Apple silicon (build), but its
+  # embedded Gentle Shell is built on an Intel Mac: gentle-pi's postinstall
+  # fetches the gentle-ai of the machine it runs on. Only this payload uses
+  # the Intel runner; the Rust build keeps the faster runner and its cache.
+  shell-macos-x86_64:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the embedded Gentle Shell
+        run: |
+          out="$RUNNER_TEMP/shell-payload"
+          packaging/shell/build.sh x86_64-apple-darwin "$out"
+          # A tarball keeps the symlinks and modes an artifact's zip drops.
+          tar -C "$out" -czf "$RUNNER_TEMP/shell-x86_64-apple-darwin.tar.gz" shell
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: shell-x86_64-apple-darwin
+          path: ${{ runner.temp }}/shell-x86_64-apple-darwin.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
   build:
-    needs: version
+    needs: [version, shell-macos-x86_64]
     strategy:
       fail-fast: false
       matrix:
@@ -113,6 +136,36 @@ jobs:
         with:
           path: ~/apt-archives
           key: apt-${{ runner.arch }}-${{ env.ImageOS }}-v1
+      # gentle-pi's postinstall builds gentle-ai from source on Windows, with
+      # the Go on PATH (1.25.10 or newer).
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        if: runner.os == 'Windows'
+        with:
+          go-version: "1.25.14"
+          cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.target == 'x86_64-apple-darwin'
+        with:
+          name: shell-x86_64-apple-darwin
+          path: ${{ runner.temp }}/shell-download
+      # shell/, the Gentle Shell every artifact carries (packaging/shell/build.sh),
+      # built on this runner; the x86_64 Mac one comes from shell-macos-x86_64.
+      - name: Embedded Gentle Shell
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          out="$RUNNER_TEMP/shell-payload"
+          if [[ "$TARGET" == x86_64-apple-darwin ]]; then
+            mkdir -p "$out"
+            tar -C "$out" -xzf "$RUNNER_TEMP/shell-download/shell-x86_64-apple-darwin.tar.gz"
+            shell="$out/shell"
+          else
+            shell="$(packaging/shell/build.sh "$TARGET" "$out")"
+          fi
+          if command -v cygpath >/dev/null 2>&1; then shell="$(cygpath -w "$shell")"; fi
+          du -sh "$shell"
+          echo "GENTLE_SHELL_DIR=$shell" >> "$GITHUB_ENV"
       - name: Package macOS app
         if: runner.os == 'macOS'
         run: packaging/macos/bundle.sh "${{ matrix.target }}" "$VERSION"
@@ -133,9 +186,10 @@ jobs:
           & ./packaging/windows/check-runtime.ps1 -Exe $exe
           & ./packaging/windows/check-runtime.ps1 -Exe $server
           New-Item -ItemType Directory -Force dist | Out-Null
-          # The zip is what the in-app updater downloads: the app and the
-          # server its agents run in, side by side.
-          Compress-Archive -Force -Path $exe, $server `
+          # The zip is what the in-app updater downloads: the app, the server
+          # its agents run in and the Gentle Shell they run (shell\), side by side.
+          $shell = (Resolve-Path $env:GENTLE_SHELL_DIR).Path
+          Compress-Archive -Force -Path $exe, $server, $shell `
             -DestinationPath "dist/gentle-shell-gpui-$env:VERSION-windows-x86_64.zip"
           # The installer is what people download (per-user, no admin).
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
@@ -146,6 +200,7 @@ jobs:
           & $iscc "/DAppVersion=$env:VERSION" `
             "/DSourceExe=$((Resolve-Path $exe).Path)" `
             "/DServerExe=$((Resolve-Path $server).Path)" `
+            "/DShellDir=$shell" `
             "/DOutputDir=$((Resolve-Path dist).Path)" `
             "/DIconFile=$((Resolve-Path packaging/icons/icon.ico).Path)" `
             packaging/windows/installer.iss

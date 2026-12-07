@@ -3,11 +3,15 @@
 ; replace the exe there. Built by the Release workflow:
 ;   ISCC /DAppVersion=<version> /DSourceExe=<path to gentle-shell-gpui.exe>
 ;        /DServerExe=<path to gentle-shell-server.exe>
+;        /DShellDir=<path to the shell folder packaging/shell/build.sh built>
 ;        /DOutputDir=<dir> /DIconFile=<path to icon.ico> installer.iss
 ; Output: gentle-shell-gpui-<version>-windows-x86_64-setup.exe
 
 #ifndef AppVersion
   #error AppVersion is required (/DAppVersion=...)
+#endif
+#ifndef ShellDir
+  #error ShellDir is required (/DShellDir=...)
 #endif
 
 [Setup]
@@ -43,6 +47,10 @@ ChangesEnvironment=yes
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
+[InstallDelete]
+; The previous version's Gentle Shell: shell\ is replaced whole, never merged.
+Type: filesandordirs; Name: "{app}\shell"
+
 [Files]
 Source: "{#SourceExe}"; DestDir: "{app}"; Flags: ignoreversion
 ; The server this machine's agents run in, so they outlive the app. One
@@ -51,6 +59,9 @@ Source: "{#SourceExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#ServerExe}"; DestDir: "{app}"; Flags: ignoreversion; BeforeInstall: StopServer
 ; `gsd`: open Gentle Shell from any terminal folder (see crates/app/src/platform/gsd.rs).
 Source: "gsd.cmd"; DestDir: "{app}\bin"; Flags: ignoreversion
+; The Gentle Shell the agents run (crates/pi-rpc/src/embedded.rs): Node and
+; gentle-pi, beside the exe.
+Source: "{#ShellDir}\*"; DestDir: "{app}\shell"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\Gentle Shell"; Filename: "{app}\gentle-shell-gpui.exe"
@@ -63,6 +74,8 @@ Filename: "{app}\gentle-shell-gpui.exe"; Description: "{cm:LaunchProgram,Gentle 
 ; The previous exe an in-app update leaves until the next start.
 Type: files; Name: "{app}\gentle-shell-gpui.exe.old"
 Type: files; Name: "{app}\gentle-shell-server.exe.old"
+; The whole embedded Gentle Shell, whatever replaced or added files in it.
+Type: filesandordirs; Name: "{app}\shell"
 
 [UninstallRun]
 Filename: "{app}\gentle-shell-server.exe"; Parameters: "stop"; Flags: runhidden; RunOnceId: "StopServer"
@@ -80,6 +93,14 @@ begin
   Server := ExpandConstant('{app}\gentle-shell-server.exe');
   if FileExists(Server) then
     Exec(Server, 'stop', '', SW_HIDE, ewWaitUntilTerminated, Code);
+end;
+
+// Before [InstallDelete]: the server's agents run the Node in shell\, whose
+// files can't be replaced while it runs.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  StopServer;
+  Result := '';
 end;
 
 function PathHasEntry(Path, Entry: string): Boolean;

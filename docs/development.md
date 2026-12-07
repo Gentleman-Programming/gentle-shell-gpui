@@ -327,7 +327,7 @@ Assets produced by `release.yml` (the updater consumes the `gentle-shell-gpui-*`
 | Platform | Runner / target | Assets |
 | --- | --- | --- |
 | macOS Apple silicon | `macos-latest`, `aarch64-apple-darwin` | `gentle-shell-gpui-<v>-macos-aarch64.dmg`, `.zip`; `gentle-shell-server-<v>-macos-aarch64.tar.gz` |
-| macOS Intel | `macos-latest` (cross-compiled), `x86_64-apple-darwin` | `gentle-shell-gpui-<v>-macos-x86_64.dmg`, `.zip`; `gentle-shell-server-<v>-macos-x86_64.tar.gz` |
+| macOS Intel | `macos-latest` (cross-compiled; its `shell/` on `macos-15-intel`), `x86_64-apple-darwin` | `gentle-shell-gpui-<v>-macos-x86_64.dmg`, `.zip`; `gentle-shell-server-<v>-macos-x86_64.tar.gz` |
 | Windows | `windows-latest`, `x86_64-pc-windows-msvc` | `gentle-shell-gpui-<v>-windows-x86_64.zip` (exe), `…-windows-x86_64-setup.exe`; `gentle-shell-server-<v>-windows-x86_64.zip` |
 | Linux | `ubuntu-22.04`, `x86_64-unknown-linux-gnu` | `gentle-shell-gpui-<v>-linux-x86_64.tar.gz` |
 | Linux server | `ubuntu-24.04` / `ubuntu-24.04-arm`, `x86_64`/`aarch64-unknown-linux-musl` | `gentle-shell-server-<v>-linux-x86_64.tar.gz`, `…-linux-aarch64.tar.gz` (static) |
@@ -336,9 +336,26 @@ Assets produced by `release.yml` (the updater consumes the `gentle-shell-gpui-*`
 Workflow steps:
 
 1. `version`: reads `[workspace.package] version` from `Cargo.toml`. On a tag, it fails if `GITHUB_REF_NAME != v<version>`; on `workflow_dispatch`, the optional `version` input must match.
-2. `build`: restores the `dist-<target>` cache (`save-if: false`), installs libraries on Linux and packages: `packaging/macos/bundle.sh <target> <v>` (with `MACOSX_DEPLOYMENT_TARGET=11.0`, ad hoc signing `codesign --sign -`, zip with `ditto` without `._*`, DMG with a shortcut to `/Applications`) and `packaging/server/package.sh <target> <v>` (the server, ad hoc signed, with its README), `packaging/linux/package.sh <target> <v>` (binary, `.desktop`, `icon-512.png`), and on Windows `cargo build --profile dist`, `Compress-Archive`, `ISCC` on `packaging/windows/installer.iss` (installs Inno Setup with `choco` if missing) and `packaging/server/package.ps1` (the server, static CRT, checked like the app).
-3. `server-linux`: on a native runner per architecture, installs `musl-tools` (ring's C code) and runs `packaging/server/package.sh` for the `*-unknown-linux-musl` target; fails unless `file` says the binary is statically linked, and runs it once.
-4. `release`: copies the two install scripts, checks that all fourteen files are present, writes `SHA256SUMS` and, only on `push`, publishes with `gh release create --verify-tag --generate-notes`, title `Gentle Shell <v>`. A version with `-` (`0.2.0-rc.1`) is published as `--prerelease`. On `workflow_dispatch` it uploads everything as a `release-dry-run-<v>` artifact without publishing.
+2. `shell-macos-x86_64`: on `macos-15-intel`, builds the Intel Mac's `shell/` (`packaging/shell/build.sh x86_64-apple-darwin`) and passes it to `build` as a tarball artifact (the artifact's zip would drop symlinks and modes).
+3. `build`: builds `shell/` with `packaging/shell/build.sh <target>` on its own runner (Windows first installs Go with `actions/setup-go`, which gentle-pi's postinstall builds gentle-ai with), or takes the Intel Mac's from `shell-macos-x86_64`, and passes it to the packaging scripts as `GENTLE_SHELL_DIR`. It restores the `dist-<target>` cache (`save-if: false`), installs libraries on Linux and packages: `packaging/macos/bundle.sh <target> <v>` (with `MACOSX_DEPLOYMENT_TARGET=11.0`, ad hoc signing `codesign --sign -`, zip with `ditto` without `._*`, DMG with a shortcut to `/Applications`) and `packaging/server/package.sh <target> <v>` (the server, ad hoc signed, with its README), `packaging/linux/package.sh <target> <v>` (binary, `.desktop`, `icon-512.png`, `shell/`), and on Windows `cargo build --profile dist`, `Compress-Archive` (the exe, the server and `shell\`), `ISCC` on `packaging/windows/installer.iss` (`shell\` beside the exe, replaced whole on every install and removed on uninstall) (installs Inno Setup with `choco` if missing) and `packaging/server/package.ps1` (the server, static CRT, checked like the app).
+4. `server-linux`: on a native runner per architecture, installs `musl-tools` (ring's C code) and runs `packaging/server/package.sh` for the `*-unknown-linux-musl` target; fails unless `file` says the binary is statically linked, and runs it once.
+5. `release`: copies the two install scripts, checks that all fourteen files are present, writes `SHA256SUMS` and, only on `push`, publishes with `gh release create --verify-tag --generate-notes`, title `Gentle Shell <v>`. A version with `-` (`0.2.0-rc.1`) is published as `--prerelease`. On `workflow_dispatch` it uploads everything as a `release-dry-run-<v>` artifact without publishing.
+
+### The embedded Gentle Shell (`shell/`)
+
+Every app artifact carries `shell/`, the Gentle Shell its agents run ([Embedded Gentle Shell](integrations.md#embedded-gentle-shell)): in the macOS bundle at `Contents/Resources/shell` (copied before `codesign`, so it is inside the seal), beside the executable in the Linux tarball, the Windows zip and the installer. It adds about 430 MB unpacked (Node 135 MB, `node_modules` 290 MB) and about 135 MB to the Linux tarball.
+
+`packaging/shell/build.sh <target> <out-dir>` builds `<out-dir>/shell` and prints its path. It runs only on the target's own OS and architecture (gentle-pi's postinstall fetches the gentle-ai of the machine it runs on; on Windows it builds it with the Go on `PATH`, 1.25.10 or newer, from Git Bash). npm and the postinstall run with `HOME`, npm's configuration and cache and the XDG folders in a scratch folder that is discarded, so nothing reads or writes the runner's home; only gentle-pi's own install script runs, as in Gentle Shell's release. The script checks the installed versions and that `gentle-shell.mjs`, Pi's CLI, Tower's `web/tower/dist` and the gentle-ai are in place. `bundle.sh` and `package.sh` take an already-built folder in `GENTLE_SHELL_DIR`, or build one into `dist/shell-<target>/`.
+
+Pinned versions, all in `packaging/shell/`:
+
+| What | Where | Now |
+| --- | --- | --- |
+| Node | `node_version` and the per-target SHA-256 in `build.sh` | 24.21.0 (the Node Gentle Shell's installer pins) |
+| gentle-pi and Pi | `package.json` (exact versions) and `package-lock.json` | gentle-pi 5.1.0, Pi (`@earendil-works/pi-coding-agent`) 1.6.0: the pair Gentle Shell's 5.1.0 release verifies (its `gentle-shell-distribution.json`) |
+| gentle-ai | gentle-pi's own pin (`scripts/gentle-ai-installer.mjs`) | follows gentle-pi |
+
+To bump them: take the `shell` and `pi` of the Gentle Shell release's `gentle-shell-distribution.json`, set both in `package.json`, and run `packaging/shell/build.sh --update-lock` (it rewrites `package-lock.json` with the pinned Node's npm, without running scripts). For Node, change `node_version` and copy each target's SHA-256 from `https://nodejs.org/dist/v<version>/SHASUMS256.txt`, checking it against the release's signed `SHASUMS256.txt.asc`. Then build the payload locally (`packaging/shell/build.sh x86_64-unknown-linux-gnu "$(mktemp -d)"`) and run `<out>/shell/node/bin/node <out>/shell/node_modules/gentle-pi/bin/gentle-shell.mjs --version` with `HOME` in a temporary folder; commit `package.json`, `package-lock.json` and `build.sh` together.
 
 ### Cutting a release
 
