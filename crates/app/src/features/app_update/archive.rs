@@ -163,6 +163,26 @@ pub(super) fn find_payload(
     }
 }
 
+/// The marker `packaging/shell/build.sh` writes last in `shell/`: without
+/// it the payload is incomplete (`crates/pi-rpc/src/embedded.rs`).
+pub(super) const SHELL_MARKER: &str = "payload.json";
+
+/// The embedded Gentle Shell a Linux or Windows release carries beside its
+/// executable `payload`; `None` for releases from before it shipped one.
+/// Only a real folder counts: a `shell` that is a link (which could point
+/// outside the release) or a file is an error.
+pub(super) fn shell_beside(payload: &Path) -> io::Result<Option<PathBuf>> {
+    let Some(shell) = payload.parent().map(|dir| dir.join("shell")) else {
+        return Ok(None);
+    };
+    match fs::symlink_metadata(&shell) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+        Ok(meta) if meta.is_dir() => Ok(Some(shell)),
+        Ok(_) => Err(invalid(format!("{} is not a folder", shell.display()))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write as _;
