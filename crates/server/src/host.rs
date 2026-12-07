@@ -154,13 +154,15 @@ const NO_SESSION: &str = "there is no such session";
 /// How long an agent has to say which conversation file it writes.
 const FILE_DEADLINE: Duration = Duration::from_secs(5);
 
-/// Removes, on a thread of its own so startup never waits for it or fails
-/// with it, the embedded Gentle Shell payloads this version no longer runs
-/// (`pi_rpc::remove_stale_payloads`).
-fn remove_old_payloads() -> std::io::Result<std::thread::JoinHandle<()>> {
+/// Runs `cleanup` (at startup, `pi_rpc::remove_stale_payloads`: the
+/// embedded Gentle Shell payloads this version no longer runs) on a thread
+/// of its own, so startup never waits for it or fails with it.
+fn remove_old_payloads(
+    cleanup: impl FnOnce() + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("payload-cleanup".into())
-        .spawn(pi_rpc::remove_stale_payloads)
+        .spawn(cleanup)
 }
 
 /// Serve at the endpoint in `paths`, and on the tailnet when `options` say
@@ -207,7 +209,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         listener.describe()
     );
     // The previous server has stopped: the payloads only it ran can go.
-    let _ = remove_old_payloads();
+    let _ = remove_old_payloads(pi_rpc::remove_stale_payloads);
     let server = Arc::new(Server {
         paths: paths.clone(),
         state: Mutex::default(),
@@ -2130,13 +2132,24 @@ mod tests {
     use super::*;
 
     /// S11: the old payloads' cleanup runs beside startup, on its own
-    /// thread, and ends without failing where there is nothing to remove
-    /// (a test binary has no payload beside it).
+    /// thread; here a stand-in removes a folder in a scratch directory,
+    /// never anything beside the test binary.
     #[test]
     fn the_old_payloads_are_removed_off_the_startup_path() {
-        let cleanup = remove_old_payloads().expect("a thread");
+        let dir = std::env::temp_dir().join(format!("gs-server-cleanup-{}", std::process::id()));
+        let old = dir.join("shell-0.0.1");
+        std::fs::create_dir_all(old.join("node")).unwrap();
+        let cleanup = remove_old_payloads({
+            let old = old.clone();
+            move || {
+                let _ = std::fs::remove_dir_all(&old);
+            }
+        })
+        .expect("a thread");
         assert_eq!(cleanup.thread().name(), Some("payload-cleanup"));
         cleanup.join().expect("no panic");
+        assert!(!old.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

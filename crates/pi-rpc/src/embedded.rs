@@ -256,9 +256,10 @@ pub fn remove_stale_payloads() {
 /// `shell-<v>` folders of a lower version (never a newer or unreadable
 /// one: a newer app may share the folder), both only when they look like a
 /// payload ([`looks_like_payload`]), and the updater's staging folders
-/// ([`STAGING_PREFIX`]) untouched for over [`STALE_STAGING`] (a running
-/// update's is fresh); on macOS, the previous bundles an update kept beside
-/// this one (`.<name>.app.old-<pid>`). Never the payload this version runs,
+/// ([`STAGING_PREFIX`], with something extracted into them) untouched for
+/// over [`STALE_STAGING`] (a running update's is fresh); on macOS, the
+/// previous bundles an update kept beside this one (`.<name>.app.old-<pid>`,
+/// with a real `Contents/MacOS`), swapped out over [`STALE_STAGING`] ago. Never the payload this version runs,
 /// links, files, or other folders. Returns what it removed.
 fn remove_stale_payloads_at(exe: &Path, version: &str, windows: bool, macos: bool) -> Vec<PathBuf> {
     let Some(dir) = exe.parent() else {
@@ -278,7 +279,10 @@ fn remove_stale_payloads_at(exe: &Path, version: &str, windows: bool, macos: boo
             );
             lower && looks_like_payload(path)
         } else {
-            name.starts_with(STAGING_PREFIX) && untouched_for(path, STALE_STAGING)
+            // Something was extracted into it (a real folder inside).
+            name.starts_with(STAGING_PREFIX)
+                && folders_in(path).next().is_some()
+                && untouched_for(path, STALE_STAGING)
         }
     });
     let old_bundles = macos
@@ -288,7 +292,13 @@ fn remove_stale_payloads_at(exe: &Path, version: &str, windows: bool, macos: boo
             let name = bundle.file_name()?.to_string_lossy().into_owned();
             let prefix = format!(".{name}.old-");
             let parent = bundle.parent()?.to_path_buf();
-            Some(folders_in(&parent).filter(move |(name, _)| name.starts_with(&prefix)))
+            // A bundle (`Contents/MacOS` a real folder) the update swapped
+            // out over an hour ago (`swap_dir` stamps it then).
+            Some(folders_in(&parent).filter(move |(name, path)| {
+                name.starts_with(&prefix)
+                    && is_real_dir(&path.join("Contents").join("MacOS"))
+                    && untouched_for(path, STALE_STAGING)
+            }))
         })
         .into_iter()
         .flatten();
@@ -299,8 +309,8 @@ fn remove_stale_payloads_at(exe: &Path, version: &str, windows: bool, macos: boo
         .collect()
 }
 
-/// How long a staging folder stays untouched before it counts as left by a
-/// crash rather than an update in progress.
+/// How long a staging folder, or a macOS bundle an update swapped out, stays
+/// untouched before it counts as left over rather than in use.
 const STALE_STAGING: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// The numeric core of a version (`0.1.31`, `1.2.0-beta.1` → `[1, 2, 0]`),
@@ -323,8 +333,12 @@ fn version_core(version: &str) -> Option<Vec<u64>> {
 
 /// A folder with a payload's Node or gentle-pi, even a partly removed one.
 fn looks_like_payload(path: &Path) -> bool {
-    let dir = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
-    dir(&path.join("node")) || dir(&path.join("node_modules").join("gentle-pi"))
+    is_real_dir(&path.join("node")) || is_real_dir(&path.join("node_modules").join("gentle-pi"))
+}
+
+/// A folder, not a link to one.
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
 }
 
 /// Whether `path` was last modified longer than `age` ago (unreadable: no).
@@ -589,8 +603,22 @@ mod tests {
     }
 
     /// Sets the modification time of `path` to `ago` before now.
+    /// A folder is opened for its times like a file on Unix; Windows opens
+    /// one only with `FILE_FLAG_BACKUP_SEMANTICS`, for
+    /// `FILE_WRITE_ATTRIBUTES`.
     fn age(path: &Path, ago: std::time::Duration) {
-        let file = std::fs::File::open(path).unwrap();
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            options
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        }
+        let file = options.open(path).unwrap();
         file.set_modified(std::time::SystemTime::now() - ago)
             .unwrap();
     }
@@ -702,11 +730,22 @@ mod tests {
         let exe = dir.0.join("gentle-shell-gpui");
         let fresh = dir.0.join(".shell-staging-1");
         let old = dir.0.join(".shell-staging-2");
-        touch(&fresh.join("gentle-shell-gpui"));
-        touch(&old.join("gentle-shell-gpui"));
+        let empty = dir.0.join(".shell-staging-3");
+        touch(
+            &fresh
+                .join("gentle-shell-gpui-2.0.0")
+                .join("gentle-shell-gpui"),
+        );
+        touch(
+            &old.join("gentle-shell-gpui-2.0.0")
+                .join("gentle-shell-gpui"),
+        );
+        // Nothing was extracted into it (only a file): not a staging folder.
+        touch(&empty.join("gentle-shell-gpui"));
         age(&old, 2 * HOUR);
+        age(&empty, 2 * HOUR);
         remove_stale_payloads_at(&exe, "2.0.0", false, false);
-        assert_eq!(names_in(&dir.0), [".shell-staging-1"]);
+        assert_eq!(names_in(&dir.0), [".shell-staging-1", ".shell-staging-3"]);
     }
 
     /// D2: links named like payloads are never followed into what they
@@ -774,25 +813,41 @@ mod tests {
             .join("gentle-shell-server");
         touch(&exe);
         payload(&app.join("Contents").join("Resources").join("shell"), false);
-        payload(
-            &dir.0
-                .join(".Gentle Shell.app.old-77")
-                .join("Contents")
-                .join("Resources")
-                .join("shell"),
-            false,
-        );
+        // Bundles an update kept: one swapped over an hour ago, one just
+        // now (its old server may still be stopping), and one without
+        // `Contents/MacOS` (not a bundle).
+        let backup = |pid: u32, macos: bool| {
+            let backup = dir.0.join(format!(".Gentle Shell.app.old-{pid}"));
+            let contents = backup.join("Contents");
+            payload(&contents.join("Resources").join("shell"), false);
+            if macos {
+                touch(&contents.join("MacOS").join("gentle-shell-server"));
+            }
+            backup
+        };
+        let stale = backup(77, true);
+        let fresh = backup(78, true);
+        let shapeless = backup(79, false);
+        age(&stale, 2 * HOUR);
+        age(&shapeless, 2 * HOUR);
         std::fs::create_dir_all(dir.0.join("Other.app")).unwrap();
         std::fs::create_dir_all(dir.0.join(".Other.app.old-77")).unwrap();
         // Outside a bundle, or off macOS, the folder beside it is left alone.
         remove_stale_payloads_at(&exe, "2.0.0", false, false);
-        assert!(dir.0.join(".Gentle Shell.app.old-77").exists());
+        assert!(stale.exists());
         let removed = remove_stale_payloads_at(&exe, "2.0.0", false, true);
-        assert_eq!(removed, [dir.0.join(".Gentle Shell.app.old-77")]);
+        assert_eq!(removed, [stale]);
         assert_eq!(
             names_in(&dir.0),
-            [".Other.app.old-77", "Gentle Shell.app", "Other.app"]
+            [
+                ".Gentle Shell.app.old-78",
+                ".Gentle Shell.app.old-79",
+                ".Other.app.old-77",
+                "Gentle Shell.app",
+                "Other.app"
+            ]
         );
+        assert!(fresh.exists() && shapeless.exists());
         assert!(install_at(&exe, home, false, true).is_some());
     }
 

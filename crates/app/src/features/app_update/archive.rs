@@ -336,6 +336,33 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// R3-005: only a real `shell/` folder beside the executable counts; a
+    /// link (which could point outside the release) or a file is an error.
+    #[test]
+    fn finds_only_a_real_shell_folder() {
+        let dir = temp_dir("shell-beside");
+        let payload = dir.join(BINARY);
+        assert_eq!(shell_beside(&payload).unwrap(), None);
+        fs::write(dir.join("shell"), "a file").unwrap();
+        let error = shell_beside(&payload).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("is not a folder"), "{error}");
+        fs::remove_file(dir.join("shell")).unwrap();
+        fs::create_dir_all(dir.join("shell")).unwrap();
+        assert_eq!(shell_beside(&payload).unwrap(), Some(dir.join("shell")));
+        #[cfg(unix)]
+        {
+            let outside = temp_dir("shell-beside-outside");
+            fs::remove_dir_all(dir.join("shell")).unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("shell")).unwrap();
+            let error = shell_beside(&payload).unwrap_err();
+            assert!(error.to_string().contains("is not a folder"), "{error}");
+            assert!(outside.is_dir());
+            fs::remove_dir_all(&outside).unwrap();
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn extracts_tar_gz() {
         let dir = temp_dir("tar");

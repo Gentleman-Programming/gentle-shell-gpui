@@ -144,11 +144,19 @@ fetch_engram() {
 # start (setup included, which installs packages from npm) is done. Memory is
 # off (`ENGRAM_STARTUP_POLICY=disabled`): it never reaches an Engram server
 # running on this machine. One still running after <seconds> is stopped with
-# everything it started; so is whatever it left running when it exited.
-# Fails when it exits on its own with a non-zero status. Its output goes to
-# <log>.
+# everything it started (not a failure: its log's tail goes to stderr); so is
+# whatever it left running when it exited. Fails when it exits on its own with
+# a non-zero status. Its output goes to <log>.
+#
+# Unix: it runs in its own process group (job control); the leader is only
+# signalled while it runs (never once `wait` reaped it), and its group after
+# that only while the group still exists. Git Bash: its Windows pid is read
+# while it runs and its tree stopped with `taskkill //T`; Windows keeps no
+# group, so once the leader exited on its own, children it left are found only
+# while their parent pid still names it (taskkill then answers "not found",
+# ignored).
 rpc_start() {
-  local seconds="$1" log="$2" home="$work/embedded-home" pid waited=0 global status=0 stopped=0
+  local seconds="$1" log="$2" home="$work/embedded-home" pid waited=0 global status=0 timed_out=0 winpid=""
   global="$home/npm-global"
   [[ "$windows" == 1 ]] || global="$home/npm-global/bin"
   # Its own process group (job control), so the whole tree can be stopped.
@@ -167,47 +175,57 @@ rpc_start() {
   pid=$!
   set +m
   while kill -0 "$pid" 2>/dev/null; do
+    winpid="$(cat "/proc/$pid/winpid" 2>/dev/null || printf '%s' "$winpid")"
     if (( waited >= seconds )); then
-      echo "note: --mode rpc still ran after ${seconds}s; stopping it and what it started" >&2
-      stop_tree "$pid"
-      stopped=1
+      timed_out=1
+      echo "note: --mode rpc still ran after ${seconds}s; stopping it and what it started. Its output ended with:" >&2
+      tail -n 20 "$log" >&2
+      stop_running "$pid" "$winpid"
       break
     fi
     sleep 1
     waited=$((waited + 1))
   done
   wait "$pid" 2>/dev/null || status=$?
-  # What it started and left running (its group outlives it).
-  stop_tree "$pid"
-  if [[ "$stopped" == 0 && "$status" != 0 ]]; then
+  # What it started and left running; the leader itself is gone.
+  if [[ -n "$winpid" ]]; then
+    taskkill //T //F //PID "$winpid" >/dev/null 2>&1 || true
+  else
+    stop_group "$pid"
+  fi
+  if [[ "$timed_out" == 0 && "$status" != 0 ]]; then
     echo "the embedded Gentle Shell exited $status in --mode rpc; its output ended with:" >&2
     tail -n 20 "$log" >&2
     exit 1
   fi
 }
 
-# Stops <pid> and every process it started, and returns once they are gone:
-# under Git Bash with taskkill on its Windows process tree; elsewhere through
-# its process group (rpc_start makes one), or, when it has none of its own,
-# its descendants one by one.
-stop_tree() {
-  local pid="$1" tries
-  if [[ -r "/proc/$pid/winpid" ]] && command -v taskkill >/dev/null 2>&1; then
-    taskkill //T //F //PID "$(cat "/proc/$pid/winpid")" >/dev/null 2>&1 || true
-    return 0
-  fi
-  if [[ "$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')" == "$pid" ]] || kill -0 -- "-$pid" 2>/dev/null; then
-    kill -TERM -- "-$pid" 2>/dev/null || true
-    for tries in 1 2 3 4 5 6 7 8 9 10; do
-      kill -0 -- "-$pid" 2>/dev/null || return 0
-      sleep 1
-    done
-    kill -KILL -- "-$pid" 2>/dev/null || true
-    sleep 1
+# Stops <pid>, still running (not yet reaped), with everything it started:
+# its Windows tree <winpid> under Git Bash; else its process group when it
+# leads one, or its descendants one by one.
+stop_running() {
+  local pid="$1" winpid="$2"
+  if [[ -n "$winpid" ]]; then
+    taskkill //T //F //PID "$winpid" >/dev/null 2>&1 || true
+  elif [[ "$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')" == "$pid" ]]; then
+    stop_group "$pid"
   else
     kill_descendants "$pid"
     kill -KILL "$pid" 2>/dev/null || true
   fi
+}
+
+# Stops process group <pgid> if it still exists: TERM, then KILL after 10 s.
+stop_group() {
+  local pgid="$1" tries
+  kill -0 -- "-$pgid" 2>/dev/null || return 0
+  kill -TERM -- "-$pgid" 2>/dev/null || true
+  for tries in 1 2 3 4 5 6 7 8 9 10; do
+    kill -0 -- "-$pgid" 2>/dev/null || return 0
+    sleep 1
+  done
+  kill -KILL -- "-$pgid" 2>/dev/null || true
+  sleep 1
 }
 
 # Kills every descendant of <pid>, deepest first.

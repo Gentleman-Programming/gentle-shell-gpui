@@ -110,7 +110,9 @@ var
   Pattern, Command: string;
   Code: Integer;
 begin
-  // A plain prefix comparison: {app} may hold [ ], which -like reads as wildcards.
+  // {app} is the app's own folder, which this installer owns: everything run
+  // from its shell* folders is the app's. A plain prefix comparison: {app}
+  // may hold [ ], which -like reads as wildcards.
   Pattern := ExpandConstant('{app}') + '\shell';
   StringChangeEx(Pattern, '''', '''''', True);
   Command := 'Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith(''' +

@@ -85,6 +85,18 @@ fn not_writable(dir: &Path, words: &Words) -> Problem {
     ))
 }
 
+/// `what` failed with `e` in `dir`: a permission or read-only refusal says
+/// the folder isn't writable (with the releases link), anything else says
+/// what failed and why.
+fn denied(e: io::Error, dir: &Path, what: &str, words: &Words) -> Problem {
+    match e.kind() {
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
+            not_writable(dir, words)
+        }
+        _ => Problem::new(format!("{what}: {e}")),
+    }
+}
+
 fn ensure_writable(dir: &Path, words: &Words) -> Result<(), Problem> {
     let probe = dir.join(format!(".{BINARY}-write-test-{}", std::process::id()));
     match fs::File::create(&probe) {
@@ -120,8 +132,9 @@ fn stage_beside(new: &Path, target: &Path) -> io::Result<PathBuf> {
 /// `old` → backup, `new` → `old`. If the second rename fails the original
 /// is put back, so a failed swap leaves the app as it was. The backup
 /// (`.<name>.old-<pid>`) stays: agents of the server still running from it
-/// keep their files, and the new server removes it when it starts
-/// (`pi_rpc::remove_stale_payloads`).
+/// keep their files, and a later server start removes it once it has been
+/// untouched for an hour (`pi_rpc::remove_stale_payloads`), so it is stamped
+/// now (a rename keeps the install's old time).
 pub(super) fn swap_dir(old: &Path, new: &Path) -> io::Result<()> {
     let backup = sibling(old, "old");
     let _ = fs::remove_dir_all(&backup);
@@ -130,6 +143,7 @@ pub(super) fn swap_dir(old: &Path, new: &Path) -> io::Result<()> {
         fs::rename(&backup, old)?;
         return Err(error);
     }
+    let _ = fs::File::open(&backup).and_then(|f| f.set_modified(std::time::SystemTime::now()));
     Ok(())
 }
 
@@ -221,13 +235,25 @@ fn install_shell(payload: &Path, dir: &Path, version: &str) -> io::Result<()> {
         ));
     }
     let installed = dir.join(format!("shell-{version}"));
-    if installed.join(SHELL_MARKER).is_file() {
-        return Ok(());
-    }
+    // Links are never followed: a `shell-<v>` link is refused, a marker
+    // that is one doesn't make it complete.
     match fs::symlink_metadata(&installed) {
-        Ok(meta) if meta.is_dir() => fs::remove_dir_all(&installed)?,
+        Ok(meta) if meta.is_dir() => {
+            let marker = fs::symlink_metadata(installed.join(SHELL_MARKER));
+            if marker.is_ok_and(|meta| meta.is_file()) {
+                return Ok(());
+            }
+            fs::remove_dir_all(&installed)?;
+        }
+        Ok(meta) if meta.is_symlink() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} is a link", installed.display()),
+            ));
+        }
         Ok(_) => fs::remove_file(&installed)?,
-        Err(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
     fs::rename(&new, &installed)
 }
@@ -248,10 +274,14 @@ fn install_archive(
         Target::Exe(exe) => staging_beside(exe),
         Target::Bundle(_) => work.join("unpacked"),
     };
+    let dir = target.path().parent().unwrap_or(target.path());
     let _ = fs::remove_dir_all(&unpacked);
     let result = (|| {
-        extract(archive, &unpacked, &words.extraction)
-            .map_err(fail(words.extract_failed.clone()))?;
+        // Beside the program, a folder it can't write to says so.
+        extract(archive, &unpacked, &words.extraction).map_err(|e| match target {
+            Target::Exe(_) => denied(e, dir, &words.extract_failed, words),
+            Target::Bundle(_) => fail(words.extract_failed.clone())(e),
+        })?;
         let payload = find_payload(os, &unpacked, version, words)
             .map_err(fail(words.unexpected_archive.clone()))?;
         replace(target, &payload, version, words)?;
@@ -268,13 +298,7 @@ fn replace(target: &Target, payload: &Path, version: &str, words: &Words) -> Res
         .parent()
         .unwrap_or(target.path())
         .to_path_buf();
-    let denied = |e: io::Error, what: &str| {
-        if e.kind() == io::ErrorKind::PermissionDenied {
-            not_writable(&dir, words)
-        } else {
-            Problem::new(format!("{what}: {e}"))
-        }
-    };
+    let denied = |e: io::Error, what: &str| denied(e, &dir, what, words);
     match target {
         Target::Bundle(bundle) => {
             let staged =
@@ -413,6 +437,13 @@ mod tests {
     fn swaps_bundles() {
         let dir = temp_dir("swap");
         let old = fake_bundle(&dir, "Gentle Shell.app", "old");
+        // An install from long ago: the backup is stamped at the swap, so the
+        // server's cleanup (which waits an hour) leaves it to the old server.
+        #[cfg(unix)]
+        fs::File::open(&old)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))
+            .unwrap();
         let new = fake_bundle(&dir.join("download"), "Gentle Shell.app", "new");
         let staged = stage_beside(&new, &old).unwrap();
         assert_eq!(staged.parent(), old.parent());
@@ -425,6 +456,12 @@ mod tests {
         // The previous bundle stays as its backup, for the agents the old
         // server still runs from it; the server's next start removes it.
         let backup = sibling(&old, "old");
+        #[cfg(unix)]
+        {
+            let modified = fs::metadata(&backup).unwrap().modified().unwrap();
+            let age = modified.elapsed().unwrap_or_default();
+            assert!(age < std::time::Duration::from_secs(600), "{age:?}");
+        }
         assert_eq!(
             fs::read_to_string(backup.join("Contents/MacOS").join(BINARY)).unwrap(),
             "old"
@@ -638,7 +675,13 @@ mod tests {
             &work,
             &words,
         );
-        assert!(result.is_err(), "{result:?}");
+        let problem = result.unwrap_err();
+        assert!(
+            problem.message.starts_with(&words.stage_failed)
+                && problem.message.contains("is not a folder"),
+            "{}",
+            problem.message
+        );
         assert_eq!(read(&exe), "old app");
         assert_eq!(installed_names(&installed), before);
         assert_eq!(read(&outside.join(SHELL_MARKER)), "outside");
@@ -667,6 +710,90 @@ mod tests {
         assert_eq!(installed_names(&installed), before);
         fs::remove_dir_all(&installed).unwrap();
         fs::remove_dir_all(&payload).unwrap();
+    }
+
+    /// R3-004: a `shell-<v>` that is a link (here to a complete payload
+    /// outside) is not "already complete": the update fails, and what it
+    /// points at is untouched.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_shell_of_that_version_fails_the_update() {
+        let words = Words::english();
+        let installed = temp_dir("linked-version");
+        let outside = temp_dir("linked-version-outside");
+        let payload = temp_dir("linked-version-payload");
+        fs::create_dir_all(outside.join("node")).unwrap();
+        fs::write(outside.join(SHELL_MARKER), "outside").unwrap();
+        let exe = installed_in(&installed);
+        std::os::unix::fs::symlink(&outside, installed.join("shell-2.0.0")).unwrap();
+        let new = release_in(&payload, true);
+        let problem = replace(&Target::Exe(exe.clone()), &new, "2.0.0", &words).unwrap_err();
+        assert!(
+            problem.message.starts_with(&words.stage_failed)
+                && problem.message.contains("is a link"),
+            "{}",
+            problem.message
+        );
+        assert_eq!(read(&exe), "old app");
+        assert_eq!(read(&outside.join(SHELL_MARKER)), "outside");
+        assert!(
+            fs::symlink_metadata(installed.join("shell-2.0.0"))
+                .unwrap()
+                .is_symlink()
+        );
+        // A complete one whose marker is a link is not complete: replaced.
+        fs::remove_file(installed.join("shell-2.0.0")).unwrap();
+        let staged = installed.join("shell-2.0.0");
+        fs::create_dir_all(&staged).unwrap();
+        std::os::unix::fs::symlink(outside.join(SHELL_MARKER), staged.join(SHELL_MARKER)).unwrap();
+        replace(&Target::Exe(exe.clone()), &new, "2.0.0", &words).unwrap();
+        assert_eq!(read(&staged.join(SHELL_MARKER)), "new");
+        assert!(
+            !fs::symlink_metadata(staged.join(SHELL_MARKER))
+                .unwrap()
+                .is_symlink()
+        );
+        for dir in [&installed, &outside, &payload] {
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// R3-001: an install folder the update can't write to is said as such,
+    /// not as a failed extraction.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_install_folder_is_reported_as_not_writable() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let words = Words::english();
+        let work = temp_dir("read-only-work");
+        let installed = temp_dir("read-only-installed");
+        let exe = installed_in(&installed);
+        let archive = work.join("good.tar.gz");
+        release_archive(&archive, "2.0.0", Some(true));
+        fs::set_permissions(&installed, fs::Permissions::from_mode(0o555)).unwrap();
+        // Root writes anywhere: nothing to check then.
+        let root = fs::File::create(installed.join("probe")).is_ok();
+        let result = install_archive(
+            &Target::Exe(exe.clone()),
+            &archive,
+            "linux",
+            "2.0.0",
+            &work,
+            &words,
+        );
+        fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
+        if !root {
+            let problem = result.unwrap_err();
+            assert!(
+                problem.message.starts_with(&words.not_writable),
+                "{}",
+                problem.message
+            );
+            assert_eq!(problem.link.as_deref(), Some(super::super::RELEASES_URL));
+            assert_eq!(read(&exe), "old app");
+        }
+        fs::remove_dir_all(&installed).unwrap();
+        fs::remove_dir_all(&work).unwrap();
     }
 
     /// What is beside the program, without the `.old` a Windows update leaves.

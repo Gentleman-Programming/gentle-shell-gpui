@@ -69,6 +69,7 @@ for (const file of fs.readdirSync(root, { recursive: true }).sort()) {
 carried="$("$node" -p "require(process.argv[1]).dependencies['gentle-pi']" "$(native "$here/package.json")")"
 [[ "$carried" =~ $semver ]] || { echo "gentle-pi is not pinned to an exact version: $carried" >&2; exit 1; }
 pi="$("$node" -p "require(process.argv[1]).dependencies['@earendil-works/pi-coding-agent']" "$(native "$here/package.json")")"
+[[ "$pi" =~ $semver ]] || { echo "Pi is not pinned to an exact version: $pi" >&2; exit 1; }
 marker="$("$node" -p 'const m = require(process.argv[1]); [m.node, m["gentle-pi"], m.pi, m.engram].join(" ")' \
   "$(native "$shell/payload.json")")" || marker=""
 expected="$node_version $carried $pi $engram_version"
