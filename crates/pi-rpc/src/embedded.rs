@@ -3,6 +3,10 @@
 //! bundle's `Contents/Resources`. When present it is always the one used
 //! (only `GENTLE_SHELL_BIN` overrides it), with homes of its own under the
 //! app's data folder, never `~/.gentle-shell`.
+//!
+//! HOME (USERPROFILE) stays the user's, so the agent keeps their git and ssh
+//! configuration: every other place its setup, gentle-ai and npm would write
+//! under it is moved to that home through its own variable ([`EmbeddedInstall::env`]).
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -19,13 +23,19 @@ const DATA_DIR_OVERRIDE: &str = "GENTLE_SHELL_GPUI_DATA_DIR";
 pub(crate) struct EmbeddedInstall {
     root: PathBuf,
     node: PathBuf,
+    engram: Option<PathBuf>,
     home: PathBuf,
 }
 
 impl EmbeddedInstall {
     #[cfg(test)]
     pub(crate) fn new(root: PathBuf, node: PathBuf, home: PathBuf) -> Self {
-        Self { root, node, home }
+        Self {
+            root,
+            node,
+            engram: None,
+            home,
+        }
     }
 
     /// The `shell/` folder.
@@ -35,6 +45,12 @@ impl EmbeddedInstall {
 
     pub(crate) fn node(&self) -> PathBuf {
         self.node.clone()
+    }
+
+    /// The Engram it ships (`engram/engram`, `engram\engram.exe` on
+    /// Windows), when there is one.
+    pub(crate) fn engram(&self) -> Option<PathBuf> {
+        self.engram.clone()
     }
 
     pub(crate) fn package(&self) -> PathBuf {
@@ -61,23 +77,55 @@ impl EmbeddedInstall {
         self.home.join("config.json")
     }
 
-    /// Its homes for Pi, gentle-pi and the launcher, and `PATH` = its Node's
-    /// folder, then `path` (the app's PATH). The rest of the app's
+    /// Its homes for Pi, gentle-pi and the launcher; gentle-ai's own state
+    /// (`state.json`, `telemetry.json`, `backups/`; else `~/.gentle-ai`),
+    /// its gentle-pi config folder (else `~/.pi/gentle-ai`) and no
+    /// self-update; npm's global prefix (else its Node's folder, inside
+    /// `shell/`) and cache (else `~/.npm`); Gentle Tower's hub (else
+    /// `~/.gentle-shell/tower`); the Engram it ships, when it ships one, for
+    /// gentle-ai (which would install one) and gentle-engram. Memory itself
+    /// stays the user's Engram (its data folder and server). `PATH` = its
+    /// Node's folder, then `path` (the app's PATH). The rest of the app's
     /// environment is inherited.
     pub(crate) fn env(&self, path: &OsStr) -> Vec<(String, OsString)> {
         let homes = self.homes();
         let own = self.node.parent().map(Path::to_path_buf);
         let path = crate::launch::merge_dirs(own.into_iter().chain(std::env::split_paths(path)))
             .unwrap_or_else(|| path.to_os_string());
+        let engram = self.engram().into_iter().flat_map(|engram| {
+            ["GENTLE_AI_ENGRAM_BIN", "ENGRAM_BIN"].map(|key| (key, engram.clone().into_os_string()))
+        });
         [
             ("GENTLE_SHELL_HOME", homes.agent.clone().into_os_string()),
             ("PI_CODING_AGENT_DIR", homes.agent.clone().into_os_string()),
             ("GENTLE_PI_AGENT_HOME", homes.agent.into_os_string()),
-            ("GENTLE_PI_CONFIG_HOME", homes.config.into_os_string()),
+            (
+                "GENTLE_PI_CONFIG_HOME",
+                homes.config.clone().into_os_string(),
+            ),
             ("GENTLE_SHELL_CONFIG", self.config_file().into_os_string()),
+            (
+                "GENTLE_AI_HOME",
+                self.home.join("gentle-ai-state").into_os_string(),
+            ),
+            ("GENTLE_AI_PI_CONFIG_DIR", homes.config.into_os_string()),
+            ("GENTLE_AI_NO_SELF_UPDATE", "1".into()),
+            (
+                "npm_config_prefix",
+                self.home.join("npm-global").into_os_string(),
+            ),
+            (
+                "npm_config_cache",
+                self.home.join("npm-cache").into_os_string(),
+            ),
+            (
+                "GENTLE_TOWER_HOME",
+                self.home.join("tower").join("sessions").into_os_string(),
+            ),
             ("PATH", path),
         ]
         .into_iter()
+        .chain(engram)
         .map(|(key, value)| (key.to_string(), value))
         .collect()
     }
@@ -95,7 +143,8 @@ pub(crate) fn install() -> Option<EmbeddedInstall> {
 /// [`install`] for the program at `exe`: `<exe dir>/shell`, then on macOS
 /// `<exe dir>/../Resources/shell` (`Contents/MacOS` → `Contents/Resources`).
 /// A payload counts only with its Node (`node/bin/node`, or `node/node.exe`
-/// on Windows) and `gentle-shell.mjs`.
+/// on Windows) and `gentle-shell.mjs`; its Engram (`engram/engram[.exe]`)
+/// is optional.
 fn install_at(
     exe: &Path,
     home: impl FnOnce() -> Option<PathBuf>,
@@ -122,7 +171,11 @@ fn install_at(
                 .is_file();
         complete.then_some((root, node))
     })?;
+    let engram = root
+        .join("engram")
+        .join(if windows { "engram.exe" } else { "engram" });
     Some(EmbeddedInstall {
+        engram: engram.is_file().then_some(engram),
         root,
         node,
         home: home()?,
@@ -325,6 +378,94 @@ mod tests {
             Some(PathBuf::from("/tmp/iso").join("shell"))
         );
         assert_eq!(home_in(None, None), None);
+    }
+
+    fn env_of(env: &[(String, OsString)], key: &str) -> Option<PathBuf> {
+        env.iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| PathBuf::from(value))
+    }
+
+    /// S3: what the first run's setup, gentle-ai and npm write goes to its
+    /// home, never to the user's (`~/.gentle-ai`, `~/.pi/gentle-ai`,
+    /// `~/.npm`, `~/.gentle-shell/tower`) nor into `shell/` (npm's default
+    /// global prefix is its Node's folder). HOME stays the user's, so the
+    /// agent keeps their git and ssh configuration.
+    #[test]
+    fn every_redirected_write_lands_in_its_home() {
+        let dir = scratch("env");
+        let exe = dir.0.join("gentle-shell-gpui");
+        payload(&dir.0.join("shell"), false);
+        let found = install_at(&exe, home, false, false).unwrap();
+        let home = home().unwrap();
+        let env = found.env(OsStr::new("/usr/bin"));
+        for (key, path) in [
+            ("GENTLE_SHELL_HOME", home.join("agent")),
+            ("PI_CODING_AGENT_DIR", home.join("agent")),
+            ("GENTLE_PI_AGENT_HOME", home.join("agent")),
+            ("GENTLE_PI_CONFIG_HOME", home.join("gentle-ai")),
+            ("GENTLE_SHELL_CONFIG", home.join("config.json")),
+            ("GENTLE_AI_HOME", home.join("gentle-ai-state")),
+            ("GENTLE_AI_PI_CONFIG_DIR", home.join("gentle-ai")),
+            ("npm_config_prefix", home.join("npm-global")),
+            ("npm_config_cache", home.join("npm-cache")),
+            ("GENTLE_TOWER_HOME", home.join("tower").join("sessions")),
+        ] {
+            assert_eq!(env_of(&env, key), Some(path), "{key}");
+        }
+        assert_eq!(
+            env_of(&env, "GENTLE_AI_NO_SELF_UPDATE"),
+            Some(PathBuf::from("1"))
+        );
+        for (key, value) in &env {
+            if key != "PATH" && key != "GENTLE_AI_NO_SELF_UPDATE" {
+                assert!(Path::new(value).starts_with(&home), "{key} = {value:?}");
+            }
+        }
+        for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"] {
+            assert_eq!(env_of(&env, key), None, "{key}");
+        }
+        // Without a shipped Engram, none is named.
+        assert_eq!(env_of(&env, "GENTLE_AI_ENGRAM_BIN"), None);
+        assert_eq!(env_of(&env, "ENGRAM_BIN"), None);
+    }
+
+    /// S8: the Engram in `shell/engram/` is the one gentle-ai and
+    /// gentle-engram run, so setup installs none under the user's home.
+    #[test]
+    fn a_shipped_engram_is_the_one_it_runs() {
+        let dir = scratch("engram");
+        let exe = dir.0.join("app").join("gentle-shell-gpui");
+        for (windows, name) in [(false, "engram"), (true, "engram.exe")] {
+            let root = dir.0.join("app").join("shell");
+            let _ = std::fs::remove_dir_all(&root);
+            payload(&root, windows);
+            let engram = root.join("engram").join(name);
+            touch(&engram);
+            let found = install_at(&exe, home, windows, false).unwrap();
+            assert_eq!(found.engram(), Some(engram.clone()));
+            let env = found.env(OsStr::new(""));
+            assert_eq!(env_of(&env, "GENTLE_AI_ENGRAM_BIN"), Some(engram.clone()));
+            assert_eq!(env_of(&env, "ENGRAM_BIN"), Some(engram));
+            // Memory stays the user's Engram: no data folder or port of its own.
+            for key in [
+                "ENGRAM_DATA_DIR",
+                "ENGRAM_URL",
+                "ENGRAM_PORT",
+                "ENGRAM_SERVER_MODE",
+            ] {
+                assert_eq!(env_of(&env, key), None, "{key}");
+            }
+        }
+        // Another platform's Engram, or a folder in its place, is not one.
+        let root = dir.0.join("app").join("shell");
+        let _ = std::fs::remove_dir_all(&root);
+        payload(&root, false);
+        touch(&root.join("engram").join("engram.exe"));
+        std::fs::create_dir_all(root.join("engram").join("engram")).unwrap();
+        let found = install_at(&exe, home, false, false).unwrap();
+        assert_eq!(found.engram(), None);
+        assert_eq!(env_of(&found.env(OsStr::new("")), "ENGRAM_BIN"), None);
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]

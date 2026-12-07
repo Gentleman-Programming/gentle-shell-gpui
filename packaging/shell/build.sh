@@ -8,6 +8,9 @@
 #                                package-lock.json beside this script (`npm ci`),
 #                                with the gentle-ai its postinstall publishes in
 #                                node_modules/gentle-pi/.gentle-ai/
+#   shell/engram/engram          Engram's official release, SHA-256 checked (on
+#                                Windows engram\engram.exe), for gentle-ai and
+#                                gentle-engram, so setup installs none
 #
 #   packaging/shell/build.sh <target-triple> <out-dir>
 #   packaging/shell/build.sh --update-lock      # rewrite package-lock.json
@@ -24,6 +27,7 @@ set -euo pipefail
 umask 022
 
 node_version=24.21.0
+engram_version=3.7.2
 here="$(cd "$(dirname "$0")" && pwd)"
 
 # <target> -> "<node dist> <archive extension> <sha256>", from
@@ -35,6 +39,20 @@ node_pin() {
     aarch64-apple-darwin) echo "darwin-arm64 tar.gz bed7eea5325e1108f32ce5228ddd6a5f0f08a499ee42aa7442aea583702f6057" ;;
     x86_64-apple-darwin) echo "darwin-x64 tar.gz 1462cb3b3046b815cf8ea436d3da450ec1a9f11dac7e5a46b0ada5305d7e8097" ;;
     x86_64-pc-windows-msvc) echo "win-x64 zip 158f7685b44de51f6c0df1d153526cbcd3e1bc739a8dfc607721cef75de9e541" ;;
+    *) return 1 ;;
+  esac
+}
+
+# <target> -> "<engram asset suffix> <sha256>", from
+# https://github.com/Gentleman-Programming/engram/releases/download/v$engram_version/checksums.txt
+# (the same pins as Gentle Shell's scripts/installer-downloads.mjs)
+engram_pin() {
+  case "$1" in
+    x86_64-unknown-linux-gnu) echo "linux_amd64.tar.gz 8db9d5db1c1574b8b830aac4ffbe86c024014aed6b9a3f0406ac3361a152cdf0" ;;
+    aarch64-unknown-linux-gnu) echo "linux_arm64.tar.gz cdbbcb68d3e842d3e52e27edccef55e6fe98ce3cdbc90cd79894323b029efb50" ;;
+    aarch64-apple-darwin) echo "darwin_arm64.tar.gz f96e08db8f47ca49ebc034eba30e468db81eb56df98f9bf21a73366b510695e4" ;;
+    x86_64-apple-darwin) echo "darwin_amd64.tar.gz d35623443a5d85e8f78338cda5d0bb73b2f7ec6217a57e4abb71904a3e0d6287" ;;
+    x86_64-pc-windows-msvc) echo "windows_amd64.zip 515a716ce966202058d4b9f310626fde72583cfc64ccefbf0dcc81456260089c" ;;
     *) return 1 ;;
   esac
 }
@@ -83,6 +101,45 @@ fetch_node() {
     tar -xzf "$archive" -C "$work/node-extract"
   fi
   mv "$work/node-extract/$name" "$dest"
+}
+
+# Downloads and verifies the pinned Engram for <target> and puts only its
+# executable at <dest> (engram, or engram.exe on Windows).
+fetch_engram() {
+  local target="$1" dest="$2" suffix sha name archive member
+  read -r suffix sha <<<"$(engram_pin "$target")"
+  name="engram_${engram_version}_$suffix"
+  archive="$work/$name"
+  curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$archive" \
+    "https://github.com/Gentleman-Programming/engram/releases/download/v$engram_version/$name"
+  if [[ "$(sha256_of "$archive")" != "$sha" ]]; then
+    echo "checksum mismatch for $name (expected $sha)" >&2
+    exit 1
+  fi
+  mkdir "$work/engram-extract"
+  member="$(basename "$dest")"
+  if [[ "$suffix" == *.zip ]]; then
+    if command -v unzip >/dev/null 2>&1; then
+      unzip -q "$archive" "$member" -d "$work/engram-extract"
+    else
+      powershell.exe -NoProfile -NonInteractive -Command \
+        "Expand-Archive -LiteralPath '$(native "$archive")' -DestinationPath '$(native "$work/engram-extract")'"
+    fi
+  else
+    tar -xzf "$archive" -C "$work/engram-extract" "$member"
+  fi
+  mkdir -p "$(dirname "$dest")"
+  mv "$work/engram-extract/$member" "$dest"
+  chmod 755 "$dest"
+}
+
+# Every path under <dir> with its size and modification time, one per line.
+listing() {
+  "$node" -e 'const fs = require("fs"), path = require("path"), root = process.argv[1];
+for (const file of fs.readdirSync(root, { recursive: true }).sort()) {
+  const stat = fs.lstatSync(path.join(root, file));
+  console.log(`${file}\t${stat.size}\t${stat.mtimeMs}`);
+}' "$(native "$1")"
 }
 
 # npm and every script it runs: the pinned Node first on PATH, HOME, npm's
@@ -173,6 +230,9 @@ isolate "$node_dir"
 (cd "$shell" && "$node" "$(native "$npm_dir/bin/npm-cli.js")" ci --omit=dev --ignore-scripts) >&2
 # gentle-pi's postinstall, the only install script Gentle Shell's release allows.
 (cd "$shell" && "$node" node_modules/gentle-pi/scripts/install-gentle-ai.mjs) >&2
+if [[ "$windows" == 1 ]]; then engram="$shell/engram/engram.exe"; else engram="$shell/engram/engram"; fi
+fetch_engram "$target" "$engram"
+[[ "$("$engram" --version)" == "engram $engram_version" ]] || { echo "unexpected Engram version" >&2; exit 1; }
 
 # What a launch needs, at the versions package.json pins, already in place:
 # nothing may have to be written inside the payload at runtime.
@@ -188,10 +248,17 @@ for required in "$pkg/bin/gentle-shell.mjs" "$pkg/web/tower/dist/index.html" \
   [[ -f "$required" ]] || { echo "missing $required" >&2; exit 1; }
 done
 ls "$pkg"/.gentle-ai/v*/integrity.json >/dev/null 2>&1 || { echo "gentle-pi's postinstall published no gentle-ai" >&2; exit 1; }
-# It starts: the launcher answers with the pinned version, from a scratch HOME.
+# It starts: the launcher answers with the pinned version, from a scratch HOME,
+# and writes nothing inside the payload while doing so.
+listing "$shell" >"$work/before.txt"
 version="$("$node" "$(native "$shell/$pkg/bin/gentle-shell.mjs")" --version)" || version=""
 grep -qx "gentle-shell $(pinned gentle-pi)" <<<"$version" \
   || { echo "the embedded Gentle Shell does not start: $version" >&2; exit 1; }
+listing "$shell" >"$work/after.txt"
+if ! diff "$work/before.txt" "$work/after.txt" >&2; then
+  echo "starting the embedded Gentle Shell changed files inside $shell" >&2
+  exit 1
+fi
 # Readable by every account (the postinstall makes its folders 0700), e.g. a
 # tarball unpacked into /opt.
 [[ "$windows" == 1 ]] || chmod -R u+rwX,go+rX,go-w "$shell"

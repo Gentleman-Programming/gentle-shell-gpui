@@ -92,12 +92,25 @@ The app can ship its own Gentle Shell: a `shell/` folder found from the program'
 ```text
 shell/
 ├── node/bin/node                                   # node\node.exe on Windows
-└── node_modules/gentle-pi/bin/gentle-shell.mjs
+├── node_modules/gentle-pi/bin/gentle-shell.mjs
+└── engram/engram                                   # engram\engram.exe on Windows; optional
 ```
 
-A folder without that Node or `gentle-shell.mjs` is ignored. `program` is that Node and `args` start with `gentle-shell.mjs` (no generated launcher script: its absolute paths would not survive moving the app); `launcher` is `gentle-shell.mjs`, `bundled` is `{ node, package: shell/node_modules/gentle-pi, managed: false, embedded: true }`. `GENTLE_SHELL_ARGS` doesn't apply. `EmbeddedInstall::env` adds `GENTLE_SHELL_HOME`, `PI_CODING_AGENT_DIR` and `GENTLE_PI_AGENT_HOME` (its agent home), `GENTLE_PI_CONFIG_HOME`, `GENTLE_SHELL_CONFIG`, and `PATH` = its Node's folder, then the combined PATH. `pi_rpc::embedded_install_root()` is its `shell/` folder when it is the one chosen.
+A folder without that Node or `gentle-shell.mjs` is ignored. `program` is that Node and `args` start with `gentle-shell.mjs` (no generated launcher script: its absolute paths would not survive moving the app); `launcher` is `gentle-shell.mjs`, `bundled` is `{ node, package: shell/node_modules/gentle-pi, managed: false, embedded: true }`. `GENTLE_SHELL_ARGS` doesn't apply. `EmbeddedInstall::env` adds `GENTLE_SHELL_HOME`, `PI_CODING_AGENT_DIR` and `GENTLE_PI_AGENT_HOME` (its agent home), `GENTLE_PI_CONFIG_HOME`, `GENTLE_SHELL_CONFIG`, and `PATH` = its Node's folder, then the combined PATH. `HOME` (`USERPROFILE`) stays the user's, so the agent keeps their git and ssh configuration; what the first run's setup would write under it goes to the embedded home (`<home>` below) through its own variables:
 
-Releases build it with `packaging/shell/build.sh <target> <out-dir>`, on a runner of the target's own OS and architecture (see [Releases](development.md#the-embedded-gentle-shell-shell)): the official Node (SHA-256 checked; headers and man pages dropped, its npm kept because Pi installs packages such as `gentle-engram` with the npm on its `PATH`), and `gentle-pi` with its pinned Pi from `packaging/shell/package.json` and `package-lock.json` (`npm ci --omit=dev --ignore-scripts`), then gentle-pi's own postinstall, which publishes its pinned gentle-ai in `node_modules/gentle-pi/.gentle-ai/v<version>/`. gentle-pi's published package already carries Gentle Tower's built `web/tower/dist`. So a launch writes nothing inside `shell/`: what it creates (the agent home, `config.json`) goes to the home above. The payload has no Engram of its own: the first run's setup installs it as it does for any non-bundled Gentle Shell.
+| Variable | Value | Otherwise written to |
+| --- | --- | --- |
+| `GENTLE_AI_HOME` | `<home>/gentle-ai-state` | `~/.gentle-ai` (gentle-ai's `state.json`, `telemetry.json`, `backups/`) |
+| `GENTLE_AI_PI_CONFIG_DIR` | `<home>/gentle-ai` (the config home) | `~/.pi/gentle-ai` (gentle-ai writes gentle-pi's `persona.json` there) |
+| `GENTLE_AI_NO_SELF_UPDATE` | `1` | gentle-ai updating itself |
+| `npm_config_prefix` | `<home>/npm-global` | npm's default global prefix, its Node's folder inside `shell/` (read-only, sealed or replaced on update) |
+| `npm_config_cache` | `<home>/npm-cache` | `~/.npm` (the packages setup installs) |
+| `GENTLE_TOWER_HOME` | `<home>/tower/sessions` | `~/.gentle-shell/tower/sessions` (Gentle Tower's hub) |
+| `GENTLE_AI_ENGRAM_BIN`, `ENGRAM_BIN` | `shell/engram/engram[.exe]`, only when it is there | gentle-ai installing an Engram (`~/.local/bin`, `go install`, Homebrew); gentle-engram running the one on the `PATH` |
+
+Memory stays the user's Engram: no `ENGRAM_DATA_DIR`, `ENGRAM_URL` or `ENGRAM_PORT` is set, so gentle-engram uses `~/.engram` and the server on `127.0.0.1:7437` (the one the Memory screen reads), starting it with the shipped binary when none is running. Not redirected, because Gentle Shell 5.1.0 offers no variable for them outside its own bundled prefix: pi-pretty's file-search database (`~/.pi/agent/pi-pretty/fff/`, written at every start), prompt history (`~/.pi/agent/history/`, only when its capture is turned on) and pasted images (`$XDG_CACHE_HOME` or `~/.cache/gentle-shell/images`). `pi_rpc::embedded_install_root()` is its `shell/` folder when it is the one chosen.
+
+Releases build it with `packaging/shell/build.sh <target> <out-dir>`, on a runner of the target's own OS and architecture (see [Releases](development.md#the-embedded-gentle-shell-shell)): the official Node (SHA-256 checked; headers and man pages dropped, its npm kept because Pi installs packages such as `gentle-engram` with the npm on its `PATH`), and `gentle-pi` with its pinned Pi from `packaging/shell/package.json` and `package-lock.json` (`npm ci --omit=dev --ignore-scripts`), then gentle-pi's own postinstall, which publishes its pinned gentle-ai in `node_modules/gentle-pi/.gentle-ai/v<version>/`. gentle-pi's published package already carries Gentle Tower's built `web/tower/dist`. So a launch writes nothing inside `shell/`: what it creates (the agent home, `config.json`) goes to the home above. It also ships Engram's official release (the version Gentle Shell's installer pins, SHA-256 checked) as `engram/engram`, so setup installs none. The script fails if starting the launcher (`--version`) changes any file inside `shell/` (paths, sizes and modification times listed before and after).
 
 ### gentle-ai's managed install (Windows)
 
