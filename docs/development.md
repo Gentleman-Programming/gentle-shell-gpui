@@ -88,7 +88,7 @@ Everything the app stores lives under `dirs::data_dir()/gentle-shell-gpui/`, or 
 | `crash.log`, `crash.old.log` | `features/diagnostics/crash.rs`: every panic, always on (see [Crash log](#crash-log)). Past 512 KB the log becomes `crash.old.log`, replacing the previous one. |
 | `avatars/` | `features/history/avatars.rs`: commit authors' pictures for the Git pane, 64 px PNGs named by the SHA-256 of the address; an empty `<hash>.none` marks an address without one for a week. Deleting the folder makes the pane look them up again. |
 
-`dirs::data_dir()` is `~/Library/Application Support` on macOS, `$XDG_DATA_HOME` or `~/.local/share` on Linux and `%APPDATA%` on Windows. On macOS and Linux it is derived from `HOME`.
+`dirs::data_dir()` is `~/Library/Application Support` on macOS, `$XDG_DATA_HOME` or `~/.local/share` on Linux and `%APPDATA%` on Windows. On macOS it is derived from `HOME`; on Linux only the fallback is derived from `HOME`.
 
 ### Environment variables
 
@@ -149,20 +149,27 @@ On Linux the settings are in `~/.local/share/gentle-shell-gpui/`; on Windows (Po
 
 What stays shared: agent tabs run your real Gentle Shell, so sessions, memories and sign-ins are the real ones, and an agent edits the folder you open (hence the empty `mktemp -d` folder above). The toolchain the app installs (Maestro, Java, music, the diagram renderer) isn't in the new folder; link it if a test needs it: `ln -s "$HOME/Library/Application Support/gentle-shell-gpui/toolchain" "$sandbox/toolchain"`.
 
+On Linux, **Install desktop entry** and **Remove desktop entry** use `dirs::data_dir()`, not `GENTLE_SHELL_GPUI_DATA_DIR`. They write or remove `applications/gentle-shell-gpui.desktop` and `icons/hicolor/512x512/apps/gentle-shell-gpui.png` under `$XDG_DATA_HOME`, or `~/.local/share` when it is unset. Changing only the app's data folder leaves your real launcher and icon exposed. To test those commands, also redirect the user data directory for the test process:
+
+```bash
+XDG_DATA_HOME="$sandbox/share" GENTLE_SHELL_GPUI_DATA_DIR="$sandbox" \
+  ./target/release/gentle-shell-gpui "$(mktemp -d)"
+```
+
 ### Temporary HOME (first run)
 
 ```bash
 cargo build
-HOME="$(mktemp -d)" ./target/debug/gentle-shell-gpui
+HOME="$(mktemp -d)" XDG_DATA_HOME="$(mktemp -d)" ./target/debug/gentle-shell-gpui
 ```
 
-With an empty `HOME` the data dir is different, so:
+With an empty `HOME` and a temporary `XDG_DATA_HOME` on Linux, the data dir is different, so:
 
 - `instance.json` is different: the build becomes the primary even if your app is open.
 - There is no `settings.json`: the welcome screen opens (`features/welcome/`), and without `onboarding.done` it opens again on every launch with that same `HOME`.
 - There is no `~/.gentle-shell` or `auth.json`: Gentle Shell shows up unconfigured and signed out.
 
-On Linux, if `XDG_DATA_HOME` is set, point it at the temporary directory too. On Windows `HOME` does not change `%APPDATA%`; this method is for macOS and Linux.
+On Linux, a set `XDG_DATA_HOME` takes precedence over `HOME` for `dirs::data_dir()`: overriding `HOME` alone does not isolate the app or its desktop entry commands. The command above redirects both. On Windows `HOME` does not change `%APPDATA%`; this method is for macOS and Linux.
 
 ### Clean machine (minimal PATH)
 
@@ -175,7 +182,8 @@ cat > "$sandbox/fake-shell" <<'EOF'
 printf '__GENTLE_PATH_START__%s__GENTLE_PATH_END__' "/usr/bin:/bin:/usr/sbin:/sbin"
 EOF
 chmod +x "$sandbox/fake-shell"
-HOME="$sandbox" SHELL="$sandbox/fake-shell" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+HOME="$sandbox" XDG_DATA_HOME="$sandbox/data" \
+  SHELL="$sandbox/fake-shell" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
   ./target/debug/gentle-shell-gpui
 ```
 
