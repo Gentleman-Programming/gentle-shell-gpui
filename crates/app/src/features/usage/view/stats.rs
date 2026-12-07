@@ -110,42 +110,57 @@ impl UsageView {
             .into_any_element()
     }
 
-    fn render_totals(summary: &StatsSummary, cx: &App) -> AnyElement {
-        let tile = |i: usize, label: String, value: String, color: Hsla| {
-            ui::appear(
-                ("usage-tile", i),
-                ui::card()
-                    .flex_1()
-                    .min_w(rems(104. / 16.))
-                    .gap_1()
-                    .px_3()
-                    .py_2p5()
-                    .child(ui::section_label(label))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(ui::code_rems(18.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .font_family(ui::mono())
-                            .text_color(color)
-                            .child(value),
-                    ),
-            )
-        };
-        let totals = &summary.totals;
-        let detail = |label: String, value: u64| {
-            h_flex()
-                .gap_1p5()
-                .text_xs()
-                .child(div().text_color(ui::faint()).child(label))
+    /// A headline figure: its label over the value, in a card that takes
+    /// its share of the row.
+    pub(super) fn tile(
+        id: impl Into<ElementId>,
+        label: String,
+        value: String,
+        color: Hsla,
+    ) -> impl IntoElement {
+        ui::appear(
+            id,
+            ui::card()
+                .flex_1()
+                .min_w(rems(104. / 16.))
+                .gap_1()
+                .px_3()
+                .py_2p5()
+                .child(ui::section_label(label))
                 .child(
                     div()
-                        .text_color(ui::muted())
+                        .truncate()
+                        .text_size(ui::code_rems(18.))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .font_family(ui::mono())
-                        .text_size(ui::code_rems(12.))
-                        .child(format_tokens(value)),
-                )
+                        .text_color(color)
+                        .child(value),
+                ),
+        )
+    }
+
+    /// A secondary figure on one line: its label, then the value in `color`.
+    pub(super) fn detail(label: String, value: String, color: Hsla) -> Div {
+        h_flex()
+            .gap_1p5()
+            .text_xs()
+            .child(div().text_color(ui::faint()).child(label))
+            .child(
+                div()
+                    .text_color(color)
+                    .font_family(ui::mono())
+                    .text_size(ui::code_rems(12.))
+                    .child(value),
+            )
+    }
+
+    fn render_totals(summary: &StatsSummary, cx: &App) -> AnyElement {
+        let tile = |i: usize, label: String, value: String, color: Hsla| {
+            Self::tile(("usage-tile", i), label, value, color)
         };
+        let totals = &summary.totals;
+        let detail =
+            |label: String, value: u64| Self::detail(label, format_tokens(value), ui::muted());
         v_flex()
             .gap_2()
             .child(
@@ -351,7 +366,7 @@ impl UsageView {
             }))
     }
 
-    fn numeric(width: f32, text: String) -> Div {
+    pub(super) fn numeric(width: f32, text: String) -> Div {
         div()
             .w(rems(width / 16.))
             .flex_shrink_0()
@@ -382,7 +397,7 @@ impl UsageView {
     }
 
     /// A table row; `id` lets it light up as the pointer enters it.
-    fn table_row(id: impl Into<ElementId>) -> Stateful<Div> {
+    pub(super) fn table_row(id: impl Into<ElementId>) -> Stateful<Div> {
         h_flex()
             .id(id)
             .px_2()
