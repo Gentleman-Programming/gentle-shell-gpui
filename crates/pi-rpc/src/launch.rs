@@ -2596,14 +2596,14 @@ mod embedded_tests {
             env_of(&spec, "GENTLE_SHELL_CONFIG"),
             Some(install.config_file().as_os_str())
         );
-        // Its Node first, then its global npm commands, then the app's PATH.
+        // Its Node first, then the app's PATH, then its global npm commands.
         let path: Vec<PathBuf> = std::env::split_paths(env_of(&spec, "PATH").unwrap()).collect();
         assert_eq!(
             path,
             [
                 PathBuf::from("/app/shell/node/bin"),
-                PathBuf::from("/data/gentle-shell-gpui/shell/npm-global/bin"),
-                PathBuf::from("/usr/bin")
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/data/gentle-shell-gpui/shell/npm-global/bin")
             ]
         );
         // Launcher subcommands reach the launcher, not Pi.

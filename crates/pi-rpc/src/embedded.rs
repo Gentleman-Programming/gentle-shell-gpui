@@ -85,10 +85,10 @@ impl EmbeddedInstall {
     /// (else `~/.gentle-shell/tower/sessions`); the Engram it ships, when it
     /// ships one, for gentle-ai (which would install one) and gentle-engram.
     /// Memory itself stays the user's Engram (its data folder and server).
-    /// `PATH` = its Node's folder, then the global prefix's commands (so a
-    /// tool installed with `npm install -g` from a session runs), then
-    /// `path` (the app's PATH). The rest of the app's environment is
-    /// inherited.
+    /// `PATH` = its Node's folder, then `path` (the app's PATH), then the
+    /// global prefix's commands, last so a tool installed with
+    /// `npm install -g` from a session runs without shadowing one the user
+    /// already has. The rest of the app's environment is inherited.
     /// npm's global prefix, in its home rather than inside `shell/`.
     fn npm_global(&self) -> PathBuf {
         self.home.join("npm-global")
@@ -109,8 +109,8 @@ impl EmbeddedInstall {
         let own = self.node.parent().map(Path::to_path_buf);
         let path = crate::launch::merge_dirs(
             own.into_iter()
-                .chain([self.npm_global_bin()])
-                .chain(std::env::split_paths(path)),
+                .chain(std::env::split_paths(path))
+                .chain([self.npm_global_bin()]),
         )
         .unwrap_or_else(|| path.to_os_string());
         let engram = self.engram().into_iter().flat_map(|engram| {
@@ -449,8 +449,8 @@ mod tests {
     }
 
     /// A tool a session installs with `npm install -g` lands under the
-    /// redirected prefix, so its commands come right after the Node's
-    /// folder on `PATH`, before the app's own entries.
+    /// redirected prefix, so its commands are on `PATH`, after the app's
+    /// own entries so they never shadow the user's tools.
     #[test]
     fn global_npm_commands_are_on_its_path() {
         let dir = scratch("path");
@@ -470,8 +470,8 @@ mod tests {
             dirs,
             vec![
                 found.node().parent().unwrap().to_path_buf(),
-                global_bin,
-                PathBuf::from("/usr/bin")
+                PathBuf::from("/usr/bin"),
+                global_bin
             ]
         );
     }
