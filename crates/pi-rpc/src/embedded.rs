@@ -81,17 +81,38 @@ impl EmbeddedInstall {
     /// (`state.json`, `telemetry.json`, `backups/`; else `~/.gentle-ai`),
     /// its gentle-pi config folder (else `~/.pi/gentle-ai`) and no
     /// self-update; npm's global prefix (else its Node's folder, inside
-    /// `shell/`) and cache (else `~/.npm`); Gentle Tower's hub (else
-    /// `~/.gentle-shell/tower`); the Engram it ships, when it ships one, for
-    /// gentle-ai (which would install one) and gentle-engram. Memory itself
-    /// stays the user's Engram (its data folder and server). `PATH` = its
-    /// Node's folder, then `path` (the app's PATH). The rest of the app's
-    /// environment is inherited.
+    /// `shell/`) and cache (else `~/.npm`); Gentle Tower's sessions folder
+    /// (else `~/.gentle-shell/tower/sessions`); the Engram it ships, when it
+    /// ships one, for gentle-ai (which would install one) and gentle-engram.
+    /// Memory itself stays the user's Engram (its data folder and server).
+    /// `PATH` = its Node's folder, then the global prefix's commands (so a
+    /// tool installed with `npm install -g` from a session runs), then
+    /// `path` (the app's PATH). The rest of the app's environment is
+    /// inherited.
+    /// npm's global prefix, in its home rather than inside `shell/`.
+    fn npm_global(&self) -> PathBuf {
+        self.home.join("npm-global")
+    }
+
+    /// Where `npm install -g` puts commands under that prefix: `bin/` on
+    /// Unix, the prefix itself on Windows.
+    fn npm_global_bin(&self) -> PathBuf {
+        if cfg!(windows) {
+            self.npm_global()
+        } else {
+            self.npm_global().join("bin")
+        }
+    }
+
     pub(crate) fn env(&self, path: &OsStr) -> Vec<(String, OsString)> {
         let homes = self.homes();
         let own = self.node.parent().map(Path::to_path_buf);
-        let path = crate::launch::merge_dirs(own.into_iter().chain(std::env::split_paths(path)))
-            .unwrap_or_else(|| path.to_os_string());
+        let path = crate::launch::merge_dirs(
+            own.into_iter()
+                .chain([self.npm_global_bin()])
+                .chain(std::env::split_paths(path)),
+        )
+        .unwrap_or_else(|| path.to_os_string());
         let engram = self.engram().into_iter().flat_map(|engram| {
             ["GENTLE_AI_ENGRAM_BIN", "ENGRAM_BIN"].map(|key| (key, engram.clone().into_os_string()))
         });
@@ -110,10 +131,7 @@ impl EmbeddedInstall {
             ),
             ("GENTLE_AI_PI_CONFIG_DIR", homes.config.into_os_string()),
             ("GENTLE_AI_NO_SELF_UPDATE", "1".into()),
-            (
-                "npm_config_prefix",
-                self.home.join("npm-global").into_os_string(),
-            ),
+            ("npm_config_prefix", self.npm_global().into_os_string()),
             (
                 "npm_config_cache",
                 self.home.join("npm-cache").into_os_string(),
@@ -428,6 +446,34 @@ mod tests {
         // Without a shipped Engram, none is named.
         assert_eq!(env_of(&env, "GENTLE_AI_ENGRAM_BIN"), None);
         assert_eq!(env_of(&env, "ENGRAM_BIN"), None);
+    }
+
+    /// A tool a session installs with `npm install -g` lands under the
+    /// redirected prefix, so its commands come right after the Node's
+    /// folder on `PATH`, before the app's own entries.
+    #[test]
+    fn global_npm_commands_are_on_its_path() {
+        let dir = scratch("path");
+        let exe = dir.0.join("gentle-shell-gpui");
+        payload(&dir.0.join("shell"), false);
+        let found = install_at(&exe, home, false, false).unwrap();
+        let env = found.env(OsStr::new("/usr/bin"));
+        let path = env_of(&env, "PATH").unwrap();
+        let dirs: Vec<PathBuf> = std::env::split_paths(path.as_os_str()).collect();
+        let global = home().unwrap().join("npm-global");
+        let global_bin = if cfg!(windows) {
+            global
+        } else {
+            global.join("bin")
+        };
+        assert_eq!(
+            dirs,
+            vec![
+                found.node().parent().unwrap().to_path_buf(),
+                global_bin,
+                PathBuf::from("/usr/bin")
+            ]
+        );
     }
 
     /// S8: the Engram in `shell/engram/` is the one gentle-ai and

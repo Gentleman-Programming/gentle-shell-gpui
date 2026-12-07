@@ -107,7 +107,9 @@ fetch_node() {
 # executable at <dest> (engram, or engram.exe on Windows).
 fetch_engram() {
   local target="$1" dest="$2" suffix sha name archive member
-  read -r suffix sha <<<"$(engram_pin "$target")"
+  local pin
+  pin="$(engram_pin "$target")" || { echo "no pinned Engram for $target" >&2; exit 2; }
+  read -r suffix sha <<<"$pin"
   name="engram_${engram_version}_$suffix"
   archive="$work/$name"
   curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$archive" \
