@@ -820,6 +820,8 @@
   "session.view.lines": "lines",
   "session.view.new_in_workspace": "New conversation in workspace",
   "session.view.of": "of",
+  "session.view.reply_selection": "Reply",
+  "session.view.reply_selection_tip": "Quote the selection in your message",
   "session.view.restart": "Restart",
   "session.view.running": "Running",
   "session.view.shell": "Shell",

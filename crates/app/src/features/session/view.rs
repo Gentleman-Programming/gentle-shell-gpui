@@ -41,6 +41,7 @@ mod path_menu;
 mod paths;
 mod permissions;
 mod plan_limits;
+mod quote;
 mod rail;
 mod review;
 mod session_details;
@@ -2641,7 +2642,17 @@ impl Render for SessionView {
                         .min_h_0()
                         // A wheel or trackpad scroll takes over from a glide and
                         // shows the rail's thumb.
-                        .on_scroll(cx.listener(|this, _, _, cx| this.on_user_scroll(cx)))
+                        .on_scroll(cx.listener(|this, _, _, cx| {
+                            this.hide_quote_pill(cx);
+                            this.on_user_scroll(cx)
+                        }))
+                        // A press may start a selection, and a release after
+                        // one offers to quote it in the composer.
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(Self::on_transcript_mouse_down),
+                        )
+                        .on_mouse_up(MouseButton::Left, cx.listener(Self::on_transcript_mouse_up))
                         // A gutter for the message rail on the left edge.
                         .child(
                             div()
@@ -2788,6 +2799,7 @@ impl Render for SessionView {
             })
             .children(self.genui.render_pinned(cx))
             .children(self.render_link_menu())
+            .children(self.render_quote_pill(cx))
     }
 }
 

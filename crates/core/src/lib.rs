@@ -49,6 +49,7 @@ pub mod prompt_history;
 pub mod provider_brand;
 pub mod questionnaire;
 pub mod quit;
+pub mod quote;
 pub mod screen;
 pub mod scroll;
 pub mod session_stats;
