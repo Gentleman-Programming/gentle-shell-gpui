@@ -217,20 +217,28 @@ jobs:
         run: |
           check="$RUNNER_TEMP/shipped"
           rm -rf "$check" && mkdir -p "$check"
+          # The one artifact of this leg matching <pattern>.
+          one() {
+            local found=(dist/gentle-shell-gpui-"$VERSION"-$1)
+            [[ ${#found[@]} == 1 && -f "${found[0]}" ]] || { echo "expected one $1 in dist/: ${found[*]}" >&2; exit 1; }
+            echo "${found[0]}"
+          }
           case "$RUNNER_OS" in
             macOS)
               codesign --verify --deep --strict "dist/Gentle Shell.app"
-              ditto -x -k dist/gentle-shell-gpui-"$VERSION"-macos-*.zip "$check"
+              artifact="$(one 'macos-*.zip')"
+              ditto -x -k "$artifact" "$check"
               codesign --verify --deep --strict "$check/Gentle Shell.app"
               shell="$check/Gentle Shell.app/Contents/Resources/shell"
               ;;
             Linux)
-              tar -C "$check" -xzf dist/gentle-shell-gpui-"$VERSION"-linux-*.tar.gz
+              artifact="$(one 'linux-*.tar.gz')"
+              tar -C "$check" -xzf "$artifact"
               shell="$check/gentle-shell-gpui-$VERSION/shell"
               ;;
             Windows)
-              zip="$(cygpath -w dist/gentle-shell-gpui-"$VERSION"-windows-*.zip)"
-              pwsh -NoProfile -Command "Expand-Archive -LiteralPath '$zip' -DestinationPath '$(cygpath -w "$check")'"
+              artifact="$(one 'windows-*.zip')"
+              pwsh -NoProfile -Command "Expand-Archive -LiteralPath '$(cygpath -w "$artifact")' -DestinationPath '$(cygpath -w "$check")'"
               shell="$check/shell"
               ;;
           esac

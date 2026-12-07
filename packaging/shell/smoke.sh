@@ -15,7 +15,9 @@ shell="$1"
 here="$(cd "$(dirname "$0")" && pwd)"
 pin() { sed -n "s/^$1=//p" "$here/build.sh"; }
 node_version="$(pin node_version)" engram_version="$(pin engram_version)"
-[[ -n "$node_version" && -n "$engram_version" ]] || { echo "no pins in $here/build.sh" >&2; exit 1; }
+semver='^[0-9]+\.[0-9]+\.[0-9]+$'
+[[ "$node_version" =~ $semver && "$engram_version" =~ $semver ]] \
+  || { echo "no exact Node/Engram pins in $here/build.sh" >&2; exit 1; }
 
 # A path for a Windows program (node.exe) when running under Git Bash.
 native() {
@@ -64,9 +66,12 @@ for (const file of fs.readdirSync(root, { recursive: true }).sort()) {
   || { echo "the embedded Engram is not $engram_version" >&2; exit 1; }
 
 carried="$("$node" -p "require(process.argv[1]).dependencies['gentle-pi']" "$(native "$here/package.json")")"
+[[ "$carried" =~ $semver ]] || { echo "gentle-pi is not pinned to an exact version: $carried" >&2; exit 1; }
 listing "$shell" >"$work/before.txt"
-version="$("$node" "$(native "$launcher")" --version)" || version=""
-grep -qx "gentle-shell $carried" <<<"$version" \
+status=0
+version="$("$node" "$(native "$launcher")" --version)" || status=$?
+[[ "$status" == 0 ]] || { echo "the embedded Gentle Shell exited $status: $version" >&2; exit 1; }
+grep -qxF "gentle-shell $carried" <<<"$version" \
   || { echo "the embedded Gentle Shell is not gentle-shell $carried: $version" >&2; exit 1; }
 listing "$shell" >"$work/after.txt"
 diff "$work/before.txt" "$work/after.txt" >&2 \
