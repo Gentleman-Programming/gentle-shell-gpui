@@ -132,6 +132,8 @@ pub struct TerminalView {
     /// interface size or the terminal font changes.
     cell: Option<(Pixels, SharedString, CellMetrics)>,
     selecting: bool,
+    reported_buttons: gentle_core::terminal_mouse::ReportedButtons,
+    last_mouse_cell: Option<(usize, usize)>,
     scroll_accum: f32,
     /// Dead-key / IME composition in progress.
     marked: Option<String>,
@@ -353,6 +355,8 @@ impl TerminalView {
             geometry: Rc::new(RefCell::new(geometry)),
             cell: Some((font_size, ui::terminal_mono(), metrics)),
             selecting: false,
+            reported_buttons: gentle_core::terminal_mouse::ReportedButtons::default(),
+            last_mouse_cell: None,
             scroll_accum: 0.,
             marked: None,
             shell_idle,
@@ -664,6 +668,45 @@ impl TerminalView {
         (GridPoint::new(Line(row as i32 - offset), Column(col)), side)
     }
 
+    fn mouse_button(button: MouseButton) -> Option<u8> {
+        match button {
+            MouseButton::Left => Some(0),
+            MouseButton::Middle => Some(1),
+            MouseButton::Right => Some(2),
+            _ => None,
+        }
+    }
+
+    fn report_mouse(
+        &self,
+        mode: TermMode,
+        position: Point<Pixels>,
+        modifiers: Modifiers,
+        button: u8,
+        release: bool,
+    ) -> bool {
+        let Some(pty) = self
+            .pty
+            .as_ref()
+            .filter(|_| !self.exited && mode.intersects(TermMode::MOUSE_MODE))
+        else {
+            return false;
+        };
+        let (row, col, _) = self.geometry.borrow().cell_at(position);
+        let code = button | (u8::from(modifiers.alt) * 8) | (u8::from(modifiers.control) * 16);
+        if let Some(bytes) = gentle_core::terminal_mouse::encode(
+            mode.contains(TermMode::SGR_MOUSE),
+            mode.contains(TermMode::UTF8_MOUSE),
+            code,
+            col,
+            row,
+            release,
+        ) {
+            return pty.send(Msg::Input(bytes.into())).is_ok();
+        }
+        false
+    }
+
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -671,6 +714,24 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
+        let mode = *self.term.lock().mode();
+        if gentle_core::terminal_mouse::report_press(
+            mode.intersects(TermMode::MOUSE_MODE),
+            event.modifiers.shift,
+        ) {
+            if let Some(button) = Self::mouse_button(event.button) {
+                if self.report_mouse(mode, event.position, event.modifiers, button, false) {
+                    self.reported_buttons.press(button);
+                    let (row, col, _) = self.geometry.borrow().cell_at(event.position);
+                    self.last_mouse_cell = Some((row, col));
+                }
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if event.button != MouseButton::Left {
+            return;
+        }
         let (point, side) = self.grid_point(event.position);
         let mut term = self.term.lock();
         match term.selection.as_mut() {
@@ -690,6 +751,23 @@ impl TerminalView {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let mode = *self.term.lock().mode();
+        if !self.selecting && !event.modifiers.shift && mode.intersects(TermMode::MOUSE_MODE) {
+            let button = event.pressed_button.and_then(Self::mouse_button);
+            let motion_code = self.reported_buttons.motion_code(button);
+            let (row, col, _) = self.geometry.borrow().cell_at(event.position);
+            if gentle_core::terminal_mouse::report_motion(
+                mode.contains(TermMode::MOUSE_DRAG),
+                mode.contains(TermMode::MOUSE_MOTION),
+                motion_code != 35,
+                event.modifiers.shift,
+                self.last_mouse_cell != Some((row, col)),
+            ) {
+                self.last_mouse_cell = Some((row, col));
+                self.report_mouse(mode, event.position, event.modifiers, motion_code, false);
+            }
+            return;
+        }
         if !self.selecting || event.pressed_button != Some(MouseButton::Left) {
             return;
         }
@@ -700,7 +778,18 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(button) = Self::mouse_button(event.button)
+            && self.reported_buttons.release(button)
+        {
+            let mode = *self.term.lock().mode();
+            self.report_mouse(mode, event.position, event.modifiers, button, true);
+            cx.stop_propagation();
+            return;
+        }
+        if event.button != MouseButton::Left {
+            return;
+        }
         self.selecting = false;
         let mut term = self.term.lock();
         if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
@@ -1243,6 +1332,12 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::paste))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::on_mouse_up))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Right, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
