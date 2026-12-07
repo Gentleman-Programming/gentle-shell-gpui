@@ -14,25 +14,44 @@ use std::time::{Duration, Instant};
 use gentle_core::commands::SlashCommand;
 use gentle_core::tools::TodoTask;
 use pi_rpc::desktop_rpc::{
-    Capabilities, CommandSource, DesktopEvent, PendingQuestionKind, SessionContext,
-    SessionPendingQuestion, SessionSection, SessionSections,
+    Capabilities, CommandSource, DesktopEvent, PendingQuestionKind, SessionAgentRuns,
+    SessionContext, SessionPendingQuestion, SessionSection, SessionSections, SessionStats,
 };
 
 /// The event that carries the sections that changed.
 pub(in crate::features::session) const SESSION_SNAPSHOT: &str = "session_snapshot";
 
 /// The sections the tab reads. The others have their own sources here (the
-/// supervision lists, the Profiles screen, git, `get_session_stats` for the
-/// cost), so they are not asked. `profiles` is read only for the routes of
-/// the session's profile, which scope the plan-limits chip.
-pub(in crate::features::session) const SECTIONS: [SessionSection; 6] = [
+/// supervision lists, the Profiles screen, git), so they are not asked.
+/// `profiles` is read for the routes of the session's profile, which scope
+/// the plan-limits chip, and for its name. `cost`, `agents` and `stats` feed
+/// Usage › Session ([`SessionFigures`]): every `session_snapshot` already
+/// carries them when they change, so asking for them only makes the first
+/// read and each resync complete.
+pub(in crate::features::session) const SECTIONS: [SessionSection; 9] = [
     SessionSection::Context,
+    SessionSection::Cost,
     SessionSection::Profiles,
     SessionSection::Todo,
+    SessionSection::Agents,
+    SessionSection::Stats,
     SessionSection::Activity,
     SessionSection::PendingQuestion,
     SessionSection::Commands,
 ];
+
+/// One session's figures as Gentle Shell reports them, the ones its
+/// terminal draws in the Stats section.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SessionFigures {
+    pub(crate) stats: SessionStats,
+    /// What the session's subagents spent; `None` when it ran none.
+    pub(crate) agents: Option<SessionAgentRuns>,
+    /// The cost is what a subscription's tokens would cost on the API.
+    pub(crate) subscription: bool,
+    /// The profile the session routes with.
+    pub(crate) profile: Option<String>,
+}
 
 /// How long a pending question waits before the activity line mentions it:
 /// a question the app can answer arrives as its own dialog within this.
@@ -153,6 +172,21 @@ impl Sections {
                 .iter()
                 .map(|route| route.model.as_str())
                 .chain(item.roles.iter().map(|route| route.model.as_str()))
+        })
+    }
+
+    /// The session's figures, once the feed reported its stats.
+    pub(in crate::features::session) fn figures(&self) -> Option<SessionFigures> {
+        let current = self.current.as_ref()?;
+        let agents = current.agents.as_ref().and_then(Option::as_ref);
+        let profiles = current.profiles.as_ref().and_then(Option::as_ref);
+        Some(SessionFigures {
+            stats: current.stats.clone()?,
+            agents: agents
+                .map(|agents| agents.spend)
+                .filter(|spend| spend.runs > 0),
+            subscription: current.cost.as_ref().is_some_and(|cost| cost.subscription),
+            profile: profiles.and_then(|profiles| profiles.active.clone()),
         })
     }
 
@@ -406,7 +440,10 @@ mod tests {
         let (mut desktop, send) = probe(MAIN);
         assert_eq!(
             params(&send),
-            json!({"sections": ["context", "profiles", "todo", "activity", "pendingQuestion", "commands"]})
+            json!({"sections": [
+                "context", "cost", "profiles", "todo", "agents", "stats", "activity",
+                "pendingQuestion", "commands",
+            ]})
         );
         desktop.ui(&snapshot(send.request.request_id(), 3, Some(session())));
         assert!(desktop.take_sections_changed());
@@ -462,7 +499,7 @@ mod tests {
         assert_eq!(sends.len(), 1, "a gap asks again");
         assert_eq!(
             params(&sends[0])["sections"].as_array().map(Vec::len),
-            Some(6)
+            Some(9)
         );
         let mut fresh = session();
         fresh["activity"]["phaseLabel"] = json!("verifying…");
@@ -523,6 +560,49 @@ mod tests {
         // No profile routes this session: nothing beyond its own model.
         desktop.ui(&event(3, profiles(Value::Null)));
         assert_eq!(desktop.sections().profile_routes().count(), 0);
+    }
+
+    #[test]
+    fn figures_are_the_session_s_stats_with_its_profile_and_agent_spend() {
+        let (mut desktop, send) = probe(MAIN);
+        desktop.ui(&snapshot(send.request.request_id(), 1, Some(session())));
+        assert_eq!(
+            desktop.sections().figures(),
+            None,
+            "nothing to draw before the feed reports the stats"
+        );
+        let stats = json!({
+            "turns": 89, "toolCalls": 95, "toolErrors": 3, "cost": 4.59,
+            "input": 232, "output": 62000, "cacheRead": 12000000, "cacheWrite": 400000,
+            "cacheHitRate": 0.99, "durationMs": 4140000,
+            "models": [{"model": "claude-opus-5-5", "turns": 89, "tokens": 13000000, "cost": 4.59}],
+        });
+        let agents = |runs: u64| json!({"items": [], "active": 0, "spend": {"runs": runs, "tokens": 5000000, "cost": 1.73}});
+        desktop.ui(&event(
+            2,
+            json!({
+                "stats": stats,
+                "cost": {"total": 4.59, "subscription": true},
+                "agents": agents(13),
+                "profiles": {"active": "liberia", "default": "current", "truncated": false, "items": []},
+            }),
+        ));
+        let figures = desktop.sections().figures().unwrap();
+        assert_eq!((figures.stats.turns, figures.stats.tool_errors), (89, 3));
+        assert_eq!(figures.stats.cache_hit_rate, Some(0.99));
+        assert_eq!(figures.agents.map(|spend| spend.runs), Some(13));
+        assert!(figures.subscription);
+        assert_eq!(figures.profile.as_deref(), Some("liberia"));
+
+        // A session that ran no subagent has no agents row, and an API key
+        // session's cost is a real charge.
+        desktop.ui(&event(
+            3,
+            json!({"agents": agents(0), "cost": {"total": 4.59, "subscription": false}}),
+        ));
+        let figures = desktop.sections().figures().unwrap();
+        assert_eq!(figures.agents, None);
+        assert!(!figures.subscription);
     }
 
     #[test]

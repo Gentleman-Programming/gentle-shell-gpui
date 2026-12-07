@@ -1,7 +1,8 @@
 //! Usage: native `/gentle:usage` (provider subscription windows) and
 //! `/gentle:stats` (token and cost totals: from Gentle Shell's own
 //! `get_usage_stats` when the active agent tab's Shell offers it, otherwise
-//! from the session files).
+//! from the session files), plus the active agent tab's own session, the
+//! Stats section of Gentle Shell's terminal.
 //!
 //! Parsing mirrors gentle-pi's `lib/shell-usage.ts` and `lib/stats-collector.ts`.
 //! Tokens and API keys only ever travel from `auth.json` into the HTTP request
@@ -24,7 +25,8 @@ use pi_rpc::desktop_rpc::{
 };
 
 use crate::features::session::{
-    READ_DECIDE_WAIT, ReadOutcome, ReadRequest, ReadSupport, ReadTicket, SessionView,
+    READ_DECIDE_WAIT, ReadOutcome, ReadRequest, ReadSupport, ReadTicket, SessionFigures,
+    SessionView,
 };
 
 mod credentials;
@@ -50,6 +52,8 @@ pub enum UsageEvent {
 enum Tab {
     Usage,
     Stats,
+    /// The active agent tab's session, as the tab has it: nothing is asked.
+    Session,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -300,6 +304,8 @@ pub struct UsageView {
     mode: UsageMode,
     /// Local stats from Gentle Shell, when that is their source.
     shell_stats: ShellStats,
+    /// The session's figures as its tab last had them, for the Session tab.
+    figures: Option<SessionFigures>,
     _session_sub: Option<Subscription>,
     _usage_task: Task<()>,
     _stats_task: Task<()>,
@@ -335,6 +341,9 @@ impl UsageView {
                 answers: HashMap::new(),
                 offset: None,
             },
+            figures: session
+                .as_ref()
+                .and_then(|session| session.read(cx).figures()),
             _session_sub: None,
             _usage_task: Task::ready(()),
             _stats_task: Task::ready(()),
@@ -396,6 +405,7 @@ impl UsageView {
     /// the RPC path. The legacy path never runs from here once it is active,
     /// so a turn never re-reads `auth.json`.
     fn session_changed(&mut self, cx: &mut Context<Self>) {
+        self.figures_changed(cx);
         self.shell_stats_changed(cx);
         let legacy = match &self.session {
             Some(session) => session.read(cx).subscription_snapshot(cx).legacy,
@@ -415,6 +425,21 @@ impl UsageView {
                 self.apply_rpc_snapshot(cx);
             }
             UsageAction::StayLegacy => {}
+        }
+    }
+
+    /// Take the session's figures when they moved. The tab notifies on every
+    /// change of its own, so the Session tab redraws only for this one.
+    fn figures_changed(&mut self, cx: &mut Context<Self>) {
+        let figures = self
+            .session
+            .as_ref()
+            .and_then(|session| session.read(cx).figures());
+        if figures != self.figures {
+            self.figures = figures;
+            if self.tab == Tab::Session {
+                cx.notify();
+            }
         }
     }
 
@@ -729,6 +754,7 @@ impl UsageView {
         match self.tab {
             Tab::Usage => self.reload_usage(cx),
             Tab::Stats => self.refresh_stats(cx),
+            Tab::Session => {}
         }
     }
 }
