@@ -1,6 +1,8 @@
 //! The Gentle Shell shipped inside the app: a `shell/` folder with its own
 //! Node and `gentle-pi`, beside the program (Linux, Windows) or in the macOS
-//! bundle's `Contents/Resources`. When present it is always the one used
+//! bundle's `Contents/Resources`; after an in-app update on Linux and
+//! Windows, `shell-<version>/` beside the program, so the update never swaps
+//! a payload running agents use. When present it is always the one used
 //! (only `GENTLE_SHELL_BIN` overrides it), with homes of its own under the
 //! app's data folder, never `~/.gentle-shell`.
 //!
@@ -15,6 +17,19 @@ use std::path::{Path, PathBuf};
 /// `gentle-shell-server` inherits it from the isolated app that starts it,
 /// so both reach the same home.
 const DATA_DIR_OVERRIDE: &str = "GENTLE_SHELL_GPUI_DATA_DIR";
+
+/// The version the app and `gentle-shell-server` share (the workspace's):
+/// an update installs its payload beside them as `shell-<version>`.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// `packaging/shell/build.sh` writes it last, with the versions inside: a
+/// payload without it is incomplete.
+const MARKER: &str = "payload.json";
+
+/// The in-app updater extracts a release beside the program, on the same
+/// volume, into `.shell-staging-<pid>` (`crates/app/src/features/app_update/
+/// install.rs`), and removes it when done; one a crash left is stale.
+const STAGING_PREFIX: &str = ".shell-staging-";
 
 /// A complete `shell/` payload and the home its Gentle Shell keeps state
 /// in. It starts `node gentle-shell.mjs` directly: no generated launcher
@@ -158,37 +173,16 @@ pub(crate) fn install() -> Option<EmbeddedInstall> {
     install_at(&exe, home, cfg!(windows), cfg!(target_os = "macos"))
 }
 
-/// [`install`] for the program at `exe`: `<exe dir>/shell`, then on macOS
-/// `<exe dir>/../Resources/shell` (`Contents/MacOS` → `Contents/Resources`).
-/// A payload counts only with its Node (`node/bin/node`, or `node/node.exe`
-/// on Windows) and `gentle-shell.mjs`; its Engram (`engram/engram[.exe]`)
-/// is optional.
+/// [`install`] for the program at `exe`: the payload [`payload_root`] finds
+/// for this version, with its Engram (`engram/engram[.exe]`) when it ships
+/// one.
 fn install_at(
     exe: &Path,
     home: impl FnOnce() -> Option<PathBuf>,
     windows: bool,
     macos: bool,
 ) -> Option<EmbeddedInstall> {
-    let dir = exe.parent()?;
-    let mut candidates = vec![dir.join("shell")];
-    if macos && let Some(contents) = dir.parent() {
-        candidates.push(contents.join("Resources").join("shell"));
-    }
-    let (root, node) = candidates.into_iter().find_map(|root| {
-        let node = if windows {
-            root.join("node").join("node.exe")
-        } else {
-            root.join("node").join("bin").join("node")
-        };
-        let complete = node.is_file()
-            && root
-                .join("node_modules")
-                .join("gentle-pi")
-                .join("bin")
-                .join("gentle-shell.mjs")
-                .is_file();
-        complete.then_some((root, node))
-    })?;
+    let (root, node) = payload_root(exe, VERSION, windows, macos)?;
     let engram = root
         .join("engram")
         .join(if windows { "engram.exe" } else { "engram" });
@@ -198,6 +192,190 @@ fn install_at(
         node,
         home: home()?,
     })
+}
+
+/// The payload version `version` of the program at `exe` runs, and its
+/// Node: `<exe dir>/shell-<version>` (what the in-app updater installs on
+/// Linux and Windows), then `<exe dir>/shell` (what the installers and
+/// archives ship), then on macOS `<exe dir>/../Resources/shell`
+/// (`Contents/MacOS` → `Contents/Resources`). Only a complete one counts.
+fn payload_root(
+    exe: &Path,
+    version: &str,
+    windows: bool,
+    macos: bool,
+) -> Option<(PathBuf, PathBuf)> {
+    let dir = exe.parent()?;
+    let mut candidates = vec![dir.join(versioned(version)), dir.join("shell")];
+    if macos && let Some(contents) = dir.parent() {
+        candidates.push(contents.join("Resources").join("shell"));
+    }
+    candidates
+        .into_iter()
+        .find_map(|root| complete(&root, windows).map(|node| (root, node)))
+}
+
+/// `shell-<version>`.
+fn versioned(version: &str) -> String {
+    format!("shell-{version}")
+}
+
+/// The Node of the payload at `root` when it is complete: its Node
+/// (`node/bin/node`, or `node/node.exe` on Windows), `gentle-shell.mjs` and
+/// [`MARKER`], which `build.sh` writes last, so a payload partly copied or
+/// partly deleted is never launched.
+fn complete(root: &Path, windows: bool) -> Option<PathBuf> {
+    let node = if windows {
+        root.join("node").join("node.exe")
+    } else {
+        root.join("node").join("bin").join("node")
+    };
+    let cli = root
+        .join("node_modules")
+        .join("gentle-pi")
+        .join("bin")
+        .join("gentle-shell.mjs");
+    (node.is_file() && cli.is_file() && root.join(MARKER).is_file()).then_some(node)
+}
+
+/// Removes, best-effort, the payloads beside this program that its version
+/// no longer runs. `gentle-shell-server` calls it once it serves: the
+/// previous server, whose agents may have run them, has stopped by then.
+/// A removal that fails (a file still open, e.g. a detached Engram on
+/// Windows) is logged and retried at the next start.
+pub fn remove_stale_payloads() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let exe = dunce::canonicalize(&exe).unwrap_or(exe);
+    remove_stale_payloads_at(&exe, VERSION, cfg!(windows), cfg!(target_os = "macos"));
+}
+
+/// [`remove_stale_payloads`] for the program at `exe`, at `version`: beside
+/// it, `shell/` once `shell-<version>` is the payload in use, the
+/// `shell-<v>` folders of a lower version (never a newer or unreadable
+/// one: a newer app may share the folder), both only when they look like a
+/// payload ([`looks_like_payload`]), and the updater's staging folders
+/// ([`STAGING_PREFIX`]) untouched for over [`STALE_STAGING`] (a running
+/// update's is fresh); on macOS, the previous bundles an update kept beside
+/// this one (`.<name>.app.old-<pid>`). Never the payload this version runs,
+/// links, files, or other folders. Returns what it removed.
+fn remove_stale_payloads_at(exe: &Path, version: &str, windows: bool, macos: bool) -> Vec<PathBuf> {
+    let Some(dir) = exe.parent() else {
+        return Vec::new();
+    };
+    let in_use = payload_root(exe, version, windows, macos).map(|(root, _)| root);
+    let own = dir.join(versioned(version));
+    let own_in_use = in_use.as_deref() == Some(own.as_path());
+    let running = version_core(version);
+    let stale_here = folders_in(dir).filter(|(name, path)| {
+        if name == "shell" {
+            own_in_use && looks_like_payload(path)
+        } else if let Some(other) = name.strip_prefix("shell-") {
+            let lower = matches!(
+                (version_core(other), &running),
+                (Some(other), Some(running)) if other < *running
+            );
+            lower && looks_like_payload(path)
+        } else {
+            name.starts_with(STAGING_PREFIX) && untouched_for(path, STALE_STAGING)
+        }
+    });
+    let old_bundles = macos
+        .then(|| bundle_of(exe))
+        .flatten()
+        .and_then(|bundle| {
+            let name = bundle.file_name()?.to_string_lossy().into_owned();
+            let prefix = format!(".{name}.old-");
+            let parent = bundle.parent()?.to_path_buf();
+            Some(folders_in(&parent).filter(move |(name, _)| name.starts_with(&prefix)))
+        })
+        .into_iter()
+        .flatten();
+    stale_here
+        .chain(old_bundles)
+        .map(|(_, path)| path)
+        .filter(|path| Some(path) != in_use.as_ref() && remove_payload(path))
+        .collect()
+}
+
+/// How long a staging folder stays untouched before it counts as left by a
+/// crash rather than an update in progress.
+const STALE_STAGING: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// The numeric core of a version (`0.1.31`, `1.2.0-beta.1` → `[1, 2, 0]`),
+/// padded so `1.2` equals `1.2.0`; `None` when it isn't dotted numbers.
+fn version_core(version: &str) -> Option<Vec<u64>> {
+    let core = version.split(['-', '+']).next()?;
+    let mut parts = core
+        .split('.')
+        .map(|part| {
+            (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| part.parse().ok())
+                .flatten()
+        })
+        .collect::<Option<Vec<u64>>>()?;
+    while parts.len() < 3 {
+        parts.push(0);
+    }
+    Some(parts)
+}
+
+/// A folder with a payload's Node or gentle-pi, even a partly removed one.
+fn looks_like_payload(path: &Path) -> bool {
+    let dir = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
+    dir(&path.join("node")) || dir(&path.join("node_modules").join("gentle-pi"))
+}
+
+/// Whether `path` was last modified longer than `age` ago (unreadable: no).
+fn untouched_for(path: &Path, age: std::time::Duration) -> bool {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|elapsed| elapsed > age)
+}
+
+/// The folders (not links or files) in `dir`, by name.
+fn folders_in(dir: &Path) -> impl Iterator<Item = (String, PathBuf)> + use<> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| {
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                entry.path(),
+            )
+        })
+}
+
+/// `…/X.app/Contents/MacOS/<exe>` → `…/X.app`.
+fn bundle_of(exe: &Path) -> Option<PathBuf> {
+    let macos = exe.parent()?;
+    let contents = macos.parent()?;
+    let bundle = contents.parent()?;
+    (macos.file_name()? == "MacOS"
+        && contents.file_name()? == "Contents"
+        && bundle.extension()? == "app")
+        .then(|| bundle.to_path_buf())
+}
+
+/// Removes `path`, its [`MARKER`] first so a removal cut short leaves a
+/// payload nothing launches. Logs a failure instead of returning it.
+fn remove_payload(path: &Path) -> bool {
+    let _ = std::fs::remove_file(path.join(MARKER));
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!(
+                "could not remove the old Gentle Shell payload {}: {error}",
+                path.display()
+            );
+            false
+        }
+    }
 }
 
 /// `<app data dir>/shell`.
@@ -289,7 +467,8 @@ mod tests {
         std::fs::write(path, "").unwrap();
     }
 
-    /// A complete `shell/` at `root`, its Node laid out for `windows` or not.
+    /// A complete `shell/` at `root`, its Node laid out for `windows` or not,
+    /// with the marker `build.sh` writes last.
     fn payload(root: &Path, windows: bool) -> PathBuf {
         let node = if windows {
             root.join("node").join("node.exe")
@@ -298,6 +477,7 @@ mod tests {
         };
         touch(&node);
         touch(&cli_of(root));
+        touch(&root.join("payload.json"));
         node
     }
 
@@ -358,6 +538,262 @@ mod tests {
         touch(&node);
         assert!(install_at(&exe, home, false, false).is_some());
         assert_eq!(install_at(&exe, || None, false, false), None);
+    }
+
+    /// S12: a `shell/` without `payload.json` is partly copied or partly
+    /// deleted, never launched.
+    #[test]
+    fn a_payload_without_its_marker_is_ignored() {
+        let dir = scratch("marker");
+        let exe = dir.0.join("gentle-shell-gpui");
+        let root = dir.0.join("shell");
+        payload(&root, false);
+        assert!(install_at(&exe, home, false, false).is_some());
+        std::fs::remove_file(root.join("payload.json")).unwrap();
+        assert_eq!(install_at(&exe, home, false, false), None);
+    }
+
+    /// S11: the payload an update installed for this version, `shell-<version>`,
+    /// wins over `shell/`; an incomplete one is ignored.
+    #[test]
+    fn this_versions_payload_wins_over_shell() {
+        let dir = scratch("versioned");
+        let exe = dir.0.join("gentle-shell-gpui");
+        let shell = dir.0.join("shell");
+        payload(&shell, false);
+        let own = dir.0.join(format!("shell-{VERSION}"));
+        payload(&own, false);
+        payload(&dir.0.join("shell-0.0.1"), false);
+        assert_eq!(install_at(&exe, home, false, false).unwrap().root(), own);
+        std::fs::remove_file(own.join("payload.json")).unwrap();
+        assert_eq!(install_at(&exe, home, false, false).unwrap().root(), shell);
+        // The macOS bundle's Resources come after both.
+        let contents = dir.0.join("Gentle Shell.app").join("Contents");
+        let mac_exe = contents.join("MacOS").join("gentle-shell-gpui");
+        payload(&contents.join("Resources").join("shell"), false);
+        let mac_own = contents.join("MacOS").join(format!("shell-{VERSION}"));
+        payload(&mac_own, false);
+        assert_eq!(
+            install_at(&mac_exe, home, false, true).unwrap().root(),
+            mac_own
+        );
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Sets the modification time of `path` to `ago` before now.
+    fn age(path: &Path, ago: std::time::Duration) {
+        let file = std::fs::File::open(path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - ago)
+            .unwrap();
+    }
+
+    const HOUR: std::time::Duration = std::time::Duration::from_secs(3600);
+
+    /// S11: once `shell-<own version>` is in use, `shell/`, older versions'
+    /// payloads and the updater's staging folders older than an hour go;
+    /// files, and folders that are not payloads, stay.
+    #[test]
+    fn stale_payloads_beside_the_program_are_removed() {
+        let dir = scratch("stale");
+        let exe = dir.0.join("gentle-shell-gpui");
+        touch(&exe);
+        payload(&dir.0.join("shell"), false);
+        payload(&dir.0.join("shell-1.2.3"), false);
+        payload(&dir.0.join("shell-1.9.0-beta.1"), false);
+        let staging = dir.0.join(".shell-staging-42");
+        payload(&staging, false);
+        age(&staging, 2 * HOUR);
+        std::fs::create_dir_all(dir.0.join("shell-completions")).unwrap();
+        touch(&dir.0.join("shell-1.0.0.txt"));
+        payload(&dir.0.join("shell-2.0.0"), false);
+        let removed = remove_stale_payloads_at(&exe, "2.0.0", false, false);
+        assert_eq!(removed.len(), 4, "{removed:?}");
+        assert_eq!(
+            names_in(&dir.0),
+            [
+                "gentle-shell-gpui",
+                "shell-1.0.0.txt",
+                "shell-2.0.0",
+                "shell-completions"
+            ]
+        );
+        assert_eq!(
+            payload_root(&exe, "2.0.0", false, false).unwrap().0,
+            dir.0.join("shell-2.0.0")
+        );
+        // Nothing more to do the next time.
+        assert!(remove_stale_payloads_at(&exe, "2.0.0", false, false).is_empty());
+    }
+
+    /// D2: versions compare numerically, and only lower ones go: with
+    /// 0.1.3 running, 0.1.31 is newer and stays.
+    #[test]
+    fn only_lower_versions_are_removed() {
+        let dir = scratch("lower");
+        let exe = dir.0.join("gentle-shell-gpui");
+        for name in [
+            "shell",
+            "shell-0.1.3",
+            "shell-0.1.31",
+            "shell-9.0.0",
+            "shell-x.y",
+        ] {
+            payload(&dir.0.join(name), false);
+        }
+        remove_stale_payloads_at(&exe, "0.1.3", false, false);
+        assert_eq!(
+            names_in(&dir.0),
+            ["shell-0.1.3", "shell-0.1.31", "shell-9.0.0", "shell-x.y"]
+        );
+        // Running 0.1.31 without its own payload: `shell/` is in use and
+        // stays; the lower 0.1.3 goes.
+        let dir = scratch("lower-shell-in-use");
+        let exe = dir.0.join("gentle-shell-gpui");
+        payload(&dir.0.join("shell"), false);
+        payload(&dir.0.join("shell-0.1.3"), false);
+        remove_stale_payloads_at(&exe, "0.1.31", false, false);
+        assert!(dir.0.join("shell").join("payload.json").is_file());
+        assert_eq!(names_in(&dir.0), ["shell"]);
+        // An own version that doesn't parse removes no version.
+        let dir = scratch("lower-unparsed");
+        let exe = dir.0.join("gentle-shell-gpui");
+        payload(&dir.0.join("shell-0.1.3"), false);
+        remove_stale_payloads_at(&exe, "dev", false, false);
+        assert_eq!(names_in(&dir.0), ["shell-0.1.3"]);
+    }
+
+    /// D4: a folder that doesn't look like a payload (no `node/` nor
+    /// `node_modules/gentle-pi`) stays, whatever its name.
+    #[test]
+    fn folders_that_are_not_payloads_are_kept() {
+        let dir = scratch("not-payload");
+        let exe = dir.0.join("gentle-shell-gpui");
+        payload(&dir.0.join("shell-2.0.0"), false);
+        touch(&dir.0.join("shell-1.0.0").join("notes.txt"));
+        touch(&dir.0.join("shell").join("notes.txt"));
+        remove_stale_payloads_at(&exe, "2.0.0", false, false);
+        assert_eq!(names_in(&dir.0), ["shell", "shell-1.0.0", "shell-2.0.0"]);
+        // Half a payload (only its Node, or only gentle-pi) still is one.
+        touch(&dir.0.join("shell-1.0.0").join("node").join("x"));
+        touch(
+            &dir.0
+                .join("shell")
+                .join("node_modules")
+                .join("gentle-pi")
+                .join("x"),
+        );
+        remove_stale_payloads_at(&exe, "2.0.0", false, false);
+        assert_eq!(names_in(&dir.0), ["shell-2.0.0"]);
+    }
+
+    /// D4: a staging folder an update is filling right now is fresh and
+    /// stays; one older than an hour was left by a crash and goes.
+    #[test]
+    fn only_stale_staging_folders_are_removed() {
+        let dir = scratch("staging");
+        let exe = dir.0.join("gentle-shell-gpui");
+        let fresh = dir.0.join(".shell-staging-1");
+        let old = dir.0.join(".shell-staging-2");
+        touch(&fresh.join("gentle-shell-gpui"));
+        touch(&old.join("gentle-shell-gpui"));
+        age(&old, 2 * HOUR);
+        remove_stale_payloads_at(&exe, "2.0.0", false, false);
+        assert_eq!(names_in(&dir.0), [".shell-staging-1"]);
+    }
+
+    /// D2: links named like payloads are never followed into what they
+    /// point at.
+    #[cfg(unix)]
+    #[test]
+    fn linked_payloads_are_left_alone() {
+        let dir = scratch("links");
+        let outside = scratch("links-outside");
+        let exe = dir.0.join("gentle-shell-gpui");
+        for (name, version) in [("a", "2.0.0"), ("b", "1.0.0")] {
+            payload(&outside.0.join(name), false);
+            std::os::unix::fs::symlink(
+                outside.0.join(name),
+                dir.0.join(format!("shell-{version}")),
+            )
+            .unwrap();
+        }
+        remove_stale_payloads_at(&exe, "2.0.0", false, false);
+        remove_stale_payloads_at(&exe, "3.0.0", false, false);
+        for name in ["a", "b"] {
+            assert!(
+                outside.0.join(name).join("payload.json").is_file(),
+                "{name}"
+            );
+            assert!(outside.0.join(name).join("node").is_dir(), "{name}");
+        }
+    }
+
+    /// S11: the payload this version runs is never removed: `shell/` stays
+    /// while its own `shell-<version>` is missing or incomplete.
+    #[test]
+    fn the_payload_in_use_is_kept() {
+        let dir = scratch("in-use");
+        let exe = dir.0.join("gentle-shell-gpui");
+        payload(&dir.0.join("shell"), false);
+        payload(&dir.0.join("shell-1.0.0"), false);
+        let own = dir.0.join("shell-2.0.0");
+        payload(&own, false);
+        std::fs::remove_file(own.join("payload.json")).unwrap();
+        remove_stale_payloads_at(&exe, "2.0.0", false, false);
+        assert_eq!(names_in(&dir.0), ["shell", "shell-2.0.0"]);
+        assert_eq!(
+            payload_root(&exe, "2.0.0", false, false).unwrap().0,
+            dir.0.join("shell")
+        );
+        // Without any payload there is nothing to do, and no failure.
+        let empty = scratch("in-use-empty");
+        assert!(
+            remove_stale_payloads_at(&empty.0.join("gentle-shell-gpui"), "2.0.0", false, false)
+                .is_empty()
+        );
+        assert!(remove_stale_payloads_at(Path::new("/"), "2.0.0", false, false).is_empty());
+    }
+
+    /// S11: on macOS the bundle an update replaced stays beside the new one
+    /// as `.<name>.old-<pid>` until the server's next start removes it.
+    #[test]
+    fn the_previous_mac_bundle_is_removed() {
+        let dir = scratch("mac-old");
+        let app = dir.0.join("Gentle Shell.app");
+        let exe = app
+            .join("Contents")
+            .join("MacOS")
+            .join("gentle-shell-server");
+        touch(&exe);
+        payload(&app.join("Contents").join("Resources").join("shell"), false);
+        payload(
+            &dir.0
+                .join(".Gentle Shell.app.old-77")
+                .join("Contents")
+                .join("Resources")
+                .join("shell"),
+            false,
+        );
+        std::fs::create_dir_all(dir.0.join("Other.app")).unwrap();
+        std::fs::create_dir_all(dir.0.join(".Other.app.old-77")).unwrap();
+        // Outside a bundle, or off macOS, the folder beside it is left alone.
+        remove_stale_payloads_at(&exe, "2.0.0", false, false);
+        assert!(dir.0.join(".Gentle Shell.app.old-77").exists());
+        let removed = remove_stale_payloads_at(&exe, "2.0.0", false, true);
+        assert_eq!(removed, [dir.0.join(".Gentle Shell.app.old-77")]);
+        assert_eq!(
+            names_in(&dir.0),
+            [".Other.app.old-77", "Gentle Shell.app", "Other.app"]
+        );
+        assert!(install_at(&exe, home, false, true).is_some());
     }
 
     #[test]

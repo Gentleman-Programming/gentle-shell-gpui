@@ -154,6 +154,15 @@ const NO_SESSION: &str = "there is no such session";
 /// How long an agent has to say which conversation file it writes.
 const FILE_DEADLINE: Duration = Duration::from_secs(5);
 
+/// Removes, on a thread of its own so startup never waits for it or fails
+/// with it, the embedded Gentle Shell payloads this version no longer runs
+/// (`pi_rpc::remove_stale_payloads`).
+fn remove_old_payloads() -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("payload-cleanup".into())
+        .spawn(pi_rpc::remove_stale_payloads)
+}
+
 /// Serve at the endpoint in `paths`, and on the tailnet when `options` say
 /// so, until a client asks the server to stop.
 pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
@@ -197,6 +206,8 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         crate::VERSION,
         listener.describe()
     );
+    // The previous server has stopped: the payloads only it ran can go.
+    let _ = remove_old_payloads();
     let server = Arc::new(Server {
         paths: paths.clone(),
         state: Mutex::default(),
@@ -2117,6 +2128,16 @@ fn is_question(record: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// S11: the old payloads' cleanup runs beside startup, on its own
+    /// thread, and ends without failing where there is nothing to remove
+    /// (a test binary has no payload beside it).
+    #[test]
+    fn the_old_payloads_are_removed_off_the_startup_path() {
+        let cleanup = remove_old_payloads().expect("a thread");
+        assert_eq!(cleanup.thread().name(), Some("payload-cleanup"));
+        cleanup.join().expect("no panic");
+    }
 
     #[test]
     fn a_session_works_while_a_subagent_or_job_it_started_runs() {

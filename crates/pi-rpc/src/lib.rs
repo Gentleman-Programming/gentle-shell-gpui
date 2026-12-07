@@ -15,6 +15,7 @@ mod login;
 mod record;
 pub mod remote;
 
+pub use embedded::remove_stale_payloads;
 pub use home::{
     Homes, adopt_standalone_config, backend_homes, gentle_pi_root, launcher_config_path,
     pi_package, resolve_homes, use_backend_homes,
