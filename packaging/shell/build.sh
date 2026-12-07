@@ -11,6 +11,9 @@
 #   shell/engram/engram          Engram's official release, SHA-256 checked (on
 #                                Windows engram\engram.exe), for gentle-ai and
 #                                gentle-engram, so setup installs none
+#   shell/payload.json           the versions inside ({"node","gentle-pi","pi",
+#                                "engram"}), written last, once every check
+#                                passed: the app ignores a shell/ without it
 #
 #   packaging/shell/build.sh <target-triple> <out-dir>
 #   packaging/shell/build.sh --update-lock      # rewrite package-lock.json
@@ -135,6 +138,87 @@ fetch_engram() {
   chmod 755 "$dest"
 }
 
+# Starts the embedded Gentle Shell as the app does: `--mode rpc`, with the
+# variables crates/pi-rpc/src/embedded.rs (`EmbeddedInstall::env`) sets, its
+# home in the scratch folder, and stdin closed, so it exits once its first
+# start (setup included, which installs packages from npm) is done. Memory is
+# off (`ENGRAM_STARTUP_POLICY=disabled`): it never reaches an Engram server
+# running on this machine. One still running after <seconds> is stopped with
+# everything it started; so is whatever it left running when it exited.
+# Fails when it exits on its own with a non-zero status. Its output goes to
+# <log>.
+rpc_start() {
+  local seconds="$1" log="$2" home="$work/embedded-home" pid waited=0 global status=0 stopped=0
+  global="$home/npm-global"
+  [[ "$windows" == 1 ]] || global="$home/npm-global/bin"
+  # Its own process group (job control), so the whole tree can be stopped.
+  set -m
+  (
+    export GENTLE_SHELL_HOME="$(native "$home/agent")" PI_CODING_AGENT_DIR="$(native "$home/agent")" \
+      GENTLE_PI_AGENT_HOME="$(native "$home/agent")" GENTLE_PI_CONFIG_HOME="$(native "$home/gentle-ai")" \
+      GENTLE_SHELL_CONFIG="$(native "$home/config.json")" GENTLE_AI_HOME="$(native "$home/gentle-ai-state")" \
+      GENTLE_AI_PI_CONFIG_DIR="$(native "$home/gentle-ai")" GENTLE_AI_NO_SELF_UPDATE=1 \
+      npm_config_prefix="$(native "$home/npm-global")" npm_config_cache="$(native "$home/npm-cache")" \
+      GENTLE_TOWER_HOME="$(native "$home/tower/sessions")" \
+      GENTLE_AI_ENGRAM_BIN="$(native "$engram")" ENGRAM_BIN="$(native "$engram")" \
+      ENGRAM_STARTUP_POLICY=disabled PATH="$PATH:$global"
+    exec "$node" "$(native "$shell/$pkg/bin/gentle-shell.mjs")" --mode rpc
+  ) </dev/null >"$log" 2>&1 &
+  pid=$!
+  set +m
+  while kill -0 "$pid" 2>/dev/null; do
+    if (( waited >= seconds )); then
+      echo "note: --mode rpc still ran after ${seconds}s; stopping it and what it started" >&2
+      stop_tree "$pid"
+      stopped=1
+      break
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  wait "$pid" 2>/dev/null || status=$?
+  # What it started and left running (its group outlives it).
+  stop_tree "$pid"
+  if [[ "$stopped" == 0 && "$status" != 0 ]]; then
+    echo "the embedded Gentle Shell exited $status in --mode rpc; its output ended with:" >&2
+    tail -n 20 "$log" >&2
+    exit 1
+  fi
+}
+
+# Stops <pid> and every process it started, and returns once they are gone:
+# under Git Bash with taskkill on its Windows process tree; elsewhere through
+# its process group (rpc_start makes one), or, when it has none of its own,
+# its descendants one by one.
+stop_tree() {
+  local pid="$1" tries
+  if [[ -r "/proc/$pid/winpid" ]] && command -v taskkill >/dev/null 2>&1; then
+    taskkill //T //F //PID "$(cat "/proc/$pid/winpid")" >/dev/null 2>&1 || true
+    return 0
+  fi
+  if [[ "$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')" == "$pid" ]] || kill -0 -- "-$pid" 2>/dev/null; then
+    kill -TERM -- "-$pid" 2>/dev/null || true
+    for tries in 1 2 3 4 5 6 7 8 9 10; do
+      kill -0 -- "-$pid" 2>/dev/null || return 0
+      sleep 1
+    done
+    kill -KILL -- "-$pid" 2>/dev/null || true
+    sleep 1
+  else
+    kill_descendants "$pid"
+    kill -KILL "$pid" 2>/dev/null || true
+  fi
+}
+
+# Kills every descendant of <pid>, deepest first.
+kill_descendants() {
+  local child
+  for child in $(pgrep -P "$1" 2>/dev/null); do
+    kill_descendants "$child"
+    kill -KILL "$child" 2>/dev/null || true
+  done
+}
+
 # Every path under <dir> with its size and modification time, one per line.
 listing() {
   "$node" -e 'const fs = require("fs"), path = require("path"), root = process.argv[1];
@@ -251,14 +335,17 @@ for required in "$pkg/bin/gentle-shell.mjs" "$pkg/web/tower/dist/index.html" \
 done
 ls "$pkg"/.gentle-ai/v*/integrity.json >/dev/null 2>&1 || { echo "gentle-pi's postinstall published no gentle-ai" >&2; exit 1; }
 # It starts: the launcher answers with the pinned version, from a scratch HOME,
-# and writes nothing inside the payload while doing so.
+# then runs once in `--mode rpc` as the app starts it, and writes nothing
+# inside the payload while doing so.
 listing "$shell" >"$work/before.txt"
 version="$("$node" "$(native "$shell/$pkg/bin/gentle-shell.mjs")" --version)" || version=""
 grep -qx "gentle-shell $(pinned gentle-pi)" <<<"$version" \
   || { echo "the embedded Gentle Shell does not start: $version" >&2; exit 1; }
+rpc_start 120 "$work/rpc.log"
 listing "$shell" >"$work/after.txt"
 if ! diff "$work/before.txt" "$work/after.txt" >&2; then
-  echo "starting the embedded Gentle Shell changed files inside $shell" >&2
+  echo "starting the embedded Gentle Shell changed files inside $shell; its --mode rpc output ended with:" >&2
+  tail -n 20 "$work/rpc.log" >&2
   exit 1
 fi
 # Readable by every account (the postinstall makes its folders 0700), e.g. a
@@ -268,4 +355,10 @@ if [[ -n "$(ls -A "$work/home")" ]]; then
   echo "note: the install wrote into its scratch HOME (discarded):" >&2
   (cd "$work/home" && find . -mindepth 1 -maxdepth 3 >&2)
 fi
+# Last, once everything above passed: the marker that makes it a payload.
+"$node" -e 'const [node, gentlePi, pi, engram] = process.argv.slice(1);
+process.stdout.write(JSON.stringify({ node, "gentle-pi": gentlePi, pi, engram }, null, 2) + "\n");' \
+  "$node_version" "$(installed gentle-pi)" "$(installed @earendil-works/pi-coding-agent)" "$engram_version" \
+  >"$work/payload.json"
+mv "$work/payload.json" "$shell/payload.json"
 echo "$shell"

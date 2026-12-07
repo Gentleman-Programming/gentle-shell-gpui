@@ -53,7 +53,7 @@ else
   rm -rf "dist/shell-$target"
   shell="$(packaging/shell/build.sh "$target" "dist/shell-$target")"
 fi
-[[ -x "$shell/node/bin/node" && -f "$shell/node_modules/gentle-pi/bin/gentle-shell.mjs" ]] \
+[[ -x "$shell/node/bin/node" && -f "$shell/node_modules/gentle-pi/bin/gentle-shell.mjs" && -f "$shell/payload.json" ]] \
   || { echo "incomplete shell payload: $shell${GENTLE_SHELL_DIR:+ (from GENTLE_SHELL_DIR)}" >&2; exit 1; }
 
 app="dist/Gentle Shell.app"

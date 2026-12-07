@@ -4,10 +4,11 @@
 #
 #   packaging/shell/smoke.sh <shell-dir>
 #
-# Its Node, launcher and Engram are where crates/pi-rpc/src/embedded.rs looks
-# for them, they run at the versions packaging/shell pins (build.sh,
-# package.json), and the launcher starts from a scratch HOME without writing
-# into <shell-dir>. Offline.
+# Its Node, launcher, Engram and payload.json (the marker build.sh writes last)
+# are where crates/pi-rpc/src/embedded.rs looks for them, they run at the
+# versions packaging/shell pins (build.sh, package.json), payload.json names
+# those same versions, and the launcher starts from a scratch HOME without
+# writing into <shell-dir>. Offline.
 set -euo pipefail
 
 [[ $# -eq 1 ]] || { echo "usage: $0 <shell-dir>" >&2; exit 2; }
@@ -30,7 +31,7 @@ else
   node="$shell/node/bin/node" engram="$shell/engram/engram" windows=0
 fi
 launcher="$shell/node_modules/gentle-pi/bin/gentle-shell.mjs"
-for file in "$node" "$launcher" "$engram"; do
+for file in "$node" "$launcher" "$engram" "$shell/payload.json"; do
   [[ -f "$file" ]] || { echo "incomplete shell payload: no $file" >&2; exit 1; }
 done
 if [[ "$windows" == 0 ]]; then
@@ -67,6 +68,12 @@ for (const file of fs.readdirSync(root, { recursive: true }).sort()) {
 
 carried="$("$node" -p "require(process.argv[1]).dependencies['gentle-pi']" "$(native "$here/package.json")")"
 [[ "$carried" =~ $semver ]] || { echo "gentle-pi is not pinned to an exact version: $carried" >&2; exit 1; }
+pi="$("$node" -p "require(process.argv[1]).dependencies['@earendil-works/pi-coding-agent']" "$(native "$here/package.json")")"
+marker="$("$node" -p 'const m = require(process.argv[1]); [m.node, m["gentle-pi"], m.pi, m.engram].join(" ")' \
+  "$(native "$shell/payload.json")")" || marker=""
+expected="$node_version $carried $pi $engram_version"
+[[ "$marker" == "$expected" ]] \
+  || { echo "payload.json names $marker, not the pinned $expected (node gentle-pi pi engram)" >&2; exit 1; }
 listing "$shell" >"$work/before.txt"
 status=0
 version="$("$node" "$(native "$launcher")" --version)" || status=$?

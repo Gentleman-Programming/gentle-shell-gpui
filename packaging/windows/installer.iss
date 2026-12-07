@@ -48,8 +48,11 @@ ChangesEnvironment=yes
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [InstallDelete]
-; The previous version's Gentle Shell: shell\ is replaced whole, never merged.
+; The previous version's Gentle Shell: shell\ is replaced whole, never merged,
+; and the shell-<version>\ folders in-app updates installed go with it
+; (PrepareToInstall stopped what ran from them).
 Type: filesandordirs; Name: "{app}\shell"
+Type: filesandordirs; Name: "{app}\shell-*"
 
 [Files]
 Source: "{#SourceExe}"; DestDir: "{app}"; Flags: ignoreversion
@@ -74,8 +77,12 @@ Filename: "{app}\gentle-shell-gpui.exe"; Description: "{cm:LaunchProgram,Gentle 
 ; The previous exe an in-app update leaves until the next start.
 Type: files; Name: "{app}\gentle-shell-gpui.exe.old"
 Type: files; Name: "{app}\gentle-shell-server.exe.old"
-; The whole embedded Gentle Shell, whatever replaced or added files in it.
+; The whole embedded Gentle Shell, whatever replaced or added files in it,
+; and the shell-<version>\ folders in-app updates installed.
 Type: filesandordirs; Name: "{app}\shell"
+Type: filesandordirs; Name: "{app}\shell-*"
+; A staging folder an interrupted in-app update left.
+Type: filesandordirs; Name: "{app}\.shell-staging-*"
 
 [UninstallRun]
 Filename: "{app}\gentle-shell-server.exe"; Parameters: "stop"; Flags: runhidden; RunOnceId: "StopServer"
@@ -95,11 +102,30 @@ begin
     Exec(Server, 'stop', '', SW_HIDE, ewWaitUntilTerminated, Code);
 end;
 
-// Before [InstallDelete]: the server's agents run the Node in shell\, whose
-// files can't be replaced while it runs.
+// Whatever still runs from {app}\shell\ or {app}\shell-<version>\ (a Node the
+// server didn't stop, a detached Engram): its files can't be deleted while it
+// runs. Hidden, best-effort; then a moment for Windows to release the files.
+procedure StopShellProcesses;
+var
+  Pattern, Command: string;
+  Code: Integer;
+begin
+  // A plain prefix comparison: {app} may hold [ ], which -like reads as wildcards.
+  Pattern := ExpandConstant('{app}') + '\shell';
+  StringChangeEx(Pattern, '''', '''''', True);
+  Command := 'Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith(''' +
+    Pattern + ''', [StringComparison]::OrdinalIgnoreCase) } | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1';
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -Command "' + Command + '"',
+    '', SW_HIDE, ewWaitUntilTerminated, Code);
+end;
+
+// Before [InstallDelete]: the server's agents run the Node in shell\ (or
+// shell-<version>\), whose files can't be replaced while it runs.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   StopServer;
+  StopShellProcesses;
   Result := '';
 end;
 
@@ -124,6 +150,8 @@ var
 begin
   if CurUninstallStep <> usUninstall then
     exit;
+  // Before [UninstallDelete] removes shell\ and shell-*\.
+  StopShellProcesses;
   if not RegQueryStringValue(HKCU, 'Environment', 'Path', Path) then
     exit;
   Entry := ExpandConstant('{app}\bin');
