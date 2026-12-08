@@ -14,6 +14,9 @@ pub(super) const KEEP: usize = 20;
 pub(super) enum Slot {
     Open(PaneId),
     Closed(SavedPane),
+    /// One that followed another machine's session: never saved, it comes
+    /// back following that session again.
+    Remote(crate::features::remote::SessionRef),
 }
 
 /// One close, to undo.
@@ -77,7 +80,7 @@ fn closed_placement(layout: &PaneTree<Slot>) -> Option<Placement> {
         }?;
         match leaf {
             Slot::Open(id) => Some(*id),
-            Slot::Closed(_) => None,
+            Slot::Closed(_) | Slot::Remote(_) => None,
         }
     }
     fn walk(
@@ -85,7 +88,7 @@ fn closed_placement(layout: &PaneTree<Slot>) -> Option<Placement> {
         parent: Option<(&PaneTree<Slot>, SplitAxis, bool)>,
     ) -> Option<Placement> {
         match node {
-            PaneTree::Leaf(Slot::Closed(_)) => {
+            PaneTree::Leaf(Slot::Closed(_) | Slot::Remote(_)) => {
                 let (sibling, axis, before) = parent?;
                 Some(Placement {
                     neighbour: nearest(sibling, before)?,
@@ -124,13 +127,19 @@ impl Workspace {
         };
         let layout = tree.filter_map(&mut |id: &PaneId| {
             if closing.contains(id) {
-                self.saved_pane(*id, cx).map(Slot::Closed)
+                self.saved_pane(*id, cx)
+                    .map(Slot::Closed)
+                    .or_else(|| self.closed_remote(*id, cx))
             } else {
                 Some(Slot::Open(*id))
             }
         });
         let Some(layout) = layout else { return };
-        if !layout.leaves().iter().any(|s| matches!(s, Slot::Closed(_))) {
+        if !layout
+            .leaves()
+            .iter()
+            .any(|s| matches!(s, Slot::Closed(_) | Slot::Remote(_)))
+        {
             return;
         }
         let title = match closing {
@@ -153,6 +162,13 @@ impl Workspace {
             self.closed.remove(0);
         }
         self.closed.push(closed);
+    }
+
+    /// The slot of closing pane `id` when it follows another machine's
+    /// session, which [`Self::saved_pane`] leaves out.
+    fn closed_remote(&self, id: PaneId, cx: &App) -> Option<Slot> {
+        let session = self.panes.get(&id)?.session.as_ref()?.read(cx);
+        session.remote_session().cloned().map(Slot::Remote)
     }
 
     /// The window just closed something: say so, with a way back.
@@ -216,6 +232,14 @@ impl Workspace {
                 reopened.push(id);
                 Some(id)
             }
+            Slot::Remote(at) => {
+                let root = self.spaces[space].root.clone();
+                let at = at.clone();
+                let session = cx.new(|cx| SessionView::new_remote(root.clone(), at, window, cx));
+                let id = self.agent_pane(session, root, None, window, cx);
+                reopened.push(id);
+                Some(id)
+            }
         });
         let (Some(tree), Some(&focused)) = (tree, reopened.first()) else {
             return;
@@ -225,7 +249,7 @@ impl Workspace {
             Some(index) => {
                 let still_open = closed.layout.filter_map(&mut |slot| match slot {
                     Slot::Open(id) => Some(*id),
-                    Slot::Closed(_) => None,
+                    Slot::Closed(_) | Slot::Remote(_) => None,
                 });
                 let focused_id = self.spaces[space].tabs[index].focused();
                 // Measure the closed pane's own tab, which may not be the one
@@ -415,6 +439,7 @@ mod tests {
                 path,
                 session: None,
                 title: None,
+                served: None,
             }),
             pinned: false,
             focused: 0,
@@ -526,6 +551,7 @@ mod tests {
                     pane_mode: false,
                     pane_mode_focus: cx.focus_handle(),
                     leader: None,
+                    selected_machine: None,
                     which_key: None,
                     tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                     closed: vec![closed],
@@ -644,6 +670,7 @@ mod tests {
                 cwd: root.clone(),
                 path: None,
                 session: None,
+                served: None,
                 title: None,
             };
             ws.closed.push(Closed {
@@ -767,6 +794,7 @@ mod tests {
             kind,
             cwd: cwd.to_path_buf(),
             path: None,
+            served: None,
             session: None,
             title: None,
         }

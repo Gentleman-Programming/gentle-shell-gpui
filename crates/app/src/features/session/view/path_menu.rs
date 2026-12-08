@@ -227,7 +227,7 @@ impl SessionView {
     /// the tab has left while the walk ran is dropped, and the menu asks for
     /// the new folder on its next frame.
     pub(in crate::features::session) fn ensure_path_files(&mut self, cx: &mut Context<Self>) {
-        if !self.composer.read(cx).value().contains('@') {
+        if self.is_remote() || !self.composer.read(cx).value().contains('@') {
             return;
         }
         let cwd = self.cwd.clone();
@@ -451,7 +451,7 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) -> bool {
         let m = &keystroke.modifiers;
-        if m.platform || m.control || m.alt || m.shift {
+        if self.is_remote() || m.platform || m.control || m.alt || m.shift {
             return false;
         }
         if !self.composer.focus_handle(cx).is_focused(window) {

@@ -29,10 +29,20 @@ use gentle_core::activity::{
     helper_progress, is_active_status,
 };
 use gentle_core::gentle_state::{Job, JobOutcome, JobTally};
+use gentle_core::header_layout::label_width;
 use gentle_core::transcript::format_tokens;
 
 /// How often the job output on screen is read again while the job runs.
 const JOB_OUTPUT_POLL: Duration = Duration::from_secs(1);
+
+/// The agents table's fixed columns after the name: header key and width (px
+/// at 100 %), sized for their values; rows and header share them.
+const AGENT_COLUMNS: [(&str, f32); 4] = [
+    ("session.agents.column.status", 72.),
+    ("session.agents.column.time", 56.),
+    ("session.agents.column.turns", 40.),
+    ("session.agents.column.tools", 40.),
+];
 
 /// The block index the Activity thread's answers take in the session's
 /// Markdown caches (segment plans, open code cards), whose keys are the
@@ -1510,8 +1520,26 @@ impl SessionView {
             div()
                 .w(rems(w / 16.))
                 .flex_shrink_0()
+                .whitespace_nowrap()
                 .text_right()
                 .child(text)
+        };
+        // Headers keep the columns' widths (the rows' numbers fit them in any
+        // language) and never wrap: a longer translation ends in "…" and the
+        // whole label is a hover away.
+        let header = |(key, w): (&'static str, f32)| {
+            let label: SharedString = language::text(cx, key).into();
+            div()
+                .id(key)
+                .w(rems(w / 16.))
+                .flex_shrink_0()
+                .text_right()
+                .truncate()
+                .tooltip({
+                    let label = label.clone();
+                    move |window, cx| ui::tooltip(label.clone()).build(window, cx)
+                })
+                .child(label)
         };
         let agent_head = language::text(cx, "session.agents.column.agent");
         let head = h_flex()
@@ -1522,22 +1550,8 @@ impl SessionView {
             .text_color(ui::faint())
             .child(div().w(rems(10. / 16.)).flex_shrink_0())
             .child(div().flex_1().min_w_0().truncate().child(agent_head))
-            .child(column(
-                72.,
-                language::text(cx, "session.agents.column.status"),
-            ))
-            .child(column(
-                56.,
-                language::text(cx, "session.agents.column.time"),
-            ))
-            .child(column(
-                40.,
-                language::text(cx, "session.agents.column.turns"),
-            ))
-            .child(column(
-                40.,
-                language::text(cx, "session.agents.column.tools"),
-            ));
+            .children(AGENT_COLUMNS.map(header));
+        let widths = AGENT_COLUMNS.map(|(_, w)| w);
         let rows = helpers.iter().enumerate().map(|(ix, helper)| {
             let id = helper.id().to_string();
             let is_selected = selected == Some(helper.id());
@@ -1627,25 +1641,25 @@ impl SessionView {
                         ),
                 )
                 .child(
-                    column(72., helper.status().to_string())
+                    column(widths[0], helper.status().to_string())
                         .truncate()
                         .text_xs()
                         .text_color(color),
                 )
                 .child(
-                    column(56., duration(helper.elapsed_ms(now)))
+                    column(widths[1], duration(helper.elapsed_ms(now)))
                         .text_size(ui::code_rems(12.))
                         .font_family(ui::mono())
                         .text_color(ui::muted()),
                 )
                 .child(
-                    column(40., count(helper.turns()))
+                    column(widths[2], count(helper.turns()))
                         .text_size(ui::code_rems(12.))
                         .font_family(ui::mono())
                         .text_color(ui::muted()),
                 )
                 .child(
-                    column(40., count(helper.tool_calls()))
+                    column(widths[3], count(helper.tool_calls()))
                         .text_size(ui::code_rems(12.))
                         .font_family(ui::mono())
                         .text_color(ui::muted()),
@@ -1671,14 +1685,18 @@ impl SessionView {
                     .child(value),
             )
         };
+        // A card never squeezes its label: it keeps the width its label needs
+        // on one line (English labels fit the narrowest pane, so it changes
+        // nothing there) and moves to the next line of its row instead.
         let stat = |label: String, value: String| {
+            let label = label.to_uppercase();
             ui::card()
                 .flex_1()
-                .min_w_0()
+                .min_w(rems(label_width(&label, 24.) / 16.))
                 .px_3()
                 .py_2()
                 .gap_0p5()
-                .child(ui::section_label(label))
+                .child(ui::section_label(label).truncate())
                 .child(
                     div()
                         .truncate()
@@ -1688,6 +1706,7 @@ impl SessionView {
                         .child(value),
                 )
         };
+        let stats = || h_flex().w_full().flex_wrap().gap_2();
         match helper {
             Helper::Structured(agent, _) => {
                 let color = status_color(&agent.status);
@@ -1711,8 +1730,7 @@ impl SessionView {
                         ),
                     )
                     .child(
-                        h_flex()
-                            .gap_2()
+                        stats()
                             .child(stat(
                                 language::text(cx, "session.agents.detail.model"),
                                 agent.model.clone().unwrap_or_else(|| {
@@ -1726,8 +1744,7 @@ impl SessionView {
                     )
                     .when(helper.live().is_some() || agent.turns.is_some(), |d| {
                         d.child(
-                            h_flex()
-                                .gap_2()
+                            stats()
                                 .child(stat(
                                     language::text(cx, "session.agents.column.time"),
                                     duration(helper.elapsed_ms(now)),
@@ -1801,8 +1818,7 @@ impl SessionView {
                             }),
                     )
                     .child(
-                        h_flex()
-                            .gap_2()
+                        stats()
                             .child(stat(
                                 language::text(cx, "session.agents.column.time"),
                                 duration(s.elapsed_ms(now)),

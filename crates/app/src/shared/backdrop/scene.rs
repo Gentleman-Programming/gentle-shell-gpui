@@ -42,6 +42,19 @@ pub struct Frame {
     pub size: (f32, f32),
 }
 
+/// What a scene reads of the shown conversation as `g.app` (`kit.js`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AppState {
+    /// The share of the context window in use, 0–1.
+    pub context: Option<f64>,
+    pub tokens: Option<u64>,
+    pub window: Option<u64>,
+    /// A compaction is running.
+    pub compacting: bool,
+    /// One more each time a compaction finishes.
+    pub compactions: u64,
+}
+
 /// The latest frame, and whether the window has yet to show it.
 #[derive(Default)]
 struct Latest {
@@ -59,6 +72,9 @@ struct Shared {
     height: AtomicU64,
     /// Time moves (window focused, motion allowed, speed above 0).
     moving: AtomicBool,
+    /// The shown conversation, and whether the scene has yet to see it.
+    app: Mutex<AppState>,
+    app_changed: AtomicBool,
     /// The scene's thread should end.
     stop: AtomicBool,
     /// Microseconds between frames, as the scene's cost and pace allow.
@@ -140,6 +156,8 @@ impl Scene {
             width: AtomicU64::default(),
             height: AtomicU64::default(),
             moving: AtomicBool::default(),
+            app: Mutex::default(),
+            app_changed: AtomicBool::default(),
             stop: AtomicBool::default(),
             interval: AtomicU64::default(),
             pace: Mutex::new(limit),
@@ -212,6 +230,17 @@ impl Scene {
 
     pub fn set_moving(&self, moving: bool) {
         if self.shared.moving.swap(moving, Ordering::Relaxed) != moving {
+            self.wake();
+        }
+    }
+
+    /// What the scene reads of the shown conversation; a change draws a
+    /// still scene again.
+    pub fn set_app(&self, app: AppState) {
+        let mut seen = self.shared.app.lock().unwrap();
+        if *seen != app {
+            *seen = app;
+            self.shared.app_changed.store(true, Ordering::Relaxed);
             self.wake();
         }
     }
@@ -327,6 +356,24 @@ impl Engine {
         );
     }
 
+    /// Hands the scene what it reads of the conversation (`g.app`).
+    pub fn set_app(&self, app: AppState) -> Result<(), String> {
+        self.arm(FRAME_BUDGET);
+        self.context.with(|ctx| {
+            let api: Object = ctx.globals().get("__api").map_err(|e| e.to_string())?;
+            let set_app: Function = api.get("setApp").map_err(|e| e.to_string())?;
+            set_app
+                .call::<_, ()>((
+                    app.context,
+                    app.tokens.map(|t| t as f64),
+                    app.window.map(|w| w as f64),
+                    app.compacting,
+                    app.compactions as f64,
+                ))
+                .map_err(|e| js_error(&ctx, e))
+        })
+    }
+
     /// The commands and path points for a `size` window at scene time `time`,
     /// with the theme's image at `image` (`[x, y, w, h]`), if it has one.
     pub fn frame(
@@ -385,10 +432,14 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
         let moving = shared.moving.load(Ordering::Relaxed);
         let elapsed = last.elapsed().min(Duration::from_millis(250));
         last = Instant::now();
+        let app_changed = shared.app_changed.swap(false, Ordering::Relaxed);
+        if app_changed {
+            engine.set_app(*shared.app.lock().unwrap())?;
+        }
         // Held still: draw once per size, then rest until the window changes
-        // the size, the motion or stops the scene (each wakes this thread;
-        // the check runs again after any wake).
-        if size.0 < 1. || size.1 < 1. || (!moving && drawn == Some(size)) {
+        // the size, the motion or the conversation, or stops the scene (each
+        // wakes this thread; the check runs again after any wake).
+        if size.0 < 1. || size.1 < 1. || (!moving && !app_changed && drawn == Some(size)) {
             std::thread::park();
             // Scene time doesn't run while it rests.
             last = Instant::now();
@@ -534,6 +585,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_scene_reads_the_conversation_as_g_app() {
+        let probe = "SCENES.x = { draw(g) { g.text(0, 0, JSON.stringify(g.app), '#fff') } }";
+        let engine = Engine::new(probe, COLORS, 22.).unwrap();
+        let text = |engine: &Engine| -> String {
+            let (commands, _) = engine.frame((100., 100.), 0., None).unwrap();
+            commands
+                .as_chunks::<STRIDE>()
+                .0
+                .iter()
+                .filter_map(|c| char::from_u32(c[4] as u32))
+                .collect()
+        };
+        // Until the window says otherwise (and always in previews).
+        assert_eq!(
+            text(&engine),
+            r#"{"context":null,"tokens":null,"window":null,"compacting":false,"compactions":0}"#
+        );
+        engine
+            .set_app(AppState {
+                context: Some(0.25),
+                tokens: Some(50_000),
+                window: Some(200_000),
+                compacting: true,
+                compactions: 2,
+            })
+            .unwrap();
+        assert_eq!(
+            text(&engine),
+            r#"{"context":0.25,"tokens":50000,"window":200000,"compacting":true,"compactions":2}"#
+        );
+    }
+
     /// The commands of one frame of `scene`, as (op, args) rows, and its points.
     fn draw(scene: &str) -> (Vec<[f64; STRIDE]>, Vec<f64>) {
         let engine = Engine::new(scene, COLORS, 22.).unwrap();
@@ -620,12 +704,14 @@ mod tests {
         }
     }
 
-    /// A scene drawing one small rect, as fast as `limit` lets it.
+    /// A scene drawing one small rect, as fast as `limit` lets it; one
+    /// pixel wider per finished compaction.
     fn small_scene(limit: Pace) -> Scene {
         Scene::start(
             Setup {
                 theme: "scene-rest-test".into(),
-                code: "SCENES.x = { draw(g) { g.rect(0, 0, 1, 1, '#fff') } }".into(),
+                code: "SCENES.x = { draw(g) { g.rect(0, 0, 1 + g.app.compactions, 1, '#fff') } }"
+                    .into(),
                 cell: 22.,
                 speed: 1.,
                 colors: COLORS.into(),
@@ -698,6 +784,7 @@ mod tests {
         for _ in 0..20 {
             scene.set_size(300., 200.);
             scene.set_moving(false);
+            scene.set_app(AppState::default());
             std::thread::sleep(Duration::from_millis(100));
         }
         let turns = scene.shared.turns.load(Ordering::Relaxed) - before;
@@ -712,6 +799,18 @@ mod tests {
         scene.set_size(640., 480.);
         wait_until("a frame for the new size", || {
             scene.frame().is_some_and(|f| f.size == (640., 480.))
+        });
+    }
+
+    #[test]
+    fn a_still_scene_draws_again_when_the_conversation_changes() {
+        let scene = rested_scene((300., 200.));
+        scene.set_app(AppState {
+            compactions: 3,
+            ..AppState::default()
+        });
+        wait_until("a frame that sees the change", || {
+            scene.frame().is_some_and(|f| f.commands[3] == 4.)
         });
     }
 

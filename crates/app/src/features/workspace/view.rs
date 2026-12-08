@@ -214,6 +214,7 @@ impl Workspace {
                             can_up: false,
                             can_down: false,
                             compact: true,
+                            on_server: self.tab_runs_on_server(tab, cx),
                         };
                         let item = h_flex()
                             .min_w_0()
@@ -406,11 +407,13 @@ impl Workspace {
                         // stays reachable and the title bar's buttons keep their place.
                         ui::appear(
                             ("tab-in", tab.id),
-                            div()
-                                .flex()
-                                .flex_none()
-                                .max_w(rems(TAB_MAX_WIDTH / 16.))
-                                .child(item),
+                            div().flex().flex_none().max_w_full().child(
+                                div()
+                                    .flex()
+                                    .min_w_0()
+                                    .max_w(rems(TAB_MAX_WIDTH / 16.))
+                                    .child(item),
+                            ),
                         )
                     }),
             );
@@ -706,8 +709,7 @@ impl Workspace {
                                 language::text(cx, "workspace.screens.memory_why"),
                                 None,
                                 |this, window, cx| {
-                                    let cwd = this.active_cwd(cx);
-                                    this.open_memory(cwd, Default::default(), window, cx)
+                                    this.open_memory(None, Default::default(), window, cx)
                                 },
                             ))
                             .item(entry(
@@ -1331,6 +1333,7 @@ pub(super) mod tests {
                         pane_mode: false,
                         pane_mode_focus: cx.focus_handle(),
                         leader: None,
+                        selected_machine: None,
                         which_key: None,
                         tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                         closed: Vec::new(),
@@ -1407,6 +1410,7 @@ pub(super) mod tests {
                             path: None,
                             session: None,
                             title: None,
+                            served: None,
                         }),
                         pinned: false,
                         focused: 0,
@@ -1448,7 +1452,7 @@ pub(super) mod tests {
 
     // Each interaction runs in its own process: SessionView reads its homes and
     // starts a launcher, neither of which may point at the user's installation.
-    pub(in crate::features::workspace) fn isolated(name: &str) -> bool {
+    pub(crate) fn isolated(name: &str) -> bool {
         isolated_with_shell(name, false)
     }
 
@@ -2142,6 +2146,7 @@ pub(super) mod tests {
                             pane_mode: false,
                             pane_mode_focus: cx.focus_handle(),
                             leader: None,
+                            selected_machine: None,
                             which_key: None,
                             tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                             recent_folders: Vec::new(),
@@ -2414,6 +2419,229 @@ pub(super) mod tests {
             assert_eq!(ws.focused_pane(), shown);
             assert!(!ws.panes.contains_key(&agent));
             assert_eq!(ws.spaces[0].tabs.len(), 1);
+        });
+    }
+
+    /// A workspace showing a tab that follows another machine's session
+    /// (its machine isn't known here, so it never connects), with a
+    /// terminal factory that would open one.
+    fn with_remote_tab(
+        cx: &mut TestAppContext,
+    ) -> (gpui_kit::Entity<Workspace>, gpui_kit::VisualTestContext) {
+        let (workspace, mut cx) = workspace_window(cx);
+        cx.update(|window, cx| {
+            crate::features::files::init(cx);
+            cx.set_global(PaneFactories {
+                terminal: Some(Rc::new(|_, _, cx| PaneItem {
+                    kind: PaneKind::Terminal,
+                    view: cx.new(|_| Invisible).into(),
+                    focus: cx.focus_handle(),
+                    title: Rc::new(|_| "Terminal".into()),
+                    unsaved: None,
+                })),
+                ..Default::default()
+            });
+            let at = crate::features::remote::SessionRef {
+                machine: "SHA256:unknown".into(),
+                machine_name: "studio".into(),
+                session: "7".into(),
+                title: "agent".into(),
+            };
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&crate::features::remote::OpenSession(at), window, cx)
+            });
+        });
+        cx.run_until_parked();
+        (workspace, cx)
+    }
+
+    #[gpui::test]
+    fn a_remote_tab_is_shown_but_never_saved(cx: &mut TestAppContext) {
+        let (workspace, cx) = with_remote_tab(cx);
+        workspace.read_with(&cx, |ws, cx| {
+            assert_eq!(ws.spaces[0].tabs.len(), 1);
+            let pane = &ws.panes[&ws.focused_pane().unwrap()];
+            assert_eq!(pane.title.as_ref(), "agent · studio");
+            assert!(ws.snapshot(cx).workspaces[0].tabs.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn conversation_only_refuses_local_screens(cx: &mut TestAppContext) {
+        use super::super::PaletteAction;
+        use gentle_core::commands::Screen;
+        use gpui_kit::component::WindowExt as _;
+
+        let (workspace, mut cx) = with_remote_tab(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let pane = ws.focused_pane();
+                // A missing Tower factory would also produce a notification. Install an
+                // inert one so reaching it would open a pane, never a service.
+                let mut factories = PaneFactories::get(cx);
+                factories.tower = factories.terminal.clone();
+                cx.set_global(factories);
+                for action in [
+                    PaletteAction::Screen(Screen::Changes),
+                    PaletteAction::Screen(Screen::Tower),
+                    PaletteAction::Screen(Screen::Resume),
+                    PaletteAction::Sessions,
+                    PaletteAction::Memory,
+                ] {
+                    let before = window.notifications(cx).len();
+                    ws.run_palette_action(action, window, cx);
+                    assert!(ws.overlay.is_none());
+                    assert_eq!(ws.focused_pane(), pane);
+                    assert_eq!(window.notifications(cx).len(), before + 1);
+                }
+                // A window command in a terminal uses its cwd, not the fallback agent.
+                let cwd = ws.root().join("terminal-folder");
+                ws.open_tab(PaneKind::Terminal, cwd.clone(), None, None, window, cx);
+                let count = ws.panes.len();
+                ws.run_palette_action(PaletteAction::Screen(Screen::Tower), window, cx);
+                assert_eq!(ws.panes.len(), count + 1);
+                assert_eq!(ws.panes[&ws.focused_pane().unwrap()].cwd, cwd);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn conversation_only_refuses_events_from_the_issuing_tab(cx: &mut TestAppContext) {
+        use crate::features::session::SessionEvent;
+        use gentle_core::commands::Screen;
+        use gpui_kit::component::WindowExt as _;
+
+        let (workspace, mut cx) = with_remote_tab(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let issuer = ws.focused_pane().unwrap();
+                let remote = ws.active_session().unwrap();
+                ws.open_tab(PaneKind::Terminal, ws.root(), None, None, window, cx);
+                let focused = ws.focused_pane();
+                assert_ne!(focused, Some(issuer));
+                let count = ws.panes.len();
+                for event in [
+                    SessionEvent::OpenFile {
+                        path: ws.root().join("fixture.rs"),
+                        line: None,
+                    },
+                    SessionEvent::OpenWeb("https://example.invalid".into()),
+                    SessionEvent::OpenMemory(Default::default()),
+                    SessionEvent::OpenScreen(Screen::Changes),
+                    SessionEvent::OpenScreen(Screen::Tower),
+                    SessionEvent::OpenScreen(Screen::Resume),
+                ] {
+                    let before = window.notifications(cx).len();
+                    ws.on_session_event(issuer, &remote, &event, window, cx);
+                    assert_eq!(window.notifications(cx).len(), before + 1);
+                    assert!(ws.overlay.is_none());
+                    assert_eq!(ws.panes.len(), count);
+                    assert_eq!(ws.focused_pane(), focused);
+                }
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn conversation_only_tower_uses_the_issuing_machine(cx: &mut TestAppContext) {
+        use crate::features::session::{InertTestBackend, SessionEvent};
+        use gentle_core::commands::Screen;
+
+        if isolated(
+            "features::workspace::view::tests::conversation_only_tower_uses_the_issuing_machine",
+        ) {
+            return;
+        }
+        let (workspace, mut cx) = with_remote_tab(cx);
+        cx.update(|window, cx| {
+            cx.set_global(InertTestBackend(Default::default()));
+            let mut factories = PaneFactories::get(cx);
+            factories.tower = Some(Rc::new(|_, _, cx| PaneItem {
+                kind: PaneKind::Tower,
+                view: cx.new(|_| Invisible).into(),
+                focus: cx.focus_handle(),
+                title: Rc::new(|_| "Tower".into()),
+                unsaved: None,
+            }));
+            cx.set_global(factories);
+            workspace.update(cx, |ws, cx| {
+                let remote = ws.focused_pane().unwrap();
+                let cwd = ws
+                    .root()
+                    .join(format!("local-tower-{}", std::process::id()));
+                std::fs::create_dir(&cwd).unwrap();
+                ws.open_tab(PaneKind::Agent, cwd.clone(), None, None, window, cx);
+                let issuer = ws.focused_pane().unwrap();
+                let local = ws.active_session().unwrap();
+                ws.reveal_pane(remote, window, cx);
+                ws.on_session_event(
+                    issuer,
+                    &local,
+                    &SessionEvent::OpenScreen(Screen::Tower),
+                    window,
+                    cx,
+                );
+                let pane = &ws.panes[&ws.focused_pane().unwrap()];
+                assert_eq!(pane.item.kind, PaneKind::Tower);
+                assert_eq!(pane.cwd, cwd);
+                std::fs::remove_dir(cwd).unwrap();
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn files_git_terminal_and_browser_say_why_a_remote_tab_has_none(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+
+        let (workspace, mut cx) = with_remote_tab(cx);
+        let session = workspace.read_with(&cx, |ws, _| ws.active_session().unwrap());
+        cx.update(|window, cx| {
+            let tree = cx.new(|cx| {
+                crate::features::files::FileTreeView::new(std::env::temp_dir(), window, cx)
+            });
+            workspace.update(cx, |ws, cx| {
+                ws.sidebar = Some(tree.clone());
+                ws.sync_sidebar_cwd(cx);
+            });
+            let reason = tree.read(cx).unavailable().map(str::to_string);
+            assert!(
+                reason.is_some_and(|r| r.contains("studio")),
+                "Files and Git"
+            );
+        });
+        // Each says why instead of opening: a terminal, a page, a file.
+        let shown = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.notifications(cx).len())
+        };
+        let panes = workspace.read_with(&cx, |ws, _| ws.panes.len());
+        let before = shown(&mut cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.on_new_terminal_tab(&super::super::NewTerminalTab, window, cx)
+            })
+        });
+        assert_eq!(shown(&mut cx), before + 1, "Terminal");
+        cx.update(|_, cx| {
+            session.update(cx, |_, cx| {
+                cx.emit(crate::features::session::SessionEvent::OpenWeb(
+                    "http://localhost:3000".into(),
+                ))
+            })
+        });
+        assert_eq!(shown(&mut cx), before + 2, "Browser");
+        cx.update(|_, cx| {
+            session.update(cx, |_, cx| {
+                cx.emit(crate::features::session::SessionEvent::OpenFile {
+                    path: "/srv/app/main.rs".into(),
+                    line: None,
+                })
+            })
+        });
+        assert_eq!(shown(&mut cx), before + 3, "a file of the conversation");
+        workspace.read_with(&cx, |ws, _| {
+            assert_eq!(ws.panes.len(), panes, "nothing opened");
+            assert!(ws.stages.is_empty(), "no browser card");
         });
     }
 }

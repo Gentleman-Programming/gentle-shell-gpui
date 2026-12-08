@@ -220,6 +220,33 @@ Helpers for both kinds of scene:
 
 There are no blend modes (no additive light); use `glow` for light.
 
+### Reacting to the conversation
+
+`g.app` describes the shown tab's conversation, read fresh every frame:
+
+- `g.app.context`: the share of the context window in use, 0–1.
+- `g.app.tokens`, `g.app.window`: tokens in use and the window's size.
+- `g.app.compacting`: `true` while a compaction runs.
+- `g.app.compactions`: one more each time a compaction finishes; 0 at start.
+  Each tab counts its own, so it also changes when another tab is shown.
+
+`context`, `tokens` and `window` are `null` while unknown (no agent in the
+tab, or no data yet). Previews always get the defaults: `null`s, `false`
+and 0. A change redraws a still scene; time doesn't move for it.
+
+```js
+let level = 0, seen = 0, flash = 0;
+SCENES['tide'] = {
+  draw(g, t) {
+    level = lerp(level, g.app.context ?? 0, .05);       // ease toward the use
+    if (g.app.compactions !== seen) { seen = g.app.compactions; flash = 1; }
+    flash *= .9;
+    g.rect(0, g.height * (1 - level), g.width, g.height * level, g.theme.accent, .2 + .5 * flash);
+    if (g.app.compacting) g.glow(g.width / 2, g.height * (1 - level), 80, g.theme.info, .4);
+  },
+};
+```
+
 ### Pixel art (8-bit, 16-bit)
 
 `pixels(rows, palette)` (at the top of the file) turns rows of characters

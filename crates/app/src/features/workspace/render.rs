@@ -43,6 +43,31 @@ fn drag_saved_width(
 }
 
 impl Workspace {
+    /// While this machine listens for other machines: a chip saying so,
+    /// which opens Configuration on Remote access.
+    fn render_host_chip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let address = crate::features::remote::listening(cx)?;
+        let tip: SharedString = language::text(cx, "workspace.remote.host_tip")
+            .replace("{}", &address.to_string())
+            .into();
+        Some(
+            div()
+                .id("remote-host-chip")
+                .debug_selector(|| "remote-host-chip".into())
+                .flex_none()
+                .cursor_pointer()
+                .hover(|s| s.opacity(0.8))
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, window, cx| this.open_remote_access(window, cx)))
+                .child(ui::chip(
+                    language::text(cx, "workspace.remote.host_chip"),
+                    ui::info(),
+                ))
+                .into_any_element(),
+        )
+    }
+
     /// Something over the window holds the keyboard and the pointer: a
     /// screen, the agents panel, a dialog or sheet, a drag or a browser
     /// popover. `agents_session` is whether the agents panel is open.
@@ -389,6 +414,8 @@ impl Render for Workspace {
                 crate::features::browser::reclaim_keyboard(window)
             })
             .on_action(cx.listener(Self::on_new_tab))
+            .on_action(cx.listener(Self::on_open_remote_session))
+            .on_action(cx.listener(Self::on_browse_machine))
             .on_action(cx.listener(Self::on_show_in_pane))
             .on_action(cx.listener(Self::on_close_viewer))
             .on_action(cx.listener(Self::on_open_commit_diff))
@@ -589,6 +616,7 @@ impl Render for Workspace {
                             )
                             .child(
                                 h_flex()
+                                    .debug_selector(|| "title-bar-actions".into())
                                     .flex_none()
                                     .gap_1()
                                     // Without this, Windows answers clicks on these
@@ -597,6 +625,9 @@ impl Render for Workspace {
                                     .on_mouse_down(MouseButton::Right, |_, _, cx| {
                                         cx.stop_propagation()
                                     })
+                                    // First in this group, which never shrinks: the
+                                    // tabs to its left yield before it does.
+                                    .children(self.render_host_chip(cx))
                                     // Tern keeps pane layout in the title bar, so
                                     // panes carry no header: one menu acts on the
                                     // focused pane, each entry with its shortcut.
@@ -1101,14 +1132,18 @@ impl Workspace {
 pub(super) mod tests {
     use super::drag_saved_width;
     use gentle_core::workspaces::{SidebarGesture, shown_sidebar_width};
-    use std::{cell::RefCell, rc::Rc};
+    use std::{cell::RefCell, net::Ipv4Addr, path::PathBuf, rc::Rc};
 
+    use gentle_core::remote_host::RemoteHost;
     use gpui_kit::{
-        Bounds, Entity, TestAppContext, VisualTestContext, WindowBounds, WindowOptions, point, px,
-        size,
+        Bounds, Entity, Pixels, TestAppContext, VisualTestContext, WindowBounds, WindowOptions,
+        point, px, size,
     };
 
-    use super::super::{Space, Workspace, tab_panel::tests::with_workspace};
+    use super::super::{Space, Tab, TabState, Workspace, tab_panel::tests::with_workspace};
+    use crate::features::remote;
+    use crate::features::workspaces::{SavedPane, SavedTab};
+    use crate::shared::pane::{PaneKind, PaneTree};
 
     /// A workspace drawn as its window's root, `width` px wide at `scale`
     /// times the interface size.
@@ -1148,6 +1183,191 @@ pub(super) mod tests {
             let _ = window.draw(cx);
         });
         (workspace, cx)
+    }
+
+    /// A workspace drawn as its window's root, `width` px wide at `scale`
+    /// times the interface size, with more long-named tabs than the title
+    /// bar has room for.
+    fn title_bar(cx: &mut TestAppContext, width: f32, scale: f32) -> VisualTestContext {
+        let mut space = Space::new("A workspace with a long name".into(), std::env::temp_dir());
+        space.tabs = (1..=12)
+            .map(|id| Tab {
+                id,
+                pinned: false,
+                state: TabState::Unbuilt(SavedTab {
+                    layout: PaneTree::Leaf(SavedPane {
+                        kind: PaneKind::Terminal,
+                        cwd: std::env::temp_dir(),
+                        path: None,
+                        session: None,
+                        title: Some(format!("A terminal tab with a long title {id}")),
+                        served: None,
+                    }),
+                    pinned: false,
+                    focused: 0,
+                    stamps: Default::default(),
+                }),
+            })
+            .collect();
+        drawn_workspace(cx, space, width, scale).1
+    }
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    /// A folder for the host's settings and files, removed after.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "gentle-host-chip-{name}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        /// Remote access, off, with its files here.
+        fn load(&self, cx: &mut VisualTestContext) {
+            let (store, dir) = (self.0.join("settings.json"), self.0.join("remote"));
+            cx.update(|_, cx| remote::load(Some(store), Some(dir), false, cx));
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn host(enabled: bool) -> RemoteHost {
+        RemoteHost {
+            enabled,
+            listen: Ipv4Addr::LOCALHOST.into(),
+            port: 47470,
+            reach: "127.0.0.1".into(),
+        }
+    }
+
+    /// Choose `setting`, and hear this machine's server listen as it says.
+    fn set(setting: RemoteHost, cx: &mut VisualTestContext) {
+        cx.update(|_, cx| {
+            let hosting = pi_rpc::remote::relay::Hosting {
+                setting: pi_rpc::remote::relay::HostSetting {
+                    enabled: setting.enabled,
+                    address: setting.listen,
+                    port: setting.port,
+                },
+                listening: setting.enabled.then(|| setting.socket_addr()),
+                error: None,
+                request: None,
+                tailnet: None,
+            };
+            remote::set(setting, cx);
+            remote::heard_from_this_machine(&pi_rpc::remote::relay::hosting(&hosting), cx);
+        });
+        draw(cx);
+    }
+
+    /// `selector`'s bounds when it is drawn whole inside the window.
+    fn shown_whole(selector: &'static str, cx: &mut VisualTestContext) -> Option<Bounds<Pixels>> {
+        let bounds = cx.debug_bounds(selector)?;
+        let window = cx.update(|window, _| window.viewport_size());
+        assert!(bounds.size.width > px(0.), "{selector} has no width");
+        assert!(
+            bounds.left() >= px(0.) && bounds.right() <= window.width,
+            "{selector} at {bounds:?} is cut off in a {window:?} window"
+        );
+        Some(bounds)
+    }
+
+    #[gpui_kit::test]
+    fn the_host_chip_shows_only_while_listening(cx: &mut TestAppContext) {
+        let mut cx = title_bar(cx, 1280., 1.);
+        let scratch = Scratch::new("toggle");
+        // Without remote access, and with it off: no chip.
+        assert!(cx.debug_bounds("remote-host-chip").is_none());
+        scratch.load(&mut cx);
+        draw(&mut cx);
+        assert!(cx.debug_bounds("remote-host-chip").is_none());
+
+        let on = host(true);
+        set(on.clone(), &mut cx);
+        assert!(shown_whole("remote-host-chip", &mut cx).is_some());
+
+        set(
+            RemoteHost {
+                enabled: false,
+                ..on
+            },
+            &mut cx,
+        );
+        assert!(cx.debug_bounds("remote-host-chip").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn the_host_chip_stays_whole_in_narrow_and_wide_windows(cx: &mut TestAppContext) {
+        let scratch = Scratch::new("sizes");
+        let on = host(true);
+        // 720 px is the window's minimum width.
+        for width in [720., 1280.] {
+            for scale in [0.8, 1., 1.5] {
+                let mut cx = title_bar(cx, width, scale);
+                scratch.load(&mut cx);
+                set(on.clone(), &mut cx);
+                assert!(
+                    shown_whole("remote-host-chip", &mut cx).is_some(),
+                    "{width} px at {scale}"
+                );
+                assert!(shown_whole("title-bar-actions", &mut cx).is_some());
+                // Leave the port for the next window.
+                set(
+                    RemoteHost {
+                        enabled: false,
+                        ..on.clone()
+                    },
+                    &mut cx,
+                );
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn without_a_host_the_title_bar_actions_keep_their_place(cx: &mut TestAppContext) {
+        let mut cx = title_bar(cx, 720., 1.);
+        let before = shown_whole("title-bar-actions", &mut cx).expect("the action group");
+        let scratch = Scratch::new("actions");
+        scratch.load(&mut cx);
+        draw(&mut cx);
+        assert_eq!(cx.debug_bounds("title-bar-actions"), Some(before));
+
+        // The chip joins the group and only adds its own width and a gap.
+        let on = host(true);
+        set(on.clone(), &mut cx);
+        let chip = shown_whole("remote-host-chip", &mut cx).unwrap();
+        let with_chip = shown_whole("title-bar-actions", &mut cx).unwrap();
+        // Within a pixel: edges snap to whole pixels.
+        let near = |a: Pixels, b: Pixels| (a - b).abs() <= px(1.);
+        assert!(near(with_chip.right(), before.right()));
+        assert!(near(
+            with_chip.size.width,
+            before.size.width + chip.size.width + px(4.)
+        ));
+        set(
+            RemoteHost {
+                enabled: false,
+                ..on
+            },
+            &mut cx,
+        );
+        assert_eq!(cx.debug_bounds("title-bar-actions"), Some(before));
     }
 
     #[test]

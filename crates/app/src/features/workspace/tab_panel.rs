@@ -233,9 +233,16 @@ impl Workspace {
             can_up,
             can_down,
             compact,
+            on_server,
         } = tab;
-        let (pin, rename, up, down, close) =
-            (weak.clone(), weak.clone(), weak.clone(), weak.clone(), weak);
+        let (pin, rename, up, down, leave, close) = (
+            weak.clone(),
+            weak.clone(),
+            weak.clone(),
+            weak.clone(),
+            weak.clone(),
+            weak,
+        );
         let mut menu = menu
             .item(
                 PopupMenuItem::new(if pinned {
@@ -289,7 +296,19 @@ impl Workspace {
                         }),
                 );
         }
-        menu.separator().item(
+        menu = menu.separator();
+        if on_server {
+            menu = menu.item(
+                PopupMenuItem::new(language::text(cx, "workspace.tabs.leave_running"))
+                    .icon(Icon::new(IconName::Unlink))
+                    .on_click(move |_, window, cx| {
+                        let _ = leave.update(cx, |this, cx| {
+                            this.leave_tab_running(space, id, window, cx);
+                        });
+                    }),
+            );
+        }
+        menu.item(
             PopupMenuItem::new(language::text(cx, "workspace.tabs.close"))
                 .icon(Icon::new(IconName::X))
                 .on_click(move |_, window, cx| {
@@ -471,7 +490,7 @@ impl Workspace {
         }
 
         let unsaved = self.unsaved_titles(built_leaves.clone(), cx);
-        let busy = self.busy_titles(built_leaves);
+        let busy = self.busy_titles(built_leaves, cx);
 
         if unsaved.is_empty() && busy.is_empty() {
             self.close_tab_ids_now(space, &to_close, window, cx);
@@ -563,8 +582,10 @@ impl Workspace {
             let tab = self.spaces[space].tabs.remove(idx);
             if tab.is_built() {
                 for pane in tab.leaves() {
-                    self.drop_pane(pane);
+                    self.drop_pane(pane, cx);
                 }
+            } else if let Some(saved) = tab.state.unbuilt() {
+                super::panes::close_unbuilt_agents(saved, cx);
             }
         }
 
@@ -686,6 +707,8 @@ pub(super) struct TabMenu {
     pub can_down: bool,
     /// Horizontal tabs omit Move up / Move down.
     pub compact: bool,
+    /// It has an agent a server runs: Leave running in background.
+    pub on_server: bool,
 }
 
 /// Apply `change` to the space's tabs; the active tab stays the same tab.
@@ -851,7 +874,7 @@ impl Workspace {
             .flat_map(Tab::leaves)
             .collect();
         let unsaved = self.unsaved_titles(leaves.clone(), cx);
-        let busy = self.busy_titles(leaves);
+        let busy = self.busy_titles(leaves, cx);
         let close = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
             for space in 0..this.spaces.len() {
                 let ids: Vec<usize> = tabs
@@ -959,6 +982,7 @@ pub(super) mod tests {
                     path: None,
                     session: None,
                     title: None,
+                    served: None,
                 }),
                 pinned,
                 focused: 0,
@@ -1234,7 +1258,15 @@ pub(super) mod tests {
         click(cx, "settings-nav-appearance-themes");
         assert!(drawn(cx, "settings-active-theme"), "the Themes page");
 
-        // A category of one page is a page itself: no breadcrumb.
+        // A category of one page is a page itself: no breadcrumb. With
+        // Appearance unfolded the rail scrolls; Extensions is below.
+        let rail = cx.debug_bounds("settings-nav-general").expect("the rail");
+        cx.simulate_event(gpui_kit::ScrollEvent {
+            position: rail.center(),
+            delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-400.))),
+            ..Default::default()
+        });
+        draw(cx);
         click(cx, "settings-nav-extensions");
         assert!(!drawn(cx, "settings-nav-appearance-themes"), "folded again");
         assert!(!drawn(cx, "settings-breadcrumb"));
@@ -1443,6 +1475,7 @@ pub(super) mod tests {
                         pane_mode: false,
                         pane_mode_focus: cx.focus_handle(),
                         leader: None,
+                        selected_machine: None,
                         which_key: None,
                         tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                         closed: Vec::new(),
@@ -1617,6 +1650,7 @@ pub(super) mod tests {
                     cwd: folder,
                     path: None,
                     session: None,
+                    served: None,
                     title: None,
                 }),
                 pinned: false,

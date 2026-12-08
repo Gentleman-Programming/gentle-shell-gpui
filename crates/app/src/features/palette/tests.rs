@@ -33,6 +33,7 @@ fn open(cx: &mut TestAppContext, root: PathBuf) -> (Entity<PaletteView>, &mut Vi
                 workspace: workspace.into(),
                 icon: gpui_kit::assets::IconName::Bot,
                 current: ix == 0,
+                detached: None,
             })
             .collect(),
         commands: Vec::new(),

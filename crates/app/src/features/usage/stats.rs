@@ -4,6 +4,8 @@
 use std::collections::HashMap;
 use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use gentle_core::usage::stats::{SessionRecord, UNKNOWN, text_or, usage_record};
 use gentle_core::usage::time::parse_iso_ms;
@@ -182,7 +184,40 @@ fn load_sessions_in(
 
 /// The local UTC offset in seconds right now (DST drift across a 30-day
 /// chart is ignored). Falls back to UTC when it cannot be determined.
+/// Render paths call this, so the probe runs at most once per
+/// [`OFFSET_REFRESH`] process-wide instead of spawning on every frame.
 pub(crate) fn local_offset_secs() -> i64 {
+    static CACHE: Mutex<Option<(Instant, i64)>> = Mutex::new(None);
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cached_offset(&mut cache, Instant::now(), probe_offset_secs)
+}
+
+/// How long a probed offset is reused before asking again, so a DST change
+/// still lands within a minute.
+const OFFSET_REFRESH: Duration = Duration::from_secs(60);
+
+/// The offset in `cache` while it is younger than [`OFFSET_REFRESH`] at
+/// `now`; otherwise `probe`s again. A failed probe keeps the previous
+/// offset (UTC when there is none) until the next refresh.
+fn cached_offset(
+    cache: &mut Option<(Instant, i64)>,
+    now: Instant,
+    probe: impl FnOnce() -> Option<i64>,
+) -> i64 {
+    if let Some((at, offset)) = *cache
+        && now.saturating_duration_since(at) < OFFSET_REFRESH
+    {
+        return offset;
+    }
+    let offset = probe().unwrap_or_else(|| cache.map_or(0, |(_, offset)| offset));
+    *cache = Some((now, offset));
+    offset
+}
+
+/// Asks the system for the local UTC offset; `None` when it cannot tell.
+fn probe_offset_secs() -> Option<i64> {
     #[cfg(not(windows))]
     {
         let output = pi_rpc::command("date").arg("+%z").output();
@@ -193,16 +228,61 @@ pub(crate) fn local_offset_secs() -> i64 {
             {
                 let n = |i: usize| (t[i] - b'0') as i64;
                 let secs = ((n(1) * 10 + n(2)) * 60 + n(3) * 10 + n(4)) * 60;
-                return if t[0] == b'-' { -secs } else { secs };
+                return Some(if t[0] == b'-' { -secs } else { secs });
             }
         }
     }
-    0
+    None
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_SESSION_BYTES, load_sessions};
+    use super::{MAX_SESSION_BYTES, OFFSET_REFRESH, cached_offset, load_sessions};
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_local_offset_is_probed_at_most_once_a_minute() {
+        let probes = Cell::new(0);
+        let probe = |answer: Option<i64>| {
+            let probes = &probes;
+            move || {
+                probes.set(probes.get() + 1);
+                answer
+            }
+        };
+        let start = Instant::now();
+        let mut cache = None;
+
+        assert_eq!(
+            cached_offset(&mut cache, start, probe(Some(-10_800))),
+            -10_800
+        );
+        assert_eq!(probes.get(), 1);
+
+        // Within the minute: no probe, the cached offset.
+        let soon = start + OFFSET_REFRESH - Duration::from_secs(1);
+        assert_eq!(cached_offset(&mut cache, soon, probe(Some(3_600))), -10_800);
+        assert_eq!(probes.get(), 1);
+
+        // After the minute: probed again, so a DST change lands.
+        let later = start + OFFSET_REFRESH;
+        assert_eq!(
+            cached_offset(&mut cache, later, probe(Some(-7_200))),
+            -7_200
+        );
+        assert_eq!(probes.get(), 2);
+
+        // A failed probe keeps the previous offset.
+        let after = later + OFFSET_REFRESH;
+        assert_eq!(cached_offset(&mut cache, after, probe(None)), -7_200);
+        assert_eq!(probes.get(), 3);
+
+        // With nothing cached, a failed probe falls back to UTC.
+        let mut empty = None;
+        assert_eq!(cached_offset(&mut empty, start, probe(None)), 0);
+        assert_eq!(probes.get(), 4);
+    }
     use crate::features::usage::now_ms;
     use gentle_core::usage::stats::{StatsRange, aggregate_stats};
     use gentle_core::usage::time::{DAY, civil_from_days};

@@ -433,8 +433,13 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Closing a pane (also as part of a tab or workspace close) closes its stage.
-    pub(super) fn drop_pane(&mut self, id: PaneId) {
+    /// Closing a pane (also as part of a tab or workspace close) closes its
+    /// stage, and ends its agent where a server runs it
+    /// (`SessionView::close_agent`).
+    pub(super) fn drop_pane(&mut self, id: PaneId, cx: &mut App) {
+        if let Some(agent) = self.pane_agent(id, cx) {
+            agent.update(cx, |agent, cx| agent.close_agent(cx));
+        }
         if let Some(pane) = self.panes.remove(&id)
             && pane.item.kind == PaneKind::Browser
         {
@@ -1683,6 +1688,7 @@ mod tests {
                     pane_mode: false,
                     pane_mode_focus: cx.focus_handle(),
                     leader: None,
+                    selected_machine: None,
                     which_key: None,
                     tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                     closed: Vec::new(),
