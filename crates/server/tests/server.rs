@@ -3001,6 +3001,90 @@ fn dictation_refuses_a_client_from_another_machine() {
     assert!(!scratch.0.join("state/dictation.json").exists());
 }
 
+/// T2u.5 (R3-004): a client that leaves frees the places its
+/// transcriptions held in dictation's queue at once, through the host.
+/// The load never ends: the engine library is a FIFO nothing writes to, so
+/// the worker blocks opening it. One client's transcriptions fill the
+/// queue (the rest of them, and another client's, are told dictation is
+/// busy); once that client goes, the other's are let in.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn a_client_that_leaves_frees_the_places_its_transcriptions_held() {
+    const BUSY: &str = "dictation is busy, try again";
+    let scratch = Scratch::new("dictleft");
+    let dictation = scratch.0.join("state/dictation");
+    let native = dictation.join("native-0.6.0-linux-x86_64-cpu-vulkan");
+    std::fs::create_dir_all(&native).unwrap();
+    std::fs::create_dir_all(dictation.join("models")).unwrap();
+    std::fs::write(native.join("contract.json"), "{}").unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(native.join("libtranscribe.so"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::File::create(dictation.join("models/whisper-base-q5_k_m.gguf"))
+        .unwrap()
+        .set_len(63_786_048)
+        .unwrap();
+    let leaving = scratch.client();
+    leaving
+        .send(&relay::set_dictation(
+            json!({"model": "whisper-base-q5_k_m"}),
+        ))
+        .unwrap();
+    assert_eq!(
+        dictation_of(&leaving).installed,
+        vec!["whisper-base-q5_k_m".to_string()]
+    );
+    // Six asked: four wait for the load, two are told it is busy.
+    for n in 0..6 {
+        let id = format!("a{n}");
+        leaving
+            .send(&relay::dictation_transcribe(Some(&id), &[0; 16], None))
+            .unwrap();
+    }
+    for _ in 0..2 {
+        assert_eq!(next(&leaving, "error")["message"], BUSY);
+    }
+    let staying = scratch.client();
+    // The error answering `id`, if one comes within `wait`.
+    let refusal = |id: &str, wait: Duration| {
+        let until = std::time::Instant::now() + wait;
+        loop {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            let message = plain::first_message(&staying, left)?;
+            if message["type"] == "error" && message["id"] == id {
+                return Some(message["message"].as_str().unwrap_or_default().to_string());
+            }
+        }
+    };
+    staying
+        .send(&relay::dictation_transcribe(Some("b0"), &[0; 16], None))
+        .unwrap();
+    assert_eq!(
+        refusal("b0", Duration::from_secs(10)).as_deref(),
+        Some(BUSY)
+    );
+    drop(leaving);
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    for attempt in 1.. {
+        let id = format!("b{attempt}");
+        staying
+            .send(&relay::dictation_transcribe(Some(&id), &[0; 16], None))
+            .unwrap();
+        match refusal(&id, Duration::from_millis(500)) {
+            None => break,
+            Some(why) => assert_eq!(why, BUSY),
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "the leaving client's transcriptions still hold the queue"
+        );
+    }
+}
+
 /// 16 kHz mono 16-bit PCM from a WAV file.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn wav_samples(path: &Path) -> Vec<i16> {

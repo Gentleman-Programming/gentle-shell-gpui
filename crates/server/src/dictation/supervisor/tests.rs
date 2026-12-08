@@ -99,13 +99,23 @@ fn install(state: &Path, id: &str) {
 /// `run-<start>-<run>` before answering a run (a stand-in whose `$DIR` is
 /// gone ends instead of waiting for ever). Runs listed (as
 /// `<start>-<run>`) in `$FAIL_ON` get an error reply, and in `$BACKEND_ON`
-/// one the GPU's backend failed.
+/// one the GPU's backend failed. Runs listed in `$HELPER_ON` get that
+/// failure from a helper process once `reply-<start>-<run>` exists, while
+/// the stand-in itself only sleeps (so a test can freeze it meanwhile).
+/// Listing starts in `$LIST_GATE` signal `pid-<start>` and wait for
+/// `list-<start>` before they list.
 #[cfg(unix)]
 const WORKER: &str = r#"
 devices='{"type":"devices","devices":[{"id":"cpu:0","name":"CPU","description":"Test CPU","kind":"cpu","type":"cpu","memoryTotal":0}]}'
-case " $* " in *" --list-devices "*) printf '%s\n' "$devices"; exit 0 ;; esac
 listed() { case " $1 " in *" $2 "*) return 0 ;; esac; return 1; }
 gate() { while [ ! -e "$DIR/$1" ]; do [ -d "$DIR" ] || exit 4; sleep 0.01; done; }
+case " $* " in *" --list-devices "*)
+  if listed "${LIST_GATE:-}" "$SPAWN"; then
+    printf '%s' "$$" > "$DIR/new-$SPAWN" && mv "$DIR/new-$SPAWN" "$DIR/pid-$SPAWN"
+    gate "list-$SPAWN"
+  fi
+  printf '%s\n' "$devices"; exit 0 ;;
+esac
 if [ -n "${DIR:-}" ]; then
   for other in "$DIR"/pid-*; do
     [ -f "$other" ] && kill -0 "$(cat "$other")" 2>/dev/null && : > "$DIR/overlap"
@@ -126,6 +136,13 @@ while IFS= read -r header; do
   dd bs=1 count=$((samples * 4)) of=/dev/null 2>/dev/null
   [ "$SPAWN" = "${CRASH_ON:-}" ] && exit 3
   [ -n "${DIR:-}" ] && : > "$DIR/running-$SPAWN-$run"
+  if listed "${HELPER_ON:-}" "$SPAWN-$run"; then
+    (
+      gate "reply-$SPAWN-$run"
+      printf '{"type":"error","id":%s,"message":"vulkan: device lost","backend":true}\n' "$id"
+    ) &
+    exec sleep 60
+  fi
   listed "${RUN_GATE:-}" "$SPAWN" && gate "run-$SPAWN-$run"
   sleep "${RUN_DELAY:-0}"
   if listed "${FAIL_ON:-}" "$SPAWN-$run"; then
@@ -310,6 +327,11 @@ fn crash(pid: u32) {
 #[cfg(unix)]
 fn waiting(dictation: &Dictation) -> usize {
     dictation.lock().waiting
+}
+
+/// How many workers are counted alive.
+fn workers_alive(dictation: &Dictation) -> usize {
+    dictation.alive.slot().alive
 }
 
 /// Wait until the idle watcher has looked `times` more times.
@@ -1597,4 +1619,298 @@ fn the_catalog_lists_every_model_with_its_size_and_error_rate() {
     assert_eq!(base.wer_centi, 519);
     assert!(base.languages.iter().any(|code| code == "es"));
     assert_eq!(base.license, "apache-2.0");
+}
+
+#[cfg(target_os = "linux")]
+use super::super::worker::tests::freeze_reaping;
+
+/// T2u.1/T2u.2 (verify mxer21sm): a run that times out on a worker stuck
+/// in a driver keeps that worker's place until it is reaped: the next load
+/// starts no worker, fails at once saying why (in the status too), and
+/// listing the devices says the same; once it is reaped, the next
+/// transcription starts a new worker.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stuck_timed_out_worker_keeps_its_place_and_the_next_load_says_so() {
+    let (_scratch, dictation, signals, spawned) =
+        staged("stuckrun", json!({}), &[("RUN_GATE", "1")], |parts| {
+            parts.run_base = Duration::from_secs(3);
+        });
+    let first = transcribing(&dictation, 1);
+    signalled(&signals, "running-1-1");
+    let worker = pid(&signals, 1);
+    let Some(tracer) = freeze_reaping(worker) else {
+        return;
+    };
+    assert_eq!(
+        joined(first),
+        Err("the dictation worker did not transcribe in time".into())
+    );
+    let stuck = stuck_reason(worker);
+    let next = transcribing(&dictation, 2);
+    assert_eq!(joined(next), Err(stuck.clone()));
+    assert_eq!(dictation.status().state, EngineState::Failed(stuck.clone()));
+    assert_eq!(dictation.list_devices(), Err(stuck.clone()));
+    assert!(exists(worker), "the stuck worker was reaped meanwhile");
+    assert_eq!(spawned.load(Ordering::SeqCst), 1);
+    assert_eq!(workers_alive(&dictation), 1);
+    drop(tracer);
+    eventually("the stuck worker is reaped", || {
+        workers_alive(&dictation) == 0
+    });
+    assert!(!exists(worker));
+    assert_eq!(text(&dictation, 2, None), "2 auto verbatim");
+    assert_eq!(spawned.load(Ordering::SeqCst), 2);
+    assert!(!signals.join("overlap").exists(), "two workers at once");
+}
+
+/// T2u.2 (R4): the run the GPU lost, whose GPU worker is stuck after its
+/// kill, is told why the CPU can't take over instead of waiting for ever;
+/// the status says so, and once the stuck worker is reaped the next
+/// transcription runs on the CPU.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cpu_fallback_facing_a_stuck_gpu_worker_says_so() {
+    let (_scratch, dictation, signals, spawned) =
+        staged("stuckgpu", json!({}), &[("HELPER_ON", "1-1")], |_| {});
+    let run = transcribing(&dictation, 1);
+    signalled(&signals, "running-1-1");
+    let gpu = pid(&signals, 1);
+    let Some(tracer) = freeze_reaping(gpu) else {
+        return;
+    };
+    open(&signals, "reply-1-1");
+    let stuck = stuck_reason(gpu);
+    assert_eq!(joined(run), Err(stuck.clone()));
+    assert_eq!(dictation.status().state, EngineState::Failed(stuck));
+    assert_eq!(spawned.load(Ordering::SeqCst), 1);
+    drop(tracer);
+    eventually("the stuck worker is reaped", || {
+        workers_alive(&dictation) == 0
+    });
+    assert_eq!(text(&dictation, 2, None), "2 auto verbatim");
+    assert_eq!(spawned.load(Ordering::SeqCst), 2);
+    let loaded = dictation.status().loaded.unwrap();
+    assert_eq!(
+        loaded.fallback.as_deref(),
+        Some("the GPU failed a transcription (vulkan: device lost); dictation runs on the CPU")
+    );
+}
+
+/// T2u.2: a load waiting for the last worker to be gone is told at once
+/// when that worker turns out stuck, with no worker started; so is a
+/// listing. Once it is gone, the next load starts a worker.
+#[cfg(unix)]
+#[test]
+fn a_load_waiting_for_a_worker_that_turns_out_stuck_is_told_why() {
+    let (_scratch, dictation) = setup("stuckslot", json!({}), no_worker(no_fetch()));
+    assert_eq!(dictation.alive.claim(&dictation.stopping), Ok(()));
+    let run = transcribing(&dictation, 1);
+    eventually("the transcription waits for the load", || {
+        waiting(&dictation) == 1 && dictation.status().state == EngineState::Loading
+    });
+    dictation.alive.mark_stuck(4242);
+    let stuck = stuck_reason(4242);
+    assert_eq!(joined(run), Err(stuck.clone()));
+    assert_eq!(dictation.status().state, EngineState::Failed(stuck.clone()));
+    assert_eq!(dictation.list_devices(), Err(stuck));
+    dictation.alive.release();
+    assert_eq!(
+        dictation.transcribe(&[0.1], None).err().as_deref(),
+        Some("no worker in this test")
+    );
+    assert_eq!(workers_alive(&dictation), 0);
+}
+
+/// T2u.3 (R3-002): the server stopping kills a worker listing the devices
+/// at once, and its place is freed.
+#[cfg(unix)]
+#[test]
+fn shutdown_kills_a_worker_listing_the_devices() {
+    let (_scratch, dictation, signals, _spawned) =
+        staged("shutlist", json!({}), &[("LIST_GATE", "1")], |_| {});
+    let listing = {
+        let dictation = dictation.clone();
+        std::thread::spawn(move || dictation.list_devices())
+    };
+    let worker = pid(&signals, 1);
+    dictation.shutdown();
+    assert_eq!(joined(listing), Err(STOPPING.into()));
+    eventually("the listing worker is gone", || !exists(worker));
+    assert_eq!(workers_alive(&dictation), 0);
+}
+
+/// T2u.3: listing the devices while another listing's worker runs starts
+/// no second worker and says so.
+#[cfg(unix)]
+#[test]
+fn listing_devices_while_another_listing_runs_says_so() {
+    let (_scratch, dictation, signals, spawned) =
+        staged("listtwice", json!({}), &[("LIST_GATE", "1")], |_| {});
+    let listing = {
+        let dictation = dictation.clone();
+        std::thread::spawn(move || dictation.list_devices())
+    };
+    pid(&signals, 1);
+    eventually("the listing worker is known", || {
+        dictation.lock().listing.is_some()
+    });
+    assert_eq!(dictation.list_devices(), Err(STILL_LISTING.into()));
+    assert_eq!(spawned.load(Ordering::SeqCst), 1);
+    open(&signals, "list-1");
+    assert_eq!(joined(listing), Ok(()));
+    assert_eq!(dictation.status().devices.len(), 1);
+    assert_eq!(workers_alive(&dictation), 0);
+}
+
+/// T2u.4 (R3-003): devices asked for while the model loads, when that load
+/// fails, are listed by a worker of their own, and the status has them.
+#[cfg(unix)]
+#[test]
+fn devices_asked_for_during_a_load_that_fails_are_listed_after_it() {
+    let (_scratch, dictation, signals, spawned) =
+        staged("relist", json!({}), &[("LOAD_GATE", "1")], |_| {});
+    dictation.preload().unwrap();
+    let loading = pid(&signals, 1);
+    assert_eq!(dictation.list_devices(), Ok(()));
+    assert!(dictation.status().devices.is_empty());
+    crash(loading);
+    let status = wait_for(&dictation, |status| !status.devices.is_empty());
+    assert!(matches!(status.state, EngineState::Failed(_)), "{status:?}");
+    assert_eq!(status.devices.len(), 1);
+    assert_eq!(spawned.load(Ordering::SeqCst), 2);
+    eventually("the listing worker's place is freed", || {
+        workers_alive(&dictation) == 0
+    });
+}
+
+/// T2u.7 (verify probe): shutdown kills a run left running by a change of
+/// device.
+#[cfg(unix)]
+#[test]
+fn shutdown_kills_a_run_left_running_by_a_change() {
+    let (_scratch, dictation, signals, _spawned) =
+        staged("shutchange", json!({}), &[("RUN_GATE", "1")], |_| {});
+    let run = transcribing(&dictation, 1);
+    signalled(&signals, "running-1-1");
+    let worker = pid(&signals, 1);
+    dictation
+        .change(&json!({"device": {"kind": "cpu", "threads": 2}}))
+        .unwrap();
+    assert!(exists(worker), "killed mid-run by the change");
+    dictation.shutdown();
+    let error = joined(run).unwrap_err();
+    assert!(error.contains("ended"), "{error}");
+    eventually("the worker is gone", || !exists(worker));
+    assert!(dictation.lock().running.is_none());
+}
+
+/// T2u.7 (verify probe): once a run left by an unload ends, the run under
+/// way is the next one's, and that is the worker shutdown kills.
+#[cfg(unix)]
+#[test]
+fn the_run_shutdown_kills_follows_the_next_run_after_an_unload() {
+    let (_scratch, dictation, signals, _spawned) =
+        staged("runnext", json!({}), &[("RUN_GATE", "1 2")], |_| {});
+    let run = transcribing(&dictation, 1);
+    signalled(&signals, "running-1-1");
+    dictation.unload();
+    let next = transcribing(&dictation, 2);
+    eventually("the next waits", || waiting(&dictation) == 1);
+    open(&signals, "run-1-1");
+    assert_eq!(joined(run), Ok("1 auto verbatim".into()));
+    signalled(&signals, "running-2-1");
+    let second = pid(&signals, 2);
+    assert!(dictation.lock().running.is_some());
+    dictation.shutdown();
+    assert!(joined(next).is_err());
+    eventually("the second worker is gone", || !exists(second));
+}
+
+/// T2u.7 (verify probe): the run the GPU lost whose client leaves during
+/// its CPU reload lets the others take the worker.
+#[cfg(unix)]
+#[test]
+fn a_retry_whose_client_left_does_not_hold_the_others() {
+    let (_scratch, dictation, signals, _spawned) = staged(
+        "retrygone",
+        json!({}),
+        &[("RUN_GATE", "1"), ("BACKEND_ON", "1-1"), ("LOAD_GATE", "2")],
+        |_| {},
+    );
+    let left = Arc::new(AtomicBool::new(false));
+    let first = {
+        let (dictation, left) = (dictation.clone(), left.clone());
+        std::thread::spawn(move || {
+            dictation
+                .transcribe_for(&[0.1, 0.1, 0.1], None, &|| left.load(Ordering::SeqCst))
+                .map(|text| text.text)
+        })
+    };
+    signalled(&signals, "running-1-1");
+    let other = transcribing(&dictation, 1);
+    eventually("one waits", || waiting(&dictation) == 1);
+    open(&signals, "run-1-1");
+    pid(&signals, 2);
+    eventually("both wait for the CPU load", || waiting(&dictation) == 2);
+    left.store(true, Ordering::SeqCst);
+    dictation.client_left();
+    assert_eq!(joined(first), Err(GONE.into()));
+    assert!(!dictation.lock().retrying);
+    open(&signals, "load-2");
+    assert_eq!(joined(other), Ok("1 auto verbatim".into()));
+    assert_eq!(waiting(&dictation), 0);
+}
+
+/// T2u.3/T2u.7 (verify probe): listing the devices while a run left by an
+/// unload still holds its worker starts no second worker and says a
+/// transcription is finishing; once it has, listing starts its own worker
+/// and frees its place.
+#[cfg(unix)]
+#[test]
+fn listing_devices_while_a_run_left_by_an_unload_holds_the_worker_says_so() {
+    let (_scratch, dictation, signals, spawned) =
+        staged("listending", json!({}), &[("RUN_GATE", "1")], |_| {});
+    let run = transcribing(&dictation, 1);
+    signalled(&signals, "running-1-1");
+    dictation.unload();
+    assert_eq!(dictation.list_devices(), Err(STILL_RUNNING.into()));
+    assert_eq!(spawned.load(Ordering::SeqCst), 1);
+    assert!(!signals.join("overlap").exists());
+    open(&signals, "run-1-1");
+    assert_eq!(joined(run), Ok("1 auto verbatim".into()));
+    assert_eq!(dictation.list_devices(), Ok(()));
+    assert_eq!(spawned.load(Ordering::SeqCst), 2);
+    assert_eq!(workers_alive(&dictation), 0);
+}
+
+/// T2u.7 (verify probe): a listing whose worker can't start frees its
+/// place.
+#[test]
+fn listing_devices_whose_worker_cant_start_frees_its_place() {
+    let (_scratch, dictation) = setup("listfail", json!({}), no_worker(no_fetch()));
+    assert_eq!(
+        dictation.list_devices(),
+        Err("no worker in this test".to_string())
+    );
+    assert_eq!(workers_alive(&dictation), 0);
+}
+
+/// T2u.7 (verify probe): a test that fails while a stand-in waits at a
+/// gate leaves no stand-in behind.
+#[cfg(unix)]
+#[test]
+fn a_failing_test_leaves_no_stand_in() {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let failing = std::thread::spawn(move || {
+        let (_scratch, dictation, signals, _spawned) =
+            staged("hygiene", json!({}), &[("RUN_GATE", "1")], |_| {});
+        let _run = transcribing(&dictation, 1);
+        signalled(&signals, "running-1-1");
+        sender.send(pid(&signals, 1)).unwrap();
+        panic!("a failing test");
+    });
+    let stand_in = receiver.recv_timeout(WAIT).unwrap();
+    assert!(failing.join().is_err());
+    eventually("the stand-in is gone", || finished(stand_in));
 }

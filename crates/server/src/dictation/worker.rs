@@ -895,14 +895,18 @@ pub fn this_program() -> Result<Command> {
 }
 
 /// The devices of the engine in `native`, from a worker started with
-/// `program` (no model loaded), waiting at most `timeout`; `reaped` runs
-/// once that worker is gone (see [`WorkerProcess::stop_and`]), or at once
-/// when it couldn't start.
+/// `program` (no model loaded), waiting at most `timeout`. `started` is
+/// given what kills that worker from another thread as soon as it runs;
+/// `reaped` runs once it is gone, and `stuck` first if it is still there
+/// after its kill (see [`WorkerProcess::stop_then`]); `reaped` runs at
+/// once when it couldn't start.
 pub fn list_devices(
     mut program: Command,
     native: &Path,
     timeout: Duration,
+    started: impl FnOnce(Killer),
     reaped: impl FnOnce() + Send + 'static,
+    stuck: impl FnOnce(u32),
 ) -> Result<Vec<EngineDevice>> {
     program.args(list_devices_args(native));
     let mut worker = match WorkerProcess::launch(program) {
@@ -912,6 +916,7 @@ pub fn list_devices(
             return Err(error);
         }
     };
+    started(worker.killer());
     let deadline = Instant::now() + timeout;
     let listed = loop {
         match worker.next_reply(deadline, "list the devices") {
@@ -921,8 +926,31 @@ pub fn list_devices(
             Err(error) => break Err(error),
         }
     };
-    worker.stop_and(reaped);
+    worker.stop_then(reaped, stuck);
     listed
+}
+
+/// What waits for a stopped worker's process to be gone.
+type Reaped = Box<dyn FnOnce() + Send>;
+
+/// Whether a stopped worker's process is still being reaped, and what
+/// follows once it is.
+#[derive(Default)]
+struct Reaping {
+    /// Its process id while a thread of its own waits for it to end.
+    pending: Option<u32>,
+    /// Told, in turn, once that thread sees it end.
+    after: Vec<Reaped>,
+}
+
+impl Reaping {
+    /// The process has ended: whatever waited for it, taken out (to be
+    /// run with no lock held).
+    fn reaped(reaping: &Mutex<Self>) -> Vec<Reaped> {
+        let mut reaping = reaping.lock().unwrap_or_else(PoisonError::into_inner);
+        reaping.pending = None;
+        std::mem::take(&mut reaping.after)
+    }
 }
 
 /// A running worker with its model loaded, for the server. Dropping it
@@ -931,6 +959,9 @@ pub fn list_devices(
 pub struct WorkerProcess {
     /// `None` once stopped; shared with its [`Killer`]s.
     child: Arc<Mutex<Option<Child>>>,
+    /// Once stopped, whether its process is still being reaped; shared
+    /// with the thread that waits for it.
+    reaping: Arc<Mutex<Reaping>>,
     /// `None` once stopped, and while a run's audio is being written.
     stdin: Option<ChildStdin>,
     replies: mpsc::Receiver<Reply>,
@@ -1025,6 +1056,7 @@ impl WorkerProcess {
         let (sender, replies) = mpsc::channel();
         let worker = Self {
             child: Arc::new(Mutex::new(Some(child))),
+            reaping: Arc::default(),
             stdin: Some(stdin),
             replies,
             next_id: 0,
@@ -1052,13 +1084,23 @@ impl WorkerProcess {
     }
 
     /// How it ended, if it has (crashed, or killed by someone else, while
-    /// idle): it is stopped then. `None` while it runs.
+    /// idle): it is stopped then, and reaped by this look. `None` while it
+    /// runs. It never kills nor waits, so it may be asked under a lock.
     pub fn ended(&mut self) -> Option<String> {
-        let exited = match self.child().as_mut() {
-            None => true,
-            Some(child) => !matches!(child.try_wait(), Ok(None)),
+        let mut slot = self.child();
+        let how = match slot.as_mut() {
+            None => return Some("stopped before".into()),
+            Some(child) => match child.try_wait() {
+                Ok(None) => return None,
+                Ok(Some(status)) => status.to_string(),
+                // It can't be waited for: nothing is left to reap.
+                Err(error) => error.to_string(),
+            },
         };
-        exited.then(|| self.stop())
+        *slot = None;
+        drop(slot);
+        self.stdin = None;
+        Some(how)
     }
 
     /// What kills it from another thread, even while it loads.
@@ -1190,17 +1232,40 @@ impl WorkerProcess {
     /// One that hasn't ended [`REAP_WAIT`] after the kill (stuck in a
     /// driver) is left to a thread that waits for it.
     pub fn stop(&mut self) -> String {
-        self.stop_and(|| {})
+        self.stop_then(|| {}, |_| {})
     }
 
-    /// [`Self::stop`], then `reaped` once the worker is gone (at once when
-    /// it ends in time or was stopped before; from the thread that waits
-    /// for one stuck in a driver otherwise).
+    /// [`Self::stop`], then `reaped` once the worker is gone.
+    #[cfg(test)]
     pub fn stop_and(&mut self, reaped: impl FnOnce() + Send + 'static) -> String {
+        self.stop_then(reaped, |_| {})
+    }
+
+    /// [`Self::stop`], then `reaped` once the worker is gone: at once when
+    /// it ends in time, or was stopped and reaped before; else from the
+    /// thread that waits for it, after whatever an earlier stop left
+    /// there, however that stop was asked for (a run's deadline, a pipe
+    /// that closed, an error reply). A worker not gone yet is told to
+    /// `stuck` (with its process id) before this returns, and before
+    /// `reaped` runs.
+    pub fn stop_then(
+        &mut self,
+        reaped: impl FnOnce() + Send + 'static,
+        stuck: impl FnOnce(u32),
+    ) -> String {
         self.stdin = None;
         let Some(mut child) = self.child().take() else {
-            reaped();
-            return "stopped before".into();
+            let mut reaping = self.reaping.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(pid) = reaping.pending else {
+                drop(reaping);
+                reaped();
+                return "stopped before".into();
+            };
+            // Under this lock: the thread can't tell `reaped` before
+            // `stuck` was told.
+            stuck(pid);
+            reaping.after.push(Box::new(reaped));
+            return "still ending after it was killed".into();
         };
         let _ = child.kill();
         let until = Instant::now() + REAP_WAIT;
@@ -1215,24 +1280,26 @@ impl WorkerProcess {
                 }
                 Ok(None) => {
                     let pid = child.id();
-                    // Shared with the thread: whichever side ends up
-                    // holding it tells `reaped`, exactly once.
-                    let after = Arc::new(Mutex::new(Some(reaped)));
-                    let theirs = after.clone();
+                    {
+                        let mut reaping =
+                            self.reaping.lock().unwrap_or_else(PoisonError::into_inner);
+                        reaping.pending = Some(pid);
+                        stuck(pid);
+                        reaping.after.push(Box::new(reaped));
+                    }
+                    let reaping = self.reaping.clone();
                     let reaper = std::thread::Builder::new()
                         .name("dictation-reaper".into())
                         .spawn(move || {
                             let _ = child.wait();
-                            let told = theirs.lock().unwrap_or_else(PoisonError::into_inner).take();
-                            if let Some(reaped) = told {
+                            for reaped in Reaping::reaped(&reaping) {
                                 reaped();
                             }
                         });
                     if let Err(error) = reaper {
                         // Nobody can wait for it: let the next worker start.
                         eprintln!("dictation worker: could not wait for process {pid}: {error}");
-                        let told = after.lock().unwrap_or_else(PoisonError::into_inner).take();
-                        if let Some(reaped) = told {
+                        for reaped in Reaping::reaped(&self.reaping) {
                             reaped();
                         }
                     }
@@ -1305,7 +1372,7 @@ impl Drop for WorkerProcess {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn device(id: &str, index: i32, device_type: DeviceType, memory_total: u64) -> EngineDevice {
@@ -2370,7 +2437,9 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
             ),
             Path::new("/n"),
             Duration::from_secs(10),
+            |_| {},
             || {},
+            |_| {},
         )
         .unwrap();
         assert_eq!(devices.len(), 1);
@@ -2380,7 +2449,9 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
             script(r#"printf '%s\n' '{"type":"error","id":null,"message":"no Vulkan"}'; exit 1"#),
             Path::new("/n"),
             Duration::from_secs(10),
+            |_| {},
             || {},
+            |_| {},
         )
         .unwrap_err();
         assert_eq!(format!("{error:#}"), "no Vulkan");
@@ -2388,7 +2459,9 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
             script("exec sleep 30"),
             Path::new("/n"),
             Duration::from_millis(200),
+            |_| {},
             || {},
+            |_| {},
         )
         .unwrap_err();
         assert_eq!(
@@ -2456,6 +2529,201 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
         worker.stop_and(move || sender.send(true).unwrap());
         assert_eq!(receiver.recv_timeout(Duration::from_secs(10)), Ok(true));
         assert!(receiver.try_recv().is_err(), "told twice");
+    }
+
+    /// A tracer holding a process: until it is dropped (killed), that
+    /// process, once killed, can't be reaped by its parent, like a worker
+    /// stuck in a driver.
+    #[cfg(target_os = "linux")]
+    pub(crate) struct Frozen(std::process::Child);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for Frozen {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Freeze the reaping of process `pid`: a tracer attaches to it and
+    /// stops itself. `None`, said on stderr, where there is no python3 or
+    /// the attach is refused (Yama's `ptrace_scope` 1 refuses a tracer that
+    /// isn't the process's ancestor, as on CI): the caller skips its test.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn freeze_reaping(pid: u32) -> Option<Frozen> {
+        let spawned = Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                r#"
+import ctypes, os, signal, sys
+libc = ctypes.CDLL(None, use_errno=True)
+pid = int(sys.argv[1])
+if libc.ptrace(16, pid, None, None) != 0:
+    sys.exit("attach failed %d" % ctypes.get_errno())
+os.waitpid(pid, 0x40000000)
+print("attached", flush=True)
+os.kill(os.getpid(), signal.SIGSTOP)
+"#,
+                &pid.to_string(),
+            ])
+            .stdout(Stdio::piped())
+            .spawn();
+        let mut tracer = match spawned {
+            Ok(tracer) => Frozen(tracer),
+            Err(error) => {
+                eprintln!("skipped: no python3 to freeze a worker ({error})");
+                return None;
+            }
+        };
+        let mut line = String::new();
+        let stdout = tracer.0.stdout.take().expect("piped");
+        let _ = BufReader::new(stdout).read_line(&mut line);
+        if line.trim() != "attached" {
+            eprintln!("skipped: could not attach to process {pid} to freeze it");
+            return None;
+        }
+        let stat = format!("/proc/{}/stat", tracer.0.id());
+        let until = Instant::now() + Duration::from_secs(10);
+        while !std::fs::read_to_string(&stat).is_ok_and(|stat| {
+            stat.rsplit(')')
+                .next()
+                .is_some_and(|rest| rest.trim_start().starts_with('T'))
+        }) {
+            assert!(Instant::now() < until, "the tracer never stopped itself");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Some(tracer)
+    }
+
+    /// T2u.1: a worker stopped once (its kill not reaped in time, so left
+    /// to the thread that waits for it) and stopped again, as
+    /// `Counted::drop` does after a run timed out, tells what follows only
+    /// once that thread sees it end; the second stop tells it is stuck.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stop_after_an_inner_stop_waits_for_the_reaper() {
+        let mut worker = WorkerProcess::start(
+            script(&format!("printf '%s\\n' '{LOADED}'; exec sleep 60")),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let pid = pid(&worker);
+        let Some(tracer) = freeze_reaping(pid) else {
+            return;
+        };
+        // As a timed-out run does inside `transcribe`.
+        assert_eq!(worker.stop(), "still ending after it was killed");
+        let (sender, reaped) = mpsc::channel();
+        let first = sender.clone();
+        worker.stop_and(move || first.send("stop_and").unwrap());
+        let (told, stuck) = mpsc::channel();
+        worker.stop_then(
+            move || sender.send("stop_then").unwrap(),
+            move |pid| told.send(pid).unwrap(),
+        );
+        assert_eq!(stuck.try_recv(), Ok(pid));
+        assert_eq!(
+            reaped.recv_timeout(Duration::from_millis(500)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "told reaped while the worker is still unreaped"
+        );
+        assert!(exists(pid));
+        drop(tracer);
+        let mut told: Vec<_> = (0..2)
+            .map(|_| reaped.recv_timeout(Duration::from_secs(10)).unwrap())
+            .collect();
+        told.sort();
+        assert_eq!(told, ["stop_and", "stop_then"]);
+        assert!(!exists(pid), "the worker {pid} is still there");
+        // Reaped, a stop tells at once, and never that it is stuck.
+        let (sender, reaped) = mpsc::channel();
+        worker.stop_then(
+            move || sender.send(()).unwrap(),
+            |pid| panic!("told {pid} stuck once reaped"),
+        );
+        assert_eq!(reaped.try_recv(), Ok(()));
+    }
+
+    /// T2u.1: a listing worker that doesn't answer in time and isn't
+    /// reaped after its kill tells that it is stuck, and that it is gone
+    /// only once it is.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_listing_worker_stuck_after_its_timeout_is_told_gone_only_once_reaped() {
+        let (killers, started) = mpsc::channel();
+        let (sender, reaped) = mpsc::channel();
+        let (told, stuck) = mpsc::channel();
+        let listing = std::thread::spawn(move || {
+            list_devices(
+                script("exec sleep 60"),
+                Path::new("/n"),
+                Duration::from_secs(2),
+                move |killer| killers.send(killer).unwrap(),
+                move || sender.send(()).unwrap(),
+                move |pid| told.send(pid).unwrap(),
+            )
+            .map_err(|error| format!("{error:#}"))
+        });
+        let killer: Killer = started.recv_timeout(Duration::from_secs(10)).unwrap();
+        let pid = killer
+            .0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("the listing worker runs")
+            .id();
+        let tracer = freeze_reaping(pid);
+        let listed = listing.join().unwrap();
+        assert_eq!(
+            listed,
+            Err("the dictation worker did not list the devices in time".into())
+        );
+        let Some(tracer) = tracer else {
+            return;
+        };
+        assert_eq!(stuck.try_recv(), Ok(pid));
+        assert_eq!(
+            reaped.recv_timeout(Duration::from_millis(500)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "told gone while the listing worker is still unreaped"
+        );
+        drop(tracer);
+        assert_eq!(reaped.recv_timeout(Duration::from_secs(10)), Ok(()));
+        assert!(!exists(pid), "the worker {pid} is still there");
+    }
+
+    /// T2u.6: finding a worker ended never waits: the look that finds it
+    /// ended reaps it, and what follows its stop is told at once.
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_found_ended_is_reaped_without_waiting() {
+        let mut worker = WorkerProcess::start(
+            script(&format!("printf '%s\\n' '{LOADED}'; exit 3")),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let pid = pid(&worker);
+        let until = Instant::now() + Duration::from_secs(5);
+        let how = loop {
+            let looked = Instant::now();
+            let ended = worker.ended();
+            assert!(looked.elapsed() < Duration::from_millis(200), "it waited");
+            if let Some(how) = ended {
+                break how;
+            }
+            assert!(Instant::now() < until, "never found ended");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(how.contains('3'), "{how}");
+        assert!(worker.stopped());
+        assert!(!exists(pid), "the worker {pid} is still there");
+        let (sender, reaped) = mpsc::channel();
+        worker.stop_then(
+            move || sender.send(()).unwrap(),
+            |pid| panic!("told {pid} stuck once reaped"),
+        );
+        assert_eq!(reaped.try_recv(), Ok(()));
     }
 
     #[cfg(unix)]
