@@ -125,6 +125,7 @@ pub struct TerminalView {
     term: Arc<FairMutex<Term<Listener>>>,
     pty: Option<EventLoopSender>,
     error: Option<SharedString>,
+    drop_rejected: bool,
     focus_handle: FocusHandle,
     cwd: PathBuf,
     osc_title: Option<String>,
@@ -348,6 +349,7 @@ impl TerminalView {
             term,
             pty,
             error,
+            drop_rejected: false,
             focus_handle: cx.focus_handle(),
             cwd,
             osc_title: None,
@@ -472,6 +474,7 @@ impl TerminalView {
         if self.exited {
             return;
         }
+        self.drop_rejected = false;
         {
             let mut term = self.term.lock();
             term.scroll_display(Scroll::Bottom);
@@ -555,6 +558,11 @@ impl TerminalView {
 
     fn drop_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
         let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+        if !bracketed && !paths.is_empty() {
+            self.drop_rejected = true;
+            cx.notify();
+            return;
+        }
         if let Some(bytes) = drop_paths::dropped_paste(paths, bracketed) {
             window.focus(&self.focus_handle, cx);
             self.drop_first_interrupt(cx);
@@ -1328,6 +1336,19 @@ impl Render for TerminalView {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_scroll(cx.listener(Self::on_scroll_event))
             .child(grid)
+            .when(self.drop_rejected, |this| {
+                this.child(
+                    div()
+                        .debug_selector(|| "terminal-drop-rejected".into())
+                        .absolute()
+                        .bottom(rems(PADDING / 16.))
+                        .left(rems(PADDING / 16.))
+                        .child(ui::chip(
+                            language::text(cx, "files.tree.could_not_paste"),
+                            ui::danger(),
+                        )),
+                )
+            })
             .when_some(self.error.clone(), |this, error| {
                 this.child(
                     div()
@@ -1391,6 +1412,38 @@ mod tests {
         let mut parser: Processor<StdSyncHandler> = Processor::new();
         parser.advance(&mut term, bytes);
         term
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn unsupported_file_drop_shows_feedback_without_writing(cx: &mut gpui::TestAppContext) {
+        use gpui_kit::{ExternalPaths, FileDropEvent};
+        cx.update(gpui_kit::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            super::TerminalView::with_shell(
+                std::env::temp_dir(),
+                Some(vec!["/bin/cat".into()]),
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.has_pty()));
+        let pane = cx.debug_bounds("terminal-input").unwrap();
+        let before = view.read_with(cx, |view, _| view.term.lock().grid().cursor.point);
+        cx.simulate_event(FileDropEvent::Entered {
+            position: pane.center(),
+            paths: ExternalPaths(vec![std::env::temp_dir().join("drop-test")].into()),
+        });
+        cx.simulate_event(FileDropEvent::Submit {
+            position: pane.center(),
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("terminal-drop-rejected").is_some());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        cx.run_until_parked();
+        let after = view.read_with(cx, |view, _| view.term.lock().grid().cursor.point);
+        assert_eq!(before, after, "rejected drop must not write to the PTY");
     }
 
     fn cell(monospace: bool) -> CellMetrics {
