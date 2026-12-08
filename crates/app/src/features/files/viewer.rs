@@ -62,6 +62,9 @@ enum Body {
         detail: SharedString,
         /// Over a soft size limit: offers to load it anyway.
         load_anyway: bool,
+        /// An ignore mode left nothing to show ([`ignored_notice`]): the
+        /// header keeps the ⚙ menu to switch it back.
+        ignored: bool,
     },
 }
 
@@ -506,6 +509,7 @@ impl FileView {
             title: language::text(cx, notice.title).into(),
             detail: detail.into(),
             load_anyway: notice.load_anyway,
+            ignored: notice.title == IGNORED_ALL,
         };
     }
 
@@ -1426,7 +1430,11 @@ impl FileView {
         // The compact mode menu remains usable. A diff adds ↑ ↓ ✎, the
         // fold button and the ⚙ menu; a diff notice (no differences left
         // under an ignore mode, say) keeps only the ⚙ menu to switch back.
-        let gear = diff_mode.is_some() || (self.diff && matches!(self.body, Body::Notice { .. }));
+        let gear = offers_gear(
+            self.diff,
+            diff_mode.is_some(),
+            matches!(self.body, Body::Notice { ignored: true, .. }),
+        );
         let action_count = 2
             + usize::from(edit.is_some())
             + usize::from(has_mode)
@@ -2012,6 +2020,7 @@ impl Render for FileView {
                 title,
                 detail,
                 load_anyway,
+                ..
             } => v_flex()
                 .size_full()
                 .items_center()
@@ -2552,6 +2561,16 @@ fn diff_context(ignore: IgnoreMode, full: bool) -> Vec<&'static str> {
     args
 }
 
+/// Whether a diff view's header offers the ⚙ menu: over the diff itself, or
+/// over the notice an ignore mode left (so it can be switched back); never
+/// over other notices (too large, binary, no changes) nor outside a diff.
+fn offers_gear(diff_view: bool, showing_diff: bool, ignored_notice: bool) -> bool {
+    diff_view && (showing_diff || ignored_notice)
+}
+
+/// The title of the notice an ignore mode leaves when it hides every change.
+const IGNORED_ALL: &str = "files.viewer.notice.ignored_all";
+
 /// An empty diff under an ignore mode says that mode left nothing; any other
 /// notice stays as it is.
 fn ignored_notice(notice: Notice, ignore: IgnoreMode) -> Notice {
@@ -2564,7 +2583,7 @@ fn ignored_notice(notice: Notice, ignore: IgnoreMode) -> Notice {
     }
     Notice::new(
         IconName::CircleCheck,
-        "files.viewer.notice.ignored_all",
+        IGNORED_ALL,
         Detail::Key("files.viewer.notice.ignored_all_why"),
     )
 }
@@ -2805,8 +2824,9 @@ mod tests {
     use super::{
         Detail, EmbeddedImages, FULL_CONTEXT, IgnoreMode, Notice, Outside, Rope, atomic_write,
         data_image, diff_context, has_scheme, ignored_notice, is_markdown, local_target,
-        looks_binary, offline_image, outside_write, parse_patch, percent_decode, pick_patch,
-        read_text, rope_lines, save_rope, scroll_share, side_hashes, status_key, untracked_patch,
+        looks_binary, offers_gear, offline_image, outside_write, parse_patch, percent_decode,
+        pick_patch, read_text, rope_lines, save_rope, scroll_share, side_hashes, status_key,
+        untracked_patch,
     };
     use gentle_core::preview;
     use gpui_kit::assets::IconName;
@@ -2855,6 +2875,18 @@ mod tests {
         assert_eq!(fallback, ["-w", "--ignore-blank-lines"]);
         assert_eq!(diff_context(IgnoreMode::None, true), [FULL_CONTEXT]);
         assert!(diff_context(IgnoreMode::None, false).is_empty());
+    }
+
+    #[test]
+    fn the_gear_shows_over_a_diff_and_the_notice_an_ignore_mode_left() {
+        // A diff view showing its diff, or the notice an ignore mode left.
+        assert!(offers_gear(true, true, false));
+        assert!(offers_gear(true, false, true));
+        // Any other diff notice (too large, binary, no changes) has no ⚙,
+        // as before the menu existed.
+        assert!(!offers_gear(true, false, false));
+        // Outside a diff (a file, a Markdown preview) never.
+        assert!(!offers_gear(false, false, false));
     }
 
     #[test]
