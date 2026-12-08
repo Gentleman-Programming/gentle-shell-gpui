@@ -898,8 +898,8 @@ fn a_take_at_the_five_minute_limit_stops_and_sends_by_itself(cx: &mut TestAppCon
 fn the_wave_holds_still_with_reduced_motion() {
     use super::bubble::{BARS, wave_heights};
 
-    let quiet = super::Mic::heard(vec![0.; 3_200]).levels();
-    let loud = super::Mic::heard(vec![0.5; 3_200]).levels();
+    let quiet = super::Mic::heard(vec![0.; 3_200]).levels().levels();
+    let loud = super::Mic::heard(vec![0.5; 3_200]).levels().levels();
     assert_ne!(
         wave_heights(&quiet, false),
         wave_heights(&loud, false),

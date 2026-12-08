@@ -1034,13 +1034,14 @@ impl SessionView {
         let view = cx.entity_id();
         let card = match self.dictation_take(cx) {
             Some(shown) => {
+                let style = dictation::look::current(cx);
                 let wave = match &shown {
                     TakeShown::Recording { levels, .. } => {
                         let levels = levels.clone();
                         let still = cx.reduce_motion();
                         self.live_slots
                             .floating(WAVE, move || {
-                                bubble::wave(&levels, still).into_any_element()
+                                bubble::wave(&levels.levels(), still, &style).into_any_element()
                             })
                             .into_any_element()
                     }
@@ -1048,10 +1049,11 @@ impl SessionView {
                 };
                 bubble::bubble(
                     ID,
-                    &shown,
+                    (&shown).into(),
                     wave,
                     narrow,
                     Some(self.dictation_stop_hint(cx).into()),
+                    &style,
                     cx.listener(|_, _, _, cx| {
                         dictation::stop(cx);
                         cx.notify();

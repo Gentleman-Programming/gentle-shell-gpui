@@ -92,6 +92,8 @@ All are argument-less functions in `crate::shared::ui` that return `Hsla`.
 | `popover_bg()` | background tinted 6.5 %, opaque | Islands, menus, floating cards. |
 | `backdrop()` | black, alpha 0.44 (dark) / 0.25 (light) | Veil behind screens (`scrim`) and shadow color of `island`. |
 
+`ui::WAVE_ECHO` (0.35) is the strength of a voice wave's quiet parts against its own color (a mirrored bar's reflection, the ring's track); it is an opacity, not a color.
+
 "Tinted" is `mix(bg, mix(fg, accent, 0.6), amount)`: the background leaned toward the text with a touch of the accent. `Palette` also has fields without a public function (`window_bg`, `accent_deep`, `on_accent`, `danger_hover`, `danger_active`, `selection`, `scrollbar_hover`) that only `apply_theme` uses.
 
 ### Transparency, Blur and Opacity
@@ -380,7 +382,7 @@ Presentation utilities in the same module: `split_path` (prefix `~/a/b/` and lea
 | `spinner(size, color)` | 800 ms a turn, ~30 fps | linear | The `Loader` icon turning | Loads that stay on screen: running jobs, generative UI and Tower. |
 | `shimmer(text, base, highlight)` | 2000 ms sweep, ~30 fps | smoothstep band | A highlight crossing the text | "Working…", "Thinking…", "Starting gentle-shell…". |
 | `orbit(color, radius)` | 2400 ms a lap, ~30 fps | linear | A short bright streak running clockwise round a rounded box, its tail fading; a radius past half the box runs a circle | Round the composer's action button while the agent works (`petal`, 3 px outside it; Bar's framed Stop by its corners, none for Prompt). |
-| `voice_wave(heights, color)` | ~30 fps while on screen | — | Rounded bars side by side, centred on a 20 px line, each as tall as its height (0–1); heights read again each frame from a live level (`gentle_core::dictation::wave_bars` over the microphone's RMS per 40 ms, smoothed) | The dictation bubble's voice wave (`features/dictation/bubble.rs`), in `petal`; on the composer's live layer as a floating slot. With reduced motion it rests in one shape (the clock's redraw doesn't step it). |
+| `voice_wave(heights, color, style, size)` | ~30 fps while on screen | — | One of five presets (`gentle_core::dictation::WaveStyle`, drawn from `wave_shape`): **Bars** (rounded bars side by side, centred on the line, each as tall as its height 0–1; the default), **Mirrored** (bars rising from the middle line over their reflection at `WAVE_ECHO`), **Line** (a stroke through a point per bar swinging up and down by its height, flat at both ends), **Dots** (one dot per other bar, swelling from 18 % to 40 % of the box) and **Ring** (a ring widening with the newest level round a still core, on a `WAVE_ECHO` track). Every preset reads the same heights and fills the same box (`size`, a `WaveBox`: Normal 20 px tall with 3 px bars 2 px apart, 43 px wide for nine bars; Compact 15/2.5/1.5; Large 28/4/2.5), so switching never moves the bubble; heights read again each frame from a live level (`wave_heights` over the microphone's RMS per 40 ms, smoothed) | The dictation bubble's voice wave (`features/dictation/bubble.rs`), in `petal` or the custom color chosen on Configuration › Dictation › Bubble (`dictation::look`); on the composer's live layer as a floating slot; the Bubble page's preview draws it in place with a sample voice (`preview_levels`). With reduced motion every preset rests in one shape (the clock's redraw doesn't step it). |
 | `spring(t)` | — | — | Spring with ~3 % overshoot | Inside the animator for anything that opens. |
 
 Guidelines:

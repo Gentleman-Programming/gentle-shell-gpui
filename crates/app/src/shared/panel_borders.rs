@@ -81,9 +81,7 @@ pub fn set(choice: PanelBorders, cx: &mut App) {
 /// Pick and save the custom color (its alpha is dropped); every window
 /// redraws with it.
 pub fn set_color(color: Hsla, cx: &mut App) {
-    let Rgba { r, g, b, .. } = color.into();
-    let channel = |v: f32| (v.clamp(0., 1.) * 255.).round() as u32;
-    let rgb = (channel(r) << 16) | (channel(g) << 8) | channel(b);
+    let rgb = to_rgb(color);
     let choice = saved(cx).choice;
     cx.set_global(PanelBordersChoice {
         choice,
@@ -91,6 +89,13 @@ pub fn set_color(color: Hsla, cx: &mut App) {
     });
     cx.refresh_windows();
     save(panel_borders::COLOR_KEY, panel_borders::color_to_json(rgb));
+}
+
+/// `color` as `0xRRGGBB`, its alpha dropped: how a picked color is saved.
+pub fn to_rgb(color: Hsla) -> u32 {
+    let Rgba { r, g, b, .. } = color.into();
+    let channel = |v: f32| (v.clamp(0., 1.) * 255.).round() as u32;
+    (channel(r) << 16) | (channel(g) << 8) | channel(b)
 }
 
 fn save(key: &str, value: serde_json::Value) {

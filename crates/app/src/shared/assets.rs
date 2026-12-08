@@ -406,6 +406,7 @@ mod tests {
             IconName::HardDriveDownload,
             IconName::CirclePower,
             IconName::MessageCircle,
+            IconName::Maximize2,
             IconName::Star,
             IconName::ChevronDown,
             IconName::Cpu,

@@ -7570,3 +7570,232 @@ fn the_drop_veil_hides_the_dictation_wave(cx: &mut TestAppContext) {
     assert!(drawn(cx).contains(&wave), "back once the veil goes");
     backend.stop(&view, cx);
 }
+
+/// S15: the bubble's default look is the bubble as it first came: the
+/// same size, and its Stop and Cancel where they were (measured on the
+/// commit before the look could change, in a 1100 px pane at 100 %).
+#[cfg(unix)]
+#[gpui::test]
+fn the_default_bubble_keeps_today_s_geometry(cx: &mut TestAppContext) {
+    use crate::features::dictation;
+
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    let received = this_machine(cx);
+    view.update(cx, |view, cx| {
+        let deliver = view.dictation_inbox(cx);
+        assert!(dictation::start_heard(
+            cx.entity_id(),
+            dictation::Taker::Composer(deliver),
+            vec![0.3; 3_200],
+            cx,
+        ));
+    });
+    let _preload = received
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    cx.update(|_, cx| gpui_kit::component::Theme::global_mut(cx).font_size = px(16.));
+    cx.simulate_resize(gpui_kit::size(px(1100.), px(760.)));
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let bubble = cx.debug_bounds("composer-dictation-bubble").unwrap();
+    let stop = cx.debug_bounds("composer-dictation-stop").unwrap();
+    let cancel = cx.debug_bounds("composer-dictation-cancel").unwrap();
+    let hint = cx.debug_bounds("composer-dictation-hint").unwrap();
+    // Measured before the look could change.
+    assert_eq!(bubble.size, gpui_kit::size(px(471.), px(38.)));
+    assert_eq!(stop.size, gpui_kit::size(px(69.), px(28.)));
+    assert_eq!(cancel.size, gpui_kit::size(px(22.), px(22.)));
+    assert_eq!(bubble.right() - stop.right(), px(7.));
+    assert_eq!(stop.top() - bubble.top(), px(5.));
+    assert_eq!(stop.left() - cancel.right(), px(4.));
+    assert_eq!(hint.left() - bubble.left(), px(101.));
+    // Today's wave: nine 3 px bars 2 px apart, 20 px tall.
+    let wave = cx
+        .debug_bounds("composer-dictation-wave")
+        .expect("the wave");
+    assert_eq!(wave.size, gpui_kit::size(px(43.), px(20.)));
+    backend.stop(&view, cx);
+}
+
+/// S15: every wave style, in every size and shape, keeps the bubble above
+/// the composer and inside the pane, narrow or wide, at 80, 100 and 150 %
+/// interface size, its wave inside the bubble.
+#[cfg(unix)]
+#[gpui::test]
+fn every_bubble_look_stays_above_the_composer_inside_narrow_and_wide_panes(
+    cx: &mut TestAppContext,
+) {
+    use gentle_core::dictation::{BubbleShape, BubbleSize, BubbleStyle, WaveStyle};
+
+    use crate::features::dictation;
+
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    let received = this_machine(cx);
+    view.update(cx, |view, cx| {
+        let deliver = view.dictation_inbox(cx);
+        assert!(dictation::start_heard(
+            cx.entity_id(),
+            dictation::Taker::Composer(deliver),
+            vec![0.3; 3_200],
+            cx,
+        ));
+    });
+    let _preload = received
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    for wave in WaveStyle::ALL {
+        for (size, shape) in [
+            (BubbleSize::Compact, BubbleShape::Pill),
+            (BubbleSize::Normal, BubbleShape::Rounded),
+            (BubbleSize::Large, BubbleShape::Pill),
+            (BubbleSize::Large, BubbleShape::Rounded),
+        ] {
+            let style = BubbleStyle {
+                wave,
+                size,
+                shape,
+                ..BubbleStyle::default()
+            };
+            cx.update(|_, cx| dictation::look::set_for_test(style, cx));
+            for (width, height) in [(320., 560.), (1100., 760.)] {
+                for scale in [0.8, 1., 1.5] {
+                    cx.update(|_, cx| {
+                        gpui_kit::component::Theme::global_mut(cx).font_size = px(16. * scale)
+                    });
+                    cx.simulate_resize(gpui_kit::size(px(width), px(height)));
+                    cx.update(|window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                    let at = format!("{wave:?} {size:?} {shape:?} at {width} @ {scale}");
+                    let bubble = cx
+                        .debug_bounds("composer-dictation-bubble")
+                        .unwrap_or_else(|| panic!("no bubble: {at}"));
+                    let composer = cx.debug_bounds("composer-box").unwrap();
+                    assert!(
+                        bubble.bottom() <= composer.top(),
+                        "above the composer: {at}"
+                    );
+                    for selector in [
+                        "composer-dictation-bubble",
+                        "composer-dictation-stop",
+                        "composer-dictation-cancel",
+                    ] {
+                        let bounds = cx
+                            .debug_bounds(selector)
+                            .unwrap_or_else(|| panic!("{selector} missing: {at}"));
+                        assert!(
+                            bounds.size.width > px(0.)
+                                && bounds.left() >= px(0.)
+                                && bounds.right() <= px(width)
+                                && bounds.top() >= px(0.),
+                            "{selector} leaves the pane: {at}: {bounds:?}"
+                        );
+                    }
+                    let wave_at = cx.debug_bounds("composer-dictation-wave").unwrap();
+                    assert!(
+                        wave_at.left() >= bubble.left()
+                            && wave_at.right() <= bubble.right()
+                            && wave_at.top() >= bubble.top()
+                            && wave_at.bottom() <= bubble.bottom(),
+                        "the wave inside its bubble: {at}: {wave_at:?} {bubble:?}"
+                    );
+                }
+            }
+        }
+    }
+    backend.stop(&view, cx);
+}
+
+/// S15: waves only (no time, no buttons) shows the wave alone: no clock,
+/// no hint, no Stop or Cancel; the keys still stop it (Enter here). The
+/// time alone off keeps the buttons.
+#[cfg(unix)]
+#[gpui::test]
+fn waves_only_hides_the_time_and_the_buttons(cx: &mut TestAppContext) {
+    use gentle_core::dictation::BubbleStyle;
+
+    use crate::features::dictation;
+
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    let received = this_machine(cx);
+    view.update(cx, |view, cx| {
+        let deliver = view.dictation_inbox(cx);
+        assert!(dictation::start_heard(
+            cx.entity_id(),
+            dictation::Taker::Composer(deliver),
+            vec![0.3; 3_200],
+            cx,
+        ));
+    });
+    let _preload = received
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    cx.simulate_resize(gpui_kit::size(px(1100.), px(760.)));
+    let draw = |style: BubbleStyle, cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            dictation::look::set_for_test(style, cx);
+            let _ = window.draw(cx);
+        });
+    };
+    fn shows(selector: &'static str, cx: &mut VisualTestContext) -> bool {
+        cx.debug_bounds(selector).is_some()
+    }
+
+    draw(BubbleStyle::default(), cx);
+    for selector in [
+        "composer-dictation-clock",
+        "composer-dictation-hint",
+        "composer-dictation-stop",
+        "composer-dictation-cancel",
+    ] {
+        assert!(shows(selector, cx), "{selector} by default");
+    }
+
+    draw(
+        BubbleStyle {
+            show_time: false,
+            ..BubbleStyle::default()
+        },
+        cx,
+    );
+    assert!(!shows("composer-dictation-clock", cx));
+    assert!(!shows("composer-dictation-hint", cx));
+    assert!(shows("composer-dictation-stop", cx));
+    assert!(shows("composer-dictation-cancel", cx));
+
+    draw(
+        BubbleStyle {
+            show_time: false,
+            show_buttons: false,
+            ..BubbleStyle::default()
+        },
+        cx,
+    );
+    assert!(shows("composer-dictation-wave", cx));
+    for selector in [
+        "composer-dictation-clock",
+        "composer-dictation-hint",
+        "composer-dictation-stop",
+        "composer-dictation-cancel",
+    ] {
+        assert!(!shows(selector, cx), "{selector} hidden with waves only");
+    }
+    let bubble = cx.debug_bounds("composer-dictation-bubble").unwrap();
+    let wave = cx.debug_bounds("composer-dictation-wave").unwrap();
+    assert!(
+        bubble.size.width < px(120.),
+        "the bubble hugs its wave: {bubble:?} {wave:?}"
+    );
+    // Enter still stops it: the take is sent.
+    view.update(cx, |view, cx| assert!(view.dictation_enter(cx)));
+    cx.run_until_parked();
+    let sent = received
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    assert_eq!(sent["action"], "transcribe");
+    backend.stop(&view, cx);
+}

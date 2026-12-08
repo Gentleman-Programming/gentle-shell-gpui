@@ -4,7 +4,8 @@
 //! each state allows; and the Language page's: a language code's name in
 //! the interface language ([`language_name`]), the lists it offers
 //! ([`language_choices`], [`preferred_additions`]) and whether preferred
-//! languages can be chosen ([`preferred_state`]). The settings and the
+//! languages can be chosen ([`preferred_state`]) and whether the chosen
+//! model's languages are known yet ([`model_languages`]). The settings and the
 //! state themselves are the server's (`pi_rpc::remote::dictation`); the app
 //! mirrors the state here as [`Phase`] so these rules stay free of the
 //! protocol.
@@ -12,14 +13,18 @@
 //! Then the microphone's (the composer's mic and the page's Test): what it
 //! hears turned into what the server takes ([`downmix`], [`Resampler`],
 //! [`to_pcm16`]), how loud it is ([`LevelMeter`], [`loudness`]) and the
-//! voice wave that shows it ([`wave_bars`]), the recording's clock
-//! ([`clock`]), and a take's steps ([`Takes`]: recording, transcribing,
-//! back to idle; [`mic_press`]).
+//! voice wave that shows it ([`wave_bars`], [`wave_heights`], each
+//! preset's drawing [`wave_shape`]), the recording's clock ([`clock`]),
+//! and a take's steps ([`Takes`]: recording, transcribing, back to idle;
+//! [`mic_press`]).
 //!
 //! Last, the composer's dictation shortcut ([`DictationShortcut`]): the
 //! keys and the mode (Toggle or Hold) saved in the app's `settings.json`,
 //! which keys it may not take ([`shortcut_refusal`]), and what a press or
-//! a release does to the take ([`ShortcutKeys`]).
+//! a release does to the take ([`ShortcutKeys`]); and the recording
+//! bubble's look ([`BubbleStyle`]: wave style, color, size, shape, what it
+//! shows), also the app's, with the preview's sample voice
+//! ([`preview_levels`]).
 
 use std::collections::VecDeque;
 
@@ -447,6 +452,37 @@ pub fn preferred_state(
     }
 }
 
+/// Whether the active model's languages can be listed yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelLanguages {
+    /// No model chosen, or the catalog doesn't list it.
+    NoModel,
+    /// A model is chosen and the catalog hasn't come yet: its languages
+    /// are on their way (a neutral wait, never "choose a model").
+    Loading,
+    /// The catalog lists the chosen model.
+    Known,
+}
+
+/// Whether the chosen model's languages can be listed: `model_chosen`,
+/// `catalog_known` (the server's catalog came) and `in_catalog` (it lists
+/// the chosen model).
+pub fn model_languages(
+    model_chosen: bool,
+    catalog_known: bool,
+    in_catalog: bool,
+) -> ModelLanguages {
+    if !model_chosen {
+        ModelLanguages::NoModel
+    } else if !catalog_known {
+        ModelLanguages::Loading
+    } else if in_catalog {
+        ModelLanguages::Known
+    } else {
+        ModelLanguages::NoModel
+    }
+}
+
 /// Interleaved frames of `channels` channels averaged into one, added to
 /// `out`: what the microphone hears, in mono. A partial frame at the end
 /// is dropped; one channel is copied as it is.
@@ -618,6 +654,119 @@ pub fn wave_bars(levels: &[f32], bars: usize) -> Vec<f32> {
             let reach = away as f32 / half.max(1) as f32;
             let taper = 1. - 0.45 * reach * reach;
             BAR_FLOOR + (1. - BAR_FLOOR) * level * taper
+        })
+        .collect()
+}
+
+/// The level every bar of the resting wave stands at (reduced motion).
+const STILL_LEVEL: f32 = 0.4;
+
+/// The voice wave's `bars` heights for the microphone's `levels` now
+/// ([`wave_bars`]); `still` (reduced motion), a resting shape that doesn't
+/// follow them, so a redraw (the clock's, each second) never steps it.
+pub fn wave_heights(levels: &[f32], bars: usize, still: bool) -> Vec<f32> {
+    if still {
+        return wave_bars(&vec![STILL_LEVEL; bars / 2 + 1], bars);
+    }
+    wave_bars(levels, bars)
+}
+
+/// How much of a mirrored bar its reflection under the line repeats.
+const REFLECTION: f32 = 0.5;
+/// How far the wave line swings from the middle at full height (of half
+/// the box), so its stroke stays inside.
+const LINE_SWING: f32 = 0.9;
+/// The smallest and largest dot, as a share of the box's height.
+pub const DOT_MIN: f32 = 0.18;
+pub const DOT_MAX: f32 = 0.4;
+/// The ring's radius in silence and at full voice, and its still core's,
+/// as a share of the box's height (half of it reaches the edge).
+const RING_MIN: f32 = 0.22;
+const RING_MAX: f32 = 0.46;
+const RING_CORE: f32 = 0.12;
+
+/// A bar's height (from [`BAR_FLOOR`] to 1) as a level from 0 to 1.
+fn bar_level(height: f32) -> f32 {
+    ((height - BAR_FLOOR) / (1. - BAR_FLOOR)).clamp(0., 1.)
+}
+
+/// What a voice wave draws, in shares of its box, for one preset.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WaveShape {
+    /// A bar per height, centred on the middle line (today's wave).
+    Bars(Vec<f32>),
+    /// A bar per height rising from the middle line (its share of the
+    /// upper half) over its reflection (its share of the lower half).
+    Mirrored(Vec<(f32, f32)>),
+    /// A line through these points, `x` and `y` from 0 to 1 (0.5 is the
+    /// middle line), left to right, flat at both ends.
+    Line(Vec<(f32, f32)>),
+    /// A dot per other bar, each as wide as this share of the box's
+    /// height.
+    Dots(Vec<f32>),
+    /// A ring whose radius follows the newest level round a still core,
+    /// both as a share of the box's height.
+    Ring { ring: f32, core: f32 },
+}
+
+/// What preset `style` draws for the bars' `heights` ([`wave_heights`]):
+/// every preset reads the same heights, so each follows the voice and
+/// each rests with reduced motion.
+pub fn wave_shape(style: WaveStyle, heights: &[f32]) -> WaveShape {
+    match style {
+        WaveStyle::Bars => WaveShape::Bars(heights.to_vec()),
+        WaveStyle::Mirrored => WaveShape::Mirrored(
+            heights
+                .iter()
+                .map(|height| (*height, height * REFLECTION))
+                .collect(),
+        ),
+        WaveStyle::Line => {
+            let count = heights.len().max(1) as f32;
+            let mut points = Vec::with_capacity(heights.len() + 2);
+            points.push((0., 0.5));
+            points.extend(heights.iter().enumerate().map(|(ix, height)| {
+                let x = (ix as f32 + 0.5) / count;
+                let swing = height.clamp(0., 1.) * LINE_SWING * 0.5;
+                let y = if ix % 2 == 0 {
+                    0.5 - swing
+                } else {
+                    0.5 + swing
+                };
+                (x, y)
+            }));
+            points.push((1., 0.5));
+            WaveShape::Line(points)
+        }
+        WaveStyle::Dots => WaveShape::Dots(
+            heights
+                .iter()
+                .step_by(2)
+                .map(|height| DOT_MIN + (DOT_MAX - DOT_MIN) * bar_level(*height))
+                .collect(),
+        ),
+        WaveStyle::Ring => {
+            let newest = heights.get(heights.len() / 2).copied().unwrap_or(BAR_FLOOR);
+            WaveShape::Ring {
+                ring: RING_MIN + (RING_MAX - RING_MIN) * bar_level(newest),
+                core: RING_CORE,
+            }
+        }
+    }
+}
+
+/// The levels of a sample voice at `seconds`, `keep` of them a level
+/// window (40 ms) apart, oldest first, each from 0 to 1: syllables inside
+/// phrases, for the bubble's preview where no microphone listens.
+pub fn preview_levels(seconds: f32, keep: usize) -> Vec<f32> {
+    use std::f32::consts::TAU;
+    (0..keep)
+        .rev()
+        .map(|back| {
+            let t = seconds - back as f32 * 0.04;
+            let syllable = (TAU * 2.3 * t).sin().abs();
+            let phrase = 0.55 + 0.45 * (TAU * 0.31 * t).sin();
+            (0.08 + 0.85 * syllable * phrase).clamp(0., 1.)
         })
         .collect()
 }
@@ -900,6 +1049,200 @@ fn function_key(key: &str) -> bool {
     key.strip_prefix('f')
         .and_then(|n| n.parse::<u8>().ok())
         .is_some_and(|n| (1..=24).contains(&n))
+}
+
+/// Key of the app's `settings.json` that holds the recording bubble's
+/// look ([`BubbleStyle`]).
+pub const BUBBLE_SETTINGS_KEY: &str = "dictationBubble";
+
+/// How the bubble draws the voice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WaveStyle {
+    /// Bars centred on a line (the bubble's first wave).
+    #[default]
+    Bars,
+    /// Bars rising from a line over their reflection.
+    Mirrored,
+    /// A line swinging with the voice.
+    Line,
+    /// Dots swelling with the voice.
+    Dots,
+    /// A ring widening with the voice.
+    Ring,
+}
+
+/// What color the voice wave takes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BubbleColor {
+    /// The theme's accent (`petal`), following the theme.
+    #[default]
+    Accent,
+    /// The color the user picked ([`BubbleStyle::custom_color`]).
+    Custom,
+}
+
+/// How big the bubble is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BubbleSize {
+    Compact,
+    #[default]
+    Normal,
+    Large,
+}
+
+/// The bubble's corners and buttons.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BubbleShape {
+    /// The floating cards' rounded corners and the buttons' own.
+    #[default]
+    Rounded,
+    /// Fully round ends, round buttons too.
+    Pill,
+}
+
+/// Names saved for each choice, in its order; reading takes the first
+/// whose name matches, and anything else is the default.
+macro_rules! named {
+    ($kind:ty, [$($value:path => $name:literal),+ $(,)?]) => {
+        impl $kind {
+            pub const ALL: [$kind; [$($name),+].len()] = [$($value),+];
+
+            /// Its name in `settings.json`.
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $($value => $name),+
+                }
+            }
+
+            fn parse(value: &Value) -> Self {
+                let name = value.as_str().unwrap_or_default();
+                Self::ALL
+                    .into_iter()
+                    .find(|each| each.as_str() == name)
+                    .unwrap_or_default()
+            }
+        }
+    };
+}
+
+named!(WaveStyle, [
+    WaveStyle::Bars => "bars",
+    WaveStyle::Mirrored => "mirrored",
+    WaveStyle::Line => "line",
+    WaveStyle::Dots => "dots",
+    WaveStyle::Ring => "ring",
+]);
+named!(BubbleColor, [BubbleColor::Accent => "accent", BubbleColor::Custom => "custom"]);
+named!(BubbleSize, [
+    BubbleSize::Compact => "compact",
+    BubbleSize::Normal => "normal",
+    BubbleSize::Large => "large",
+]);
+named!(BubbleShape, [BubbleShape::Rounded => "rounded", BubbleShape::Pill => "pill"]);
+
+/// The voice wave's box at 100 % interface size, in px: how tall it is,
+/// how wide each bar is and how far apart they stand.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WaveBox {
+    pub height: f32,
+    pub bar: f32,
+    pub gap: f32,
+}
+
+impl WaveBox {
+    /// How wide `bars` bars stand side by side: every preset takes this
+    /// width, so changing it never moves the rest of the bubble.
+    pub fn width(self, bars: usize) -> f32 {
+        let bars = bars as f32;
+        bars * self.bar + (bars - 1.).max(0.) * self.gap
+    }
+}
+
+impl BubbleSize {
+    /// Its wave's box; Normal is the bubble's first wave.
+    pub fn wave_box(self) -> WaveBox {
+        match self {
+            BubbleSize::Compact => WaveBox {
+                height: 15.,
+                bar: 2.5,
+                gap: 1.5,
+            },
+            BubbleSize::Normal => WaveBox {
+                height: 20.,
+                bar: 3.,
+                gap: 2.,
+            },
+            BubbleSize::Large => WaveBox {
+                height: 28.,
+                bar: 4.,
+                gap: 2.5,
+            },
+        }
+    }
+}
+
+/// The recording bubble's look, saved in the app's `settings.json`
+/// ([`BUBBLE_SETTINGS_KEY`]); the default is the bubble as it first came.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BubbleStyle {
+    pub wave: WaveStyle,
+    pub color: BubbleColor,
+    /// The custom color, `0xRRGGBB`, once one was picked; kept while the
+    /// accent is used, so choosing Custom again brings it back.
+    pub custom_color: Option<u32>,
+    pub size: BubbleSize,
+    pub shape: BubbleShape,
+    /// The recording's clock (and how the shortcut stops it, beside it).
+    pub show_time: bool,
+    /// Stop and Cancel; without them the shortcut, the mic, Enter and Esc
+    /// still stop or cancel.
+    pub show_buttons: bool,
+}
+
+impl Default for BubbleStyle {
+    fn default() -> Self {
+        Self {
+            wave: WaveStyle::default(),
+            color: BubbleColor::default(),
+            custom_color: None,
+            size: BubbleSize::default(),
+            shape: BubbleShape::default(),
+            show_time: true,
+            show_buttons: true,
+        }
+    }
+}
+
+impl BubbleStyle {
+    /// The saved value: each field read on its own, anything missing or
+    /// unknown its default.
+    pub fn from_json(value: &Value) -> Self {
+        let flag = |key: &str| value[key].as_bool().unwrap_or(true);
+        Self {
+            wave: WaveStyle::parse(&value["wave"]),
+            color: BubbleColor::parse(&value["color"]),
+            custom_color: crate::panel_borders::color_from_json(Some(&value["customColor"])),
+            size: BubbleSize::parse(&value["size"]),
+            shape: BubbleShape::parse(&value["shape"]),
+            show_time: flag("showTime"),
+            show_buttons: flag("showButtons"),
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut value = json!({
+            "wave": self.wave.as_str(),
+            "color": self.color.as_str(),
+            "size": self.size.as_str(),
+            "shape": self.shape.as_str(),
+            "showTime": self.show_time,
+            "showButtons": self.show_buttons,
+        });
+        if let Some(rgb) = self.custom_color {
+            value["customColor"] = crate::panel_borders::color_to_json(rgb);
+        }
+        value
+    }
 }
 
 /// What a press or a release of the shortcut does to the take.
@@ -1697,6 +2040,232 @@ mod tests {
                 ..installed
             }),
             ModelActions::default()
+        );
+    }
+
+    /// T9b follow-up: with a model chosen, its languages are loading
+    /// until the catalog comes (never "choose a model"); a catalog that
+    /// doesn't list it, or no model, is no model.
+    #[test]
+    fn a_chosen_model_s_languages_load_before_the_catalog_comes() {
+        use ModelLanguages::*;
+        assert_eq!(model_languages(true, false, false), Loading);
+        assert_eq!(model_languages(true, true, true), Known);
+        assert_eq!(model_languages(true, true, false), NoModel);
+        assert_eq!(model_languages(false, false, false), NoModel);
+        assert_eq!(model_languages(false, true, false), NoModel);
+    }
+
+    /// S15: a file that never saved the bubble's look, or saved nonsense,
+    /// reads as today's bubble: bars in the theme's accent, normal size,
+    /// rounded, with the time and the buttons.
+    #[test]
+    fn the_bubble_s_look_defaults_to_today_s_bubble() {
+        let today = BubbleStyle {
+            wave: WaveStyle::Bars,
+            color: BubbleColor::Accent,
+            custom_color: None,
+            size: BubbleSize::Normal,
+            shape: BubbleShape::Rounded,
+            show_time: true,
+            show_buttons: true,
+        };
+        assert_eq!(BubbleStyle::default(), today);
+        assert_eq!(BubbleStyle::from_json(&Value::Null), today);
+        assert_eq!(BubbleStyle::from_json(&json!("pill")), today);
+        assert_eq!(
+            BubbleStyle::from_json(&json!({
+                "wave": "spiral",
+                "color": 3,
+                "customColor": "red",
+                "size": "huge",
+                "shape": "",
+                "showTime": "no",
+                "showButtons": null
+            })),
+            today,
+            "each unknown value reads as its default"
+        );
+        assert_eq!(BUBBLE_SETTINGS_KEY, "dictationBubble");
+    }
+
+    /// S15: every choice is saved by name and read back as it was; the
+    /// custom color is kept as "#rrggbb" even while the accent is used.
+    #[test]
+    fn the_bubble_s_look_is_saved_and_read_back() {
+        assert_eq!(
+            BubbleStyle::default().to_json(),
+            json!({
+                "wave": "bars",
+                "color": "accent",
+                "size": "normal",
+                "shape": "rounded",
+                "showTime": true,
+                "showButtons": true
+            })
+        );
+        for wave in WaveStyle::ALL {
+            for size in BubbleSize::ALL {
+                for shape in BubbleShape::ALL {
+                    let style = BubbleStyle {
+                        wave,
+                        color: BubbleColor::Custom,
+                        custom_color: Some(0x12_ab_ef),
+                        size,
+                        shape,
+                        show_time: false,
+                        show_buttons: false,
+                    };
+                    assert_eq!(BubbleStyle::from_json(&style.to_json()), style);
+                }
+            }
+        }
+        let kept = BubbleStyle {
+            custom_color: Some(0xff_00_80),
+            ..BubbleStyle::default()
+        };
+        assert_eq!(kept.to_json()["customColor"], "#ff0080");
+        assert_eq!(BubbleStyle::from_json(&kept.to_json()), kept);
+        assert_eq!(
+            [
+                WaveStyle::Bars,
+                WaveStyle::Mirrored,
+                WaveStyle::Line,
+                WaveStyle::Dots,
+                WaveStyle::Ring
+            ]
+            .map(WaveStyle::as_str),
+            ["bars", "mirrored", "line", "dots", "ring"]
+        );
+    }
+
+    /// S15: the normal size is today's wave box (20 px tall, 3 px bars
+    /// 2 px apart, nine bars 43 px wide); compact is smaller and large
+    /// larger in every measure.
+    #[test]
+    fn the_normal_wave_box_is_today_s() {
+        let normal = BubbleSize::Normal.wave_box();
+        assert_eq!(
+            normal,
+            WaveBox {
+                height: 20.,
+                bar: 3.,
+                gap: 2.
+            }
+        );
+        assert_eq!(normal.width(9), 43.);
+        let compact = BubbleSize::Compact.wave_box();
+        let large = BubbleSize::Large.wave_box();
+        for (small, big) in [(compact, normal), (normal, large)] {
+            assert!(small.height < big.height);
+            assert!(small.bar < big.bar);
+            assert!(small.gap <= big.gap);
+            assert!(small.width(9) < big.width(9));
+        }
+    }
+
+    /// S15: each preset's drawing follows the bars' heights: bars as they
+    /// are; mirrored bars over a shorter reflection; a line that swings
+    /// up and down by each height, flat at its ends; dots that swell; a
+    /// ring that widens with the newest level. Everything stays inside the
+    /// wave's box.
+    #[test]
+    fn each_wave_style_follows_the_bars_heights() {
+        let quiet = wave_bars(&[0.; 5], 9);
+        let loud = wave_bars(&[1.; 5], 9);
+        assert_eq!(
+            wave_shape(WaveStyle::Bars, &loud),
+            WaveShape::Bars(loud.clone())
+        );
+
+        let WaveShape::Mirrored(pairs) = wave_shape(WaveStyle::Mirrored, &loud) else {
+            panic!("mirrored")
+        };
+        assert_eq!(pairs.len(), 9);
+        for ((up, down), height) in pairs.iter().zip(&loud) {
+            assert_eq!(up, height);
+            assert!(*down < *up && *down > 0., "{down} under {up}");
+        }
+
+        let swing = |heights: &[f32]| {
+            let WaveShape::Line(points) = wave_shape(WaveStyle::Line, heights) else {
+                panic!("line")
+            };
+            points
+        };
+        let (soft, strong) = (swing(&quiet), swing(&loud));
+        assert_eq!(strong.len(), 9 + 2, "a point per bar, and both ends");
+        assert_eq!(strong.first(), Some(&(0., 0.5)));
+        assert_eq!(strong.last(), Some(&(1., 0.5)));
+        assert!(strong.windows(2).all(|w| w[0].0 < w[1].0), "left to right");
+        for (ix, (&(_, a), &(_, b))) in soft.iter().zip(&strong).enumerate().skip(1).take(9) {
+            assert!(
+                (b - 0.5).abs() > (a - 0.5).abs(),
+                "louder swings wider at {ix}"
+            );
+            assert!((0. ..=1.).contains(&b), "{b}");
+            let up = ix % 2 == 1;
+            assert_eq!(b < 0.5, up, "alternates up and down at {ix}");
+        }
+
+        let dots = |heights: &[f32]| {
+            let WaveShape::Dots(sizes) = wave_shape(WaveStyle::Dots, heights) else {
+                panic!("dots")
+            };
+            sizes
+        };
+        let (small, big) = (dots(&quiet), dots(&loud));
+        assert_eq!(big.len(), 5, "every other bar");
+        for (a, b) in small.iter().zip(&big) {
+            assert!(a < b && *a > 0. && *b <= DOT_MAX, "{a} {b}");
+        }
+
+        let ring = |heights: &[f32]| match wave_shape(WaveStyle::Ring, heights) {
+            WaveShape::Ring { ring, core } => (ring, core),
+            other => panic!("{other:?}"),
+        };
+        let ((calm, core), (wide, _)) = (ring(&quiet), ring(&loud));
+        assert!(
+            core < calm && calm < wide && wide <= 0.5,
+            "{core} {calm} {wide}"
+        );
+    }
+
+    /// S15: with reduced motion every preset rests in one shape, whatever
+    /// the microphone hears; otherwise it follows the voice.
+    #[test]
+    fn every_wave_style_holds_still_with_reduced_motion() {
+        let quiet = [0.; 5];
+        let loud = [0.9, 0.2, 0.7, 1.0, 0.4];
+        for style in WaveStyle::ALL {
+            assert_ne!(
+                wave_shape(style, &wave_heights(&quiet, 9, false)),
+                wave_shape(style, &wave_heights(&loud, 9, false)),
+                "{style:?} follows the voice"
+            );
+            assert_eq!(
+                wave_shape(style, &wave_heights(&quiet, 9, true)),
+                wave_shape(style, &wave_heights(&loud, 9, true)),
+                "{style:?} holds still"
+            );
+        }
+    }
+
+    /// S15: the preview's sample voice gives as many levels as asked, each
+    /// from 0 to 1, and moves as time goes on.
+    #[test]
+    fn the_preview_s_sample_voice_moves_within_its_range() {
+        let now = preview_levels(1.25, 5);
+        assert_eq!(now.len(), 5);
+        assert!(
+            now.iter().all(|level| (0. ..=1.).contains(level)),
+            "{now:?}"
+        );
+        assert_ne!(now, preview_levels(1.6, 5));
+        assert_eq!(
+            now,
+            preview_levels(1.25, 5),
+            "the same moment, the same voice"
         );
     }
 }

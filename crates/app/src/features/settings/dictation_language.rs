@@ -7,10 +7,11 @@
 //! time they are saved; its download shows here. Both are the server's
 //! settings, changed through `dictation::change`.
 
-use gentle_core::dictation::{self as rules, LanguageChoice, PreferredState};
+use gentle_core::dictation::{self as rules, LanguageChoice, ModelLanguages, PreferredState};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use pi_rpc::remote::dictation::{CatalogEntry, MAX_PREFERRED};
@@ -40,25 +41,46 @@ pub(super) fn pick_language(code: Option<String>, cx: &mut App) {
     }
 }
 
+/// The preferred languages as they will stand: a change sent and not yet
+/// said back counts, so quick changes build on each other.
+fn preferred_now(cx: &App) -> Vec<String> {
+    dictation::get(cx)
+        .map(|state| state.preferred_languages())
+        .unwrap_or_default()
+}
+
 /// Prefer `code` too, after the ones preferred already (at most
 /// [`MAX_PREFERRED`], no repeats).
 pub(super) fn prefer_language(code: String, cx: &mut App) {
-    let mut preferred = settings(cx).preferred_languages;
+    let mut preferred = preferred_now(cx);
     if preferred.contains(&code) || preferred.len() >= MAX_PREFERRED {
         return;
     }
     preferred.push(code);
-    dictation::change(json!({ "preferredLanguages": preferred }), cx);
+    dictation::change_preferred(preferred, cx);
 }
 
 /// Stop preferring `code`.
 pub(super) fn unprefer_language(code: &str, cx: &mut App) {
-    let mut preferred = settings(cx).preferred_languages;
+    let mut preferred = preferred_now(cx);
     let before = preferred.len();
     preferred.retain(|each| each != code);
     if preferred.len() != before {
-        dictation::change(json!({ "preferredLanguages": preferred }), cx);
+        dictation::change_preferred(preferred, cx);
     }
+}
+
+/// Whether the chosen model's languages can be listed yet.
+fn model_languages(cx: &App) -> ModelLanguages {
+    let Some(state) = dictation::get(cx) else {
+        return ModelLanguages::NoModel;
+    };
+    let chosen = state.status().and_then(|s| s.settings.model.clone());
+    rules::model_languages(
+        chosen.is_some(),
+        state.catalog_known(),
+        chosen.is_some_and(|model| state.catalog().iter().any(|m| m.id == model)),
+    )
 }
 
 impl SettingsView {
@@ -96,10 +118,11 @@ impl SettingsView {
             .find(|(code, _)| *code == current)
             .map(|(_, label)| label.clone())
             .unwrap_or_default();
-        let hint = if model.is_some() {
-            "settings.dictation.language.hint"
-        } else {
-            "settings.dictation.language.no_model"
+        let languages = model_languages(cx);
+        let hint = match languages {
+            ModelLanguages::Known => "settings.dictation.language.hint",
+            ModelLanguages::Loading => "settings.dictation.language.loading",
+            ModelLanguages::NoModel => "settings.dictation.language.no_model",
         };
         let picker = ActionButton::new("dictation-language-select")
             .debug_selector(|| "dictation-language-select".into())
@@ -108,6 +131,7 @@ impl SettingsView {
             .label(shown)
             .dropdown_caret(true)
             .disabled(!connected)
+            .loading(languages == ModelLanguages::Loading)
             .dropdown_menu(move |menu, _, _| {
                 entries.iter().fold(
                     menu.scrollable(true).max_h(px(MENU_HEIGHT)),
@@ -131,6 +155,9 @@ impl SettingsView {
                 language::text(cx, "settings.dictation.language.title"),
                 Some(language::text(cx, hint).into()),
                 div()
+                    .when(languages == ModelLanguages::Loading, |picker| {
+                        picker.debug_selector(|| "dictation-language-loading".into())
+                    })
                     .w(rems(240. / 16.))
                     .max_w_full()
                     .min_w_0()
@@ -155,6 +182,7 @@ impl SettingsView {
             .as_ref()
             .map(|m| m.languages.clone())
             .unwrap_or_default();
+        let loading = model_languages(cx) == ModelLanguages::Loading;
         let state = rules::preferred_state(
             settings.model.is_some(),
             status
@@ -163,8 +191,8 @@ impl SettingsView {
             model.as_ref().map(|m| m.language_hint),
             settings.language.is_none(),
         );
-        let open = connected && state == PreferredState::Open;
-        let preferred = settings.preferred_languages.clone();
+        let open = connected && !loading && state == PreferredState::Open;
+        let preferred = preferred_now(cx);
         let full = preferred.len() >= MAX_PREFERRED;
         let additions = rules::preferred_additions(&codes, &preferred, &ui_language);
 
@@ -215,6 +243,8 @@ impl SettingsView {
                 )
             });
         let why = match state {
+            // While the model's languages load, no reason: they're coming.
+            _ if loading => None,
             PreferredState::Open => None,
             PreferredState::NoModel => Some("settings.dictation.preferred.no_model"),
             PreferredState::DetectsAlone => Some("settings.dictation.preferred.detects_alone"),
@@ -231,6 +261,18 @@ impl SettingsView {
                 .pt_2()
                 .child(note(Tone::Info, language::text(cx, key)))
         }))
+        .when(loading, |section| {
+            section.child(
+                h_flex()
+                    .debug_selector(|| "dictation-preferred-loading".into())
+                    .pt_2()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(ui::muted())
+                    .child(Spinner::new().xsmall().color(ui::muted()))
+                    .child(language::text(cx, "settings.dictation.language.loading")),
+            )
+        })
         .child(
             stacked(
                 language::text(cx, "settings.dictation.preferred.title"),

@@ -8,16 +8,16 @@
 //! Unload); the text style (the spoken and preferred languages are
 //! `dictation_language.rs`'s); a Test that records from the microphone,
 //! transcribes through the composer's own path and shows the text with how
-//! long it took and in which language; and the recording bubble's look
-//! (filled in later). Everything here is this machine's
+//! long it took and in which language (the recording bubble's look is
+//! `dictation_bubble.rs`'s). Everything else here is this machine's
 //! server's (`features::dictation`): the page shows what it last said and
 //! asks it to change, and every answer redraws it. Except the Shortcut,
-//! the composer's own keys (`dictation::shortcut`), which the app keeps in
-//! its `settings.json`.
+//! the composer's own keys (`dictation::shortcut`), and the bubble's look,
+//! which the app keeps in its `settings.json`.
 
 use gentle_core::dictation::{
-    self as rules, DEFAULT_SHORTCUT_KEYS, DictationShortcut, ModelState, Phase, ShortcutMode,
-    ShortcutRefusal, StateLabel, engine_actions, model_actions,
+    self as rules, BubbleStyle, DEFAULT_SHORTCUT_KEYS, DictationShortcut, ModelState, Phase,
+    ShortcutMode, ShortcutRefusal, StateLabel, engine_actions, model_actions,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::spinner::Spinner;
@@ -31,6 +31,7 @@ use pi_rpc::remote::dictation::{
 use serde_json::json;
 
 use super::SettingsView;
+use super::dictation_bubble::BubbleColorPicker;
 use super::layout::{Tone, actions, control, note, row_line, section_described, setting};
 use crate::features::dictation::{self, Dictation, TakeShown, Taker, bubble, shortcut};
 use crate::shared::button::ActionButton;
@@ -43,6 +44,8 @@ const LANGUAGES_SHOWN: usize = 4;
 pub(super) struct DictationUi {
     /// Record new keys waits for the shortcut's keys.
     shortcut_capture: Option<ShortcutCapture>,
+    /// The Bubble page's custom wave color.
+    pub(super) bubble_color: BubbleColorPicker,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -54,7 +57,7 @@ struct ShortcutCapture {
 }
 
 impl DictationUi {
-    pub(super) fn new(cx: &mut Context<SettingsView>) -> Self {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<SettingsView>) -> Self {
         // A Test still recording when the view goes stops with it (a change
         // of page stops it too: `navigate_to`).
         let page = cx.entity_id();
@@ -63,6 +66,7 @@ impl DictationUi {
         })];
         Self {
             shortcut_capture: None,
+            bubble_color: BubbleColorPicker::new(window, cx),
             _subscriptions: subscriptions,
         }
     }
@@ -667,18 +671,26 @@ impl SettingsView {
         let tested = state.and_then(|d| d.tested().cloned());
         let control = match shown {
             Some(shown) => {
+                // The chosen look, with its buttons always: the Test has no
+                // shortcut to stop it.
+                let style = BubbleStyle {
+                    show_buttons: true,
+                    ..dictation::look::current(cx)
+                };
                 let wave = match &shown {
                     TakeShown::Recording { levels, .. } => {
-                        bubble::wave(levels, cx.reduce_motion()).into_any_element()
+                        bubble::wave(&levels.levels(), cx.reduce_motion(), &style)
+                            .into_any_element()
                     }
                     TakeShown::Transcribing => div().into_any_element(),
                 };
                 h_flex().child(bubble::bubble(
                     "dictation-test",
-                    &shown,
+                    (&shown).into(),
                     wave,
                     false,
                     None,
+                    &style,
                     |_, _, cx| dictation::stop(cx),
                     move |_, _, cx| {
                         dictation::cancel_take(page, cx);
@@ -754,23 +766,6 @@ impl SettingsView {
         })
         .children(problem.map(|problem| note(Tone::Danger, problem)))
         .children(result)
-    }
-
-    /// The recording bubble: what it is; its customization comes later.
-    pub(super) fn dictation_bubble_section(&self, cx: &mut Context<Self>) -> Div {
-        section_described(
-            IconName::MessageCircle,
-            language::text(cx, "settings.dictation.bubble.section"),
-            language::text(cx, "settings.dictation.bubble.description"),
-        )
-        .child(
-            div()
-                .debug_selector(|| "dictation-bubble-soon".into())
-                .child(note(
-                    Tone::Info,
-                    language::text(cx, "settings.dictation.bubble.soon"),
-                )),
-        )
     }
 }
 
@@ -1311,7 +1306,18 @@ mod tests {
                 "dictation-test-start",
             ],
         ),
-        (SettingsPage::DictationBubble, &["dictation-bubble-soon"]),
+        (
+            SettingsPage::DictationBubble,
+            &[
+                "dictation-bubble-preview",
+                "dictation-bubble-wave-4",
+                "dictation-bubble-color",
+                "dictation-bubble-size",
+                "dictation-bubble-shape",
+                "dictation-bubble-time",
+                "dictation-bubble-buttons",
+            ],
+        ),
     ];
 
     /// S14: each Dictation page keeps its actions inside the window, narrow
@@ -1548,8 +1554,13 @@ mod tests {
         cx.simulate_click(at, gpui_kit::Modifiers::default());
         assert_eq!(
             change_in(next(&received)),
-            json!({"preferredLanguages": ["pt-BR"]})
+            json!({"preferredLanguages": ["pt-BR", "en"]}),
+            "built on the addition sent before"
         );
+        // The server says the list back.
+        let mut echoed = a_status();
+        echoed.settings.preferred_languages = ["pt-BR", "en"].map(String::from).to_vec();
+        draw(&echoed, &mut cx);
 
         let mut parakeet = a_status();
         parakeet.settings.model = Some("parakeet".into());
@@ -1587,6 +1598,131 @@ mod tests {
             change_in(next(&received)),
             json!({"preferredLanguages": ["es"]})
         );
+    }
+
+    /// T9b follow-up: two quick Add language clicks are both kept: the
+    /// second adds to the first one sent, not to the list the server last
+    /// echoed; a stale echo doesn't lose a pending one; once the server
+    /// says the list, or refuses it, its word counts again.
+    #[gpui::test]
+    fn two_quick_additions_are_both_kept(cx: &mut TestAppContext) {
+        use super::super::dictation_language::{prefer_language, unprefer_language};
+        use crate::features::dictation;
+        use crate::features::workspace::{isolated_with_shell, settings_capture_window};
+        use serde_json::json;
+        if isolated_with_shell(
+            "features::settings::dictation::tests::two_quick_additions_are_both_kept",
+            false,
+        ) {
+            return;
+        }
+        let (settings, mut cx) = settings_capture_window(cx);
+        let received = cx.update(|_, cx| dictation::fake_server(cx));
+        cx.update(|window, cx| {
+            say(&a_status(), cx);
+            settings.update(cx, |this, cx| {
+                this.navigate_to(SettingsPage::DictationLanguage, cx)
+            });
+            let _ = window.draw(cx);
+        });
+        while received
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_ok()
+        {}
+        cx.update(|_, cx| prefer_language("en".into(), cx));
+        cx.update(|_, cx| prefer_language("fr".into(), cx));
+        assert_eq!(
+            change_in(next(&received)),
+            json!({"preferredLanguages": ["es", "pt-BR", "en"]})
+        );
+        assert_eq!(
+            change_in(next(&received)),
+            json!({"preferredLanguages": ["es", "pt-BR", "en", "fr"]}),
+            "the second keeps the first"
+        );
+        // The echo of the first comes: the second is still on its way.
+        let mut first = a_status();
+        first.settings.preferred_languages = ["es", "pt-BR", "en"].map(String::from).to_vec();
+        cx.update(|_, cx| say(&first, cx));
+        cx.update(|_, cx| unprefer_language("es", cx));
+        assert_eq!(
+            change_in(next(&received)),
+            json!({"preferredLanguages": ["pt-BR", "en", "fr"]})
+        );
+        // The server says the list: its word counts.
+        let mut both = a_status();
+        both.settings.preferred_languages = ["pt-BR", "en", "fr"].map(String::from).to_vec();
+        cx.update(|_, cx| say(&both, cx));
+        cx.update(|_, cx| prefer_language("de".into(), cx));
+        assert_eq!(
+            change_in(next(&received)),
+            json!({"preferredLanguages": ["pt-BR", "en", "fr", "de"]})
+        );
+        // Refused: the list the server holds counts again.
+        cx.update(|_, cx| {
+            assert!(dictation::heard(
+                &json!({"type": "error", "id": "dictation:change:preferred", "message": "too many"}),
+                cx
+            ));
+        });
+        cx.update(|_, cx| prefer_language("it".into(), cx));
+        assert_eq!(
+            change_in(next(&received)),
+            json!({"preferredLanguages": ["pt-BR", "en", "fr", "it"]})
+        );
+    }
+
+    /// T9b follow-up: with a model chosen, the Language page waits for
+    /// the catalog with a neutral line, never "choose a model"; once the
+    /// catalog comes the list opens. With no model chosen it says so.
+    #[gpui::test]
+    fn the_language_page_waits_for_the_catalog_without_asking_for_a_model(cx: &mut TestAppContext) {
+        use crate::features::dictation;
+        use crate::features::workspace::{isolated_with_shell, settings_capture_window};
+        if isolated_with_shell(
+            "features::settings::dictation::tests::the_language_page_waits_for_the_catalog_without_asking_for_a_model",
+            false,
+        ) {
+            return;
+        }
+        let (settings, mut cx) = settings_capture_window(cx);
+        cx.simulate_resize(size(px(1280.), px(1400.)));
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|window, cx| {
+                settings.update(cx, |this, cx| {
+                    this.navigate_to(SettingsPage::DictationLanguage, cx)
+                });
+                let _ = window.draw(cx);
+            });
+        };
+        // The status first, the catalog not yet.
+        cx.update(|_, cx| {
+            assert!(dictation::heard(&wire::dictation_status(&a_status()), cx));
+        });
+        draw(&mut cx);
+        assert!(cx.debug_bounds("dictation-language-loading").is_some());
+        assert!(cx.debug_bounds("dictation-preferred-loading").is_some());
+        assert!(
+            cx.debug_bounds("dictation-preferred-note").is_none(),
+            "no reason while it loads"
+        );
+        cx.update(|_, cx| {
+            assert!(dictation::heard(&wire::dictation_catalog(&a_catalog()), cx));
+        });
+        draw(&mut cx);
+        assert!(cx.debug_bounds("dictation-language-loading").is_none());
+        assert!(cx.debug_bounds("dictation-preferred-loading").is_none());
+        assert!(
+            cx.debug_bounds("dictation-preferred-note").is_none(),
+            "open"
+        );
+        // No model chosen: that is the reason.
+        let mut none = a_status();
+        none.settings.model = None;
+        cx.update(|_, cx| say(&none, cx));
+        draw(&mut cx);
+        assert!(cx.debug_bounds("dictation-language-loading").is_none());
+        assert!(cx.debug_bounds("dictation-preferred-note").is_some());
     }
 
     /// S13: the language identification model's download, which the
@@ -1854,6 +1990,53 @@ mod tests {
             saved_shortcut(),
             Some(json!({"keys": "ctrl-shift-space", "mode": "hold"}))
         );
+    }
+
+    /// S15: the Test's bubble takes the look chosen (its wave style and
+    /// size), but keeps Stop and Cancel: the page has no shortcut.
+    #[gpui::test]
+    fn the_test_bubble_takes_the_chosen_look_with_its_buttons(cx: &mut TestAppContext) {
+        use crate::features::dictation::{self, Taker, look};
+        use crate::features::workspace::{isolated_with_shell, settings_capture_window};
+        use gentle_core::dictation::{BubbleSize, BubbleStyle, WaveStyle};
+        if isolated_with_shell(
+            "features::settings::dictation::tests::the_test_bubble_takes_the_chosen_look_with_its_buttons",
+            false,
+        ) {
+            return;
+        }
+        let (settings, mut cx) = settings_capture_window(cx);
+        let _server = cx.update(|_, cx| dictation::fake_server(cx));
+        let page = settings.entity_id();
+        cx.update(|window, cx| {
+            look::set_for_test(
+                BubbleStyle {
+                    wave: WaveStyle::Ring,
+                    size: BubbleSize::Large,
+                    show_time: false,
+                    show_buttons: false,
+                    ..BubbleStyle::default()
+                },
+                cx,
+            );
+            say(&a_status(), cx);
+            settings.update(cx, |this, cx| {
+                this.navigate_to(SettingsPage::DictationInput, cx)
+            });
+            assert!(dictation::start_heard(
+                page,
+                Taker::Test,
+                vec![0.2; 1_600],
+                cx
+            ));
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("voice-wave-ring").is_some());
+        let wave = cx.debug_bounds("dictation-test-wave").unwrap();
+        assert_eq!(wave.size, size(px(56.), px(28.)), "the large wave");
+        assert!(cx.debug_bounds("dictation-test-clock").is_none());
+        assert!(cx.debug_bounds("dictation-test-stop").is_some());
+        assert!(cx.debug_bounds("dictation-test-cancel").is_some());
     }
 
     /// A2: a Test still recording when the page changes ends with it, so the

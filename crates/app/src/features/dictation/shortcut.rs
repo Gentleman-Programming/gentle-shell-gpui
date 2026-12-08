@@ -15,8 +15,10 @@ struct Chosen(DictationShortcut);
 
 impl Global for Chosen {}
 
-/// Read the saved shortcut into a global.
+/// Read the saved shortcut into a global, and the bubble's look with it
+/// (`super::look`): what the app keeps of dictation, read at start.
 pub fn init(cx: &mut App) {
+    super::look::init(cx);
     let saved = crate::shared::themes::store_path()
         .and_then(|path| {
             crate::shared::themes::read_key(&path, gentle_core::dictation::SHORTCUT_SETTINGS_KEY)

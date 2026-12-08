@@ -22,6 +22,7 @@ mod claude;
 mod devices;
 mod diagnostics;
 mod dictation;
+mod dictation_bubble;
 mod dictation_language;
 mod events;
 mod fonts;
@@ -163,7 +164,7 @@ pub struct SettingsView {
     runs_on: runs_on::RunsOn,
     /// Remote access: the fields typed into and why one was refused.
     remote: remote::RemoteUi,
-    /// Dictation: the fixed language as typed and why it was refused.
+    /// Dictation: the shortcut being recorded and the bubble's color picker.
     dictation: dictation::DictationUi,
     /// The anonymous-usage-telemetry consent (`get_telemetry`,
     /// `set_telemetry`), which gentle-ai owns.
@@ -336,7 +337,7 @@ impl SettingsView {
             sign_ins: sign_ins::SignIns::default(),
             runs_on: runs_on::RunsOn::new(window, cx),
             remote: remote::RemoteUi::new(window, cx),
-            dictation: dictation::DictationUi::new(cx),
+            dictation: dictation::DictationUi::new(window, cx),
             telemetry: telemetry::TelemetryUi::default(),
         };
         #[cfg(test)]

@@ -3,7 +3,8 @@
 //! catalog), Performance (the device, how long the model stays loaded and
 //! how it stands), Language (the spoken language, preferred languages and
 //! the text style), Input (the composer's shortcut and the recording Test)
-//! and Bubble (how the recording bubble looks).
+//! and Bubble (a live preview of the recording bubble, its wave and color,
+//! its size, shape and what it shows).
 
 use gpui_kit::component::v_flex;
 use gpui_kit::*;
@@ -28,7 +29,10 @@ pub(super) fn render(
         SettingsPage::DictationInput => stack
             .child(view.dictation_shortcut_section(cx))
             .child(view.dictation_test_section(cx)),
-        SettingsPage::DictationBubble => stack.child(view.dictation_bubble_section(cx)),
+        SettingsPage::DictationBubble => stack
+            .child(view.dictation_bubble_section(cx))
+            .child(view.dictation_wave_section(cx))
+            .child(view.dictation_bubble_parts_section(cx)),
         // Models.
         _ => stack
             .child(view.dictation_engine_section(cx))
