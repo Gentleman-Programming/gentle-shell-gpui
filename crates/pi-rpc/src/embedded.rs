@@ -1698,6 +1698,7 @@ mod tests {
     }
 
     /// An embedded install at `dir` shipping Engram 3.7.2.
+    #[cfg(unix)]
     fn shipping_engram(dir: &Path) -> (EmbeddedInstall, PathBuf) {
         let root = dir.join("shell");
         payload(&root, false);
