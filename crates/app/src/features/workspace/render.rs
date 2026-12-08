@@ -1353,13 +1353,17 @@ pub(super) mod tests {
         set(on.clone(), &mut cx);
         let chip = shown_whole("remote-host-chip", &mut cx).unwrap();
         let with_chip = shown_whole("title-bar-actions", &mut cx).unwrap();
+        let gap = cx.update(|window, _| gpui::rems(0.25).to_pixels(window.rem_size()));
         // Within a pixel: edges snap to whole pixels.
         let near = |a: Pixels, b: Pixels| (a - b).abs() <= px(1.);
         assert!(near(with_chip.right(), before.right()));
-        assert!(near(
-            with_chip.size.width,
-            before.size.width + chip.size.width + px(4.)
-        ));
+        assert!(
+            near(
+                with_chip.size.width,
+                before.size.width + chip.size.width + gap
+            ),
+            "before: {before:?}, chip: {chip:?}, with chip: {with_chip:?}"
+        );
         set(
             RemoteHost {
                 enabled: false,
