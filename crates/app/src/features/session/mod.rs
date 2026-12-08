@@ -1318,10 +1318,11 @@ impl SessionView {
     }
 
     /// A key came up: a Ctrl+C or Esc after it is a new press, not a key
-    /// repeat.
-    fn on_key_up(&mut self, _: &KeyUpEvent, _: &mut Window, _: &mut Context<Self>) {
+    /// repeat; the dictation shortcut's key stops a take held down (Hold).
+    fn on_key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.live.interrupt_held = false;
         self.live.escape_down = false;
+        self.dictation_key_up(event, cx);
     }
 }
 

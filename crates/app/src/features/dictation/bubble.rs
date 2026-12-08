@@ -39,12 +39,17 @@ pub fn wave(levels: &Levels, still: bool) -> Div {
 /// or [`wave`] in place) and the clock while recording, a spinner and
 /// "Transcribing…" while the text is on its way; Cancel always, Stop while
 /// recording (its label left out when `compact`, the tooltip still naming
-/// it). `id` keeps its buttons apart from another bubble's.
+/// it). `stop_hint` says how the keys stop it too (the composer's
+/// shortcut): beside the clock while recording, unless `compact`, and in
+/// Stop's tooltip always. `id` keeps its buttons apart from another
+/// bubble's.
+#[allow(clippy::too_many_arguments)]
 pub fn bubble(
     id: &'static str,
     shown: &TakeShown,
     wave: impl IntoElement,
     compact: bool,
+    stop_hint: Option<SharedString>,
     on_stop: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_cancel: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cx: &App,
@@ -72,13 +77,26 @@ pub fn bubble(
                 .into_any_element(),
         ),
     };
+    let stop_tooltip = language::text(cx, "dictation.bubble.stop_tooltip");
     let stop = ActionButton::new((id, 1_usize))
         .debug_selector(move || format!("{id}-stop"))
         .primary()
         .small()
         .icon(Icon::new(IconName::Square))
-        .tooltip(language::text(cx, "dictation.bubble.stop_tooltip"))
+        .tooltip(match &stop_hint {
+            Some(hint) => format!("{stop_tooltip} · {hint}"),
+            None => stop_tooltip,
+        })
         .on_click(on_stop);
+    let hint = stop_hint.filter(|_| recording && !compact).map(|hint| {
+        div()
+            .debug_selector(move || format!("{id}-hint"))
+            .min_w_0()
+            .truncate()
+            .text_xs()
+            .text_color(ui::faint())
+            .child(hint)
+    });
     let stop = if compact {
         stop
     } else {
@@ -98,6 +116,7 @@ pub fn bubble(
         .py_1()
         .child(lead)
         .child(status)
+        .children(hint)
         .child(
             h_flex()
                 .flex_none()

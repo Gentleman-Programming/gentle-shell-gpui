@@ -2792,6 +2792,7 @@ impl Render for SessionView {
             .on_action(cx.listener(Self::toggle_agents))
             .capture_action(cx.listener(Self::copy_selection))
             .capture_key_down(cx.listener(Self::on_dialog_key))
+            .capture_key_down(cx.listener(Self::on_dictation_key))
             .capture_key_up(cx.listener(Self::on_key_up))
             .relative()
             .size_full()

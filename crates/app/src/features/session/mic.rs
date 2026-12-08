@@ -1,13 +1,18 @@
 //! The composer's microphone: a take of `features::dictation` owned by this
 //! tab. The mic button (or Enter, once recording) stops and transcribes,
 //! Enter while the text is on its way does nothing, Esc cancels, and the
-//! text lands in the draft at the cursor, never sent on its own.
+//! text lands in the draft at the cursor, never sent on its own. The
+//! dictation shortcut, while the composer has the focus, starts and stops
+//! the same take: a press, then another (Toggle), or while it is held
+//! (Hold).
 
 use gentle_core::attachments::needs_lead;
+use gentle_core::dictation::{ShortcutAct, ShortcutKeys, ShortcutMode, Take};
 use gpui_kit::*;
 
 use super::SessionView;
-use crate::features::dictation::{self, Deliver, TakeShown, Taker};
+use crate::features::dictation::{self, Deliver, TakeShown, Taker, shortcut};
+use crate::shared::language;
 
 impl SessionView {
     /// This tab's take, as the composer draws it.
@@ -23,6 +28,94 @@ impl SessionView {
         dictation::press(view, Taker::Composer(deliver), cx);
         self.focus_composer(window, cx);
         cx.notify();
+    }
+
+    /// This tab's take as a step of [`Take`], for the shortcut's rules
+    /// (which only tell recording from awaiting, so the number is moot).
+    fn dictation_step(&self, cx: &Context<Self>) -> Take {
+        match self.dictation_take(cx) {
+            None => Take::Idle,
+            Some(TakeShown::Recording { .. }) => Take::Recording,
+            Some(TakeShown::Transcribing) => Take::Transcribing(0),
+        }
+    }
+
+    /// Whether this tab's take records while the shortcut is held (Hold),
+    /// so letting go stops it.
+    pub(super) fn dictation_held(&self) -> bool {
+        self.live.dictation_keys.holding()
+    }
+
+    /// How the shortcut stops this tab's take, for its bubble: let go of
+    /// the keys held (Hold), press them again (Toggle), or press them (a
+    /// take the mic button started in Hold).
+    pub(super) fn dictation_stop_hint(&self, cx: &Context<Self>) -> String {
+        let chosen = shortcut::current(cx);
+        let key = if self.dictation_held() {
+            "dictation.bubble.release"
+        } else if chosen.mode == ShortcutMode::Hold {
+            "dictation.bubble.press"
+        } else {
+            "dictation.bubble.press_again"
+        };
+        language::text(cx, key).replace("{keys}", &shortcut::keys_text(&chosen))
+    }
+
+    /// A key going down in this tab, ahead of the composer: the dictation
+    /// shortcut, while the composer has the focus, presses the mic (the
+    /// same take: Toggle starts, then stops; Hold starts, and the release
+    /// stops). Those keys never reach the composer; a key repeat, a take in
+    /// another tab, its text on its way or an agent not ready for a draft
+    /// do nothing else.
+    pub(super) fn on_dictation_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let chosen = shortcut::current(cx);
+        if !chosen.pressed_by(&shortcut::stroke(&event.keystroke))
+            || !self.composer.focus_handle(cx).is_focused(window)
+        {
+            return;
+        }
+        cx.stop_propagation();
+        let view = cx.entity_id();
+        if dictation::get(cx).is_some_and(|d| d.busy_elsewhere(view)) {
+            return;
+        }
+        let step = self.dictation_step(cx);
+        match self
+            .live
+            .dictation_keys
+            .down(chosen.mode, step, event.is_held)
+        {
+            ShortcutAct::Start => {
+                let started = self.backend.is_ready() && {
+                    let deliver = self.dictation_inbox(cx);
+                    dictation::start(view, Taker::Composer(deliver), cx)
+                };
+                if !started {
+                    self.live.dictation_keys = ShortcutKeys::default();
+                }
+            }
+            ShortcutAct::Stop => dictation::stop(cx),
+            ShortcutAct::Nothing => {}
+        }
+        cx.notify();
+    }
+
+    /// A key coming up in this tab: the shortcut's key stops a take it
+    /// started by being held (Hold).
+    pub(super) fn dictation_key_up(&mut self, event: &KeyUpEvent, cx: &mut Context<Self>) {
+        if !shortcut::current(cx).released_by(&event.keystroke.key) {
+            return;
+        }
+        let step = self.dictation_step(cx);
+        if self.live.dictation_keys.up(step) == ShortcutAct::Stop {
+            dictation::stop(cx);
+            cx.notify();
+        }
     }
 
     /// Enter (or Send) while this tab has a take: stop and transcribe while

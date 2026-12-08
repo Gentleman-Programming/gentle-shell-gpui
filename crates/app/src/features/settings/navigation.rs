@@ -385,7 +385,7 @@ impl SettingsPage {
                 "settings-nav-dictation-page",
                 "settings.nav.dictation",
                 "settings.nav.dictation.description",
-                "dictation dictate speech voice transcribe transcription transcript stt microphone mic whisper parakeet gguf engine gpu cpu vulkan cuda metal threads keep loaded unload language verbatim clean",
+                "dictation dictate speech voice transcribe transcription transcript stt microphone mic whisper parakeet gguf engine gpu cpu vulkan cuda metal threads keep loaded unload language verbatim clean shortcut hotkey push-to-talk hold",
             ),
             Self::NotificationsAlerts => (
                 C::Notifications,

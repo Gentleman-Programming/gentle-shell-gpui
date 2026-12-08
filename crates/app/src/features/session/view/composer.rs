@@ -21,13 +21,14 @@ use super::activity::{ChipPopoverOptions, chip_popover};
 use super::dialogs::checkbox_box;
 use super::session_details::{DetailsText, context_metrics, render_session_details};
 use super::{COMPOSER_MAX, FileStrip, NARROW, TINY, file_tile, image_tile, number_badge};
-use crate::features::dictation::{self, TakeShown, bubble};
+use crate::features::dictation::{self, TakeShown, bubble, shortcut};
 use crate::features::session::attachments::{self, PastedText};
 use crate::features::session::submit::{IMAGE_TOKEN_ID, SKILL_TOKEN_ID};
 use crate::features::session::{CONTEXT, SessionView, Stop};
 use crate::shared::kisses::{HEART, LIPS, noise, paint_sprite};
 use crate::shared::language;
 use crate::shared::ui;
+use gentle_core::dictation::ShortcutMode;
 use gentle_core::input_style::InputStyle;
 use gentle_core::transcript::format_tokens;
 
@@ -997,22 +998,26 @@ impl SessionView {
         let elsewhere = dictation::get(cx).is_some_and(|d| d.busy_elsewhere(cx.entity_id()));
         let recording = matches!(take, Some(TakeShown::Recording { .. }));
         let transcribing = matches!(take, Some(TakeShown::Transcribing));
+        let chosen = shortcut::current(cx);
         let tip = if elsewhere {
             "session.composer.mic_elsewhere"
         } else if recording {
             "session.composer.mic_stop"
         } else if transcribing {
             "dictation.bubble.transcribing"
+        } else if chosen.mode == ShortcutMode::Hold {
+            "session.composer.mic_hold"
         } else {
             "session.composer.mic"
         };
+        let tip = language::text(cx, tip).replace("{keys}", &shortcut::keys_text(&chosen));
         Button::new("mic")
             .debug_selector(|| "composer-mic".into())
             .ghost()
             .xsmall()
             .text_color(if recording { ui::petal() } else { ui::muted() })
             .icon(Icon::new(IconName::Mic))
-            .tooltip(language::text(cx, tip))
+            .tooltip(tip)
             .loading(transcribing)
             .disabled(!ready || elsewhere || transcribing)
             .on_click(cx.listener(|this, _, window, cx| this.press_mic(window, cx)))
@@ -1046,6 +1051,7 @@ impl SessionView {
                     &shown,
                     wave,
                     narrow,
+                    Some(self.dictation_stop_hint(cx).into()),
                     cx.listener(|_, _, _, cx| {
                         dictation::stop(cx);
                         cx.notify();

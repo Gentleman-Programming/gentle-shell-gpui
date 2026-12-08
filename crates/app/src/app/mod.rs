@@ -148,6 +148,7 @@ pub fn run(
         crate::features::session::thinking_view::init(cx);
         crate::shared::vim_keys::init(cx);
         crate::shared::command_key::init(cx);
+        crate::features::dictation::shortcut::init(cx);
         crate::features::backend::init(cx);
         workspace::last_tab::init(cx);
         workspace::tab_order::init(cx);

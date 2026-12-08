@@ -36,6 +36,7 @@ use crate::shared::language;
 
 pub mod bubble;
 mod capture;
+pub mod shortcut;
 #[cfg(test)]
 mod tests;
 
@@ -375,7 +376,42 @@ pub fn find_devices(cx: &mut App) {
 /// the microphone opens. Whether it started: not while another take runs,
 /// nor while the server isn't connected (that shows as `view`'s problem).
 pub fn start(view: EntityId, taker: Taker, cx: &mut App) -> bool {
-    start_with(view, taker, Mic::open, cx)
+    match test_mic(cx) {
+        Some(mic) => start_with(view, taker, move || mic, cx),
+        None => start_with(view, taker, Mic::open, cx),
+    }
+}
+
+/// The microphone of a test: tests never open the real one, theirs hears
+/// what [`hear_in_tests`] gave (nothing, without it).
+#[cfg(test)]
+fn test_mic(cx: &App) -> Option<Mic> {
+    let samples = cx
+        .try_global::<HeardInTests>()
+        .map(|heard| heard.0.clone())
+        .unwrap_or_default();
+    Some(Mic::heard(samples))
+}
+
+/// Outside tests, the real microphone.
+#[cfg(not(test))]
+fn test_mic(_: &App) -> Option<Mic> {
+    None
+}
+
+/// What the microphone hears in tests for takes started the way the app
+/// starts them (the mic button, the shortcut).
+#[cfg(test)]
+struct HeardInTests(Vec<f32>);
+
+#[cfg(test)]
+impl Global for HeardInTests {}
+
+/// Every take started from now on in this test hears `samples` (16 kHz
+/// mono).
+#[cfg(test)]
+pub(crate) fn hear_in_tests(samples: Vec<f32>, cx: &mut App) {
+    cx.set_global(HeardInTests(samples));
 }
 
 /// [`start`] with a microphone that heard `samples` (16 kHz mono): no

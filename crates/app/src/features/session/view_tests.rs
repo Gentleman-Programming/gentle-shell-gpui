@@ -7319,6 +7319,196 @@ fn an_empty_transcription_says_so_in_the_composer(cx: &mut TestAppContext) {
     backend.stop(&view, cx);
 }
 
+/// The dictation shortcut going down, `held` when the system repeats it.
+fn dictation_key_down(held: bool, cx: &mut VisualTestContext) {
+    cx.simulate_event(gpui_kit::KeyDownEvent {
+        keystroke: gpui_kit::Keystroke::parse("ctrl-shift-space").unwrap(),
+        is_held: held,
+        prefer_character_input: false,
+    });
+}
+
+/// The dictation shortcut's key coming up (Ctrl and Shift let go first).
+fn dictation_key_up(cx: &mut VisualTestContext) {
+    cx.simulate_event(gpui_kit::KeyUpEvent {
+        keystroke: gpui_kit::Keystroke::parse("space").unwrap(),
+    });
+}
+
+/// Put the composer's cursor at the end of the draft, with the focus.
+fn focus_composer_end(view: &Entity<SessionView>, cx: &mut VisualTestContext) {
+    view.update_in(cx, |view, window, cx| {
+        view.composer.update(cx, |state, cx| {
+            let end = state.value().len() as u32;
+            state.focus(window, cx);
+            state.set_cursor_position(Position::new(0, end), window, cx);
+        });
+    });
+}
+
+/// S12, S6: the dictation shortcut (Toggle, the default) does nothing
+/// while the composer doesn't have the focus; with it, one press starts a
+/// take the way the mic button does (the model is asked to load) and the
+/// bubble says how the keys stop it, a key repeat does nothing, and the
+/// next press stops and transcribes. The text lands in the draft, nothing
+/// is sent to the agent, and the keys never type into the draft.
+#[cfg(unix)]
+#[gpui::test]
+fn the_dictation_shortcut_toggles_a_take_into_the_draft(cx: &mut TestAppContext) {
+    use std::time::Duration;
+
+    use crate::features::{dictation, remote};
+
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    let received = this_machine(cx);
+    let next = || {
+        received
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a message to the server")
+    };
+    let tab_id = view.entity_id();
+    let recording = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            matches!(
+                dictation::get(cx).and_then(|d| d.take_of(tab_id)),
+                Some(dictation::TakeShown::Recording { .. })
+            )
+        })
+    };
+    cx.update(|_, cx| dictation::hear_in_tests(vec![0.1; 1_600], cx));
+    type_text(&view, cx, "please");
+
+    // The tab has the focus, its composer doesn't: the keys do nothing.
+    view.update_in(cx, |view, window, cx| view.focus_handle.focus(window, cx));
+    cx.simulate_keystrokes("ctrl-shift-space");
+    assert!(!recording(cx));
+    assert!(received.recv_timeout(Duration::from_millis(200)).is_err());
+
+    focus_composer_end(&view, cx);
+    cx.simulate_keystrokes("ctrl-shift-space");
+    assert_eq!(next()["action"], "preload");
+    assert!(recording(cx));
+    cx.simulate_resize(gpui_kit::size(px(1100.), px(760.)));
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(
+        cx.debug_bounds("composer-dictation-hint").is_some(),
+        "the bubble says how the keys stop it"
+    );
+
+    dictation_key_down(true, cx);
+    assert!(recording(cx), "a key repeat doesn't stop it");
+    assert!(received.recv_timeout(Duration::from_millis(200)).is_err());
+
+    cx.simulate_keystrokes("ctrl-shift-space");
+    cx.run_until_parked();
+    let transcribe = next();
+    assert_eq!(transcribe["action"], "transcribe");
+    assert_eq!(transcribe["id"], "dictation:mic:1");
+    assert_eq!(
+        composer_text(&view, cx),
+        "please",
+        "nothing typed, nothing yet"
+    );
+
+    cx.update(|_, cx| {
+        assert!(remote::heard_from_this_machine(
+            &dictated("dictation:mic:1", " fix the login bug "),
+            cx,
+        ));
+    });
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "please fix the login bug");
+    let read = backend.settle(&view, cx, |_| true);
+    assert!(
+        !read.iter().any(|command| command == "prompt"),
+        "dictated text is never sent on its own: {read:?}"
+    );
+    backend.stop(&view, cx);
+}
+
+/// The server's `dictation_text` for transcription `id`, as the wire
+/// carries it.
+fn dictated(id: &str, text: &str) -> Value {
+    json!({"type": "dictation_text", "id": id, "text": text, "ms": 20, "audioMs": 100})
+}
+
+/// S12 Hold: the shortcut going down starts a take, its repeats while held
+/// do nothing, and letting it go stops and transcribes; the text lands in
+/// the draft, never sent.
+#[cfg(unix)]
+#[gpui::test]
+fn holding_the_dictation_shortcut_records_until_it_is_let_go(cx: &mut TestAppContext) {
+    use std::time::Duration;
+
+    use gentle_core::dictation::{DictationShortcut, ShortcutMode};
+
+    use crate::features::{dictation, remote};
+
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    let received = this_machine(cx);
+    let next = || {
+        received
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a message to the server")
+    };
+    let tab_id = view.entity_id();
+    let recording = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            matches!(
+                dictation::get(cx).and_then(|d| d.take_of(tab_id)),
+                Some(dictation::TakeShown::Recording { .. })
+            )
+        })
+    };
+    cx.update(|_, cx| {
+        dictation::hear_in_tests(vec![0.1; 1_600], cx);
+        dictation::shortcut::set_for_test(
+            DictationShortcut {
+                mode: ShortcutMode::Hold,
+                ..DictationShortcut::default()
+            },
+            cx,
+        );
+    });
+    focus_composer_end(&view, cx);
+
+    dictation_key_down(false, cx);
+    assert_eq!(next()["action"], "preload");
+    assert!(recording(cx));
+    view.read_with(cx, |view, _| assert!(view.dictation_held()));
+    for _ in 0..3 {
+        dictation_key_down(true, cx);
+    }
+    assert!(recording(cx), "held, it keeps recording");
+    assert!(received.recv_timeout(Duration::from_millis(200)).is_err());
+
+    dictation_key_up(cx);
+    cx.run_until_parked();
+    let transcribe = next();
+    assert_eq!(transcribe["action"], "transcribe");
+    assert!(!recording(cx));
+    view.read_with(cx, |view, _| assert!(!view.dictation_held()));
+
+    cx.update(|_, cx| {
+        assert!(remote::heard_from_this_machine(
+            &dictated(transcribe["id"].as_str().unwrap(), "ship it"),
+            cx,
+        ));
+    });
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "ship it");
+    let read = backend.settle(&view, cx, |_| true);
+    assert!(
+        !read.iter().any(|command| command == "prompt"),
+        "dictated text is never sent on its own: {read:?}"
+    );
+    backend.stop(&view, cx);
+}
+
 /// A4: the voice wave floats over its own bubble but not over other covers:
 /// while files are dragged over the tab, the veil hides it too.
 #[cfg(unix)]

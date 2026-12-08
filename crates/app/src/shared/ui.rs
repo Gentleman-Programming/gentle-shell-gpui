@@ -20,8 +20,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Animation, AnimationElement, AnimationExt as _, App, AsKeystroke as _, BoxShadow, Div,
     ElementId, EntityId, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyContext,
-    ParentElement as _, Pixels, Rems, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled, Window, canvas, div, ease_out_quint, point, px, rems, rgb,
+    Keystroke, OperatingSystem, ParentElement as _, Pixels, Rems, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled, Window, canvas, div, ease_out_quint, point, px, rems,
+    rgb,
 };
 
 use crate::shared::themes::{self, Glass, Theme, mix};
@@ -849,19 +850,36 @@ pub fn action_keys(
     let keys: Vec<String> = shown
         .keystrokes()
         .iter()
-        .map(|key| {
-            let key = key.as_keystroke();
-            let text = Kbd::format(key);
-            // The Kit names the platform key `Win` off macOS; Linux calls it
-            // Super (the command key setting can bind it).
-            if cfg!(target_os = "linux") && key.modifiers.platform {
-                text.replacen("Win", "Super", 1)
-            } else {
-                text
-            }
-        })
+        .map(|key| keystroke_text(key.as_keystroke()))
         .collect();
     Some(keys.join(" ").into())
+}
+
+/// One keystroke as a hint reads it: `⌃⇧Space` on a Mac, `Ctrl+Shift+Space`
+/// elsewhere.
+fn keystroke_text(key: &Keystroke) -> String {
+    let text = Kbd::format(key);
+    // The Kit names the platform key `Win` off macOS; Linux calls it
+    // Super (the command key setting can bind it).
+    if cfg!(target_os = "linux") && key.modifiers.platform {
+        text.replacen("Win", "Super", 1)
+    } else {
+        text
+    }
+}
+
+/// Keys a keymap spells (`ctrl-shift-space`, `cmd-` for ⌘ or Super) as
+/// [`action_keys`] shows them, for keys the app matches itself (the
+/// dictation shortcut); a stroke that doesn't parse stays as written.
+pub fn keys_text(keys: &str) -> String {
+    keys.split_whitespace()
+        .map(|stroke| {
+            Keystroke::parse_with_os(stroke, OperatingSystem::Mac)
+                .map(|key| keystroke_text(&key))
+                .unwrap_or_else(|_| stroke.to_string())
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// `text (keys)` with the keys from [`action_keys`], or `text` alone when
