@@ -61,11 +61,12 @@ pub struct Options {
     pub web: Option<u16>,
     /// Serve the phone requests without `Tailscale-User-Login` too.
     pub web_local: bool,
+    /// Allow owner-only interactive terminals (Linux).
+    pub terminal_sessions: bool,
 }
 
 impl Options {
-    /// `--tailnet[=PORT]`, `--tailnet-allow-identified`, `--web[=PORT]` and
-    /// `--web-local`, in any order.
+    /// Parse options for `run`, `start` and `install`, in any order.
     pub fn parse(args: &[String]) -> Result<Self> {
         let mut options = Self::default();
         let port = |arg: &str, port: &str| {
@@ -78,6 +79,10 @@ impl Options {
                 "--tailnet-allow-identified" => options.allow_identified = true,
                 "--web" => options.web = Some(web::DEFAULT_PORT),
                 "--web-local" => options.web_local = true,
+                "--terminal-sessions" if cfg!(target_os = "linux") => {
+                    options.terminal_sessions = true;
+                }
+                "--terminal-sessions" => bail!("--terminal-sessions is only available on Linux"),
                 other => {
                     if let Some(given) = other.strip_prefix("--tailnet=") {
                         options.tailnet = Some(port(other, given)?);
@@ -109,6 +114,9 @@ impl Options {
         }
         if self.web_local {
             args.push("--web-local".into());
+        }
+        if self.terminal_sessions {
+            args.push("--terminal-sessions".into());
         }
         args
     }
@@ -211,6 +219,12 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         role: Mutex::new(Role::load(&paths.dir)),
         instance: saved::new_id(),
         hub: Mutex::default(),
+        #[cfg(target_os = "linux")]
+        terminals: if options.terminal_sessions {
+            Some(crate::terminal::Terminals::start()?)
+        } else {
+            None
+        },
         web: Mutex::new(Web {
             switch: web_switch,
             local: options.web_local,
@@ -318,6 +332,8 @@ struct Server {
     hub: Mutex<Option<Arc<Hub>>>,
     /// Phone access.
     web: Mutex<Web>,
+    #[cfg(target_os = "linux")]
+    terminals: Option<crate::terminal::Terminals>,
 }
 
 /// Phone access: how it is switched, and while it serves, where.
@@ -372,6 +388,12 @@ enum Via {
     Tailnet { owner: bool },
     /// The pairing host, as a paired device.
     Paired,
+}
+
+impl Via {
+    fn is_owner(self) -> bool {
+        matches!(self, Self::Local | Self::Tailnet { owner: true })
+    }
 }
 
 #[derive(Default)]
@@ -905,6 +927,10 @@ impl Server {
         hello["host"] = role["host"].clone();
         hello["hostMoved"] = role["hostMoved"].clone();
         hello["instance"] = json!(self.instance);
+        #[cfg(target_os = "linux")]
+        if via.is_owner() && self.terminals.is_some() {
+            hello["terminalSessions"] = json!(true);
+        }
         if connection.send(&hello).is_err() {
             return;
         }
@@ -935,6 +961,10 @@ impl Server {
             if !self.handle(number, &message) {
                 break;
             }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(terminals) = &self.terminals {
+            terminals.detach(number);
         }
         self.state
             .lock()
@@ -1187,6 +1217,10 @@ impl Server {
     /// command) wakes that loop again each time it checks whether the server
     /// is gone.
     fn stop(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(terminals) = &self.terminals {
+            terminals.stop();
+        }
         // Before the local endpoint closes and `stop` (the command) returns,
         // so a server started next can listen on the same port.
         self.pairing.lock().unwrap().close();
@@ -1289,9 +1323,10 @@ impl Server {
         };
         let owner = |what: &str| {
             unpaired(what)?;
-            match via() {
-                Some(Via::Local | Via::Tailnet { owner: true }) => Ok(()),
-                _ => Err(format!("only this machine's owner may {what}")),
+            if via().is_some_and(Via::is_owner) {
+                Ok(())
+            } else {
+                Err(format!("only this machine's owner may {what}"))
             }
         };
         let choose = |launch: &Option<Launch>, resume: &Option<String>| {
@@ -1316,6 +1351,18 @@ impl Server {
             | DeviceMessage::TerminalInput { .. }
             | DeviceMessage::TerminalResize { .. }
             | DeviceMessage::TerminalClose { .. } => {
+                owner("use terminal sessions")?;
+                #[cfg(target_os = "linux")]
+                if let Some(terminals) = &self.terminals {
+                    let connection = self
+                        .state
+                        .lock()
+                        .unwrap()
+                        .client(number)
+                        .map(|client| client.connection.clone())
+                        .ok_or("terminal connection is closed")?;
+                    return terminals.act(number, &connection, message);
+                }
                 Err("terminal sessions are unavailable".into())
             }
             DeviceMessage::Host { setting } => {
@@ -1977,7 +2024,7 @@ impl Server {
 }
 
 /// `cwd` as typed, `~` expanded, if it is a folder.
-fn folder(cwd: &str) -> Result<PathBuf, String> {
+pub(super) fn folder(cwd: &str) -> Result<PathBuf, String> {
     wire::resolve_folder(cwd, paths::home().as_deref())
 }
 
@@ -2192,6 +2239,85 @@ mod tests {
         }
         // `~user` is not expanded.
         assert!(folder("~root-nobody-here").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn terminal_sessions_are_refused_to_paired_and_non_owner_connections() {
+        let paths = Paths::in_dir(
+            &std::env::temp_dir().join(format!("gss-terminal-via-{}", std::process::id())),
+        );
+        let server = Arc::new(Server {
+            state: Mutex::default(),
+            counter: AtomicU64::default(),
+            pairing: Mutex::new(Pairing::load(&paths.dir)),
+            tailnet: Mutex::new(Tailnet {
+                switch: tailnet::Switch::load(&paths.dir),
+                allow_identified: true,
+                listening: None,
+                error: None,
+            }),
+            role: Mutex::new(Role::load(&paths.dir)),
+            instance: "test".into(),
+            hub: Mutex::default(),
+            terminals: Some(crate::terminal::Terminals::start().unwrap()),
+            web: Mutex::new(Web {
+                switch: tailnet::Switch::read(&paths.dir.join("web.json"), web::DEFAULT_PORT),
+                local: false,
+                running: None,
+                error: None,
+                retry: None,
+            }),
+            paths,
+        });
+        let join = |via| {
+            let (peer, accepted) = std::os::unix::net::UnixStream::pair().unwrap();
+            let client = Connection::plain(Stream::Unix(peer), "test".into()).unwrap();
+            let accepted = Connection::plain(Stream::Unix(accepted), "test".into()).unwrap();
+            let server = server.clone();
+            let task = std::thread::spawn(move || server.admit(accepted, via, None));
+            let hello = plain::greet(&client, HELLO_DEADLINE).unwrap().unwrap();
+            (client, hello, task)
+        };
+
+        for (via, reason) in [
+            (Via::Paired, "a paired device may not use terminal sessions"),
+            (
+                Via::Tailnet { owner: false },
+                "only this machine's owner may use terminal sessions",
+            ),
+        ] {
+            let (client, hello, task) = join(via);
+            assert!(hello.get("terminalSessions").is_none(), "{hello}");
+            for message in [
+                json!({"type":"terminal_list", "id":"list"}),
+                json!({"type":"terminal_open", "id":"open", "cwd":"/", "rows":24, "cols":80}),
+                json!({"type":"terminal_attach", "id":"attach", "terminal":"missing"}),
+                json!({"type":"terminal_input", "id":"input", "terminal":"missing", "data":"Cg=="}),
+                json!({"type":"terminal_resize", "id":"resize", "terminal":"missing", "rows":30, "cols":90}),
+                json!({"type":"terminal_close", "id":"close", "terminal":"missing"}),
+            ] {
+                client.send(&message).unwrap();
+                assert_eq!(
+                    plain::first_message(&client, HELLO_DEADLINE).unwrap(),
+                    json!({"type":"error", "id":message["id"], "message":reason})
+                );
+            }
+            drop(client);
+            task.join().unwrap();
+        }
+
+        let (owner, hello, task) = join(Via::Tailnet { owner: true });
+        assert_eq!(hello["terminalSessions"], true);
+        owner
+            .send(&json!({"type":"terminal_list", "id":"list"}))
+            .unwrap();
+        assert_eq!(
+            plain::first_message(&owner, HELLO_DEADLINE).unwrap(),
+            json!({"type":"terminals", "id":"list", "terminals":[]})
+        );
+        drop(owner);
+        task.join().unwrap();
     }
 
     #[test]

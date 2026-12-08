@@ -365,6 +365,14 @@ Windows: `irm https://raw.githubusercontent.com/Gentleman-Programming/gentle-she
 
 Then in the app: Configuration → Remote access → Machines → **Add a machine** → `ssh://user@host` or `tailscale://host` → **Add**.
 
+### Linux: opt in to relay-owned terminals
+
+Interactive shells on the server are off by default. On Linux, add `--terminal-sessions` to `gentle-shell-server run`, `start` or `install`. For a service you reach over Tailscale, use `gentle-shell-server install --tailnet --terminal-sessions`. `start` does not change a server that is already running; `install` restarts it with the options you pass.
+
+Only clients connecting through the server account's local endpoint (including SSH as that account), or from an untagged Tailscale device verified as the same owner as the server machine, can use terminals. Allowing other identified tailnet users to connect does not give them terminal access, and neither paired clients nor phone access can use them. If ordinary SSH starts a server on demand, terminals stay off; start or install the opted-in server first.
+
+Disconnecting leaves the shell running on the relay, so a client can reattach and see recent output. Explicitly closing the terminal ends its shell. Stopping or restarting the server also ends its shells; unlike agent conversations, terminals are not restored. See [the relay wire contract](integrations.md#headless-server-cratesserver-pi_rpcremotessh-pi_rpcremotetailnet).
+
 ### Windows: a machine to reach, not one to rely on while you're away
 
 A Windows machine works as one more machine: the app, a phone or another server reach it and drive its sessions. Keep it to that role for now, because:

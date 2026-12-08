@@ -2459,6 +2459,7 @@ dependencies = [
  "base64 0.22.1",
  "dunce",
  "httparse",
+ "libc",
  "pi-rpc",
  "ring",
  "serde_json",
