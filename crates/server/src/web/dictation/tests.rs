@@ -84,6 +84,22 @@ impl Phone {
         let _ = socket.read_to_end(&mut answer);
         String::from_utf8_lossy(&answer).into_owned()
     }
+
+    /// [`Self::raw`] for `request`, then `more` sent after the answer was
+    /// read: what a server that stops reading leaves unsent never resets
+    /// the connection before its answer is read (macOS and Windows do).
+    #[cfg(unix)]
+    fn raw_then(&self, request: &str, more: &str) -> String {
+        let mut socket = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let _ = socket.write_all(request.as_bytes());
+        let mut answer = Vec::new();
+        let _ = socket.read_to_end(&mut answer);
+        let _ = socket.write_all(more.as_bytes());
+        String::from_utf8_lossy(&answer).into_owned()
+    }
 }
 
 impl Drop for Phone {
@@ -565,27 +581,31 @@ fn a_transcription_without_an_honest_length_is_refused() {
     let phone = Phone::serve(&scratch.0, dictation);
     let own = phone.own();
     let body = spoken(400_000);
+    // Refused on its head alone: the chunks follow the answer.
     let chunked = format!(
         "POST /{}/api/transcribe HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{own}\
-         Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
-        phone.prefix,
-        phone.port,
-        body.len()
+         Transfer-Encoding: chunked\r\n\r\n",
+        phone.prefix, phone.port
     );
+    let chunks = format!("{:x}\r\n{body}\r\n0\r\n\r\n", body.len());
     assert_eq!(
-        read(&phone.raw(&chunked)),
+        read(&phone.raw_then(&chunked, &chunks)),
         (
             411,
             json!({"error": "a body must come with a Content-Length"})
         )
     );
+    // Answered after the 20 bytes its Content-Length tells: the rest of
+    // the longer body follows the answer, never read.
     let lie = format!(
         "POST /{}/api/transcribe HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{own}\
-         Content-Length: 20\r\n\r\n{body}",
-        phone.prefix, phone.port
+         Content-Length: 20\r\n\r\n{}",
+        phone.prefix,
+        phone.port,
+        &body[..20]
     );
     assert_eq!(
-        read(&phone.raw(&lie)),
+        read(&phone.raw_then(&lie, &body[20..])),
         (400, json!({"error": "the body must be a JSON object"}))
     );
     assert!(!phone.voice().busy());
