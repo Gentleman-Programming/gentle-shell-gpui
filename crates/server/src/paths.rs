@@ -53,6 +53,12 @@ impl Paths {
         }
     }
 
+    /// Where the commands its agents get on their PATH are
+    /// (`gentle-secret`, `secret.rs`).
+    pub fn shims(&self) -> PathBuf {
+        self.dir.join("bin")
+    }
+
     /// Create the folder, readable by its owner only. On Windows a folder
     /// in `%LOCALAPPDATA%` already is, by the profile's inherited access.
     pub fn create(&self) -> Result<()> {

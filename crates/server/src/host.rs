@@ -49,7 +49,10 @@
 //! clients taking secrets hear who answered (`secret_answered`: the name a
 //! program on this machine gives itself, a paired device's name, the
 //! owner's tailnet machine), never what. `capabilities` is answered here,
-//! at once. Requests and answers are never logged.
+//! at once. Requests and answers are never logged. On a machine where no
+//! app runs, the agents still have `gentle-secret`: the server's own
+//! (`secret.rs`), a shim in `<state>/bin` put last on each agent's PATH,
+//! so the app's comes first when the app gave the agent its toolchain.
 
 use std::collections::HashMap;
 use std::net::TcpListener;
@@ -188,6 +191,12 @@ const FILE_DEADLINE: Duration = Duration::from_secs(5);
 /// so, until a client asks the server to stop.
 pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
     paths.create()?;
+    // Its agents' `gentle-secret`, where no app gives them its own.
+    let shim =
+        std::env::current_exe().and_then(|exe| crate::secret::install_shim(&paths.shims(), &exe));
+    if let Err(error) = shim {
+        eprintln!("could not write the agents' gentle-secret: {error}");
+    }
     // With --tailnet it listens there or doesn't start; else as this
     // machine's programs last switched it.
     let mut switch = tailnet::Switch::load(&paths.dir);
@@ -1924,7 +1933,8 @@ impl Server {
     /// what a local tab's `launch` adds (its allowed variables, the app's
     /// instructions, extensions and toolchain folders), resuming the
     /// conversation in `resume`. It gets the server's endpoint and
-    /// `<session>:<token>`, for its `gentle-secret`.
+    /// `<session>:<token>`, for its `gentle-secret`, and the server's own
+    /// `gentle-secret` last on its PATH (`paths`' shims).
     fn spawn_agent(
         cwd: &std::path::Path,
         launch: Option<&Launch>,
@@ -1948,6 +1958,7 @@ impl Server {
             spec.args.push("--session".into());
             spec.args.push(file.to_string());
         }
+        crate::secret::add_to_path(&mut spec.env, &paths.shims());
         spec.env.push((
             wire::SERVER_ENDPOINT_ENV.to_string(),
             paths.endpoint.as_os_str().to_os_string(),

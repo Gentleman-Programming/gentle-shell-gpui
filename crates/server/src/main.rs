@@ -12,7 +12,9 @@
 //! `--web`, serves the phone on loopback for `tailscale serve` (`web.rs`).
 //! From a
 //! terminal, `list` names its sessions and `rpc <id>` speaks Pi's RPC
-//! protocol for one of them (`rpc.rs`).
+//! protocol for one of them (`rpc.rs`). Its agents ask for secrets with
+//! `secret` (`secret.rs`), on their PATH as `gentle-secret` where no app
+//! gave them its own.
 //!
 //! ```text
 //! gentle-shell-server run [OPTIONS]      serve in the foreground (systemd runs this)
@@ -23,6 +25,7 @@
 //! gentle-shell-server stdio              bridge stdin and stdout to the server (SSH)
 //! gentle-shell-server list [--json]      this machine's sessions
 //! gentle-shell-server rpc <id>           one session in Pi's RPC protocol, on stdin and stdout
+//! gentle-shell-server secret --json -    gentle-secret for this server's agents (request on stdin)
 //! gentle-shell-server install [OPTIONS]  start at boot and keep running logged out
 //! gentle-shell-server uninstall          undo install
 //! gentle-shell-server version
@@ -39,6 +42,7 @@ mod push;
 mod role;
 mod rpc;
 mod saved;
+mod secret;
 mod service;
 mod tailnet;
 mod web;
@@ -68,6 +72,11 @@ Commands:
              session <id>, as one more client, starting the server if
              needed; end of input or Ctrl+C detaches, the agent runs on.
              From another machine: ssh HOST gentle-shell-server rpc <id>
+  secret --json -
+             Ask the user for a secret for the agent this runs under (the
+             server's agents have it on their PATH as gentle-secret): the
+             request on stdin, the answer printed as one JSON line, exit 1
+             on an error
   install    Start the server with this machine or session, and now, with
              the options given (systemd, launchd, or the Windows Run key)
   uninstall  Undo install
@@ -100,6 +109,11 @@ or tailscale://host with --tailnet.
 
 fn main() -> ExitCode {
     let command = std::env::args().nth(1).unwrap_or_default();
+    // An agent's `gentle-secret`: its own answers and errors, on stdout,
+    // and no state folder of its own.
+    if command == "secret" {
+        return ExitCode::from(secret::run(&arguments()));
+    }
     let result = match command.as_str() {
         "version" | "--version" | "-V" => {
             println!("gentle-shell-server {VERSION}");

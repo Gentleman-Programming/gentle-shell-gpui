@@ -22,10 +22,11 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// `conversation.jsonl` in its folder, `ask` with a confirm dialog whose id
 /// is the command's `tag`, `run` and `settle` with a run's start and end,
 /// `crash` by exiting with 3, `pid` with its own process id, `env` with the
-/// server's variables it got (`endpoint`, `secret`), `bridge` by running
-/// `<server> stdio` in the background on the FIFOs `<dir>/in` and
-/// `<dir>/out` (a client of the server's endpoint the agent started), and
-/// an Agent UI event with the outcome widget, its `reply` back.
+/// server's variables it got (`endpoint`, `secret`), `which` with where
+/// `gentle-secret` is on its PATH (`path`, and the whole `PATH`), `bridge`
+/// by running `<server> stdio` in the background on the FIFOs `<dir>/in`
+/// and `<dir>/out` (a client of the server's endpoint the agent started),
+/// and an Agent UI event with the outcome widget, its `reply` back.
 const STAND_IN: &str = r#"#!/bin/sh
 message=${GENTLE_UI_MODE:-hello}
 prev=
@@ -48,6 +49,7 @@ while IFS= read -r line; do
     *'"type":"settle"'*) printf '{"type":"agent_settled","aborted":false}\n' ;;
     *'"type":"pid"'*) data="{\"pid\":$$}" ;;
     *'"type":"env"'*) data="{\"endpoint\":\"$GENTLE_SHELL_SERVER_ENDPOINT\",\"secret\":\"$GENTLE_SHELL_SERVER_SECRET\"}" ;;
+    *'"type":"which"'*) data="{\"path\":\"$(command -v gentle-secret)\",\"PATH\":\"$PATH\"}" ;;
     *'"type":"bridge"'*)
       server=$(printf '%s' "$line" | sed -n 's/.*"server":"\([^"]*\)".*/\1/p')
       dir=$(printf '%s' "$line" | sed -n 's/.*"dir":"\([^"]*\)".*/\1/p')
@@ -3665,4 +3667,224 @@ fn ready_to_ask(name: &str) -> (Scratch, Connection, String, String, String, Val
     let token = token.to_string();
     let request: Value = serde_json::from_str(SECRET_REQUEST).unwrap();
     (scratch, client, session, endpoint, token, request)
+}
+
+// ---- T10d D2: a headless machine's own `gentle-secret` ----
+
+/// Start the server with none of this account's PATH, home or login shell,
+/// so its agents' `gentle-secret` is only the one the server gives them (or
+/// a launch's): `args` and `tailscale` as `start` takes them.
+fn start_bare(scratch: &Scratch, args: &[String], tailscale: Option<&Path>) {
+    let home = scratch.0.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let mut command = scratch.command("start");
+    command
+        .args(args)
+        .env("HOME", &home)
+        .env("SHELL", "/bin/sh")
+        .env("PATH", "/usr/bin:/bin");
+    if let Some(tailscale) = tailscale {
+        command.env("GENTLE_SHELL_TAILSCALE", tailscale);
+    }
+    let started = command.output().unwrap();
+    assert!(started.status.success(), "{started:?}");
+}
+
+/// Where `session`'s agent finds `gentle-secret`, and its whole PATH, asked
+/// by `client` (attached to it) with request `id`.
+fn agent_finds_gentle_secret(client: &Connection, session: &str, id: &str) -> (String, String) {
+    client
+        .send(&relay::request(session, id, json!({"type": "which"})))
+        .unwrap();
+    let data = next(client, "response")["record"]["data"].clone();
+    let text = |field: &str| data[field].as_str().unwrap_or_default().to_string();
+    (text("path"), text("PATH"))
+}
+
+/// T10d D2: an agent on a machine where no app runs finds `gentle-secret`
+/// on its PATH: the server's own (`<state>/bin`, last on the PATH), which
+/// runs this server's `secret`. When the app started the agent with its
+/// toolchain (a local tab's `launch`), the app's `gentle-secret` comes
+/// first: the server's never shadows it.
+#[test]
+fn a_headless_agent_has_the_servers_gentle_secret_unless_the_app_gave_its_own() {
+    let scratch = Scratch::new("secret-shim");
+    start_bare(&scratch, &[], None);
+    let client = scratch.client();
+    let session = opened_and_attached(&scratch, &client, false);
+    let shims = scratch.0.join("state").join("bin");
+    let (found, path) = agent_finds_gentle_secret(&client, &session, "w1");
+    assert_eq!(Path::new(&found), shims.join("gentle-secret"), "{path}");
+    assert_eq!(
+        std::env::split_paths(&path).last().as_deref(),
+        Some(shims.as_path()),
+        "{path}"
+    );
+    let shim = std::fs::read_to_string(&found).unwrap();
+    assert!(shim.starts_with("#!/bin/sh\nexec "), "{shim}");
+    assert!(shim.ends_with(" secret \"$@\"\n"), "{shim}");
+
+    // The app's toolchain, with its own `gentle-secret`, as a local tab's
+    // launch gives it.
+    let app = scratch.0.join("app-toolchain");
+    std::fs::create_dir_all(&app).unwrap();
+    let theirs = app.join("gentle-secret");
+    std::fs::write(&theirs, "#!/bin/sh\necho app\n").unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let launch = relay::Launch {
+        path: vec![app.to_string_lossy().into_owned()],
+        ..Default::default()
+    };
+    let project = scratch.project().join("project");
+    client
+        .send(&relay::open_with(
+            "o2",
+            project.to_str().unwrap(),
+            &launch,
+            None,
+        ))
+        .unwrap();
+    let launched = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    attach(&client, &launched, false);
+    let (found, path) = agent_finds_gentle_secret(&client, &launched, "w2");
+    assert_eq!(Path::new(&found), theirs, "{path}");
+    assert!(
+        std::env::split_paths(&path).any(|dir| dir == shims),
+        "still there after it: {path}"
+    );
+}
+
+/// `gentle-shell-server secret` with `args`, `stdin` and, when given, the
+/// server variables an agent gets (`endpoint`, `<session>:<token>`): its
+/// exit code, stdout and stderr.
+fn secret_command(
+    scratch: &Scratch,
+    args: &[&str],
+    stdin: &[u8],
+    server: Option<(&str, &str)>,
+) -> (i32, String, String) {
+    use std::io::Write as _;
+    let mut command = scratch.command("secret");
+    command
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some((endpoint, secret)) = server {
+        command
+            .env(relay::SERVER_ENDPOINT_ENV, endpoint)
+            .env(relay::SERVER_SECRET_ENV, secret);
+    }
+    let mut child = command.spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let _ = input.write_all(stdin);
+    drop(input);
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    )
+}
+
+/// The kind of the one `{"error"}` line `printed`.
+fn error_kind(printed: &str) -> String {
+    assert_eq!(printed.lines().count(), 1, "{printed:?}");
+    let printed: Value = serde_json::from_str(printed).unwrap();
+    assert!(printed["error"]["message"].is_string(), "{printed}");
+    printed["error"]["kind"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// T10d D2: the server's `gentle-secret` fails as the app's does: one
+/// `{"error":{kind,message}}` line on stdout, exit 1, nothing on stderr.
+/// `bad_request` for anything but a JSON object with an `op` on stdin
+/// (`--json -`), within the size limit, checked before any server is
+/// reached; `no_app` outside an agent a server started or when its server
+/// isn't there; `no_session` for a token the server refuses; `closed` when
+/// the server goes before an answer.
+#[test]
+fn the_servers_gentle_secret_fails_as_the_apps_does() {
+    const ASK: &str = r#"{"op":"ask","title":"Secret requested"}"#;
+    let (scratch, _client, session, endpoint, token, _) = ready_to_ask("secret-cli");
+    let nowhere = scratch.0.join("nowhere.sock");
+    let nowhere = nowhere.to_str().unwrap();
+    let ours = format!("{session}:{token}");
+    let stdin = ["--json", "-"];
+
+    let (code, printed, said) = secret_command(&scratch, &stdin, ASK.as_bytes(), None);
+    assert_eq!(
+        (code, error_kind(&printed), said),
+        (1, "no_app".into(), "".into())
+    );
+
+    let big = format!(
+        r#"{{"op":"ask","title":"{}"}}"#,
+        "x".repeat(relay::SECRET_LIMIT)
+    );
+    for (args, input) in [
+        (&[][..], ASK),
+        (&["--json"][..], ASK),
+        (&["--json", ASK][..], ""),
+        (&["--json", "-", "extra"][..], ASK),
+        (&["--yaml", "-"][..], ASK),
+        (&stdin[..], "not json"),
+        (&stdin[..], "[1]"),
+        (&stdin[..], r#"{"title":"no op"}"#),
+        (&stdin[..], r#"{"op":7}"#),
+        (&stdin[..], big.as_str()),
+    ] {
+        let (code, printed, said) =
+            secret_command(&scratch, args, input.as_bytes(), Some((nowhere, &ours)));
+        let what = format!("{args:?} {}", &input[..input.len().min(40)]);
+        assert_eq!(code, 1, "{what}");
+        assert_eq!(error_kind(&printed), "bad_request", "{what}: {printed}");
+        assert_eq!(said, "", "{what}");
+    }
+
+    let (code, printed, _) =
+        secret_command(&scratch, &stdin, ASK.as_bytes(), Some((nowhere, &ours)));
+    assert_eq!((code, error_kind(&printed)), (1, "no_app".into()));
+    let (code, printed, _) = secret_command(
+        &scratch,
+        &stdin,
+        ASK.as_bytes(),
+        Some((&endpoint, "not-a-token")),
+    );
+    assert_eq!((code, error_kind(&printed)), (1, "no_app".into()));
+    let forged = format!("{session}:{}", "0".repeat(64));
+    let (code, printed, _) =
+        secret_command(&scratch, &stdin, ASK.as_bytes(), Some((&endpoint, &forged)));
+    assert_eq!((code, error_kind(&printed)), (1, "no_session".into()));
+
+    // Waiting on the user when the server stops: `closed`.
+    let shower = scratch.client();
+    attach(&shower, &session, true);
+    let mut command = scratch.command("secret");
+    command
+        .args(stdin)
+        .env(relay::SERVER_ENDPOINT_ENV, &endpoint)
+        .env(relay::SERVER_SECRET_ENV, &ours)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut asking = command.spawn().unwrap();
+    {
+        use std::io::Write as _;
+        let mut input = asking.stdin.take().unwrap();
+        input.write_all(ASK.as_bytes()).unwrap();
+    }
+    next(&shower, "secret");
+    let _ = scratch.command("stop").output();
+    let out = asking.wait_with_output().unwrap();
+    let printed = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{printed}");
+    assert_eq!(error_kind(&printed), "closed");
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), "");
 }
