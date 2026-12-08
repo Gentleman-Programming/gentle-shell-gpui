@@ -2,6 +2,7 @@
 //! `teletypewriter` + `Machine` + `Crosswords`) or a relay-owned shell,
 //! painted cell-accurately with GPUI.
 
+mod boxdrawing;
 mod colors;
 mod keys;
 
@@ -1631,6 +1632,9 @@ struct Frame {
     /// Box-drawing glyphs the terminal draws itself (row, col, glyph, color),
     /// so their lines join across rows at any line spacing.
     boxes: Vec<(usize, usize, char, Hsla)>,
+    /// What the pane draws beyond those lines (dashed, double and diagonal
+    /// lines, Block Elements): the shape, the cell's size, where, in its color.
+    shapes: Vec<ShapePaint>,
     cursor: Option<CursorPaint>,
     origin: Point<Pixels>,
     cell: Size<Pixels>,
@@ -1759,6 +1763,16 @@ struct TokenPaint {
     style: RunStyle,
 }
 
+/// A cell the pane draws beyond its box-drawing lines (a dashed, double or
+/// diagonal line, or a Block Element): the shape, the cell's size, where, in
+/// its color.
+struct ShapePaint {
+    shape: boxdrawing::Shape,
+    cell: Size<Pixels>,
+    at: Point<Pixels>,
+    color: Hsla,
+}
+
 fn build_frame(
     term: &mut Crosswords<Listener>,
     images: &mut ImageStore,
@@ -1799,6 +1813,7 @@ fn build_frame(
         backgrounds: Vec::new(),
         batches: Vec::new(),
         boxes: Vec::new(),
+        shapes: Vec::new(),
         cursor: None,
         origin,
         cell,
@@ -1950,13 +1965,20 @@ fn build_frame(
                 }
                 continue;
             }
-            if width == 1
-                && !decorated
-                && square.extras_id_checked().is_none()
-                && box_drawing::is_box_drawing(c)
-            {
-                frame.boxes.push((row, col, c, fg));
-                continue;
+            if width == 1 && !decorated && square.extras_id_checked().is_none() {
+                if box_drawing::is_box_drawing(c) {
+                    frame.boxes.push((row, col, c, fg));
+                    continue;
+                }
+                if let Some(shape) = boxdrawing::shape(c) {
+                    frame.shapes.push(ShapePaint {
+                        shape,
+                        cell,
+                        at: cell_origin(row, col),
+                        color: fg,
+                    });
+                    continue;
+                }
             }
             let mut text = String::new();
             text.push(if c == '\0' { ' ' } else { c });
@@ -2347,6 +2369,9 @@ fn paint_frame(
         let _ = line.paint(origin, frame.cell.height, TextAlign::Left, None, window, cx);
     }
     paint_boxes(&frame, font_size, window);
+    for shape in &frame.shapes {
+        boxdrawing::paint(shape.shape, shape.cell, shape.color, shape.at, window);
+    }
     paint_images(&frame.images, ImageLayer::AboveText, window);
     if let Some(cursor) = frame.cursor.as_ref() {
         let b = cursor.bounds;
@@ -3135,13 +3160,14 @@ mod tests {
                 (1, 2, '│'),
             ]
         );
-        // An underlined line and a double line keep the font.
+        // An underlined line keeps the font; the double line is a shape here.
         let batches: Vec<_> = frame
             .batches
             .iter()
             .map(|b| (b.row, b.col, b.text.as_str()))
             .collect();
-        assert_eq!(batches, vec![(1, 1, "a"), (2, 0, "─"), (2, 1, "═")]);
+        assert_eq!(batches, vec![(1, 1, "a"), (2, 0, "─")]);
+        assert_eq!(frame.shapes.len(), 1);
     }
 
     #[test]
@@ -3662,6 +3688,30 @@ mod tests {
                 .cursor()
                 .content,
             CursorShape::Block
+        );
+    }
+
+    /// The box-drawing lines #680 leaves to the font (dashed, double and
+    /// diagonal) and the Block Elements are drawn as shapes too, never as
+    /// the font's short glyphs: a TUI's quote bar (`▎`) joins like its borders.
+    #[test]
+    fn the_lines_left_to_the_font_and_block_elements_are_drawn_as_shapes() {
+        let mut term = term_with("┄═╱▎x".as_bytes());
+        let mut images = ImageStore::default();
+        let frame = build_frame(
+            &mut term,
+            &mut images,
+            &[],
+            None,
+            point(px(0.), px(0.)),
+            cell(true),
+            true,
+        );
+        assert_eq!(frame.shapes.len(), 4);
+        assert!(frame.boxes.is_empty(), "none of these is #680's");
+        assert!(
+            frame.batches.iter().all(|batch| batch.text == "x"),
+            "only the letter is text"
         );
     }
 
