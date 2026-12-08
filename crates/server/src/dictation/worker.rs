@@ -885,6 +885,11 @@ impl Killer {
             let _ = child.kill();
         }
     }
+
+    /// Whether `other` kills the same worker.
+    pub fn same(&self, other: &Killer) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 /// This program, to start a worker as: the server re-executed.
@@ -1085,7 +1090,8 @@ impl WorkerProcess {
 
     /// How it ended, if it has (crashed, or killed by someone else, while
     /// idle): it is stopped then, and reaped by this look. `None` while it
-    /// runs. It never kills nor waits, so it may be asked under a lock.
+    /// runs. It never waits (and kills only one that can't be waited for),
+    /// so it may be asked under a lock.
     pub fn ended(&mut self) -> Option<String> {
         let mut slot = self.child();
         let how = match slot.as_mut() {
@@ -1093,8 +1099,12 @@ impl WorkerProcess {
             Some(child) => match child.try_wait() {
                 Ok(None) => return None,
                 Ok(Some(status)) => status.to_string(),
-                // It can't be waited for: nothing is left to reap.
-                Err(error) => error.to_string(),
+                // It can't be waited for: killed, in case it still runs,
+                // and let go (nothing is left to reap).
+                Err(error) => {
+                    let _ = child.kill();
+                    error.to_string()
+                }
             },
         };
         *slot = None;

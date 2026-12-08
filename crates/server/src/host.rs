@@ -1636,12 +1636,21 @@ impl Server {
                     .map_err(|error| format!("could not transcribe: {error}"))?;
                 Ok(None)
             }
+            // Put off until a load ends (its worker lists them), a listing
+            // after a load that failed tells this client why it failed.
             DictationRequest::Devices => {
                 let server = self.clone();
                 std::thread::Builder::new()
                     .name("dictation-devices".into())
                     .spawn(move || {
-                        let reply = match server.dictation.list_devices() {
+                        let later = (Arc::downgrade(&server), echo.clone());
+                        let listed = server.dictation.list_devices_for(move |reason| {
+                            let (server, echo) = later;
+                            if let Some(server) = server.upgrade() {
+                                server.send_to(number, &wire::error(&echo, &reason));
+                            }
+                        });
+                        let reply = match listed {
                             Ok(()) => wire::dictation_status(&server.dictation.status()),
                             Err(reason) => wire::error(&echo, &reason),
                         };

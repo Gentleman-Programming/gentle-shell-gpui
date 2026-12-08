@@ -3006,10 +3006,27 @@ fn dictation_refuses_a_client_from_another_machine() {
 /// The load never ends: the engine library is a FIFO nothing writes to, so
 /// the worker blocks opening it. One client's transcriptions fill the
 /// queue (the rest of them, and another client's, are told dictation is
-/// busy); once that client goes, the other's are let in.
+/// busy); once that client goes, the other's are let in. However the test
+/// ends, the FIFO is opened for writing before the server is stopped, so
+/// a worker still blocked on it goes on (and fails to load) instead of
+/// staying behind.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn a_client_that_leaves_frees_the_places_its_transcriptions_held() {
+    /// Opens the FIFO it holds for writing, without waiting, when dropped:
+    /// a worker blocked opening it to read goes on; with none, nothing.
+    struct Unblock(std::path::PathBuf);
+    impl Drop for Unblock {
+        fn drop(&mut self) {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Linux's O_NONBLOCK: opening a FIFO nobody reads fails at once.
+            const O_NONBLOCK: i32 = 0o4000;
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(O_NONBLOCK)
+                .open(&self.0);
+        }
+    }
     const BUSY: &str = "dictation is busy, try again";
     let scratch = Scratch::new("dictleft");
     let dictation = scratch.0.join("state/dictation");
@@ -3024,6 +3041,8 @@ fn a_client_that_leaves_frees_the_places_its_transcriptions_held() {
             .unwrap()
             .success()
     );
+    // Dropped before `scratch`, which stops the server.
+    let _unblock = Unblock(native.join("libtranscribe.so"));
     std::fs::File::create(dictation.join("models/whisper-base-q5_k_m.gguf"))
         .unwrap()
         .set_len(63_786_048)

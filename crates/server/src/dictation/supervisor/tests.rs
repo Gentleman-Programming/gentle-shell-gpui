@@ -103,7 +103,8 @@ fn install(state: &Path, id: &str) {
 /// failure from a helper process once `reply-<start>-<run>` exists, while
 /// the stand-in itself only sleeps (so a test can freeze it meanwhile).
 /// Listing starts in `$LIST_GATE` signal `pid-<start>` and wait for
-/// `list-<start>` before they list.
+/// `list-<start>` before they list; those in `$LIST_FAIL` say the engine
+/// found no Vulkan instead of listing.
 #[cfg(unix)]
 const WORKER: &str = r#"
 devices='{"type":"devices","devices":[{"id":"cpu:0","name":"CPU","description":"Test CPU","kind":"cpu","type":"cpu","memoryTotal":0}]}'
@@ -113,6 +114,9 @@ case " $* " in *" --list-devices "*)
   if listed "${LIST_GATE:-}" "$SPAWN"; then
     printf '%s' "$$" > "$DIR/new-$SPAWN" && mv "$DIR/new-$SPAWN" "$DIR/pid-$SPAWN"
     gate "list-$SPAWN"
+  fi
+  if listed "${LIST_FAIL:-}" "$SPAWN"; then
+    printf '%s\n' '{"type":"error","id":null,"message":"no Vulkan"}'; exit 1
   fi
   printf '%s\n' "$devices"; exit 0 ;;
 esac
@@ -186,8 +190,13 @@ fn parts(spawned: &Arc<AtomicUsize>, env: &[(&'static str, &str)], fetch: Fetch)
         load_timeout: Duration::from_secs(20),
         run_base: Duration::from_secs(20),
         native: NATIVE,
+        stuck_grace: STUCK_GRACE,
     }
 }
+
+/// How long a load waits for a stuck stand-in: short, so a test about a
+/// worker that stays stuck needn't wait the real grace.
+const STUCK_GRACE: Duration = Duration::from_millis(100);
 
 /// Parts whose worker can't start: for what must never get that far.
 fn no_worker(fetch: Fetch) -> Parts {
@@ -199,7 +208,15 @@ fn no_worker(fetch: Fetch) -> Parts {
         load_timeout: Duration::from_secs(20),
         run_base: Duration::from_secs(20),
         native: NATIVE,
+        stuck_grace: STUCK_GRACE,
     }
+}
+
+/// The engine downloaded: its folder with the file an unpacked one has.
+fn install_engine(state: &Path) {
+    let dir = fetch::native_dir(state, NATIVE.unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("contract.json"), "{}").unwrap();
 }
 
 /// A state folder with whisper base downloaded and chosen, plus
@@ -1768,8 +1785,9 @@ fn listing_devices_while_another_listing_runs_says_so() {
 #[cfg(unix)]
 #[test]
 fn devices_asked_for_during_a_load_that_fails_are_listed_after_it() {
-    let (_scratch, dictation, signals, spawned) =
+    let (scratch, dictation, signals, spawned) =
         staged("relist", json!({}), &[("LOAD_GATE", "1")], |_| {});
+    install_engine(&scratch.0);
     dictation.preload().unwrap();
     let loading = pid(&signals, 1);
     assert_eq!(dictation.list_devices(), Ok(()));
@@ -1913,4 +1931,231 @@ fn a_failing_test_leaves_no_stand_in() {
     let stand_in = receiver.recv_timeout(WAIT).unwrap();
     assert!(failing.join().is_err());
     eventually("the stand-in is gone", || finished(stand_in));
+}
+
+/// T2v.1 (R3-002, verify probe): a listing that ends after a later listing
+/// started (paused, once its place was freed, before it cleared what it
+/// kept) leaves the later one's killer, so shutdown still kills it.
+#[cfg(unix)]
+#[test]
+fn a_listing_that_ends_keeps_a_later_listings_killer() {
+    let (_scratch, dictation, signals, spawned) =
+        staged("listkeep", json!({}), &[("LIST_GATE", "2")], |_| {});
+    dictation.listing_pause.store(1500, Ordering::SeqCst);
+    let first = {
+        let dictation = dictation.clone();
+        std::thread::spawn(move || dictation.list_devices())
+    };
+    eventually("the first listing freed its place", || {
+        spawned.load(Ordering::SeqCst) == 1 && workers_alive(&dictation) == 0
+    });
+    let second = {
+        let dictation = dictation.clone();
+        std::thread::spawn(move || dictation.list_devices())
+    };
+    let later = pid(&signals, 2);
+    eventually("the later listing's killer is kept", || {
+        dictation.lock().listing.is_some()
+    });
+    assert_eq!(joined(first), Ok(()));
+    assert!(
+        dictation.lock().listing.is_some(),
+        "the first listing cleared the later one's killer"
+    );
+    dictation.shutdown();
+    assert_eq!(joined(second), Err(STOPPING.into()));
+    eventually("the later listing's worker is gone", || !exists(later));
+    assert_eq!(workers_alive(&dictation), 0);
+}
+
+/// T2v.2 (R3-004/R4-002, verify probe): once the stuck worker is reaped,
+/// the status no longer blames it, and that is told.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_reaped_stuck_worker_no_longer_blames_it_in_the_status() {
+    let (_scratch, dictation, signals, _spawned) =
+        staged("stalestuck", json!({}), &[("RUN_GATE", "1")], |parts| {
+            parts.run_base = Duration::from_secs(3);
+        });
+    let told = told_states(&dictation);
+    let first = transcribing(&dictation, 1);
+    signalled(&signals, "running-1-1");
+    let worker = pid(&signals, 1);
+    let Some(tracer) = freeze_reaping(worker) else {
+        return;
+    };
+    assert!(joined(first).is_err());
+    let stuck = EngineState::Failed(stuck_reason(worker));
+    assert_eq!(
+        joined(transcribing(&dictation, 2)),
+        Err(stuck_reason(worker))
+    );
+    assert_eq!(dictation.status().state, stuck);
+    let before = told.lock().unwrap().len();
+    drop(tracer);
+    eventually("the stuck worker is reaped", || {
+        workers_alive(&dictation) == 0
+    });
+    let status = wait_for(&dictation, |status| status.state != stuck);
+    assert_eq!(status.state, EngineState::Unloaded);
+    eventually("the reap is told", || {
+        told.lock().unwrap()[before..]
+            .iter()
+            .any(|status| status.state == EngineState::Unloaded)
+    });
+    assert!(!exists(worker));
+}
+
+/// T2v.2 (verify L28): a worker stuck after an idle unload is in the
+/// status, told, until it is reaped, which is told too.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worker_stuck_after_an_idle_unload_is_told_until_it_is_reaped() {
+    let (_scratch, dictation, signals, _spawned) =
+        staged("idlestuck", json!({"unloadAfter": "never"}), &[], |parts| {
+            parts.minute = Duration::from_millis(20);
+        });
+    let told = told_states(&dictation);
+    assert_eq!(text(&dictation, 1, None), "1 auto verbatim");
+    let worker = pid(&signals, 1);
+    let Some(tracer) = freeze_reaping(worker) else {
+        return;
+    };
+    dictation.change(&json!({"unloadAfter": "2m"})).unwrap();
+    let stuck = EngineState::Failed(stuck_reason(worker));
+    wait_for(&dictation, |status| status.state == stuck);
+    eventually("the stuck worker is told", || {
+        told.lock()
+            .unwrap()
+            .iter()
+            .any(|status| status.state == stuck)
+    });
+    assert!(exists(worker));
+    drop(tracer);
+    eventually("the stuck worker is reaped", || {
+        workers_alive(&dictation) == 0
+    });
+    wait_for(&dictation, |status| status.state == EngineState::Unloaded);
+    eventually("the reap is told", || {
+        told.lock()
+            .unwrap()
+            .last()
+            .is_some_and(|status| status.state == EngineState::Unloaded)
+    });
+    assert!(!exists(worker));
+}
+
+/// T2v.3 (R4-001): a load finding the last worker still there after its
+/// kill waits a while for it: one that ends meanwhile (a slow teardown)
+/// is no failure, and the load goes on.
+#[test]
+fn a_load_waits_briefly_for_a_stuck_worker_that_ends() {
+    let mut parts = no_worker(no_fetch());
+    parts.stuck_grace = Duration::from_secs(60);
+    let (_scratch, dictation) = setup("stuckgrace", json!({}), parts);
+    assert_eq!(dictation.alive.claim(&dictation.stopping), Ok(()));
+    dictation.alive.mark_stuck(4242);
+    let run = {
+        let dictation = dictation.clone();
+        std::thread::spawn(move || dictation.transcribe(&[0.1], None).map(|text| text.text))
+    };
+    eventually("the transcription waits for the load", || {
+        dictation.status().state == EngineState::Loading
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !run.is_finished(),
+        "the load gave up on a worker ending within its grace: {:?}",
+        dictation.status().state
+    );
+    dictation.alive.release();
+    assert_eq!(run.join().unwrap(), Err("no worker in this test".into()));
+    assert_eq!(workers_alive(&dictation), 0);
+}
+
+/// T2v.4 (R3-001/R4-003): devices asked for while a load downloads the
+/// engine, when that download fails, download nothing again: who asked is
+/// told why they can't be listed, and so is the status.
+#[test]
+fn devices_asked_for_during_a_load_whose_engine_download_fails_download_nothing() {
+    let natives = Arc::new(AtomicU64::new(0));
+    let gate = Arc::new(AtomicBool::new(false));
+    let fetch: Fetch = {
+        let (natives, gate) = (natives.clone(), gate.clone());
+        Box::new(move |_, target, _, cancel| {
+            if target != Target::Native {
+                return Ok(());
+            }
+            natives.fetch_add(1, Ordering::SeqCst);
+            while !gate.load(Ordering::SeqCst) {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(FetchError::Cancelled);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(FetchError::Failed("no route to github.com".into()))
+        })
+    };
+    let (_scratch, dictation) = setup("relistnodl", json!({}), no_worker(fetch));
+    dictation.preload().unwrap();
+    eventually("the engine downloads", || {
+        natives.load(Ordering::SeqCst) == 1
+    });
+    let (sender, told) = mpsc::channel();
+    assert_eq!(
+        dictation.list_devices_for(move |why| {
+            let _ = sender.send(why);
+        }),
+        Ok(())
+    );
+    gate.store(true, Ordering::SeqCst);
+    assert_eq!(told.recv_timeout(WAIT), Ok(NO_ENGINE.to_string()));
+    downloads_done(&dictation);
+    assert_eq!(
+        natives.load(Ordering::SeqCst),
+        1,
+        "the engine was downloaded again"
+    );
+    assert_eq!(
+        dictation.status().state,
+        EngineState::Failed(format!(
+            "could not download the transcribe.cpp engine: no route to github.com; \
+             could not list the devices: {NO_ENGINE}"
+        ))
+    );
+}
+
+/// T2v.4 (R3-001/R4-003): devices asked for while the model loads, when
+/// that load fails and the listing after it fails too, tell who asked why,
+/// and the status.
+#[cfg(unix)]
+#[test]
+fn a_listing_after_a_failed_load_that_fails_is_told_to_who_asked_and_in_the_status() {
+    let (scratch, dictation, signals, spawned) = staged(
+        "relistfail",
+        json!({}),
+        &[("LOAD_GATE", "1"), ("LIST_FAIL", "2")],
+        |_| {},
+    );
+    install_engine(&scratch.0);
+    dictation.preload().unwrap();
+    let loading = pid(&signals, 1);
+    let (sender, told) = mpsc::channel();
+    assert_eq!(
+        dictation.list_devices_for(move |why| {
+            let _ = sender.send(why);
+        }),
+        Ok(())
+    );
+    crash(loading);
+    assert_eq!(told.recv_timeout(WAIT), Ok("no Vulkan".to_string()));
+    let status = wait_for(&dictation, |status| {
+        matches!(&status.state, EngineState::Failed(reason)
+            if reason.ends_with("; could not list the devices: no Vulkan"))
+    });
+    assert!(status.devices.is_empty());
+    assert_eq!(spawned.load(Ordering::SeqCst), 2);
+    eventually("the listing worker's place is freed", || {
+        workers_alive(&dictation) == 0
+    });
 }

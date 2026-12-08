@@ -23,11 +23,16 @@
 //!   (killed and reaped, even one stuck in a driver that a thread of its
 //!   own waits for, however it was stopped first), so two models never
 //!   fill memory at once. A worker still there after its kill is stuck:
-//!   until it ends, a load fails at once saying so (the engine's failure
-//!   in the status), instead of waiting for ever; the CPU's reload after a
-//!   lost GPU too. Listing the devices starts a worker only when none is
-//!   alive: while a model loads or is loaded, its worker's list stands,
-//!   and a load that fails meanwhile is followed by a listing of its own.
+//!   while no model is loaded or loading, the status says the engine
+//!   failed because of it, until it is reaped (which is told, and lifts a
+//!   failure that blamed it); a load waits for it a short grace
+//!   ([`Parts::stuck_grace`], so a slow teardown is no failure), then fails
+//!   saying so instead of waiting for ever; the CPU's reload after a lost
+//!   GPU too. Listing the devices starts a worker only when none is alive:
+//!   while a model loads or is loaded, its worker's list stands, and a
+//!   load that fails meanwhile is followed by a listing of its own, which
+//!   never downloads the engine; why it fails is told to who asked, and in
+//!   the status.
 //!   While another worker holds the place, listing says which (a run left
 //!   going, another listing, a worker ending, or one stuck).
 //! - **Locks.** The supervisor's lock comes before the server's: a
@@ -108,6 +113,11 @@ const STILL_RUNNING: &str =
 /// What listing the devices is told while another listing's worker runs.
 const STILL_LISTING: &str = "the devices are being listed already; try again once that ends";
 
+/// What a listing after a failed load is told when the engine isn't there
+/// (it is never downloaded for it).
+const NO_ENGINE: &str = "the transcribe.cpp engine is not downloaded, so the devices can't be \
+                         listed; it comes with a model's download";
+
 /// How long a worker has to load its model and warm it up: a first GPU run
 /// on a cold driver cache has taken 47 s in a debug build.
 pub const LOAD_TIMEOUT: Duration = Duration::from_secs(300);
@@ -186,6 +196,8 @@ pub struct Parts {
     pub run_base: Duration,
     /// The engine built for this platform; `None` where there is none.
     pub native: Option<&'static NativeBundle>,
+    /// How long a load waits for a worker still there after its kill.
+    pub stuck_grace: Duration,
 }
 
 impl Parts {
@@ -199,6 +211,7 @@ impl Parts {
             load_timeout: LOAD_TIMEOUT,
             run_base: RUN_BASE,
             native: catalog::native_lane(),
+            stuck_grace: Duration::from_secs(10),
         }
     }
 }
@@ -250,19 +263,30 @@ pub fn catalog() -> Vec<CatalogEntry> {
 }
 
 /// How many workers are alive (none or one): a load waits for the last
-/// one to be gone before it starts its own, unless that one is stuck.
-#[derive(Default)]
+/// one to be gone before it starts its own, and for one stuck after its
+/// kill only its `grace`.
 struct Alive {
     slot: Mutex<Slot>,
     changed: Condvar,
+    /// How long after a worker is marked stuck a load still waits for it.
+    grace: Duration,
+    /// Told the process id of a stuck worker once it is reaped, with no
+    /// lock held.
+    unstuck: OnceLock<Box<dyn Fn(u32) + Send + Sync>>,
 }
 
 #[derive(Default)]
 struct Slot {
     alive: usize,
-    /// The process id of the worker alive, once it is still there after
-    /// its kill (stuck in a driver), until it is reaped.
-    stuck: Option<u32>,
+    /// The worker alive, once it is still there after its kill (stuck in a
+    /// driver), until it is reaped.
+    stuck: Option<Stuck>,
+}
+
+#[derive(Clone, Copy)]
+struct Stuck {
+    pid: u32,
+    since: Instant,
 }
 
 /// Why no worker could be counted.
@@ -277,13 +301,28 @@ enum Held {
 }
 
 impl Alive {
+    fn new(grace: Duration) -> Self {
+        Self {
+            slot: Mutex::default(),
+            changed: Condvar::new(),
+            grace,
+            unstuck: OnceLock::new(),
+        }
+    }
+
     fn slot(&self) -> MutexGuard<'_, Slot> {
         self.slot.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The process id of the worker stuck after its kill, if one is.
+    fn stuck(&self) -> Option<u32> {
+        self.slot().stuck.map(|stuck| stuck.pid)
+    }
+
     /// Wait until no worker is alive and count one. A worker that is, or
-    /// turns out, stuck after its kill isn't waited for: how long it stays
-    /// is anyone's guess.
+    /// turns out, stuck after its kill is waited for only until its grace
+    /// (from when it was marked) ends: a slow teardown ends within it, but
+    /// how long a stuck one stays is anyone's guess.
     fn claim(&self, stopping: &AtomicBool) -> Result<(), Held> {
         let mut slot = self.slot();
         loop {
@@ -294,13 +333,22 @@ impl Alive {
                 slot.alive = 1;
                 return Ok(());
             }
-            if let Some(pid) = slot.stuck {
-                return Err(Held::Stuck(pid));
-            }
-            slot = self
-                .changed
-                .wait(slot)
-                .unwrap_or_else(PoisonError::into_inner);
+            slot = match slot.stuck {
+                Some(stuck) => {
+                    let left = (stuck.since + self.grace).saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(Held::Stuck(stuck.pid));
+                    }
+                    self.changed
+                        .wait_timeout(slot, left)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+                None => self
+                    .changed
+                    .wait(slot)
+                    .unwrap_or_else(PoisonError::into_inner),
+            };
         }
     }
 
@@ -311,7 +359,9 @@ impl Alive {
             return Err(Held::Stopping);
         }
         if slot.alive != 0 {
-            return Err(slot.stuck.map_or(Held::Busy, Held::Stuck));
+            return Err(slot
+                .stuck
+                .map_or(Held::Busy, |stuck| Held::Stuck(stuck.pid)));
         }
         slot.alive = 1;
         Ok(())
@@ -321,16 +371,25 @@ impl Alive {
     /// claim is told.
     fn mark_stuck(&self, pid: u32) {
         let mut slot = self.slot();
-        slot.stuck = Some(pid);
+        slot.stuck = Some(Stuck {
+            pid,
+            since: Instant::now(),
+        });
         self.changed.notify_all();
     }
 
-    /// The worker alive is gone (reaped).
+    /// The worker alive is gone (reaped); one that was stuck is told to
+    /// `unstuck`, once this lock is let go.
     fn release(&self) {
-        let mut slot = self.slot();
-        slot.alive = slot.alive.saturating_sub(1);
-        slot.stuck = None;
-        self.changed.notify_all();
+        let unstuck = {
+            let mut slot = self.slot();
+            slot.alive = slot.alive.saturating_sub(1);
+            self.changed.notify_all();
+            slot.stuck.take()
+        };
+        if let (Some(stuck), Some(told)) = (unstuck, self.unstuck.get()) {
+            told(stuck.pid);
+        }
     }
 
     /// Wake whoever waits to claim, to find the server stopping.
@@ -434,13 +493,20 @@ struct Inner {
     /// it takes the worker before anyone who waited meanwhile. Cleared when
     /// its wait for the worker ends, however it ends.
     retrying: bool,
-    /// The worker listing the devices, for the server stopping meanwhile.
+    /// The worker listing the devices, for the server stopping meanwhile:
+    /// set as it starts, cleared by that listing when it ends unless a
+    /// later listing's took its place.
     listing: Option<Killer>,
-    /// The devices were asked for while the model loaded: if that load
+    /// Who asked for the devices while the model loaded: if that load
     /// doesn't end loaded (its worker lists them), a worker of their own
-    /// lists them.
-    relist: bool,
+    /// lists them (never downloading the engine), and each is told why
+    /// that failed.
+    relist: Vec<Asked>,
 }
+
+/// Told why the listing of the devices asked for, put off until a load
+/// ended, failed.
+type Asked = Box<dyn FnOnce(String) + Send>;
 
 /// The downloads: the one under way, those waiting, and who waits for
 /// each.
@@ -507,6 +573,8 @@ pub struct Dictation {
     stopping: AtomicBool,
     /// How many times the idle watcher has looked.
     idle_checks: AtomicU64,
+    #[cfg(test)]
+    listing_pause: AtomicU64,
 }
 
 impl Dictation {
@@ -517,6 +585,7 @@ impl Dictation {
             eprintln!("dictation: {error}; the defaults stand until it can be read");
             DictationSettings::default()
         });
+        let grace = parts.stuck_grace;
         let dictation = Arc::new(Self {
             state,
             parts,
@@ -533,16 +602,24 @@ impl Dictation {
                 running: None,
                 retrying: false,
                 listing: None,
-                relist: false,
+                relist: Vec::new(),
             }),
             changed: Condvar::new(),
             queue: Mutex::default(),
             queue_changed: Condvar::new(),
-            alive: Arc::default(),
+            alive: Arc::new(Alive::new(grace)),
             listener: OnceLock::new(),
             stopping: AtomicBool::new(false),
             idle_checks: AtomicU64::new(0),
+            #[cfg(test)]
+            listing_pause: AtomicU64::new(0),
         });
+        let reaped = Arc::downgrade(&dictation);
+        let _ = dictation.alive.unstuck.set(Box::new(move |pid| {
+            if let Some(dictation) = reaped.upgrade() {
+                dictation.stuck_reaped(pid);
+            }
+        }));
         let watched = Arc::downgrade(&dictation);
         let check = dictation.parts.check;
         if let Err(error) = std::thread::Builder::new()
@@ -559,14 +636,17 @@ impl Dictation {
         let _ = self.listener.set(Box::new(listener));
     }
 
-    /// How it stands.
+    /// How it stands. While the last worker is stuck after its kill and no
+    /// model is loaded or loading, the engine is failed because of it
+    /// (whatever failed before), until it is reaped.
     pub fn status(&self) -> DictationStatus {
         let installed = fetch::installed_models(&self.state)
             .iter()
             .map(|model| model.id.to_string())
             .collect();
         let inner = self.lock();
-        let (state, loaded) = match &inner.engine {
+        let stuck = self.alive.stuck();
+        let (mut state, loaded) = match &inner.engine {
             Engine::Unloaded => (EngineState::Unloaded, None),
             Engine::Loading { .. } => (EngineState::Loading, None),
             Engine::Ready { loaded, .. } => (
@@ -579,6 +659,11 @@ impl Dictation {
             ),
             Engine::Failed(reason) => (EngineState::Failed(reason.clone()), None),
         };
+        if let Some(pid) = stuck
+            && matches!(inner.engine, Engine::Unloaded | Engine::Failed(_))
+        {
+            state = EngineState::Failed(stuck_reason(pid));
+        }
         DictationStatus {
             settings: inner.settings.clone(),
             state,
@@ -756,19 +841,38 @@ impl Dictation {
         }
     }
 
+    /// [`Self::list_devices_for`] for whom nothing is told later.
+    #[cfg(test)]
+    pub fn list_devices(self: &Arc<Self>) -> Result<(), String> {
+        self.list_devices_for(|_| {})
+    }
+
     /// List the devices again with a worker of their own (the engine
     /// downloaded first if missing), counted as the one worker alive; a
     /// loaded or loading worker's list stands (the status has it once the
-    /// model loads; a load that fails is followed by a listing of its own).
-    /// While another worker holds the place (a run an unload left going,
-    /// another listing, a worker being killed or stuck), it says which.
-    pub fn list_devices(self: &Arc<Self>) -> Result<(), String> {
+    /// model loads). A load that fails is followed by a listing of its own,
+    /// which never downloads the engine: why that one fails is told to
+    /// `asked` (and said in the status). While another worker holds the
+    /// place (a run an unload left going, another listing, a worker being
+    /// killed or stuck), it says which.
+    pub fn list_devices_for(
+        self: &Arc<Self>,
+        asked: impl FnOnce(String) + Send + 'static,
+    ) -> Result<(), String> {
+        self.list(&mut Some(Box::new(asked)), true)
+    }
+
+    /// List the devices, downloading the engine first when missing only
+    /// with `download` (else refused, saying so). Put off until a load
+    /// under way ends, `asked` is taken, to be told why the listing after
+    /// it failed.
+    fn list(self: &Arc<Self>, asked: &mut Option<Asked>, download: bool) -> Result<(), String> {
         if self.stopping.load(Ordering::SeqCst) {
             return Err(STOPPING.into());
         }
         {
             let mut inner = self.lock();
-            if engine_will_list(&mut inner) {
+            if engine_will_list(&mut inner, asked) {
                 return Ok(());
             }
             if inner.settings.engine == EngineKind::GentleVoice {
@@ -776,14 +880,18 @@ impl Dictation {
             }
         }
         let bundle = native_bundle(self.parts.native)?;
-        self.ensure(Target::Native)?;
+        if download {
+            self.ensure(Target::Native)?;
+        } else if !self.present(Target::Native) {
+            return Err(NO_ENGINE.into());
+        }
         if let Err(held) = self.alive.try_claim(&self.stopping) {
             if let Some(reason) = held_reason(held) {
                 return Err(reason);
             }
             let mut inner = self.lock();
             // A load may have started meanwhile: its worker lists them.
-            return if engine_will_list(&mut inner) {
+            return if engine_will_list(&mut inner, asked) {
                 Ok(())
             } else if inner.running.is_some() {
                 Err(STILL_RUNNING.into())
@@ -794,12 +902,16 @@ impl Dictation {
             };
         }
         let (alive, marked) = (self.alive.clone(), self.alive.clone());
+        let mut ours = None;
         let listed = match (self.parts.program)() {
             Ok(program) => worker::list_devices(
                 program,
                 &fetch::native_dir(&self.state, bundle),
                 self.parts.load_timeout,
-                |killer| self.listing_started(killer),
+                |killer| {
+                    ours = Some(killer.clone());
+                    self.listing_started(killer);
+                },
                 move || alive.release(),
                 move |pid| marked.mark_stuck(pid),
             ),
@@ -808,16 +920,95 @@ impl Dictation {
                 Err(error)
             }
         };
-        {
+        // Its place is free from here: a later listing may have started.
+        #[cfg(test)]
+        std::thread::sleep(Duration::from_millis(
+            self.listing_pause.swap(0, Ordering::SeqCst),
+        ));
+        let listed = {
             let mut inner = self.lock();
-            inner.listing = None;
+            let still_ours = inner
+                .listing
+                .as_ref()
+                .zip(ours.as_ref())
+                .is_some_and(|(kept, ours)| kept.same(ours));
+            if still_ours {
+                inner.listing = None;
+            }
             if self.stopping.load(Ordering::SeqCst) {
                 return Err(STOPPING.into());
             }
-            inner.devices = listed.map_err(|error| format!("{error:#}"))?;
+            listed.map(|devices| inner.devices = devices)
+        };
+        match listed {
+            Ok(()) => {
+                self.announce();
+                Ok(())
+            }
+            Err(error) => {
+                // A worker that didn't list in time and is stuck after its
+                // kill: the status says so.
+                if self.alive.stuck().is_some() {
+                    self.announce();
+                }
+                Err(format!("{error:#}"))
+            }
+        }
+    }
+
+    /// The devices asked for by `asked` while a load ran, which didn't end
+    /// loaded: listed by a worker of their own, never downloading the
+    /// engine; why that failed is told to each, and said in the status.
+    fn relist(self: &Arc<Self>, asked: Vec<Asked>) {
+        let mut asked: Option<Asked> = Some(Box::new(move |reason: String| {
+            for told in asked {
+                told(reason.clone());
+            }
+        }));
+        let Err(reason) = self.list(&mut asked, false) else {
+            return;
+        };
+        eprintln!("dictation: could not list the devices: {reason}");
+        // The status first, so who is told can read it there.
+        let told = {
+            let mut inner = self.lock();
+            // The status says so already while the last worker is stuck,
+            // and a load that started meanwhile says how it stands.
+            let about_stuck = self
+                .alive
+                .stuck()
+                .is_some_and(|pid| reason == stuck_reason(pid));
+            let failed = match &inner.engine {
+                _ if about_stuck || self.stopping.load(Ordering::SeqCst) => None,
+                Engine::Unloaded => Some(format!("could not list the devices: {reason}")),
+                Engine::Failed(before) => {
+                    Some(format!("{before}; could not list the devices: {reason}"))
+                }
+                Engine::Loading { .. } | Engine::Ready { .. } => None,
+            };
+            failed.map(|failed| inner.engine = Engine::Failed(failed))
+        };
+        if told.is_some() {
+            self.announce();
+        }
+        if let Some(asked) = asked.take() {
+            asked(reason);
+        }
+    }
+
+    /// The stuck worker, process `pid`, has been reaped: a failure that
+    /// blamed it no longer stands, and how it stands now is told.
+    fn stuck_reaped(&self, pid: u32) {
+        {
+            let mut inner = self.lock();
+            let stale = matches!(&inner.engine,
+                Engine::Failed(reason) if reason.contains(&stuck_reason(pid)));
+            if stale {
+                inner.engine = Engine::Unloaded;
+                self.changed.notify_all();
+            }
         }
         self.announce();
-        Ok(())
     }
 
     /// The worker listing the devices runs: the server stopping kills it,
@@ -1152,27 +1343,22 @@ impl Dictation {
             // Devices asked for while it loaded: a model loaded has them
             // listed; else (it failed, or was unloaded) a worker of their
             // own lists them. A load under way now keeps the question.
-            let settled = !matches!(inner.engine, Engine::Loading { .. });
-            let relist = settled
-                && std::mem::take(&mut inner.relist)
-                && !matches!(inner.engine, Engine::Ready { .. });
+            let relist = match inner.engine {
+                Engine::Loading { .. } => Vec::new(),
+                Engine::Ready { .. } => {
+                    inner.relist.clear();
+                    Vec::new()
+                }
+                Engine::Unloaded | Engine::Failed(_) => std::mem::take(&mut inner.relist),
+            };
             (stale, relist)
         };
         // Gone first, so the listing finds its place free.
         drop(stale);
         self.announce();
-        if relist && !self.stopping.load(Ordering::SeqCst) {
-            let dictation = self.clone();
-            let spawned = std::thread::Builder::new()
-                .name("dictation-devices".into())
-                .spawn(move || {
-                    if let Err(reason) = dictation.list_devices() {
-                        eprintln!("dictation: could not list the devices: {reason}");
-                    }
-                });
-            if let Err(error) = spawned {
-                eprintln!("dictation: could not list the devices: {error}");
-            }
+        // On this thread, whose load is over: nothing else waits for it.
+        if !relist.is_empty() {
+            self.relist(relist);
         }
     }
 
@@ -1523,11 +1709,12 @@ impl Dictation {
 
 /// Whether the engine's worker lists the devices (it is loaded or
 /// loading), so listing them needs no worker of its own; a load is asked
-/// to have them listed if it fails.
-fn engine_will_list(inner: &mut Inner) -> bool {
+/// to have them listed if it fails, and takes `asked`, to be told why that
+/// failed.
+fn engine_will_list(inner: &mut Inner, asked: &mut Option<Asked>) -> bool {
     match inner.engine {
         Engine::Loading { .. } => {
-            inner.relist = true;
+            inner.relist.extend(asked.take());
             true
         }
         Engine::Ready { .. } => true,
