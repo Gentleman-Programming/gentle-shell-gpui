@@ -559,7 +559,8 @@ fn upgraded_engram(after: &pi_rpc::EmbeddedEngram, words: &Words) -> Result<Stri
             embedded_engram_text(after)
         )),
         None if after.user_version.is_none() => Err(no_run()),
-        // The shipped version is unknown: it can't be told newer.
+        // The versions can't be compared (the shipped one unknown, or the
+        // user's not a release, e.g. `dev`): the update isn't known to run.
         None => Err(format!(
             "{} {}",
             words.engram_other_runs,
@@ -897,6 +898,11 @@ mod tests {
             "{older_runs}"
         );
         assert!(older_runs.contains("3.7.2"), "{older_runs}");
+        // The user's Engram found first answers with no release version
+        // (`dev`): the update isn't known to run, the shipped one does.
+        let dev = upgraded_engram(&shipped_with_user("3.7.2", Some("dev")), &words).unwrap_err();
+        assert!(dev.starts_with(&words.engram_other_runs), "{dev}");
+        assert!(dev.contains("3.7.2"), "{dev}");
         // The installed one didn't answer.
         assert_eq!(
             upgraded_engram(&shipped_with_user("3.7.2", None), &words),

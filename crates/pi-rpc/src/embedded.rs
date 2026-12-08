@@ -182,7 +182,8 @@ impl EmbeddedInstall {
 // folder a newer one migrated. The answer is kept per binary stamp, so that
 // costs one short run per user binary build per process; a failed answer
 // is kept [`MISS_KEPT`], so a hanging binary costs at most one timeout per
-// minute.
+// minute. Starts resolving the same binary at once share one run
+// ([`UserVersions`], single flight), waiting at most [`PROBE_WAIT`].
 
 /// The Engram the embedded Shell runs: the one it ships, or the user's own
 /// when that one is strictly newer.
@@ -222,10 +223,6 @@ pub fn embedded_engram() -> Option<EmbeddedEngram> {
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long a failed `engram version` is kept before asking again.
 const MISS_KEPT: std::time::Duration = std::time::Duration::from_secs(60);
-/// `engram version` per user binary while its stamp is unchanged, with
-/// when it was asked: a version for good, a miss for [`MISS_KEPT`].
-static USER_VERSIONS: crate::file_cache::FileCache<(Option<String>, std::time::Instant)> =
-    crate::file_cache::FileCache::new(8);
 
 /// Whether the user's Engram (version `user`) runs instead of the shipped
 /// one (`shipped`): only when both are known and it is strictly newer
@@ -295,31 +292,157 @@ fn choose_engram(
     }
 }
 
-/// `probe(path)`, kept while `path`'s stamp (modification time and size)
-/// is unchanged (an update that replaces the binary asks again): a version
-/// for good, no answer only [`MISS_KEPT`] after `now`. A binary that can't
-/// be stat'ed is not run.
+/// How long a start waits for another start's `engram version` of the same
+/// binary: past [`PROBE_TIMEOUT`] and its output's drain, with margin.
+const PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+/// How many user binaries [`UserVersions`] remembers.
+const USER_VERSIONS_KEPT: usize = 16;
+
+/// What is known of one user binary build.
+enum Answer {
+    /// A start is running its `engram version`: others wait for it.
+    Probing,
+    /// Its answer (`None`: none) and when it was asked.
+    Known(Option<String>, std::time::Instant),
+}
+
+/// `engram version` per user binary, while its stamp (modification time
+/// and size) is unchanged: a version for good, a miss for [`MISS_KEPT`].
+/// Single flight: starts resolving the same binary build at once share
+/// one run, waiting for it at most `wait`.
+struct UserVersions {
+    entries:
+        std::sync::Mutex<std::collections::BTreeMap<PathBuf, (crate::file_cache::Stamp, Answer)>>,
+    answered: std::sync::Condvar,
+    wait: std::time::Duration,
+}
+
+static USER_VERSIONS: UserVersions = UserVersions::new(PROBE_WAIT);
+
+impl UserVersions {
+    const fn new(wait: std::time::Duration) -> Self {
+        Self {
+            entries: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            answered: std::sync::Condvar::new(),
+            wait,
+        }
+    }
+
+    fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<
+        '_,
+        std::collections::BTreeMap<PathBuf, (crate::file_cache::Stamp, Answer)>,
+    > {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `probe(path)` as kept (asked at `now` when it has to be asked), or
+    /// the answer of the start already asking; `None` past `wait` for it.
+    /// A binary that can't be stat'ed is not run.
+    fn version(
+        &self,
+        path: &Path,
+        now: std::time::Instant,
+        probe: impl FnOnce(&Path) -> Option<String>,
+    ) -> Option<String> {
+        // Stat before running, so a change mid-run only costs another run later.
+        let stamp = crate::file_cache::Stamp::of(path)?;
+        let deadline = std::time::Instant::now() + self.wait;
+        let mut entries = self.lock();
+        loop {
+            match entries.get(path) {
+                Some((at_stamp, Answer::Known(version, at)))
+                    if *at_stamp == stamp
+                        && (version.is_some()
+                            || now.saturating_duration_since(*at) < MISS_KEPT) =>
+                {
+                    return version.clone();
+                }
+                Some((at_stamp, Answer::Probing)) if *at_stamp == stamp => {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        return None;
+                    }
+                    entries = self
+                        .answered
+                        .wait_timeout(entries, left)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+                _ => break,
+            }
+        }
+        while entries.len() >= USER_VERSIONS_KEPT {
+            let Some(old) = entries
+                .iter()
+                .find(|(_, (_, answer))| matches!(answer, Answer::Known(..)))
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            entries.remove(&old);
+        }
+        entries.insert(path.to_path_buf(), (stamp, Answer::Probing));
+        drop(entries);
+        let mut asking = Asking {
+            cache: self,
+            path,
+            stamp,
+            answer: None,
+        };
+        let version = probe(path);
+        if version.is_none() {
+            eprintln!(
+                "{} didn't report its version: the embedded Gentle Shell runs the Engram it ships",
+                path.display()
+            );
+        }
+        asking.answer = Some((version.clone(), now));
+        version
+    }
+}
+
+/// One start's run of `engram version`: when it ends (or panics), its
+/// answer replaces the `Probing` entry and the starts waiting are woken.
+struct Asking<'a> {
+    cache: &'a UserVersions,
+    path: &'a Path,
+    stamp: crate::file_cache::Stamp,
+    answer: Option<(Option<String>, std::time::Instant)>,
+}
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        let mut entries = self.cache.lock();
+        // Only its own entry: the binary may have been replaced meanwhile.
+        if entries.get(self.path).is_some_and(|(stamp, answer)| {
+            *stamp == self.stamp && matches!(answer, Answer::Probing)
+        }) {
+            match self.answer.take() {
+                Some((version, at)) => {
+                    entries.insert(
+                        self.path.to_path_buf(),
+                        (self.stamp, Answer::Known(version, at)),
+                    );
+                }
+                None => {
+                    entries.remove(self.path);
+                }
+            }
+        }
+        drop(entries);
+        self.cache.answered.notify_all();
+    }
+}
+
+/// [`UserVersions::version`] of the process-wide cache.
 fn user_engram_version(
     path: &Path,
     now: std::time::Instant,
     probe: impl FnOnce(&Path) -> Option<String>,
 ) -> Option<String> {
-    // Stat before running, so a change mid-run only costs another run later.
-    let stamp = crate::file_cache::Stamp::of(path)?;
-    if let Some((version, at)) = USER_VERSIONS.get(path, stamp)
-        && (version.is_some() || now.saturating_duration_since(at) < MISS_KEPT)
-    {
-        return version;
-    }
-    let version = probe(path);
-    if version.is_none() {
-        eprintln!(
-            "{} didn't report its version: the embedded Gentle Shell runs the Engram it ships",
-            path.display()
-        );
-    }
-    USER_VERSIONS.insert(path, stamp, (version.clone(), now));
-    version
+    USER_VERSIONS.version(path, now, probe)
 }
 
 /// `<path> version`, given `timeout` to answer.
@@ -1298,7 +1421,8 @@ mod tests {
                 user_version: Some("3.8.0".into()),
             }
         );
-        for older_or_equal in ["3.7.2", "3.6.0"] {
+        // A user version that isn't a release (`dev`) can't be newer.
+        for older_or_equal in ["3.7.2", "3.6.0", "dev"] {
             assert_eq!(
                 choose_engram(
                     &shipped,
@@ -1363,6 +1487,7 @@ mod tests {
         let dir = scratch("engram-cache");
         let bin = dir.0.join("engram");
         std::fs::write(&bin, "one").unwrap();
+        let cache = UserVersions::new(PROBE_WAIT);
         let now = std::time::Instant::now();
         let runs = std::cell::Cell::new(0);
         let probe = |answer: &'static str| {
@@ -1373,36 +1498,40 @@ mod tests {
             }
         };
         assert_eq!(
-            user_engram_version(&bin, now, probe("3.8.0")).as_deref(),
+            cache.version(&bin, now, probe("3.8.0")).as_deref(),
             Some("3.8.0")
         );
         // A found version is kept as long as the binary is unchanged.
         assert_eq!(
-            user_engram_version(&bin, now + 100 * MISS_KEPT, probe("9.9.9")).as_deref(),
+            cache
+                .version(&bin, now + 100 * MISS_KEPT, probe("9.9.9"))
+                .as_deref(),
             Some("3.8.0")
         );
         assert_eq!(runs.get(), 1);
         std::fs::write(&bin, "a newer build").unwrap();
         assert_eq!(
-            user_engram_version(&bin, now, probe("3.9.0")).as_deref(),
+            cache.version(&bin, now, probe("3.9.0")).as_deref(),
             Some("3.9.0")
         );
         assert_eq!(runs.get(), 2);
         // A binary that can't be stat'ed is not run.
         assert_eq!(
-            user_engram_version(&dir.0.join("gone"), now, probe("1.0.0")),
+            cache.version(&dir.0.join("gone"), now, probe("1.0.0")),
             None
         );
         assert_eq!(runs.get(), 2);
     }
 
     /// R3-001: an `engram version` that failed or timed out is kept only
-    /// [`MISS_KEPT`], then asked again.
+    /// [`MISS_KEPT`], then asked again (the time is injected; a cache of
+    /// its own, so other tests can't evict the entry).
     #[test]
     fn a_failed_answer_is_asked_again_later() {
         let dir = scratch("engram-miss");
         let bin = dir.0.join("engram");
         std::fs::write(&bin, "one").unwrap();
+        let cache = UserVersions::new(PROBE_WAIT);
         let now = std::time::Instant::now();
         let runs = std::cell::Cell::new(0);
         let probe = |answer: Option<&'static str>| {
@@ -1412,15 +1541,102 @@ mod tests {
                 answer.map(str::to_string)
             }
         };
-        assert_eq!(user_engram_version(&bin, now, probe(None)), None);
+        assert_eq!(cache.version(&bin, now, probe(None)), None);
         let soon = now + MISS_KEPT - std::time::Duration::from_secs(1);
-        assert_eq!(user_engram_version(&bin, soon, probe(Some("3.9.0"))), None);
+        assert_eq!(cache.version(&bin, soon, probe(Some("3.9.0"))), None);
         assert_eq!(runs.get(), 1, "a recent miss is not asked again");
         assert_eq!(
-            user_engram_version(&bin, now + MISS_KEPT, probe(Some("3.9.0"))).as_deref(),
+            cache
+                .version(&bin, now + MISS_KEPT, probe(Some("3.9.0")))
+                .as_deref(),
             Some("3.9.0")
         );
         assert_eq!(runs.get(), 2);
+    }
+
+    /// R3-002: tab starts resolving the same binary at once share one
+    /// `engram version`, its answer or its miss.
+    #[test]
+    fn concurrent_starts_share_one_probe() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = scratch("engram-single-flight");
+        let cache = UserVersions::new(std::time::Duration::from_secs(10));
+        let now = std::time::Instant::now();
+        for (name, answer) in [("engram", Some("3.9.0")), ("silent", None)] {
+            let bin = dir.0.join(name);
+            std::fs::write(&bin, name).unwrap();
+            let runs = AtomicUsize::new(0);
+            let answers: Vec<Option<String>> = std::thread::scope(|scope| {
+                let starts: Vec<_> = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            cache.version(&bin, now, |_| {
+                                runs.fetch_add(1, Ordering::SeqCst);
+                                std::thread::sleep(std::time::Duration::from_millis(300));
+                                answer.map(str::to_string)
+                            })
+                        })
+                    })
+                    .collect();
+                starts
+                    .into_iter()
+                    .map(|start| start.join().unwrap())
+                    .collect()
+            });
+            assert_eq!(runs.load(Ordering::SeqCst), 1, "{name}");
+            assert!(
+                answers.iter().all(|got| got.as_deref() == answer),
+                "{name}: {answers:?}"
+            );
+        }
+    }
+
+    /// R3-002: a start waiting for another's probe waits at most the
+    /// cache's bound, then counts the version as unknown (without running
+    /// it again); a probe that panicked doesn't leave others waiting.
+    #[test]
+    fn waiting_for_another_probe_is_bounded() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = scratch("engram-wait");
+        let bin = dir.0.join("engram");
+        std::fs::write(&bin, "one").unwrap();
+        let cache = UserVersions::new(std::time::Duration::from_millis(100));
+        let now = std::time::Instant::now();
+        let runs = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let slow = scope.spawn(|| {
+                cache.version(&bin, now, |_| {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    Some("3.9.0".to_string())
+                })
+            });
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let started = std::time::Instant::now();
+            let waited = cache.version(&bin, now, |_| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                Some("9.9.9".to_string())
+            });
+            assert_eq!(waited, None);
+            assert!(started.elapsed() < std::time::Duration::from_millis(1000));
+            assert_eq!(slow.join().unwrap().as_deref(), Some("3.9.0"));
+        });
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        // Panicking mid-probe releases the binary for the next start.
+        let other = dir.0.join("panics");
+        std::fs::write(&other, "one").unwrap();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cache.version(&other, now, |_| panic!("probe failed"))
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(
+            cache
+                .version(&other, now, |_| Some("3.9.0".to_string()))
+                .as_deref(),
+            Some("3.9.0")
+        );
     }
 
     /// R1-001: relative and empty PATH entries are never searched (they
