@@ -158,6 +158,7 @@ rpc_start() {
   local seconds="$1" log="$2" home="$work/embedded-home" pid waited=0 global status=0 timed_out=0 winpid=""
   global="$home/npm-global"
   [[ "$windows" == 1 ]] || global="$home/npm-global/bin"
+  mkdir -p "$work/project"
   # Its own process group (job control), so the whole tree can be stopped.
   set -m
   (
@@ -169,6 +170,9 @@ rpc_start() {
       GENTLE_TOWER_HOME="$(native "$home/tower/sessions")" \
       GENTLE_AI_ENGRAM_BIN="$(native "$engram")" ENGRAM_BIN="$(native "$engram")" \
       ENGRAM_STARTUP_POLICY=disabled PATH="$PATH:$global"
+    # A session works in its project folder (the app's tab cwd), never in
+    # shell/: gentle-pi writes per-project files (.atl/) there.
+    cd "$work/project"
     exec "$node" "$(native "$shell/$pkg/bin/gentle-shell.mjs")" --mode rpc
   ) </dev/null >"$log" 2>&1 &
   pid=$!
