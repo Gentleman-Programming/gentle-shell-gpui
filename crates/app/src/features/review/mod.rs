@@ -8,11 +8,10 @@ use crate::shared::button::ActionButton;
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::diff::{DiffInlineUnit, DiffMode};
 use gpui_kit::component::{Icon, Sizable as _, v_flex};
 use gpui_kit::*;
 
-use crate::features::files::{ChangesEvent, ChangesView, FileView, FileViewEvent};
+use crate::features::files::{ChangesEvent, ChangesView, DiffChoices, FileView, FileViewEvent};
 use crate::shared::pane::CloseViewer;
 use crate::shared::{language, ui};
 
@@ -126,24 +125,12 @@ impl ReviewView {
         if self.shown.as_ref() == Some(&path) {
             return;
         }
-        let (mode, unit, collapsed) = self.diff.as_ref().map_or(
-            (DiffMode::Unified, Some(DiffInlineUnit::Word), true),
-            |diff| {
-                let diff = diff.read(cx);
-                (
-                    diff.diff_mode(),
-                    diff.inline_unit(),
-                    diff.collapse_unchanged(),
-                )
-            },
-        );
+        let choices = self
+            .diff
+            .as_ref()
+            .map_or_else(DiffChoices::default, |diff| diff.read(cx).choices());
         let root = self.root.clone();
-        let diff = cx.new(|cx| FileView::diff(root, path.clone(), window, cx));
-        diff.update(cx, |diff, cx| {
-            diff.set_diff_mode(mode, cx);
-            diff.set_inline_unit(unit, cx);
-            diff.set_collapse_unchanged(collapsed, cx);
-        });
+        let diff = cx.new(|cx| FileView::diff_with(root, path.clone(), choices, window, cx));
         self._diff_events = Some(cx.subscribe(&diff, |_, _, event: &FileViewEvent, cx| {
             let FileViewEvent::OpenAt { path, line } = event;
             cx.emit(ReviewEvent::OpenFile(path.clone(), Some(*line)));

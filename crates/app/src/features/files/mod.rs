@@ -20,7 +20,7 @@ pub use mermaid::{
 };
 pub(crate) use tree::shortcut_catalog as tree_shortcuts;
 pub use tree::{FileTreeEvent, FileTreeView, REVEAL};
-pub use viewer::{EmbeddedImages, FileView, FileViewEvent, offline_image};
+pub use viewer::{DiffChoices, EmbeddedImages, FileView, FileViewEvent, offline_image};
 
 use std::path::{Path, PathBuf};
 

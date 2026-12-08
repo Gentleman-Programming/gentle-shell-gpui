@@ -26,10 +26,10 @@ use gpui_kit::component::diff::{
     DiffSide, DiffState,
 };
 use gpui_kit::component::input::{Editor, EditorState, InputEvent, Rope, RopeExt as _};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::text::{FrontmatterPlugin, MarkdownExtensions, TextView, TextViewState};
-use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -102,7 +102,7 @@ pub struct FileView {
     /// [`Self::set_diff_mode`] picks another).
     diff_mode: DiffMode,
     /// Long diff lines wrap; `None` follows the mode (Split wraps, so the
-    /// new side stays in view) until the header's wrap button picks.
+    /// new side stays in view) until the ⚙ menu's Soft-wrap picks.
     diff_wrap: Option<bool>,
     /// A diff's differences, in file order (see [`diff_changes`]).
     changes: Vec<Change>,
@@ -113,9 +113,14 @@ pub struct FileView {
     diff_key: SharedString,
     /// The work tree diff's short HEAD hash; `None` without a commit.
     head: Option<String>,
-    /// What inline highlighting marks inside a changed line: `None` is whole
-    /// lines only. Kept across diffs like `diff_mode`.
-    inline_unit: Option<DiffInlineUnit>,
+    /// What a diff highlights. Kept across diffs like `diff_mode`.
+    highlight: Highlight,
+    /// Which whitespace differences the patch leaves out. Kept across diffs
+    /// like `diff_mode`.
+    ignore: IgnoreMode,
+    /// Whether a diff shows its line numbers. Kept across diffs like
+    /// `diff_mode`.
+    line_numbers: bool,
     /// Whether a diff folds its unchanged code (the default) or shows the
     /// whole file. Kept across diffs like `diff_mode`.
     collapse_unchanged: bool,
@@ -134,15 +139,170 @@ pub enum FileViewEvent {
 
 impl EventEmitter<FileViewEvent> for FileView {}
 
-/// A diff's highlighting units, in menu order: whole lines, words, characters.
-const INLINE_UNITS: [(&str, Option<DiffInlineUnit>); 3] = [
-    ("files.viewer.highlight_lines", None),
-    ("files.viewer.highlight_words", Some(DiffInlineUnit::Word)),
-    (
-        "files.viewer.highlight_chars",
-        Some(DiffInlineUnit::Character),
-    ),
-];
+/// What a diff highlights, in menu order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Highlight {
+    /// No change backgrounds and no inline marks.
+    None,
+    /// Whole changed lines.
+    Lines,
+    /// Changed lines, with the words that changed marked.
+    #[default]
+    Words,
+    /// Changed lines, with the characters that changed marked.
+    Characters,
+}
+
+impl Highlight {
+    const ALL: [(Self, &'static str); 4] = [
+        (Self::Lines, "files.viewer.highlight_lines"),
+        (Self::Words, "files.viewer.highlight_words"),
+        (Self::Characters, "files.viewer.highlight_chars"),
+        (Self::None, "files.viewer.highlight_none"),
+    ];
+
+    /// What the kit marks inside a changed line.
+    fn unit(self) -> Option<DiffInlineUnit> {
+        match self {
+            Self::Words => Some(DiffInlineUnit::Word),
+            Self::Characters => Some(DiffInlineUnit::Character),
+            Self::None | Self::Lines => None,
+        }
+    }
+
+    /// Whether changed lines get a background.
+    fn background(self) -> bool {
+        self != Self::None
+    }
+}
+
+/// Which whitespace differences a diff leaves out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IgnoreMode {
+    #[default]
+    None,
+    /// Whitespace at the end of a line.
+    TrimEnd,
+    /// All whitespace within a line.
+    Whitespace,
+    /// All whitespace, and changes that only add or remove empty lines.
+    WhitespaceAndBlank,
+}
+
+impl IgnoreMode {
+    const ALL: [(Self, &'static str); 4] = [
+        (Self::None, "files.viewer.ignore_none"),
+        (Self::TrimEnd, "files.viewer.ignore_trim"),
+        (Self::Whitespace, "files.viewer.ignore_whitespace"),
+        (
+            Self::WhitespaceAndBlank,
+            "files.viewer.ignore_whitespace_blank",
+        ),
+    ];
+
+    /// The git options that leave those differences out.
+    fn args(self) -> &'static [&'static str] {
+        match self {
+            Self::None => &[],
+            Self::TrimEnd => &["--ignore-space-at-eol"],
+            Self::Whitespace => &["-w"],
+            Self::WhitespaceAndBlank => &["-w", "--ignore-blank-lines"],
+        }
+    }
+}
+
+/// What a diff pane keeps across diffs, so the review's next file opens the
+/// way the last one was left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiffChoices {
+    pub mode: DiffMode,
+    pub highlight: Highlight,
+    pub collapsed: bool,
+    pub ignore: IgnoreMode,
+    pub line_numbers: bool,
+    /// `None` follows the mode (see `FileView::diff_wrap`).
+    pub wrap: Option<bool>,
+}
+
+impl Default for DiffChoices {
+    fn default() -> Self {
+        Self {
+            mode: DiffMode::Unified,
+            highlight: Highlight::default(),
+            collapsed: true,
+            ignore: IgnoreMode::default(),
+            line_numbers: true,
+            wrap: None,
+        }
+    }
+}
+
+/// The ⚙ menu's content: Ignore differences, Highlighting differences and
+/// Appearance, each with a check on what is active.
+struct GearMenu {
+    ignore_title: String,
+    ignores: Vec<(String, IgnoreMode)>,
+    highlight_title: String,
+    highlights: Vec<(String, Highlight)>,
+    appearance_title: String,
+    line_numbers_label: String,
+    wrap_label: String,
+    ignore: IgnoreMode,
+    highlight: Highlight,
+    line_numbers: bool,
+    wraps: bool,
+}
+
+impl GearMenu {
+    fn build(&self, menu: PopupMenu, view: &WeakEntity<FileView>) -> PopupMenu {
+        let mut menu = menu.label(self.ignore_title.clone());
+        for (label, ignore) in &self.ignores {
+            let (view, ignore) = (view.clone(), *ignore);
+            menu = menu.item(
+                PopupMenuItem::new(label.clone())
+                    .checked(self.ignore == ignore)
+                    .on_click(move |_, window, cx| {
+                        let _ = view.update(cx, |this, cx| this.set_ignore(ignore, window, cx));
+                    }),
+            );
+        }
+        menu = menu.separator().label(self.highlight_title.clone());
+        for (label, highlight) in &self.highlights {
+            let (view, highlight) = (view.clone(), *highlight);
+            menu = menu.item(
+                PopupMenuItem::new(label.clone())
+                    .checked(self.highlight == highlight)
+                    .on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |this, cx| this.set_highlight(highlight, cx));
+                    }),
+            );
+        }
+        let (numbers, wrap) = (view.clone(), view.clone());
+        let (line_numbers, wraps) = (self.line_numbers, self.wraps);
+        menu.separator()
+            .label(self.appearance_title.clone())
+            .item(
+                PopupMenuItem::new(self.line_numbers_label.clone())
+                    .checked(line_numbers)
+                    .on_click(move |_, _, cx| {
+                        let _ = numbers.update(cx, |this, cx| {
+                            this.line_numbers = !line_numbers;
+                            cx.notify();
+                        });
+                    }),
+            )
+            .item(
+                PopupMenuItem::new(self.wrap_label.clone())
+                    .checked(wraps)
+                    .on_click(move |_, _, cx| {
+                        let _ = wrap.update(cx, |this, cx| {
+                            this.diff_wrap = Some(!wraps);
+                            cx.notify();
+                        });
+                    }),
+            )
+    }
+}
 
 /// What a diff pane runs git for.
 #[derive(Clone)]
@@ -272,7 +432,9 @@ impl FileView {
             current: None,
             diff_key: SharedString::default(),
             head: None,
-            inline_unit: Some(DiffInlineUnit::Word),
+            highlight: Highlight::default(),
+            ignore: IgnoreMode::default(),
+            line_numbers: true,
             collapse_unchanged: true,
             full_context: false,
         };
@@ -440,7 +602,18 @@ impl FileView {
     /// (`path` may be absolute or relative to `root`). Untracked files show
     /// whole as added.
     pub fn diff(root: PathBuf, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::patch_view(root, path, None, window, cx)
+        Self::patch_view(root, path, None, DiffChoices::default(), window, cx)
+    }
+
+    /// [`Self::diff`] opening the way another diff pane was left.
+    pub fn diff_with(
+        root: PathBuf,
+        path: PathBuf,
+        choices: DiffChoices,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::patch_view(root, path, None, choices, window, cx)
     }
 
     /// Show what `commit` changed in a file, against `parent` (its first
@@ -453,13 +626,21 @@ impl FileView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::patch_view(root, path, Some((commit, parent)), window, cx)
+        Self::patch_view(
+            root,
+            path,
+            Some((commit, parent)),
+            DiffChoices::default(),
+            window,
+            cx,
+        )
     }
 
     fn patch_view(
         root: PathBuf,
         path: PathBuf,
         commit: Option<(String, Option<String>)>,
+        choices: DiffChoices,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -497,14 +678,16 @@ impl FileView {
             markdown: None,
             focus: cx.focus_handle(),
             header_width: Rc::default(),
-            diff_mode: DiffMode::Unified,
-            diff_wrap: None,
+            diff_mode: choices.mode,
+            diff_wrap: choices.wrap,
             changes: Vec::new(),
             current: None,
             diff_key: SharedString::default(),
             head: None,
-            inline_unit: Some(DiffInlineUnit::Word),
-            collapse_unchanged: true,
+            highlight: choices.highlight,
+            ignore: choices.ignore,
+            line_numbers: choices.line_numbers,
+            collapse_unchanged: choices.collapsed,
             full_context: false,
         };
         this.load_diff(false, window, cx);
@@ -518,6 +701,7 @@ impl FileView {
             return;
         };
         let abs = self.path.clone();
+        let ignore = self.ignore;
         self.body = Body::Loading;
         cx.spawn_in(window, async move |this, cx| {
             let loaded = cx
@@ -531,9 +715,9 @@ impl FileView {
                         .map(|hash| hash.trim().to_string());
                     let (patch, full_context) = match commit {
                         Some((hash, parent)) => {
-                            load_commit_patch(&root, &abs, &hash, parent.as_deref(), asked)
+                            load_commit_patch(&root, &abs, &hash, parent.as_deref(), ignore, asked)
                         }
-                        None => load_patch(&root, &abs, &rel, asked),
+                        None => load_patch(&root, &abs, &rel, ignore, asked),
                     }?;
                     Ok(Patch {
                         file: parse_patch(&patch)?,
@@ -602,11 +786,6 @@ impl FileView {
         self.edit.as_ref().is_some_and(|e| e.dirty)
     }
 
-    /// How a diff shows its sides (see [`Self::set_diff_mode`]).
-    pub fn diff_mode(&self) -> DiffMode {
-        self.diff_mode
-    }
-
     /// Show a diff's sides apart (Split) or in one column (Unified).
     pub fn set_diff_mode(&mut self, mode: DiffMode, cx: &mut Context<Self>) {
         self.diff_mode = mode;
@@ -621,23 +800,35 @@ impl FileView {
         self.diff_wrap.unwrap_or(self.diff_mode == DiffMode::Split)
     }
 
-    /// What inline highlighting marks in changed lines (see `inline_unit`).
-    pub fn inline_unit(&self) -> Option<DiffInlineUnit> {
-        self.inline_unit
+    /// Everything a diff keeps across diffs (see [`DiffChoices`]).
+    pub fn choices(&self) -> DiffChoices {
+        DiffChoices {
+            mode: self.diff_mode,
+            highlight: self.highlight,
+            collapsed: self.collapse_unchanged,
+            ignore: self.ignore,
+            line_numbers: self.line_numbers,
+            wrap: self.diff_wrap,
+        }
     }
 
-    /// Mark changed lines whole (`None`), by word or by character.
-    pub fn set_inline_unit(&mut self, unit: Option<DiffInlineUnit>, cx: &mut Context<Self>) {
-        self.inline_unit = unit;
+    /// Highlight changed lines whole, by word or by character, or not at all.
+    fn set_highlight(&mut self, highlight: Highlight, cx: &mut Context<Self>) {
+        self.highlight = highlight;
         if let Body::Diff(state) = &self.body {
-            state.update(cx, |state, cx| state.set_inline_unit(unit, cx));
+            state.update(cx, |state, cx| state.set_inline_unit(highlight.unit(), cx));
         }
         cx.notify();
     }
 
-    /// Whether a diff folds its unchanged code (see `collapse_unchanged`).
-    pub fn collapse_unchanged(&self) -> bool {
-        self.collapse_unchanged
+    /// Leave some whitespace differences out; the patch loads again.
+    fn set_ignore(&mut self, ignore: IgnoreMode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ignore == ignore {
+            return;
+        }
+        self.ignore = ignore;
+        self.load_diff(false, window, cx);
+        cx.notify();
     }
 
     /// Fold the unchanged code (`true`) or show the whole file. Without the
@@ -807,7 +998,7 @@ impl FileView {
                 } else {
                     file
                 };
-                let (mode, unit) = (self.diff_mode, self.inline_unit);
+                let (mode, unit) = (self.diff_mode, self.highlight.unit());
                 let expand = full_context && !self.collapse_unchanged;
                 self.body = Body::Diff(cx.new(|cx| {
                     let mut state = DiffState::new([file], cx)
@@ -819,7 +1010,7 @@ impl FileView {
                     state
                 }));
             }
-            Err(notice) => self.show_notice(notice, cx),
+            Err(notice) => self.show_notice(ignored_notice(notice, self.ignore), cx),
         }
         cx.notify();
     }
@@ -1232,13 +1423,18 @@ impl FileView {
         };
         let has_mode = !toggle_labels.is_empty();
         // Include conservative room for xsmall buttons and their gaps.
-        // The compact mode menu and diff wrapping control remain usable.
-        // A diff adds ↑ ↓ ✎, the fold button, the wrap button and the
-        // highlighting gear.
+        // The compact mode menu remains usable. A diff adds ↑ ↓ ✎, the
+        // fold button and the ⚙ menu; a diff notice (no differences left
+        // under an ignore mode, say) keeps only the ⚙ menu to switch back.
+        let gear = diff_mode.is_some() || (self.diff && matches!(self.body, Body::Notice { .. }));
         let action_count = 2
             + usize::from(edit.is_some())
             + usize::from(has_mode)
-            + if diff_mode.is_some() { 6 } else { 0 };
+            + if diff_mode.is_some() {
+                5
+            } else {
+                usize::from(gear)
+            };
         let reserved = 32. + 8. + action_count as f32 * 32.;
         let stacked = needs_action_row(available, reserved, 56.);
         let name_width =
@@ -1283,8 +1479,6 @@ impl FileView {
         );
         let saved = language::text(cx, "files.viewer.saved");
         let save_label = language::text(cx, "files.viewer.save");
-        let wrap_off = language::text(cx, "files.viewer.wrap_off");
-        let wrap_on = language::text(cx, "files.viewer.wrap_on");
         let show_saved = !stacked && just_saved && budget.take(66.);
         let change_label = self
             .meta
@@ -1449,14 +1643,26 @@ impl FileView {
             Some(CONTEXT),
             cx,
         );
-        let highlight_title = language::text(cx, "files.viewer.highlight_title");
-        let highlight_items: Rc<Vec<(String, Option<DiffInlineUnit>)>> = Rc::new(
-            INLINE_UNITS
+        let gear_title = language::text(cx, "files.viewer.options");
+        let gear_menu = GearMenu {
+            ignore_title: language::text(cx, "files.viewer.ignore_title"),
+            ignores: IgnoreMode::ALL
                 .iter()
-                .map(|(key, unit)| (language::text(cx, key), *unit))
+                .map(|(mode, key)| (language::text(cx, key), *mode))
                 .collect(),
-        );
-        let inline_unit = self.inline_unit;
+            highlight_title: language::text(cx, "files.viewer.highlight_title"),
+            highlights: Highlight::ALL
+                .iter()
+                .map(|(highlight, key)| (language::text(cx, key), *highlight))
+                .collect(),
+            appearance_title: language::text(cx, "files.viewer.appearance_title"),
+            line_numbers_label: language::text(cx, "files.viewer.show_line_numbers"),
+            wrap_label: language::text(cx, "files.viewer.soft_wrap"),
+            ignore: self.ignore,
+            highlight: self.highlight,
+            line_numbers: self.line_numbers,
+            wraps: self.diff_wraps(),
+        };
         let (collapsed, full_context) = (self.collapse_unchanged, self.full_context);
         let fold_tip = language::text(
             cx,
@@ -1539,50 +1745,15 @@ impl FileView {
                     },
                 ))
             })
-            .when(diff_mode.is_some(), |d| {
-                let wraps = self.diff_wraps();
-                d.child(
-                    ActionButton::new("file-view-diff-wrap")
-                        .ghost()
-                        .xsmall()
-                        .icon(Icon::new(IconName::TextWrap))
-                        .selected(wraps)
-                        .tooltip(if wraps {
-                            wrap_off.clone()
-                        } else {
-                            wrap_on.clone()
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.diff_wrap = Some(!wraps);
-                            cx.notify();
-                        })),
-                )
-            })
-            .when(diff_mode.is_some(), |d| {
+            .when(gear, |d| {
                 let view = cx.entity().downgrade();
                 d.child(
-                    ActionButton::new("file-view-diff-highlight")
+                    ActionButton::new("file-view-diff-options")
                         .ghost()
                         .xsmall()
                         .icon(Icon::new(IconName::Settings))
-                        .tooltip(highlight_title.clone())
-                        .dropdown_menu(move |menu, _, _| {
-                            highlight_items.iter().fold(
-                                menu.label(highlight_title.clone()),
-                                |menu, (label, unit)| {
-                                    let (view, unit) = (view.clone(), *unit);
-                                    menu.item(
-                                        PopupMenuItem::new(label.clone())
-                                            .checked(inline_unit == unit)
-                                            .on_click(move |_, _, cx| {
-                                                let _ = view.update(cx, |this, cx| {
-                                                    this.set_inline_unit(unit, cx)
-                                                });
-                                            }),
-                                    )
-                                },
-                            )
-                        }),
+                        .tooltip(gear_title.clone())
+                        .dropdown_menu(move |menu, _, _| gear_menu.build(menu, &view)),
                 )
             })
             .when(edit.is_some(), |d| {
@@ -1832,6 +2003,8 @@ impl Render for FileView {
                 // unwrapped, the widest line sets both columns and pushes
                 // the new side out of view.
                 .soft_wrap(self.diff_wraps())
+                .line_number(self.line_numbers)
+                .change_background(self.highlight.background())
                 .size_full()
                 .into_any_element(),
             Body::Notice {
@@ -2368,6 +2541,34 @@ fn pick_patch(
     }
 }
 
+/// The git options of a diff: what `ignore` leaves out, and the whole file as
+/// context when `full` (see [`FULL_CONTEXT`]). The 3-line fallback keeps the
+/// ignore options, so both patches agree on what differs.
+fn diff_context(ignore: IgnoreMode, full: bool) -> Vec<&'static str> {
+    let mut args = ignore.args().to_vec();
+    if full {
+        args.push(FULL_CONTEXT);
+    }
+    args
+}
+
+/// An empty diff under an ignore mode says that mode left nothing; any other
+/// notice stays as it is.
+fn ignored_notice(notice: Notice, ignore: IgnoreMode) -> Notice {
+    let empty = matches!(
+        notice.title,
+        "files.viewer.notice.no_changes" | "files.viewer.notice.no_content"
+    );
+    if ignore == IgnoreMode::None || !empty {
+        return notice;
+    }
+    Notice::new(
+        IconName::CircleCheck,
+        "files.viewer.notice.ignored_all",
+        Detail::Key("files.viewer.notice.ignored_all_why"),
+    )
+}
+
 /// What `commit` changed in one file, against `parent` (the empty tree for a
 /// root commit); `asked` loads it past the soft size limit. Also whether the
 /// patch holds the whole file (see [`pick_patch`]).
@@ -2376,19 +2577,20 @@ fn load_commit_patch(
     abs: &Path,
     commit: &str,
     parent: Option<&str>,
+    ignore: IgnoreMode,
     asked: bool,
 ) -> Result<(String, bool), Notice> {
     let target = crate::features::backend::there(root, abs);
-    let run = |context: &[&str]| {
+    let run = |full: bool| {
         let mut args = match parent {
             Some(parent) => vec!["diff", "--no-color", "--no-ext-diff", parent, commit],
             None => vec!["show", "--format=", "--no-color", "--no-ext-diff", commit],
         };
-        args.extend_from_slice(context);
+        args.extend(diff_context(ignore, full));
         args.extend(["--", target.as_ref()]);
         git(root, &args)
     };
-    let Some((patch, full)) = pick_patch(run(&[FULL_CONTEXT]), || run(&[])) else {
+    let Some((patch, full)) = pick_patch(run(true), || run(false)) else {
         return Err(Notice::new(
             IconName::GitBranch,
             "files.viewer.notice.commit_missing",
@@ -2403,13 +2605,19 @@ fn load_commit_patch(
 /// or the whole file as added when it is untracked; `asked` loads it past
 /// the soft size limit. Also whether the patch holds the whole file (see
 /// [`pick_patch`]).
-fn load_patch(root: &Path, abs: &Path, rel: &str, asked: bool) -> Result<(String, bool), Notice> {
+fn load_patch(
+    root: &Path,
+    abs: &Path,
+    rel: &str,
+    ignore: IgnoreMode,
+    asked: bool,
+) -> Result<(String, bool), Notice> {
     // The path as git reads it where the repository's agents run.
     let target = crate::features::backend::there(root, abs);
-    let tracked = |context: &[&str]| {
+    let tracked = |full: bool| {
         let diff = |extra: &[&str]| {
             let mut args = vec!["diff", "--no-color", "--no-ext-diff"];
-            args.extend_from_slice(context);
+            args.extend(diff_context(ignore, full));
             args.extend_from_slice(extra);
             args.extend(["--", target.as_ref()]);
             git(root, &args)
@@ -2421,7 +2629,7 @@ fn load_patch(root: &Path, abs: &Path, rel: &str, asked: bool) -> Result<(String
                 .or_else(|| diff(&[]))
         })
     };
-    let Some((patch, full)) = pick_patch(tracked(&[FULL_CONTEXT]), || tracked(&[])) else {
+    let Some((patch, full)) = pick_patch(tracked(true), || tracked(false)) else {
         return Err(Notice::new(
             IconName::GitBranch,
             "files.not_a_git_repo",
@@ -2595,12 +2803,13 @@ mod tests {
     use gpui_kit::{ImageSource, Resource, SharedUri};
 
     use super::{
-        EmbeddedImages, Outside, Rope, atomic_write, data_image, has_scheme, is_markdown,
-        local_target, looks_binary, offline_image, outside_write, parse_patch, percent_decode,
-        pick_patch, read_text, rope_lines, save_rope, scroll_share, side_hashes, status_key,
-        untracked_patch,
+        Detail, EmbeddedImages, FULL_CONTEXT, IgnoreMode, Notice, Outside, Rope, atomic_write,
+        data_image, diff_context, has_scheme, ignored_notice, is_markdown, local_target,
+        looks_binary, offline_image, outside_write, parse_patch, percent_decode, pick_patch,
+        read_text, rope_lines, save_rope, scroll_share, side_hashes, status_key, untracked_patch,
     };
     use gentle_core::preview;
+    use gpui_kit::assets::IconName;
     use gpui_kit::component::diff::DiffFileStatus;
 
     #[test]
@@ -2622,6 +2831,54 @@ mod tests {
         let picked = pick_patch(None, || Some("short".to_string()));
         assert_eq!(picked, Some(("short".to_string(), false)));
         assert_eq!(pick_patch(None, || None), None);
+    }
+
+    #[test]
+    fn ignore_modes_map_to_git_options() {
+        let args = |mode: IgnoreMode| mode.args().to_vec();
+        assert!(args(IgnoreMode::None).is_empty());
+        assert_eq!(args(IgnoreMode::TrimEnd), ["--ignore-space-at-eol"]);
+        assert_eq!(args(IgnoreMode::Whitespace), ["-w"]);
+        assert_eq!(
+            args(IgnoreMode::WhitespaceAndBlank),
+            ["-w", "--ignore-blank-lines"]
+        );
+    }
+
+    #[test]
+    fn both_patches_carry_the_ignore_options() {
+        // The full-context patch and its 3-line fallback must agree on what
+        // they leave out, or the count would jump when the size limit kicks in.
+        let full = diff_context(IgnoreMode::WhitespaceAndBlank, true);
+        let fallback = diff_context(IgnoreMode::WhitespaceAndBlank, false);
+        assert_eq!(full, ["-w", "--ignore-blank-lines", FULL_CONTEXT]);
+        assert_eq!(fallback, ["-w", "--ignore-blank-lines"]);
+        assert_eq!(diff_context(IgnoreMode::None, true), [FULL_CONTEXT]);
+        assert!(diff_context(IgnoreMode::None, false).is_empty());
+    }
+
+    #[test]
+    fn an_ignore_mode_that_empties_the_diff_says_so() {
+        let Err(empty) = parse_patch("") else {
+            panic!("an empty patch is a notice");
+        };
+        // Without an ignore mode the plain notice stays.
+        assert_eq!(
+            ignored_notice(empty.clone(), IgnoreMode::None).title,
+            "files.viewer.notice.no_changes"
+        );
+        let ignored = ignored_notice(empty, IgnoreMode::Whitespace);
+        assert_eq!(ignored.title, "files.viewer.notice.ignored_all");
+        // Other notices are not about the ignore mode.
+        let binary = Notice::new(
+            IconName::File,
+            "files.viewer.notice.binary_changed",
+            Detail::Key("files.viewer.notice.binary_changed_why"),
+        );
+        assert_eq!(
+            ignored_notice(binary.clone(), IgnoreMode::Whitespace),
+            binary
+        );
     }
 
     #[test]
