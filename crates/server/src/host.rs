@@ -1310,6 +1310,14 @@ impl Server {
         };
         match message {
             DeviceMessage::List => Ok(Some(self.state.lock().unwrap().sessions())),
+            DeviceMessage::TerminalList { .. }
+            | DeviceMessage::TerminalOpen { .. }
+            | DeviceMessage::TerminalAttach { .. }
+            | DeviceMessage::TerminalInput { .. }
+            | DeviceMessage::TerminalResize { .. }
+            | DeviceMessage::TerminalClose { .. } => {
+                Err("terminal sessions are unavailable".into())
+            }
             DeviceMessage::Host { setting } => {
                 only_here("change how devices pair")?;
                 if let Some(setting) = setting {
