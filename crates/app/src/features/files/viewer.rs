@@ -1209,6 +1209,22 @@ impl FileView {
             .sum::<f32>()
             + 14.;
         let full_mode = has_mode && !stacked && budget.take((full_mode_width - 28.).max(0.));
+        // A diff's count comes right after its mode: it is what the viewer
+        // is about, so the chips and the path yield before it does.
+        let differences = (diff_mode.is_some() && !self.changes.is_empty()).then(|| {
+            let n = self.changes.len();
+            let unit = language::text(
+                cx,
+                if n == 1 {
+                    "files.viewer.difference_one"
+                } else {
+                    "files.viewer.difference_other"
+                },
+            );
+            format!("{n} {unit}")
+        });
+        let differences =
+            differences.filter(|text| !stacked && budget.take(chars(text) * 6.6 + 8.));
         // The chip: the language's own name, else the app's text for plain
         // text (no language claims the file, or it is over the color limit).
         let plain_text = language::text(cx, "files.viewer.plain_text");
@@ -1249,21 +1265,6 @@ impl FileView {
             && save_keys
                 .as_ref()
                 .is_some_and(|keys| budget.take(chars(keys) * 7. + 8.));
-        // Last in line: the count is what goes first when space runs out.
-        let differences = (diff_mode.is_some() && !self.changes.is_empty()).then(|| {
-            let n = self.changes.len();
-            let unit = language::text(
-                cx,
-                if n == 1 {
-                    "files.viewer.difference_one"
-                } else {
-                    "files.viewer.difference_other"
-                },
-            );
-            format!("{n} {unit}")
-        });
-        let differences =
-            differences.filter(|text| !stacked && budget.take(chars(text) * 6.6 + 8.));
 
         let path = self.path.clone();
         let width = self.header_width.clone();
