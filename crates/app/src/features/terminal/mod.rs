@@ -447,6 +447,61 @@ fn windows_argv(args: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// What a paste of the clipboard carries: its text, or else its images.
+#[derive(Debug, PartialEq)]
+enum ClipboardPaste {
+    Text(String),
+    Images(Vec<Vec<u8>>),
+    Nothing,
+}
+
+fn clipboard_paste(item: &ClipboardItem) -> ClipboardPaste {
+    if let Some(text) = item.text().filter(|text| !text.is_empty()) {
+        return ClipboardPaste::Text(text);
+    }
+    let images: Vec<Vec<u8>> = item
+        .entries()
+        .iter()
+        .filter_map(|entry| match entry {
+            ClipboardEntry::Image(image) => Some(image.bytes.clone()),
+            _ => None,
+        })
+        .collect();
+    if images.is_empty() {
+        ClipboardPaste::Nothing
+    } else {
+        ClipboardPaste::Images(images)
+    }
+}
+
+/// `bytes` (an image file) as the iTerm2 inline-image sequence that shows it
+/// at the cursor: what a pasted image goes through, so it scrolls and
+/// clears with the text like any image a program prints.
+fn inline_image(bytes: &[u8]) -> Vec<u8> {
+    use base64::Engine as _;
+    const ESC: u8 = 0x1b;
+    const BEL: u8 = 0x07;
+    let mut sequence = vec![ESC];
+    sequence.extend_from_slice(b"]1337;File=inline=1;size=");
+    sequence.extend_from_slice(bytes.len().to_string().as_bytes());
+    sequence.extend_from_slice(b":");
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    sequence.extend_from_slice(data.as_bytes());
+    sequence.push(BEL);
+    sequence
+}
+
+/// What a paste of `images` feeds the terminal: each as an inline image,
+/// then a new line, so the cursor sits below it.
+fn pasted_images_sequence(images: &[Vec<u8>]) -> Vec<u8> {
+    let mut sequence = Vec::new();
+    for bytes in images {
+        sequence.extend(inline_image(bytes));
+        sequence.extend_from_slice(&[0x0d, 0x0a]);
+    }
+    sequence
+}
+
 fn mono_font() -> Font {
     font(ui::terminal_mono())
 }
@@ -1048,17 +1103,17 @@ impl TerminalView {
 
     /// Paste (⌘V; Ctrl+Shift+V or Shift+Insert off macOS, Ctrl+V too on
     /// Windows): the clipboard's text to the shell, bracketed when the
-    /// program asked for it.
+    /// program asked for it; an image and no text is shown at the cursor.
     fn paste(&mut self, _: &keys::Paste, _: &mut Window, cx: &mut Context<Self>) {
         self.drop_first_interrupt(cx);
-        let Some(text) = cx
-            .read_from_clipboard()
-            .and_then(|item| item.text())
-            .filter(|t| !t.is_empty())
-        else {
+        let Some(item) = cx.read_from_clipboard() else {
             return;
         };
-        self.paste_text(&text, cx);
+        match clipboard_paste(&item) {
+            ClipboardPaste::Text(text) => self.paste_text(&text, cx),
+            ClipboardPaste::Images(images) => self.show_images(&images, cx),
+            ClipboardPaste::Nothing => {}
+        }
     }
 
     /// Files or folders dropped on the pane, from Finder or the file tree:
@@ -1085,6 +1140,17 @@ impl TerminalView {
             text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
         };
         self.input(bytes, cx);
+    }
+
+    /// Shows each image at the cursor, as a program printing it would (an
+    /// iTerm2 inline image), and moves the cursor below: the shell is told
+    /// nothing, as iTerm2 tells it nothing for a pasted image.
+    fn show_images(&mut self, images: &[Vec<u8>], cx: &mut Context<Self>) {
+        if self.exited {
+            return;
+        }
+        Processor::default().advance(&mut *self.term.lock(), &pasted_images_sequence(images));
+        cx.notify();
     }
 
     /// Any key but Ctrl+C drops a first Ctrl+C waiting for its second.
@@ -2341,15 +2407,16 @@ impl Render for TerminalView {
 #[cfg(test)]
 mod tests {
     use super::{
-        BACKSLASH, CellMetrics, DEFAULT_CURSOR, Geometry, ImageLayer, ImagePaint, ImageStore, Listener,
-        SCROLLBACK_LINES, bgra_pixels, build_frame, render_image, same_advance, windows_argv,
+        BACKSLASH, CellMetrics, ClipboardPaste, DEFAULT_CURSOR, Geometry, ImageLayer, ImagePaint,
+        ImageStore, Listener, SCROLLBACK_LINES, bgra_pixels, build_frame, clipboard_paste,
+        inline_image, pasted_images_sequence, render_image, same_advance, windows_argv,
     };
-    use gpui_kit::{Bounds, point, px, size};
+    use gpui_kit::{Bounds, ClipboardEntry, ClipboardItem, point, px, size};
     use rio_vt::ansi::CursorShape;
     use rio_vt::ansi::graphics::{KITTY_PLACEHOLDER, KittyOverlayGeometry, UpdateQueues};
     use rio_vt::ansi::kitty_virtual::{encode_placeholder, id_to_rgb};
     use rio_vt::crosswords::grid::Scroll;
-    use rio_vt::crosswords::pos::Side;
+    use rio_vt::crosswords::pos::{Column, Line, Pos, Side};
     use rio_vt::crosswords::{Crosswords, CrosswordsSize};
     use rio_vt::event::{RioEvent, WindowId};
     use rio_vt::performer::handler::Processor;
@@ -3164,18 +3231,22 @@ mod tests {
             .into_bytes()
     }
 
-    /// An iTerm2 inline image (`OSC 1337 File=inline=1`) carrying a
-    /// `size` x `size` transparent PNG.
-    fn iterm_image(size: usize) -> Vec<u8> {
-        use base64::Engine as _;
+    /// A transparent `size` x `size` PNG.
+    fn png_bytes(size: usize) -> Vec<u8> {
         let mut png = std::io::Cursor::new(Vec::new());
         image::RgbaImage::from_raw(size as u32, size as u32, vec![0; 4 * size * size])
             .unwrap()
             .write_to(&mut png, image::ImageFormat::Png)
             .unwrap();
+        png.into_inner()
+    }
+
+    /// An iTerm2 inline image (`OSC 1337 File=inline=1`) carrying a
+    /// `size` x `size` transparent PNG.
+    fn iterm_image(size: usize) -> Vec<u8> {
+        use base64::Engine as _;
         let (escape, bell) = (char::from(27), char::from(7));
-        let png = png.into_inner();
-        let data = base64::engine::general_purpose::STANDARD.encode(&png);
+        let data = base64::engine::general_purpose::STANDARD.encode(png_bytes(size));
         format!("{escape}]1337;File=inline=1:{data}{bell}").into_bytes()
     }
 
@@ -3494,6 +3565,65 @@ mod tests {
         assert!(!super::needs_utf8_locale(utf8, None, None));
         assert!(!super::needs_utf8_locale(None, utf8, None));
         assert!(!super::needs_utf8_locale(None, None, utf8));
+    }
+
+    #[test]
+    fn a_pasted_image_is_shown_below_the_cursor() {
+        let (mut term, events) = term_with_events(&pasted_images_sequence(&[png_bytes(2)]));
+        let mut images = ImageStore::default();
+        receive(&events, &mut images);
+        let frame = build_frame(
+            &mut term,
+            &mut images,
+            point(px(0.), px(0.)),
+            cell(true),
+            true,
+        );
+        assert_eq!(frame.images.len(), 1);
+        assert_eq!(frame.images[0].layer, ImageLayer::BelowText);
+        // 2 x 2 pixels at the cursor, and the cursor on the line below.
+        assert_eq!(
+            frame.images[0].visible,
+            Bounds::new(point(px(0.), px(0.)), size(px(2.), px(2.)))
+        );
+        assert_eq!(term.cursor().pos, Pos::new(Line(1), Column(0)));
+    }
+
+    #[test]
+    fn an_inline_image_sequence_carries_its_file() {
+        let (escape, bell) = (char::from(27), char::from(7));
+        assert_eq!(
+            inline_image(&[1, 2, 3]),
+            format!("{escape}]1337;File=inline=1;size=3:AQID{bell}").into_bytes()
+        );
+    }
+
+    #[test]
+    fn clipboard_text_wins_over_its_images() {
+        let image = || {
+            ClipboardEntry::Image(gpui_kit::Image::from_bytes(
+                gpui_kit::ImageFormat::Png,
+                vec![1, 2, 3],
+            ))
+        };
+        assert_eq!(
+            clipboard_paste(&ClipboardItem {
+                entries: vec![image()]
+            }),
+            ClipboardPaste::Images(vec![vec![1, 2, 3]])
+        );
+        assert_eq!(
+            clipboard_paste(&ClipboardItem {
+                entries: vec![ClipboardEntry::String("ls".to_string().into()), image()]
+            }),
+            ClipboardPaste::Text("ls".into())
+        );
+        assert_eq!(
+            clipboard_paste(&ClipboardItem {
+                entries: vec![ClipboardEntry::String(String::new().into())]
+            }),
+            ClipboardPaste::Nothing
+        );
     }
 
     #[test]
