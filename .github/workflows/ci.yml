@@ -75,6 +75,31 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
+  # Each Cargo.lock change on main saves a new ~1 GB Rust cache per OS while the
+  # previous ones stay, which pushed the repository past the 10 GB cache quota;
+  # GitHub then evicts the oldest entries and a pull request builds from cold
+  # (macOS: 18 min instead of 2). Keep only the newest cache of each kind.
+  prune-caches:
+    needs: test
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Delete superseded Rust caches on main
+        run: |
+          gh cache list --ref refs/heads/main --limit 100 --json id,key,createdAt --jq '
+            [.[] | select(.["key"] | startswith("v0-rust-"))]
+            | group_by(.["key"] | split("-") | .[:-2] | join("-"))
+            | .[] | sort_by(.createdAt) | .[:-1][] | "\(.id) \(.["key"])"' |
+          while read -r id name; do
+            echo "deleting $name"
+            gh cache delete "$id"
+          done
+
   # The interface catalogs must hold the same keys in every language, none empty,
   # and the code may only ask for keys that exist. Node is preinstalled on the
   # runners, so this needs no action and no toolchain: it is seconds, not minutes.
