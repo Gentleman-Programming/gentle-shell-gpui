@@ -2834,11 +2834,6 @@ fn diff_context(ignore: IgnoreMode, full: bool) -> Vec<&'static str> {
     args
 }
 
-/// Whether a diff view's header offers the ⚙ menu: over the diff itself,
-/// while editing in it ("Edit here", where whitespace and indent guides
-/// apply), or over the notice an ignore mode left (so it can be switched
-/// back); never over other notices (too large, binary, no changes) nor
-/// outside a diff.
 /// Whether a new ignore mode reloads the patch. While editing in the diff it
 /// does not: reloading would drop the editors and their unsaved edits, so
 /// the live recompute picks the new options up instead.
@@ -2846,6 +2841,11 @@ fn ignore_reloads(comparing: bool) -> bool {
     !comparing
 }
 
+/// Whether a diff view's header offers the ⚙ menu: over the diff itself,
+/// while editing in it ("Edit here", where whitespace and indent guides
+/// apply), or over the notice an ignore mode left (so it can be switched
+/// back); never over other notices (too large, binary, no changes) nor
+/// outside a diff.
 fn offers_gear(diff_view: bool, showing_diff: bool, comparing: bool, ignored_notice: bool) -> bool {
     diff_view && (showing_diff || comparing || ignored_notice)
 }
