@@ -578,6 +578,14 @@ function textOf(content) {
   return content.filter((b) => b?.type === 'text').map((b) => b.text || '').join('\n');
 }
 
+// A message's or tool result's images, as the desktop shows them: a PNG,
+// JPEG, WebP or GIF with its base64 data; any other kind is left out.
+function imagesOf(content) {
+  return (Array.isArray(content) ? content : [])
+    .filter((b) => b?.type === 'image' && IMAGE_TYPES.has(b.mimeType) && typeof b.data === 'string' && b.data)
+    .map((b) => ({ mimeType: b.mimeType, data: b.data }));
+}
+
 function blocksOf(content) {
   if (typeof content === 'string') return [{ type: 'text', text: content }];
   return (Array.isArray(content) ? content : []).map((b) => ({ type: b?.type, text: b?.text || '' }));
@@ -740,9 +748,22 @@ function toolRow(item, expanded) {
     detail.hidden = !open;
     detail.replaceChildren(...(open ? toolDetail(item) : []));
   }
-  const row = h('div', { class: `tool ${item.status}` }, button, detail);
+  const row = h('div', { class: `tool ${item.status}` }, button, imageStrip(item.images), detail);
   show(expanded.has(key));
   return row;
+}
+
+// Thumbnails of a message's or a tool's images; a tap shows one full size.
+function imageStrip(images) {
+  if (!images?.length) return null;
+  return h('ul', { class: 'shots', 'aria-label': 'Images' }, images.map((img, i) => {
+    const src = `data:${img.mimeType};base64,${img.data}`;
+    const name = `Image ${i + 1}`;
+    return h('li', {}, h('button', {
+      class: 'shot', type: 'button', 'aria-label': `Open image ${i + 1}`,
+      onclick: () => openSheet(name, h('img', { class: 'shot-full', src, alt: name }), { full: true }),
+    }, h('img', { src, alt: name })));
+  }));
 }
 
 // How the desktop shows an extension's message (`customType`, `details`):
@@ -839,7 +860,7 @@ export function todoProgress(tasks) {
 export function renderItem(item, expanded = new Set(), ctx = {}) {
   switch (item.kind) {
     case 'user':
-      return h('div', { class: 'prompt' }, h('span', {}, item.text));
+      return h('div', { class: 'prompt' }, h('div', { class: 'prompt-body' }, h('span', {}, item.text), imageStrip(item.images)));
     case 'assistant': {
       const text = item.blocks.filter((b) => b.type === 'text').map((b) => b.text).join('\n\n').trim();
       if (!text && !item.error) return h('span', { hidden: true });
@@ -989,7 +1010,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
       switch (m?.role) {
         case 'user': {
           const text = userText(m);
-          if (text != null) push({ kind: 'user', text });
+          if (text != null) push({ kind: 'user', text, images: imagesOf(m.content) });
           break;
         }
         case 'assistant': {
@@ -1001,6 +1022,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
               kind: 'tool', id: block.id, name: block.name, args: block.arguments || {},
               status: result ? (result.isError ? 'failed' : 'done') : streaming ? 'running' : 'failed',
               output: result ? textOf(result.content) : '',
+              images: result ? imagesOf(result.content) : [],
               details: result?.details || null,
             });
             c.tools.set(block.id, tool);
@@ -1068,7 +1090,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
         const m = r.message || {};
         if (m.role === 'user') {
           const text = userText(m);
-          if (text != null) push({ kind: 'user', text });
+          if (text != null) push({ kind: 'user', text, images: imagesOf(m.content) });
         } else if (m.role === 'assistant') {
           closeStream();
           push({ kind: 'assistant', blocks: blocksOf(m.content), streaming: true, error: null });
@@ -1124,7 +1146,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
           known.status = 'running';
           touch(known);
         } else {
-          c.tools.set(r.toolCallId, push({ kind: 'tool', id: r.toolCallId, name: r.toolName, args: r.args || {}, status: 'running', output: '', details: null }));
+          c.tools.set(r.toolCallId, push({ kind: 'tool', id: r.toolCallId, name: r.toolName, args: r.args || {}, status: 'running', output: '', images: [], details: null }));
         }
         remember(toolLatest(r.toolName, r.args));
         break;
@@ -1142,6 +1164,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
         if (tool) {
           tool.status = r.isError ? 'failed' : 'done';
           tool.output = textOf(r.result?.content);
+          tool.images = imagesOf(r.result?.content);
           tool.details = r.result?.details || null;
           touch(tool);
           noteTool(tool);
