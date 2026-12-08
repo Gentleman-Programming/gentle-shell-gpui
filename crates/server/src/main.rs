@@ -19,6 +19,7 @@
 //! gentle-shell-server start [OPTIONS]    serve in the background, unless one serves
 //! gentle-shell-server stop               stop the server and its sessions
 //! gentle-shell-server status             whether one serves, and its sessions
+//! gentle-shell-server phone-url          how the phone reaches this machine
 //! gentle-shell-server stdio              bridge stdin and stdout to the server (SSH)
 //! gentle-shell-server list [--json]      this machine's sessions
 //! gentle-shell-server rpc <id>           one session in Pi's RPC protocol, on stdin and stdout
@@ -56,6 +57,9 @@ Commands:
   start      Serve in the background, unless a server already runs
   stop       Stop the server and every session it runs
   status     Say whether a server runs, and list its sessions
+  phone-url  Print the `tailscale serve` command that puts phone access on
+             your tailnet (with its secret path), and the address to open
+             on your phone; or why the phone can't reach this machine
   stdio      Bridge stdin and stdout to the server, starting it if needed;
              Gentle Shell Desktop runs this over SSH
   list       List this machine's sessions: id, state, title, folder
@@ -130,6 +134,7 @@ fn run(command: &str) -> anyhow::Result<()> {
         }),
         "stop" => service::stop(&paths),
         "status" => service::status(&paths),
+        "phone-url" => service::phone_url(&paths),
         "stdio" => bridge::stdio(&paths),
         "list" => match arguments().as_slice() {
             [] => service::list(&paths, false),

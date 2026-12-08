@@ -5,6 +5,7 @@
 pub mod activity;
 pub mod agent_settings;
 pub mod alert_timing;
+pub mod appearance_preview;
 pub mod attachments;
 pub mod backdrop_layout;
 pub mod backend;

@@ -7,7 +7,10 @@ use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::layout::{control, section_described, setting, switch};
+use gentle_core::appearance_preview::Grid;
+
+use super::layout::{control, section_described, setting, stacked, switch};
+use super::previews::{Choice, Group, widen_note};
 use super::{SettingsEvent, SettingsView};
 use crate::features::workspaces::{
     LayoutPreset, LayoutProfile, LayoutProfiles, LayoutTool, TabLayout, ToolPlacement,
@@ -104,9 +107,117 @@ fn preview_rail(profile: &LayoutProfile, placement: ToolPlacement) -> Div {
         )
 }
 
+/// A tool destination's miniature: the window with that place lit, holding
+/// the tools placed there (Commands only: a palette over the window).
+fn placement_preview(placement: ToolPlacement, tools: &[LayoutTool]) -> Div {
+    // A row holds three icons; a rail two, so the count after them shows.
+    let icons = |list: Div, shown: usize| {
+        list.gap_0p5()
+            .items_center()
+            .children(
+                tools
+                    .iter()
+                    .take(shown)
+                    .map(|tool| preview_icon(tool.icon())),
+            )
+            .when(tools.len() > shown, |d| {
+                d.child(
+                    div()
+                        .text_size(rems(8. / 16.))
+                        .text_color(ui::faint())
+                        .child(format!("+{}", tools.len() - shown)),
+                )
+            })
+    };
+    let lit = |place: ToolPlacement| {
+        if place == placement {
+            ui::accent().opacity(0.16)
+        } else {
+            ui::surface()
+        }
+    };
+    let rail = |place: ToolPlacement| {
+        v_flex()
+            .w(rems(18. / 16.))
+            .flex_none()
+            .py_0p5()
+            .rounded_sm()
+            .bg(lit(place))
+            .when(place == placement, |d| d.child(icons(v_flex(), 2)))
+    };
+    v_flex()
+        .relative()
+        .w_full()
+        .h(rems(64. / 16.))
+        .gap_0p5()
+        .p_0p5()
+        .rounded_md()
+        .overflow_hidden()
+        .bg(ui::panel())
+        .child(
+            h_flex()
+                .h(rems(14. / 16.))
+                .flex_none()
+                .px_1()
+                .justify_end()
+                .rounded_sm()
+                .bg(lit(ToolPlacement::Title))
+                .when(placement == ToolPlacement::Title, |d| {
+                    d.child(icons(h_flex(), 3))
+                }),
+        )
+        .child(
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .items_stretch()
+                .gap_0p5()
+                .child(rail(ToolPlacement::Left))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .p_1()
+                        .rounded_sm()
+                        .bg(ui::well())
+                        .child(preview_line(0.7))
+                        .child(preview_line(0.45)),
+                )
+                .child(rail(ToolPlacement::Right)),
+        )
+        .when(placement == ToolPlacement::Hidden, |d| {
+            d.child(
+                h_flex()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .justify_center()
+                    .items_center()
+                    .child(
+                        icons(h_flex(), 3)
+                            .px_1()
+                            .py_0p5()
+                            .rounded_md()
+                            .bg(ui::popover_bg())
+                            .border_1()
+                            .border_color(ui::accent().opacity(0.45))
+                            .child(preview_icon(IconName::Command)),
+                    ),
+            )
+        })
+}
+
+/// The preset cards' miniature height (px at 100 %).
+const PRESET_PREVIEW: f32 = 152.;
+
+/// The tabs and navigator choices' miniature height (px at 100 %).
+const CHOICE_PREVIEW: f32 = 112.;
+
 /// An intentionally schematic miniature of the workspace. It follows the
 /// same visibility rules as the window and uses only active theme tokens.
-fn layout_preview(profile: &LayoutProfile, cx: &App) -> Div {
+fn layout_preview(profile: &LayoutProfile, height: f32, cx: &App) -> Div {
     let horizontal = profile.horizontal_tabs();
     let vertical = profile.vertical_tabs();
     let navigation = profile.navigation_visible();
@@ -115,7 +226,7 @@ fn layout_preview(profile: &LayoutProfile, cx: &App) -> Div {
 
     v_flex()
         .w_full()
-        .h(rems(152. / 16.))
+        .h(rems(height / 16.))
         .min_w_0()
         .rounded_lg()
         .border_1()
@@ -363,7 +474,7 @@ fn preset_card(
         .on_click(cx.listener(move |this, _, _, cx| {
             this.edit_presentation(|p| p.active = preset, cx);
         }))
-        .child(layout_preview(profile, cx))
+        .child(layout_preview(profile, PRESET_PREVIEW, cx))
         .child(
             h_flex()
                 .px_1()
@@ -393,6 +504,20 @@ fn preset_card(
                 .child(description),
         )
 }
+
+/// Tabs: one presentation, horizontal or vertical. Switching orientation
+/// resets the navigator to the orientation's own (expanded when vertical).
+fn choose_tabs(p: &mut LayoutProfile, layout: TabLayout) {
+    if p.tab_layout != layout {
+        p.tab_layout = layout;
+        p.workspace_visible = layout == TabLayout::Vertical;
+    }
+    p.tabs_visible = true;
+    p.tabs_sidebar_hidden = false;
+}
+
+/// The tabs choices, in the order of their labels.
+const TAB_LAYOUTS: [TabLayout; 2] = [TabLayout::Horizontal, TabLayout::Vertical];
 
 fn visibility_row(
     id: &'static str,
@@ -448,6 +573,10 @@ impl SettingsView {
             language::text(cx, "settings.appearance.layout.choice_expanded"),
             language::text(cx, "settings.appearance.layout.choice_icon_rail"),
         ];
+        let tabs_title = language::text(cx, "settings.appearance.layout.tabs");
+        let tabs_hint: SharedString =
+            language::text(cx, "settings.appearance.layout.tabs_hint").into();
+        let columns = Grid::PAIR.columns(self.preview_fit());
 
         section_described(
             IconName::PanelLeft,
@@ -503,50 +632,103 @@ impl SettingsView {
             cx,
             "settings.appearance.layout.window_section",
         ))))
-        .child(setting(
-            language::text(cx, "settings.appearance.layout.tabs"),
-            Some(language::text(cx, "settings.appearance.layout.tabs_hint").into()),
-            ui::segmented(
-                "layout-tabs",
-                &tabs,
-                Some(tab_index),
-                cx.listener(|this, index: &usize, _, cx| {
-                    this.edit_presentation(
-                        |p| {
-                            let p = p.current_mut();
-                            let layout = if *index == 0 {
-                                TabLayout::Horizontal
-                            } else {
-                                TabLayout::Vertical
-                            };
-                            if p.tab_layout != layout {
-                                p.tab_layout = layout;
-                                p.workspace_visible = layout == TabLayout::Vertical;
+        .child(match columns {
+            Some(columns) => stacked(
+                tabs_title,
+                Some(tabs_hint),
+                self.choice_grid(
+                    Group::Tabs,
+                    columns,
+                    TAB_LAYOUTS
+                        .into_iter()
+                        .zip(tabs)
+                        .map(|(layout, label)| {
+                            let mut preview = profile.clone();
+                            choose_tabs(&mut preview, layout);
+                            Choice {
+                                label: label.into(),
+                                thumb: layout_preview(&preview, CHOICE_PREVIEW, cx)
+                                    .into_any_element(),
+                                trailing: None,
                             }
-                            p.tabs_visible = true;
-                            p.tabs_sidebar_hidden = false;
-                        },
-                        cx,
-                    );
-                }),
+                        })
+                        .collect(),
+                    Some(tab_index),
+                    |index, this, cx| {
+                        this.edit_presentation(
+                            |p| choose_tabs(p.current_mut(), TAB_LAYOUTS[index]),
+                            cx,
+                        );
+                    },
+                    cx,
+                ),
             ),
-        ))
-        .when(profile.vertical_tabs(), |d| {
-            d.child(control(
-                language::text(cx, "settings.appearance.layout.navigator_style"),
-                false,
+            None => setting(
+                tabs_title,
+                Some(tabs_hint),
                 ui::segmented(
-                    "layout-navigator-style",
-                    &navigator,
-                    Some(usize::from(profile.navigation_compact())),
+                    "layout-tabs",
+                    &tabs,
+                    Some(tab_index),
                     cx.listener(|this, index: &usize, _, cx| {
                         this.edit_presentation(
-                            |p| p.current_mut().workspace_visible = *index == 0,
+                            |p| choose_tabs(p.current_mut(), TAB_LAYOUTS[*index]),
                             cx,
                         );
                     }),
                 ),
-            ))
+            ),
+        })
+        .when(profile.vertical_tabs(), |d| {
+            let title = language::text(cx, "settings.appearance.layout.navigator_style");
+            let selected = usize::from(profile.navigation_compact());
+            d.child(match columns {
+                Some(columns) => stacked(
+                    title,
+                    None,
+                    self.choice_grid(
+                        Group::Navigator,
+                        columns,
+                        navigator
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, label)| {
+                                let mut preview = profile.clone();
+                                preview.workspace_visible = index == 0;
+                                Choice {
+                                    label: label.into(),
+                                    thumb: layout_preview(&preview, CHOICE_PREVIEW, cx)
+                                        .into_any_element(),
+                                    trailing: None,
+                                }
+                            })
+                            .collect(),
+                        Some(selected),
+                        |index, this, cx| {
+                            this.edit_presentation(
+                                |p| p.current_mut().workspace_visible = index == 0,
+                                cx,
+                            );
+                        },
+                        cx,
+                    ),
+                ),
+                None => control(
+                    title,
+                    false,
+                    ui::segmented(
+                        "layout-navigator-style",
+                        &navigator,
+                        Some(selected),
+                        cx.listener(|this, index: &usize, _, cx| {
+                            this.edit_presentation(
+                                |p| p.current_mut().workspace_visible = *index == 0,
+                                cx,
+                            );
+                        }),
+                    ),
+                ),
+            })
         })
         .child(visibility_row(
             "layout-right-panel",
@@ -588,16 +770,23 @@ impl SettingsView {
 
         // The four destinations are also drop targets. This makes it possible
         // to move a tool into an entirely empty rail without leaving settings.
-        settings = settings.child(div().grid().grid_cols(4).gap_1().children(
-            ToolPlacement::ALL.into_iter().map(|placement| {
-                let count = profile
+        // Where they fit, each is a miniature of the window with its place lit.
+        let columns = Grid::QUAD.columns(self.preview_fit());
+        let destinations = div()
+            .grid()
+            .grid_cols(columns.unwrap_or(4) as u16)
+            .gap_1()
+            .children(ToolPlacement::ALL.into_iter().map(|placement| {
+                let tools: Vec<LayoutTool> = profile
                     .shortcuts
                     .iter()
                     .filter(|s| {
                         s.placement == placement
                             && !(active == LayoutPreset::Expanded && s.tool == LayoutTool::History)
                     })
-                    .count();
+                    .map(|s| s.tool)
+                    .collect();
+                let count = tools.len();
                 v_flex()
                     .id(("layout-destination", placement as usize))
                     .min_w_0()
@@ -612,11 +801,13 @@ impl SettingsView {
                     .on_drop(cx.listener(move |this, drag: &LayoutDrag, _, cx| {
                         this.edit_presentation(|p| p.current_mut().place(drag.0, placement), cx);
                     }))
-                    .child(
-                        Icon::new(placement_icon(placement))
+                    .child(match columns {
+                        Some(_) => placement_preview(placement, &tools).into_any_element(),
+                        None => Icon::new(placement_icon(placement))
                             .small()
-                            .text_color(ui::accent()),
-                    )
+                            .text_color(ui::accent())
+                            .into_any_element(),
+                    })
                     .child(
                         div()
                             .w_full()
@@ -631,8 +822,17 @@ impl SettingsView {
                             .text_color(ui::muted())
                             .child(format!("{count}")),
                     )
-            }),
-        ));
+            }));
+        settings = settings
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .child(destinations)
+                    // Full card width: measures it for the page's miniatures.
+                    .child(self.measure_previews(cx)),
+            )
+            .when(columns.is_none(), |d| d.child(widen_note(cx)));
 
         let mut rows = v_flex().gap_0p5();
         for shortcut in &profile.shortcuts {
@@ -723,5 +923,35 @@ impl SettingsView {
                 )
             })
             .child(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::choose_tabs;
+    use crate::features::workspaces::{LayoutPreset, LayoutProfile, TabLayout};
+
+    #[test]
+    fn choosing_tabs_resets_the_navigator_only_when_the_orientation_changes() {
+        let mut profile = LayoutProfile::preset(LayoutPreset::Expanded);
+        profile.tab_layout = TabLayout::Vertical;
+        profile.workspace_visible = false; // the icon rail
+        profile.tabs_visible = false;
+        profile.tabs_sidebar_hidden = true;
+
+        choose_tabs(&mut profile, TabLayout::Vertical);
+        assert!(
+            !profile.workspace_visible,
+            "same orientation keeps the rail"
+        );
+        assert!(profile.tabs_visible && !profile.tabs_sidebar_hidden);
+
+        choose_tabs(&mut profile, TabLayout::Horizontal);
+        assert_eq!(profile.tab_layout, TabLayout::Horizontal);
+        assert!(!profile.workspace_visible);
+
+        choose_tabs(&mut profile, TabLayout::Vertical);
+        assert_eq!(profile.tab_layout, TabLayout::Vertical);
+        assert!(profile.workspace_visible, "vertical starts expanded");
     }
 }

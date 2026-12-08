@@ -205,6 +205,12 @@ button.shead:hover .eyebrow { color: var(--fg) }
 .prompt { display: flex; gap: var(--gap); background: var(--raised); border-radius: var(--row-radius); padding: var(--gap) var(--inset); line-height: 1.5 }
 .prompt::before { content: ">"; font-family: var(--mono); color: var(--petal); font-weight: 700 }
 .prompt span { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere }
+.prompt-body { min-width: 0; display: grid; gap: var(--gap) }
+.shots { display: flex; flex-wrap: wrap; gap: var(--gap) }
+.tool > .shots { margin: var(--gutter) 0 0 calc(1em + var(--gap)) }
+.shot { display: block; padding: 0; border-radius: var(--row-radius); overflow: hidden; border: 1px solid var(--edge) }
+.shot img { display: block; max-width: min(100%, 240px); max-height: 180px; object-fit: contain }
+.shot-full { display: block; width: 100%; height: auto }
 .say { line-height: 1.55; display: grid; grid-template-columns: 1em minmax(0, 1fr); column-gap: var(--gap) }
 .say::before { content: "●"; color: var(--fg); font: var(--tab-size)/1.85 var(--mono) }
 .say.aside::before { color: var(--muted) }

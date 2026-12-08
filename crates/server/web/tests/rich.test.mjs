@@ -22,6 +22,8 @@ class FakeElement extends FakeNode {
   get hidden() { return this.attrs.has('hidden'); }
   set hidden(on) { if (on) this.attrs.set('hidden', ''); else this.attrs.delete('hidden'); }
   addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+  remove() {}
+  focus() {}
   click() { for (const fn of this.listeners.click || []) fn({ type: 'click', currentTarget: this, preventDefault() {} }); }
   append(...nodes) { this.childNodes.push(...nodes.map((n) => (n instanceof FakeNode ? n : new FakeText(String(n))))); }
   replaceChildren(...nodes) { this.childNodes = []; this.append(...nodes); }
@@ -232,4 +234,28 @@ test('an extension message folds to one line, as the desktop shows it, and opens
   button.click();
   assert.equal(byTag(row, 'PRE')[0].textContent, text);
   assert.deepEqual(customLook('gentle-agents.result', { gentleAgents: { agent: 'gentle-ai-worker', status: 'failed' } }), { title: 'gentle-ai-worker', badge: 'failed', tone: 'bad', body: 'markdown' });
+});
+
+test('message and tool images show as thumbnails; a tap opens one full size', (t) => {
+  withDom(t);
+  const app = new FakeElement('div');
+  Object.assign(globalThis.document, { querySelector: () => app, addEventListener() {}, removeEventListener() {}, activeElement: null });
+  const png = { mimeType: 'image/png', data: 'iVBORw0KGgo=' };
+  const prompt = renderItem({ kind: 'user', text: 'look', images: [png] });
+  assert.match(prompt.textContent, /look/);
+  const [thumb] = byTag(prompt, 'IMG');
+  assert.equal(thumb.getAttribute('src'), 'data:image/png;base64,iVBORw0KGgo=');
+  assert.equal(thumb.getAttribute('alt'), 'Image 1');
+
+  const tool = { kind: 'tool', id: 'r1', name: 'read', args: { path: 'shot.png' }, status: 'done', output: 'Read image file [image/png]', details: null, images: [png, { mimeType: 'image/jpeg', data: 'AAAA' }] };
+  const row = renderItem(tool, new Set());
+  const imgs = byTag(row, 'IMG');
+  assert.deepEqual(imgs.map((i) => i.getAttribute('src')), ['data:image/png;base64,iVBORw0KGgo=', 'data:image/jpeg;base64,AAAA'], 'shown while the call is collapsed');
+  const open = byTag(row, 'BUTTON').find((b) => b.getAttribute('aria-label') === 'Open image 2');
+  open.click();
+  const sheet = byTag(app, 'SECTION')[0];
+  assert.equal(sheet.getAttribute('aria-label'), 'Image 2');
+  assert.equal(byTag(sheet, 'IMG')[0].getAttribute('src'), 'data:image/jpeg;base64,AAAA');
+
+  assert.equal(byTag(renderItem({ kind: 'user', text: 'plain' }), 'IMG').length, 0);
 });
