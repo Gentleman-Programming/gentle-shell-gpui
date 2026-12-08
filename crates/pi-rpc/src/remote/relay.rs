@@ -75,10 +75,28 @@
 //!   (or `"push"`, every subscribed phone) sends a test, answered
 //!   `notify_tested` with whether it went and why not ([`notify_tested`]).
 //! - To a server, from its own machine's clients only (the model runs on
-//!   that machine), dictation: `{"type":"dictation"}` asks how it stands and
+//!   that machine), dictation ([`DictationRequest`]): `{"type":"dictation"}`
+//!   asks how it stands and
 //!   `{"type":"dictation","settings":{"unloadAfter":"10m"}}` changes the
-//!   settings it carries, kept across restarts; both answered `dictation`
-//!   ([`DictationStatus`]: the full settings and whether the model is loaded).
+//!   settings it carries, kept across restarts. With an `action`:
+//!   `preload` loads the model in the background (when recording starts),
+//!   `unload` unloads it, `download` and `delete` (with `"model":"<id>"`)
+//!   fetch a catalog model (and the engine, when missing) or remove one
+//!   (refused while it is loaded or downloading), `cancel` stops the
+//!   downloads, `devices` lists the devices again: each answered
+//!   `dictation` ([`DictationStatus`]: the full settings, whether the model
+//!   is loaded and where, the models downloaded, the download under way and
+//!   the devices). `catalog` is answered
+//!   `{"type":"dictation_catalog","models":[…]}` ([`CatalogEntry`]).
+//!   `{"type":"dictation","action":"transcribe","id":"…","audio":"<base64>","language":"es"}`
+//!   (16 kHz mono PCM16 little-endian, at most five minutes, refused by its
+//!   length before it is decoded; `id` and `language` optional, the
+//!   language else the setting's) is answered
+//!   `{"type":"dictation_text","id":"…","text":"…","ms":…,"audioMs":…}`
+//!   ([`DictationText`]) or an `error` with its `id`. Five minutes is about
+//!   12.8 MB of base64, well within a relay line, so no larger limit is
+//!   needed. Every local client also gets the `dictation` that follows a
+//!   change: a load, an unload, a download's progress, a setting.
 //! - To a server, the machine list it keeps as the host ([`MachineList`]),
 //!   read by any client but a paired device and changed only by the
 //!   machine's own programs or its owner over the tailnet:
@@ -124,7 +142,9 @@
 //!   is still paired); it closes the connection, and nothing the device sent
 //!   is handled. Connecting again may succeed.
 
-use super::dictation::DictationStatus;
+use super::dictation::{
+    CatalogEntry, DictationRequest, DictationStatus, DictationText, encode_pcm16,
+};
 use crate::UiAnswer;
 use crate::desktop_rpc::{MAX_REQUEST_BYTES, PROMPT_COMMAND};
 use serde_json::{Map, Value, json};
@@ -352,10 +372,9 @@ pub enum DeviceMessage {
     NotifyTest {
         channel: NotifyChannel,
     },
-    /// Dictation: `None` asks how it stands, `Some` changes the settings it
-    /// carries (an object; fields left out keep their value).
+    /// Dictation: how it stands, a change of its settings, or an action.
     Dictation {
-        change: Option<Value>,
+        request: DictationRequest,
     },
 }
 
@@ -700,11 +719,7 @@ impl DeviceMessage {
                     .ok_or("channel must be \"push\" or \"ntfy\"")?,
             },
             "dictation" => Self::Dictation {
-                change: match message.get("settings").filter(|change| !change.is_null()) {
-                    None => None,
-                    Some(change) if change.is_object() => Some(change.clone()),
-                    Some(_) => return Err("settings must be an object".into()),
-                },
+                request: DictationRequest::parse(message)?,
             },
             other => return Err(format!("unknown message type {other:?}")),
         })
@@ -1231,6 +1246,65 @@ pub fn set_dictation(change: Value) -> Value {
     json!({"type": "dictation", "settings": change})
 }
 
+/// `dictation`, to a server: `action` with nothing else (`preload`,
+/// `unload`, `cancel`, `catalog`, `devices`).
+pub fn dictation_action(action: &str) -> Value {
+    json!({"type": "dictation", "action": action})
+}
+
+/// `dictation`, to a server: download the catalog model `model`.
+pub fn dictation_download(model: &str) -> Value {
+    json!({"type": "dictation", "action": "download", "model": model})
+}
+
+/// `dictation`, to a server: delete the downloaded model `model`.
+pub fn dictation_delete(model: &str) -> Value {
+    json!({"type": "dictation", "action": "delete", "model": model})
+}
+
+/// `dictation`, to a server: transcribe `samples` (16 kHz mono), in
+/// `language` or the setting's; the answer carries `id`.
+pub fn dictation_transcribe(id: Option<&str>, samples: &[i16], language: Option<&str>) -> Value {
+    json!({
+        "type": "dictation",
+        "action": "transcribe",
+        "id": id,
+        "audio": encode_pcm16(samples),
+        "language": language,
+    })
+}
+
+/// `dictation_text`, from a server: a transcription's text.
+pub fn dictation_text(text: &DictationText) -> Value {
+    let mut message = text.to_json();
+    message["type"] = json!("dictation_text");
+    message
+}
+
+/// A `dictation_text` message read back.
+pub fn parse_dictation_text(message: &Value) -> Option<DictationText> {
+    (message["type"] == "dictation_text")
+        .then(|| DictationText::parse(message))
+        .flatten()
+}
+
+/// `dictation_catalog`, from a server: the models it offers.
+pub fn dictation_catalog(models: &[CatalogEntry]) -> Value {
+    json!({
+        "type": "dictation_catalog",
+        "models": models.iter().map(CatalogEntry::to_json).collect::<Vec<_>>(),
+    })
+}
+
+/// A `dictation_catalog` message read back.
+pub fn parse_dictation_catalog(message: &Value) -> Option<Vec<CatalogEntry>> {
+    message["models"]
+        .as_array()?
+        .iter()
+        .map(CatalogEntry::parse)
+        .collect()
+}
+
 /// `dictation`, from a server.
 pub fn dictation_status(status: &DictationStatus) -> Value {
     let mut message = status.to_json();
@@ -1521,7 +1595,9 @@ pub fn error(message: &Value, reason: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::super::dictation::{DictationSettings, EngineState};
+    use super::super::dictation::{
+        CatalogEntry, DictationRequest, DictationSettings, DictationText, EngineState,
+    };
     use super::*;
 
     #[test]
@@ -1682,11 +1758,13 @@ mod tests {
     fn dictation_is_asked_or_changed_and_says_how_it_stands() {
         assert!(matches!(
             DeviceMessage::parse(&dictation()),
-            Ok(DeviceMessage::Dictation { change: None })
+            Ok(DeviceMessage::Dictation {
+                request: DictationRequest::Status
+            })
         ));
         let change = json!({"unloadAfter": "10m"});
         let Ok(DeviceMessage::Dictation {
-            change: Some(parsed),
+            request: DictationRequest::Change(parsed),
         }) = DeviceMessage::parse(&set_dictation(change.clone()))
         else {
             panic!("a dictation change");
@@ -1699,10 +1777,93 @@ mod tests {
         let status = DictationStatus {
             settings: DictationSettings::default(),
             state: EngineState::Failed("no GPU".into()),
+            ..DictationStatus::default()
         };
         let message = dictation_status(&status);
         assert_eq!(message["type"], "dictation");
         assert_eq!(parse_dictation_status(&message), Some(status));
+    }
+
+    #[test]
+    fn dictation_actions_are_sent_and_their_replies_read() {
+        for action in ["preload", "unload", "cancel", "catalog", "devices"] {
+            let message = dictation_action(action);
+            assert_eq!(message, json!({"type": "dictation", "action": action}));
+            let Ok(DeviceMessage::Dictation { request }) = DeviceMessage::parse(&message) else {
+                panic!("{action}");
+            };
+            assert_eq!(request.action(), action);
+        }
+        for (message, action) in [
+            (dictation_download("whisper-base-q5_k_m"), "download"),
+            (dictation_delete("whisper-base-q5_k_m"), "delete"),
+        ] {
+            assert_eq!(message["model"], "whisper-base-q5_k_m");
+            let Ok(DeviceMessage::Dictation { request }) = DeviceMessage::parse(&message) else {
+                panic!("{action}");
+            };
+            assert_eq!(request.action(), action);
+        }
+        let message = dictation_transcribe(Some("t1"), &[0, 16_384], Some("es"));
+        assert_eq!(
+            message,
+            json!({"type": "dictation", "action": "transcribe", "id": "t1",
+                "audio": "AAAAQA==", "language": "es"})
+        );
+        let Ok(DeviceMessage::Dictation {
+            request: DictationRequest::Transcribe { id, pcm, language },
+        }) = DeviceMessage::parse(&message)
+        else {
+            panic!("a transcription");
+        };
+        assert_eq!(
+            (id.as_deref(), pcm, language.as_deref()),
+            (Some("t1"), vec![0.0, 0.5], Some("es"))
+        );
+        let plain = dictation_transcribe(None, &[1], None);
+        assert_eq!(plain["id"], Value::Null);
+        assert_eq!(plain["language"], Value::Null);
+
+        let text = DictationText {
+            id: Some("t1".into()),
+            text: "hola".into(),
+            ms: 80,
+            audio_ms: 1_000,
+        };
+        let reply = dictation_text(&text);
+        assert_eq!(reply["type"], "dictation_text");
+        assert_eq!(parse_dictation_text(&reply), Some(text));
+        assert_eq!(parse_dictation_text(&json!({"type": "dictation"})), None);
+
+        let entry = CatalogEntry {
+            id: "whisper-base-q5_k_m".into(),
+            label: "Whisper base (Q5_K_M)".into(),
+            bytes: 63_786_048,
+            wer_centi: 519,
+            languages: vec!["en".into()],
+            license: "apache-2.0".into(),
+        };
+        let reply = dictation_catalog(std::slice::from_ref(&entry));
+        assert_eq!(reply["type"], "dictation_catalog");
+        assert_eq!(reply["models"][0], entry.to_json());
+        assert_eq!(parse_dictation_catalog(&reply), Some(vec![entry]));
+        assert_eq!(
+            parse_dictation_catalog(&json!({"type": "dictation_catalog"})),
+            None
+        );
+    }
+
+    /// Five minutes of audio, base64 in one line, fits the relay's line
+    /// limit with room to spare: no larger limit is needed for it.
+    #[test]
+    fn the_longest_transcription_fits_one_relay_line() {
+        let longest = dictation_transcribe(
+            Some(&"i".repeat(256)),
+            &vec![i16::MIN; super::super::dictation::MAX_AUDIO_SAMPLES],
+            Some("zh-Hant"),
+        );
+        let line = longest.to_string().len();
+        assert!(line < super::super::LINE_LIMIT / 2, "{line}");
     }
 
     #[test]

@@ -2759,3 +2759,280 @@ fn the_host_follows_its_machines_over_ssh_and_keeps_the_last_known_when_one_goes
     assert!(String::from_utf8_lossy(&status.stdout).starts_with("not running"));
     assert_eq!(calls(), before, "the hub reached the machine again");
 }
+
+/// The next `dictation` status, read.
+fn dictation_of(connection: &Connection) -> pi_rpc::remote::dictation::DictationStatus {
+    relay::parse_dictation_status(&next(connection, "dictation")).unwrap()
+}
+
+/// Dictation, asked by this machine's clients: its whole state in one
+/// reply, a change kept and told to every local client, an invalid change
+/// that leaves the file as it was, the catalog, and requests it can't act
+/// on refused with why (a transcription's with its `id`).
+#[test]
+fn dictation_answers_this_machines_clients_and_keeps_what_they_set() {
+    let scratch = Scratch::new("dictation");
+    let local = scratch.client();
+    local.send(&relay::dictation()).unwrap();
+    let defaults = pi_rpc::remote::dictation::DictationSettings::default().to_json();
+    let mut status = next(&local, "dictation");
+    status.as_object_mut().unwrap().remove("type");
+    assert_eq!(
+        status,
+        json!({
+            "settings": defaults, "state": "unloaded", "error": null, "installed": [],
+            "download": null, "loaded": null, "devices": [],
+        })
+    );
+
+    // A change is kept and told to every local client, this one included.
+    let other = scratch.client();
+    local
+        .send(&relay::set_dictation(
+            json!({"unloadAfter": "1h", "language": "es"}),
+        ))
+        .unwrap();
+    for client in [&local, &other] {
+        let told = dictation_of(client);
+        assert_eq!(told.settings.language.as_deref(), Some("es"));
+        assert_eq!(told.state, pi_rpc::remote::dictation::EngineState::Unloaded);
+    }
+    let file = scratch.0.join("state/dictation.json");
+    let kept = std::fs::read_to_string(&file).unwrap();
+    assert!(kept.contains("\"1h\""), "{kept}");
+    use std::os::unix::fs::PermissionsExt as _;
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // An invalid change keeps nothing.
+    local
+        .send(&relay::set_dictation(
+            json!({"unloadAfter": "2m", "style": "pretty"}),
+        ))
+        .unwrap();
+    assert_eq!(
+        next(&local, "error")["message"],
+        "style must be verbatim or clean"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), kept);
+
+    local.send(&relay::dictation_action("catalog")).unwrap();
+    let models = relay::parse_dictation_catalog(&next(&local, "dictation_catalog")).unwrap();
+    assert_eq!(models.len(), 6);
+    assert!(models.iter().any(|model| model.id == "whisper-base-q5_k_m"));
+
+    // Refused, with why; a transcription's refusal carries its id.
+    let transcribe = |audio: Value| json!({"type": "dictation", "action": "transcribe", "id": "t1", "audio": audio});
+    for (message, reason) in [
+        (
+            transcribe(json!("not base64!")),
+            "audio must be base64 text",
+        ),
+        (
+            transcribe(json!("AAEC")),
+            "audio must be 16-bit samples: an even number of bytes",
+        ),
+        (
+            transcribe(json!("A".repeat(12_800_004))),
+            "audio must be at most 5 minutes (4800000 samples at 16 kHz)",
+        ),
+        (
+            relay::dictation_transcribe(Some("t1"), &[0; 1600], None),
+            "choose a dictation model first",
+        ),
+    ] {
+        local.send(&message).unwrap();
+        let error = next(&local, "error");
+        assert_eq!(error["message"], reason);
+        assert_eq!(error["id"], "t1");
+    }
+    for (message, reason) in [
+        (
+            relay::dictation_action("preload"),
+            "choose a dictation model first",
+        ),
+        (
+            relay::dictation_download("whisper-tiny"),
+            "whisper-tiny is not a dictation model",
+        ),
+        (
+            relay::dictation_delete("whisper-tiny"),
+            "whisper-tiny is not a dictation model",
+        ),
+        (
+            relay::dictation_action("dance"),
+            "unknown dictation action \"dance\"",
+        ),
+    ] {
+        local.send(&message).unwrap();
+        assert_eq!(next(&local, "error")["message"], reason);
+    }
+    // Nothing above changed what is kept.
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), kept);
+}
+
+/// Settings kept that the server can't read are never overwritten.
+#[test]
+fn dictation_settings_that_cannot_be_read_refuse_a_change() {
+    let scratch = Scratch::new("dictread");
+    let file = scratch.0.join("state/dictation.json");
+    std::fs::create_dir_all(&file).unwrap();
+    let local = scratch.client();
+    local
+        .send(&relay::set_dictation(json!({"language": "es"})))
+        .unwrap();
+    let why = next(&local, "error")["message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        why.starts_with(&format!("could not read {}", file.display())),
+        "{why}"
+    );
+    assert!(file.is_dir());
+}
+
+/// Dictation is this machine's alone: its owner over the tailnet is
+/// refused every dictation request, and nothing it sent is kept.
+#[test]
+fn dictation_refuses_a_client_from_another_machine() {
+    let scratch = Scratch::new("dictnet");
+    let tailscale = stand_in_tailscale(&scratch);
+    tailnet_status(&scratch, json!(null));
+    tailnet_caller(&scratch, 7);
+    let port = free_port();
+    let mut start = scratch.command("start");
+    start.arg(format!("--tailnet={port}"));
+    start.env("GENTLE_SHELL_TAILSCALE", &tailscale);
+    let started = start.output().unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let (owner, greeted) = dial_tailnet(port).unwrap();
+    assert!(greeted.unwrap().is_some());
+    for message in [
+        relay::dictation(),
+        relay::set_dictation(json!({"language": "es"})),
+        relay::dictation_action("preload"),
+        relay::dictation_action("catalog"),
+        relay::dictation_action("devices"),
+        relay::dictation_action("cancel"),
+        relay::dictation_download("whisper-base-q5_k_m"),
+        relay::dictation_delete("whisper-base-q5_k_m"),
+        relay::dictation_transcribe(Some("t1"), &[0; 16], None),
+    ] {
+        owner.send(&message).unwrap();
+        assert_eq!(
+            next(&owner, "error")["message"],
+            "only a client on this machine may use this machine's dictation",
+            "{message}"
+        );
+    }
+    assert!(!scratch.0.join("state/dictation.json").exists());
+}
+
+/// 16 kHz mono 16-bit PCM from a WAV file.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn wav_samples(path: &Path) -> Vec<i16> {
+    let bytes = std::fs::read(path).unwrap();
+    let word = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+    let long = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    assert_eq!(&bytes[..4], b"RIFF");
+    assert_eq!((word(22), long(24), word(34)), (1, 16_000, 16));
+    let mut at = 12;
+    while &bytes[at..at + 4] != b"data" {
+        at += 8 + long(at + 4) as usize;
+    }
+    let size = long(at + 4) as usize;
+    bytes[at + 8..at + 8 + size]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&sample| i16::from_le_bytes(sample))
+        .collect()
+}
+
+/// The whole way with the real engine: a state folder holding the engine
+/// and whisper base where the server downloads them, a local client that
+/// chooses the model, preloads it and transcribes a WAV over the relay.
+/// Needs an extracted transcribe.cpp 0.6.0 bundle for this platform
+/// (`GSS_TRANSCRIBE_NATIVE`), whisper-base-Q5_K_M.gguf
+/// (`GSS_TRANSCRIBE_MODEL`) and a 16 kHz mono 16-bit WAV
+/// (`GSS_TRANSCRIBE_AUDIO`).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+#[ignore = "needs GSS_TRANSCRIBE_NATIVE, GSS_TRANSCRIBE_MODEL and GSS_TRANSCRIBE_AUDIO"]
+fn the_real_engine_transcribes_through_the_relay() {
+    use pi_rpc::remote::dictation::EngineState;
+    let (Some(native), Some(model), Some(audio)) = (
+        std::env::var_os("GSS_TRANSCRIBE_NATIVE"),
+        std::env::var_os("GSS_TRANSCRIBE_MODEL"),
+        std::env::var_os("GSS_TRANSCRIBE_AUDIO"),
+    ) else {
+        eprintln!("skipped: GSS_TRANSCRIBE_NATIVE, _MODEL and _AUDIO are not all set");
+        return;
+    };
+    let scratch = Scratch::new("dictreal");
+    let dictation = scratch.0.join("state/dictation");
+    std::fs::create_dir_all(dictation.join("models")).unwrap();
+    std::os::unix::fs::symlink(
+        native,
+        dictation.join("native-0.6.0-linux-x86_64-cpu-vulkan"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(model, dictation.join("models/whisper-base-q5_k_m.gguf")).unwrap();
+    let local = scratch.client();
+    local
+        .send(&relay::set_dictation(
+            json!({"model": "whisper-base-q5_k_m"}),
+        ))
+        .unwrap();
+    let chosen = dictation_of(&local);
+    assert_eq!(chosen.installed, vec!["whisper-base-q5_k_m".to_string()]);
+    let asked = std::time::Instant::now();
+    local.send(&relay::dictation_action("preload")).unwrap();
+    // Loading may take most of a minute on a cold GPU driver cache.
+    let loaded = loop {
+        let message = plain::first_message(&local, Duration::from_secs(300)).expect("no status");
+        if let Some(status) = relay::parse_dictation_status(&message) {
+            match status.state {
+                EngineState::Loaded => break status,
+                EngineState::Failed(why) => panic!("the model did not load: {why}"),
+                _ => {}
+            }
+        }
+    };
+    eprintln!("loaded in {:?}: {:?}", asked.elapsed(), loaded.loaded);
+    assert!(loaded.loaded.is_some());
+    assert!(!loaded.devices.is_empty());
+    let samples = wav_samples(Path::new(&audio));
+    local
+        .send(&relay::dictation_transcribe(Some("real"), &samples, None))
+        .unwrap();
+    let reply = loop {
+        let message = plain::first_message(&local, Duration::from_secs(120)).expect("no text");
+        if message["type"] == "error" {
+            panic!("transcription failed: {message}");
+        }
+        if let Some(text) = relay::parse_dictation_text(&message) {
+            break text;
+        }
+    };
+    eprintln!(
+        "text {:?} in {} ms for {} ms of audio",
+        reply.text, reply.ms, reply.audio_ms
+    );
+    assert_eq!(reply.id.as_deref(), Some("real"));
+    assert!(reply.text.to_lowercase().contains("dictation"), "{reply:?}");
+    assert_eq!(reply.audio_ms, samples.len() as u64 * 1000 / 16_000);
+    // A loaded model isn't deleted; unloaded, it is.
+    local
+        .send(&relay::dictation_delete("whisper-base-q5_k_m"))
+        .unwrap();
+    assert_eq!(
+        next(&local, "error")["message"],
+        "Whisper base (Q5_K_M) is loaded; unload it first"
+    );
+    local.send(&relay::dictation_action("unload")).unwrap();
+    while dictation_of(&local).state != EngineState::Unloaded {}
+}

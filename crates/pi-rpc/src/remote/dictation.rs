@@ -12,10 +12,30 @@
 //! `device` is `{"kind": "auto"}` (a discrete GPU when there is one),
 //! `{"kind": "gpu", "id": "<device id>"}` or `{"kind": "cpu", "threads": 4}`
 //! (`threads` absent means the engine's default).
+//!
+//! Besides the settings, a client asks the server to act
+//! ([`DictationRequest`]): load the model ahead of use, transcribe audio
+//! (16 kHz mono PCM16 little-endian, base64; at most [`MAX_AUDIO_SAMPLES`]),
+//! download or delete a model, cancel downloads, list the catalog or the
+//! devices.
 
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use serde_json::{Map, Value, json};
+
+/// The sample rate dictation audio is in.
+pub const SAMPLE_RATE: usize = 16_000;
+
+/// The most audio one transcription may carry: five minutes at 16 kHz.
+pub const MAX_AUDIO_SAMPLES: usize = SAMPLE_RATE * 60 * 5;
+
+/// The longest base64 text that holds [`MAX_AUDIO_SAMPLES`] PCM16 samples.
+const MAX_AUDIO_BASE64: usize = (MAX_AUDIO_SAMPLES * 2).div_ceil(3) * 4;
+
+/// The longest request id a client may send with a transcription.
+const ID_LIMIT: usize = 256;
 
 /// The engine that runs the model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -83,16 +103,61 @@ pub enum EngineState {
     Failed(String),
 }
 
+/// A download under way: `target` is `native` (the transcribe.cpp engine)
+/// or a model id.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DownloadStatus {
+    pub target: String,
+    pub done: u64,
+    pub total: u64,
+}
+
+/// Where the loaded model runs.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LoadedStatus {
+    /// As the engine names it, such as `Vulkan1` or `CPU`.
+    pub backend: String,
+    /// The device, as people know it.
+    pub device: String,
+    /// Why it runs on the CPU instead of the GPU asked for.
+    pub fallback: Option<String>,
+}
+
+/// A device the engine can run a model on.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DeviceStatus {
+    /// What `Device::Gpu` keeps.
+    pub id: String,
+    /// The engine's name for it, such as `Vulkan0`.
+    pub name: String,
+    /// As people know it, such as `NVIDIA GeForce RTX 5060`.
+    pub description: String,
+    /// The vendor backend: `cpu`, `vulkan`, `metal`, `cuda`…
+    pub kind: String,
+    /// `cpu`, `gpu` (discrete), `igpu` or `accel`.
+    pub device_type: String,
+    /// Bytes, as the backend reports it (0: unknown).
+    pub memory_total: u64,
+}
+
 /// What a server answers about dictation.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DictationStatus {
     pub settings: DictationSettings,
     pub state: EngineState,
+    /// The catalog models downloaded whole.
+    pub installed: Vec<String>,
+    pub download: Option<DownloadStatus>,
+    /// While loaded.
+    pub loaded: Option<LoadedStatus>,
+    /// As the last worker found them.
+    pub devices: Vec<DeviceStatus>,
 }
 
 impl DictationStatus {
-    /// `{"settings": {..}, "state": "failed", "error": ".."}`; `error` is
-    /// null unless the state is `failed`.
+    /// `{"settings": {..}, "state": "failed", "error": "..", "installed": [..],
+    /// "download": {..}|null, "loaded": {..}|null, "devices": [..]}`; `error`
+    /// is null unless the state is `failed`.
     pub fn to_json(&self) -> Value {
         let (state, error) = match &self.state {
             EngineState::Unloaded => ("unloaded", None),
@@ -100,9 +165,39 @@ impl DictationStatus {
             EngineState::Loaded => ("loaded", None),
             EngineState::Failed(error) => ("failed", Some(error)),
         };
-        json!({"settings": self.settings.to_json(), "state": state, "error": error})
+        let download = self.download.as_ref().map(|download| {
+            json!({"target": download.target, "done": download.done, "total": download.total})
+        });
+        let loaded = self.loaded.as_ref().map(|loaded| {
+            json!({"backend": loaded.backend, "device": loaded.device, "fallback": loaded.fallback})
+        });
+        let devices: Vec<Value> = self
+            .devices
+            .iter()
+            .map(|device| {
+                json!({
+                    "id": device.id,
+                    "name": device.name,
+                    "description": device.description,
+                    "kind": device.kind,
+                    "type": device.device_type,
+                    "memoryTotal": device.memory_total,
+                })
+            })
+            .collect();
+        json!({
+            "settings": self.settings.to_json(),
+            "state": state,
+            "error": error,
+            "installed": self.installed,
+            "download": download,
+            "loaded": loaded,
+            "devices": devices,
+        })
     }
 
+    /// A status read back; fields a server from before them leaves out
+    /// read as empty.
     pub fn parse(value: &Value) -> Option<Self> {
         let settings = value
             .get("settings")
@@ -114,11 +209,263 @@ impl DictationStatus {
             "failed" => EngineState::Failed(value["error"].as_str().unwrap_or_default().into()),
             _ => return None,
         };
+        let text = |value: &Value, key: &str| value[key].as_str().unwrap_or_default().to_string();
+        let number = |value: &Value, key: &str| value[key].as_u64().unwrap_or_default();
+        let installed = value["installed"]
+            .as_array()
+            .map(|ids| ids.iter().filter_map(Value::as_str).map(String::from))
+            .into_iter()
+            .flatten()
+            .collect();
+        let download = value
+            .get("download")
+            .filter(|download| download.is_object())
+            .map(|download| DownloadStatus {
+                target: text(download, "target"),
+                done: number(download, "done"),
+                total: number(download, "total"),
+            });
+        let loaded = value
+            .get("loaded")
+            .filter(|loaded| loaded.is_object())
+            .map(|loaded| LoadedStatus {
+                backend: text(loaded, "backend"),
+                device: text(loaded, "device"),
+                fallback: loaded["fallback"].as_str().map(String::from),
+            });
+        let devices = value["devices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|device| DeviceStatus {
+                id: text(device, "id"),
+                name: text(device, "name"),
+                description: text(device, "description"),
+                kind: text(device, "kind"),
+                device_type: text(device, "type"),
+                memory_total: number(device, "memoryTotal"),
+            })
+            .collect();
         Some(Self {
             settings: DictationSettings::from_saved(Some(settings)),
             state,
+            installed,
+            download,
+            loaded,
+            devices,
         })
     }
+}
+
+/// A model a server offers to download (`dictation_catalog`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CatalogEntry {
+    pub id: String,
+    pub label: String,
+    pub bytes: u64,
+    /// Word error rate on LibriSpeech test-clean, in hundredths of a
+    /// percent (519 is 5.19 %).
+    pub wer_centi: u32,
+    /// ISO 639 codes.
+    pub languages: Vec<String>,
+    pub license: String,
+}
+
+impl CatalogEntry {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "label": self.label,
+            "bytes": self.bytes,
+            "werCenti": self.wer_centi,
+            "languages": self.languages,
+            "license": self.license,
+        })
+    }
+
+    pub fn parse(value: &Value) -> Option<Self> {
+        let text = |key: &str| value[key].as_str().map(String::from);
+        Some(Self {
+            id: text("id")?,
+            label: text("label")?,
+            bytes: value["bytes"].as_u64()?,
+            wer_centi: u32::try_from(value["werCenti"].as_u64()?).ok()?,
+            languages: value["languages"]
+                .as_array()?
+                .iter()
+                .map(|code| code.as_str().map(String::from))
+                .collect::<Option<_>>()?,
+            license: text("license")?,
+        })
+    }
+}
+
+/// A transcription's text (`dictation_text`): `id` as the request sent it,
+/// how long the model took and how long the audio was.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DictationText {
+    pub id: Option<String>,
+    pub text: String,
+    pub ms: u64,
+    pub audio_ms: u64,
+}
+
+impl DictationText {
+    pub fn to_json(&self) -> Value {
+        json!({"id": self.id, "text": self.text, "ms": self.ms, "audioMs": self.audio_ms})
+    }
+
+    pub fn parse(value: &Value) -> Option<Self> {
+        Some(Self {
+            id: value["id"].as_str().map(String::from),
+            text: value["text"].as_str()?.to_string(),
+            ms: value["ms"].as_u64()?,
+            audio_ms: value["audioMs"].as_u64()?,
+        })
+    }
+}
+
+/// What a client asks of a server's dictation, read from a `dictation`
+/// message.
+#[derive(Debug, Clone)]
+pub enum DictationRequest {
+    /// How it stands.
+    Status,
+    /// Change the settings it carries (an object; fields left out keep
+    /// their value).
+    Change(Value),
+    /// Load the model now, in the background (recording starts).
+    Preload,
+    /// Unload the model now.
+    Unload,
+    /// The text spoken in `pcm` (16 kHz mono, -1.0 to 1.0), in `language`
+    /// or the setting's.
+    Transcribe {
+        id: Option<String>,
+        pcm: Vec<f32>,
+        language: Option<String>,
+    },
+    /// Download the model with this id (and the engine, when missing).
+    Download(String),
+    /// Delete the downloaded model with this id.
+    Delete(String),
+    /// Stop the download under way and drop those waiting.
+    Cancel,
+    /// The models offered.
+    Catalog,
+    /// List the devices again.
+    Devices,
+}
+
+impl DictationRequest {
+    /// A `dictation` message: no `action` asks how it stands, or with
+    /// `settings` changes them; otherwise `action` says what to do.
+    pub fn parse(message: &Value) -> Result<Self, String> {
+        let action = match message.get("action").filter(|action| !action.is_null()) {
+            None => {
+                return match message.get("settings").filter(|change| !change.is_null()) {
+                    None => Ok(Self::Status),
+                    Some(change) if change.is_object() => Ok(Self::Change(change.clone())),
+                    Some(_) => Err("settings must be an object".into()),
+                };
+            }
+            Some(action) => action.as_str().ok_or("action must be text")?,
+        };
+        let model_id = || {
+            model(message.get("model").unwrap_or(&Value::Null))?.ok_or_else(|| {
+                "model must be 1 to 96 lowercase letters, digits, dots, dashes or underscores"
+                    .to_string()
+            })
+        };
+        Ok(match action {
+            "preload" => Self::Preload,
+            "unload" => Self::Unload,
+            "cancel" => Self::Cancel,
+            "catalog" => Self::Catalog,
+            "devices" => Self::Devices,
+            "download" => Self::Download(model_id()?),
+            "delete" => Self::Delete(model_id()?),
+            "transcribe" => {
+                let id = match message.get("id").filter(|id| !id.is_null()) {
+                    None => None,
+                    Some(id) => Some(
+                        id.as_str()
+                            .filter(|id| !id.is_empty() && id.len() <= ID_LIMIT)
+                            .ok_or(format!("id must be text of 1 to {ID_LIMIT} bytes"))?
+                            .to_string(),
+                    ),
+                };
+                let audio = message["audio"]
+                    .as_str()
+                    .ok_or("audio must be base64 text")?;
+                let language = language(message.get("language").unwrap_or(&Value::Null))?;
+                Self::Transcribe {
+                    id,
+                    pcm: decode_pcm16(audio)?,
+                    language,
+                }
+            }
+            other => return Err(format!("unknown dictation action {other:?}")),
+        })
+    }
+
+    /// The `action` it was sent as (`status` and `change` without one).
+    pub fn action(&self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::Change(_) => "change",
+            Self::Preload => "preload",
+            Self::Unload => "unload",
+            Self::Transcribe { .. } => "transcribe",
+            Self::Download(_) => "download",
+            Self::Delete(_) => "delete",
+            Self::Cancel => "cancel",
+            Self::Catalog => "catalog",
+            Self::Devices => "devices",
+        }
+    }
+}
+
+/// 16-bit little-endian samples, as base64 (what `transcribe` carries).
+pub fn encode_pcm16(samples: &[i16]) -> String {
+    let bytes: Vec<u8> = samples
+        .iter()
+        .flat_map(|sample| sample.to_le_bytes())
+        .collect();
+    STANDARD.encode(bytes)
+}
+
+/// `audio` (base64 of 16 kHz mono PCM16 little-endian) as samples from
+/// -1.0 to 1.0. Longer than [`MAX_AUDIO_SAMPLES`] is refused by its
+/// length, before any of it is decoded.
+pub fn decode_pcm16(audio: &str) -> Result<Vec<f32>, String> {
+    let too_long = || {
+        format!(
+            "audio must be at most {} minutes ({MAX_AUDIO_SAMPLES} samples at 16 kHz)",
+            MAX_AUDIO_SAMPLES / SAMPLE_RATE / 60
+        )
+    };
+    if audio.len() > MAX_AUDIO_BASE64 {
+        return Err(too_long());
+    }
+    let bytes = STANDARD
+        .decode(audio)
+        .map_err(|_| "audio must be base64 text".to_string())?;
+    if bytes.is_empty() {
+        return Err("no audio to transcribe".into());
+    }
+    if bytes.len() % 2 != 0 {
+        return Err("audio must be 16-bit samples: an even number of bytes".into());
+    }
+    if bytes.len() / 2 > MAX_AUDIO_SAMPLES {
+        return Err(too_long());
+    }
+    Ok(bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&sample| f32::from(i16::from_le_bytes(sample)) / 32_768.0)
+        .collect())
 }
 
 /// The most CPU threads a setting may ask for.
@@ -522,6 +869,7 @@ mod tests {
             let status = DictationStatus {
                 settings: DictationSettings::from_saved(Some(&full())),
                 state,
+                ..DictationStatus::default()
             };
             assert_eq!(DictationStatus::parse(&status.to_json()), Some(status));
         }
@@ -531,13 +879,234 @@ mod tests {
         };
         assert_eq!(
             loaded.to_json(),
-            json!({"settings": DictationSettings::default().to_json(), "state": "loaded", "error": null})
+            json!({
+                "settings": DictationSettings::default().to_json(), "state": "loaded",
+                "error": null, "installed": [], "download": null, "loaded": null,
+                "devices": [],
+            })
         );
         assert_eq!(
             DictationStatus::parse(&json!({"settings": {}, "state": "asleep"})),
             None
         );
         assert_eq!(DictationStatus::parse(&json!({"state": "loaded"})), None);
+    }
+
+    fn full_status() -> DictationStatus {
+        DictationStatus {
+            settings: DictationSettings::from_saved(Some(&full())),
+            state: EngineState::Loaded,
+            installed: vec!["whisper-base-q5_k_m".into()],
+            download: Some(DownloadStatus {
+                target: "native".into(),
+                done: 10,
+                total: 20,
+            }),
+            loaded: Some(LoadedStatus {
+                backend: "CPU".into(),
+                device: "Ryzen 7".into(),
+                fallback: Some("the GPU backend failed".into()),
+            }),
+            devices: vec![DeviceStatus {
+                id: "8f1c".into(),
+                name: "Vulkan0".into(),
+                description: "NVIDIA GeForce RTX 5060".into(),
+                kind: "vulkan".into(),
+                device_type: "gpu".into(),
+                memory_total: 8 << 30,
+            }],
+        }
+    }
+
+    #[test]
+    fn a_status_carries_installed_models_download_loaded_model_and_devices() {
+        let status = full_status();
+        let value = status.to_json();
+        assert_eq!(
+            value,
+            json!({
+                "settings": full(),
+                "state": "loaded",
+                "error": null,
+                "installed": ["whisper-base-q5_k_m"],
+                "download": {"target": "native", "done": 10, "total": 20},
+                "loaded": {"backend": "CPU", "device": "Ryzen 7", "fallback": "the GPU backend failed"},
+                "devices": [{
+                    "id": "8f1c", "name": "Vulkan0", "description": "NVIDIA GeForce RTX 5060",
+                    "kind": "vulkan", "type": "gpu", "memoryTotal": 8u64 << 30,
+                }],
+            })
+        );
+        assert_eq!(DictationStatus::parse(&value), Some(status));
+        // Nothing loaded or downloading: nulls and empty lists.
+        let idle = DictationStatus::default().to_json();
+        assert_eq!(idle["installed"], json!([]));
+        assert_eq!(idle["download"], Value::Null);
+        assert_eq!(idle["loaded"], Value::Null);
+        assert_eq!(idle["devices"], json!([]));
+        // A server from before these fields still reads.
+        assert_eq!(
+            DictationStatus::parse(&json!({"settings": {}, "state": "unloaded"})),
+            Some(DictationStatus::default())
+        );
+    }
+
+    #[test]
+    fn a_catalog_entry_and_a_transcript_round_trip() {
+        let entry = CatalogEntry {
+            id: "whisper-base-q5_k_m".into(),
+            label: "Whisper base (Q5_K_M)".into(),
+            bytes: 63_786_048,
+            wer_centi: 519,
+            languages: vec!["en".into(), "es".into()],
+            license: "apache-2.0".into(),
+        };
+        assert_eq!(
+            entry.to_json(),
+            json!({"id": "whisper-base-q5_k_m", "label": "Whisper base (Q5_K_M)",
+                "bytes": 63_786_048, "werCenti": 519, "languages": ["en", "es"],
+                "license": "apache-2.0"})
+        );
+        assert_eq!(CatalogEntry::parse(&entry.to_json()), Some(entry));
+        let text = DictationText {
+            id: Some("t1".into()),
+            text: "hola".into(),
+            ms: 80,
+            audio_ms: 1500,
+        };
+        assert_eq!(
+            text.to_json(),
+            json!({"id": "t1", "text": "hola", "ms": 80, "audioMs": 1500})
+        );
+        assert_eq!(DictationText::parse(&text.to_json()), Some(text));
+        let anonymous = DictationText {
+            id: None,
+            text: String::new(),
+            ms: 1,
+            audio_ms: 2,
+        };
+        assert_eq!(anonymous.to_json()["id"], Value::Null);
+        assert_eq!(DictationText::parse(&anonymous.to_json()), Some(anonymous));
+    }
+
+    fn request(message: Value) -> Result<DictationRequest, String> {
+        DictationRequest::parse(&message)
+    }
+
+    #[test]
+    fn each_dictation_action_is_read() {
+        assert!(matches!(
+            request(json!({"type": "dictation"})),
+            Ok(DictationRequest::Status)
+        ));
+        assert!(matches!(
+            request(json!({"type": "dictation", "settings": {"style": "clean"}})),
+            Ok(DictationRequest::Change(change)) if change == json!({"style": "clean"})
+        ));
+        for (action, expected) in [
+            ("preload", "preload"),
+            ("unload", "unload"),
+            ("cancel", "cancel"),
+            ("catalog", "catalog"),
+            ("devices", "devices"),
+        ] {
+            let parsed = request(json!({"type": "dictation", "action": action})).unwrap();
+            assert_eq!(parsed.action(), expected);
+        }
+        assert!(matches!(
+            request(json!({"type": "dictation", "action": "download", "model": "whisper-base-q5_k_m"})),
+            Ok(DictationRequest::Download(model)) if model == "whisper-base-q5_k_m"
+        ));
+        assert!(matches!(
+            request(json!({"type": "dictation", "action": "delete", "model": "whisper-base-q5_k_m"})),
+            Ok(DictationRequest::Delete(model)) if model == "whisper-base-q5_k_m"
+        ));
+        let audio = encode_pcm16(&[0, i16::MAX, i16::MIN, 16_384]);
+        let Ok(DictationRequest::Transcribe { id, pcm, language }) = request(
+            json!({"type": "dictation", "action": "transcribe", "id": "t1", "audio": audio, "language": "es"}),
+        ) else {
+            panic!("a transcription");
+        };
+        assert_eq!(id.as_deref(), Some("t1"));
+        assert_eq!(language.as_deref(), Some("es"));
+        assert_eq!(pcm, vec![0.0, 32_767.0 / 32_768.0, -1.0, 0.5]);
+        let Ok(DictationRequest::Transcribe { id, language, .. }) = request(
+            json!({"type": "dictation", "action": "transcribe", "audio": encode_pcm16(&[1]), "language": null}),
+        ) else {
+            panic!("a transcription");
+        };
+        assert_eq!((id, language), (None, None));
+    }
+
+    #[test]
+    fn a_dictation_request_it_cannot_act_on_is_refused_with_why() {
+        let model_rule =
+            "model must be 1 to 96 lowercase letters, digits, dots, dashes or underscores";
+        for (message, reason) in [
+            (json!({"action": 3}), "action must be text".to_string()),
+            (
+                json!({"action": "dance"}),
+                "unknown dictation action \"dance\"".to_string(),
+            ),
+            (
+                json!({"settings": "5m"}),
+                "settings must be an object".to_string(),
+            ),
+            (json!({"action": "download"}), model_rule.to_string()),
+            (
+                json!({"action": "delete", "model": "../x"}),
+                model_rule.to_string(),
+            ),
+            (
+                json!({"action": "transcribe"}),
+                "audio must be base64 text".to_string(),
+            ),
+            (
+                json!({"action": "transcribe", "audio": "not base64!"}),
+                "audio must be base64 text".to_string(),
+            ),
+            (
+                json!({"action": "transcribe", "audio": ""}),
+                "no audio to transcribe".to_string(),
+            ),
+            // Three bytes: one sample and a half.
+            (
+                json!({"action": "transcribe", "audio": "AAEC"}),
+                "audio must be 16-bit samples: an even number of bytes".to_string(),
+            ),
+            (
+                json!({"action": "transcribe", "audio": encode_pcm16(&[1]), "language": "spanish"}),
+                "language must be a code such as es or en-US".to_string(),
+            ),
+            (
+                json!({"action": "transcribe", "audio": encode_pcm16(&[1]), "id": ""}),
+                "id must be text of 1 to 256 bytes".to_string(),
+            ),
+        ] {
+            assert_eq!(request(message.clone()).err(), Some(reason), "{message}");
+        }
+    }
+
+    /// More than five minutes is refused by its length alone, before any
+    /// of it is decoded: text that isn't even base64 gets the same answer.
+    #[test]
+    fn audio_over_five_minutes_is_refused_before_decoding() {
+        let too_long = "at most 5 minutes";
+        let longest = MAX_AUDIO_SAMPLES * 2 / 3 * 4;
+        assert_eq!(MAX_AUDIO_SAMPLES, 4_800_000);
+        let junk = "!".repeat(longest + 4);
+        let reason = decode_pcm16(&junk).unwrap_err();
+        assert!(reason.contains(too_long), "{reason}");
+        assert_eq!(
+            reason,
+            "audio must be at most 5 minutes (4800000 samples at 16 kHz)"
+        );
+        // Exactly five minutes is let in.
+        let five = encode_pcm16(&vec![0; MAX_AUDIO_SAMPLES]);
+        assert_eq!(five.len(), longest);
+        assert_eq!(decode_pcm16(&five).unwrap().len(), MAX_AUDIO_SAMPLES);
+        let more = encode_pcm16(&vec![0; MAX_AUDIO_SAMPLES + 1]);
+        assert!(decode_pcm16(&more).unwrap_err().contains(too_long));
     }
 
     #[test]
