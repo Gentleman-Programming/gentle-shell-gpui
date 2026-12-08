@@ -324,10 +324,16 @@ impl SettingsView {
             active.solid || active.oled,
             glass.transparency,
         );
-        let desktop_blur_note = if desktop_shows {
-            language::text(cx, "settings.appearance.theme.desktop_blur_hint")
-        } else {
+        // A theme's sky or picture fills the window, hiding the desktop.
+        let desktop_covered = shown.is_some_and(|b| {
+            gentle_core::glass::backdrop_covers_desktop(!b.sky.is_empty(), b.image.is_some())
+        });
+        let desktop_blur_note = if !desktop_shows {
             language::text(cx, "settings.appearance.theme.desktop_blur_nothing_shows")
+        } else if desktop_covered {
+            language::text(cx, "settings.appearance.theme.desktop_blur_theme_covers")
+        } else {
+            language::text(cx, "settings.appearance.theme.desktop_blur_hint")
         };
         section(
             IconName::Droplets,
@@ -352,7 +358,7 @@ impl SettingsView {
                         cx.notify();
                     }),
                 )
-                .disabled(!desktop_shows),
+                .disabled(!desktop_shows || desktop_covered),
             ))
         })
         .child(glass_row(

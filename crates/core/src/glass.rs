@@ -114,6 +114,13 @@ pub fn desktop_shows_through(solid: bool, transparency: f32) -> bool {
     !solid && transparency > 0.
 }
 
+/// Whether the theme's own backdrop hides the desktop: its sky and its
+/// picture fill the window, so the glass shows them instead. A scene alone
+/// draws loose shapes the desktop may show between.
+pub fn backdrop_covers_desktop(sky: bool, picture: bool) -> bool {
+    sky || picture
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,6 +132,17 @@ mod tests {
         assert!(
             !desktop_blur_offered(true, false),
             "Linux on X11 or XWayland never blurs"
+        );
+    }
+
+    #[test]
+    fn a_theme_sky_or_picture_covers_the_desktop() {
+        assert!(backdrop_covers_desktop(true, false), "a sky");
+        assert!(backdrop_covers_desktop(false, true), "a picture");
+        assert!(backdrop_covers_desktop(true, true));
+        assert!(
+            !backdrop_covers_desktop(false, false),
+            "a scene alone may leave the desktop visible between its shapes"
         );
     }
 
