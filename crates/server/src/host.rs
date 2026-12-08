@@ -37,13 +37,19 @@
 //! answer to the asker alone. Only the owner's clients take secrets or
 //! answer them ([`Via::owner`]): this machine's programs, paired devices
 //! and the owner over the tailnet; someone else the tailnet policy lets in
-//! never sees one. With none attached, or once every one asked left, the
-//! request waits: the session reads `waiting` (so the phone's
-//! notifications say it needs you) and each attachment that takes
-//! secrets is shown it after its snapshot, until it is answered, its
-//! asker leaves or the agent that asked stops. An attachment asked that
-//! ends before an answer hears the request is gone. `capabilities` is
-//! answered here, at once. Requests and answers are never logged.
+//! never sees one. Nor does a program one of the server's agents started
+//! (Linux and macOS: the process that connected to the local endpoint,
+//! or one of its ancestors, is an agent; [`local::descends_from`]): its
+//! offer and answers are refused with why. With none attached, or once
+//! every one asked left, the request waits: the session reads `waiting`
+//! (so the phone's notifications say it needs you) and each attachment
+//! that takes secrets is shown it after its snapshot, until it is answered, its asker leaves
+//! or the agent that asked stops. An attachment asked that ends before an
+//! answer hears the request is gone. Once answered, the session's other
+//! clients taking secrets hear who answered (`secret_answered`: the name a
+//! program on this machine gives itself, a paired device's name, the
+//! owner's tailnet machine), never what. `capabilities` is answered here,
+//! at once. Requests and answers are never logged.
 
 use std::collections::HashMap;
 use std::net::TcpListener;
@@ -170,6 +176,10 @@ const NO_SESSION: &str = "there is no such session";
 const WRONG_TOKEN: &str = "that token is not one of this server's agents'";
 const AGENT_GONE: &str = "the agent that asked stopped or restarted before an answer";
 const NOT_OWNER_SECRET: &str = "only this machine's owner may answer a secret";
+const BY_AGENT_TAKES: &str = "a process started by an agent may not take secrets";
+const BY_AGENT_ANSWERS: &str = "a process started by an agent may not answer a secret";
+/// Who answered, for a paired device whose name can't be read.
+const A_PAIRED_DEVICE: &str = "a paired device";
 
 /// How long an agent has to say which conversation file it writes.
 const FILE_DEADLINE: Duration = Duration::from_secs(5);
@@ -270,6 +280,8 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         let spawned = std::thread::Builder::new()
             .name("client".into())
             .spawn(move || {
+                // Told at once, before an ancestor that started it can go.
+                let by_agent = server.started_by_agent(local::peer(&socket));
                 let Ok(connection) = Connection::plain(local::relay_stream(socket), "local".into())
                 else {
                     return;
@@ -281,7 +293,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
                         return;
                     }
                 }
-                server.admit(connection, Via::Local, None);
+                server.admit(connection, Via::Local, String::new(), None, by_agent);
             });
         if let Err(error) = spawned {
             eprintln!("could not serve a client: {error}");
@@ -538,6 +550,14 @@ struct Client {
     /// Only one that came in through the local endpoint may choose how an
     /// agent starts; a paired device may not touch the machine list.
     via: Via,
+    /// A program one of the server's agents started, or that can't be told
+    /// apart from one ([`Server::started_by_agent`]): it never takes or
+    /// answers a secret.
+    by_agent: bool,
+    /// Who it is, as the server knows it: a paired device's name, a tailnet
+    /// caller's machine; empty for a program on this machine, which names
+    /// itself in each answer to a secret.
+    name: String,
 }
 
 /// What starting a session's agent takes.
@@ -984,6 +1004,10 @@ impl Server {
                         Ok(caller) => format!("{} on {}", caller.login, caller.node),
                         Err(_) => peer.to_string(),
                     };
+                    let name = match &caller {
+                        Ok(caller) => caller.node.clone(),
+                        Err(_) => peer.to_string(),
+                    };
                     eprintln!(
                         "tailnet: {label} {}",
                         refusal
@@ -991,7 +1015,7 @@ impl Server {
                             .map_or("connected".into(), |why| format!("refused: {why}"))
                     );
                     if let Ok(connection) = Connection::plain(Stream::Tcp(socket), label) {
-                        server.admit(connection, Via::Tailnet { owner }, refusal);
+                        server.admit(connection, Via::Tailnet { owner }, name, refusal, false);
                     }
                 });
         }
@@ -999,7 +1023,16 @@ impl Server {
 
     /// Serve `connection` until it closes: `hello`, then its messages in
     /// order. With a `refusal`, it is told why after its `hello`, and closed.
-    fn admit(self: Arc<Self>, connection: Connection, via: Via, refusal: Option<String>) {
+    /// `name` and `by_agent`: who it is, as [`Client::name`] and
+    /// [`Client::by_agent`].
+    fn admit(
+        self: Arc<Self>,
+        connection: Connection,
+        via: Via,
+        name: String,
+        refusal: Option<String>,
+        by_agent: bool,
+    ) {
         let hello = plain::first_message(&connection, HELLO_DEADLINE);
         if hello
             .as_ref()
@@ -1026,12 +1059,19 @@ impl Server {
         if connection.send(&hello).is_err() {
             return;
         }
-        self.serve_client(connection, via);
+        self.serve_client(connection, via, name, by_agent);
     }
 
     /// Serve `connection`, past `hello`, until it closes: its messages in
-    /// order.
-    fn serve_client(self: Arc<Self>, connection: Connection, via: Via) {
+    /// order. `name` and `by_agent`: who it is, as [`Client::name`] and
+    /// [`Client::by_agent`].
+    fn serve_client(
+        self: Arc<Self>,
+        connection: Connection,
+        via: Via,
+        name: String,
+        by_agent: bool,
+    ) {
         let local = via == Via::Local;
         let messages = connection.incoming();
         let number = self.next();
@@ -1040,6 +1080,8 @@ impl Server {
             connection: Arc::new(connection),
             attached: Vec::new(),
             via,
+            by_agent,
+            name,
         });
         while let Ok(message) = messages.recv_blocking() {
             // Only this machine's own programs stop the server.
@@ -1090,9 +1132,12 @@ impl Server {
                         };
                         // A device that just paired is in the list now.
                         server.announce_devices();
+                        let name = server.device_name(connection.peer_key());
+                        let device =
+                            move || server.serve_client(connection, Via::Paired, name, false);
                         let _ = std::thread::Builder::new()
                             .name("device".into())
-                            .spawn(move || server.serve_client(connection, Via::Paired));
+                            .spawn(device);
                     }
                 });
         }
@@ -1525,9 +1570,9 @@ impl Server {
                 session,
                 id,
                 answer,
-                ..
+                by,
             } => {
-                self.answer_secret(number, &session, &id, &answer)?;
+                self.answer_secret(number, &session, &id, &answer, by.as_deref())?;
                 Ok(None)
             }
             DeviceMessage::Detach { session } => self.detach(number, &session),
@@ -1731,16 +1776,19 @@ impl Server {
         }
     }
 
-    /// Client `number` answers secret `id` of `session`: the first answer
-    /// from a client it was shown to goes to its asker alone, and those it
-    /// was shown to are told it's gone. Any other answer from the owner's
-    /// clients is dropped, unanswered; one from anybody else is refused.
+    /// Client `number` answers secret `id` of `session`, naming itself `by`:
+    /// the first answer from a client it was shown to goes to its asker
+    /// alone; the session's other clients taking secrets are told who
+    /// answered ([`answered_by`]), and those it was shown to that
+    /// it's gone. Any other answer from the owner's clients is dropped,
+    /// unanswered; one from anybody else is refused.
     fn answer_secret(
         &self,
         number: u64,
         session: &str,
         id: &str,
         answer: &Value,
+        by: Option<&str>,
     ) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();
         let Some(client) = state.client(number) else {
@@ -1749,6 +1797,10 @@ impl Server {
         if !client.via.owner() {
             return Err(NOT_OWNER_SECRET.into());
         }
+        if client.by_agent {
+            return Err(BY_AGENT_ANSWERS.into());
+        }
+        let by = answered_by(client, by);
         let Some(at) = state
             .asked
             .iter()
@@ -1757,6 +1809,7 @@ impl Server {
             return Ok(());
         };
         let asked = state.asked.remove(at);
+        let answered = wire::secret_answered(session, &asked.id, &by);
         let gone = wire::secret_gone(session, &asked.id);
         for client in &state.clients {
             if client.number == asked.asker {
@@ -1764,12 +1817,53 @@ impl Server {
                     client
                         .connection
                         .send(&wire::secret_answer(session, &asked.asker_id, answer));
-            } else if client.number != number && asked.shown.contains(&client.number) {
-                let _ = client.connection.send(&gone);
+            } else if client.number != number {
+                let shown = asked.shown.contains(&client.number);
+                let takes = client
+                    .attached
+                    .iter()
+                    .any(|a| a.secrets && a.session == session);
+                // Who answered first, so it's said before the dialog goes.
+                if shown || takes {
+                    let _ = client.connection.send(&answered);
+                }
+                if shown {
+                    let _ = client.connection.send(&gone);
+                }
             }
         }
         state.touched(session);
         Ok(())
+    }
+
+    /// Whether the process that connected to the local endpoint (`peer`,
+    /// [`local::peer`]) is one of this server's agents or descends from
+    /// one: an agent's tool could otherwise take its own session's secrets
+    /// and answer them with no human. One whose id the kernel wouldn't give
+    /// counts as one; where no system says (Windows), none does. Not under
+    /// the state lock: on macOS each step runs `ps`.
+    fn started_by_agent(&self, peer: Option<std::io::Result<u32>>) -> bool {
+        let pid = match peer {
+            None => return false,
+            Some(Err(_)) => return true,
+            Some(Ok(pid)) => pid,
+        };
+        let agents: Vec<u32> = {
+            let state = self.state.lock().unwrap();
+            state.sessions.iter().map(|s| s.process.pid()).collect()
+        };
+        local::descends_from(pid, &agents, local::parent)
+    }
+
+    /// The name the pairing host's device with public key `key` paired
+    /// with, for telling who answered a secret.
+    fn device_name(&self, key: &str) -> String {
+        let devices = self.pairing.lock().unwrap().devices().unwrap_or_default();
+        devices
+            .into_iter()
+            .find(|device| device.key == key)
+            .map(|device| device.name)
+            .unwrap_or_else(|| A_PAIRED_DEVICE.into())
     }
 
     /// Write client `number`'s command to attached `session`'s agent, its
@@ -2193,7 +2287,8 @@ impl Server {
     /// requests whose answers make the snapshot, before any record goes.
     /// With `secrets`, one of the owner's clients ([`Via::owner`]) is shown
     /// the session's `gentle-secret` requests once its snapshot went, those
-    /// waiting already too; anybody else's offer is ignored.
+    /// waiting already too; anybody else's offer is ignored, but a program
+    /// an agent started ([`Client::by_agent`]) is refused, nothing attached.
     fn attach(self: &Arc<Self>, number: u64, session: String, secrets: bool) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();
         let process = match state.session(&session) {
@@ -2208,6 +2303,9 @@ impl Server {
         // the agent is (the app finds a `gentle-secret` command's tab).
         let pid = (client.via == Via::Local).then(|| process.pid());
         let secrets = secrets && client.via.owner();
+        if secrets && client.by_agent {
+            return Err(BY_AGENT_TAKES.into());
+        }
         if client.attached.iter().any(|a| a.session == session) {
             return Err("this client is already attached to that session".into());
         }
@@ -2283,6 +2381,24 @@ impl Server {
             let detached = wire::detached(&attachment.session, "the session's agent stopped");
             let _ = connection.send(&detached);
         }
+    }
+}
+
+/// Who answered a secret, as the session's other clients are told
+/// ([`wire::answer_label`]): a program on this machine as it names itself
+/// (`by`; [`wire::BY_THIS_COMPUTER`] when it names nothing), anybody else
+/// as the server knows it, whatever it says.
+fn answered_by(client: &Client, by: Option<&str>) -> String {
+    let (named, fallback) = match client.via {
+        Via::Local => (by.unwrap_or_default(), wire::BY_THIS_COMPUTER),
+        Via::Paired => (client.name.as_str(), A_PAIRED_DEVICE),
+        Via::Tailnet { .. } => (client.name.as_str(), "the tailnet"),
+    };
+    let label = wire::answer_label(named);
+    if label.is_empty() {
+        fallback.to_string()
+    } else {
+        label
     }
 }
 

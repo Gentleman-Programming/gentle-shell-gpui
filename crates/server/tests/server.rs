@@ -22,8 +22,10 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// `conversation.jsonl` in its folder, `ask` with a confirm dialog whose id
 /// is the command's `tag`, `run` and `settle` with a run's start and end,
 /// `crash` by exiting with 3, `pid` with its own process id, `env` with the
-/// server's variables it got (`endpoint`, `secret`), and an Agent UI event
-/// with the outcome widget, its `reply` back.
+/// server's variables it got (`endpoint`, `secret`), `bridge` by running
+/// `<server> stdio` in the background on the FIFOs `<dir>/in` and
+/// `<dir>/out` (a client of the server's endpoint the agent started), and
+/// an Agent UI event with the outcome widget, its `reply` back.
 const STAND_IN: &str = r#"#!/bin/sh
 message=${GENTLE_UI_MODE:-hello}
 prev=
@@ -46,6 +48,11 @@ while IFS= read -r line; do
     *'"type":"settle"'*) printf '{"type":"agent_settled","aborted":false}\n' ;;
     *'"type":"pid"'*) data="{\"pid\":$$}" ;;
     *'"type":"env"'*) data="{\"endpoint\":\"$GENTLE_SHELL_SERVER_ENDPOINT\",\"secret\":\"$GENTLE_SHELL_SERVER_SECRET\"}" ;;
+    *'"type":"bridge"'*)
+      server=$(printf '%s' "$line" | sed -n 's/.*"server":"\([^"]*\)".*/\1/p')
+      dir=$(printf '%s' "$line" | sed -n 's/.*"dir":"\([^"]*\)".*/\1/p')
+      GENTLE_SHELL_SERVER_DIR=$(dirname "$GENTLE_SHELL_SERVER_ENDPOINT") "$server" stdio <"$dir/in" >"$dir/out" 2>"$dir/err" &
+      ;;
     *gentle:desktop*)
       request=$(printf '%s' "$line" | sed -n 's/.*\\"requestId\\":\\"\([^\\]*\)\\".*/\1/p')
       printf '{"type":"extension_ui_request","id":"d","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"requestId\\":\\"%s\\",\\"ok\\":true,\\"data\\":{\\"jobs\\":[]}}"]}\n' "$request" ;;
@@ -1733,6 +1740,331 @@ fn a_secret_nobody_shows_waits_reads_waiting_and_is_shown_to_whoever_attaches() 
             .all(|m| !m["type"].as_str().unwrap().starts_with("secret")),
         "{seen:?}"
     );
+}
+
+/// What `client` hears of secret `id` until it is gone: the
+/// `secret_answered` that came before its `secret_gone`, if one did.
+fn answered_then_gone(client: &Connection, id: &str) -> Option<Value> {
+    let mut answered = None;
+    loop {
+        let m = plain::first_message(client, Duration::from_secs(10)).expect("no secret_gone");
+        if m["id"] != id {
+            continue;
+        }
+        match m["type"].as_str() {
+            Some("secret_answered") => answered = Some(m),
+            Some("secret_gone") => return answered,
+            _ => {}
+        }
+    }
+}
+
+/// Whether nothing of a secret reached `client` (following `session`) by
+/// the time a request it sends now is answered.
+fn heard_no_secret(client: &Connection, session: &str, id: &str) -> Vec<Value> {
+    until_answered(client, session, id)
+        .into_iter()
+        .filter(|m| m["type"].as_str().unwrap_or_default().starts_with("secret"))
+        .collect()
+}
+
+/// T10b B1/B2/B3: over the tailnet only the machine's owner takes and
+/// answers a session's secrets. Someone let in by
+/// `--tailnet-allow-identified` is never shown one, even asking to, and its
+/// answer is refused naming only the session and id. The owner's answer
+/// reaches the asker, and the session's other clients taking secrets are
+/// told it was answered from the owner's machine as Tailscale names it
+/// (whatever the client calls itself), never what; the owner is told when
+/// this computer answered.
+#[test]
+fn over_the_tailnet_only_the_owner_takes_and_answers_secrets() {
+    const CANARY: &str = "CANARY-T10B-tn4";
+    let scratch = Scratch::new("secret-tailnet");
+    let tailscale = stand_in_tailscale(&scratch);
+    tailnet_status(&scratch, json!(null));
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--tailnet={port}"))
+        .arg("--tailnet-allow-identified")
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    let session = opened_and_attached(&scratch, &client, false);
+    let (endpoint, secret) = agent_env(&client, &session, "e1");
+    let (_, token) = relay::server_secret(&secret).unwrap();
+    let request: Value = serde_json::from_str(SECRET_REQUEST).unwrap();
+    let desk = scratch.client();
+    attach(&desk, &session, true);
+    tailnet_caller(&scratch, 7);
+    let (owner, greeted) = dial_tailnet(port).unwrap();
+    assert!(greeted.unwrap().is_some());
+    attach(&owner, &session, true);
+    tailnet_caller(&scratch, 8);
+    let (stranger, greeted) = dial_tailnet(port).unwrap();
+    assert!(greeted.unwrap().is_some(), "let in as identified");
+    attach(&stranger, &session, true);
+
+    let asking = asker(&endpoint);
+    asking
+        .send(&relay::secret_ask(&session, token, "1", &request))
+        .unwrap();
+    let shown = next(&owner, "secret");
+    assert_eq!(shown["request"], request);
+    let id = shown["id"].as_str().unwrap().to_string();
+    assert_eq!(next(&desk, "secret")["id"], id.as_str());
+    let heard = heard_no_secret(&stranger, &session, "p1");
+    assert!(heard.is_empty(), "{heard:?}");
+
+    // The stranger's answer, to a request it never saw, is refused.
+    let forged = json!({"ok": {"value": CANARY, "toggle": false}});
+    stranger
+        .send(&relay::secret_answer_by(
+            &session,
+            &id,
+            &forged,
+            relay::BY_THIS_COMPUTER,
+        ))
+        .unwrap();
+    assert_eq!(
+        next(&stranger, "error"),
+        json!({"type": "error", "session": session, "id": id,
+            "message": "only this machine's owner may answer a secret"})
+    );
+    let after = until_listed(&asking);
+    assert!(
+        after.iter().all(|m| m["type"] != "secret_answer"),
+        "{after:?}"
+    );
+
+    // The owner's answer reaches the asker; the app hears who answered.
+    let answer = json!({"ok": {"value": CANARY, "toggle": true}});
+    owner
+        .send(&relay::secret_answer_by(
+            &session,
+            &id,
+            &answer,
+            relay::BY_PHONE,
+        ))
+        .unwrap();
+    let answered = next(&asking, "secret_answer");
+    assert_eq!(
+        (&answered["id"], &answered["answer"]),
+        (&json!("1"), &answer)
+    );
+    assert_eq!(
+        answered_then_gone(&desk, &id),
+        Some(relay::secret_answered(&session, &id, "laptop"))
+    );
+    let heard = heard_no_secret(&owner, &session, "p2");
+    assert!(heard.is_empty(), "the one who answered: {heard:?}");
+    let heard = heard_no_secret(&stranger, &session, "p3");
+    assert!(heard.is_empty(), "{heard:?}");
+
+    // This computer answers: the owner hears it, the stranger nothing.
+    asking
+        .send(&relay::secret_ask(&session, token, "2", &request))
+        .unwrap();
+    let id = next(&owner, "secret")["id"].as_str().unwrap().to_string();
+    assert_eq!(next(&desk, "secret")["id"], id.as_str());
+    let cancelled = json!({"ok": {"cancelled": true}});
+    desk.send(&relay::secret_answer(&session, &id, &cancelled))
+        .unwrap();
+    assert_eq!(next(&asking, "secret_answer")["answer"], cancelled);
+    assert_eq!(
+        answered_then_gone(&owner, &id),
+        Some(relay::secret_answered(
+            &session,
+            &id,
+            relay::BY_THIS_COMPUTER
+        ))
+    );
+    let heard = heard_no_secret(&stranger, &session, "p4");
+    assert!(heard.is_empty(), "{heard:?}");
+    let heard = heard_no_secret(&client, &session, "p5");
+    assert!(heard.is_empty(), "not taking secrets: {heard:?}");
+}
+
+/// A client of the server's endpoint that `session`'s agent started (it
+/// descends from the agent), past `hello`: the stand-in runs
+/// `gentle-shell-server stdio` on two FIFOs, which a `sh` this test starts
+/// passes bytes to and from. `owner` follows `session`.
+fn started_by_the_agent(scratch: &Scratch, owner: &Connection, session: &str) -> Connection {
+    let dir = scratch.0.join("fifo");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (input, output) = (dir.join("in"), dir.join("out"));
+    let made = Command::new("mkfifo")
+        .arg(&input)
+        .arg(&output)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let bridge = json!({"type": "bridge", "server": SERVER, "dir": dir});
+    owner
+        .send(&relay::request(session, "bridge", bridge))
+        .unwrap();
+    assert_eq!(next(owner, "response")["id"], "bridge");
+    // A background job's stdin is /dev/null unless redirected: fd 3 keeps
+    // this test's pipe for it.
+    let child = Command::new("sh")
+        .args(["-c", r#"exec 3<&0; cat <&3 >"$1" & exec cat <"$2""#, "sh"])
+        .arg(&input)
+        .arg(&output)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let connection = Connection::plain(Stream::Child(child), "agent's".into()).unwrap();
+    connection.send(&plain::hello()).unwrap();
+    let hello = plain::first_message(&connection, Duration::from_secs(20)).expect("hello");
+    plain::check_hello(&hello).unwrap();
+    connection
+}
+
+/// T10h (R1-001): a program one of the server's agents started may follow
+/// a session but never take or answer its secrets: its `"secrets": true`
+/// is refused with why (nothing attached), a request is never shown to it,
+/// and its answer, even with the right id, is refused naming only the
+/// session and id, so the asker never hears it. The app's client still
+/// takes the request and its answer reaches the asker.
+#[test]
+fn a_program_an_agent_started_never_takes_or_answers_a_secret() {
+    const CANARY: &str = "CANARY-T10H-ag7";
+    let scratch = Scratch::new("secret-agent");
+    let desk = scratch.client();
+    let session = opened_and_attached(&scratch, &desk, true);
+    let (endpoint, secret) = agent_env(&desk, &session, "e1");
+    let (_, token) = relay::server_secret(&secret).unwrap();
+    let request: Value = serde_json::from_str(SECRET_REQUEST).unwrap();
+    let spawned = started_by_the_agent(&scratch, &desk, &session);
+
+    spawned
+        .send(&relay::attach_taking_secrets(&session))
+        .unwrap();
+    assert_eq!(
+        next(&spawned, "error"),
+        json!({"type": "error", "session": session,
+            "message": "a process started by an agent may not take secrets"})
+    );
+    // Nothing was attached: the same attach without secrets follows it.
+    attach(&spawned, &session, false);
+
+    let asking = asker(&endpoint);
+    asking
+        .send(&relay::secret_ask(&session, token, "1", &request))
+        .unwrap();
+    let id = next(&desk, "secret")["id"].as_str().unwrap().to_string();
+    let heard = heard_no_secret(&spawned, &session, "p1");
+    assert!(heard.is_empty(), "{heard:?}");
+
+    let forged = json!({"ok": {"approved": true, "value": CANARY}});
+    spawned
+        .send(&relay::secret_answer(&session, &id, &forged))
+        .unwrap();
+    let refused = next(&spawned, "error");
+    assert_eq!(
+        refused,
+        json!({"type": "error", "session": session, "id": id,
+            "message": "a process started by an agent may not answer a secret"})
+    );
+    let after = until_listed(&asking);
+    assert!(
+        after.iter().all(|m| m["type"] != "secret_answer"),
+        "{after:?}"
+    );
+
+    let answer = json!({"ok": {"cancelled": true}});
+    desk.send(&relay::secret_answer(&session, &id, &answer))
+        .unwrap();
+    assert_eq!(next(&asking, "secret_answer")["answer"], answer);
+    let heard = heard_no_secret(&spawned, &session, "p2");
+    assert!(heard.is_empty(), "{heard:?}");
+}
+
+/// T10b B1/B2/B3: a device the owner paired takes and answers a session's
+/// secrets. The app is told it answered under the name it paired with
+/// (whatever it calls itself), and the device is told when this computer
+/// answered, by the name the app gave itself, made plain and short.
+#[test]
+fn a_paired_device_takes_and_answers_secrets_named_as_it_paired() {
+    use pi_rpc::remote::{Identity, PairingLink};
+
+    let scratch = Scratch::new("secret-named");
+    let client = scratch.client();
+    let setting = relay::HostSetting {
+        enabled: true,
+        address: "127.0.0.1".parse().unwrap(),
+        port: free_port(),
+    };
+    client.send(&relay::host(Some(&setting))).unwrap();
+    let hosting = relay::parse_hosting(&next(&client, "hosting")).unwrap();
+    assert_eq!(hosting.error, None);
+    client.send(&relay::pair("p1", "localhost")).unwrap();
+    let link = PairingLink::parse(next(&client, "pairing")["link"].as_str().unwrap()).unwrap();
+    let identity = Identity::load_or_create(&scratch.0.join("device")).unwrap();
+    let (_shown, device) = pairing_in_background(&link, "Pixel 8", &identity);
+    let request = asked(&client);
+    client.send(&relay::confirm(&request.key)).unwrap();
+    let device = device
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+
+    let session = opened_and_attached(&scratch, &client, false);
+    let (endpoint, secret) = agent_env(&client, &session, "e1");
+    let (_, token) = relay::server_secret(&secret).unwrap();
+    let request: Value = serde_json::from_str(SECRET_REQUEST).unwrap();
+    let desk = scratch.client();
+    attach(&desk, &session, true);
+    attach(&device, &session, true);
+
+    let asking = asker(&endpoint);
+    asking
+        .send(&relay::secret_ask(&session, token, "1", &request))
+        .unwrap();
+    let id = next(&device, "secret")["id"].as_str().unwrap().to_string();
+    assert_eq!(next(&desk, "secret")["id"], id.as_str());
+    let answer = json!({"ok": {"value": "CANARY-T10B-pd2", "toggle": false}});
+    device
+        .send(&relay::secret_answer_by(
+            &session,
+            &id,
+            &answer,
+            relay::BY_THIS_COMPUTER,
+        ))
+        .unwrap();
+    let answered = next(&asking, "secret_answer");
+    assert_eq!(
+        (&answered["id"], &answered["answer"]),
+        (&json!("1"), &answer)
+    );
+    assert_eq!(
+        answered_then_gone(&desk, &id),
+        Some(relay::secret_answered(&session, &id, "Pixel 8"))
+    );
+
+    asking
+        .send(&relay::secret_ask(&session, token, "2", &request))
+        .unwrap();
+    let id = next(&device, "secret")["id"].as_str().unwrap().to_string();
+    assert_eq!(next(&desk, "secret")["id"], id.as_str());
+    let cancelled = json!({"ok": {"cancelled": true}});
+    let named = "\u{202e}My desk\n\u{1b}[31m app, with a name far too long to show";
+    desk.send(&relay::secret_answer_by(&session, &id, &cancelled, named))
+        .unwrap();
+    assert_eq!(next(&asking, "secret_answer")["answer"], cancelled);
+    assert_eq!(
+        answered_then_gone(&device, &id),
+        Some(relay::secret_answered(
+            &session,
+            &id,
+            "My desk [31m app, with a name far too lo"
+        ))
+    );
+    let heard = heard_no_secret(&client, &session, "p1");
+    assert!(heard.is_empty(), "not taking secrets: {heard:?}");
 }
 
 #[test]

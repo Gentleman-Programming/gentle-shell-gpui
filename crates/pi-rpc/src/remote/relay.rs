@@ -2159,6 +2159,44 @@ mod tests {
         assert_eq!(failed["id"], "1");
     }
 
+    /// T10b B2: an answer may name who gives it (`by`), text only and never
+    /// echoed in a refusal; `secret_answered` says who answered and never
+    /// carries the answer.
+    #[test]
+    fn a_secret_answer_may_say_who_answers_and_secret_answered_never_carries_the_value() {
+        let answer = json!({"ok": {"value": "CANARY-B2", "toggle": false}});
+        assert!(matches!(
+            DeviceMessage::parse(&secret_answer_by("s1", "x1", &answer, BY_PHONE)),
+            Ok(DeviceMessage::SecretAnswer { by: Some(by), answer: given, .. })
+                if by == "Phone" && given == answer
+        ));
+        assert!(matches!(
+            DeviceMessage::parse(&secret_answer("s1", "x1", &answer)),
+            Ok(DeviceMessage::SecretAnswer { by: None, .. })
+        ));
+        let mut null = secret_answer("s1", "x1", &answer);
+        null["by"] = Value::Null;
+        assert!(matches!(
+            DeviceMessage::parse(&null),
+            Ok(DeviceMessage::SecretAnswer { by: None, .. })
+        ));
+        for wrong in [json!(7), json!("x".repeat(ID_LIMIT + 1))] {
+            let mut message = secret_answer("s1", "x1", &answer);
+            message["by"] = wrong;
+            let reason = DeviceMessage::parse(&message).unwrap_err();
+            assert!(reason.starts_with("by must be text"), "{reason}");
+            let refused = error(&message, &reason).to_string();
+            assert!(!refused.contains("CANARY-B2"), "{refused}");
+        }
+
+        let answered = secret_answered("s1", "secret-3", "laptop");
+        assert_eq!(
+            answered,
+            json!({"type": "secret_answered", "session": "s1", "id": "secret-3", "by": "laptop"})
+        );
+        assert_eq!(BY_THIS_COMPUTER, "this computer");
+    }
+
     /// T10b B2: who answered, as shown: no control, bidi or invisible
     /// characters, spaces collapsed and trimmed, at most
     /// [`ANSWER_LABEL_LIMIT`] characters.
