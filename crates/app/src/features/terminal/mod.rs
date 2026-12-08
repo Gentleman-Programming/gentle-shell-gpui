@@ -50,6 +50,10 @@ use crate::platform::shell_idle::ShellIdle;
 use crate::shared::language;
 use crate::shared::ui;
 
+/// Lines of scrollback the pane keeps: alacritty's default, which the pane
+/// always had.
+const SCROLLBACK_LINES: usize = 10_000;
+
 /// Font size and padding in px at 100 %; they follow the interface size.
 const FONT_SIZE: f32 = 13.;
 const LINE_HEIGHT: f32 = 1.3;
@@ -701,8 +705,7 @@ impl TerminalView {
             listener.clone(),
             WindowId::from(0),
             0,
-            // No scrollback: the pane never had one.
-            0,
+            SCROLLBACK_LINES,
         )));
         // One cell per code point, as the pane always laid text out; the
         // engine clusters graphemes until told otherwise.
@@ -2712,14 +2715,15 @@ impl Render for TerminalView {
 mod tests {
     use super::{
         BACKSLASH, CellMetrics, ClipboardPaste, DecodedImage, Geometry, ImageLayer, ImagePaint,
-        ImageStore, Listener, PastedImage, TokenSpan, bgra_pixels, build_frame, clipboard_paste,
-        hovered_token, picture_size, preview_bounds, render_image, same_advance, save_images,
-        token_spans, windows_argv,
+        ImageStore, Listener, PastedImage, SCROLLBACK_LINES, TokenSpan, bgra_pixels, build_frame,
+        clipboard_paste, hovered_token, picture_size, preview_bounds, render_image, same_advance,
+        save_images, token_spans, windows_argv,
     };
     use gpui_kit::{Bounds, ClipboardEntry, ClipboardItem, point, px, size};
     use rio_vt::ansi::CursorShape;
     use rio_vt::ansi::graphics::{KITTY_PLACEHOLDER, KittyOverlayGeometry, UpdateQueues};
     use rio_vt::ansi::kitty_virtual::{encode_placeholder, id_to_rgb};
+    use rio_vt::crosswords::grid::Scroll;
     use rio_vt::crosswords::pos::Side;
     use rio_vt::crosswords::{Crosswords, CrosswordsSize};
     use rio_vt::event::{RioEvent, WindowId};
@@ -2960,7 +2964,7 @@ mod tests {
             Listener { events: tx, relay: false },
             WindowId::from(0),
             0,
-            0,
+            SCROLLBACK_LINES,
         );
         term.set_grapheme_clustering(false);
         Processor::default().advance(&mut term, bytes);
@@ -3423,6 +3427,11 @@ mod tests {
             ),
             [format!("{escape}_Gi=31;OK{escape}{backslash}")]
         );
+        // The terminal's capabilities, as timg asks for them: kitty's.
+        assert_eq!(
+            replies_to(format!("{escape}P+q544b{escape}{backslash}").as_bytes()),
+            [format!("{escape}P1+r544B=796573{escape}{backslash}")]
+        );
         // The version names Rio, which yazi reads to pick its protocol; the
         // number is the engine's, so only the shape is pinned.
         let version = replies_to(format!("{escape}[>q").as_bytes());
@@ -3589,6 +3598,51 @@ mod tests {
             }),
             ClipboardPaste::Nothing
         );
+    }
+
+    /// The wheel scrolls back through history and input returns to the
+    /// prompt, as the pane always did with its 10 000 lines of scrollback.
+    #[test]
+    fn the_wheel_scrolls_back_through_history() {
+        let (cr, lf) = (char::from(13), char::from(10));
+        let mut lines = String::new();
+        for n in 0..10 {
+            lines.push_str(&n.to_string());
+            lines.push(cr);
+            lines.push(lf);
+        }
+        let mut term = term_with(lines.as_bytes());
+        assert_eq!(term.display_offset(), 0);
+        assert_eq!(
+            term.history_size(),
+            7,
+            "the ten lines and the blank one after them leave seven above the screen"
+        );
+        // Three rows up: the last three lines of history come into view, so
+        // the first row shows the line before the screen's.
+        term.scroll_display(Scroll::Delta(3));
+        assert_eq!(term.display_offset(), 3);
+        let mut images = ImageStore::default();
+        let frame = build_frame(
+            &mut term,
+            &mut images,
+            &[],
+            None,
+            point(px(0.), px(0.)),
+            cell(true),
+            true,
+        );
+        let first = frame
+            .batches
+            .iter()
+            .find(|batch| batch.row == 0)
+            .expect("the first row has text");
+        assert_eq!(first.text, "4");
+        // Input jumps back to the prompt; below the screen it stays put.
+        term.scroll_display(Scroll::Bottom);
+        assert_eq!(term.display_offset(), 0);
+        term.scroll_display(Scroll::Delta(-2));
+        assert_eq!(term.display_offset(), 0);
     }
 
     #[test]

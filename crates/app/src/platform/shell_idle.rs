@@ -95,7 +95,7 @@ mod imp {
     }
 
     impl Probe {
-        pub fn new(_pty: &mut Pty, _program: &str) -> Option<Self> {
+        pub fn new(pty: &mut Pty, _program: &str) -> Option<Self> {
             let pid = pty.child_watcher().pid()?.get();
             Some(Self { pid })
         }
