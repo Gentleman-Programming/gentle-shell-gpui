@@ -133,3 +133,174 @@ fn a_missing_engine_is_one_error_line_and_exit_1() {
     );
     assert_eq!(code, Some(1));
 }
+
+/// A real worker (`GSS_TRANSCRIBE_NATIVE`, `GSS_TRANSCRIBE_MODEL`) on its
+/// pipes, read up to its `loaded`: the child, its stdin, its replies so
+/// far, the rest of its stdout, and its stderr as it arrives.
+#[cfg(target_os = "linux")]
+struct RealWorker {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    replies: Vec<Value>,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+    stderr: std::sync::mpsc::Receiver<String>,
+}
+
+#[cfg(target_os = "linux")]
+impl RealWorker {
+    /// `None` when the engine and model aren't given.
+    fn start() -> Option<Self> {
+        use std::io::BufRead as _;
+        let (Some(native), Some(model)) = (
+            std::env::var_os("GSS_TRANSCRIBE_NATIVE"),
+            std::env::var_os("GSS_TRANSCRIBE_MODEL"),
+        ) else {
+            eprintln!("skipped: GSS_TRANSCRIBE_NATIVE and GSS_TRANSCRIBE_MODEL are not set");
+            return None;
+        };
+        let mut child = Command::new(SERVER)
+            .arg("dictation-worker")
+            .arg("--native")
+            .arg(native)
+            .arg("--model")
+            .arg(model)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut errors = std::io::BufReader::new(child.stderr.take().unwrap());
+        let (sender, stderr) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            while errors.read_line(&mut line).unwrap_or(0) > 0 {
+                let _ = sender.send(std::mem::take(&mut line));
+            }
+        });
+        let mut replies = Vec::new();
+        loop {
+            let reply = next_reply(&mut stdout).expect("the worker ended before loading");
+            let loaded = reply["type"] == "loaded";
+            replies.push(reply);
+            if loaded {
+                break;
+            }
+        }
+        Some(Self {
+            child,
+            stdin,
+            replies,
+            stdout,
+            stderr,
+        })
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        use std::io::Write as _;
+        self.stdin.write_all(bytes).unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    fn next(&mut self) -> Option<Value> {
+        next_reply(&mut self.stdout)
+    }
+}
+
+/// The next line on a worker's stdout, which must be a JSON reply; `None`
+/// at its end.
+#[cfg(target_os = "linux")]
+fn next_reply(stdout: &mut impl std::io::BufRead) -> Option<Value> {
+    let mut line = String::new();
+    if stdout.read_line(&mut line).unwrap() == 0 {
+        return None;
+    }
+    Some(
+        serde_json::from_str(line.trim_end())
+            .unwrap_or_else(|_| panic!("{line:?} on the protocol is not a JSON reply")),
+    )
+}
+
+/// What fd `fd` of process `pid` is (`pipe:[…]`, a path…).
+#[cfg(target_os = "linux")]
+fn fd_link(pid: impl std::fmt::Display, fd: impl std::fmt::Display) -> PathBuf {
+    std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).unwrap()
+}
+
+/// Native code's stdout is the worker's stderr: its fd 1 is what fd 2 is,
+/// the protocol goes out on a copy of the pipe the server reads (fd 3 or
+/// above), and something written to its fd 1 never reaches the protocol.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs GSS_TRANSCRIBE_NATIVE and GSS_TRANSCRIBE_MODEL"]
+fn native_stdout_goes_to_stderr_not_the_protocol() {
+    use std::io::Write as _;
+    use std::os::fd::AsRawFd as _;
+    let Some(mut worker) = RealWorker::start() else {
+        return;
+    };
+    let pid = worker.child.id();
+    let ours = fd_link("self", worker.stdout.get_ref().as_raw_fd());
+    assert!(ours.to_string_lossy().starts_with("pipe:"), "{ours:?}");
+    assert_eq!(fd_link(pid, 1), fd_link(pid, 2));
+    assert_ne!(fd_link(pid, 1), ours);
+    let protocol: Vec<u32> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .filter(|fd| fd_link(pid, fd) == ours)
+        .collect();
+    assert_eq!(protocol.len(), 1, "{protocol:?}");
+    assert!(protocol[0] >= 3, "{protocol:?}");
+
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(format!("/proc/{pid}/fd/1"))
+        .unwrap()
+        .write_all(b"MARKER: native code talking\n")
+        .unwrap();
+    let mut run = b"{\"type\":\"run\",\"id\":1,\"samples\":16000,\"language\":null}\n".to_vec();
+    run.extend_from_slice(&[0; 16_000 * 4]);
+    run.extend_from_slice(b"{\"type\":\"devices\"}\n");
+    worker.send(&run);
+    drop(worker.stdin);
+    // Every line on the protocol, to its end, is a reply.
+    let mut replies = std::mem::take(&mut worker.replies);
+    while let Some(reply) = next_reply(&mut worker.stdout) {
+        replies.push(reply);
+    }
+    let kinds: Vec<&str> = replies
+        .iter()
+        .map(|reply| reply["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["devices", "loaded", "text", "devices"]);
+    assert_eq!(worker.child.wait().unwrap().code(), Some(0));
+    let stderr: String = worker.stderr.try_iter().collect();
+    assert!(stderr.contains("MARKER: native code talking"), "{stderr}");
+}
+
+/// A line the worker can't act on is rejected and it reads on; a run
+/// header whose sample count can't be read leaves the stream out of step:
+/// one fatal error with a null id, and exit 1.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs GSS_TRANSCRIBE_NATIVE and GSS_TRANSCRIBE_MODEL"]
+fn a_rejected_line_is_survived_and_an_unreadable_run_header_is_fatal() {
+    let Some(mut worker) = RealWorker::start() else {
+        return;
+    };
+    worker.send(b"nonsense\n");
+    assert_eq!(
+        worker.next(),
+        Some(json!({"type": "rejected", "id": null, "message": "a request must be a JSON object"}))
+    );
+    worker.send(b"{\"type\":\"devices\"}\n");
+    assert_eq!(worker.next().unwrap()["type"], "devices");
+    worker.send(b"{\"type\":\"run\",\"id\":1,\"samples\":1.5}\n");
+    assert_eq!(
+        worker.next(),
+        Some(json!({"type": "error", "id": null, "message": "a run needs its number of samples"}))
+    );
+    assert_eq!(worker.next(), None);
+    assert_eq!(worker.child.wait().unwrap().code(), Some(1));
+}

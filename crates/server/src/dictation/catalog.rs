@@ -11,9 +11,6 @@
 //! file, and their languages, license and word error rate come from each
 //! model card.
 
-// The supervisor that downloads and loads these isn't wired in yet.
-#![allow(dead_code)]
-
 /// The transcribe.cpp release the worker is built against (`ffi.rs` checks
 /// `transcribe_version()` says the same).
 pub const NATIVE_VERSION: &str = "0.6.0";

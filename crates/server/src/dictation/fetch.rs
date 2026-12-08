@@ -3,25 +3,25 @@
 //!
 //! Every download is checked against its pin in `catalog` (size and
 //! SHA-256) before anything is kept, and lands under a temporary name of
-//! its own first (`<name>.<pid>-<n>.partial`): only a verified, complete
-//! download is renamed into place, so a digest mismatch, a dropped
-//! connection or a cancel leaves nothing behind, and two downloads of the
-//! same thing at once never write into each other's files. A bundle is
-//! unpacked only after it is verified, and even then no entry may land
-//! outside its folder.
+//! its own first (`<name>.<run>-<n>.partial`, `<run>` this run of the
+//! server's tag): only a verified, complete download is renamed into
+//! place, so a digest mismatch, a dropped connection or a cancel leaves
+//! nothing behind, and two downloads of the same thing at once never write
+//! into each other's files. A bundle is unpacked only after it is
+//! verified, into an empty folder, and even then no entry may land outside
+//! its folder. A bundle folder found without its `contract.json` is moved
+//! aside and replaced.
 //!
-//! One server owns a state folder, so a temporary file there named for
-//! another process was left by one that ended mid-download; it is cleared
-//! the next time the same thing is fetched.
-
-// The supervisor that calls these isn't wired in yet.
-#![allow(dead_code)]
+//! One server owns a state folder, so a temporary file there without this
+//! run's tag was left by a run that ended mid-download (even one that had
+//! the same pid); it is cleared the next time the same thing is fetched.
 
 use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::catalog::{self, MODELS, Model, NATIVE_VERSION, NativeBundle, Pin};
 
@@ -101,6 +101,15 @@ pub fn ensure_native(
     if cancel.load(Ordering::Relaxed) {
         return Err(FetchError::Cancelled);
     }
+    // A folder there without its contract is no bundle (a copy cut short):
+    // moved aside, and removed with it, so it can't block this one.
+    let _aside = (target.exists() && !is_unpacked(&target)).then(|| {
+        let aside = Leftover(dir.join(temp_name(&name)));
+        if fs::rename(&target, &aside.0).is_err() {
+            Leftover(target.clone()).remove();
+        }
+        aside
+    });
     if let Err(error) = fs::rename(&root, &target) {
         // A folder can't be renamed over another: when a download running
         // at the same time moved its own in first, that one is used (it was
@@ -172,8 +181,18 @@ pub fn delete_model(state: &Path, id: &str) -> Result<bool, String> {
 pub fn installed_models(state: &Path) -> Vec<&'static Model> {
     MODELS
         .iter()
-        .filter(|model| is_complete(&model_path(state, model), model))
+        .filter(|model| is_installed(state, model))
         .collect()
+}
+
+/// Whether `model` is kept here, complete.
+pub fn is_installed(state: &Path, model: &Model) -> bool {
+    is_complete(&model_path(state, model), model)
+}
+
+/// Whether `bundle` is unpacked here.
+pub fn native_ready(state: &Path, bundle: &NativeBundle) -> bool {
+    is_unpacked(&native_dir(state, bundle))
 }
 
 /// Whether `path` holds `model` whole. Only a verified download is ever
@@ -205,22 +224,37 @@ fn file_name(path: &Path) -> String {
 /// Told apart the temporary names this process gives out.
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
 
+/// This run of the server, as its temporary names carry it: its pid and
+/// when it first gave one out, so a later run that gets the same pid tells
+/// its own from what an earlier one left.
+fn run_tag() -> &'static str {
+    static TAG: OnceLock<String> = OnceLock::new();
+    TAG.get_or_init(|| {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        format!("{}t{nanos:x}", std::process::id())
+    })
+}
+
 /// A temporary name for `name` no other download uses:
-/// `<name>.<pid>-<n>.partial`.
+/// `<name>.<run>-<n>.partial`.
 fn temp_name(name: &str) -> String {
     let n = TEMPORARY.fetch_add(1, Ordering::Relaxed);
-    format!("{name}.{}-{n}.partial", std::process::id())
+    format!("{name}.{}-{n}.partial", run_tag())
 }
 
 /// Remove what an interrupted download of `name` left in `dir`: its
-/// temporary files from other processes (one that ended mid-download; a
-/// state folder has one server), and the `<name>.partial` older builds
-/// used. Those of this process belong to downloads still running.
+/// temporary files without this run's tag (left by a run that ended
+/// mid-download; a state folder has one server), and the `<name>.partial`
+/// older builds used. Those with this run's tag belong to downloads still
+/// running. A name with a dot after `<name>.` belongs to another name
+/// (the bundle's archive, `<name>.tar.gz.…`).
 fn clear_stale(dir: &Path, name: &str) {
     let Ok(read) = fs::read_dir(dir) else {
         return;
     };
-    let ours = std::process::id();
+    let live = format!("{}-", run_tag());
     for entry in read.flatten() {
         let file = entry.file_name();
         let Some(rest) = file
@@ -230,12 +264,13 @@ fn clear_stale(dir: &Path, name: &str) {
         else {
             continue;
         };
-        let stale = rest.is_empty()
-            || rest
-                .strip_prefix('.')
-                .and_then(|tag| tag.split_once('-'))
-                .and_then(|(pid, n)| Some((pid.parse::<u32>().ok()?, n.parse::<u64>().ok()?)))
-                .is_some_and(|(pid, _)| pid != ours);
+        let stale = match rest.strip_prefix('.') {
+            None => rest.is_empty(),
+            Some(tag) if tag.contains('.') => false,
+            Some(tag) => !tag
+                .strip_prefix(&live)
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())),
+        };
         if stale {
             Leftover(entry.path()).remove();
         }
@@ -401,6 +436,8 @@ fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<(), String> {
     use tar::EntryType;
     let file = fs::File::open(archive)
         .map_err(|error| format!("could not open {}: {error}", archive.display()))?;
+    // Only what the archive holds ends up there.
+    Leftover(dest.to_path_buf()).remove();
     fs::create_dir_all(dest)
         .map_err(|error| format!("could not create {}: {error}", dest.display()))?;
     let unreadable = |error: io::Error| format!("the bundle is unreadable: {error}");
@@ -954,6 +991,80 @@ mod tests {
             entries(&scratch.0.join("dictation/models")),
             vec![format!("{}.gguf", model.id)]
         );
+    }
+
+    /// Only temporary names carrying this run's tag are live: one with
+    /// this process's pid but another run's tag (a restarted server that
+    /// got the same pid), or the old pid-only form, is stale.
+    #[test]
+    fn temporaries_without_this_runs_tag_are_stale() {
+        let scratch = Scratch::new("nonce");
+        let dir = scratch.0.join("models");
+        fs::create_dir_all(&dir).unwrap();
+        let name = "m.gguf";
+        let pid = std::process::id();
+        let live = temp_name(name);
+        assert!(
+            !live.ends_with(&format!(".{}-0.partial", std::process::id())),
+            "{live}"
+        );
+        for stale in [
+            format!("{name}.{pid}-0.partial"),
+            format!("{name}.{pid}x1-0.partial"),
+            format!("{name}.partial"),
+            format!("{name}.junk.partial"),
+        ] {
+            fs::write(dir.join(&stale), b"old").unwrap();
+        }
+        fs::create_dir_all(dir.join(format!("{name}.{pid}-7.partial/x"))).unwrap();
+        fs::write(dir.join(&live), b"downloading").unwrap();
+        fs::write(dir.join("other.gguf.1-1.partial"), b"not ours to judge").unwrap();
+        clear_stale(&dir, name);
+        assert_eq!(
+            entries(&dir),
+            vec![live, "other.gguf.1-1.partial".to_string()]
+        );
+    }
+
+    /// What a folder held before is gone once a bundle is unpacked in it.
+    #[test]
+    fn an_unpack_folder_starts_empty() {
+        let scratch = Scratch::new("fresh");
+        let archive = scratch.0.join("a.tar.gz");
+        fs::write(&archive, good_bundle()).unwrap();
+        let out = scratch.0.join("out");
+        fs::create_dir_all(out.join("transcribe-native-test-lane")).unwrap();
+        fs::write(out.join("transcribe-native-test-lane/stale.so"), b"x").unwrap();
+        fs::write(out.join("junk"), b"x").unwrap();
+        extract_tar_gz(&archive, &out).unwrap();
+        assert_eq!(entries(&out), vec!["transcribe-native-test-lane"]);
+        assert_eq!(
+            entries(&out.join("transcribe-native-test-lane")),
+            vec!["contract.json", "libtranscribe.so", "licenses"]
+        );
+    }
+
+    /// A bundle folder left without its `contract.json` (an unpack cut
+    /// short by hand, a damaged disk) is replaced, not a failure for ever.
+    #[test]
+    fn a_bundle_folder_without_its_contract_is_replaced() {
+        let scratch = Scratch::new("repair");
+        let archive = good_bundle();
+        let (url, server) = serve(archive.clone(), 1);
+        let bundle = bundle(url, &archive);
+        let target = native_dir(&scratch.0, &bundle);
+        fs::create_dir_all(target.join("licenses")).unwrap();
+        fs::write(target.join("libtranscribe.so"), b"half").unwrap();
+        let dir =
+            ensure_native(&scratch.0, &bundle, &mut |_, _| {}, &AtomicBool::new(false)).unwrap();
+        assert_eq!(dir, target);
+        assert_eq!(fs::read(dir.join("libtranscribe.so")).unwrap(), b"elf");
+        assert!(is_unpacked(&dir));
+        assert_eq!(
+            entries(&scratch.0.join("dictation")),
+            vec!["native-0.6.0-test-lane"]
+        );
+        assert_eq!(server.join().unwrap(), 1);
     }
 
     #[test]

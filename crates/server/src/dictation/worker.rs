@@ -8,7 +8,8 @@
 //! JSON object per line:
 //!
 //! ```text
-//! server → worker  {"type":"run","id":1,"samples":N,"language":"es"|null}
+//! server → worker  {"type":"run","id":1,"samples":N,"language":"es"|null,
+//!                    "style":"clean"}                   (style absent: verbatim)
 //!                  then N little-endian f32 (16 kHz mono, -1.0 to 1.0)
 //!                  {"type":"devices"}
 //! worker → server  {"type":"devices","devices":[{"id","name","description",
@@ -34,13 +35,18 @@
 //! follows it is unknown and the stream is out of step. Arguments it can't
 //! read are told the same way. End of input stops the worker.
 //!
+//! The style is applied where the model supports it (transcribe.cpp's
+//! `TRANSCRIBE_FEATURE_TRANSCRIPT_STYLE`); elsewhere the model's own is
+//! kept.
+//!
+//! `dictation-worker --list-devices --native <dir>` loads no model: it
+//! tells the devices and ends.
+//!
 //! Native code (the engine, a GPU driver) may print to stdout. On Unix the
 //! worker keeps stdout to itself: before loading the engine it takes a
 //! copy for the protocol and points fd 1 at stderr. The client skips any
-//! line that isn't a reply either way.
-
-// The supervisor that starts the worker (`WorkerProcess`) isn't wired in yet.
-#![allow(dead_code)]
+//! line that isn't a reply either way, and on Windows also finds a reply
+//! printed right after a partial line.
 
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -50,7 +56,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use pi_rpc::remote::dictation::{Device, DictationSettings};
+use pi_rpc::remote::dictation::{Device, DictationSettings, Style};
 use serde_json::{Value, json};
 
 use super::ffi;
@@ -69,6 +75,9 @@ const REAP_WAIT: Duration = Duration::from_secs(2);
 
 const USAGE: &str = "usage: gentle-shell-server dictation-worker --native <dir> --model <file> \
                      [--device <json>] [--threads <n>]";
+
+const LIST_USAGE: &str =
+    "usage: gentle-shell-server dictation-worker --list-devices --native <dir>";
 
 /// How the engine classifies a device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +158,7 @@ pub enum Request {
         id: u64,
         samples: usize,
         language: Option<String>,
+        style: Style,
     },
     Devices,
 }
@@ -160,6 +170,7 @@ pub enum Next {
     Run {
         id: u64,
         language: Option<String>,
+        style: Style,
         pcm: Vec<f32>,
     },
     Devices,
@@ -216,18 +227,27 @@ pub fn encode_request(request: &Request) -> String {
             id,
             samples,
             language,
-        } => json!({"type": "run", "id": id, "samples": samples, "language": language}),
+            style,
+        } => {
+            let mut run =
+                json!({"type": "run", "id": id, "samples": samples, "language": language});
+            if *style != Style::Verbatim {
+                run["style"] = json!(style.as_str());
+            }
+            run
+        }
         Request::Devices => json!({"type": "devices"}),
     };
     format!("{value}\n")
 }
 
 /// A run: its header line, then `pcm` as little-endian f32.
-pub fn encode_run(id: u64, language: Option<&str>, pcm: &[f32]) -> Vec<u8> {
+pub fn encode_run(id: u64, language: Option<&str>, style: Style, pcm: &[f32]) -> Vec<u8> {
     let header = encode_request(&Request::Run {
         id,
         samples: pcm.len(),
         language: language.map(String::from),
+        style,
     });
     let mut bytes = Vec::with_capacity(header.len() + pcm.len() * 4);
     bytes.extend_from_slice(header.as_bytes());
@@ -260,10 +280,17 @@ pub fn decode_request(line: &str) -> Result<Request, String> {
                 }
                 Some(_) => return Err("language must be a string or null".into()),
             };
+            let style = match value.get("style").and_then(Value::as_str) {
+                None if value.get("style").is_none_or(Value::is_null) => Style::Verbatim,
+                Some("verbatim") => Style::Verbatim,
+                Some("clean") => Style::Clean,
+                _ => return Err("style must be verbatim or clean".into()),
+            };
             Ok(Request::Run {
                 id,
                 samples,
                 language: language.map(String::from),
+                style,
             })
         }
         Some(other) => Err(format!("unknown request type {other:?}")),
@@ -317,6 +344,7 @@ pub fn read_request(input: &mut impl BufRead) -> io::Result<Next> {
             id,
             samples,
             language,
+            style,
         }) => {
             // Grown as it arrives: a header alone doesn't get the most
             // audio a run may carry set aside.
@@ -335,7 +363,12 @@ pub fn read_request(input: &mut impl BufRead) -> io::Result<Next> {
                 .iter()
                 .map(|&sample| f32::from_le_bytes(sample))
                 .collect();
-            Ok(Next::Run { id, language, pcm })
+            Ok(Next::Run {
+                id,
+                language,
+                style,
+                pcm,
+            })
         }
     }
 }
@@ -548,15 +581,43 @@ fn parse_device(text: &str) -> Result<Device, String> {
         .map(|settings| settings.device)
 }
 
+/// The engine folder `--list-devices` is given (the arguments after it).
+fn list_args(args: &[String]) -> Result<PathBuf, String> {
+    match args {
+        [flag, native] if flag == "--native" => Ok(PathBuf::from(native)),
+        _ => Err(LIST_USAGE.into()),
+    }
+}
+
+/// The command line that lists the devices of the engine in `native`,
+/// after the program.
+fn list_devices_args(native: &Path) -> Vec<OsString> {
+    vec![
+        "dictation-worker".into(),
+        "--list-devices".into(),
+        "--native".into(),
+        native.into(),
+    ]
+}
+
 /// `gentle-shell-server dictation-worker`: load the model and answer runs
-/// on stdin and stdout until stdin ends. A failure, bad arguments
-/// included, is also told on stdout as the worker's own error, so the
-/// server can show why.
+/// on stdin and stdout until stdin ends; with `--list-devices`, tell the
+/// devices and end. A failure, bad arguments included, is also told on
+/// stdout as the worker's own error, so the server can show why.
 pub fn run_worker(args: &[String]) -> Result<()> {
     let mut output = protocol_output();
-    let result = WorkerArgs::parse(args)
-        .map_err(|message| anyhow!(message))
-        .and_then(|args| serve(&args, &mut io::stdin().lock(), &mut output));
+    let result = match args.split_first() {
+        Some((flag, rest)) if flag == "--list-devices" => list_args(rest)
+            .map_err(|message| anyhow!(message))
+            .and_then(|native| {
+                let engine = ffi::Engine::open(&native)?;
+                send(&mut output, &Reply::Devices(engine.devices()))?;
+                Ok(())
+            }),
+        _ => WorkerArgs::parse(args)
+            .map_err(|message| anyhow!(message))
+            .and_then(|args| serve(&args, &mut io::stdin().lock(), &mut output)),
+    };
     if let Err(error) = &result {
         let _ = send(
             &mut output,
@@ -624,7 +685,7 @@ fn serve(args: &WorkerArgs, input: &mut impl BufRead, output: &mut impl Write) -
     let (mut session, ready) = get_ready(
         gpu,
         |gpu| engine.load(&args.model, gpu, args.threads),
-        |session| session.run(&silence, None).map(drop),
+        |session| session.run(&silence, None, Style::Verbatim).map(drop),
     )?;
     send(
         output,
@@ -636,8 +697,10 @@ fn serve(args: &WorkerArgs, input: &mut impl BufRead, output: &mut impl Write) -
             fallback: ready.fallback,
         },
     )?;
-    answer(input, output, &devices, |pcm, language| {
-        session.run(pcm, language)
+    answer(input, output, &devices, |pcm, language, style| {
+        session
+            .run(pcm, language, style)
+            .map_err(|failed| failed.error)
     })?;
     Ok(())
 }
@@ -653,17 +716,17 @@ struct Ready {
 }
 
 /// Load a model with `load` on the GPU at `gpu` (or the CPU), then run
-/// `warm_up` on it once. A GPU whose backend fails to load it gets one
-/// retry on the CPU; any other failure is the answer. A warm-up that fails
-/// is only logged: a model may refuse pure silence, and a real fault shows
-/// on the first run anyway.
+/// `warm_up` on it once. A GPU whose backend fails to load it, or to run
+/// the warm-up, gets one retry on the CPU; any other load failure is the
+/// answer. Any other warm-up failure is only logged: a model may refuse
+/// pure silence, and a real fault shows on the first run anyway.
 fn get_ready<S>(
     gpu: Option<i32>,
-    mut load: impl FnMut(Option<i32>) -> Result<S, ffi::LoadError>,
-    warm_up: impl FnOnce(&mut S) -> Result<()>,
+    mut load: impl FnMut(Option<i32>) -> Result<S, ffi::Failure>,
+    mut warm_up: impl FnMut(&mut S) -> Result<(), ffi::Failure>,
 ) -> Result<(S, Ready)> {
     let started = Instant::now();
-    let (mut session, fallback) = match load(gpu) {
+    let (mut session, mut fallback) = match load(gpu) {
         Ok(session) => (session, None),
         Err(failed) if gpu.is_some() && failed.backend => {
             let reason = format!("{:#}", failed.error);
@@ -674,9 +737,30 @@ fn get_ready<S>(
         }
         Err(failed) => return Err(failed.error),
     };
-    let warming = Instant::now();
-    if let Err(error) = warm_up(&mut session) {
-        eprintln!("dictation worker: the warm-up run failed: {error:#}");
+    let mut warming = Instant::now();
+    match warm_up(&mut session) {
+        Ok(()) => {}
+        Err(failed) if gpu.is_some() && fallback.is_none() && failed.backend => {
+            let reason = format!("the warm-up run failed: {:#}", failed.error);
+            eprintln!("dictation worker: {reason}; loading the model on the CPU instead");
+            // The GPU's copy goes first: both may not fit.
+            drop(session);
+            session = load(None).map_err(|cpu| anyhow!("{reason}; on the CPU: {:#}", cpu.error))?;
+            fallback = Some(reason);
+            warming = Instant::now();
+            if let Err(failed) = warm_up(&mut session) {
+                eprintln!(
+                    "dictation worker: the warm-up run failed: {:#}",
+                    failed.error
+                );
+            }
+        }
+        Err(failed) => {
+            eprintln!(
+                "dictation worker: the warm-up run failed: {:#}",
+                failed.error
+            );
+        }
     }
     let ready = Ready {
         warmup_ms: millis(warming),
@@ -692,16 +776,21 @@ fn answer(
     input: &mut impl BufRead,
     output: &mut impl Write,
     devices: &[EngineDevice],
-    mut transcribe: impl FnMut(&[f32], Option<&str>) -> Result<String>,
+    mut transcribe: impl FnMut(&[f32], Option<&str>, Style) -> Result<String>,
 ) -> io::Result<()> {
     loop {
         let reply = match read_request(input)? {
             Next::End => return Ok(()),
             Next::Devices => Reply::Devices(devices.to_vec()),
             Next::Rejected { id, message } => Reply::Rejected { id, message },
-            Next::Run { id, language, pcm } => {
+            Next::Run {
+                id,
+                language,
+                style,
+                pcm,
+            } => {
                 let started = Instant::now();
-                match transcribe(&pcm, language.as_deref()) {
+                match transcribe(&pcm, language.as_deref(), style) {
                     Ok(text) => Reply::Text {
                         id,
                         text,
@@ -749,6 +838,32 @@ pub struct Transcript {
     pub ms: u64,
 }
 
+/// This program, to start a worker as: the server re-executed.
+pub fn this_program() -> Result<Command> {
+    let program = std::env::current_exe()
+        .context("could not find this program to start the dictation worker")?;
+    Ok(pi_rpc::command(program))
+}
+
+/// The devices of the engine in `native`, from a worker started with
+/// `program` (no model loaded), waiting at most `timeout`.
+pub fn list_devices(
+    mut program: Command,
+    native: &Path,
+    timeout: Duration,
+) -> Result<Vec<EngineDevice>> {
+    program.args(list_devices_args(native));
+    let mut worker = WorkerProcess::launch(program)?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match worker.next_reply(deadline, "list the devices")? {
+            Reply::Devices(devices) => return Ok(devices),
+            Reply::Error { message, .. } => bail!(message),
+            _ => {}
+        }
+    }
+}
+
 /// A running worker with its model loaded, for the server. Dropping it
 /// kills the worker, which frees the model. Once stopped (killed at a
 /// deadline, or ended), it can't be used again.
@@ -764,11 +879,16 @@ pub struct WorkerProcess {
 }
 
 impl WorkerProcess {
-    /// Start a worker for the bundle in `native` and the model at `model`
-    /// on `device`, and wait up to `timeout` for the model to load.
-    pub fn spawn(native: &Path, model: &Path, device: &Device, timeout: Duration) -> Result<Self> {
-        let program = std::env::current_exe()
-            .context("could not find this program to start the dictation worker")?;
+    /// Start a worker as `program` (see [`this_program`]) for the bundle in
+    /// `native` and the model at `model` on `device`, and wait up to
+    /// `timeout` for the model to load.
+    pub fn spawn(
+        mut program: Command,
+        native: &Path,
+        model: &Path,
+        device: &Device,
+        timeout: Duration,
+    ) -> Result<Self> {
         let args = WorkerArgs {
             native: native.to_path_buf(),
             model: model.to_path_buf(),
@@ -778,38 +898,12 @@ impl WorkerProcess {
                 _ => 0,
             },
         };
-        let mut command = pi_rpc::command(program);
-        command.args(args.to_args());
-        Self::start(command, timeout)
+        program.args(args.to_args());
+        Self::start(program, timeout)
     }
 
-    fn start(mut command: Command, timeout: Duration) -> Result<Self> {
-        // Its complaints, and the engine's warnings, go to the server's log.
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
-        let mut child = command
-            .spawn()
-            .context("could not start the dictation worker")?;
-        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("the dictation worker has no pipes");
-        };
-        let (sender, replies) = mpsc::channel();
-        let mut worker = Self {
-            child: Some(child),
-            stdin: Some(stdin),
-            replies,
-            next_id: 0,
-            devices: Vec::new(),
-            loaded: Loaded::default(),
-        };
-        std::thread::Builder::new()
-            .name("dictation-worker".into())
-            .spawn(move || read_replies(BufReader::new(stdout), MAX_REPLY_LINE, &sender))
-            .context("could not read the dictation worker")?;
+    fn start(command: Command, timeout: Duration) -> Result<Self> {
+        let mut worker = Self::launch(command)?;
         let deadline = Instant::now() + timeout;
         loop {
             match worker.next_reply(deadline, "load the model")? {
@@ -839,6 +933,51 @@ impl WorkerProcess {
         }
     }
 
+    /// Start `command` as a worker, its replies read on a thread of their
+    /// own.
+    fn launch(mut command: Command) -> Result<Self> {
+        // Its complaints, and the engine's warnings, go to the server's log.
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        let mut child = command
+            .spawn()
+            .context("could not start the dictation worker")?;
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("the dictation worker has no pipes");
+        };
+        let (sender, replies) = mpsc::channel();
+        let worker = Self {
+            child: Some(child),
+            stdin: Some(stdin),
+            replies,
+            next_id: 0,
+            devices: Vec::new(),
+            loaded: Loaded::default(),
+        };
+        std::thread::Builder::new()
+            .name("dictation-worker".into())
+            .spawn(move || {
+                read_replies(
+                    BufReader::new(stdout),
+                    MAX_REPLY_LINE,
+                    &sender,
+                    cfg!(windows),
+                )
+            })
+            .context("could not read the dictation worker")?;
+        Ok(worker)
+    }
+
+    /// Whether it stopped (it ended, or was killed at a deadline): it
+    /// can't be used again.
+    pub fn stopped(&self) -> bool {
+        self.child.is_none()
+    }
+
     /// The devices the engine found.
     pub fn devices(&self) -> &[EngineDevice] {
         &self.devices
@@ -850,13 +989,14 @@ impl WorkerProcess {
     }
 
     /// The text spoken in `pcm` (16 kHz mono), in `language` or the one the
-    /// model detects, waiting at most `timeout` for the audio to be taken
-    /// and answered. A worker that doesn't make it in time is killed; it
-    /// can't be used again.
+    /// model detects, in `style` where the model supports it, waiting at
+    /// most `timeout` for the audio to be taken and answered. A worker that
+    /// doesn't make it in time is killed; it can't be used again.
     pub fn transcribe(
         &mut self,
         pcm: &[f32],
         language: Option<&str>,
+        style: Style,
         timeout: Duration,
     ) -> Result<Transcript> {
         if pcm.is_empty() {
@@ -873,7 +1013,7 @@ impl WorkerProcess {
         let deadline = Instant::now() + timeout;
         // Written from its own thread, so a worker that stops reading can't
         // hold this past the deadline; killing it ends the write.
-        let run = encode_run(id, language, pcm);
+        let run = encode_run(id, language, style, pcm);
         let (wrote, written) = mpsc::channel();
         let writer = std::thread::Builder::new()
             .name("dictation-audio".into())
@@ -981,8 +1121,10 @@ impl WorkerProcess {
 
 /// Read the worker's replies from `stdout` into `sender` until it ends or
 /// nobody listens. A line that isn't a reply (not UTF-8, cut short, a
-/// driver talking, longer than `limit`) is logged and skipped.
-fn read_replies(mut stdout: impl BufRead, limit: u64, sender: &mpsc::Sender<Reply>) {
+/// driver talking, longer than `limit`) is logged and skipped; with
+/// `recover` (where native code shares the stream) a reply that starts
+/// after other text on its line is still taken.
+fn read_replies(mut stdout: impl BufRead, limit: u64, sender: &mpsc::Sender<Reply>, recover: bool) {
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -1003,7 +1145,16 @@ fn read_replies(mut stdout: impl BufRead, limit: u64, sender: &mpsc::Sender<Repl
             continue;
         }
         let text = String::from_utf8_lossy(&line);
-        match decode_reply(&text) {
+        let decoded = decode_reply(&text).or_else(|error| {
+            if !recover {
+                return Err(error);
+            }
+            // The reply runs to the end of the line: tried from each `{`.
+            text.match_indices('{')
+                .find_map(|(at, _)| decode_reply(&text[at..]).ok())
+                .ok_or(error)
+        });
+        match decoded {
             Ok(reply) => {
                 if sender.send(reply).is_err() {
                     return;
@@ -1053,7 +1204,7 @@ mod tests {
 
     #[test]
     fn a_run_is_a_header_line_followed_by_little_endian_f32() {
-        let bytes = encode_run(7, Some("es"), &[0.5, -1.0]);
+        let bytes = encode_run(7, Some("es"), Style::Verbatim, &[0.5, -1.0]);
         let newline = bytes.iter().position(|&b| b == b'\n').unwrap();
         let header = std::str::from_utf8(&bytes[..=newline]).unwrap();
         assert_eq!(
@@ -1071,23 +1222,62 @@ mod tests {
             Next::Run {
                 id: 7,
                 language: Some("es".into()),
+                style: Style::Verbatim,
                 pcm: vec![0.5, -1.0],
             }
         );
         assert_eq!(read_request(&mut input).unwrap(), Next::End);
     }
 
+    /// A run says the style; verbatim, the default, is left out of the
+    /// header, and a header without one reads as verbatim.
+    #[test]
+    fn a_run_carries_its_style() {
+        let bytes = encode_run(2, None, Style::Clean, &[0.25]);
+        let newline = bytes.iter().position(|&b| b == b'\n').unwrap();
+        let header = std::str::from_utf8(&bytes[..=newline]).unwrap();
+        assert_eq!(
+            json_line(header),
+            json!({"type": "run", "id": 2, "samples": 1, "language": null, "style": "clean"})
+        );
+        assert_eq!(
+            read_request(&mut io::Cursor::new(bytes)).unwrap(),
+            Next::Run {
+                id: 2,
+                language: None,
+                style: Style::Clean,
+                pcm: vec![0.25],
+            }
+        );
+        let verbatim = encode_run(3, None, Style::Verbatim, &[0.5]);
+        assert!(!String::from_utf8_lossy(&verbatim).contains("style"));
+        assert_eq!(
+            decode_request(r#"{"type":"run","id":1,"samples":5,"style":"verbatim"}"#),
+            Ok(Request::Run {
+                id: 1,
+                samples: 5,
+                language: None,
+                style: Style::Verbatim,
+            })
+        );
+        assert_eq!(
+            decode_request(r#"{"type":"run","id":1,"samples":5,"style":"loud"}"#),
+            Err("style must be verbatim or clean".to_string())
+        );
+    }
+
     #[test]
     fn runs_and_device_requests_follow_each_other_on_one_stream() {
-        let mut stream = encode_run(1, None, &[0.25]);
+        let mut stream = encode_run(1, None, Style::Verbatim, &[0.25]);
         stream.extend_from_slice(encode_request(&Request::Devices).as_bytes());
-        stream.extend_from_slice(&encode_run(2, None, &[0.0, 0.0, 1.0]));
+        stream.extend_from_slice(&encode_run(2, None, Style::Verbatim, &[0.0, 0.0, 1.0]));
         let mut input = io::Cursor::new(stream);
         assert_eq!(
             read_request(&mut input).unwrap(),
             Next::Run {
                 id: 1,
                 language: None,
+                style: Style::Verbatim,
                 pcm: vec![0.25],
             }
         );
@@ -1097,6 +1287,7 @@ mod tests {
             Next::Run {
                 id: 2,
                 language: None,
+                style: Style::Verbatim,
                 pcm: vec![0.0, 0.0, 1.0],
             }
         );
@@ -1109,6 +1300,7 @@ mod tests {
             id: 3,
             samples: 16_000,
             language: None,
+            style: Style::Verbatim,
         };
         let line = encode_request(&run);
         assert_eq!(
@@ -1131,6 +1323,7 @@ mod tests {
                 id: 1,
                 samples: 5,
                 language: None,
+                style: Style::Verbatim,
             })
         );
     }
@@ -1194,7 +1387,7 @@ mod tests {
 
     #[test]
     fn audio_cut_short_or_too_long_ends_the_stream() {
-        let mut short = encode_run(1, None, &[0.1, 0.2]);
+        let mut short = encode_run(1, None, Style::Verbatim, &[0.1, 0.2]);
         short.truncate(short.len() - 3);
         let error = read_request(&mut io::Cursor::new(short)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
@@ -1474,17 +1667,17 @@ mod tests {
     #[test]
     fn the_worker_answers_each_request_in_turn() {
         let devices = vec![device("cpu", 0, DeviceType::Cpu, 1 << 30)];
-        let mut stream = encode_run(1, Some("es"), &[0.5, 0.5]);
+        let mut stream = encode_run(1, Some("es"), Style::Verbatim, &[0.5, 0.5]);
         stream.extend_from_slice(b"nonsense\n");
         stream.extend_from_slice(encode_request(&Request::Devices).as_bytes());
-        stream.extend_from_slice(&encode_run(2, None, &[0.0]));
+        stream.extend_from_slice(&encode_run(2, None, Style::Verbatim, &[0.0]));
         let mut output = Vec::new();
         let mut heard = Vec::new();
         answer(
             &mut io::Cursor::new(stream),
             &mut output,
             &devices,
-            |pcm, language| {
+            |pcm, language, _style| {
                 heard.push((pcm.to_vec(), language.map(String::from)));
                 match language {
                     Some(language) => Ok(format!("{} samples in {language}", pcm.len())),
@@ -1525,13 +1718,13 @@ mod tests {
 
     #[test]
     fn a_broken_stream_stops_the_worker() {
-        let mut stream = encode_run(1, None, &[0.5, 0.5]);
+        let mut stream = encode_run(1, None, Style::Verbatim, &[0.5, 0.5]);
         stream.truncate(stream.len() - 1);
         let error = answer(
             &mut io::Cursor::new(stream),
             &mut Vec::new(),
             &[],
-            |_, _| Ok(String::new()),
+            |_, _, _| Ok(String::new()),
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
@@ -1572,7 +1765,12 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
         assert_eq!(worker.devices()[0].description, "Test CPU");
         assert_eq!(
             worker
-                .transcribe(&[0.1, 0.2], Some("es"), Duration::from_secs(10))
+                .transcribe(
+                    &[0.1, 0.2],
+                    Some("es"),
+                    Style::Verbatim,
+                    Duration::from_secs(10)
+                )
                 .unwrap(),
             Transcript {
                 text: "hola".into(),
@@ -1581,7 +1779,7 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
         );
         // The script is done: the next run finds it gone.
         let error = worker
-            .transcribe(&[0.1], None, Duration::from_secs(10))
+            .transcribe(&[0.1], None, Style::Verbatim, Duration::from_secs(10))
             .unwrap_err();
         assert!(
             format!("{error:#}").contains("the dictation worker")
@@ -1641,17 +1839,40 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
         stdout.extend_from_slice(encode_reply(&text(3)).as_bytes());
         stdout.extend_from_slice(b"cut at the end");
         let (sender, receiver) = mpsc::channel();
-        read_replies(io::Cursor::new(stdout), 64, &sender);
+        read_replies(io::Cursor::new(stdout), 64, &sender, false);
         drop(sender);
         // The 200 x's are past the limit; `text(2)` shares a line with junk.
         assert_eq!(receiver.iter().collect::<Vec<_>>(), vec![text(1), text(3)]);
     }
 
-    fn load_error(backend: bool, message: &str) -> ffi::LoadError {
-        ffi::LoadError {
+    fn load_error(backend: bool, message: &str) -> ffi::Failure {
+        ffi::Failure {
             backend,
             error: anyhow!(message.to_string()),
         }
+    }
+
+    /// Where native code shares the protocol's stream (Windows), a reply
+    /// printed right after a partial line is still found on it.
+    #[test]
+    fn a_reply_after_junk_on_its_line_is_recovered_where_asked() {
+        let text = |id: u64| Reply::Text {
+            id,
+            text: "hola".into(),
+            ms: 1,
+        };
+        let mut stdout = b"ggml_vulkan: found 1 device".to_vec();
+        stdout.extend_from_slice(encode_reply(&text(1)).as_bytes());
+        stdout.extend_from_slice(b"half {\"type\": nothing\n");
+        stdout.extend_from_slice(encode_reply(&text(2)).as_bytes());
+        let read = |recover: bool| {
+            let (sender, receiver) = mpsc::channel();
+            read_replies(io::Cursor::new(stdout.clone()), 1024, &sender, recover);
+            drop(sender);
+            receiver.iter().collect::<Vec<_>>()
+        };
+        assert_eq!(read(true), vec![text(1), text(2)]);
+        assert_eq!(read(false), vec![text(2)]);
     }
 
     /// A GPU whose backend fails gets one retry on the CPU, said in the
@@ -1709,6 +1930,69 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
         assert_eq!(format!("{error:#}"), "gpu; on the CPU too: cpu");
     }
 
+    /// A warm-up on a GPU that fails in its backend is a GPU that can't run
+    /// the model: it is loaded once more on the CPU, said as a fallback.
+    /// Any other warm-up failure, or one on the CPU, is only logged.
+    #[test]
+    fn a_gpu_warm_up_backend_failure_reloads_on_the_cpu_once() {
+        let mut asked = Vec::new();
+        let mut warmed = Vec::new();
+        let (session, ready) = get_ready(
+            Some(1),
+            |gpu| {
+                asked.push(gpu);
+                Ok(gpu)
+            },
+            |session: &mut Option<i32>| {
+                warmed.push(*session);
+                match session {
+                    Some(_) => Err(load_error(true, "vk::Queue::submit: ErrorDeviceLost")),
+                    None => Ok(()),
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(asked, vec![Some(1), None]);
+        assert_eq!(warmed, vec![Some(1), None]);
+        assert_eq!(session, None);
+        assert_eq!(
+            ready.fallback.as_deref(),
+            Some("the warm-up run failed: vk::Queue::submit: ErrorDeviceLost")
+        );
+
+        for (gpu, backend) in [(Some(1), false), (None, true)] {
+            let mut asked = Vec::new();
+            let (_, ready) = get_ready(
+                gpu,
+                |gpu| {
+                    asked.push(gpu);
+                    Ok(())
+                },
+                |_| Err(load_error(backend, "no speech")),
+            )
+            .unwrap();
+            assert_eq!(asked, vec![gpu], "{gpu:?} {backend}");
+            assert_eq!(ready.fallback, None);
+        }
+
+        // Fallen back already at load: no second reload.
+        let mut asked = Vec::new();
+        let (_, ready) = get_ready(
+            Some(0),
+            |gpu| {
+                asked.push(gpu);
+                match gpu {
+                    Some(_) => Err(load_error(true, "backend failure")),
+                    None => Ok(()),
+                }
+            },
+            |_| Err(load_error(true, "still no")),
+        )
+        .unwrap();
+        assert_eq!(asked, vec![Some(0), None]);
+        assert_eq!(ready.fallback.as_deref(), Some("backend failure"));
+    }
+
     /// The warm-up runs once, after loading, and its time is told apart
     /// and counted in the whole; one that fails doesn't stop the worker.
     #[test]
@@ -1729,8 +2013,12 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
         assert!(ready.ms >= ready.warmup_ms, "{ready:?}");
         assert_eq!(ready.fallback, None);
 
-        let (session, _) =
-            get_ready(None, |_| Ok("loaded"), |_| Err(anyhow!("no speech"))).unwrap();
+        let (session, _) = get_ready(
+            None,
+            |_| Ok("loaded"),
+            |_| Err(load_error(false, "no speech")),
+        )
+        .unwrap();
         assert_eq!(session, "loaded");
     }
 
@@ -1763,7 +2051,7 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
             assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{header}");
             assert_eq!(error.to_string(), message, "{header}");
             let mut output = Vec::new();
-            let error = answer(&mut io::Cursor::new(stream), &mut output, &[], |_, _| {
+            let error = answer(&mut io::Cursor::new(stream), &mut output, &[], |_, _, _| {
                 panic!("nothing to transcribe")
             })
             .unwrap_err();
@@ -1829,7 +2117,7 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
         let started = Instant::now();
         std::thread::spawn(move || {
             let result = worker
-                .transcribe(&pcm, None, timeout)
+                .transcribe(&pcm, None, Style::Verbatim, timeout)
                 .map_err(|error| format!("{error:#}"));
             let _ = sender.send((result, worker));
         });
@@ -1863,7 +2151,7 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
         assert!(!exists(pid), "the worker {pid} is still there");
         let started = Instant::now();
         let error = worker
-            .transcribe(&[0.1], None, Duration::from_secs(10))
+            .transcribe(&[0.1], None, Style::Verbatim, Duration::from_secs(10))
             .unwrap_err();
         assert_eq!(format!("{error:#}"), "the dictation worker has stopped");
         assert!(started.elapsed() < Duration::from_secs(1));
@@ -1888,6 +2176,82 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
         );
         assert!(took < Duration::from_secs(3), "{took:?}");
         assert!(!exists(pid), "the worker {pid} is still there");
+    }
+
+    /// Listing the devices starts a worker with no model that tells them
+    /// and ends; one that fails says why.
+    #[cfg(unix)]
+    #[test]
+    fn the_devices_are_listed_by_a_worker_with_no_model() {
+        let devices = list_devices(
+            script(
+                r#"printf '%s\n' 'Vulkan: one device' '{"type":"devices","devices":[{"id":"8f1c","name":"Vulkan0","description":"RTX","kind":"vulkan","type":"gpu","memoryTotal":8}]}'"#,
+            ),
+            Path::new("/n"),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].id, "8f1c");
+        assert_eq!(devices[0].device_type, DeviceType::Gpu);
+        let error = list_devices(
+            script(r#"printf '%s\n' '{"type":"error","id":null,"message":"no Vulkan"}'; exit 1"#),
+            Path::new("/n"),
+            Duration::from_secs(10),
+        )
+        .unwrap_err();
+        assert_eq!(format!("{error:#}"), "no Vulkan");
+        let error = list_devices(
+            script("exec sleep 30"),
+            Path::new("/n"),
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "the dictation worker did not list the devices in time"
+        );
+    }
+
+    #[test]
+    fn the_list_devices_arguments_need_only_the_engine() {
+        let strings = |args: &[&str]| args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            list_args(&strings(&["--native", "/n"])),
+            Ok(PathBuf::from("/n"))
+        );
+        assert_eq!(
+            list_args(&strings(&[])),
+            Err("usage: gentle-shell-server dictation-worker --list-devices --native <dir>".into())
+        );
+        let line: Vec<String> = list_devices_args(Path::new("/n"))
+            .into_iter()
+            .map(|arg| arg.into_string().unwrap())
+            .collect();
+        assert_eq!(
+            line,
+            ["dictation-worker", "--list-devices", "--native", "/n"]
+        );
+    }
+
+    /// A worker that ended mid-run is stopped, which the supervisor reads
+    /// as a crash.
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_that_ended_is_stopped() {
+        let mut worker = WorkerProcess::start(
+            script(&format!(
+                "printf '%s\\n' '{LOADED}'; IFS= read -r header; exit 3"
+            )),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert!(!worker.stopped());
+        let error = worker
+            .transcribe(&[0.1], None, Style::Verbatim, Duration::from_secs(10))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("ended"), "{error:#}");
+        assert!(worker.stopped());
     }
 
     #[cfg(unix)]
@@ -1926,7 +2290,7 @@ exec cat >/dev/null"#
         assert_eq!(worker.loaded().device, "Test CPU");
         assert_eq!(
             worker
-                .transcribe(&[0.1, 0.2], None, Duration::from_secs(10))
+                .transcribe(&[0.1, 0.2], None, Style::Verbatim, Duration::from_secs(10))
                 .unwrap()
                 .text,
             "hola"
@@ -1951,7 +2315,7 @@ exec cat >/dev/null"#
         .unwrap();
         assert_eq!(
             worker
-                .transcribe(&[0.1, 0.2], None, Duration::from_secs(10))
+                .transcribe(&[0.1, 0.2], None, Style::Verbatim, Duration::from_secs(10))
                 .unwrap()
                 .text,
             "hola"
@@ -2010,7 +2374,7 @@ exec cat >/dev/null"#
             device,
             threads: 0,
         };
-        let mut input = encode_run(1, None, &pcm);
+        let mut input = encode_run(1, None, Style::Verbatim, &pcm);
         input.extend_from_slice(encode_request(&Request::Devices).as_bytes());
         let mut output = Vec::new();
         serve(&args, &mut io::Cursor::new(input), &mut output).unwrap();

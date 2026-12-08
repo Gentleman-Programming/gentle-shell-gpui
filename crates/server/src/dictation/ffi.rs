@@ -19,6 +19,7 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result, anyhow, bail};
 use libloading::Library;
+use pi_rpc::remote::dictation::Style;
 
 use super::catalog::NATIVE_VERSION as VERSION;
 use super::worker::{DeviceType, EngineDevice};
@@ -32,9 +33,17 @@ const LIBRARY: &str = "libtranscribe.dylib";
 const LIBRARY: &str = "libtranscribe.so";
 
 // `transcribe_status`, `transcribe_abi_struct`, `transcribe_log_level`,
-// `transcribe_backend_request` and `transcribe_device_type` values used here.
+// `transcribe_backend_request`, `transcribe_device_type`,
+// `transcribe_transcript_style` and `transcribe_feature` values used here,
+// as include/transcribe.h of v0.6.0 numbers them.
 const OK: c_int = 0;
+/// `TRANSCRIBE_ERR_BACKEND = 8` (include/transcribe.h v0.6.0, line 206):
+/// the backend or its driver failed, so another device may still work.
 const ERR_BACKEND: c_int = 8;
+const STYLE_DEFAULT: c_int = 0;
+const STYLE_VERBATIM: c_int = 1;
+const STYLE_CLEAN: c_int = 2;
+const FEATURE_TRANSCRIPT_STYLE: c_int = 11;
 const ABI_MODEL_LOAD_PARAMS: c_int = 0;
 const ABI_SESSION_PARAMS: c_int = 1;
 const ABI_RUN_PARAMS: c_int = 2;
@@ -127,6 +136,7 @@ struct Api {
         *mut *mut c_void,
     ) -> c_int,
     get_model: unsafe extern "C" fn(*const c_void) -> *const c_void,
+    model_supports: unsafe extern "C" fn(*const c_void, c_int) -> bool,
     model_backend: unsafe extern "C" fn(*const c_void) -> *const c_char,
     model_device: unsafe extern "C" fn(*const c_void) -> *mut c_void,
     run: unsafe extern "C" fn(*mut c_void, *const f32, c_int, *const RunParams) -> c_int,
@@ -316,7 +326,7 @@ impl Engine {
         model: &Path,
         gpu: Option<i32>,
         threads: u16,
-    ) -> Result<Session, LoadError> {
+    ) -> Result<Session, Failure> {
         let path = c_path(model)?;
         let device = match gpu {
             // SAFETY: the library returns NULL for an index out of range.
@@ -355,10 +365,7 @@ impl Engine {
             status,
             &format!("could not load the model {}", model.display()),
         )
-        .map_err(|error| LoadError {
-            backend: status == ERR_BACKEND,
-            error,
-        })?;
+        .map_err(|error| failure(status, error))?;
         let handle =
             NonNull::new(handle).ok_or_else(|| anyhow!("transcribe.cpp gave no session"))?;
         Ok(Session {
@@ -384,16 +391,34 @@ impl Engine {
     }
 }
 
-/// Why a model did not load.
+/// Why a model did not load, or a run failed.
 #[derive(Debug)]
-pub struct LoadError {
+pub struct Failure {
     /// The backend or its driver failed (`TRANSCRIBE_ERR_BACKEND`), so
     /// another device may still work.
     pub backend: bool,
     pub error: anyhow::Error,
 }
 
-impl From<anyhow::Error> for LoadError {
+/// A call that answered `status`, told by `error`.
+fn failure(status: c_int, error: anyhow::Error) -> Failure {
+    Failure {
+        backend: status == ERR_BACKEND,
+        error,
+    }
+}
+
+/// The `transcript_style` a run asks for: `style` where the model takes
+/// one (`supported`), else the model's own, which never draws a warning.
+fn transcript_style(style: Style, supported: bool) -> c_int {
+    match (style, supported) {
+        (_, false) => STYLE_DEFAULT,
+        (Style::Verbatim, true) => STYLE_VERBATIM,
+        (Style::Clean, true) => STYLE_CLEAN,
+    }
+}
+
+impl From<anyhow::Error> for Failure {
     fn from(error: anyhow::Error) -> Self {
         Self {
             backend: false,
@@ -468,8 +493,14 @@ impl Session {
     }
 
     /// The text spoken in `pcm` (16 kHz mono, -1.0 to 1.0), in `language`
-    /// or the one the model detects.
-    pub fn run(&mut self, pcm: &[f32], language: Option<&str>) -> Result<String> {
+    /// or the one the model detects, in `style` where the model supports
+    /// it.
+    pub fn run(
+        &mut self,
+        pcm: &[f32],
+        language: Option<&str>,
+        style: Style,
+    ) -> Result<String, Failure> {
         let api = &self.engine.api;
         let samples = c_int::try_from(pcm.len())
             .ok()
@@ -489,12 +520,23 @@ impl Session {
         if let Some(language) = &language {
             params.language = language.as_ptr();
         }
+        // SAFETY: the session is live and owns its model; the probe only
+        // reads it.
+        let supported = unsafe {
+            (api.model_supports)(
+                (api.get_model)(self.handle.as_ptr()),
+                FEATURE_TRANSCRIPT_STYLE,
+            )
+        };
+        params.transcript_style = transcript_style(style, supported);
         take_error();
         // SAFETY: the session is live and used by this thread only; `pcm`
         // holds `samples` floats and, with `params` and the language, outlives
         // the call, which copies what it keeps.
         let status = unsafe { (api.run)(self.handle.as_ptr(), pcm.as_ptr(), samples, &params) };
-        self.engine.ok(status, "transcription failed")?;
+        self.engine
+            .ok(status, "transcription failed")
+            .map_err(|error| failure(status, error))?;
         // SAFETY: the text belongs to the session and stays valid until the
         // next run; it is copied here.
         let text = unsafe { text((api.full_text)(self.handle.as_ptr())) };
@@ -533,6 +575,7 @@ impl Api {
             run_params_init: symbol(library, path, b"transcribe_run_params_init\0")?,
             open: symbol(library, path, b"transcribe_open\0")?,
             get_model: symbol(library, path, b"transcribe_get_model\0")?,
+            model_supports: symbol(library, path, b"transcribe_model_supports\0")?,
             model_backend: symbol(library, path, b"transcribe_model_backend\0")?,
             model_device: symbol(library, path, b"transcribe_model_device\0")?,
             run: symbol(library, path, b"transcribe_run\0")?,
@@ -664,6 +707,36 @@ mod tests {
             "0000:03:00.0"
         );
         assert_eq!(device_key(None, None, "cpu", 0), "cpu:0");
+    }
+
+    /// Only `TRANSCRIBE_ERR_BACKEND` (8 in include/transcribe.h v0.6.0)
+    /// marks a failure as the backend's, the one a CPU retry may cure.
+    #[test]
+    fn only_the_backend_status_marks_a_failure_as_the_backends() {
+        assert_eq!(ERR_BACKEND, 8);
+        assert!(failure(8, anyhow!("vk lost")).backend);
+        // INVALID_ARG, FILE_NOT_FOUND, GGUF, OOM, SAMPLE_RATE, ABORTED.
+        for status in [1, 3, 4, 7, 9, 13] {
+            assert!(!failure(status, anyhow!("x")).backend, "{status}");
+        }
+        assert!(!Failure::from(anyhow!("no device")).backend);
+    }
+
+    #[test]
+    fn the_style_is_asked_only_of_a_model_that_takes_one() {
+        assert_eq!(transcript_style(Style::Clean, true), STYLE_CLEAN);
+        assert_eq!(transcript_style(Style::Verbatim, true), STYLE_VERBATIM);
+        assert_eq!(transcript_style(Style::Clean, false), STYLE_DEFAULT);
+        assert_eq!(transcript_style(Style::Verbatim, false), STYLE_DEFAULT);
+        assert_eq!(
+            (
+                STYLE_DEFAULT,
+                STYLE_VERBATIM,
+                STYLE_CLEAN,
+                FEATURE_TRANSCRIPT_STYLE
+            ),
+            (0, 1, 2, 11)
+        );
     }
 
     #[test]
