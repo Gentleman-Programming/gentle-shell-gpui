@@ -75,9 +75,51 @@ pub fn opaque(solid: bool, transparency: f32, windows: bool) -> bool {
     solid || (windows && transparency <= 0.)
 }
 
+/// What the system draws behind the window's glass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowBackdrop {
+    /// Nothing: the window is opaque.
+    Opaque,
+    /// The desktop, sharp, through plain alpha transparency.
+    Clear,
+    /// The desktop blurred by the system (Windows' acrylic).
+    Blurred,
+}
+
+/// The backdrop for a window: on Windows an [`opaque`] window asks for
+/// none; otherwise the desktop shows through, blurred unless the person
+/// turned the desktop blur off to see it sharp.
+pub fn window_backdrop(opaque: bool, windows: bool, desktop_blur: bool) -> WindowBackdrop {
+    if windows && opaque {
+        WindowBackdrop::Opaque
+    } else if desktop_blur {
+        WindowBackdrop::Blurred
+    } else {
+        WindowBackdrop::Clear
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turning_desktop_blur_off_shows_the_desktop_sharp() {
+        use WindowBackdrop::*;
+        assert_eq!(window_backdrop(false, true, true), Blurred, "the default");
+        assert_eq!(window_backdrop(false, true, false), Clear);
+        assert_eq!(
+            window_backdrop(false, false, false),
+            Clear,
+            "macOS and Linux too"
+        );
+        assert_eq!(window_backdrop(false, false, true), Blurred);
+        // An opaque Windows window asks for no backdrop at all.
+        assert_eq!(window_backdrop(true, true, true), Opaque);
+        assert_eq!(window_backdrop(true, true, false), Opaque);
+        // Elsewhere an opaque window keeps the backdrop it always had.
+        assert_eq!(window_backdrop(true, false, true), Blurred);
+    }
 
     #[test]
     fn only_windows_drops_the_blur_at_zero_transparency() {

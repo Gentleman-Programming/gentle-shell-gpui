@@ -91,6 +91,8 @@
   "settings.appearance.theme.blur_picture_and_scene": "Desenfoca la imagen del tema; su escena animada se atenúa, no se desenfoca.",
   "settings.appearance.theme.opacity": "Opacidad",
   "settings.appearance.theme.opacity_hint": "Qué tan sólidas son las áreas con texto. Súbela si te cuesta leer sobre el escritorio.",
+  "settings.appearance.theme.desktop_blur": "Desenfocar el escritorio",
+  "settings.appearance.theme.desktop_blur_hint": "Desenfoca el escritorio que se ve a través de la ventana. Desactívalo para ver tu escritorio nítido.",
   "settings.appearance.theme.decorations": "Decoraciones",
   "settings.appearance.theme.decorations_summary_shown": "La imagen de fondo, la escena y los efectos del tema se ven detrás de los paneles.",
   "settings.appearance.theme.decorations_summary_hidden": "Solo los colores del tema. Su escena se detiene y no consume nada.",

@@ -91,6 +91,8 @@
   "settings.appearance.theme.blur_picture_and_scene": "Blurs the theme's picture; its animated scene is faded, not blurred.",
   "settings.appearance.theme.opacity": "Opacity",
   "settings.appearance.theme.opacity_hint": "How solid the areas with text are. Raise it if text is hard to read over your desktop.",
+  "settings.appearance.theme.desktop_blur": "Blur the desktop",
+  "settings.appearance.theme.desktop_blur_hint": "Blurs the desktop that shows through the window. Turn it off to see your desktop sharp.",
   "settings.appearance.theme.decorations": "Decorations",
   "settings.appearance.theme.decorations_summary_shown": "The theme's background picture, scene and effects show behind the panes.",
   "settings.appearance.theme.decorations_summary_hidden": "Only the theme's colors. Its scene stops and costs nothing.",

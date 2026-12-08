@@ -338,6 +338,18 @@ impl SettingsView {
             language::text(cx, "settings.appearance.theme.opacity_hint"),
             true,
         ))
+        .child(setting(
+            language::text(cx, "settings.appearance.theme.desktop_blur"),
+            Some(language::text(cx, "settings.appearance.theme.desktop_blur_hint").into()),
+            switch(
+                "desktop-blur",
+                themes::desktop_blur(),
+                cx.listener(|_, on: &bool, _, cx| {
+                    themes::set_desktop_blur(*on, cx);
+                    cx.notify();
+                }),
+            ),
+        ))
         // Only a theme with decorations has something to hide.
         .when(active.background.is_some(), |d| {
             let labels: Vec<String> = ThemeDecorations::ALL
