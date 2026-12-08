@@ -226,25 +226,26 @@ impl SettingsView {
                         let color = BubbleColor::ALL[*index];
                         look::update(cx, |style| style.color = color);
                     },
-                ))
-                .when(style.color == BubbleColor::Custom, |row| {
-                    row.child(
-                        div()
-                            .debug_selector(|| "dictation-bubble-color-picker".into())
-                            .child(
-                                ColorPicker::new(&self.dictation.bubble_color.picker)
-                                    .small()
-                                    // At the row's right end: open leftward,
-                                    // inside the window.
-                                    .anchor(Anchor::TopRight)
-                                    .accessibility_label(language::text(
-                                        cx,
-                                        "settings.dictation.bubble.color_picker",
-                                    )),
-                            ),
-                    )
-                }),
+                )),
         ))
+        // On a row of its own, from the left: the picker's panel always
+        // opens rightward, so at the row's right end it left the window.
+        .when(style.color == BubbleColor::Custom, |section| {
+            section.child(stacked(
+                language::text(cx, "settings.dictation.bubble.color_picker"),
+                None,
+                div()
+                    .debug_selector(|| "dictation-bubble-color-picker".into())
+                    .child(
+                        ColorPicker::new(&self.dictation.bubble_color.picker)
+                            .small()
+                            .accessibility_label(language::text(
+                                cx,
+                                "settings.dictation.bubble.color_picker",
+                            )),
+                    ),
+            ))
+        })
     }
 
     /// The bubble itself: its size and shape, and whether it shows the
@@ -463,10 +464,17 @@ mod tests {
         assert!(!inside("dictation-preview-cancel", &mut cx));
         assert!(inside("voice-wave-bars", &mut cx), "waves only");
 
-        // Custom color: the picker shows.
+        // Custom color: the picker shows, with room on its right for the
+        // panel it opens there (it always opens rightward).
         assert!(cx.debug_bounds("dictation-bubble-color-picker").is_none());
         pick(&settings, "dictation-bubble-color", 1, 2, &mut cx);
-        assert!(cx.debug_bounds("dictation-bubble-color-picker").is_some());
+        let picker = cx.debug_bounds("dictation-bubble-color-picker").unwrap();
+        let width = cx.update(|window, _| window.viewport_size().width);
+        assert!(
+            picker.left() + px(300.) <= width,
+            "the picker's panel would leave the window: picker at {:?}, window {width:?}",
+            picker.left()
+        );
     }
 
     /// S15: what is chosen is saved in the app's `settings.json` at once
