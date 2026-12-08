@@ -33,7 +33,7 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{content_language, file_icon, human_size, mermaid};
+use super::{content_language, file_icon, human_size, mermaid, overview};
 use crate::shared::language;
 use crate::shared::pane::{CloseViewer, ShowInPane};
 use crate::shared::ui;
@@ -109,6 +109,8 @@ pub struct FileView {
     diff_wrap: Option<bool>,
     /// A diff's differences, in file order (see [`diff_changes`]).
     changes: Vec<Change>,
+    /// The Local lines the diff's patch covers (the stripe's scale).
+    patch_lines: u32,
     /// The change the buttons and keys last reached, or the last line
     /// clicked belongs to; `None` until either.
     current: Option<usize>,
@@ -432,6 +434,7 @@ impl FileView {
             diff_mode: DiffMode::Unified,
             diff_wrap: None,
             changes: Vec::new(),
+            patch_lines: 0,
             current: None,
             diff_key: SharedString::default(),
             head: None,
@@ -685,6 +688,7 @@ impl FileView {
             diff_mode: choices.mode,
             diff_wrap: choices.wrap,
             changes: Vec::new(),
+            patch_lines: 0,
             current: None,
             diff_key: SharedString::default(),
             head: None,
@@ -727,6 +731,7 @@ impl FileView {
                         file: parse_patch(&patch)?,
                         size: patch.len() as u64,
                         changes: diff_changes::changes(&patch),
+                        local_lines: diff_changes::local_lines(&patch),
                         head,
                         full_context,
                     })
@@ -857,8 +862,16 @@ impl FileView {
         let Some(at) = diff_changes::step(self.current, self.changes.len(), forward) else {
             return;
         };
+        self.go_to_change(at, cx);
+    }
+
+    /// Make change `at` the current one and scroll the diff to it.
+    fn go_to_change(&mut self, at: usize, cx: &mut Context<Self>) {
+        let Some(change) = self.changes.get(at) else {
+            return;
+        };
         self.current = Some(at);
-        let (side, line) = self.changes[at].focus();
+        let (side, line) = change.focus();
         let side = match side {
             Side::Original => DiffSide::Original,
             Side::Local => DiffSide::Modified,
@@ -987,11 +1000,13 @@ impl FileView {
                 file,
                 size,
                 changes,
+                local_lines,
                 head,
                 full_context,
             }) => {
                 self.full_context = full_context;
                 self.changes = changes;
+                self.patch_lines = local_lines;
                 self.current = None;
                 self.head = head;
                 self.diff_key = file.path().clone();
@@ -1998,23 +2013,44 @@ impl Render for FileView {
                     _ => code().into_any_element(),
                 }
             }
-            Body::Diff(state) => Diff::new(state)
-                .header_visible(false)
-                .on_line_click({
-                    let view = cx.entity().downgrade();
-                    move |position, _, _, cx| {
-                        let _ = view.update(cx, |this, _| this.select_line(position));
-                    }
-                })
-                .hover_highlight(DiffHoverHighlight::Line)
-                // Side by side, each side wraps to its half of the pane:
-                // unwrapped, the widest line sets both columns and pushes
-                // the new side out of view.
-                .soft_wrap(self.diff_wraps())
-                .line_number(self.line_numbers)
-                .change_background(self.highlight.background())
-                .size_full()
-                .into_any_element(),
+            Body::Diff(state) => {
+                let diff = Diff::new(state)
+                    .header_visible(false)
+                    .on_line_click({
+                        let view = cx.entity().downgrade();
+                        move |position, _, _, cx| {
+                            let _ = view.update(cx, |this, _| this.select_line(position));
+                        }
+                    })
+                    .hover_highlight(DiffHoverHighlight::Line)
+                    // Side by side, each side wraps to its half of the pane:
+                    // unwrapped, the widest line sets both columns and pushes
+                    // the new side out of view.
+                    .soft_wrap(self.diff_wraps())
+                    .line_number(self.line_numbers)
+                    .change_background(self.highlight.background())
+                    .size_full();
+                // The stripe sits right of the diff, so the kit's own scrollbar
+                // (at the diff's right edge) stays whole and clickable.
+                let marks =
+                    diff_changes::marks(&self.changes, self.patch_lines, overview::MIN_FRACTION);
+                let tips = self
+                    .changes
+                    .iter()
+                    .zip(&marks)
+                    .map(|(change, mark)| overview::tip(cx, change, mark.kind))
+                    .collect();
+                let view = cx.entity().downgrade();
+                h_flex()
+                    .size_full()
+                    .child(div().flex_1().min_w_0().h_full().child(diff))
+                    .when(!marks.is_empty(), |d| {
+                        d.child(overview::stripe(&marks, tips, move |at, _, cx| {
+                            let _ = view.update(cx, |this, cx| this.go_to_change(at, cx));
+                        }))
+                    })
+                    .into_any_element()
+            }
             Body::Notice {
                 icon,
                 title,
@@ -2711,6 +2747,7 @@ struct Patch {
     file: DiffFile,
     size: u64,
     changes: Vec<Change>,
+    local_lines: u32,
     head: Option<String>,
     /// The patch holds the whole file as context (see `FileView::full_context`).
     full_context: bool,

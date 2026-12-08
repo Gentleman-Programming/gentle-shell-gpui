@@ -122,6 +122,65 @@ pub fn changes(patch: &str) -> Vec<Change> {
     found
 }
 
+/// What a change did, for the overview stripe's color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Added,
+    Removed,
+    Modified,
+}
+
+/// One change on the overview stripe: where it sits as fractions (0..=1) of
+/// the file's length.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Mark {
+    pub kind: Kind,
+    pub top: f32,
+    pub height: f32,
+}
+
+/// The stripe's mark for each change, in order, over a file of `total_lines`
+/// Local lines (a patch that reaches further stretches it). A change spans its
+/// Local lines; a deletion sits at the line it happened before. No mark is
+/// shorter than `min_height` or runs past the end.
+pub fn marks(changes: &[Change], total_lines: u32, min_height: f32) -> Vec<Mark> {
+    let total = changes
+        .iter()
+        .map(|c| c.local_start + c.local_len.saturating_sub(1))
+        .fold(total_lines, u32::max)
+        .max(1) as f32;
+    let min_height = min_height.clamp(0.0, 1.0);
+    changes
+        .iter()
+        .map(|c| {
+            let kind = match (c.original_len > 0, c.local_len > 0) {
+                (false, _) => Kind::Added,
+                (true, false) => Kind::Removed,
+                (true, true) => Kind::Modified,
+            };
+            let height = (c.local_len as f32 / total).max(min_height);
+            let top = (c.local_start.saturating_sub(1) as f32 / total).min(1.0 - height);
+            Mark { kind, top, height }
+        })
+        .collect()
+}
+
+/// How many Local lines the patch covers: the furthest line any hunk reaches.
+/// With a full-context patch that is the whole file.
+pub fn local_lines(patch: &str) -> u32 {
+    patch
+        .lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("@@ -")?;
+            let range = rest.split_once(" +")?.1.split(' ').next()?;
+            let (first, count) = range.split_once(',').unwrap_or((range, "1"));
+            let (first, count) = (first.parse::<u32>().ok()?, count.parse::<u32>().ok()?);
+            Some((first + count).saturating_sub(1))
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 /// The two start lines of an `@@ -a[,b] +c[,d] @@` header.
 fn hunk_start(line: &str) -> Option<(u32, u32)> {
     let rest = line.strip_prefix("@@ -")?;
@@ -146,6 +205,63 @@ mod tests {
             local_start: ls,
             local_len: ll,
         }
+    }
+
+    #[test]
+    fn local_lines_cover_the_furthest_hunk() {
+        assert_eq!(local_lines("@@ -1,200 +1,200 @@\n x\n"), 200);
+        assert_eq!(
+            local_lines("@@ -1,3 +1,3 @@\n x\n@@ -50,4 +60,10 @@\n x\n"),
+            69
+        );
+        assert_eq!(local_lines("@@ -1 +1 @@\n-a\n+b\n"), 1);
+        assert_eq!(local_lines("@@ -1,5 +0,0 @@\n-a\n"), 0);
+        assert_eq!(local_lines(""), 0);
+    }
+
+    #[test]
+    fn no_changes_leave_no_marks() {
+        assert!(marks(&[], 100, 0.01).is_empty());
+    }
+
+    #[test]
+    fn marks_sit_where_their_lines_are() {
+        let found = marks(
+            &[
+                change(0, 0, 1, 10),
+                change(0, 0, 51, 10),
+                change(0, 0, 91, 10),
+            ],
+            100,
+            0.01,
+        );
+        let at = |i: usize| (found[i].top, found[i].height);
+        assert_eq!(at(0), (0.0, 0.1));
+        assert_eq!(at(1), (0.5, 0.1));
+        assert!((found[2].top - 0.9).abs() < 1e-6 && (found[2].height - 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_deletion_and_a_one_line_change_stay_visible() {
+        let found = marks(&[change(5, 3, 5, 0), change(0, 0, 50, 1)], 1000, 0.01);
+        assert_eq!(found[0].kind, Kind::Removed);
+        assert_eq!(found[0].height, 0.01);
+        assert_eq!(found[1].height, 0.01);
+        let last = marks(&[change(1, 1, 100, 1)], 100, 0.05)[0];
+        assert!(last.top + last.height <= 1.0 + 1e-6);
+    }
+
+    #[test]
+    fn kinds_follow_the_side_lengths() {
+        let kinds: Vec<Kind> = marks(
+            &[change(0, 0, 1, 2), change(3, 2, 3, 0), change(5, 1, 5, 2)],
+            10,
+            0.01,
+        )
+        .iter()
+        .map(|m| m.kind)
+        .collect();
+        assert_eq!(kinds, [Kind::Added, Kind::Removed, Kind::Modified]);
     }
 
     const HEAD: &str = "diff --git a/f b/f\nindex 1..2 100644\n--- a/f\n+++ b/f\n";

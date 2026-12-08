@@ -6,6 +6,7 @@ mod changes;
 mod listing;
 mod mermaid;
 mod ops;
+mod overview;
 mod refs;
 mod tree;
 mod viewer;
