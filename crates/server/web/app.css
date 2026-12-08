@@ -290,6 +290,9 @@ button.shead:hover .eyebrow { color: var(--fg) }
 .secret .sreveal:disabled { opacity: .55 }
 .secret .sreveal .eyeoff, .secret .sreveal[aria-pressed=true] .eye { display: none }
 .secret .sreveal[aria-pressed=true] .eyeoff { display: block }
+/* While the secret shows: the keyboard may learn it. */
+.secret .shint { margin: 0; color: var(--muted); font-size: var(--tab-size) }
+.secret .shint[hidden] { display: none }
 /* The vault checkbox: a whole row to tap, well clear of Submit and Cancel. */
 .secret .stoggle { display: flex; flex-wrap: wrap; align-items: center; gap: var(--gutter) var(--gap); min-height: 44px; padding: var(--gap) var(--inset); border-radius: var(--row-radius); background: var(--well); font-size: var(--tab-size); cursor: pointer }
 .ask.secret .stoggle input { flex: none; width: 20px; height: 20px; min-height: 0; margin: 0; padding: 0 }

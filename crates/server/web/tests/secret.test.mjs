@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { segments, blockLines, secretCard, answeredLine } from '../secret.js';
+import { segments, blockLines, secretCard, answeredLine, secretRequests, spell, OWN_PRESS_MS } from '../secret.js';
 
 // Just enough of a DOM: elements, text, attributes, listeners.
 class FakeNode {
@@ -23,6 +23,7 @@ class FakeElement extends FakeNode {
   focus() { document.activeElement = this; this.focused = (this.focused || 0) + 1; }
   setSelectionRange(start, end) { this.selection = [start, end]; }
   append(...nodes) { this.childNodes.push(...nodes.map((n) => (n instanceof FakeNode ? n : new FakeText(String(n))))); }
+  replaceChildren(...nodes) { this.childNodes = []; this.append(...nodes); }
 }
 const all = (el) => [el, ...(el.childNodes || []).flatMap(all)];
 const byTag = (el, tag) => all(el).filter((n) => n.tagName === tag);
@@ -32,8 +33,22 @@ const revealOf = (el) => byTag(el, 'BUTTON').find((b) => b.getAttribute('aria-pr
 const attrsOf = (el) => Object.fromEntries(el.attrs);
 const withDom = (t) => {
   globalThis.Node = FakeNode;
-  globalThis.document = { createElement: (x) => new FakeElement(x), createElementNS: (_, x) => new FakeElement(x) };
+  const listeners = {};
+  globalThis.document = {
+    createElement: (x) => new FakeElement(x),
+    createElementNS: (_, x) => new FakeElement(x),
+    addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
+    removeEventListener(type, fn) { listeners[type] = (listeners[type] || []).filter((f) => f !== fn); },
+    fire(type, event = {}) { for (const fn of listeners[type] || []) fn({ type, ...event }); },
+    count(type) { return (listeners[type] || []).length; },
+  };
   t.after(() => { delete globalThis.document; delete globalThis.Node; });
+};
+// A finger down on `el`: the page's capturing listeners hear it first,
+// then `el` itself.
+const press = (el) => {
+  document.fire('pointerdown', { target: el });
+  el.fire?.('pointerdown');
 };
 
 const ASK = {
@@ -382,7 +397,7 @@ test('a cancelled press, or one older than a second, is not what took the focus'
   assert.deepEqual(sent, []);
 });
 
-test('a press on an answer button exempts one blur only, and a resize after it still disables', (t) => {
+test('a press on an answer button exempts one blur only, and a resize long after it still disables', (t) => {
   const { card, view, sent, tick } = settling(t, ASK);
   const [field] = byTag(card.el, 'INPUT');
   field.value = 'CANARY';
@@ -395,10 +410,73 @@ test('a press on an answer button exempts one blur only, and a resize after it s
   tick(600);
   button(card.el, 'Cancel').fire('pointerdown');
   field.fire('blur', { relatedTarget: null });
+  tick(OWN_PRESS_MS);
   view.fire('resize');
   assert.deepEqual(held(card.el, 'Cancel', 'Submit'), [true, true]);
   button(card.el, 'Cancel').click();
   assert.deepEqual(sent, []);
+});
+
+test('the keyboard closing because Submit was pressed does not lose that tap', (t) => {
+  // C07 R3-004: pressing Submit takes the focus from the field, the soft
+  // keyboard closes and the viewport resizes, all before the click: the
+  // finger was on Submit before anything moved.
+  const { card, view, sent, tick } = settling(t, ASK);
+  const [field] = byTag(card.el, 'INPUT');
+  field.value = 'CANARY';
+  const submit = button(card.el, 'Submit');
+  press(submit);
+  field.fire('blur', { relatedTarget: null });
+  tick(120);
+  view.fire('resize');
+  assert.deepEqual(held(card.el, 'Cancel', 'Submit'), [false, false]);
+  tick(30);
+  submit.click();
+  assert.deepEqual(sent, [{ value: 'CANARY', toggle: false }]);
+  // The tap done, the next resize counts again.
+  view.fire('resize');
+  assert.deepEqual(held(card.el, 'Cancel', 'Submit'), [true, true]);
+});
+
+test('a press anywhere else after one on an answer button leaves it no exemption', (t) => {
+  // C07 R3-005: a press on Submit that never became a tap, then one on
+  // the card's title: the title's press is what took the focus.
+  const { card, view, sent } = settling(t, ASK);
+  const [field] = byTag(card.el, 'INPUT');
+  field.value = 'CANARY';
+  press(button(card.el, 'Submit'));
+  press(byTag(card.el, 'H2')[0]);
+  field.fire('blur', { relatedTarget: null });
+  assert.deepEqual(held(card.el, 'Cancel', 'Submit'), [true, true], 'the blur');
+  button(card.el, 'Submit').click();
+  assert.deepEqual(sent, []);
+  // And a resize after such a press isn't exempt either.
+  const other = secretCard({ id: 's2', request: ASK, busy: false, error: '' }, () => {});
+  press(button(other.el, 'Cancel'));
+  press(byTag(other.el, 'H2')[0]);
+  view.fire('resize');
+  assert.deepEqual(held(other.el, 'Cancel', 'Submit'), [true, true], 'the resize');
+  card.clear();
+  other.clear();
+  assert.equal(document.count('pointerdown'), 0, 'the cards stop listening once gone');
+});
+
+test('while the secret shows, a hint says the keyboard may learn it', (t) => {
+  // C07 R1-002: a shown field is a plain text field to the keyboard.
+  withDom(t);
+  const card = secretCard({ id: 's1', request: ASK, busy: false, error: '' }, () => {});
+  const reveal = revealOf(card.el);
+  const hint = byClass(card.el, 'shint')[0];
+  assert.ok(hint, 'a hint next to the field');
+  assert.ok(hint.attrs.has('hidden'), 'hidden while the secret is');
+  reveal.click();
+  assert.ok(!hint.attrs.has('hidden'));
+  assert.match(hint.textContent, /keyboard may learn/);
+  reveal.click();
+  assert.ok(hint.attrs.has('hidden'));
+  reveal.click();
+  card.clear();
+  assert.ok(hint.attrs.has('hidden'), 'hidden again once the request ends');
 });
 
 test('Run and Reject are disabled for a moment after the viewport resizes, then answer', (t) => {
@@ -432,6 +510,147 @@ test('a busy card stays disabled through and after a resize', (t) => {
   view.fire('resize');
   t.mock.timers.tick(600);
   assert.deepEqual(held(card.el, 'Cancel', 'Submit'), [true, true]);
+});
+
+// The secret requests of a conversation as the page wires them: drawn in a
+// box, who answered in a note, answers posted through `post`.
+const page = (t, post = () => Promise.resolve()) => {
+  withDom(t);
+  const box = new FakeElement('section');
+  const note = { hidden: true, textContent: '' };
+  const posted = [];
+  let changes = 0;
+  const requests = secretRequests({
+    box,
+    note,
+    post: (id, reply) => {
+      posted.push({ id, ...reply });
+      return post(id, reply);
+    },
+    changed: () => { changes += 1; },
+  });
+  const field = () => byTag(box, 'INPUT')[0];
+  return { box, note, posted, requests, field, changes: () => changes };
+};
+const settled = () => new Promise((resolve) => setImmediate(resolve));
+
+test('the page keeps a half-typed secret while the conversation redraws, and shows the oldest request', (t) => {
+  // C07 R3-001: records stream in while the user types; each redraw must
+  // leave the card, and its field, as they are.
+  const { box, requests, field } = page(t);
+  requests.secret({ id: '1/a', request: ASK });
+  assert.equal(requests.size, 1);
+  field().value = 'half';
+  const card = box.childNodes[0];
+  requests.draw();
+  requests.secret({ id: '1/b', request: CONFIRM });
+  requests.draw();
+  assert.equal(box.childNodes[0], card, 'the same card');
+  assert.equal(field().value, 'half');
+  assert.equal(requests.size, 2);
+  // Not one the phone can show: ignored.
+  requests.secret({ id: '1/c', request: { op: 'eval' } });
+  requests.secret({ id: 7, request: ASK });
+  assert.equal(requests.size, 2);
+  // The oldest gone: its field emptied, the next drawn.
+  const old = field();
+  requests.gone({ id: '1/a' });
+  assert.equal(old.value, '');
+  assert.equal(byTag(box, 'INPUT').length, 0, 'the confirm has no field');
+  assert.match(box.textContent, /Run with vault secret/);
+});
+
+test('a failed answer stays on the card to try again, and the next try goes', async (t) => {
+  let fail = true;
+  const { box, posted, requests, field } = page(t, () => (fail ? Promise.reject(new Error('The machine did not answer.')) : Promise.resolve()));
+  requests.secret({ id: '1/a', request: ASK });
+  field().value = 'CANARY';
+  button(box, 'Submit').click();
+  assert.match(box.textContent, /Sending…/);
+  assert.ok(button(box, 'Submit').attrs.has('disabled'), 'busy while it goes');
+  await settled();
+  assert.match(box.textContent, /The machine did not answer\. You can try again\./);
+  assert.equal(requests.size, 1, 'still asked');
+  assert.equal(field().value, '', 'the value went with the try');
+  assert.ok(!button(box, 'Submit').attrs.has('disabled'));
+  fail = false;
+  field().value = 'CANARY2';
+  button(box, 'Submit').click();
+  await settled();
+  assert.deepEqual(posted, [
+    { id: '1/a', value: 'CANARY', toggle: false },
+    { id: '1/a', value: 'CANARY2', toggle: false },
+  ]);
+  assert.equal(requests.size, 0);
+  assert.equal(box.childNodes.length, 0);
+});
+
+test('who answered shows for another client, never for this phone\'s own answer', async (t) => {
+  // C07 R3-002: this phone answered; a note naming the phone itself, even
+  // one that comes before the post is done, is its own answer.
+  let done;
+  const { box, note, requests, field } = page(t, () => new Promise((resolve) => { done = resolve; }));
+  requests.secret({ id: '1/a', request: ASK });
+  field().value = 'CANARY';
+  button(box, 'Submit').click();
+  requests.answered({ id: '1/a', by: 'Phone' });
+  assert.ok(note.hidden, 'while its post goes');
+  done();
+  await settled();
+  requests.answered({ id: '1/a', by: 'Phone' });
+  assert.ok(note.hidden, 'after it went');
+  // Another client's answer, shown or answered here or not.
+  requests.secret({ id: '1/b', request: ASK });
+  requests.answered({ id: '1/b', by: 'laptop' });
+  assert.equal(note.hidden, false);
+  assert.equal(note.textContent, 'Secret answered from laptop');
+  // A new request hides it; one never shown here says nothing.
+  requests.secret({ id: '1/c', request: ASK });
+  assert.ok(note.hidden);
+  requests.answered({ id: '1/z', by: 'laptop' });
+  assert.ok(note.hidden);
+});
+
+test('forgetting the requests empties the card and hides who answered', (t) => {
+  // C07 R3-003: a new snapshot, the stream down, the session ended or left.
+  const { box, note, requests, field } = page(t);
+  requests.secret({ id: '1/a', request: ASK });
+  requests.secret({ id: '1/b', request: ASK });
+  requests.answered({ id: '1/b', by: 'laptop' });
+  assert.equal(note.hidden, false);
+  const typed = field();
+  typed.value = 'half';
+  requests.forget();
+  assert.equal(typed.value, '');
+  assert.equal(requests.size, 0);
+  assert.equal(box.childNodes.length, 0);
+  assert.ok(note.hidden);
+});
+
+test('the escaping table is the desktop dialog\'s, character for character', () => {
+  // C07 R2-002: `spell` copies gentle_core::secret's `spell`; both must
+  // spell out the same characters the same way.
+  const rust = readFileSync(new URL('../../../core/src/secret.rs', import.meta.url), 'utf8');
+  const spellFn = rust.slice(rust.indexOf('fn spell(c: char)'), rust.indexOf('hidden.then('));
+  const body = spellFn.slice(spellFn.indexOf('let hidden ='));
+  const hiddenByRust = new Set();
+  for (const [, from, to] of body.matchAll(/0x([0-9a-f]+)(?:\.\.=0x([0-9a-f]+))?/g)) {
+    for (let code = parseInt(from, 16); code <= parseInt(to ?? from, 16); code++) hiddenByRust.add(code);
+  }
+  // The C0 controls and DEL the table spells `\x..` are read as ranges too.
+  const spelled = (code) => spell(String.fromCodePoint(code));
+  for (let code = 0; code <= 0xe00ff; code++) {
+    if (code >= 0xd800 && code <= 0xdfff) continue;
+    const rustHides = hiddenByRust.has(code) || code < 0x20 || code === 0x7f;
+    assert.equal(spelled(code) != null, rustHides, `U+${code.toString(16)}`);
+  }
+  assert.match(spellFn, /code < 0x20 \|\| code == 0x7f/, 'C0 controls and DEL as `\\x..`');
+  for (const [ch, named] of [['\n', 'n'], ['\r', 'r'], ['\t', 't'], ['\0', '0']]) {
+    assert.ok(spellFn.includes(`'\\${named}' => "\\\\${named}"`), `Rust names \\${named}`);
+    assert.equal(spell(ch), `\\${named}`);
+  }
+  assert.equal(spell('\x1b'), '\\x1b');
+  assert.equal(spell('‮'), '\\u{202e}');
 });
 
 test('nothing of a secret is stored or parsed as markup', () => {

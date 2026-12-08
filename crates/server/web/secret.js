@@ -8,7 +8,10 @@
 import { h, s as svg } from './dom.js';
 
 // The character `ch` spelled out (`\n`, `\x1b`, `\u{202e}`), or null when it
-// is shown as it is: gentle_core::secret's `spell`.
+// is shown as it is: a copy of `spell` in crates/core/src/secret.rs (whose
+// `model_text_is_shown_literally` test pins it). Change both together:
+// the test "the escaping table is the desktop dialog's" in
+// tests/secret.test.mjs reads the Rust table and fails when they differ.
 export function spell(ch) {
   const named = { '\n': '\\n', '\r': '\\r', '\t': '\\t', '\0': '\\0' }[ch];
   if (named) return named;
@@ -96,6 +99,10 @@ function rowsOf(request) {
   ]));
 }
 
+// What the host names this phone's answers: pi_rpc::remote::relay's
+// `BY_PHONE`.
+const BY_PHONE = 'Phone';
+
 // The line saying who answered a secret this phone showed, when another
 // client did (`secret_answered`): the name made plain as the server makes
 // it (pi_rpc::remote::relay::answer_label): no control, bidi or invisible
@@ -114,11 +121,18 @@ export function answeredLine(by) {
 // that lands on Cancel then answers nothing.
 export const SETTLE_MS = 500;
 
+// How long after a finger goes down on Submit or Cancel the field losing
+// focus is still that press's doing: a tap's pointerdown, the blur it
+// causes and its click come within a few hundred milliseconds, even on a
+// slow phone; a press held longer than this isn't taken for a tap.
+export const OWN_PRESS_MS = 1000;
+
 // The card for secret `s` ({id, request, busy, error}). `answer(reply)`
 // sends `{value, toggle}`, `{approved}` or `{cancelled: true}`. Returns the
 // card and `clear()`, which empties its field and hides it again: call it
-// whenever the card goes. Nothing is focused, and no key approves. The
-// field starts hidden, and its eye shows it only until the request ends.
+// whenever the card goes. Nothing is focused; no key answers a confirm,
+// and Enter in an ask's field submits it. The field starts hidden, and its
+// eye shows it only until the request ends.
 export function secretCard(s, answer) {
   const r = s.request || {};
   const id = `secret-${s.id}`;
@@ -139,8 +153,22 @@ export function secretCard(s, answer) {
       for (const b of answers) b.removeAttribute('disabled');
     }, SETTLE_MS);
   };
+  // The press on an answer button under way, if any ({at, blurred}): the
+  // focus leaving a field and the soft keyboard closing (a resize) are
+  // then that press's own doing, and must not disable the tap it becomes.
+  // Any other press forgets it (the page hears every press first, before
+  // the button), and so does its click, a cancelled press, or OWN_PRESS_MS.
+  let pressed = null;
+  const fresh = () => pressed != null && Date.now() - pressed.at < OWN_PRESS_MS;
+  const forgetPress = () => {
+    pressed = null;
+  };
+  const resized = () => {
+    if (!fresh()) settle();
+  };
   const view = globalThis.visualViewport ?? (typeof globalThis.addEventListener === 'function' ? globalThis : null);
-  view?.addEventListener('resize', settle);
+  view?.addEventListener('resize', resized);
+  globalThis.document?.addEventListener?.('pointerdown', forgetPress, true);
   if (r.op === 'confirm') {
     answers = [
       h('button', { class: 'btn sec', type: 'button', disabled, onclick: () => answer({ approved: false }) }, r.rejectLabel ? shown(r.rejectLabel) : 'Reject'),
@@ -152,21 +180,33 @@ export function secretCard(s, answer) {
     ];
   } else {
     // Off, and the hints password managers read, so none offers to fill
-    // or save it.
+    // or save it. Chromium may still offer "Save password?" for a password
+    // field whose value leaves the page right after it was typed (its
+    // formless-submission heuristic): `new-password` or `one-time-code`
+    // would invite generating or filling a value instead, and making the
+    // field read-only until focused breaks typing on some keyboards. So
+    // `off` and the hints: no prompt came up on the owner's phone (Chrome
+    // on HyperOS), and the page itself keeps nothing.
     field = h('input', {
       id: `${id}-v`, type: 'password', autocomplete: 'off', autocapitalize: 'off', autocorrect: 'off',
       spellcheck: 'false', enterkeyhint: 'send', disabled,
       'data-lpignore': 'true', 'data-1p-ignore': 'true', 'data-bwignore': 'true', 'data-form-type': 'other',
     });
     // Showing it only swaps the type: the hints above stay, and the value
-    // never leaves the field.
+    // never leaves the field. A shown field is a plain text field to the
+    // soft keyboard, which may learn words typed there: a line says so
+    // while it shows. (Making it read-only while shown would stop the user
+    // fixing what they see, the reason to show it.)
     const reveal = h('button', { class: 'iconbtn sreveal', type: 'button', disabled }, eyes());
+    const hint = h('p', { class: 'shint', role: 'status', hidden: true }, 'While it shows, your keyboard may learn what you type.');
     const show = (on) => {
       field.setAttribute('type', on ? 'text' : 'password');
       const name = on ? 'Hide password' : 'Show password';
       reveal.setAttribute('aria-pressed', String(on));
       reveal.setAttribute('aria-label', name);
       reveal.setAttribute('title', name);
+      if (on) hint.removeAttribute('hidden');
+      else hint.setAttribute('hidden', '');
     };
     show(false);
     hide = () => show(false);
@@ -211,31 +251,30 @@ export function secretCard(s, answer) {
     const send = h('button', { class: 'btn primary', type: 'button', disabled, onclick: submit }, 'Submit');
     answers = [cancel, send];
     // Pressing Submit or Cancel is itself what takes the focus from the
-    // field: that blur leaves them on, or the tap would be lost.
-    let pressed = null;
-    for (const b of answers) {
-      b.addEventListener('pointerdown', () => {
-        pressed = { b, at: Date.now() };
-      });
-      b.addEventListener('pointercancel', () => {
-        pressed = null;
-      });
-    }
+    // field: that one blur leaves them on, or the tap would be lost.
     field.addEventListener('blur', (e) => {
-      const own = answers.includes(e?.relatedTarget) || (pressed && Date.now() - pressed.at < 1000);
+      const own = answers.includes(e?.relatedTarget) || (fresh() && !pressed.blurred);
+      if (own && pressed) pressed.blurred = true;
+      if (own) return;
       pressed = null;
-      if (!own) settle();
+      settle();
     });
     body = [
       h('label', { class: 'slabel', for: `${id}-v` }, r.fieldLabel ? shown(r.fieldLabel) : 'Secret:'),
       h('div', { class: 'sfield' }, field, reveal),
-      toggle ? h('label', { class: 'stoggle', for: `${id}-t`, onpointerdown: () => {
-        pressed = null;
-      } }, toggle,
+      hint,
+      toggle ? h('label', { class: 'stoggle', for: `${id}-t`, onpointerdown: forgetPress }, toggle,
         h('span', {}, shown(r.toggle.label)),
         r.toggle.suggested ? h('span', { class: 'snote' }, '(suggested by the model)') : null) : null,
       h('div', { class: 'acts' }, answers),
     ];
+  }
+  for (const b of answers) {
+    b.addEventListener('pointerdown', () => {
+      pressed = { at: Date.now(), blurred: false };
+    });
+    b.addEventListener('pointercancel', forgetPress);
+    b.addEventListener('click', forgetPress);
   }
   const el = h('article', { class: 'ask secret', 'aria-labelledby': `${id}-q` },
     h('h2', { class: 'q', id: `${id}-q` }, shown(r.title || 'Secret requested')),
@@ -248,8 +287,90 @@ export function secretCard(s, answer) {
     clear() {
       if (field) field.value = '';
       hide();
-      view?.removeEventListener('resize', settle);
+      view?.removeEventListener('resize', resized);
+      globalThis.document?.removeEventListener?.('pointerdown', forgetPress, true);
       clearTimeout(settling);
     },
   };
+}
+
+// The `gentle-secret` requests a conversation's stream shows: the oldest
+// drawn in `box` (a card per request, redrawn only when it changes, so
+// typing keeps its field while the conversation redraws), who answered
+// one in `note`. `post(id, reply)` sends an answer and resolves once the
+// host took it; `changed()` redraws what depends on a request waiting.
+// Nothing is kept anywhere else, and every request goes with the stream
+// that was shown it (`forget`).
+export function secretRequests({ box, note, post, changed = () => {} }) {
+  // By the stream's id for each: {id, request, busy, error}.
+  const waiting = new Map();
+  // The ones this phone answered (or is answering): a note naming the
+  // phone itself about one of them is its own answer, never shown.
+  const answeredHere = new Set();
+  let drawn = null; // {key, clear} of the card drawn
+  const requests = {
+    get size() { return waiting.size; },
+    draw() {
+      const s = waiting.values().next().value;
+      const key = s ? JSON.stringify([s.id, s.busy, s.error]) : '';
+      if (key === (drawn?.key ?? '')) return;
+      drawn?.clear();
+      drawn = null;
+      box.replaceChildren();
+      if (!s) return;
+      const card = secretCard(s, (reply) => send(s, reply));
+      drawn = { key, clear: card.clear };
+      box.append(card.el);
+    },
+    // A new attachment, the stream down, the session ended or left: what
+    // was shown went with it.
+    forget() {
+      waiting.clear();
+      answeredHere.clear();
+      note.hidden = true;
+      requests.draw();
+    },
+    secret(data) {
+      const op = data?.request?.op;
+      if (typeof data?.id !== 'string' || (op !== 'ask' && op !== 'confirm')) return;
+      waiting.set(data.id, { id: data.id, request: data.request, busy: false, error: '' });
+      note.hidden = true;
+      update();
+    },
+    // Another client answered one this stream shows: say who, before its
+    // card goes (`secret_gone` follows).
+    answered(data) {
+      const id = data?.id;
+      if (!waiting.has(id) && !answeredHere.has(id)) return;
+      if (answeredHere.has(id) && data?.by === BY_PHONE) return;
+      note.textContent = answeredLine(data?.by);
+      note.hidden = false;
+    },
+    // Answered elsewhere, or its command went: the card goes, its field
+    // emptied.
+    gone(data) {
+      waiting.delete(data?.id);
+      update();
+    },
+  };
+  function update() {
+    requests.draw();
+    changed();
+  }
+  async function send(s, reply) {
+    s.busy = true;
+    s.error = '';
+    answeredHere.add(s.id);
+    update();
+    try {
+      await post(s.id, reply);
+      waiting.delete(s.id);
+    } catch (error) {
+      answeredHere.delete(s.id);
+      s.error = `${error.message} You can try again.`;
+    }
+    s.busy = false;
+    update();
+  }
+  return requests;
 }
