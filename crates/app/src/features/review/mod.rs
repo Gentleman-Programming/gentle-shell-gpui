@@ -130,7 +130,13 @@ impl ReviewView {
             .as_ref()
             .map_or_else(DiffChoices::default, |diff| diff.read(cx).choices());
         let root = self.root.clone();
-        let diff = cx.new(|cx| FileView::diff_with(root, path.clone(), choices, window, cx));
+        let diff = cx.new(|cx| {
+            let mut diff = FileView::diff_with(root, path.clone(), choices, window, cx);
+            // Another file's diff replaces this one when the list changes,
+            // without asking about edits: no "Edit here" in the review.
+            diff.set_edit_here(false);
+            diff
+        });
         self._diff_events = Some(cx.subscribe(&diff, |_, _, event: &FileViewEvent, cx| {
             let FileViewEvent::OpenAt { path, line } = event;
             cx.emit(ReviewEvent::OpenFile(path.clone(), Some(*line)));

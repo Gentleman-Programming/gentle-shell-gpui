@@ -36,6 +36,15 @@ impl Change {
         self.local_start.max(1)
     }
 
+    /// What the change did: added lines, removed lines, or both.
+    pub fn kind(&self) -> Kind {
+        match (self.original_len > 0, self.local_len > 0) {
+            (false, _) => Kind::Added,
+            (true, false) => Kind::Removed,
+            (true, true) => Kind::Modified,
+        }
+    }
+
     fn distance(&self, side: Side, line: u32) -> u32 {
         let (start, len) = match side {
             Side::Original => (self.original_start, self.original_len),
@@ -153,11 +162,7 @@ pub fn marks(changes: &[Change], total_lines: u32, min_height: f32) -> Vec<Mark>
     changes
         .iter()
         .map(|c| {
-            let kind = match (c.original_len > 0, c.local_len > 0) {
-                (false, _) => Kind::Added,
-                (true, false) => Kind::Removed,
-                (true, true) => Kind::Modified,
-            };
+            let kind = c.kind();
             let height = (c.local_len as f32 / total).max(min_height);
             let top = (c.local_start.saturating_sub(1) as f32 / total).min(1.0 - height);
             Mark { kind, top, height }
@@ -179,6 +184,96 @@ pub fn local_lines(patch: &str) -> u32 {
         })
         .max()
         .unwrap_or(0)
+}
+
+/// The whole lines of one side's `text` each change covers, as byte ranges
+/// (line ends included, so empty lines still fill), with what happened to
+/// them. A change with no lines on that side has no range.
+pub fn bands(text: &str, changes: &[Change], side: Side) -> Vec<(Kind, std::ops::Range<usize>)> {
+    // Where each line starts; the empty text after a final newline is no line.
+    let starts: Vec<usize> = std::iter::once(0)
+        .chain(text.match_indices('\n').map(|(at, _)| at + 1))
+        .filter(|&at| at < text.len())
+        .collect();
+    changes
+        .iter()
+        .filter_map(|change| {
+            let (start, len) = match side {
+                Side::Original => (change.original_start, change.original_len),
+                Side::Local => (change.local_start, change.local_len),
+            };
+            if start == 0 || len == 0 {
+                return None;
+            }
+            let first = *starts.get(start as usize - 1)?;
+            let end = starts
+                .get((start - 1).saturating_add(len) as usize)
+                .copied()
+                .unwrap_or(text.len());
+            Some((change.kind(), first..end))
+        })
+        .collect()
+}
+
+/// Which of the compare view's two editors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pane {
+    Left,
+    Right,
+}
+
+impl Pane {
+    fn index(self) -> usize {
+        match self {
+            Pane::Left => 0,
+            Pane::Right => 1,
+        }
+    }
+}
+
+/// Keeps two editors' vertical scroll in step without feeding back: an editor
+/// reports its offset after each update, and this says what the other should
+/// be set to, if anything.
+///
+/// Setting an editor's offset notifies it at once, while the offset only
+/// applies at its next layout: the first report after a set is what it had
+/// before, so it is skipped; the one after is the offset it ended on.
+#[derive(Debug, Default)]
+pub struct ScrollMirror {
+    /// The last offset each editor is known to be at (reported, or set).
+    seen: [Option<f32>; 2],
+    /// An editor that was just set: its next report is not its own scroll.
+    awaiting: [bool; 2],
+}
+
+impl ScrollMirror {
+    /// `from` reports scroll offset `y`; the offset to set on the other
+    /// editor, or `None` when `y` is not a scroll of its own.
+    pub fn follow(&mut self, from: Pane, y: f32) -> Option<f32> {
+        let near = |known: Option<f32>| known.is_some_and(|known| (known - y).abs() < 0.5);
+        let (this, other) = (from.index(), 1 - from.index());
+        if std::mem::take(&mut self.awaiting[this]) || near(self.seen[this]) {
+            return None;
+        }
+        self.seen[this] = Some(y);
+        if near(self.seen[other]) {
+            return None;
+        }
+        self.seen[other] = Some(y);
+        self.awaiting[other] = true;
+        Some(y)
+    }
+}
+
+/// What `git diff --no-index` over two files says (exit code `code`, `None`
+/// when it was killed): 0 is identical, 1 is "they differ" (not an error).
+pub fn no_index_changes(code: Option<i32>, stdout: &str) -> Result<Vec<Change>, String> {
+    match code {
+        Some(0) => Ok(Vec::new()),
+        Some(1) => Ok(changes(stdout)),
+        Some(code) => Err(format!("git diff exited with {code}")),
+        None => Err("git diff was stopped".to_string()),
+    }
 }
 
 /// The two start lines of an `@@ -a[,b] +c[,d] @@` header.
@@ -363,5 +458,77 @@ mod tests {
     fn hunk_headers_without_counts_mean_one_line() {
         let p = format!("{HEAD}@@ -3 +3 @@\n-a\n+b\n");
         assert_eq!(changes(&p), vec![change(3, 1, 3, 1)]);
+    }
+
+    #[test]
+    fn bands_cover_whole_lines_of_each_side() {
+        let head = "a\nb\nc\nd\n";
+        let local = "a\nB\nB2\nc\n";
+        let changes = [change(2, 1, 2, 2), change(4, 1, 5, 0)];
+        let left = bands(head, &changes, Side::Original);
+        assert_eq!(left, vec![(Kind::Modified, 2..4), (Kind::Removed, 6..8)]);
+        let right = bands(local, &changes, Side::Local);
+        assert_eq!(right, vec![(Kind::Modified, 2..7)]);
+        assert_eq!(&local[2..7], "B\nB2\n");
+    }
+
+    #[test]
+    fn bands_keep_crlf_pairs_whole_and_end_at_a_last_line_without_newline() {
+        let text = "a\r\nb\r\nc";
+        let found = bands(text, &[change(0, 0, 2, 1), change(0, 0, 3, 1)], Side::Local);
+        assert_eq!(found, vec![(Kind::Added, 3..6), (Kind::Added, 6..7)]);
+        assert_eq!(&text[3..6], "b\r\n");
+    }
+
+    #[test]
+    fn bands_skip_lines_the_text_does_not_have() {
+        assert!(bands("a\n", &[change(0, 0, 5, 2)], Side::Local).is_empty());
+        assert!(bands("", &[change(0, 0, 1, 1)], Side::Local).is_empty());
+        assert!(bands("a\n", &[change(0, 0, 0, 1)], Side::Local).is_empty());
+        // A line count that runs past the end clips to it.
+        assert_eq!(
+            bands("a\nb\n", &[change(0, 0, 2, 9)], Side::Local),
+            vec![(Kind::Added, 2..4)]
+        );
+    }
+
+    #[test]
+    fn a_scroll_of_one_editor_moves_the_other_once() {
+        let mut mirror = ScrollMirror::default();
+        assert_eq!(mirror.follow(Pane::Left, -40.), Some(-40.));
+        // The follower reports what it had before laying out, then the value
+        // it was given: neither is a scroll of its own.
+        assert_eq!(mirror.follow(Pane::Right, 0.), None);
+        assert_eq!(mirror.follow(Pane::Right, -40.), None);
+        // Same offset again (a cursor blink, a keystroke) moves nothing.
+        assert_eq!(mirror.follow(Pane::Left, -40.), None);
+        // Now the right one is scrolled by the user.
+        assert_eq!(mirror.follow(Pane::Right, -90.), Some(-90.));
+        assert_eq!(mirror.follow(Pane::Left, -40.), None);
+        assert_eq!(mirror.follow(Pane::Left, -90.), None);
+    }
+
+    #[test]
+    fn a_follower_that_cannot_go_as_far_pulls_the_driver_back_and_settles() {
+        let mut mirror = ScrollMirror::default();
+        assert_eq!(mirror.follow(Pane::Left, -500.), Some(-500.));
+        assert_eq!(mirror.follow(Pane::Right, 0.), None);
+        // The shorter right editor clamps; the left one follows it and stops.
+        assert_eq!(mirror.follow(Pane::Right, -300.), Some(-300.));
+        assert_eq!(mirror.follow(Pane::Left, -500.), None);
+        assert_eq!(mirror.follow(Pane::Left, -300.), None);
+        assert_eq!(mirror.follow(Pane::Right, -300.), None);
+    }
+
+    #[test]
+    fn git_no_index_exit_codes() {
+        let patch = format!("{HEAD}@@ -1 +1 @@\n-a\n+b\n");
+        assert_eq!(no_index_changes(Some(0), ""), Ok(vec![]));
+        assert_eq!(
+            no_index_changes(Some(1), &patch),
+            Ok(vec![change(1, 1, 1, 1)])
+        );
+        assert!(no_index_changes(Some(128), "").is_err());
+        assert!(no_index_changes(None, &patch).is_err());
     }
 }

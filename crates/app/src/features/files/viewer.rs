@@ -38,6 +38,12 @@ use crate::shared::language;
 use crate::shared::pane::{CloseViewer, ShowInPane};
 use crate::shared::ui;
 
+// "Edit here": the diff as two editors (see its module). A child of this
+// module so it works on `FileView`'s own state.
+mod compare;
+
+use compare::Compare;
+
 actions!(file_view, [Save, NextChange, PreviousChange]);
 
 /// Key context of a file pane, where ⌘S saves.
@@ -56,6 +62,8 @@ enum Body {
     Loading,
     Code(Entity<EditorState>),
     Diff(Entity<DiffState>),
+    /// A workspace diff opened for editing: HEAD beside the Local file.
+    Compare(Box<Compare>),
     Notice {
         icon: IconName,
         title: SharedString,
@@ -66,6 +74,17 @@ enum Body {
         /// header keeps the ⚙ menu to switch it back.
         ignored: bool,
     },
+}
+
+impl Body {
+    /// The editor `Editing` works on: the file's, or the compare view's Local.
+    fn editor(&self) -> Option<&Entity<EditorState>> {
+        match self {
+            Body::Code(editor) => Some(editor),
+            Body::Compare(compare) => Some(&compare.local),
+            _ => None,
+        }
+    }
 }
 
 /// Header facts, filled as the content loads.
@@ -135,6 +154,9 @@ pub struct FileView {
     /// This pane is the diff's own window (see `window.rs`): it does not
     /// offer another.
     separate: bool,
+    /// Whether the header offers "Edit here" over a workspace diff (a host
+    /// that would drop the buffer without asking turns it off).
+    edit_here: bool,
 }
 
 /// What a file pane asks of whoever hosts it.
@@ -467,6 +489,7 @@ impl FileView {
             collapse_unchanged: true,
             full_context: false,
             separate: false,
+            edit_here: true,
         };
         // Stat before reading: a write in between shows up as a change.
         let stamp = stamp_of(&this.path);
@@ -722,6 +745,7 @@ impl FileView {
             collapse_unchanged: choices.collapsed,
             full_context: false,
             separate: false,
+            edit_here: true,
         };
         this.load_diff(false, window, cx);
         this
@@ -835,7 +859,12 @@ impl FileView {
         if let Some(short) = &self.commit {
             format!("{name} · {short}").into()
         } else if self.diff {
-            format!("{name} · diff").into()
+            let mark = if self.edit.as_ref().is_some_and(|e| e.dirty) {
+                " •"
+            } else {
+                ""
+            };
+            format!("{name} · diff{mark}").into()
         } else if self.edit.as_ref().is_some_and(|e| e.dirty) {
             format!("{name} •").into()
         } else {
@@ -925,15 +954,16 @@ impl FileView {
     }
 
     /// Move to the next or previous change, wrapping, and scroll to it.
-    fn step_change(&mut self, forward: bool, cx: &mut Context<Self>) {
+    fn step_change(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(at) = diff_changes::step(self.current, self.changes.len(), forward) else {
             return;
         };
-        self.go_to_change(at, cx);
+        self.go_to_change(at, window, cx);
     }
 
-    /// Make change `at` the current one and scroll the diff to it.
-    fn go_to_change(&mut self, at: usize, cx: &mut Context<Self>) {
+    /// Make change `at` the current one and scroll the diff to it (in the
+    /// compare view, the Local cursor goes there).
+    fn go_to_change(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(change) = self.changes.get(at) else {
             return;
         };
@@ -947,15 +977,23 @@ impl FileView {
             let position = DiffLinePosition::new(self.diff_key.clone(), side, line as usize);
             state.update(cx, |state, cx| state.scroll_to_line(position, cx));
         }
+        let change = *change;
+        self.show_change_in_compare(&change, window, cx);
         cx.notify();
     }
 
-    fn next_change(&mut self, _: &NextChange, _: &mut Window, cx: &mut Context<Self>) {
-        self.step_change(true, cx);
+    fn next_change(&mut self, _: &NextChange, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_change(true, window, cx);
     }
 
-    fn previous_change(&mut self, _: &PreviousChange, _: &mut Window, cx: &mut Context<Self>) {
-        self.step_change(false, cx);
+    fn previous_change(&mut self, _: &PreviousChange, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_change(false, window, cx);
+    }
+
+    /// Let the host decide whether the header offers "Edit here" (see
+    /// `edit_here`).
+    pub fn set_edit_here(&mut self, on: bool) {
+        self.edit_here = on;
     }
 
     /// A line clicked in the diff makes its change the current one.
@@ -1018,6 +1056,8 @@ impl FileView {
 
     fn render_sides(&self, cx: &App) -> impl IntoElement {
         let (left, right) = self.side_labels(cx);
+        // The compare view always shows two sides.
+        let split = self.diff_mode == DiffMode::Split || matches!(self.body, Body::Compare(_));
         let label = |text: String| {
             div()
                 .min_w_0()
@@ -1033,7 +1073,7 @@ impl FileView {
             .px_4()
             .py_1()
             .gap_2()
-            .child(if self.diff_mode == DiffMode::Split {
+            .child(if split {
                 h_flex()
                     .flex_1()
                     .min_w_0()
@@ -1168,7 +1208,7 @@ impl FileView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (Body::Code(editor), Some(edit)) = (&self.body, self.edit.as_mut()) else {
+        let (Some(editor), Some(edit)) = (self.body.editor(), self.edit.as_mut()) else {
             return;
         };
         // A save started meanwhile: its own stamp wins.
@@ -1198,11 +1238,12 @@ impl FileView {
         }
         self.refresh_dirty(cx);
         self.schedule_preview(cx);
+        self.schedule_recompute(Duration::ZERO, cx);
     }
 
     /// Recompute the dirty flag and line count from the buffer.
     fn refresh_dirty(&mut self, cx: &mut Context<Self>) {
-        let (Body::Code(editor), Some(edit)) = (&self.body, self.edit.as_mut()) else {
+        let (Some(editor), Some(edit)) = (self.body.editor(), self.edit.as_mut()) else {
             return;
         };
         let buffer = editor.read(cx).text();
@@ -1212,8 +1253,8 @@ impl FileView {
     }
 
     /// Write the buffer to disk off the UI thread.
-    fn save(&mut self, _: &Save, _: &mut Window, cx: &mut Context<Self>) {
-        let (Body::Code(editor), Some(edit)) = (&self.body, self.edit.as_mut()) else {
+    fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(editor), Some(edit)) = (self.body.editor(), self.edit.as_mut()) else {
             return;
         };
         if edit.saving || !edit.dirty {
@@ -1224,13 +1265,15 @@ impl FileView {
         edit.saving = true;
         let text = editor.read(cx).text().clone();
         let path = self.path.clone();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let job_text = text.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move { save_rope(&path, &job_text) })
                 .await;
-            let _ = this.update(cx, |this, cx| this.finish_save(text, result, cx));
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.finish_save(text, result, window, cx)
+            });
         })
         .detach();
         cx.notify();
@@ -1240,12 +1283,14 @@ impl FileView {
         &mut self,
         text: Rope,
         result: io::Result<Option<Stamp>>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(edit) = self.edit.as_mut() else {
             return;
         };
         edit.saving = false;
+        let saved = result.is_ok();
         match result {
             Ok(stamp) => {
                 self.meta.size = Some(text.len() as u64);
@@ -1268,11 +1313,12 @@ impl FileView {
             }
         }
         self.refresh_dirty(cx);
+        self.saved_in_compare(saved, window, cx);
     }
 
     /// Conflict banner: drop the edits for the file on disk.
     fn reload_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Body::Code(editor), Some(edit)) = (&self.body, self.edit.as_mut()) else {
+        let (Some(editor), Some(edit)) = (self.body.editor(), self.edit.as_mut()) else {
             return;
         };
         let Some(Banner::Conflict(text)) = edit.banner.take() else {
@@ -1282,6 +1328,7 @@ impl FileView {
         edit.saved = editor.read(cx).text().clone();
         self.refresh_dirty(cx);
         self.schedule_preview(cx);
+        self.schedule_recompute(Duration::ZERO, cx);
     }
 
     /// Conflict banner: keep editing; the disk text becomes the baseline, so
@@ -1502,6 +1549,11 @@ impl FileView {
         let just_saved = edit.is_some_and(|e| e.just_saved) && !dirty;
         let mode = self.markdown.as_ref().map(|m| m.mode);
         let diff_mode = matches!(self.body, Body::Diff(_)).then_some(self.diff_mode);
+        // ↑ ↓ and the count also serve the compare view; "Edit here" is
+        // offered over the diff and stays while editing.
+        let comparing = matches!(self.body, Body::Compare(_));
+        let navigates = diff_mode.is_some() || comparing;
+        let offers_edit_here = self.offers_edit_here();
         let toggle_labels: &[&str] = match (mode, diff_mode) {
             (Some(_), _) => &MdMode::LABELS,
             (None, Some(_)) => &DIFF_LABELS,
@@ -1512,6 +1564,7 @@ impl FileView {
         // The compact mode menu remains usable. A diff adds ↑ ↓ ✎, the
         // fold button and the ⚙ menu; a diff notice (no differences left
         // under an ignore mode, say) keeps only the ⚙ menu to switch back.
+        // "Edit here" adds one, and the compare view keeps ↑ ↓ with it.
         let gear = offers_gear(
             self.diff,
             diff_mode.is_some(),
@@ -1520,8 +1573,11 @@ impl FileView {
         let action_count = 2
             + usize::from(edit.is_some())
             + usize::from(has_mode)
+            + usize::from(offers_edit_here)
             + if diff_mode.is_some() {
                 5
+            } else if comparing {
+                2
             } else {
                 usize::from(gear)
             };
@@ -1538,7 +1594,7 @@ impl FileView {
         let full_mode = has_mode && !stacked && budget.take((full_mode_width - 28.).max(0.));
         // A diff's count comes right after its mode: it is what the viewer
         // is about, so the chips and the path yield before it does.
-        let differences = (diff_mode.is_some() && !self.changes.is_empty()).then(|| {
+        let differences = (navigates && !self.changes.is_empty()).then(|| {
             let n = self.changes.len();
             let unit = language::text(
                 cx,
@@ -1765,7 +1821,7 @@ impl FileView {
             },
         );
         let actions = ui::header_actions()
-            .when(diff_mode.is_some(), |d| {
+            .when(navigates, |d| {
                 d.child(
                     ActionButton::new("file-view-previous-change")
                         .ghost()
@@ -1773,7 +1829,9 @@ impl FileView {
                         .icon(Icon::new(IconName::ArrowUp))
                         .tooltip(previous_tip)
                         .disabled(no_changes)
-                        .on_click(cx.listener(|this, _, _, cx| this.step_change(false, cx))),
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.step_change(false, window, cx)),
+                        ),
                 )
                 .child(
                     ActionButton::new("file-view-next-change")
@@ -1782,9 +1840,13 @@ impl FileView {
                         .icon(Icon::new(IconName::ArrowDown))
                         .tooltip(next_tip)
                         .disabled(no_changes)
-                        .on_click(cx.listener(|this, _, _, cx| this.step_change(true, cx))),
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.step_change(true, window, cx)),
+                        ),
                 )
-                .child(
+            })
+            .when(diff_mode.is_some(), |d| {
+                d.child(
                     ActionButton::new("file-view-edit-change")
                         .ghost()
                         .xsmall()
@@ -1809,6 +1871,7 @@ impl FileView {
                         })),
                 )
             })
+            .when(offers_edit_here, |d| d.child(self.edit_here_button(cx)))
             .when_some(mode, |d, mode| {
                 let view = cx.entity().downgrade();
                 d.child(ui::adaptive_segmented(
@@ -1917,6 +1980,27 @@ impl FileView {
                     .child(actions)
                     .into_any_element()
             })
+    }
+
+    /// `content` with the overview stripe at its right: one mark per change.
+    fn stripe_beside(&self, content: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        let marks = diff_changes::marks(&self.changes, self.patch_lines, overview::MIN_FRACTION);
+        let tips = self
+            .changes
+            .iter()
+            .zip(&marks)
+            .map(|(change, mark)| overview::tip(cx, change, mark.kind))
+            .collect();
+        let view = cx.entity().downgrade();
+        h_flex()
+            .size_full()
+            .child(div().flex_1().min_w_0().h_full().child(content))
+            .when(!marks.is_empty(), |d| {
+                d.child(overview::stripe(&marks, tips, move |at, window, cx| {
+                    let _ = view.update(cx, |this, cx| this.go_to_change(at, window, cx));
+                }))
+            })
+            .into_any_element()
     }
 
     /// The outside-write or save-error notice above the buffer, tinted, with
@@ -2036,6 +2120,7 @@ impl Focusable for FileView {
             // The pane itself, so the mode decides where focus lands.
             Body::Code(_) if self.markdown.is_some() => self.focus.clone(),
             Body::Code(editor) => editor.focus_handle(cx),
+            Body::Compare(compare) => compare.local.focus_handle(cx),
             Body::Diff(state) => state.focus_handle(cx),
             _ => self.focus.clone(),
         }
@@ -2101,25 +2186,9 @@ impl Render for FileView {
                     .size_full();
                 // The stripe sits right of the diff, so the kit's own scrollbar
                 // (at the diff's right edge) stays whole and clickable.
-                let marks =
-                    diff_changes::marks(&self.changes, self.patch_lines, overview::MIN_FRACTION);
-                let tips = self
-                    .changes
-                    .iter()
-                    .zip(&marks)
-                    .map(|(change, mark)| overview::tip(cx, change, mark.kind))
-                    .collect();
-                let view = cx.entity().downgrade();
-                h_flex()
-                    .size_full()
-                    .child(div().flex_1().min_w_0().h_full().child(diff))
-                    .when(!marks.is_empty(), |d| {
-                        d.child(overview::stripe(&marks, tips, move |at, _, cx| {
-                            let _ = view.update(cx, |this, cx| this.go_to_change(at, cx));
-                        }))
-                    })
-                    .into_any_element()
+                self.stripe_beside(diff.into_any_element(), cx)
             }
+            Body::Compare(compare) => self.render_compare(compare, cx),
             Body::Notice {
                 icon,
                 title,
@@ -2183,7 +2252,7 @@ impl Render for FileView {
             .when_some(banner, |d, banner| {
                 d.child(ui::appear("file-view-banner", banner))
             })
-            .when(matches!(self.body, Body::Diff(_)), |d| {
+            .when(matches!(self.body, Body::Diff(_) | Body::Compare(_)), |d| {
                 d.child(self.render_sides(cx))
             })
             .child(div().flex_1().min_h_0().overflow_hidden().child(body))
