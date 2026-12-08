@@ -1,9 +1,13 @@
 //! Configuration › Dictation's pure rules: how a model's size, word error
 //! rate, languages and a download's progress read, which sentence says how
 //! the engine stands, the CPU threads stepper's bounds, and which actions
-//! each state allows. The settings and the state themselves are the
-//! server's (`pi_rpc::remote::dictation`); the app mirrors the state here as
-//! [`Phase`] so these rules stay free of the protocol.
+//! each state allows; and the Language page's: a language code's name in
+//! the interface language ([`language_name`]), the lists it offers
+//! ([`language_choices`], [`preferred_additions`]) and whether preferred
+//! languages can be chosen ([`preferred_state`]). The settings and the
+//! state themselves are the server's (`pi_rpc::remote::dictation`); the app
+//! mirrors the state here as [`Phase`] so these rules stay free of the
+//! protocol.
 //!
 //! Then the microphone's (the composer's mic and the page's Test): what it
 //! hears turned into what the server takes ([`downmix`], [`Resampler`],
@@ -217,6 +221,230 @@ pub fn model_actions(state: ModelState) -> ModelActions {
 /// asked for waits its turn (`waiting`), and the server answers.
 pub fn cancel_downloads(downloading: bool, waiting: bool, connected: bool) -> bool {
     connected && (downloading || waiting)
+}
+
+/// The language identification model's download target: the server fetches
+/// it on its own the first time preferred languages are saved, and the
+/// catalog doesn't list it, so the page names it itself.
+pub const LANGID_TARGET: &str = "lang-id-voxlingua107-ecapa-q8_0";
+
+/// Its download size (VoxLingua107 ECAPA, Q8_0), as the server pins it.
+pub const LANGID_BYTES: u64 = 26_693_632;
+
+/// Each language code the catalog's models use, with its name in English
+/// and in Spanish (the interface's languages).
+const LANGUAGE_NAMES: &[(&str, &str, &str)] = &[
+    ("af", "Afrikaans", "Afrikáans"),
+    ("am", "Amharic", "Amárico"),
+    ("ar", "Arabic", "Árabe"),
+    ("as", "Assamese", "Asamés"),
+    ("az", "Azerbaijani", "Azerbaiyano"),
+    ("ba", "Bashkir", "Baskir"),
+    ("be", "Belarusian", "Bielorruso"),
+    ("bg", "Bulgarian", "Búlgaro"),
+    ("bn", "Bengali", "Bengalí"),
+    ("bo", "Tibetan", "Tibetano"),
+    ("br", "Breton", "Bretón"),
+    ("bs", "Bosnian", "Bosnio"),
+    ("ca", "Catalan", "Catalán"),
+    ("cs", "Czech", "Checo"),
+    ("cy", "Welsh", "Galés"),
+    ("da", "Danish", "Danés"),
+    ("de", "German", "Alemán"),
+    ("el", "Greek", "Griego"),
+    ("en", "English", "Inglés"),
+    ("es", "Spanish", "Español"),
+    ("et", "Estonian", "Estonio"),
+    ("eu", "Basque", "Euskera"),
+    ("fa", "Persian", "Persa"),
+    ("fi", "Finnish", "Finés"),
+    ("fil", "Filipino", "Filipino"),
+    ("fo", "Faroese", "Feroés"),
+    ("fr", "French", "Francés"),
+    ("gl", "Galician", "Gallego"),
+    ("gu", "Gujarati", "Guyaratí"),
+    ("ha", "Hausa", "Hausa"),
+    ("haw", "Hawaiian", "Hawaiano"),
+    ("he", "Hebrew", "Hebreo"),
+    ("hi", "Hindi", "Hindi"),
+    ("hr", "Croatian", "Croata"),
+    ("ht", "Haitian Creole", "Criollo haitiano"),
+    ("hu", "Hungarian", "Húngaro"),
+    ("hy", "Armenian", "Armenio"),
+    ("id", "Indonesian", "Indonesio"),
+    ("is", "Icelandic", "Islandés"),
+    ("it", "Italian", "Italiano"),
+    ("ja", "Japanese", "Japonés"),
+    // Whisper's code for Javanese (ISO 639-1 says `jv`).
+    ("jw", "Javanese", "Javanés"),
+    ("ka", "Georgian", "Georgiano"),
+    ("kk", "Kazakh", "Kazajo"),
+    ("km", "Khmer", "Jemer"),
+    ("kn", "Kannada", "Canarés"),
+    ("ko", "Korean", "Coreano"),
+    ("la", "Latin", "Latín"),
+    ("lb", "Luxembourgish", "Luxemburgués"),
+    ("ln", "Lingala", "Lingala"),
+    ("lo", "Lao", "Lao"),
+    ("lt", "Lithuanian", "Lituano"),
+    ("lv", "Latvian", "Letón"),
+    ("mg", "Malagasy", "Malgache"),
+    ("mi", "Maori", "Maorí"),
+    ("mk", "Macedonian", "Macedonio"),
+    ("ml", "Malayalam", "Malayalam"),
+    ("mn", "Mongolian", "Mongol"),
+    ("mr", "Marathi", "Maratí"),
+    ("ms", "Malay", "Malayo"),
+    ("mt", "Maltese", "Maltés"),
+    ("my", "Burmese", "Birmano"),
+    ("ne", "Nepali", "Nepalí"),
+    ("nl", "Dutch", "Neerlandés"),
+    ("nn", "Norwegian Nynorsk", "Noruego nynorsk"),
+    ("no", "Norwegian", "Noruego"),
+    ("oc", "Occitan", "Occitano"),
+    ("pa", "Punjabi", "Panyabí"),
+    ("pl", "Polish", "Polaco"),
+    ("ps", "Pashto", "Pastún"),
+    ("pt", "Portuguese", "Portugués"),
+    ("ro", "Romanian", "Rumano"),
+    ("ru", "Russian", "Ruso"),
+    ("sa", "Sanskrit", "Sánscrito"),
+    ("sd", "Sindhi", "Sindi"),
+    ("si", "Sinhala", "Cingalés"),
+    ("sk", "Slovak", "Eslovaco"),
+    ("sl", "Slovenian", "Esloveno"),
+    ("sn", "Shona", "Shona"),
+    ("so", "Somali", "Somalí"),
+    ("sq", "Albanian", "Albanés"),
+    ("sr", "Serbian", "Serbio"),
+    ("su", "Sundanese", "Sundanés"),
+    ("sv", "Swedish", "Sueco"),
+    ("sw", "Swahili", "Suajili"),
+    ("ta", "Tamil", "Tamil"),
+    ("te", "Telugu", "Telugu"),
+    ("tg", "Tajik", "Tayiko"),
+    ("th", "Thai", "Tailandés"),
+    ("tk", "Turkmen", "Turcomano"),
+    ("tl", "Tagalog", "Tagalo"),
+    ("tr", "Turkish", "Turco"),
+    ("tt", "Tatar", "Tártaro"),
+    ("uk", "Ukrainian", "Ucraniano"),
+    ("ur", "Urdu", "Urdu"),
+    ("uz", "Uzbek", "Uzbeko"),
+    ("vi", "Vietnamese", "Vietnamita"),
+    ("yi", "Yiddish", "Yidis"),
+    ("yo", "Yoruba", "Yoruba"),
+    ("yue", "Cantonese", "Cantonés"),
+    ("zh", "Chinese", "Chino"),
+];
+
+/// The name of the language `code` (`es`, `en-US`) in the interface
+/// language `ui`: "Spanish", "English (US)" in English; "Español",
+/// "Inglés (US)" in Spanish. Any other interface language reads English;
+/// a code the table doesn't know reads as itself.
+pub fn language_name(code: &str, ui: &str) -> String {
+    let (base, region) = match code.split_once('-') {
+        Some((base, region)) => (base, Some(region)),
+        None => (code, None),
+    };
+    let Some(&(_, english, spanish)) = LANGUAGE_NAMES
+        .iter()
+        .find(|(known, _, _)| known.eq_ignore_ascii_case(base))
+    else {
+        return code.to_string();
+    };
+    let name = if ui == "es" { spanish } else { english };
+    match region {
+        Some(region) => format!("{name} ({})", region.to_ascii_uppercase()),
+        None => name.to_string(),
+    }
+}
+
+/// A name as it sorts: lowercase, an accented letter as its letter.
+fn sort_key(name: &str) -> String {
+    name.to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'á' | 'à' | 'â' | 'ä' | 'ã' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'ö' | 'õ' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ñ' => 'n',
+            'ç' => 'c',
+            other => other,
+        })
+        .collect()
+}
+
+/// One entry of a language list: the code saved, the name shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LanguageChoice {
+    pub code: String,
+    pub name: String,
+}
+
+/// The languages a list offers: each of `codes` (the model's) and of
+/// `keep` (chosen earlier, though the model may not list them), once,
+/// named in `ui` and in the order of their names.
+pub fn language_choices(codes: &[String], keep: &[String], ui: &str) -> Vec<LanguageChoice> {
+    let mut choices: Vec<LanguageChoice> = Vec::new();
+    for code in codes.iter().chain(keep) {
+        if !choices.iter().any(|choice| &choice.code == code) {
+            choices.push(LanguageChoice {
+                code: code.clone(),
+                name: language_name(code, ui),
+            });
+        }
+    }
+    choices.sort_by_cached_key(|choice| (sort_key(&choice.name), choice.code.clone()));
+    choices
+}
+
+/// What Add language offers: the model's languages not preferred yet.
+pub fn preferred_additions(
+    codes: &[String],
+    preferred: &[String],
+    ui: &str,
+) -> Vec<LanguageChoice> {
+    let open: Vec<String> = codes
+        .iter()
+        .filter(|code| !preferred.contains(code))
+        .cloned()
+        .collect();
+    language_choices(&open, &[], ui)
+}
+
+/// Whether preferred languages can be chosen now, or why not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreferredState {
+    /// Automatic detection with a model that takes a language hint.
+    Open,
+    /// No model chosen (or the catalog doesn't know it yet).
+    NoModel,
+    /// The model detects the language on its own: a hint changes nothing.
+    DetectsAlone,
+    /// A fixed language is chosen: detection doesn't run.
+    Fixed,
+}
+
+/// Whether preferred languages apply: a chosen model that takes a language
+/// hint (`loaded_hint`, what the loaded model's worker found, wins over
+/// `catalog_hint`, what the catalog says of the chosen model; neither known
+/// counts as no model) and Automatic (`automatic`).
+pub fn preferred_state(
+    model_chosen: bool,
+    loaded_hint: Option<bool>,
+    catalog_hint: Option<bool>,
+    automatic: bool,
+) -> PreferredState {
+    match loaded_hint.or(catalog_hint) {
+        _ if !model_chosen => PreferredState::NoModel,
+        None => PreferredState::NoModel,
+        Some(false) => PreferredState::DetectsAlone,
+        Some(true) if !automatic => PreferredState::Fixed,
+        Some(true) => PreferredState::Open,
+    }
 }
 
 /// Interleaved frames of `channels` channels averaged into one, added to
@@ -730,6 +958,131 @@ impl ShortcutKeys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn codes(list: &[&str]) -> Vec<String> {
+        list.iter().map(|code| code.to_string()).collect()
+    }
+
+    /// S13: a language reads by its name in the interface language, a
+    /// region after it; any other interface language reads English, and a
+    /// code nobody named reads as itself.
+    #[test]
+    fn a_language_reads_by_its_name_in_the_interface_language() {
+        assert_eq!(language_name("es", "en"), "Spanish");
+        assert_eq!(language_name("es", "es"), "Español");
+        assert_eq!(language_name("en", "es"), "Inglés");
+        assert_eq!(language_name("de", "fr"), "German");
+        assert_eq!(language_name("yue", "en"), "Cantonese");
+        assert_eq!(language_name("fil", "es"), "Filipino");
+        assert_eq!(language_name("en-US", "en"), "English (US)");
+        assert_eq!(language_name("pt-br", "es"), "Portugués (BR)");
+        assert_eq!(language_name("ES", "en"), "Spanish");
+        assert_eq!(language_name("xx", "en"), "xx");
+        assert_eq!(language_name("xx-YY", "es"), "xx-YY");
+    }
+
+    /// Every code the catalog's models use has a name in both languages,
+    /// and the table names each code once.
+    #[test]
+    fn every_catalog_language_has_a_name() {
+        let catalog = "af am ar as az ba be bg bn bo br bs ca cs cy da de el en es et eu fa fi \
+            fil fo fr gl gu ha haw he hi hr ht hu hy id is it ja jw ka kk km kn ko la lb ln lo \
+            lt lv mg mi mk ml mn mr ms mt my ne nl nn no oc pa pl ps pt ro ru sa sd si sk sl sn \
+            so sq sr su sv sw ta te tg th tk tl tr tt uk ur uz vi yi yo yue zh";
+        for code in catalog.split_whitespace() {
+            for ui in ["en", "es"] {
+                assert_ne!(language_name(code, ui), code, "{code} in {ui}");
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (code, _, _) in LANGUAGE_NAMES {
+            assert!(seen.insert(*code), "{code} named twice");
+        }
+    }
+
+    /// S13: the list holds each of the model's languages and the ones kept
+    /// (a fixed language the model doesn't list), once, in the order of
+    /// their names in the interface language, accents read as their
+    /// letters ("Árabe" before "Búlgaro").
+    #[test]
+    fn the_language_list_is_ordered_by_name_and_keeps_the_chosen_one() {
+        let model = codes(&["en", "es", "ar", "bg", "es"]);
+        let names = |list: Vec<LanguageChoice>| {
+            list.into_iter()
+                .map(|choice| format!("{}={}", choice.code, choice.name))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(language_choices(&model, &[], "en")),
+            ["ar=Arabic", "bg=Bulgarian", "en=English", "es=Spanish"]
+        );
+        assert_eq!(
+            names(language_choices(&model, &codes(&["en-US"]), "es")),
+            [
+                "ar=Árabe",
+                "bg=Búlgaro",
+                "es=Español",
+                "en=Inglés",
+                "en-US=Inglés (US)"
+            ]
+        );
+        assert_eq!(
+            names(language_choices(&model, &codes(&["es"]), "en")).len(),
+            4,
+            "a kept language the model lists shows once"
+        );
+        assert!(language_choices(&[], &[], "en").is_empty());
+    }
+
+    /// S13: Add language offers only the model's languages not preferred
+    /// yet.
+    #[test]
+    fn add_language_offers_the_model_languages_not_preferred_yet() {
+        let model = codes(&["en", "es", "fr"]);
+        let offered = |preferred: &[&str]| {
+            preferred_additions(&model, &codes(preferred), "en")
+                .into_iter()
+                .map(|choice| choice.code)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(offered(&[]), ["en", "fr", "es"]);
+        assert_eq!(offered(&["es", "de"]), ["en", "fr"]);
+        assert!(offered(&["es", "en", "fr"]).is_empty());
+    }
+
+    /// S13: preferred languages apply with a chosen model that takes a
+    /// hint and Automatic; the loaded model's capability wins over the
+    /// catalog's word; otherwise they say why not.
+    #[test]
+    fn preferred_languages_open_only_with_automatic_and_a_model_that_takes_a_hint() {
+        use PreferredState::*;
+        assert_eq!(preferred_state(true, None, Some(true), true), Open);
+        assert_eq!(preferred_state(true, Some(true), Some(false), true), Open);
+        assert_eq!(
+            preferred_state(true, Some(false), Some(true), true),
+            DetectsAlone
+        );
+        assert_eq!(preferred_state(true, None, Some(false), true), DetectsAlone);
+        assert_eq!(preferred_state(true, None, Some(true), false), Fixed);
+        assert_eq!(
+            preferred_state(true, None, Some(false), false),
+            DetectsAlone,
+            "a model that detects alone says so, fixed or not"
+        );
+        assert_eq!(preferred_state(false, None, None, true), NoModel);
+        assert_eq!(
+            preferred_state(false, Some(true), Some(true), true),
+            NoModel
+        );
+        assert_eq!(preferred_state(true, None, None, true), NoModel);
+    }
+
+    /// The language identification model reads as the page says it.
+    #[test]
+    fn the_language_identification_model_size_reads_as_the_catalog_sizes_do() {
+        assert_eq!(model_size(LANGID_BYTES), "25.5 MB");
+        assert_eq!(LANGID_TARGET, "lang-id-voxlingua107-ecapa-q8_0");
+    }
 
     fn bound(keys: &str, action: &str, context: Option<&str>) -> DefaultKey {
         DefaultKey {

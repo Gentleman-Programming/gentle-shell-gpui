@@ -78,7 +78,11 @@ impl SettingsView {
             SettingsPage::IntegrationsMusic => Some(page_.child(self.music_section(cx))),
             SettingsPage::IntegrationsTower => Some(page_.child(self.tower_section(cx))),
             SettingsPage::RemoteAccess => Some(remote_access::render(self, cx)),
-            SettingsPage::Dictation => Some(dictation::render(self, cx)),
+            SettingsPage::DictationModels
+            | SettingsPage::DictationPerformance
+            | SettingsPage::DictationLanguage
+            | SettingsPage::DictationInput
+            | SettingsPage::DictationBubble => Some(dictation::render(self, page, cx)),
             SettingsPage::NotificationsAlerts => Some(page_.child(self.notifications_section(cx))),
             SettingsPage::NotificationsWater => Some(page_.child(self.hydration_section(cx))),
             SettingsPage::Extensions => snapshot.map(|s| page_.child(self.packages_section(s, cx))),

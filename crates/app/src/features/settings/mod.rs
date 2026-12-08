@@ -22,6 +22,7 @@ mod claude;
 mod devices;
 mod diagnostics;
 mod dictation;
+mod dictation_language;
 mod events;
 mod fonts;
 mod hydration;
@@ -335,7 +336,7 @@ impl SettingsView {
             sign_ins: sign_ins::SignIns::default(),
             runs_on: runs_on::RunsOn::new(window, cx),
             remote: remote::RemoteUi::new(window, cx),
-            dictation: dictation::DictationUi::new(window, cx),
+            dictation: dictation::DictationUi::new(cx),
             telemetry: telemetry::TelemetryUi::default(),
         };
         #[cfg(test)]
@@ -466,9 +467,9 @@ impl SettingsView {
         self.keymap.cancel_capture();
         self.dictation.cancel_shortcut_capture();
         if self.page != page {
-            // A Test still recording on Dictation ends as the page goes,
-            // so the microphone never records out of sight.
-            if self.page == SettingsPage::Dictation {
+            // A Test still recording on Dictation's Input ends as the page
+            // goes, so the microphone never records out of sight.
+            if self.page == SettingsPage::DictationInput {
                 crate::features::dictation::cancel_take(cx.entity_id(), cx);
             }
             self.page = page;
@@ -477,8 +478,8 @@ impl SettingsView {
         if page == SettingsPage::UpdatesNews && self.changelog.needs_load() {
             self.load_changelog(cx);
         }
-        // Dictation shows what this machine's server says now.
-        if page == SettingsPage::Dictation {
+        // Dictation's pages show what this machine's server says now.
+        if page.category() == navigation::Category::Dictation {
             crate::features::dictation::refresh(cx);
         }
         self.page_opened(page, cx);

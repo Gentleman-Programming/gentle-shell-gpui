@@ -185,6 +185,8 @@ gpui_kit::assets::icon_assets!(
         Speech,
         HardDriveDownload,
         CirclePower,
+        // Configuration → Dictation → Bubble.
+        MessageCircle,
         // The microphone's take ended without text (`dictation::bubble`).
         MicOff
     ]
@@ -403,6 +405,9 @@ mod tests {
             IconName::Speech,
             IconName::HardDriveDownload,
             IconName::CirclePower,
+            IconName::MessageCircle,
+            IconName::Star,
+            IconName::ChevronDown,
             IconName::Cpu,
             IconName::Gauge,
             IconName::Download,

@@ -148,7 +148,11 @@ pub(super) enum SettingsPage {
     IntegrationsMusic,
     IntegrationsTower,
     RemoteAccess,
-    Dictation,
+    DictationModels,
+    DictationPerformance,
+    DictationLanguage,
+    DictationInput,
+    DictationBubble,
     NotificationsAlerts,
     NotificationsWater,
     Extensions,
@@ -172,7 +176,7 @@ struct PageInfo {
 
 impl SettingsPage {
     /// Every page, in the rail's order.
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 38] = [
         Self::GeneralShell,
         Self::GeneralBackend,
         Self::GeneralWorkspaces,
@@ -197,7 +201,11 @@ impl SettingsPage {
         Self::IntegrationsMusic,
         Self::IntegrationsTower,
         Self::RemoteAccess,
-        Self::Dictation,
+        Self::DictationModels,
+        Self::DictationPerformance,
+        Self::DictationLanguage,
+        Self::DictationInput,
+        Self::DictationBubble,
         Self::NotificationsAlerts,
         Self::NotificationsWater,
         Self::Extensions,
@@ -380,12 +388,42 @@ impl SettingsPage {
                 "settings.nav.remote_access.description",
                 "remote access host hosting listen listening address port reach reachable pair pairing code qr link phone paired devices revoke connections network lan vpn tailscale",
             ),
-            Self::Dictation => (
+            // Models keeps the id of the single page Dictation had, so
+            // whatever pointed at that page lands on the first of its own.
+            Self::DictationModels => (
                 C::Dictation,
                 "settings-nav-dictation-page",
-                "settings.nav.dictation",
-                "settings.nav.dictation.description",
-                "dictation dictate speech voice transcribe transcription transcript stt microphone mic whisper parakeet gguf engine gpu cpu vulkan cuda metal threads keep loaded unload language verbatim clean shortcut hotkey push-to-talk hold",
+                "settings.nav.dictation.models",
+                "settings.nav.dictation.models.description",
+                "dictation dictate speech voice transcribe transcription transcript stt whisper parakeet cohere qwen gguf engine transcribe.cpp model models catalog download delete wer word error rate",
+            ),
+            Self::DictationPerformance => (
+                C::Dictation,
+                "settings-nav-dictation-performance",
+                "settings.nav.dictation.performance",
+                "settings.nav.dictation.performance.description",
+                "dictation performance device gpu cpu vulkan cuda metal threads keep loaded load unload idle memory state",
+            ),
+            Self::DictationLanguage => (
+                C::Dictation,
+                "settings-nav-dictation-language",
+                "settings.nav.dictation.language",
+                "settings.nav.dictation.language.description",
+                "dictation spoken language languages automatic detect detection preferred style verbatim clean filler",
+            ),
+            Self::DictationInput => (
+                C::Dictation,
+                "settings-nav-dictation-input",
+                "settings.nav.dictation.input",
+                "settings.nav.dictation.input.description",
+                "dictation input shortcut hotkey keys push-to-talk hold toggle microphone mic test record recording latency",
+            ),
+            Self::DictationBubble => (
+                C::Dictation,
+                "settings-nav-dictation-bubble",
+                "settings.nav.dictation.bubble",
+                "settings.nav.dictation.bubble.description",
+                "dictation bubble floating wave waves bars recording look style",
             ),
             Self::NotificationsAlerts => (
                 C::Notifications,
@@ -797,20 +835,12 @@ mod tests {
             }
         }
         assert_eq!(order, Category::ALL, "a category's pages sit together");
-        // Remote access, Dictation and Extensions are each their own page;
-        // the others unfold.
+        // Remote access and Extensions are each their own page; the others
+        // unfold.
         let leaves: Vec<_> = Category::ALL.into_iter().filter(|c| !c.unfolds()).collect();
-        assert_eq!(
-            leaves,
-            [
-                Category::RemoteAccess,
-                Category::Dictation,
-                Category::Extensions
-            ]
-        );
+        assert_eq!(leaves, [Category::RemoteAccess, Category::Extensions]);
         assert_eq!(SettingsPage::Extensions.parent_label(), None);
         assert_eq!(SettingsPage::RemoteAccess.parent_label(), None);
-        assert_eq!(SettingsPage::Dictation.parent_label(), None);
         assert_eq!(
             SettingsPage::AppearanceThemes.parent_label(),
             Some("settings.nav.appearance")
@@ -947,25 +977,94 @@ mod tests {
         }
     }
 
+    /// S14: Dictation unfolds into Models, Performance, Language, Input
+    /// and Bubble, in that order, under its own title; Models keeps the id
+    /// of the single page it had.
     #[test]
-    fn searching_for_dictation_lands_on_its_page() {
-        for query in [
-            "dictation",
-            "speech",
-            "transcribe",
-            "microphone",
-            "whisper",
-            "gpu",
-            "verbatim",
-            "keep loaded",
+    fn dictation_unfolds_into_its_five_pages() {
+        let pages: Vec<_> = Category::Dictation.pages().collect();
+        assert_eq!(
+            pages,
+            [
+                SettingsPage::DictationModels,
+                SettingsPage::DictationPerformance,
+                SettingsPage::DictationLanguage,
+                SettingsPage::DictationInput,
+                SettingsPage::DictationBubble,
+            ]
+        );
+        assert!(Category::Dictation.unfolds());
+        assert_eq!(Category::Dictation.id(), "settings-nav-dictation");
+        assert_eq!(
+            SettingsPage::DictationModels.id(),
+            "settings-nav-dictation-page"
+        );
+        let catalog = gentle_core::locale::Catalog::builtin();
+        let names = |language: &str| {
+            pages
+                .iter()
+                .map(|page| catalog.text(language, page.label()).to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names("en"),
+            ["Models", "Performance", "Language", "Input", "Bubble"]
+        );
+        assert_eq!(
+            names("es"),
+            ["Modelos", "Rendimiento", "Idioma", "Entrada", "Burbuja"]
+        );
+        for page in pages {
+            assert_eq!(page.parent_label(), Some("settings.nav.dictation"));
+        }
+    }
+
+    #[test]
+    fn searching_for_dictation_lands_on_the_page_that_shows_it() {
+        for (query, owner) in [
+            ("dictation", SettingsPage::DictationModels),
+            ("speech", SettingsPage::DictationModels),
+            ("transcribe", SettingsPage::DictationModels),
+            ("whisper", SettingsPage::DictationModels),
+            ("parakeet", SettingsPage::DictationModels),
+            ("dictation model", SettingsPage::DictationModels),
+            ("gpu", SettingsPage::DictationPerformance),
+            ("vulkan", SettingsPage::DictationPerformance),
+            ("keep loaded", SettingsPage::DictationPerformance),
+            ("unload", SettingsPage::DictationPerformance),
+            ("dictation threads", SettingsPage::DictationPerformance),
+            ("verbatim", SettingsPage::DictationLanguage),
+            ("preferred languages", SettingsPage::DictationLanguage),
+            ("dictation language", SettingsPage::DictationLanguage),
+            ("spoken language", SettingsPage::DictationLanguage),
+            ("microphone", SettingsPage::DictationInput),
+            ("push-to-talk", SettingsPage::DictationInput),
+            ("dictation shortcut", SettingsPage::DictationInput),
+            ("dictation test", SettingsPage::DictationInput),
+            ("bubble", SettingsPage::DictationBubble),
+            ("dictation waves", SettingsPage::DictationBubble),
         ] {
-            assert_eq!(first(query), Some(SettingsPage::Dictation), "{query:?}");
+            assert_eq!(first(query), Some(owner), "{query:?}");
+        }
+        // Spanish finds them by their Spanish titles.
+        let catalog = gentle_core::locale::Catalog::builtin();
+        let spanish = move |key: &'static str| catalog.text("es", key).to_string();
+        for (query, owner) in [
+            ("dictado rendimiento", SettingsPage::DictationPerformance),
+            ("dictado burbuja", SettingsPage::DictationBubble),
+            ("dictado entrada", SettingsPage::DictationInput),
+        ] {
+            let found = SettingsPage::ALL
+                .into_iter()
+                .find(|page| page.matches_query(query, &spanish));
+            assert_eq!(found, Some(owner), "{query:?}");
         }
         // Where an earlier page already owned a word, it still does.
         for (query, owner) in [
             ("cpu", SettingsPage::GeneralDiagnostics),
             ("language", SettingsPage::AppearanceWorkspace),
             ("model", SettingsPage::ModelsDefaults),
+            ("shortcut", SettingsPage::AppearanceTools),
         ] {
             assert_eq!(first(query), Some(owner), "{query:?}");
         }
