@@ -21,6 +21,8 @@ use pi_rpc::remote::local::{LocalStream, connect_endpoint};
 use pi_rpc::remote::relay as wire;
 use serde_json::Value;
 
+use crate::platform::instance;
+
 /// The id this command asks under: its connection is its own.
 const ID: &str = "1";
 
@@ -40,44 +42,74 @@ pub struct Server {
     pub token: String,
 }
 
-/// The server to ask, from `GENTLE_SHELL_SERVER_SECRET` (`secret`) and
-/// `GENTLE_SHELL_SERVER_ENDPOINT` (`endpoint`): `None` without the first
-/// (the app's own way), and the `{"error"}` to print when they can't be
-/// read: the command never falls back to the app then.
-pub fn server(
-    secret: Option<OsString>,
-    endpoint: Option<OsString>,
-) -> Option<Result<Server, Value>> {
-    let secret = secret.filter(|secret| !secret.is_empty())?;
-    let unreadable = || {
-        error(
-            "no_app",
-            format!(
-                "{} and {} don't name this agent's gentle-shell-server",
-                wire::SERVER_SECRET_ENV,
-                wire::SERVER_ENDPOINT_ENV
-            ),
+/// Where a command's request goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Route {
+    /// The app the agent belongs to, over the instance record (no server
+    /// started the agent).
+    Instance,
+    /// The `gentle-shell-server` that started the agent.
+    Server(Server),
+    /// A server started the agent but its variables can't be read: this
+    /// `{"error"}` is printed, and the command never falls back to the app.
+    Refused(Value),
+}
+
+impl Route {
+    /// The route this process's environment names.
+    pub fn from_env() -> Self {
+        Self::from_vars(
+            std::env::var_os(wire::SERVER_SECRET_ENV),
+            std::env::var_os(wire::SERVER_ENDPOINT_ENV),
         )
-    };
-    let secret = secret.to_str().and_then(wire::server_secret);
-    let endpoint = endpoint.filter(|endpoint| !endpoint.is_empty());
-    Some(match (secret, endpoint) {
-        (Some((session, token)), Some(endpoint)) => Ok(Server {
-            endpoint: endpoint.into(),
-            session: session.to_string(),
-            token: token.to_string(),
-        }),
-        _ => Err(unreadable()),
-    })
+    }
+
+    /// The route `GENTLE_SHELL_SERVER_SECRET` (`secret`) and
+    /// `GENTLE_SHELL_SERVER_ENDPOINT` (`endpoint`) name: the app's own
+    /// without the first (or with it empty, as a terminal's shell gets it).
+    pub fn from_vars(secret: Option<OsString>, endpoint: Option<OsString>) -> Self {
+        let Some(secret) = secret.filter(|secret| !secret.is_empty()) else {
+            return Route::Instance;
+        };
+        let secret = secret.to_str().and_then(wire::server_secret);
+        let endpoint = endpoint.filter(|endpoint| !endpoint.is_empty());
+        match (secret, endpoint) {
+            (Some((session, token)), Some(endpoint)) => Route::Server(Server {
+                endpoint: endpoint.into(),
+                session: session.to_string(),
+                token: token.to_string(),
+            }),
+            _ => Route::Refused(error(
+                "no_app",
+                format!(
+                    "{} and {} don't name this agent's gentle-shell-server",
+                    wire::SERVER_SECRET_ENV,
+                    wire::SERVER_ENDPOINT_ENV
+                ),
+            )),
+        }
+    }
+
+    /// Ask for `request` (already checked) this way: the answer to print,
+    /// or the `{"error"}` to print instead.
+    pub fn ask(&self, request: &Value) -> Result<Value, Value> {
+        match self {
+            Route::Instance => instance::secret(request),
+            Route::Server(at) => ask(at, request),
+            Route::Refused(refused) => Err(refused.clone()),
+        }
+    }
 }
 
 /// Ask `at` for `request` (already checked) and wait for its answer: as
-/// long as the user takes for `ask` and `confirm`. A failure is the
-/// `{"error"}` to print: `no_app` when the server can't be reached,
-/// `no_session` when it refuses the request, `closed` when it closes
-/// before answering, `timeout` when `capabilities` takes too long. An
-/// answer the server makes itself (the agent that asked stopped or
-/// restarted first: `closed`) is an `{"error"}` answer too.
+/// long as the user takes for `ask` and `confirm`. `Ok` is what the user
+/// answered (a value, a cancel, a confirm); every failure is the
+/// `{"error"}` to print: `no_app` when the server can't be reached (or
+/// this command couldn't keep its connection alive), the server's own
+/// kind when it refuses the request (`no_session` when it names none),
+/// `closed` when it closes before answering or ends the request itself
+/// (the agent that asked stopped or restarted first), `timeout` when
+/// `capabilities` takes too long.
 pub fn ask(at: &Server, request: &Value) -> Result<Value, Value> {
     let mut stream = connect_endpoint(&at.endpoint).map_err(|e| {
         error(
@@ -93,14 +125,23 @@ pub fn ask(at: &Server, request: &Value) -> Result<Value, Value> {
     if hello["type"] != "hello" || hello["version"] != pi_rpc::remote::PROTOCOL_VERSION {
         return Err(error("no_app", format!("the server refused: {hello}")));
     }
-    let asked = wire::secret_ask(&at.session, &at.token, ID, request);
-    send(&mut stream, &asked).map_err(unreached)?;
-    // Only `capabilities` answers without the user.
+    // Only `capabilities` answers without the user; anything else waits
+    // on a connection kept alive, or isn't asked: the server would close a
+    // silent one before the user answered.
     let quick = request["op"] == "capabilities";
-    let _ = stream.set_read_timeout(quick.then_some(QUICK));
-    let alive = keep_alive(&stream);
-    let answer = wait(&mut stream, &mut line);
-    alive.store(false, Ordering::SeqCst);
+    let alive = if quick {
+        None
+    } else {
+        Some(keep_alive(stream.try_clone())?)
+    };
+    let asked = wire::secret_ask(&at.session, &at.token, ID, request);
+    let answer = send(&mut stream, &asked).map_err(unreached).and_then(|()| {
+        let _ = stream.set_read_timeout(quick.then_some(QUICK));
+        wait(&mut stream, &mut line)
+    });
+    if let Some(alive) = alive {
+        alive.store(false, Ordering::SeqCst);
+    }
     wipe_bytes(line);
     answer
 }
@@ -125,12 +166,21 @@ fn wait(stream: &mut LocalStream, line: &mut Vec<u8>) -> Result<Value, Value> {
             continue;
         }
         match message["type"].as_str() {
+            // The server's own `{"error"}` answer (the request ended
+            // unanswered) is an error, never the user's answer.
+            Some("secret_answer") if message["answer"].get("error").is_some() => {
+                return Err(message["answer"].take());
+            }
             Some("secret_answer") if message["answer"].is_object() => {
                 return Ok(message["answer"].take());
             }
             Some("error") => {
                 let why = message["message"].as_str().unwrap_or("the server refused");
-                return Err(error("no_session", why));
+                let kind = message["kind"]
+                    .as_str()
+                    .filter(|kind| !kind.is_empty())
+                    .unwrap_or("no_session");
+                return Err(error(kind, why));
             }
             _ => {}
         }
@@ -160,30 +210,39 @@ fn send(stream: &mut LocalStream, message: &Value) -> std::io::Result<()> {
     stream.write_all(&bytes)
 }
 
-/// Send an empty line every [`KEEPALIVE`] on a copy of `stream` until the
-/// flag returned is cleared or a write fails.
-fn keep_alive(stream: &LocalStream) -> Arc<AtomicBool> {
+/// Send an empty line every [`KEEPALIVE`] on `copy` (a copy of the
+/// connection's stream) until the flag returned is cleared or a write
+/// fails. When it can't start (no copy, no thread), the `{"error"}` to
+/// print: asking anyway could leave the user typing for a request the
+/// server already dropped.
+fn keep_alive(copy: std::io::Result<LocalStream>) -> Result<Arc<AtomicBool>, Value> {
+    let unkept = |e: std::io::Error| {
+        error(
+            "no_app",
+            format!("can't keep this command's connection to gentle-shell-server alive: {e}"),
+        )
+    };
+    let mut copy = copy.map_err(unkept)?;
     let alive = Arc::new(AtomicBool::new(true));
-    if let Ok(mut copy) = stream.try_clone() {
-        let flag = alive.clone();
-        let _ = std::thread::Builder::new()
-            .name("secret-keepalive".into())
-            .spawn(move || {
-                let step = Duration::from_millis(250);
-                let mut waited = Duration::ZERO;
-                while flag.load(Ordering::SeqCst) {
-                    std::thread::sleep(step);
-                    waited += step;
-                    if waited >= KEEPALIVE {
-                        waited = Duration::ZERO;
-                        if copy.write_all(b"\n").is_err() {
-                            return;
-                        }
+    let flag = alive.clone();
+    std::thread::Builder::new()
+        .name("secret-keepalive".into())
+        .spawn(move || {
+            let step = Duration::from_millis(250);
+            let mut waited = Duration::ZERO;
+            while flag.load(Ordering::SeqCst) {
+                std::thread::sleep(step);
+                waited += step;
+                if waited >= KEEPALIVE {
+                    waited = Duration::ZERO;
+                    if copy.write_all(b"\n").is_err() {
+                        return;
                     }
                 }
-            });
-    }
-    alive
+            }
+        })
+        .map_err(unkept)?;
+    Ok(alive)
 }
 
 /// Whether a read failed because its timeout ran out (`WouldBlock` on Unix,
@@ -205,7 +264,7 @@ mod tests {
     use pi_rpc::remote::relay as wire;
     use serde_json::{Value, json};
 
-    use super::{Server, ask};
+    use super::{Server, ask, keep_alive};
 
     /// A folder for one test's endpoint, removed when it ends.
     struct Folder(PathBuf);
@@ -300,7 +359,8 @@ mod tests {
         let server = serve(&folder.endpoint(), move |stream| {
             writeln!(stream, "{failed}").unwrap();
         });
-        let answer = ask(&at(&folder), &request()).unwrap();
+        // C10 R2-002: an error, never passed off as the user's answer.
+        let answer = ask(&at(&folder), &request()).unwrap_err();
         assert_eq!(answer, error("closed", "the agent stopped"));
         server.join().unwrap();
 
@@ -311,7 +371,24 @@ mod tests {
             writeln!(stream, "{refused}").unwrap();
         });
         let refused = ask(&at(&folder), &request()).unwrap_err();
-        assert_eq!(refused["error"]["kind"], "no_session");
+        assert_eq!(
+            refused,
+            error(
+                "no_session",
+                "that token is not one of this server's agents'"
+            )
+        );
+        server.join().unwrap();
+
+        // C10 R2-001/R4-002: the server's own kind, when it names one.
+        let folder = Folder::new("kind");
+        let server = serve(&folder.endpoint(), |stream| {
+            let refused = json!({"type": "error", "session": "s1", "id": "1",
+                "kind": "busy", "message": "too many requests wait"});
+            writeln!(stream, "{refused}").unwrap();
+        });
+        let refused = ask(&at(&folder), &request()).unwrap_err();
+        assert_eq!(refused, error("busy", "too many requests wait"));
         server.join().unwrap();
 
         let folder = Folder::new("closes");
@@ -324,11 +401,25 @@ mod tests {
         let unreached = ask(&at(&folder), &request()).unwrap_err();
         assert_eq!(unreached["error"]["kind"], "no_app");
     }
+
+    /// C10 R4-001: a keepalive that can't start is an error that says so,
+    /// which `ask` returns before the request is sent.
+    #[test]
+    fn a_keepalive_that_cant_start_is_a_clear_error() {
+        let refused = keep_alive(Err(std::io::Error::other("no copy"))).unwrap_err();
+        assert_eq!(
+            refused,
+            error(
+                "no_app",
+                "can't keep this command's connection to gentle-shell-server alive: no copy"
+            )
+        );
+    }
 }
 
 #[cfg(test)]
 mod choice {
-    use super::{Server, server};
+    use super::{Route, Server};
 
     /// A7: without the server's variable a command takes the app's own way
     /// (instance IPC); with it, the server's, and a variable that isn't
@@ -336,22 +427,26 @@ mod choice {
     /// way.
     #[test]
     fn the_servers_variable_alone_chooses_the_server() {
-        assert_eq!(server(None, None), None);
-        assert_eq!(server(Some("".into()), Some("/e".into())), None);
+        assert_eq!(Route::from_vars(None, None), Route::Instance);
         assert_eq!(
-            server(Some("s1:t0k".into()), Some("/run/server.sock".into())),
-            Some(Ok(Server {
+            Route::from_vars(Some("".into()), Some("/e".into())),
+            Route::Instance
+        );
+        assert_eq!(
+            Route::from_vars(Some("s1:t0k".into()), Some("/run/server.sock".into())),
+            Route::Server(Server {
                 endpoint: "/run/server.sock".into(),
                 session: "s1".into(),
                 token: "t0k".into(),
-            }))
+            })
         );
         for (secret, endpoint) in [("s1", Some("/e")), ("s1:t0k", None), ("s1:t0k", Some(""))] {
-            let chosen = server(Some(secret.into()), endpoint.map(Into::into));
-            let Some(Err(refused)) = chosen else {
+            let chosen = Route::from_vars(Some(secret.into()), endpoint.map(Into::into));
+            let Route::Refused(refused) = &chosen else {
                 panic!("{secret} {endpoint:?}: {chosen:?}");
             };
             assert_eq!(refused["error"]["kind"], "no_app");
+            assert_eq!(chosen.ask(&serde_json::json!({})), Err(refused.clone()));
         }
     }
 }
