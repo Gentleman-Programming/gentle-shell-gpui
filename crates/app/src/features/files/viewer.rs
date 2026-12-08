@@ -145,6 +145,11 @@ pub struct FileView {
     /// Whether a diff shows its line numbers. Kept across diffs like
     /// `diff_mode`.
     line_numbers: bool,
+    /// Whether the compare view's editors mark whitespace. Kept across diffs
+    /// like `diff_mode`.
+    whitespace: bool,
+    /// Whether the compare view's editors draw indent guides. Kept likewise.
+    indent_guides: bool,
     /// Whether a diff folds its unchanged code (the default) or shows the
     /// whole file. Kept across diffs like `diff_mode`.
     collapse_unchanged: bool,
@@ -250,6 +255,10 @@ pub struct DiffChoices {
     pub collapsed: bool,
     pub ignore: IgnoreMode,
     pub line_numbers: bool,
+    /// Whitespace marks in the compare view's editors (off by default).
+    pub whitespace: bool,
+    /// Indent guides in the compare view's editors (on by default).
+    pub indent_guides: bool,
     /// `None` follows the mode (see `FileView::diff_wrap`).
     pub wrap: Option<bool>,
 }
@@ -262,6 +271,8 @@ impl Default for DiffChoices {
             collapsed: true,
             ignore: IgnoreMode::default(),
             line_numbers: true,
+            whitespace: false,
+            indent_guides: true,
             wrap: None,
         }
     }
@@ -279,13 +290,53 @@ struct GearMenu {
     appearance_title: String,
     line_numbers_label: String,
     wrap_label: String,
+    whitespace_label: String,
+    indent_guides_label: String,
+    /// Why the two editor-only items are off over the read-only diff; `None`
+    /// while the compare view is showing.
+    editor_only_tip: Option<String>,
     ignore: IgnoreMode,
     highlight: Highlight,
     line_numbers: bool,
     wraps: bool,
+    whitespace: bool,
+    indent_guides: bool,
 }
 
 impl GearMenu {
+    /// A check that acts on the compare view's editors: off, with a tooltip
+    /// saying where it works, over the read-only diff.
+    fn editor_item(
+        &self,
+        label: &str,
+        checked: bool,
+        toggle: impl Fn(&mut FileView, &mut Window, &mut Context<FileView>) + 'static,
+        view: WeakEntity<FileView>,
+    ) -> PopupMenuItem {
+        match self.editor_only_tip.clone() {
+            Some(tip) => {
+                let label = label.to_string();
+                PopupMenuItem::element(move |_, _| {
+                    div()
+                        .id("diff-editor-only-item")
+                        .w_full()
+                        .child(label.clone())
+                        .tooltip({
+                            let tip = tip.clone();
+                            move |window, cx| ui::tooltip(tip.clone()).build(window, cx)
+                        })
+                })
+                .checked(checked)
+                .disabled(true)
+            }
+            None => PopupMenuItem::new(label.to_string())
+                .checked(checked)
+                .on_click(move |_, window, cx| {
+                    let _ = view.update(cx, |this, cx| toggle(this, window, cx));
+                }),
+        }
+    }
+
     fn build(&self, menu: PopupMenu, view: &WeakEntity<FileView>) -> PopupMenu {
         let mut menu = menu;
         if let Some(label) = &self.window_label {
@@ -322,6 +373,8 @@ impl GearMenu {
         }
         let (numbers, wrap) = (view.clone(), view.clone());
         let (line_numbers, wraps) = (self.line_numbers, self.wraps);
+        let (whitespace, guides) = (view.clone(), view.clone());
+        let (show_whitespace, show_guides) = (self.whitespace, self.indent_guides);
         menu.separator()
             .label(self.appearance_title.clone())
             .item(
@@ -344,6 +397,18 @@ impl GearMenu {
                         });
                     }),
             )
+            .item(self.editor_item(
+                &self.whitespace_label,
+                show_whitespace,
+                move |this, window, cx| this.set_show_whitespace(!show_whitespace, window, cx),
+                whitespace,
+            ))
+            .item(self.editor_item(
+                &self.indent_guides_label,
+                show_guides,
+                move |this, window, cx| this.set_show_indent_guides(!show_guides, window, cx),
+                guides,
+            ))
     }
 }
 
@@ -486,6 +551,8 @@ impl FileView {
             highlight: Highlight::default(),
             ignore: IgnoreMode::default(),
             line_numbers: true,
+            whitespace: false,
+            indent_guides: true,
             collapse_unchanged: true,
             full_context: false,
             separate: false,
@@ -742,6 +809,8 @@ impl FileView {
             highlight: choices.highlight,
             ignore: choices.ignore,
             line_numbers: choices.line_numbers,
+            whitespace: choices.whitespace,
+            indent_guides: choices.indent_guides,
             collapse_unchanged: choices.collapsed,
             full_context: false,
             separate: false,
@@ -913,8 +982,24 @@ impl FileView {
             collapsed: self.collapse_unchanged,
             ignore: self.ignore,
             line_numbers: self.line_numbers,
+            whitespace: self.whitespace,
+            indent_guides: self.indent_guides,
             wrap: self.diff_wrap,
         }
+    }
+
+    /// Show or hide whitespace marks in the compare view's editors.
+    fn set_show_whitespace(&mut self, show: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.whitespace = show;
+        self.apply_editor_looks(window, cx);
+        cx.notify();
+    }
+
+    /// Show or hide indent guides in the compare view's editors.
+    fn set_show_indent_guides(&mut self, show: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.indent_guides = show;
+        self.apply_editor_looks(window, cx);
+        cx.notify();
     }
 
     /// Highlight changed lines whole, by word or by character, or not at all.
@@ -1806,10 +1891,16 @@ impl FileView {
             appearance_title: language::text(cx, "files.viewer.appearance_title"),
             line_numbers_label: language::text(cx, "files.viewer.show_line_numbers"),
             wrap_label: language::text(cx, "files.viewer.soft_wrap"),
+            whitespace_label: language::text(cx, "files.viewer.show_whitespace"),
+            indent_guides_label: language::text(cx, "files.viewer.show_indent_guides"),
+            editor_only_tip: (!editor_looks_enabled(comparing))
+                .then(|| language::text(cx, "files.viewer.editor_only_tip")),
             ignore: self.ignore,
             highlight: self.highlight,
             line_numbers: self.line_numbers,
             wraps: self.diff_wraps(),
+            whitespace: self.whitespace,
+            indent_guides: self.indent_guides,
         };
         let (collapsed, full_context) = (self.collapse_unchanged, self.full_context);
         let fold_tip = language::text(
@@ -2742,6 +2833,12 @@ fn offers_gear(diff_view: bool, showing_diff: bool, ignored_notice: bool) -> boo
     diff_view && (showing_diff || ignored_notice)
 }
 
+/// Whether ⚙ › Appearance's Show whitespace and Show indent guides can act:
+/// only the compare view's editors draw them, not the kit's read-only diff.
+fn editor_looks_enabled(comparing: bool) -> bool {
+    comparing
+}
+
 /// The title of the notice an ignore mode leaves when it hides every change.
 const IGNORED_ALL: &str = "files.viewer.notice.ignored_all";
 
@@ -2997,11 +3094,11 @@ mod tests {
     use gpui_kit::{ImageSource, Resource, SharedUri};
 
     use super::{
-        Detail, EmbeddedImages, FULL_CONTEXT, IgnoreMode, Notice, Outside, Rope, atomic_write,
-        data_image, diff_context, has_scheme, ignored_notice, is_markdown, local_target,
-        looks_binary, offers_gear, offline_image, outside_write, parse_patch, percent_decode,
-        pick_patch, read_text, rope_lines, save_rope, scroll_share, side_hashes, status_key,
-        untracked_patch,
+        Detail, DiffChoices, EmbeddedImages, FULL_CONTEXT, IgnoreMode, Notice, Outside, Rope,
+        atomic_write, data_image, diff_context, editor_looks_enabled, has_scheme, ignored_notice,
+        is_markdown, local_target, looks_binary, offers_gear, offline_image, outside_write,
+        parse_patch, percent_decode, pick_patch, read_text, rope_lines, save_rope, scroll_share,
+        side_hashes, status_key, untracked_patch,
     };
     use gentle_core::preview;
     use gpui_kit::assets::IconName;
@@ -3062,6 +3159,19 @@ mod tests {
         assert!(!offers_gear(true, false, false));
         // Outside a diff (a file, a Markdown preview) never.
         assert!(!offers_gear(false, false, false));
+    }
+
+    #[test]
+    fn whitespace_and_indent_guides_work_only_while_editing_in_the_diff() {
+        // The kit's read-only `Diff` cannot draw them; the compare view's
+        // editors can.
+        assert!(!editor_looks_enabled(false));
+        assert!(editor_looks_enabled(true));
+        // Whitespace is off and indent guides are on until chosen, as the
+        // editors showed them before the choices existed.
+        let choices = DiffChoices::default();
+        assert!(!choices.whitespace);
+        assert!(choices.indent_guides);
     }
 
     #[test]

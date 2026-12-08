@@ -106,6 +106,7 @@ fn editor(
     text: String,
     language: Option<&'static str>,
     readonly: bool,
+    (whitespace, guides): (bool, bool),
     window: &mut Window,
     cx: &mut Context<FileView>,
 ) -> Entity<EditorState> {
@@ -119,9 +120,13 @@ fn editor(
         }
         .default_value(text)
     });
-    if readonly {
-        editor.update(cx, |state, cx| state.set_readonly(true, cx));
-    }
+    editor.update(cx, |state, cx| {
+        state.set_show_whitespaces(whitespace, window, cx);
+        state.set_indent_guides(guides, window, cx);
+        if readonly {
+            state.set_readonly(true, cx);
+        }
+    });
     editor
 }
 
@@ -146,6 +151,20 @@ impl Compare {
 }
 
 impl FileView {
+    /// Give both compare editors the whitespace and indent-guide choices.
+    pub(super) fn apply_editor_looks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Body::Compare(compare) = &self.body else {
+            return;
+        };
+        let (whitespace, guides) = (self.whitespace, self.indent_guides);
+        for editor in [&compare.head, &compare.local] {
+            editor.update(cx, |state, cx| {
+                state.set_show_whitespaces(whitespace, window, cx);
+                state.set_indent_guides(guides, window, cx);
+            });
+        }
+    }
+
     /// Whether the header offers "Edit here": over a workspace diff of a file
     /// that exists locally (not a History commit's, not a deleted file's, not
     /// a notice), in a pane whose host lets edits live in a diff.
@@ -204,8 +223,9 @@ impl FileView {
         self.meta.size = Some(size);
         self.meta.plain = plain;
         let token = content_language(&self.path).0.filter(|_| !plain);
-        let head_editor = editor(head.clone(), token, true, window, cx);
-        let local = editor(text, token, false, window, cx);
+        let looks = (self.whitespace, self.indent_guides);
+        let head_editor = editor(head.clone(), token, true, looks, window, cx);
+        let local = editor(text, token, false, looks, window, cx);
         let (head_bands, local_bands) = (
             head_editor.update(cx, |state, cx| {
                 state.create_range_decorations_collection(Vec::new(), cx)
