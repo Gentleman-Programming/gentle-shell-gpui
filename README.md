@@ -345,7 +345,7 @@ Needs Gentle Shell, Node.js and Rust 1.88 or newer ([requirements](docs/install.
 ```bash
 git clone https://github.com/Gentleman-Programming/gentle-shell-gpui.git
 cd gentle-shell-gpui
-cargo run --release -- .
+cargo run --release -p gentle-shell-gpui -- .
 ```
 
 `.` opens the current folder as a workspace; `--prompt "first message"` starts a new agent tab with that message.

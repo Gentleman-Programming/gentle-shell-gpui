@@ -31,7 +31,7 @@ Download the asset for your system from [Releases](https://github.com/Gentleman-
    ```bash
    git clone https://github.com/Gentleman-Programming/gentle-shell-gpui.git
    cd gentle-shell-gpui
-   cargo run --release -- .
+   cargo run --release -p gentle-shell-gpui -- .
    ```
 
    The first build takes a few minutes. `.` opens the current folder as a workspace; pass any folder instead, or nothing to reopen the last workspace (with none saved, the folder explorer opens to pick one). `--prompt "first message"` starts a new agent tab with that message.
@@ -43,12 +43,12 @@ Download the asset for your system from [Releases](https://github.com/Gentleman-
    open ~/Applications/"Gentle Shell.app"
    ```
 
-A build from source never updates itself; `git pull` and run `cargo run --release` again.
+A build from source never updates itself; `git pull` and run `cargo run --release -p gentle-shell-gpui` again.
 
 ## Options
 
 ```bash
-cargo run --release -- [FOLDER] [--prompt "first message"]
+cargo run --release -p gentle-shell-gpui -- [FOLDER] [--prompt "first message"]
 ```
 
 | Variable | Effect |
