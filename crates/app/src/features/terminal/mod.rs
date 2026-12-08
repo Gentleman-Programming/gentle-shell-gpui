@@ -3357,6 +3357,52 @@ mod tests {
         );
     }
 
+    /// The replies the terminal sent for `bytes`, as the view writes them
+    /// to the shell.
+    fn replies_to(bytes: &[u8]) -> Vec<String> {
+        let (_term, events) = term_with_events(bytes);
+        let mut replies = Vec::new();
+        loop {
+            match events.try_recv() {
+                Ok(RioEvent::PtyWrite(_, text)) => replies.push(text),
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+        replies
+    }
+
+    /// Image tools ask before they send pictures (chafa, timg and img2sixel
+    /// need sixel; `kitten icat`, viu and yazi ask the Kitty protocol): the
+    /// engine answers them itself, which is why the pane keeps its usual
+    /// `TERM` and `TERM_PROGRAM`.
+    #[test]
+    fn image_tools_are_answered_as_a_graphics_terminal() {
+        let (escape, backslash) = (char::from(27), char::from(92));
+        // Primary device attributes: sixel is attribute 4.
+        assert_eq!(
+            replies_to(format!("{escape}[c").as_bytes()),
+            [format!("{escape}[?62;4;6;22;52c")]
+        );
+        // The Kitty graphics query, asked by `kitten icat` and viu.
+        assert_eq!(
+            replies_to(
+                format!("{escape}_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA{escape}{backslash}").as_bytes()
+            ),
+            [format!("{escape}_Gi=31;OK{escape}{backslash}")]
+        );
+        // The version names Rio, which yazi reads to pick its protocol; the
+        // number is the engine's, so only the shape is pinned.
+        let version = replies_to(format!("{escape}[>q").as_bytes());
+        assert_eq!(version.len(), 1, "{version:?}");
+        assert!(
+            version[0].starts_with(&format!("{escape}P>|Rio "))
+                && version[0].ends_with(&format!("{escape}{backslash}")),
+            "{}",
+            version[0]
+        );
+    }
+
     /// The wheel scrolls back through history and input returns to the
     /// prompt, as the pane always did with its 10 000 lines of scrollback.
     #[test]
