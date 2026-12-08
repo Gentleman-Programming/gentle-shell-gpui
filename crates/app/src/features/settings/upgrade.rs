@@ -16,7 +16,7 @@ use super::snapshot::Snapshot;
 use super::{SettingsEvent, SettingsView};
 use crate::features::session::{ReadFailure, ReadOutcome, ReadRequest, ReadSupport, ReadTicket};
 use crate::features::updates::UpdateOffer;
-use crate::features::updates::status::offer_from_status;
+use crate::features::updates::status::{Updater, offer_from_status};
 use crate::shared::{language, ui};
 
 /// How long "Waiting for the agent tab to start…" shows. A tab whose probe
@@ -167,10 +167,11 @@ impl SettingsView {
             .release_offer(|| match &self.shell_updates.status {
                 Some(status) => offer_from_status(
                     &status.gentle_shell,
-                    s.managed,
+                    s.updater(),
                     s.skipped_release.as_deref(),
                 ),
-                None => s.update.clone(),
+                // The npm path never runs for an install it doesn't update.
+                None => s.update.clone().filter(|_| s.updater() == Updater::Itself),
             })
     }
 }
@@ -386,13 +387,15 @@ impl SettingsView {
         self.shell_update.result = None;
         self.start_clock(cx);
         let cwd = self.cwd.clone();
+        let refusal = language::text(cx, "setup.embedded.updated_with_app");
         self._job = cx.spawn(async move |this, cx| {
             let upgrade = cx
                 .background_executor()
                 .spawn(async move {
                     // Until the tabs restart below, what changes on disk is this update's.
                     let _upgrading = crate::features::backend::Upgrading::begin();
-                    let upgrade = super::services::updates::upgrade_shell(&cwd, channel.args());
+                    let upgrade =
+                        super::services::updates::upgrade_shell(&cwd, channel.args(), &refusal);
                     // Another version runs now: load it once while the tabs
                     // keep working on the old one, so they switch to it warm.
                     if upgrade.running.is_some() && upgrade.running != upgrade.before {
@@ -522,10 +525,13 @@ impl SettingsView {
         self.shell_update.pi_result = None;
         self.start_clock(cx);
         let cwd = self.cwd.clone();
+        let refusal = language::text(cx, "setup.embedded.updated_with_app");
         self._job = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { crate::features::setup::run_gentle_shell(&cwd, &["update"]) })
+                .spawn(async move {
+                    crate::features::setup::run_gentle_shell_refusing(&cwd, &["update"], &refusal)
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let (text, failed) = match result {

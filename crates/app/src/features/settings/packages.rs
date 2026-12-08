@@ -70,12 +70,17 @@ impl SettingsView {
         self.package.running = Some(format!("{verb} {source}"));
         self.package.log.clear();
         let cwd = self.cwd.clone();
+        let refusal = language::text(cx, "setup.embedded.updated_with_app");
         self._job = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(
-                    async move { crate::features::setup::run_gentle_shell(&cwd, &[verb, &source]) },
-                )
+                .spawn(async move {
+                    crate::features::setup::run_gentle_shell_refusing(
+                        &cwd,
+                        &[verb, &source],
+                        &refusal,
+                    )
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.package.running = None;
@@ -109,10 +114,12 @@ impl SettingsView {
         let updating_shell = self.shell_update.blocks_packages();
         let available = updates.map_or(0, crate::features::updates::status::packages_with_updates);
         // "Update packages" is offered only for an install known not to be
-        // managed: gentle-ai updates the packages of one it manages, and
-        // until the launcher's probe answers whether it does is unknown.
+        // managed: gentle-ai updates the packages of one it manages, the
+        // app's update those of the Gentle Shell shipped in it, and until
+        // the launcher's probe answers whether it does is unknown.
         let offer_update = self.load.probed()
             && !s.managed
+            && !s.embedded
             && !updates.is_some_and(|status| {
                 status.gentle_shell.channel == pi_rpc::desktop_rpc::ShellChannel::GentleAiManaged
             });

@@ -212,6 +212,9 @@ pub struct Words {
     setup_older_version: String,
     setup_running: String,
     setup_not_recorded: String,
+    // The Gentle Shell shipped inside the app.
+    shell_embedded: String,
+    shell_embedded_broken: String,
     // The same checks in a backend agents run in.
     remote_no_arch_prefix: String,
     remote_no_arch_suffix: String,
@@ -444,6 +447,8 @@ impl Words {
             setup_older_version: text("setup.setup.older_version"),
             setup_running: text("setup.setup.running"),
             setup_not_recorded: text("setup.setup.not_recorded"),
+            shell_embedded: text("setup.embedded.updated_with_app"),
+            shell_embedded_broken: text("setup.embedded.broken"),
             remote_no_arch_prefix: text("setup.remote.no_arch_prefix"),
             remote_no_arch_suffix: text("setup.remote.no_arch_suffix"),
             remote_no_folder: text("setup.remote.no_folder"),
@@ -683,13 +688,19 @@ fn meta(id: CheckId) -> (&'static str, &'static str, Need) {
 }
 
 /// The checks shown on `os` (`std::env::consts::OS`), in display order.
-fn check_order(os: &str) -> Vec<CheckId> {
+/// The Gentle Shell shipped inside the app (`embedded`) brings its own
+/// Node.js and Gentle AI and is updated with the app: no install steps.
+fn check_order(os: &str, embedded: bool) -> Vec<CheckId> {
     use CheckId::*;
-    let mut ids = vec![Node];
-    if os == "windows" {
-        ids.push(Go);
+    let mut ids = Vec::new();
+    if !embedded {
+        ids.push(Node);
+        if os == "windows" {
+            ids.push(Go);
+        }
+        ids.push(GentleShell);
     }
-    ids.extend([GentleShell, Setup, Provider, Git, Engram]);
+    ids.extend([Setup, Provider, Git, Engram]);
     ids
 }
 
@@ -704,10 +715,13 @@ pub fn run_checks(words: &Words) -> Vec<Check> {
     let managed = launcher
         .as_ref()
         .is_ok_and(|launcher| launcher.spec.managed_by_gentle_ai());
+    let embedded = launcher
+        .as_ref()
+        .is_ok_and(|launcher| launcher.spec.embedded());
     let agent = pi_rpc::resolve_homes().agent;
     let claude = pi_rpc::find_program("claude");
     let signed_in = claude.as_deref().and_then(gentle::claude_signed_in);
-    check_order(std::env::consts::OS)
+    check_order(std::env::consts::OS, embedded)
         .into_iter()
         .map(|id| {
             let (status, fix) = match id {
@@ -752,10 +766,39 @@ fn for_managed_install(id: CheckId, status: Status, fix: Fix, words: &Words) -> 
     }
 }
 
+/// Whether `gentle-shell <args>` would update the Gentle Shell shipped
+/// inside the app (`upgrade`, or `update` of Pi or its packages): the app's
+/// own update replaces that one, never its launcher.
+fn refuses_embedded(spec: &pi_rpc::LaunchSpec, args: &[&str]) -> bool {
+    spec.embedded() && matches!(args.first(), Some(&"upgrade" | &"update"))
+}
+
 /// Blocking: run `gentle-shell <args>` (e.g. `install <source>`) for the
 /// folder `cwd`, with the launcher's home options; its output either way.
+/// An update of the Gentle Shell shipped in the app is refused in English:
+/// a screen that offers one passes its own words to
+/// [`run_gentle_shell_refusing`].
 pub fn run_gentle_shell(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    let catalog = gentle_core::locale::Catalog::builtin();
+    let refusal = catalog.text(
+        gentle_core::locale::DEFAULT,
+        "setup.embedded.updated_with_app",
+    );
+    run_gentle_shell_refusing(cwd, args, refusal)
+}
+
+/// [`run_gentle_shell`], answering `refusal` (in the interface language)
+/// instead of running an `upgrade` or `update` against the Gentle Shell
+/// shipped in the app.
+pub fn run_gentle_shell_refusing(
+    cwd: &Path,
+    args: &[&str],
+    refusal: &str,
+) -> Result<String, String> {
     let spec = crate::features::backend::shell_spec(cwd).map_err(|e| format!("{e:#}"))?;
+    if refuses_embedded(&spec, args) {
+        return Err(refusal.to_string());
+    }
     let out = spec
         .launcher_command(args)
         .stdin(std::process::Stdio::null())
@@ -878,11 +921,66 @@ mod tests {
     #[test]
     fn checks_per_os_in_display_order() {
         let unix = vec![Node, GentleShell, Setup, Provider, Git, Engram];
-        assert_eq!(check_order("macos"), unix);
-        assert_eq!(check_order("linux"), unix);
-        let windows = check_order("windows");
+        assert_eq!(check_order("macos", false), unix);
+        assert_eq!(check_order("linux", false), unix);
+        let windows = check_order("windows", false);
         assert_eq!(&windows[..3], &[Node, Go, GentleShell]);
         assert_eq!(windows.len(), unix.len() + 1);
+    }
+
+    /// S9/S14: the Gentle Shell shipped inside the app brings its Node.js and
+    /// Gentle AI, so neither they nor Gentle Shell are a step on any OS.
+    #[test]
+    fn the_embedded_shell_has_no_runtime_or_shell_step() {
+        for os in ["macos", "linux", "windows"] {
+            assert_eq!(
+                check_order(os, true),
+                vec![Setup, Provider, Git, Engram],
+                "{os}"
+            );
+        }
+    }
+
+    /// A launch spec for the tests: the app's own `shell/` or another install.
+    pub(super) fn test_spec(embedded: bool) -> pi_rpc::LaunchSpec {
+        let launcher = PathBuf::from("nonexistent-gentle-shell");
+        pi_rpc::LaunchSpec {
+            program: launcher.clone(),
+            args: Vec::new(),
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+            launcher,
+            bundled: embedded.then(|| pi_rpc::BundledInstall {
+                node: PathBuf::from("nonexistent-node"),
+                package: PathBuf::from("nonexistent-gentle-pi"),
+                managed: false,
+                embedded: true,
+            }),
+        }
+    }
+
+    /// S14: no `upgrade` or `update` (Pi or packages) reaches the Gentle
+    /// Shell shipped inside the app; its packages still install and go.
+    #[test]
+    fn the_embedded_shell_is_never_updated_by_its_launcher() {
+        let embedded = test_spec(true);
+        for args in [
+            &["upgrade"][..],
+            &["upgrade", "--channel", "main"],
+            &["update"],
+            &["update", "--extensions"],
+        ] {
+            assert!(refuses_embedded(&embedded, args), "{args:?}");
+            assert!(!refuses_embedded(&test_spec(false), args), "{args:?}");
+        }
+        for args in [
+            &["install", "npm:pi-web-access"][..],
+            &["remove", "npm:pi-web-access"],
+            &["setup"],
+            &[],
+        ] {
+            assert!(!refuses_embedded(&embedded, args), "{args:?}");
+        }
     }
 
     #[test]

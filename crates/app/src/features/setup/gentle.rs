@@ -71,6 +71,9 @@ pub fn check_gentle_shell(launcher: &Result<Launcher, String>, words: &Words) ->
         }
     };
     let Some(version) = &launcher.version else {
+        if launcher.spec.embedded() {
+            return (Status::Failed(embedded_broken(launcher, words)), Fix::None);
+        }
         let stderr = pi_rpc::version_stderr(&launcher.spec);
         return (
             Status::Failed(gentle_core::setup::failed_version(
@@ -81,7 +84,28 @@ pub fn check_gentle_shell(launcher: &Result<Launcher, String>, words: &Words) ->
             Fix::Auto,
         );
     };
-    launcher_status(version, words)
+    let (status, fix) = launcher_status(version, words);
+    // The app's update replaces the Gentle Shell shipped in it.
+    let fix = if launcher.spec.embedded() {
+        Fix::None
+    } else {
+        fix
+    };
+    (status, fix)
+}
+
+/// A Gentle Shell shipped in the app that doesn't answer `--version`: the
+/// app is what repairs it (reinstalled or updated), never its launcher or
+/// the Gentle Shell installer; its own error follows.
+fn embedded_broken(launcher: &Launcher, words: &Words) -> String {
+    let stderr = pi_rpc::version_stderr(&launcher.spec);
+    format!(
+        "{} {}",
+        words.shell_embedded_broken,
+        gentle_core::setup::failed_version(&launcher.spec.launcher, stderr.as_deref(), &|key| {
+            words.text(key)
+        })
+    )
 }
 
 /// What a launcher's `--version` says about it: Pi next to it, Pi's floor,
@@ -203,6 +227,13 @@ fn installation_action(
 }
 
 fn install_found(found: Option<Launcher>, log: &Log, words: &Words) -> Result<(), String> {
+    // Never a second copy beside, or an upgrade of, the Shell in the app.
+    if let Some(launcher) = found.as_ref().filter(|l| l.spec.embedded()) {
+        return Err(match launcher.version {
+            Some(_) => words.shell_embedded.clone(),
+            None => embedded_broken(launcher, words),
+        });
+    }
     match (installation_action(found.as_ref(), words)?, found.as_ref()) {
         (gentle_core::setup::InstallAction::Upgrade, Some(launcher)) => {
             return upgrade_gentle_shell(&launcher.spec, log, words);
@@ -257,6 +288,9 @@ fn install_found(found: Option<Launcher>, log: &Log, words: &Words) -> Result<()
 /// `gentle-shell upgrade` along the launcher's own channel, then the same
 /// check again against the launcher the app resolves now.
 fn upgrade_gentle_shell(spec: &pi_rpc::LaunchSpec, log: &Log, words: &Words) -> Result<(), String> {
+    if spec.embedded() {
+        return Err(words.shell_embedded.clone());
+    }
     log(format!(
         "{} {} {}",
         words.shell_upgrading_prefix,
@@ -377,6 +411,11 @@ pub fn check_setup(launcher: &Result<Launcher, String>, words: &Words) -> (Statu
         .ok()
         .and_then(|l| Some((l, l.version.as_ref()?)))
     else {
+        if let Ok(launcher) = launcher
+            && launcher.spec.embedded()
+        {
+            return (Status::Failed(embedded_broken(launcher, words)), Fix::None);
+        }
         return (Status::Missing(words.setup_needs_shell.clone()), Fix::Auto);
     };
     let home = version
@@ -496,6 +535,13 @@ mod tests {
 
     impl BrokenLauncher {
         fn new() -> Self {
+            Self::failing_with(
+                "no active Gentle Shell version; run the Gentle Shell installer again.",
+            )
+        }
+
+        /// A launcher whose `--version` prints `gentle-shell: <error>` and fails.
+        fn failing_with(error: &str) -> Self {
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -509,9 +555,13 @@ mod tests {
                 "gentle-shell"
             });
             let script = if cfg!(windows) {
-                "@echo off\r\nrem gentle-shell bundled launcher (generated; do not edit)\r\necho gentle-shell: no active Gentle Shell version; run the Gentle Shell installer again. 1>&2\r\nexit /b 1\r\n"
+                format!(
+                    "@echo off\r\nrem gentle-shell bundled launcher (generated; do not edit)\r\necho gentle-shell: {error} 1>&2\r\nexit /b 1\r\n"
+                )
             } else {
-                "#!/bin/sh\n# gentle-shell bundled launcher (generated; do not edit)\necho 'gentle-shell: no active Gentle Shell version; run the Gentle Shell installer again.' >&2\nexit 1\n"
+                format!(
+                    "#!/bin/sh\n# gentle-shell bundled launcher (generated; do not edit)\necho 'gentle-shell: {error}' >&2\nexit 1\n"
+                )
             };
             std::fs::write(&path, script).unwrap();
             #[cfg(unix)]
@@ -534,6 +584,18 @@ mod tests {
                 },
                 version: None,
             }
+        }
+
+        /// The same broken launcher, as the Gentle Shell shipped in the app.
+        fn embedded(&self) -> Launcher {
+            let mut launcher = self.launcher();
+            launcher.spec.bundled = Some(pi_rpc::BundledInstall {
+                node: self.path.clone(),
+                package: self.dir.clone(),
+                managed: false,
+                embedded: true,
+            });
+            launcher
         }
     }
 
@@ -578,6 +640,65 @@ mod tests {
         );
         assert_eq!(log_count.load(Ordering::Relaxed), 0);
         assert_eq!(std::fs::read(&profiles).unwrap(), b"existing profiles");
+    }
+
+    /// S14: a broken Gentle Shell shipped in the app is the app's to repair:
+    /// its rows and an install say so, with no unattended fix, no npm copy
+    /// and no word of the Gentle Shell installer.
+    #[test]
+    fn a_broken_embedded_shell_asks_to_reinstall_or_update_the_app() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let broken = BrokenLauncher::failing_with("cannot find gentle-shell.mjs");
+        let words = Words::english();
+        let expected = format!(
+            "The Gentle Shell that comes with the app isn't working; reinstall or update the app: gentle-shell: cannot find gentle-shell.mjs ({})",
+            broken.path.display()
+        );
+        assert_eq!(
+            check_setup(&Ok(broken.embedded()), &words),
+            (Status::Failed(expected.clone()), Fix::None)
+        );
+        assert_eq!(
+            check_gentle_shell(&Ok(broken.embedded()), &words),
+            (Status::Failed(expected.clone()), Fix::None)
+        );
+        let log_count = AtomicUsize::new(0);
+        let log = |_: String| {
+            log_count.fetch_add(1, Ordering::Relaxed);
+        };
+        let result = install_found(Some(broken.embedded()), &log, &words);
+        assert_eq!(result, Err(expected));
+        assert!(!result.unwrap_err().contains("installer"));
+        assert_eq!(log_count.load(Ordering::Relaxed), 0);
+    }
+
+    /// S14: a working Gentle Shell shipped in the app is never upgraded or
+    /// reinstalled by Setup, however old it reports itself.
+    #[test]
+    fn a_working_embedded_shell_is_updated_with_the_app() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let words = Words::english();
+        let launcher = || Launcher {
+            spec: crate::features::setup::tests::test_spec(true),
+            version: parse_launcher_version("gentle-shell 4.7.0\npi 1.5.2\n"),
+        };
+        assert!(matches!(
+            check_gentle_shell(&Ok(launcher()), &words),
+            (Status::Outdated(_), Fix::None)
+        ));
+        let log_count = AtomicUsize::new(0);
+        let log = |_: String| {
+            log_count.fetch_add(1, Ordering::Relaxed);
+        };
+        let refusal = Err("This Gentle Shell comes with the app; update the app instead.".into());
+        assert_eq!(install_found(Some(launcher()), &log, &words), refusal);
+        assert_eq!(
+            upgrade_gentle_shell(&launcher().spec, &log, &words),
+            refusal
+        );
+        assert_eq!(log_count.load(Ordering::Relaxed), 0);
     }
 
     #[test]
