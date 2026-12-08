@@ -1579,28 +1579,38 @@ mod remote_session {
         );
     }
 
-    /// T10a A2/A6: a tab that takes secrets says so in every attach: the
-    /// first, again after the host detached it, and a resync's; one that
-    /// doesn't never does.
+    /// A tab that takes secrets says so in every attach: the first, again
+    /// after the host detached it, and a resync's; one that doesn't never
+    /// does.
     #[test]
     fn a_tab_taking_secrets_says_so_in_every_attach() {
         let temp = TempDir::new("session-secrets");
         let (_host, _listener, client, served) = both_with(&temp, LIMITS);
         let client = Arc::new(client);
-        let (tab, _rx) = RemoteSession::new("s");
+        let (tab, rx) = RemoteSession::new("s");
         tab.take_secrets();
         tab.attach(client.clone());
         assert_eq!(next(&served), relay::attach_taking_secrets("s"));
         snapshot(&tab);
         tab.deliver(&relay::detached("s", "the session's agent restarted"));
         assert_eq!(next(&served), relay::attach_taking_secrets("s"));
+        snapshot(&tab);
+        // The tab falls behind (nobody reads it): its resync attaches again,
+        // still taking secrets.
+        let capacity = rx.capacity().expect("unbounded tab backlog");
+        for n in 0..=capacity {
+            tab.deliver(&relay::event("s", json!({"type":"message_update", "n":n})));
+        }
+        assert_eq!(next(&served), relay::detach("s"));
+        assert_eq!(next(&served), relay::attach_taking_secrets("s"));
+        assert!(tab.following());
 
         let (other, _rx) = RemoteSession::new("t");
         other.attach(client);
         assert_eq!(next(&served), relay::attach("t"));
     }
 
-    /// T10b B2: the host saying who answered one of the session's secrets
+    /// The host saying who answered one of the session's secrets
     /// reaches the tab as its own event, the name made plain
     /// (`relay::answer_label`); before the snapshot it is nobody's news.
     #[test]
@@ -1626,7 +1636,7 @@ mod remote_session {
         assert!(rx.try_recv().is_err());
     }
 
-    /// T8 R3/R4: the agent's pid is the one the latest snapshot names. It
+    /// The agent's pid is the one the latest snapshot names. It
     /// is forgotten as the tab attaches again (its agent restarted) until
     /// the next snapshot names the new agent's, and a snapshot that names
     /// none (an older server, or one to another machine's client) or names

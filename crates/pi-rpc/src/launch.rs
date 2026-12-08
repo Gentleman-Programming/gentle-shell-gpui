@@ -2137,6 +2137,22 @@ mod managed_tests {
         }
     }
 
+    /// A launcher that isn't a managed install gets exactly the PATH it
+    /// was resolved with (the login shell's merged ahead of the app's), so
+    /// a server adding a folder to it adds to what the agent would get.
+    #[test]
+    fn a_plain_launch_names_the_path_it_was_resolved_with() {
+        let layout = layout("plain-path");
+        let npm = layout.dir.join("npm-gentle-shell");
+        std::fs::write(&npm, "#!/usr/bin/env node\n").unwrap();
+        let path =
+            std::env::join_paths([layout.dir.join("login"), layout.dir.join("app")]).unwrap();
+        let spec = launch_spec(npm, &layout.dir, path.clone(), None, &[]);
+        let paths: Vec<_> = spec.env.iter().filter(|(key, _)| key == "PATH").collect();
+        assert_eq!(paths.len(), 1, "{:?}", spec.env);
+        assert_eq!(paths[0].1, path);
+    }
+
     #[test]
     fn host_extensions_follow_the_system_prompt() {
         let layout = layout("extensions");
