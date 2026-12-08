@@ -46,6 +46,10 @@ use crate::shared::ui;
 /// always had.
 const SCROLLBACK_LINES: usize = 10_000;
 
+/// The pane's default cursor shape: a thin line, as the user asked for over
+/// the engine's (and alacritty's) block. A program can still ask for another.
+const DEFAULT_CURSOR: CursorShape = CursorShape::Beam;
+
 /// Font size and padding in px at 100 %; they follow the interface size.
 const FONT_SIZE: f32 = 13.;
 const LINE_HEIGHT: f32 = 1.3;
@@ -474,7 +478,7 @@ impl TerminalView {
         let posix_shell = !cfg!(windows) || !matches!(launch, Launch::Pty(_, None, _));
         let term = Arc::new(FairMutex::new(Crosswords::new(
             geometry.size(),
-            CursorShape::Block,
+            DEFAULT_CURSOR,
             listener.clone(),
             WindowId::from(0),
             0,
@@ -1693,7 +1697,7 @@ fn paint_frame(
             (true, CursorShape::Block) | (_, CursorShape::Hidden) => {}
             (true, CursorShape::Beam) => {
                 window.paint_quad(fill(
-                    Bounds::new(b.origin, size(px(2.), b.size.height)),
+                    Bounds::new(b.origin, size(px(1.), b.size.height)),
                     cursor_color,
                 ));
             }
@@ -1927,8 +1931,8 @@ impl Render for TerminalView {
 #[cfg(test)]
 mod tests {
     use super::{
-        BACKSLASH, CellMetrics, Geometry, Listener, SCROLLBACK_LINES, build_frame, same_advance,
-        windows_argv,
+        BACKSLASH, CellMetrics, DEFAULT_CURSOR, Geometry, Listener, SCROLLBACK_LINES, build_frame,
+        same_advance, windows_argv,
     };
     use gpui_kit::{point, px, size};
     use rio_vt::ansi::CursorShape;
@@ -2220,7 +2224,7 @@ mod tests {
         let (tx, _rx) = async_channel::unbounded();
         let mut term = Crosswords::new(
             CrosswordsSize::new(20, 4),
-            CursorShape::Block,
+            DEFAULT_CURSOR,
             Listener {
                 events: tx,
                 relay: false,
@@ -2434,6 +2438,19 @@ mod tests {
         assert_eq!(term.display_offset(), 0);
         term.scroll_display(Scroll::Delta(-2));
         assert_eq!(term.display_offset(), 0);
+    }
+
+    /// The pane's cursor is a thin line by default, as the user asked; a
+    /// program's own choice still applies.
+    #[test]
+    fn the_default_cursor_is_a_thin_line() {
+        assert_eq!(term_with(b"").cursor().content, CursorShape::Beam);
+        assert_eq!(
+            term_with(&[char::from(27) as u8, b'[', b'2', b' ', b'q'])
+                .cursor()
+                .content,
+            CursorShape::Block
+        );
     }
 
     #[test]
