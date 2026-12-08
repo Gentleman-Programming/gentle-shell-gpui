@@ -36,6 +36,7 @@ use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
+use pi_rpc::remote::dictation::{DictationStatus, EngineState};
 use pi_rpc::remote::relay::{self as wire, Activity, DeviceMessage, Launch, SessionInfo};
 use pi_rpc::remote::{Connection, Stream, plain};
 use pi_rpc::{Incoming, PiProcess, UiAnswer, UiRequest};
@@ -1475,6 +1476,18 @@ impl Server {
                 }
                 let phones = crate::push::Store::load(dir).list().len();
                 Ok(Some(wire::notify_status(&channels.status(phones))))
+            }
+            DeviceMessage::Dictation { change } => {
+                only_here("use this machine's dictation")?;
+                let dir = &self.paths.dir;
+                let settings = match change {
+                    None => crate::dictation::load(dir),
+                    Some(change) => crate::dictation::change(dir, &change)?,
+                };
+                Ok(Some(wire::dictation_status(&DictationStatus {
+                    settings,
+                    state: EngineState::Unloaded,
+                })))
             }
             // Sent on a thread of its own: a slow service holds up nothing
             // else this client asked for.

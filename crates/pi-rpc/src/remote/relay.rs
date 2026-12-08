@@ -74,6 +74,11 @@
 //!   back, only whether one is kept); `{"type":"notify_test","channel":"ntfy"}`
 //!   (or `"push"`, every subscribed phone) sends a test, answered
 //!   `notify_tested` with whether it went and why not ([`notify_tested`]).
+//! - To a server, from its own machine's clients only (the model runs on
+//!   that machine), dictation: `{"type":"dictation"}` asks how it stands and
+//!   `{"type":"dictation","settings":{"unloadAfter":"10m"}}` changes the
+//!   settings it carries, kept across restarts; both answered `dictation`
+//!   ([`DictationStatus`]: the full settings and whether the model is loaded).
 //! - To a server, the machine list it keeps as the host ([`MachineList`]),
 //!   read by any client but a paired device and changed only by the
 //!   machine's own programs or its owner over the tailnet:
@@ -119,6 +124,7 @@
 //!   is still paired); it closes the connection, and nothing the device sent
 //!   is handled. Connecting again may succeed.
 
+use super::dictation::DictationStatus;
 use crate::UiAnswer;
 use crate::desktop_rpc::{MAX_REQUEST_BYTES, PROMPT_COMMAND};
 use serde_json::{Map, Value, json};
@@ -345,6 +351,11 @@ pub enum DeviceMessage {
     /// Send a test through `channel`.
     NotifyTest {
         channel: NotifyChannel,
+    },
+    /// Dictation: `None` asks how it stands, `Some` changes the settings it
+    /// carries (an object; fields left out keep their value).
+    Dictation {
+        change: Option<Value>,
     },
 }
 
@@ -687,6 +698,13 @@ impl DeviceMessage {
             "notify_test" => Self::NotifyTest {
                 channel: NotifyChannel::parse(message["channel"].as_str())
                     .ok_or("channel must be \"push\" or \"ntfy\"")?,
+            },
+            "dictation" => Self::Dictation {
+                change: match message.get("settings").filter(|change| !change.is_null()) {
+                    None => None,
+                    Some(change) if change.is_object() => Some(change.clone()),
+                    Some(_) => return Err("settings must be an object".into()),
+                },
             },
             other => return Err(format!("unknown message type {other:?}")),
         })
@@ -1203,6 +1221,28 @@ pub fn set_ntfy(ntfy: Option<&NtfySetting>) -> Value {
     json!({"type": "notify", "ntfy": ntfy.map(NtfySetting::to_json)})
 }
 
+/// `dictation`, to a server: how dictation stands.
+pub fn dictation() -> Value {
+    json!({"type": "dictation"})
+}
+
+/// `dictation`, to a server: change the settings `change` carries.
+pub fn set_dictation(change: Value) -> Value {
+    json!({"type": "dictation", "settings": change})
+}
+
+/// `dictation`, from a server.
+pub fn dictation_status(status: &DictationStatus) -> Value {
+    let mut message = status.to_json();
+    message["type"] = json!("dictation");
+    message
+}
+
+/// A `dictation` message read back.
+pub fn parse_dictation_status(message: &Value) -> Option<DictationStatus> {
+    DictationStatus::parse(message)
+}
+
 /// `notify_test`, to a server: send a test through `channel`.
 pub fn notify_test(channel: NotifyChannel) -> Value {
     json!({"type": "notify_test", "channel": channel.as_str()})
@@ -1481,6 +1521,7 @@ pub fn error(message: &Value, reason: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use super::super::dictation::{DictationSettings, EngineState};
     use super::*;
 
     #[test]
@@ -1635,6 +1676,33 @@ mod tests {
         let hosting = json!({"type": "hosting", "web": status.to_json()});
         assert_eq!(WebStatus::parse(&hosting), Some(status));
         assert_eq!(WebStatus::parse(&json!({"type": "hosting"})), None);
+    }
+
+    #[test]
+    fn dictation_is_asked_or_changed_and_says_how_it_stands() {
+        assert!(matches!(
+            DeviceMessage::parse(&dictation()),
+            Ok(DeviceMessage::Dictation { change: None })
+        ));
+        let change = json!({"unloadAfter": "10m"});
+        let Ok(DeviceMessage::Dictation {
+            change: Some(parsed),
+        }) = DeviceMessage::parse(&set_dictation(change.clone()))
+        else {
+            panic!("a dictation change");
+        };
+        assert_eq!(parsed, change);
+        assert_eq!(
+            DeviceMessage::parse(&json!({"type": "dictation", "settings": "5m"})).err(),
+            Some("settings must be an object".to_string())
+        );
+        let status = DictationStatus {
+            settings: DictationSettings::default(),
+            state: EngineState::Failed("no GPU".into()),
+        };
+        let message = dictation_status(&status);
+        assert_eq!(message["type"], "dictation");
+        assert_eq!(parse_dictation_status(&message), Some(status));
     }
 
     #[test]

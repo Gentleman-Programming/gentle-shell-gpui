@@ -28,6 +28,7 @@
 //! ```
 
 mod bridge;
+mod dictation;
 mod host;
 mod hub;
 mod local;
