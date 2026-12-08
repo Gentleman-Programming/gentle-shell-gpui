@@ -1,4 +1,6 @@
-use gpui_kit::{AppContext as _, TestAppContext};
+#[cfg(unix)]
+use gpui_kit::AppContext as _;
+use gpui_kit::TestAppContext;
 use pi_rpc::remote::dictation::{
     CatalogEntry, DeviceStatus, DictationSettings, DictationStatus, DownloadStatus, ENGINE_TARGET,
     EngineState,
@@ -462,17 +464,20 @@ fn stop(cx: &mut TestAppContext) {
 }
 
 /// A view to own takes: any entity's id.
+#[cfg(unix)]
 fn a_view(cx: &mut TestAppContext) -> gpui_kit::EntityId {
     cx.update(|cx| cx.new(|_| ()).entity_id())
 }
 
 /// Where a composer's text would go, and what went there.
+#[cfg(unix)]
 fn inbox() -> (super::Deliver, std::rc::Rc<std::cell::RefCell<Vec<String>>>) {
     let got = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let into = got.clone();
     (Box::new(move |text, _| into.borrow_mut().push(text)), got)
 }
 
+#[cfg(unix)]
 fn shown(view: gpui_kit::EntityId, cx: &mut TestAppContext) -> Option<&'static str> {
     cx.update(|cx| {
         get(cx)?.take_of(view).map(|shown| match shown {
@@ -482,11 +487,13 @@ fn shown(view: gpui_kit::EntityId, cx: &mut TestAppContext) -> Option<&'static s
     })
 }
 
+#[cfg(unix)]
 fn problem(view: gpui_kit::EntityId, cx: &mut TestAppContext) -> Option<super::TakeProblem> {
     cx.update(|cx| get(cx)?.take_problem(view).cloned())
 }
 
 /// Start `view`'s take with a microphone that heard `samples`.
+#[cfg(unix)]
 fn start(
     view: gpui_kit::EntityId,
     taker: super::Taker,
@@ -622,6 +629,7 @@ fn a_cancelled_take_sends_nothing_and_drops_its_late_text(cx: &mut TestAppContex
     assert_eq!(*third.borrow(), ["too late"]);
 }
 
+#[cfg(unix)]
 fn a_view_in(cx: &mut gpui_kit::App) -> gpui_kit::EntityId {
     cx.new(|_| ()).entity_id()
 }

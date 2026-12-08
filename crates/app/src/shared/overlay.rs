@@ -141,7 +141,7 @@ impl LiveSlots {
     }
 
     /// The keys of the indicators the layer would draw now, in its order.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn drawn_keys(&self) -> Vec<ElementId> {
         let registry = self.0.borrow();
         registry
