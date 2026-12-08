@@ -24,6 +24,10 @@ use gpui_kit::component::{WindowExt as _, notification::Notification};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rio_vt::ansi::CursorShape;
+use rio_vt::ansi::graphics::{
+    KittyOverlayGeometry, OverlayViewport, UpdateQueues, atlas_overlay_geometry,
+    kitty_overlay_geometry,
+};
 use rio_vt::corcovado::channel::Sender as MachineSender;
 use rio_vt::crosswords::grid::Scroll;
 use rio_vt::crosswords::pos::{Column, Line, Pos, Side};
@@ -198,6 +202,7 @@ pub struct TerminalView {
     osc_title: Option<String>,
     exited: bool,
     geometry: Rc<RefCell<Geometry>>,
+    images: Rc<RefCell<ImageStore>>,
     /// The cell measured for a font size and family; measured again when the
     /// interface size or the terminal font changes.
     cell: Option<(Pixels, SharedString, CellMetrics)>,
@@ -538,6 +543,7 @@ impl TerminalView {
             osc_title: None,
             exited: false,
             geometry: Rc::new(RefCell::new(geometry)),
+            images: Rc::new(RefCell::new(ImageStore::default())),
             cell: Some((font_size, ui::terminal_mono(), metrics)),
             selecting: false,
             scroll_accum: 0.,
@@ -943,6 +949,7 @@ impl TerminalView {
                 let size = self.geometry.borrow().window_size();
                 self.write(format(size).into_bytes());
             }
+            RioEvent::UpdateGraphics { queues, .. } => self.images.borrow_mut().update(queues),
             RioEvent::ChildExited(..) | RioEvent::CloseTerminal(_) => self.shell_exited(cx),
             // New content (`TerminalDamaged`, which redraws the pane) tells
             // this computer's shell wrote; the window-level events a pane
@@ -1326,6 +1333,11 @@ struct Frame {
     cursor: Option<CursorPaint>,
     origin: Point<Pixels>,
     cell: Size<Pixels>,
+    /// The images this frame shows, in the engine's layers.
+    images: Vec<ImagePaint>,
+    /// Images the engine dropped since the last repaint; their textures
+    /// are freed when this frame is painted.
+    freed: Vec<Arc<RenderImage>>,
 }
 
 impl Frame {
@@ -1426,6 +1438,7 @@ impl Batch {
 
 fn build_frame(
     term: &mut Crosswords<Listener>,
+    images: &mut ImageStore,
     origin: Point<Pixels>,
     metrics: CellMetrics,
     focused: bool,
@@ -1464,6 +1477,8 @@ fn build_frame(
         cursor: None,
         origin,
         cell,
+        images: Vec::new(),
+        freed: std::mem::take(&mut images.dropped),
     };
     let mut bg_run: Option<(usize, usize, usize, Hsla)> = None; // row, start col, end col, color
     let mut batch: Option<Batch> = None;
@@ -1596,13 +1611,214 @@ fn build_frame(
     if let Some(done) = batch.take() {
         frame.batches.push(done);
     }
+    let viewport = OverlayViewport {
+        cell_width: f32::from(cell.width),
+        cell_height: f32::from(cell.height),
+        origin_x: f32::from(origin.x),
+        origin_y: f32::from(origin.y),
+        // Rows as the engine counts them: from the first line ever printed.
+        history_size: term.lines_evicted() as i64 + term.history_size() as i64,
+        display_offset: term.display_offset() as i64,
+        screen_lines: rows.len() as i64,
+    };
+    frame.images = image_paints(term, images, &viewport);
     frame
 }
 
+/// The images the engine decoded, by the keys it addresses them with (a
+/// Kitty image id, or a sixel/iTerm2 graphic id above `1 << 32`), and the
+/// ones it dropped since the last repaint: their textures are freed then.
+#[derive(Default)]
+struct ImageStore {
+    images: HashMap<u64, DecodedImage>,
+    dropped: Vec<Arc<RenderImage>>,
+}
+
+struct DecodedImage {
+    image: Arc<RenderImage>,
+    width: usize,
+    height: usize,
+}
+
+impl ImageStore {
+    /// Keeps what an update from the engine carries and forgets what it
+    /// removed; the same key uploaded again replaces its pixels.
+    fn update(&mut self, queues: UpdateQueues) {
+        for key in queues.remove_queue {
+            if let Some(old) = self.images.remove(&key) {
+                self.dropped.push(old.image);
+            }
+        }
+        for (image_id, data) in queues.pending_images {
+            self.keep(u64::from(image_id), data.width, data.height, &data.pixels);
+        }
+        for data in queues.pending {
+            self.keep(
+                (1 << 32) + data.id.get(),
+                data.width,
+                data.height,
+                &data.pixels,
+            );
+        }
+    }
+
+    fn keep(&mut self, key: u64, width: usize, height: usize, pixels: &[u8]) {
+        let Some(image) = render_image(width, height, pixels) else {
+            return;
+        };
+        let decoded = DecodedImage {
+            image,
+            width,
+            height,
+        };
+        if let Some(old) = self.images.insert(key, decoded) {
+            self.dropped.push(old.image);
+        }
+    }
+}
+
+/// The engine's pixels (RGBA8, or RGB8; the top row first) as GPUI paints
+/// them: its `RenderImage` reads BGRA.
+fn render_image(width: usize, height: usize, pixels: &[u8]) -> Option<Arc<RenderImage>> {
+    let buffer = image::RgbaImage::from_raw(
+        width as u32,
+        height as u32,
+        bgra_pixels(width, height, pixels)?,
+    )?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+}
+
+/// `pixels` with red and blue exchanged and, for RGB, an opaque alpha
+/// added; `None` when its length fits neither layout.
+fn bgra_pixels(width: usize, height: usize, pixels: &[u8]) -> Option<Vec<u8>> {
+    let count = width.checked_mul(height).filter(|count| *count > 0)?;
+    let bytes = pixels.len() / count;
+    if !matches!(bytes, 3 | 4) || !pixels.len().is_multiple_of(count) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count * 4);
+    for pixel in pixels.chunks_exact(bytes) {
+        let alpha = if bytes == 4 { pixel[3] } else { 255 };
+        out.extend_from_slice(&[pixel[2], pixel[1], pixel[0], alpha]);
+    }
+    Some(out)
+}
+
+/// The layer of a frame an image paints in, by the engine's reading of
+/// the Kitty z-index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImageLayer {
+    Background,
+    BelowText,
+    AboveText,
+}
+
+impl ImageLayer {
+    fn from_z(z_index: i32) -> Self {
+        if z_index < i32::MIN / 2 {
+            Self::Background
+        } else if z_index < 0 {
+            Self::BelowText
+        } else {
+            Self::AboveText
+        }
+    }
+}
+
+/// An image the frame paints: the whole image is placed so that the
+/// placement's part of it, `visible`, lands where the engine put it.
+struct ImagePaint {
+    image: Arc<RenderImage>,
+    whole: Bounds<Pixels>,
+    visible: Bounds<Pixels>,
+    layer: ImageLayer,
+}
+
+impl ImagePaint {
+    fn new(
+        image: Arc<RenderImage>,
+        geometry: KittyOverlayGeometry,
+        layer: ImageLayer,
+    ) -> Option<Self> {
+        let [u0, v0, u1, v1] = geometry.source_rect;
+        let (du, dv) = (u1 - u0, v1 - v0);
+        if geometry.width <= 0. || geometry.height <= 0. || du <= 0. || dv <= 0. {
+            return None;
+        }
+        Some(Self {
+            image,
+            whole: Bounds::new(
+                point(
+                    px(geometry.x - u0 * geometry.width / du),
+                    px(geometry.y - v0 * geometry.height / dv),
+                ),
+                size(px(geometry.width / du), px(geometry.height / dv)),
+            ),
+            visible: Bounds::new(
+                point(px(geometry.x), px(geometry.y)),
+                size(px(geometry.width), px(geometry.height)),
+            ),
+            layer,
+        })
+    }
+}
+
+/// The images the engine placed, each once its pixels arrived: the sixel
+/// and iTerm2 ones under the text, then Kitty's by z-index.
+fn image_paints(
+    term: &Crosswords<Listener>,
+    images: &ImageStore,
+    viewport: &OverlayViewport,
+) -> Vec<ImagePaint> {
+    let mut paints = Vec::new();
+    let graphics = &term.graphics;
+    for placement in &graphics.atlas_placements {
+        let geometry = |_: &DecodedImage| atlas_overlay_geometry(placement, viewport);
+        if let Some(paint) =
+            placement_paint(images, placement.image_key, geometry, ImageLayer::BelowText)
+        {
+            paints.push(paint);
+        }
+    }
+    let mut kitty: Vec<_> = graphics.kitty_placements.values().collect();
+    kitty.sort_by_key(|placement| {
+        (
+            placement.z_index,
+            placement.image_id,
+            placement.placement_id,
+        )
+    });
+    for placement in kitty {
+        let geometry = |image: &DecodedImage| {
+            kitty_overlay_geometry(placement, image.width, image.height, viewport)
+        };
+        let layer = ImageLayer::from_z(placement.z_index);
+        if let Some(paint) = placement_paint(images, u64::from(placement.image_id), geometry, layer)
+        {
+            paints.push(paint);
+        }
+    }
+    paints
+}
+
+/// An image the engine placed, when its pixels arrived and some of it lies
+/// in the viewport.
+fn placement_paint(
+    images: &ImageStore,
+    key: u64,
+    geometry: impl FnOnce(&DecodedImage) -> Option<KittyOverlayGeometry>,
+    layer: ImageLayer,
+) -> Option<ImagePaint> {
+    let decoded = images.images.get(&key)?;
+    ImagePaint::new(decoded.image.clone(), geometry(decoded)?, layer)
+}
+
 fn paint_frame(frame: Frame, font_size: Pixels, window: &mut Window, cx: &mut App) {
+    paint_images(&frame.images, ImageLayer::Background, window);
     for (bounds, color) in &frame.backgrounds {
         window.paint_quad(fill(*bounds, *color));
     }
+    paint_images(&frame.images, ImageLayer::BelowText, window);
     let cursor_color = ui::petal_active();
     if let Some(cursor) = frame
         .cursor
@@ -1625,6 +1841,7 @@ fn paint_frame(frame: Frame, font_size: Pixels, window: &mut Window, cx: &mut Ap
         let _ = line.paint(origin, frame.cell.height, TextAlign::Left, None, window, cx);
     }
     paint_boxes(&frame, font_size, window);
+    paint_images(&frame.images, ImageLayer::AboveText, window);
     if let Some(cursor) = frame.cursor {
         let b = cursor.bounds;
         match (cursor.focused, cursor.shape) {
@@ -1646,6 +1863,23 @@ fn paint_frame(frame: Frame, font_size: Pixels, window: &mut Window, cx: &mut Ap
                 window.paint_quad(outline(b, cursor_color, BorderStyle::default()));
             }
         }
+    }
+    for image in frame.freed {
+        let _ = window.drop_image(image);
+    }
+}
+
+/// One layer of the frame's images; GPUI clips each to its visible part.
+fn paint_images(images: &[ImagePaint], layer: ImageLayer, window: &mut Window) {
+    for image in images.iter().filter(|image| image.layer == layer) {
+        let _ = window.paint_image(
+            image.visible,
+            image.whole,
+            Corners::default(),
+            image.image.clone(),
+            0,
+            false,
+        );
     }
 }
 
@@ -1727,6 +1961,7 @@ impl Render for TerminalView {
             self.relay.is_some() && relay.is_none() && !self.exited && !relay_closing;
         let menu_entity = cx.entity().downgrade();
         let geometry = self.geometry.clone();
+        let images = self.images.clone();
         let focus_handle = self.focus_handle.clone();
         let entity = cx.entity();
 
@@ -1751,7 +1986,8 @@ impl Render for TerminalView {
                     let size = geometry.window_size();
                     let _ = connection.resize(size.rows, size.cols);
                 }
-                build_frame(&mut term, bounds.origin, metrics, focused)
+                let mut images = images.borrow_mut();
+                build_frame(&mut term, &mut images, bounds.origin, metrics, focused)
             },
             move |bounds, frame, window, cx| {
                 window.handle_input(&focus_handle, ElementInputHandler::new(bounds, entity), cx);
@@ -1857,10 +2093,12 @@ impl Render for TerminalView {
 #[cfg(test)]
 mod tests {
     use super::{
-        BACKSLASH, CellMetrics, Geometry, Listener, build_frame, same_advance, windows_argv,
+        BACKSLASH, CellMetrics, Geometry, ImageLayer, ImagePaint, ImageStore, Listener,
+        bgra_pixels, build_frame, render_image, same_advance, windows_argv,
     };
-    use gpui_kit::{point, px, size};
+    use gpui_kit::{Bounds, point, px, size};
     use rio_vt::ansi::CursorShape;
+    use rio_vt::ansi::graphics::{KittyOverlayGeometry, UpdateQueues};
     use rio_vt::crosswords::pos::Side;
     use rio_vt::crosswords::{Crosswords, CrosswordsSize};
     use rio_vt::event::{RioEvent, WindowId};
@@ -2086,9 +2324,17 @@ mod tests {
     }
 
     fn term_with(bytes: &[u8]) -> Crosswords<Listener> {
-        let (tx, _rx) = async_channel::unbounded();
+        term_with_events(bytes).0
+    }
+
+    /// The terminal after `bytes` reached it, and the channel the events it
+    /// raised still arrive on.
+    fn term_with_events(bytes: &[u8]) -> (Crosswords<Listener>, async_channel::Receiver<RioEvent>) {
+        let (tx, rx) = async_channel::unbounded();
         let mut term = Crosswords::new(
-            CrosswordsSize::new(20, 4),
+            // Cells of 8 x 16 pixels, as `cell(true)` measures them: an
+            // image the shell prints needs the cell's pixels to be placed.
+            CrosswordsSize::new_with_dimensions(20, 4, 160, 64, 8, 16),
             CursorShape::Block,
             Listener { events: tx, relay: false },
             WindowId::from(0),
@@ -2097,7 +2343,19 @@ mod tests {
         );
         term.set_grapheme_clustering(false);
         Processor::default().advance(&mut term, bytes);
-        term
+        (term, rx)
+    }
+
+    /// Hands the image store what the terminal reported, as the view's event
+    /// loop does.
+    fn receive(events: &async_channel::Receiver<RioEvent>, images: &mut ImageStore) {
+        loop {
+            match events.try_recv() {
+                Ok(RioEvent::UpdateGraphics { queues, .. }) => images.update(queues),
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
     }
 
     #[test]
@@ -2154,7 +2412,13 @@ mod tests {
     #[test]
     fn frame_batches_keep_glyphs_on_the_grid() {
         let mut term = term_with("\x1b[4mab\x1b[0m  cd 日x\r\n\x1b[41m  \x1b[0m".as_bytes());
-        let frame = build_frame(&mut term, point(px(0.), px(0.)), cell(true), true);
+        let frame = build_frame(
+            &mut term,
+            &mut ImageStore::default(),
+            point(px(0.), px(0.)),
+            cell(true),
+            true,
+        );
         let batches: Vec<_> = frame
             .batches
             .iter()
@@ -2177,7 +2441,13 @@ mod tests {
     #[test]
     fn proportional_font_paints_each_glyph_on_its_cell() {
         let mut term = term_with("\x1b[4mab\x1b[0m  cd 日x\r\n\x1b[41m  \x1b[0m".as_bytes());
-        let frame = build_frame(&mut term, point(px(0.), px(0.)), cell(false), true);
+        let frame = build_frame(
+            &mut term,
+            &mut ImageStore::default(),
+            point(px(0.), px(0.)),
+            cell(false),
+            true,
+        );
         let batches: Vec<_> = frame
             .batches
             .iter()
@@ -2209,7 +2479,7 @@ mod tests {
     #[test]
     fn box_drawing_is_painted_by_the_terminal_and_text_stays_on_the_grid() {
         let mut term = term_with("╭─╮\r\n│a│\r\n\x1b[4m─\x1b[0m═".as_bytes());
-        let frame = build_frame(&mut term, point(px(0.), px(0.)), cell(true), true);
+        let frame = build_frame(&mut term, &mut ImageStore::default(), point(px(0.), px(0.)), cell(true), true);
         let boxes: Vec<_> = frame.boxes.iter().map(|b| (b.0, b.1, b.2)).collect();
         assert_eq!(
             boxes,
@@ -2264,6 +2534,158 @@ mod tests {
                 "<q>C:<bs>dir with space<bs><bs><q>".to_string(),
                 "<q><q>".to_string(),
             ]
+        );
+    }
+
+    /// A Kitty graphics command carrying a `width` x `height` red RGBA image
+    /// placed at the cursor (`a=T`), built without escape literals.
+    fn kitty_image(image_id: u32, width: usize, height: usize) -> Vec<u8> {
+        use base64::Engine as _;
+        let (escape, backslash) = (char::from(27), char::from(92));
+        let mut pixels = Vec::new();
+        for _ in 0..width * height {
+            pixels.extend([255, 0, 0, 255]);
+        }
+        let data = base64::engine::general_purpose::STANDARD.encode(pixels);
+        format!("{escape}_Gf=32,s={width},v={height},a=T,i={image_id};{data}{escape}{backslash}")
+            .into_bytes()
+    }
+
+    /// An iTerm2 inline image (`OSC 1337 File=inline=1`) carrying a
+    /// `size` x `size` transparent PNG.
+    fn iterm_image(size: usize) -> Vec<u8> {
+        use base64::Engine as _;
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_raw(size as u32, size as u32, vec![0; 4 * size * size])
+            .unwrap()
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let (escape, bell) = (char::from(27), char::from(7));
+        let png = png.into_inner();
+        let data = base64::engine::general_purpose::STANDARD.encode(&png);
+        format!("{escape}]1337;File=inline=1:{data}{bell}").into_bytes()
+    }
+
+    #[test]
+    fn engine_pixels_become_bgra_images() {
+        let rgba = [10, 20, 30, 40, 50, 60, 70, 80];
+        assert_eq!(
+            bgra_pixels(2, 1, &rgba),
+            Some(vec![30, 20, 10, 40, 70, 60, 50, 80])
+        );
+        assert_eq!(
+            bgra_pixels(1, 2, &[10, 20, 30, 40, 50, 60]),
+            Some(vec![30, 20, 10, 255, 60, 50, 40, 255])
+        );
+        assert_eq!(bgra_pixels(2, 1, &[1, 2, 3]), None);
+        assert_eq!(bgra_pixels(0, 1, &[]), None);
+    }
+
+    #[test]
+    fn image_layers_follow_rio_thresholds() {
+        assert_eq!(ImageLayer::from_z(i32::MIN), ImageLayer::Background);
+        assert_eq!(ImageLayer::from_z(i32::MIN / 2 - 1), ImageLayer::Background);
+        assert_eq!(ImageLayer::from_z(i32::MIN / 2), ImageLayer::BelowText);
+        assert_eq!(ImageLayer::from_z(-1), ImageLayer::BelowText);
+        assert_eq!(ImageLayer::from_z(0), ImageLayer::AboveText);
+    }
+
+    #[test]
+    fn a_crop_places_the_whole_image_behind_its_visible_part() {
+        let paint = ImagePaint::new(
+            render_image(4, 4, &[0; 64]).unwrap(),
+            KittyOverlayGeometry {
+                x: 100.,
+                y: 50.,
+                width: 40.,
+                height: 20.,
+                source_rect: [0.25, 0.5, 0.75, 1.0],
+            },
+            ImageLayer::AboveText,
+        )
+        .unwrap();
+        // The lower-right quarter of the image is the visible 40 x 20 at
+        // (100, 50): the whole image is 80 x 40 at (80, 30).
+        assert_eq!(
+            paint.whole,
+            Bounds::new(point(px(80.), px(30.)), size(px(80.), px(40.)))
+        );
+        assert_eq!(
+            paint.visible,
+            Bounds::new(point(px(100.), px(50.)), size(px(40.), px(20.)))
+        );
+        // Nothing visible: no paint.
+        let empty = KittyOverlayGeometry {
+            x: 0.,
+            y: 0.,
+            width: 0.,
+            height: 1.,
+            source_rect: [0., 0., 1., 1.],
+        };
+        assert!(
+            ImagePaint::new(
+                render_image(1, 1, &[0; 4]).unwrap(),
+                empty,
+                ImageLayer::AboveText
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn decoded_images_reach_the_frame_by_their_keys() {
+        let (mut term, events) = term_with_events(&kitty_image(7, 2, 2));
+        let mut images = ImageStore::default();
+        receive(&events, &mut images);
+        let frame = build_frame(
+            &mut term,
+            &mut images,
+            point(px(0.), px(0.)),
+            cell(true),
+            true,
+        );
+        assert_eq!(frame.images.len(), 1);
+        assert_eq!(
+            frame.images[0].visible,
+            Bounds::new(point(px(0.), px(0.)), size(px(2.), px(2.)))
+        );
+        assert_eq!(frame.images[0].layer, ImageLayer::AboveText);
+        assert!(frame.freed.is_empty());
+        // A removed image isn't painted, and its texture is freed.
+        images.update(UpdateQueues {
+            pending: Vec::new(),
+            pending_images: Vec::new(),
+            remove_queue: vec![7],
+        });
+        let frame = build_frame(
+            &mut term,
+            &mut images,
+            point(px(0.), px(0.)),
+            cell(true),
+            true,
+        );
+        assert!(frame.images.is_empty());
+        assert_eq!(frame.freed.len(), 1);
+    }
+
+    #[test]
+    fn iterm2_images_paint_under_the_text() {
+        let (mut term, events) = term_with_events(&iterm_image(2));
+        let mut images = ImageStore::default();
+        receive(&events, &mut images);
+        assert_eq!(images.images.len(), 1);
+        let frame = build_frame(
+            &mut term,
+            &mut images,
+            point(px(0.), px(0.)),
+            cell(true),
+            true,
+        );
+        assert_eq!(frame.images.len(), 1);
+        assert_eq!(frame.images[0].layer, ImageLayer::BelowText);
+        assert_eq!(
+            frame.images[0].visible,
+            Bounds::new(point(px(0.), px(0.)), size(px(2.), px(2.)))
         );
     }
 
