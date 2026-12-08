@@ -1242,6 +1242,7 @@ mod tests {
                 device_type: "gpu".into(),
                 memory_total: 8 << 30,
             }],
+            ..DictationStatus::default()
         }
     }
 

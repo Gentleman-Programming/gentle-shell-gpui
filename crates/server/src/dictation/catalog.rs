@@ -292,6 +292,12 @@ pub fn model(id: &str) -> Option<&'static Model> {
     MODELS.iter().find(|model| model.id == id)
 }
 
+/// The model kept here under `id`: one offered, or the language
+/// identification model.
+pub fn kept_model(id: &str) -> Option<&'static Model> {
+    model(id).or_else(|| (id == LANGID.id).then_some(&LANGID))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

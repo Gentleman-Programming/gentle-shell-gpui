@@ -164,10 +164,11 @@ fn fetch_model(
 }
 
 /// Remove the model `id` (and any half-finished download of it); whether
-/// there was one. Only catalog ids are accepted, so no other file can be
+/// there was one. Only the ids of models kept here (the catalog's and the
+/// language identification model's) are accepted, so no other file can be
 /// named.
 pub fn delete_model(state: &Path, id: &str) -> Result<bool, String> {
-    let model = catalog::model(id).ok_or_else(|| format!("{id} is not a dictation model"))?;
+    let model = catalog::kept_model(id).ok_or_else(|| format!("{id} is not a dictation model"))?;
     let target = model_path(state, model);
     clear_stale(&models_dir(state), &file_name(&target));
     match fs::remove_file(&target) {

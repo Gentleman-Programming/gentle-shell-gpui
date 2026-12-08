@@ -68,11 +68,20 @@
 //!   (no `language` asked for nor set) hands the worker the settings'
 //!   `preferredLanguages` when a hint changes what its model writes, which
 //!   it chooses among with the language identification model
-//!   ([`catalog::LANGID`]) once that is here: a load
-//!   with preferred languages set fetches it in the background, after the
-//!   engine, when it is missing, and a worker started before it arrived
-//!   uses it from its next run. The status says what the loaded model can
-//!   do with languages (`capabilities`).
+//!   ([`catalog::LANGID`]) once that is here. Only then is that model
+//!   used: preferred languages set for a model a hint changes fetch it in
+//!   the background (on the change, or after the engine on a load) when it
+//!   is missing; a worker is started with it (loading it with the model)
+//!   only while preferred languages are set, and a run with preferred
+//!   languages carries it, so a worker started before they were set, or
+//!   before it arrived, loads it at that run, once (see the worker for
+//!   that cost). The status says what the loaded model can do with
+//!   languages (`capabilities`; identification fails for the worker's life
+//!   when it couldn't load it, saying why in `langid.error`, and the next
+//!   worker tries again) and lists the identification model (`langid`). It
+//!   is deleted like a model, by its id: refused while a worker was given
+//!   it, and clearing the preferred languages with it (else the next load
+//!   would fetch it again).
 //! - **Stopping.** [`Dictation::shutdown`] kills the worker, even one
 //!   transcribing (an unload or a change left running too) or listing the
 //!   devices, tells whoever waits, and nothing loads after it.
@@ -92,14 +101,16 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use pi_rpc::remote::dictation::{
     CatalogEntry, Device, DeviceStatus, DictationSettings, DictationStatus, DictationText,
-    DownloadStatus, Engine as EngineKind, EngineState, LanguageAbilities, LoadedStatus,
-    MAX_AUDIO_SAMPLES, SAMPLE_RATE, Style, UnloadAfter,
+    DownloadStatus, Engine as EngineKind, EngineState, LangidStatus, LanguageAbilities,
+    LoadedStatus, MAX_AUDIO_SAMPLES, SAMPLE_RATE, Style, UnloadAfter,
 };
 use serde_json::Value;
 
 use super::catalog::{self, Model, NativeBundle};
 use super::fetch::{self, FetchError, Progress};
-use super::worker::{self, BackendFailure, EngineDevice, Killer, Loaded, WorkerProcess};
+use super::worker::{
+    self, BackendFailure, EngineDevice, Killer, LangidNews, Loaded, WorkerProcess,
+};
 
 /// What the Gentle Shell voice engine answers until it exists.
 const NOT_YET: &str = "the gentle-voice engine is not available yet; choose transcribe-cpp";
@@ -128,6 +139,10 @@ const STILL_RUNNING: &str =
 
 /// What listing the devices is told while another listing's worker runs.
 const STILL_LISTING: &str = "the devices are being listed already; try again once that ends";
+
+/// What deleting the language identification model is told while a worker
+/// was given it.
+const LANGID_IN_USE: &str = "the language identification model is in use; unload the model first";
 
 /// What a listing after a failed load is told when the engine isn't there
 /// (it is never downloaded for it).
@@ -284,13 +299,28 @@ pub fn catalog() -> Vec<CatalogEntry> {
 
 /// What the model `id`, loaded advertising `languages` as the codes a hint
 /// may name, can do with languages; identification needs its model here
-/// (`langid`).
-fn abilities(id: &str, languages: &[String], langid: bool) -> LanguageAbilities {
+/// (`langid`) and a worker that could load it (`langid_failed` says it
+/// couldn't).
+fn abilities(
+    id: &str,
+    languages: &[String],
+    langid: bool,
+    langid_failed: bool,
+) -> LanguageAbilities {
     let language_hint =
         !languages.is_empty() && catalog::model(id).is_some_and(|model| model.language_hint);
     LanguageAbilities {
         language_hint,
-        language_id: language_hint && langid,
+        language_id: language_hint && langid && !langid_failed,
+    }
+}
+
+/// Why the worker that loaded `loaded` can't identify languages, if it
+/// said so.
+fn langid_error(loaded: &Loaded) -> Option<&str> {
+    match &loaded.langid {
+        Some(LangidNews::Failed(why)) => Some(why),
+        Some(LangidNews::Ready(_)) | None => None,
     }
 }
 
@@ -485,12 +515,19 @@ enum Engine {
         model: &'static str,
         /// The worker's, once it started.
         killer: Option<Killer>,
+        /// Its worker is given the language identification model.
+        langid: bool,
     },
     Ready {
         model: &'static str,
         /// `None` while a transcription has it.
         worker: Option<Box<Counted>>,
+        /// As the worker said, kept up to date with what its runs say of
+        /// language identification.
         loaded: Loaded,
+        /// Its worker was given the language identification model (at
+        /// start, or with a run), and may hold it.
+        langid: bool,
     },
     Failed(String),
 }
@@ -593,6 +630,8 @@ struct Taken {
     language: Option<String>,
     /// What to choose among when `language` is `None`.
     preferred: Vec<String>,
+    /// The language identification model, sent with preferred languages.
+    langid: Option<PathBuf>,
     style: Style,
 }
 
@@ -705,10 +744,17 @@ impl Dictation {
         {
             state = EngineState::Failed(stuck_reason(pid));
         }
+        let langid_failed = match &inner.engine {
+            Engine::Ready { loaded, .. } => langid_error(loaded).map(String::from),
+            _ => None,
+        };
         let capabilities = match &inner.engine {
-            Engine::Ready { model, loaded, .. } => {
-                Some(abilities(model, &loaded.languages, langid))
-            }
+            Engine::Ready { model, loaded, .. } => Some(abilities(
+                model,
+                &loaded.languages,
+                langid,
+                langid_failed.is_some(),
+            )),
             _ => None,
         };
         DictationStatus {
@@ -730,6 +776,12 @@ impl Dictation {
                 })
                 .collect(),
             capabilities,
+            langid: Some(LangidStatus {
+                id: catalog::LANGID.id.into(),
+                installed: langid,
+                bytes: catalog::LANGID.bytes,
+                error: langid_failed,
+            }),
         }
     }
 
@@ -741,17 +793,7 @@ impl Dictation {
     pub fn change(self: &Arc<Self>, change: &Value) -> Result<(), String> {
         let unloaded = {
             let mut inner = self.lock();
-            let current = super::load(&self.state)?;
-            let next = DictationSettings::merged(&current, change)?;
-            super::save(&self.state, &next).map_err(|error| format!("{error:#}"))?;
-            let reload = next.engine != inner.settings.engine
-                || next.model != inner.settings.model
-                || next.device != inner.settings.device;
-            inner.settings = next;
-            reload.then(|| {
-                inner.cpu_fallback = None;
-                self.reset(&mut inner, false)
-            })
+            self.change_kept(&mut inner, change)?
         };
         drop(unloaded);
         self.want_langid();
@@ -759,14 +801,38 @@ impl Dictation {
         Ok(())
     }
 
+    /// [`Self::change`]'s change of the settings, under the lock held as
+    /// `inner`: the worker it unloads comes back, to be dropped (killed)
+    /// out of the lock.
+    fn change_kept(
+        &self,
+        inner: &mut Inner,
+        change: &Value,
+    ) -> Result<Option<Box<Counted>>, String> {
+        let current = super::load(&self.state)?;
+        let next = DictationSettings::merged(&current, change)?;
+        super::save(&self.state, &next).map_err(|error| format!("{error:#}"))?;
+        let reload = next.engine != inner.settings.engine
+            || next.model != inner.settings.model
+            || next.device != inner.settings.device;
+        inner.settings = next;
+        Ok(reload
+            .then(|| {
+                inner.cpu_fallback = None;
+                self.reset(inner, false)
+            })
+            .flatten())
+    }
+
     /// Fetch the language identification model in the background when the
-    /// settings prefer languages and it isn't here (or queued) yet; why it
-    /// failed is logged, and the status keeps saying it can't be used.
+    /// settings prefer languages for a model a hint changes (the only ones
+    /// it is used for) and it isn't here (or queued, or being deleted)
+    /// yet; why it failed is logged, and the status keeps saying it can't
+    /// be used.
     fn want_langid(self: &Arc<Self>) {
         let wanted = {
             let inner = self.lock();
-            inner.settings.engine == EngineKind::TranscribeCpp
-                && !inner.settings.preferred_languages.is_empty()
+            uses_langid(&inner.settings) && !inner.deleting.contains(&catalog::LANGID.id)
         };
         let target = Target::Model(&catalog::LANGID);
         if !wanted || self.present(target) {
@@ -847,15 +913,21 @@ impl Dictation {
                 generation,
                 language,
                 preferred,
+                langid,
                 style,
             } = self.acquire(language, gone, fell_back, by)?;
             let ran = worker.transcribe(
                 pcm,
                 language.as_deref(),
                 &preferred,
+                langid.as_deref(),
                 style,
                 self.parts.run_base + audio * 3,
             );
+            let news = ran
+                .as_ref()
+                .ok()
+                .and_then(|transcript| transcript.langid.clone());
             let backend = ran
                 .as_ref()
                 .err()
@@ -892,10 +964,26 @@ impl Dictation {
                     inner.engine = Engine::Failed(reason);
                     (Some(worker), true, false)
                 } else {
-                    if let Engine::Ready { worker: slot, .. } = &mut inner.engine {
+                    let mut told = false;
+                    if let Engine::Ready {
+                        worker: slot,
+                        loaded,
+                        langid: given,
+                        ..
+                    } = &mut inner.engine
+                    {
                         *slot = Some(worker);
+                        *given |= langid.is_some();
+                        // What the status says of identification changes.
+                        if let Some(news) = news {
+                            if let LangidNews::Ready(ms) = news {
+                                eprintln!("dictation: language identification loaded in {ms} ms");
+                            }
+                            loaded.langid = Some(news);
+                            told = true;
+                        }
                     }
-                    (None, false, false)
+                    (None, told, false)
                 };
                 self.changed.notify_all();
                 outcome
@@ -1162,9 +1250,16 @@ impl Dictation {
     /// is loaded or loading, or being deleted already; else it is marked as
     /// being deleted (neither loaded nor downloaded from then on) until
     /// [`Self::finish_delete`] (which may run on another thread) ends.
+    ///
+    /// The language identification model ([`catalog::LANGID`]) is deleted
+    /// by its id too: refused while a loaded or loading worker was given it
+    /// (it may hold the file); the preferred languages, which would fetch
+    /// it again, are cleared with it.
     pub fn begin_delete(&self, id: &str) -> Result<&'static Model, String> {
-        let model = catalog::model(id).ok_or_else(|| format!("{id} is not a dictation model"))?;
-        {
+        let model =
+            catalog::kept_model(id).ok_or_else(|| format!("{id} is not a dictation model"))?;
+        let langid = model.id == catalog::LANGID.id;
+        let unloaded = {
             let mut inner = self.lock();
             match &inner.engine {
                 Engine::Ready { model: loaded, .. } if *loaded == model.id => {
@@ -1173,13 +1268,26 @@ impl Dictation {
                 Engine::Loading { model: loading, .. } if *loading == model.id => {
                     return Err(format!("{} is loading; unload it first", model.label));
                 }
+                Engine::Ready { langid: true, .. } | Engine::Loading { langid: true, .. }
+                    if langid =>
+                {
+                    return Err(LANGID_IN_USE.into());
+                }
                 _ => {}
             }
             if inner.deleting.contains(&model.id) {
                 return Err(format!("{} is being deleted", model.label));
             }
+            let unloaded = if langid && !inner.settings.preferred_languages.is_empty() {
+                self.change_kept(&mut inner, &serde_json::json!({"preferredLanguages": []}))?
+            } else {
+                None
+            };
             inner.deleting.push(model.id);
-        }
+            unloaded
+        };
+        // Clearing them never unloads the model.
+        drop(unloaded);
         Ok(model)
     }
 
@@ -1346,9 +1454,8 @@ impl Dictation {
             model,
             path: fetch::model_path(&self.state, model),
             native: fetch::native_dir(&self.state, bundle),
-            langid: model
-                .language_hint
-                .then(|| fetch::model_path(&self.state, &catalog::LANGID)),
+            // Loaded with the model only while it would be used.
+            langid: uses_langid(settings).then(|| fetch::model_path(&self.state, &catalog::LANGID)),
             device: if on_cpu_instead {
                 Device::Cpu(None)
             } else {
@@ -1369,6 +1476,7 @@ impl Dictation {
         inner.engine = Engine::Loading {
             model: plan.model.id,
             killer: None,
+            langid: plan.langid.is_some(),
         };
         let dictation = self.clone();
         let spawned = std::thread::Builder::new()
@@ -1405,7 +1513,7 @@ impl Dictation {
                             loaded.fallback = inner.cpu_fallback.clone();
                         }
                         eprintln!(
-                            "dictation: {} loaded on {} ({}) in {} ms, warm-up {} ms{}",
+                            "dictation: {} loaded on {} ({}) in {} ms, warm-up {} ms{}{}",
                             plan.model.id,
                             loaded.device,
                             loaded.backend,
@@ -1415,7 +1523,14 @@ impl Dictation {
                                 .fallback
                                 .as_ref()
                                 .map(|why| format!(", on the CPU: {why}"))
-                                .unwrap_or_default()
+                                .unwrap_or_default(),
+                            match &loaded.langid {
+                                Some(LangidNews::Ready(ms)) => {
+                                    format!(", language identification {ms} ms")
+                                }
+                                Some(LangidNews::Failed(why)) => format!(", {why}"),
+                                None => String::new(),
+                            }
                         );
                         inner.devices = worker.devices().to_vec();
                         inner.last_use = Instant::now();
@@ -1423,6 +1538,7 @@ impl Dictation {
                             model: plan.model.id,
                             worker: Some(Box::new(worker)),
                             loaded,
+                            langid: plan.langid.is_some(),
                         };
                     }
                     Err(reason) => {
@@ -1602,11 +1718,14 @@ impl Dictation {
                         .map(String::from)
                         .or_else(|| inner.settings.language.clone());
                     // Only detection chooses among the preferred, and only
-                    // for a model a hint changes.
+                    // for a model a hint changes; with them goes the model
+                    // that chooses, for a worker started without it.
                     let preferred = match language {
                         None if hinted => inner.settings.preferred_languages.clone(),
                         _ => Vec::new(),
                     };
+                    let langid = (!preferred.is_empty())
+                        .then(|| fetch::model_path(&self.state, &catalog::LANGID));
                     let style = inner.settings.style;
                     return (
                         inner,
@@ -1615,6 +1734,7 @@ impl Dictation {
                             generation,
                             language,
                             preferred,
+                            langid,
                             style,
                         }),
                     );
@@ -1842,6 +1962,18 @@ fn engine_will_list(inner: &mut Inner, asked: &mut Option<Asked>) -> bool {
         Engine::Ready { .. } => true,
         Engine::Unloaded | Engine::Failed(_) => false,
     }
+}
+
+/// Whether `settings` would use the language identification model: the
+/// transcribe.cpp engine, preferred languages, and a model a hint changes.
+fn uses_langid(settings: &DictationSettings) -> bool {
+    settings.engine == EngineKind::TranscribeCpp
+        && !settings.preferred_languages.is_empty()
+        && settings
+            .model
+            .as_deref()
+            .and_then(catalog::model)
+            .is_some_and(|model| model.language_hint)
 }
 
 /// Whether the model runs on a GPU, so a failure of the GPU's backend can

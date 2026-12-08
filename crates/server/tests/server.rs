@@ -2829,6 +2829,8 @@ fn dictation_answers_this_machines_clients_and_keeps_what_they_set() {
         json!({
             "settings": defaults, "state": "unloaded", "error": null, "installed": [],
             "download": null, "loaded": null, "devices": [], "capabilities": null,
+            "langid": {"id": "lang-id-voxlingua107-ecapa-q8_0", "installed": false,
+                "bytes": 26_693_632, "error": null},
         })
     );
 
@@ -2943,6 +2945,47 @@ fn dictation_answers_this_machines_clients_and_keeps_what_they_set() {
     }
     // Nothing above changed what is kept.
     assert_eq!(std::fs::read_to_string(&file).unwrap(), kept);
+}
+
+/// T9s.8: the language identification model is listed in the status and
+/// deleted through the relay by its id, clearing the preferred languages
+/// with it; every local client is told. No model is chosen, so nothing is
+/// fetched.
+#[test]
+fn dictation_deletes_the_language_id_model_through_the_relay() {
+    const LANGID: &str = "lang-id-voxlingua107-ecapa-q8_0";
+    let scratch = Scratch::new("dictlangid");
+    let local = scratch.client();
+    local
+        .send(&relay::set_dictation(
+            json!({"preferredLanguages": ["es", "en"]}),
+        ))
+        .unwrap();
+    assert_eq!(
+        dictation_of(&local).settings.preferred_languages,
+        ["es", "en"]
+    );
+    let file = scratch
+        .0
+        .join(format!("state/dictation/models/{LANGID}.gguf"));
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::File::create(&file)
+        .unwrap()
+        .set_len(26_693_632)
+        .unwrap();
+    local.send(&relay::dictation()).unwrap();
+    let langid = dictation_of(&local).langid.unwrap();
+    assert_eq!((langid.id.as_str(), langid.installed), (LANGID, true));
+    let other = scratch.client();
+    local.send(&relay::dictation_delete(LANGID)).unwrap();
+    for client in [&local, &other] {
+        let told = dictation_of(client);
+        assert!(told.settings.preferred_languages.is_empty(), "{told:?}");
+        assert!(!told.langid.unwrap().installed);
+    }
+    assert!(!file.exists());
+    let kept = std::fs::read_to_string(scratch.0.join("state/dictation.json")).unwrap();
+    assert!(kept.contains("\"preferredLanguages\":[]"), "{kept}");
 }
 
 /// Settings kept that the server can't read are never overwritten.

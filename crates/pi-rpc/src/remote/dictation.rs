@@ -200,13 +200,55 @@ pub struct DictationStatus {
     /// What the loaded model can do with languages, as its worker found;
     /// `None` while no model is loaded.
     pub capabilities: Option<LanguageAbilities>,
+    /// The language identification model; `None` from a server before it.
+    pub langid: Option<LangidStatus>,
+}
+
+/// The language identification model (`langid` in a status): not a
+/// catalog model (not in `installed` nor the catalog), fetched when
+/// preferred languages are set for a model a hint changes, and deleted
+/// with a `delete` of its `id`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LangidStatus {
+    pub id: String,
+    /// It is downloaded whole.
+    pub installed: bool,
+    /// Its download's size.
+    pub bytes: u64,
+    /// Why the loaded model's worker can't use it (it failed to load, or
+    /// the engine can't identify languages): `capabilities.languageId` is
+    /// false then. `None` otherwise, and while no model is loaded; the next
+    /// worker tries again.
+    pub error: Option<String>,
+}
+
+impl LangidStatus {
+    fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "installed": self.installed,
+            "bytes": self.bytes,
+            "error": self.error,
+        })
+    }
+
+    /// Read back; `None` without an `id`.
+    fn parse(value: &Value) -> Option<Self> {
+        Some(Self {
+            id: value["id"].as_str()?.to_string(),
+            installed: value["installed"].as_bool().unwrap_or_default(),
+            bytes: value["bytes"].as_u64().unwrap_or_default(),
+            error: value["error"].as_str().map(String::from),
+        })
+    }
 }
 
 impl DictationStatus {
     /// `{"settings": {..}, "state": "failed", "error": "..", "installed": [..],
     /// "download": {..}|null, "loaded": {..}|null, "devices": [..],
-    /// "capabilities": {"languageHint": .., "languageId": ..}|null}`; `error`
-    /// is null unless the state is `failed`.
+    /// "capabilities": {"languageHint": .., "languageId": ..}|null,
+    /// "langid": {"id": .., "installed": .., "bytes": .., "error": ..|null}|null}`;
+    /// `error` is null unless the state is `failed`.
     pub fn to_json(&self) -> Value {
         let (state, error) = match &self.state {
             EngineState::Unloaded => ("unloaded", None),
@@ -243,6 +285,7 @@ impl DictationStatus {
             "loaded": loaded,
             "devices": devices,
             "capabilities": self.capabilities.map(LanguageAbilities::to_json),
+            "langid": self.langid.as_ref().map(LangidStatus::to_json),
         })
     }
 
@@ -300,6 +343,10 @@ impl DictationStatus {
             .get("capabilities")
             .filter(|abilities| abilities.is_object())
             .map(LanguageAbilities::parse);
+        let langid = value
+            .get("langid")
+            .filter(|langid| langid.is_object())
+            .and_then(LangidStatus::parse);
         Some(Self {
             settings: DictationSettings::from_saved(Some(settings)),
             state,
@@ -308,6 +355,7 @@ impl DictationStatus {
             loaded,
             devices,
             capabilities,
+            langid,
         })
     }
 }
@@ -1003,7 +1051,7 @@ mod tests {
             json!({
                 "settings": DictationSettings::default().to_json(), "state": "loaded",
                 "error": null, "installed": [], "download": null, "loaded": null,
-                "devices": [], "capabilities": null,
+                "devices": [], "capabilities": null, "langid": null,
             })
         );
         assert_eq!(
@@ -1040,6 +1088,12 @@ mod tests {
                 language_hint: true,
                 language_id: false,
             }),
+            langid: Some(LangidStatus {
+                id: "lang-id-voxlingua107-ecapa-q8_0".into(),
+                installed: true,
+                bytes: 26_693_632,
+                error: Some("no language identification: struct differs".into()),
+            }),
         }
     }
 
@@ -1061,6 +1115,8 @@ mod tests {
                     "kind": "vulkan", "type": "gpu", "memoryTotal": 8u64 << 30,
                 }],
                 "capabilities": {"languageHint": true, "languageId": false},
+                "langid": {"id": "lang-id-voxlingua107-ecapa-q8_0", "installed": true,
+                    "bytes": 26_693_632, "error": "no language identification: struct differs"},
             })
         );
         assert_eq!(DictationStatus::parse(&value), Some(status));
@@ -1377,5 +1433,74 @@ mod tests {
         // Not loaded, or a server before it: null.
         let idle = DictationStatus::parse(&json!({"settings": {}, "state": "unloaded"})).unwrap();
         assert_eq!(idle.to_json()["capabilities"], Value::Null);
+    }
+
+    /// T9s.8: the language identification model is told apart in a
+    /// status; its fields a server leaves out read as empty, and a server
+    /// from before it gives none.
+    #[test]
+    fn a_status_lists_the_language_id_model() {
+        let value = json!({"settings": {}, "state": "unloaded",
+            "langid": {"id": "lang-id", "installed": false, "bytes": 5, "error": null}});
+        let status = DictationStatus::parse(&value).unwrap();
+        assert_eq!(
+            status.langid,
+            Some(LangidStatus {
+                id: "lang-id".into(),
+                installed: false,
+                bytes: 5,
+                error: None,
+            })
+        );
+        assert_eq!(status.to_json()["langid"], value["langid"]);
+        let bare = json!({"settings": {}, "state": "unloaded", "langid": {"id": "lang-id"}});
+        assert_eq!(
+            DictationStatus::parse(&bare).unwrap().langid,
+            Some(LangidStatus {
+                id: "lang-id".into(),
+                ..LangidStatus::default()
+            })
+        );
+        for none in [json!(null), json!({"installed": true}), json!("lang-id")] {
+            let value = json!({"settings": {}, "state": "unloaded", "langid": none});
+            assert_eq!(
+                DictationStatus::parse(&value).unwrap().langid,
+                None,
+                "{none}"
+            );
+        }
+    }
+
+    /// T9s.9: a status, a catalog entry and a transcript from a newer
+    /// server, with fields this build doesn't know, still read; what it
+    /// knows is kept.
+    #[test]
+    fn replies_with_fields_unknown_to_this_build_still_read() {
+        let mut status = full_status().to_json();
+        status["coming"] = json!({"later": true});
+        status["settings"]["vocabulary"] = json!(["GPUI"]);
+        status["loaded"]["vram"] = json!(1);
+        status["capabilities"]["translate"] = json!(true);
+        status["langid"]["state"] = json!("ready");
+        status["devices"][0]["driver"] = json!("595.0");
+        assert_eq!(DictationStatus::parse(&status), Some(full_status()));
+        let entry = json!({"id": "m", "label": "M", "bytes": 1, "werCenti": 2,
+            "languages": ["en"], "license": "mit", "languageHint": true,
+            "languageId": true, "translate": true});
+        let parsed = CatalogEntry::parse(&entry).unwrap();
+        assert_eq!(parsed.id, "m");
+        assert!(parsed.language_hint && parsed.language_id);
+        let text = json!({"id": "t", "text": "hola", "ms": 1, "audioMs": 2,
+            "language": "es", "confidence": 0.9});
+        assert_eq!(
+            DictationText::parse(&text),
+            Some(DictationText {
+                id: Some("t".into()),
+                text: "hola".into(),
+                ms: 1,
+                audio_ms: 2,
+                language: Some("es".into()),
+            })
+        );
     }
 }

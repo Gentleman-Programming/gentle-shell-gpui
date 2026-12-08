@@ -88,12 +88,19 @@
 //!   or downloaded again), `cancel` stops the downloads, `devices` lists
 //!   the devices again: each answered `dictation` ([`DictationStatus`]: the
 //!   full settings, whether the model is loaded and where, the models
-//!   downloaded, the download under way, the devices, and `capabilities`,
+//!   downloaded, the download under way, the devices, `capabilities`,
 //!   what the loaded model can do with languages,
-//!   `{"languageHint":…,"languageId":…}`, null while none is loaded);
-//!   `change`, `unload` and `delete` only by the `dictation` every local
-//!   client gets. Settings with `preferredLanguages` set also fetch the
-//!   language identification model, when missing.
+//!   `{"languageHint":…,"languageId":…}`, null while none is loaded, and
+//!   `langid`, the language identification model,
+//!   `{"id":"…","installed":…,"bytes":…,"error":"…"|null}`
+//!   ([`LangidStatus`](super::dictation::LangidStatus);
+//!   `error` says why the loaded model's worker can't use it, and
+//!   `languageId` is false meanwhile); `change`, `unload` and `delete`
+//!   only by the `dictation` every local client gets. Settings with
+//!   `preferredLanguages` set, for a model a language hint changes, also
+//!   fetch the language identification model, when missing; a `delete` of
+//!   its id removes it (refused while the loaded or loading model's worker
+//!   was given it) and clears `preferredLanguages` with it.
 //!   `catalog` is answered `{"type":"dictation_catalog","models":[…]}`
 //!   ([`CatalogEntry`], each with `languageHint` and `languageId`). A client on another machine is refused before its
 //!   message is read. Every `error` a `dictation` message gets, sent at
