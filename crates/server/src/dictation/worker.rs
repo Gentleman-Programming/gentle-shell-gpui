@@ -963,7 +963,7 @@ impl WorkerProcess {
         Self::launch(program)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn start(command: Command, timeout: Duration) -> Result<Self> {
         let mut worker = Self::launch(command)?;
         worker.wait_loaded(timeout)?;
