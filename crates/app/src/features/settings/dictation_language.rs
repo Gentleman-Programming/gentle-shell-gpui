@@ -281,12 +281,32 @@ impl SettingsView {
             )
             .when(!open, |row| row.opacity(0.6)),
         )
-        .child(
-            div().pt_1().text_xs().text_color(ui::faint()).child(
-                language::text(cx, "settings.dictation.preferred.langid")
-                    .replace("{}", &rules::model_size(rules::LANGID_BYTES)),
-            ),
-        )
+        .child({
+            // Downloaded already: say so rather than promise a download.
+            let downloaded = status
+                .as_ref()
+                .and_then(|status| status.langid.as_ref())
+                .is_some_and(|langid| langid.installed);
+            let (selector, key) = if downloaded {
+                (
+                    "dictation-langid-ready",
+                    "settings.dictation.preferred.langid_ready",
+                )
+            } else {
+                (
+                    "dictation-langid-note",
+                    "settings.dictation.preferred.langid",
+                )
+            };
+            div()
+                .debug_selector(move || selector.into())
+                .pt_1()
+                .text_xs()
+                .text_color(ui::faint())
+                .child(
+                    language::text(cx, key).replace("{}", &rules::model_size(rules::LANGID_BYTES)),
+                )
+        })
         .children(status.as_ref().and_then(|s| langid_progress(s, cx)))
     }
 }

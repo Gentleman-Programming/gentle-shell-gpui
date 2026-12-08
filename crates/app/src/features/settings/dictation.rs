@@ -1182,7 +1182,7 @@ mod tests {
     use gpui_kit::{TestAppContext, px, size};
     use pi_rpc::remote::dictation::{
         CatalogEntry, Device, DeviceStatus, DictationSettings, DictationStatus, DownloadStatus,
-        EngineState, LoadedStatus,
+        EngineState, LangidStatus, LoadedStatus,
     };
     use pi_rpc::remote::relay as wire;
 
@@ -2079,5 +2079,42 @@ mod tests {
                 "no Test recording once the page is left"
             )
         });
+    }
+
+    /// The language identification note says the model will download only
+    /// while it isn't on this machine; once it is, it says so instead.
+    #[gpui::test]
+    fn the_language_identification_note_follows_whether_it_is_downloaded(cx: &mut TestAppContext) {
+        use crate::features::workspace::{isolated_with_shell, settings_capture_window};
+        if isolated_with_shell(
+            "features::settings::dictation::tests::the_language_identification_note_follows_whether_it_is_downloaded",
+            false,
+        ) {
+            return;
+        }
+        let (settings, mut cx) = settings_capture_window(cx);
+        cx.simulate_resize(size(px(1280.), px(1400.)));
+        let mut status = a_status();
+        let draw = |status: &DictationStatus, cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|_, cx| say(status, cx));
+            cx.update(|window, cx| {
+                settings.update(cx, |this, cx| {
+                    this.navigate_to(SettingsPage::DictationLanguage, cx)
+                });
+                let _ = window.draw(cx);
+            });
+        };
+        draw(&status, &mut cx);
+        assert!(cx.debug_bounds("dictation-langid-note").is_some());
+        assert!(cx.debug_bounds("dictation-langid-ready").is_none());
+        status.langid = Some(LangidStatus {
+            id: gentle_core::dictation::LANGID_TARGET.into(),
+            installed: true,
+            bytes: gentle_core::dictation::LANGID_BYTES,
+            error: None,
+        });
+        draw(&status, &mut cx);
+        assert!(cx.debug_bounds("dictation-langid-ready").is_some());
+        assert!(cx.debug_bounds("dictation-langid-note").is_none());
     }
 }

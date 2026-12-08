@@ -234,6 +234,9 @@ impl SettingsView {
                             .child(
                                 ColorPicker::new(&self.dictation.bubble_color.picker)
                                     .small()
+                                    // At the row's right end: open leftward,
+                                    // inside the window.
+                                    .anchor(Anchor::TopRight)
                                     .accessibility_label(language::text(
                                         cx,
                                         "settings.dictation.bubble.color_picker",
