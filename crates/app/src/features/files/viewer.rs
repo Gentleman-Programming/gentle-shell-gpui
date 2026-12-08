@@ -1653,6 +1653,7 @@ impl FileView {
         let gear = offers_gear(
             self.diff,
             diff_mode.is_some(),
+            comparing,
             matches!(self.body, Body::Notice { ignored: true, .. }),
         );
         let action_count = 2
@@ -1662,7 +1663,8 @@ impl FileView {
             + if diff_mode.is_some() {
                 5
             } else if comparing {
-                2
+                // ↑ ↓ and the ⚙ menu (whitespace and indent guides).
+                3
             } else {
                 usize::from(gear)
             };
@@ -2826,11 +2828,13 @@ fn diff_context(ignore: IgnoreMode, full: bool) -> Vec<&'static str> {
     args
 }
 
-/// Whether a diff view's header offers the ⚙ menu: over the diff itself, or
-/// over the notice an ignore mode left (so it can be switched back); never
-/// over other notices (too large, binary, no changes) nor outside a diff.
-fn offers_gear(diff_view: bool, showing_diff: bool, ignored_notice: bool) -> bool {
-    diff_view && (showing_diff || ignored_notice)
+/// Whether a diff view's header offers the ⚙ menu: over the diff itself,
+/// while editing in it ("Edit here", where whitespace and indent guides
+/// apply), or over the notice an ignore mode left (so it can be switched
+/// back); never over other notices (too large, binary, no changes) nor
+/// outside a diff.
+fn offers_gear(diff_view: bool, showing_diff: bool, comparing: bool, ignored_notice: bool) -> bool {
+    diff_view && (showing_diff || comparing || ignored_notice)
 }
 
 /// Whether ⚙ › Appearance's Show whitespace and Show indent guides can act:
@@ -3152,13 +3156,15 @@ mod tests {
     #[test]
     fn the_gear_shows_over_a_diff_and_the_notice_an_ignore_mode_left() {
         // A diff view showing its diff, or the notice an ignore mode left.
-        assert!(offers_gear(true, true, false));
-        assert!(offers_gear(true, false, true));
+        assert!(offers_gear(true, true, false, false));
+        assert!(offers_gear(true, false, false, true));
+        // "Edit here" keeps it: Show whitespace and indent guides live there.
+        assert!(offers_gear(true, false, true, false));
         // Any other diff notice (too large, binary, no changes) has no ⚙,
         // as before the menu existed.
-        assert!(!offers_gear(true, false, false));
+        assert!(!offers_gear(true, false, false, false));
         // Outside a diff (a file, a Markdown preview) never.
-        assert!(!offers_gear(false, false, false));
+        assert!(!offers_gear(false, false, false, false));
     }
 
     #[test]
