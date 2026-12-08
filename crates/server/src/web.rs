@@ -11,7 +11,17 @@
 //!   of the hub (`hub.rs`) on connect and on every change.
 //! - `GET /api/session?machine=<id>&session=<id>`: Server-Sent Events,
 //!   `snapshot` `{messages,state,questions}`, then `record` per Pi record,
-//!   `resolved` `{id}`, and `ended` `{reason}` last.
+//!   `resolved` `{id}`, and `ended` `{reason}` last. For a session of this
+//!   machine, also `secret` `{id,request}`, a `gentle-secret` request of
+//!   its agent (`ask` or `confirm`), to this stream alone under an id of
+//!   its own, and `secret_gone` `{id}` once it was answered elsewhere or
+//!   its asker left; answered by another client, `secret_answered`
+//!   `{id,by}` comes first, naming who (`pi_rpc::remote::relay::answer_label`),
+//!   never what.
+//! - `POST /api/secret` `{machine,session,id,value,toggle|approved|cancelled}`:
+//!   answer a `secret` this phone's stream was shown (`hub::secret_reply`):
+//!   `{ok:true}`, or `{error}` when it is gone; 400 when the answer doesn't
+//!   fit it. Only the asking command gets the value; it is never logged.
 //! - `POST /api/command` `{machine,session,command}`: the Pi response.
 //! - `POST /api/answer` `{machine,session,id,value|confirmed|cancelled}`:
 //!   `{ok:true}`, or `{error}`.
@@ -61,6 +71,8 @@ const KEEP_ALIVE: Duration = Duration::from_secs(15);
 /// The longest request head, and body.
 const HEAD_LIMIT: usize = 16 * 1024;
 const BODY_LIMIT: usize = 1024 * 1024;
+/// How much of a request is read at a time.
+const CHUNK: usize = 4096;
 /// A message to the agent may carry images the phone already shrank: its
 /// body may be larger, and take longer to arrive over a phone's network.
 const COMMAND_LIMIT: usize = 24 * 1024 * 1024;
@@ -559,19 +571,29 @@ fn receive(
 
 /// Read one request's head from `stream` by `deadline`: the request, and
 /// what came after its head; the status and why, when it can't be.
+///
+/// Past the head, what was read may hold the start of a body (a typed
+/// secret's, for `/api/secret`), so the buffer is sized never to move (a
+/// longer head is refused) and wiped once read (best effort).
 fn read_head(
     stream: &mut TcpStream,
     deadline: Instant,
 ) -> Result<(Request, Vec<u8>), (u16, String)> {
-    let mut buffer = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        let read = receive(stream, &mut chunk, deadline)?;
-        buffer.extend_from_slice(&chunk[..read]);
-        if let Some((head, request)) = parse_head(&buffer)? {
-            return Ok((request, buffer.split_off(head)));
+    let mut buffer = Vec::with_capacity(HEAD_LIMIT + CHUNK);
+    let mut chunk = [0u8; CHUNK];
+    let read = (|| {
+        loop {
+            let read = receive(stream, &mut chunk, deadline)?;
+            buffer.extend_from_slice(&chunk[..read]);
+            if let Some((head, request)) = parse_head(&buffer)? {
+                return Ok((request, buffer[head..].to_vec()));
+            }
         }
-    }
+    })();
+    chunk.fill(0);
+    std::hint::black_box(&mut chunk);
+    crate::secret::wipe_bytes(buffer);
+    read
 }
 
 /// Read `request`'s body, which starts with `body`, from `stream` by
@@ -580,7 +602,7 @@ fn read_body(
     stream: &mut TcpStream,
     deadline: Instant,
     request: &Request,
-    mut body: Vec<u8>,
+    body: Vec<u8>,
     limit: usize,
 ) -> Result<Vec<u8>, (u16, String)> {
     if request.header("transfer-encoding").is_some() {
@@ -601,13 +623,34 @@ fn read_body(
     } else {
         None
     };
-    let mut chunk = [0u8; 4096];
-    while body.len() < length {
-        let read = receive(stream, &mut chunk, deadline)?;
-        body.extend_from_slice(&chunk[..read]);
+    // A body that may hold a typed secret (`/api/secret`) leaves no copy
+    // behind, best effort: a small one is read into room for all of it, so
+    // it never moves as it grows, and what came with the head is wiped
+    // once copied, as is the chunk it was read through.
+    let mut whole = Vec::with_capacity(length.min(BODY_LIMIT).max(body.len()));
+    whole.extend_from_slice(&body);
+    crate::secret::wipe_bytes(body);
+    let mut chunk = [0u8; CHUNK];
+    let read = (|| {
+        while whole.len() < length {
+            let read = receive(stream, &mut chunk, deadline)?;
+            let wanted = read.min(length - whole.len());
+            whole.extend_from_slice(&chunk[..wanted]);
+        }
+        Ok(())
+    })();
+    chunk.fill(0);
+    std::hint::black_box(&mut chunk);
+    if let Err(error) = read {
+        crate::secret::wipe_bytes(whole);
+        return Err(error);
     }
-    body.truncate(length);
-    Ok(body)
+    // What came after the body, with the head: another request's start.
+    if let Some(after) = whole.get_mut(length..) {
+        after.fill(0);
+    }
+    whole.truncate(length);
+    Ok(whole)
 }
 
 /// One of the [`LARGE_BODIES`] bodies being read, until dropped.
@@ -753,9 +796,15 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         ("GET", "/api/push") => push_state(auth, &request),
         ("POST", "/api/push") => push_change(auth, &request),
         ("POST", "/api/close") => close(hub, &request),
+        ("POST", "/api/secret") => {
+            let answered = secret(hub, &request);
+            // Best effort: the typed value leaves this buffer at least.
+            request.body.fill(0);
+            answered
+        }
         (_, "/api/events" | "/api/session" | "/api/browse")
         | (_, "/api/command" | "/api/answer" | "/api/open" | "/api/desktop")
-        | (_, "/api/approve" | "/api/push" | "/api/close") => {
+        | (_, "/api/approve" | "/api/push" | "/api/close" | "/api/secret") => {
             Err((405, "that method is not served there".into()))
         }
         (_, path) if path.starts_with("/api/") => Err((404, "no such API".into())),
@@ -822,6 +871,20 @@ fn answer(hub: &Hub, request: &Request) -> Answer {
     match hub.answer(machine, session, text(&body, "id")?, &body) {
         Ok(()) => Ok(json!({"ok": true})),
         Err(failure) => failed(failure),
+    }
+}
+
+/// `POST /api/secret`: the phone's answer to a secret request its stream
+/// was shown, to the command that asked.
+fn secret(hub: &Hub, request: &Request) -> Answer {
+    let mut body = body(request)?;
+    let (machine, session) = (text(&body, "machine")?, text(&body, "session")?);
+    let answered = hub.answer_secret(machine, session, text(&body, "id")?, &body);
+    crate::hub::wipe_text(body.get_mut("value"));
+    match answered {
+        Ok(()) => Ok(json!({"ok": true})),
+        Err(Some(failure)) => failed(failure),
+        Err(None) => Err((400, "that answer does not fit the request".into())),
     }
 }
 
@@ -1017,7 +1080,7 @@ fn session(mut stream: TcpStream, hub: &Hub, request: &Request, stop: &AtomicBoo
     let ended = |stream: &mut TcpStream, reason: &str| {
         let _ = event(stream, "ended", &json!({"reason": reason}));
     };
-    let watching = match hub.view(machine, session) {
+    let watching = match hub.view(machine, session, true) {
         Ok(watching) => watching,
         Err(Failure::Unknown(why) | Failure::Unreachable(why) | Failure::Refused(why)) => {
             ended(&mut stream, &why);
@@ -1035,6 +1098,24 @@ fn session(mut stream: TcpStream, hub: &Hub, request: &Request, stop: &AtomicBoo
             Ok(message) => match message["type"].as_str() {
                 Some("event") => event(&mut stream, "record", &message["record"]),
                 Some("resolved") => event(&mut stream, "resolved", &json!({"id": message["id"]})),
+                Some("secret") => event(
+                    &mut stream,
+                    "secret",
+                    &json!({"id": message["id"], "request": message["request"]}),
+                ),
+                Some("secret_answered") => {
+                    let by = pi_rpc::remote::relay::answer_label(
+                        message["by"].as_str().unwrap_or_default(),
+                    );
+                    event(
+                        &mut stream,
+                        "secret_answered",
+                        &json!({"id": message["id"], "by": by}),
+                    )
+                }
+                Some("secret_gone") => {
+                    event(&mut stream, "secret_gone", &json!({"id": message["id"]}))
+                }
                 Some("detached") => {
                     ended(
                         &mut stream,

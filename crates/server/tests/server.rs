@@ -2784,6 +2784,33 @@ impl Events {
             }
         }
     }
+
+    /// [`Self::next_of`], failing once `within` has passed without it:
+    /// keep-alives (every 15 seconds) don't keep it waiting.
+    fn next_of_within(&mut self, name: &str, within: Duration) -> Value {
+        use std::io::BufRead as _;
+        let until = std::time::Instant::now() + within;
+        let (mut event, mut data) = (String::new(), Value::Null);
+        loop {
+            assert!(
+                std::time::Instant::now() < until,
+                "no {name} came within {within:?}"
+            );
+            let mut line = String::new();
+            assert!(self.0.read_line(&mut line).unwrap() > 0, "the stream ended");
+            let line = line.trim_end_matches('\n');
+            if let Some(named) = line.strip_prefix("event: ") {
+                event = named.to_string();
+            } else if let Some(json) = line.strip_prefix("data: ") {
+                data = serde_json::from_str(json).unwrap();
+            } else if line.is_empty() && !event.is_empty() {
+                if event == name {
+                    return data;
+                }
+                event.clear();
+            }
+        }
+    }
 }
 
 /// How phone access stands, from the next `hosting`.
@@ -3078,6 +3105,383 @@ fn phone_access_streams_machines_and_sessions_and_drives_them() {
         }
     }
     panic!("the closed session is still listed");
+}
+
+/// Every event `events` gets until its next `record`: their names and data.
+fn until_record(events: &mut Events) -> Vec<(String, Value)> {
+    let mut seen = Vec::new();
+    loop {
+        let (name, data) = events.next();
+        if name == "record" {
+            return seen;
+        }
+        seen.push((name, data));
+    }
+}
+
+/// T10c C1/C4/C5: a phone following a session through the hub is shown
+/// that session's `gentle-secret` requests, and only that phone: its
+/// answers reach the asking command with the JSON the desktop dialog
+/// gives; the hub answers `capabilities` itself and refuses an op the phone
+/// can't show; a request answered elsewhere or whose asker left is gone
+/// from the phone. The answer reaches no other client, log or file.
+#[test]
+fn phone_access_answers_a_secret_only_for_the_session_it_follows() {
+    const CANARY: &str = "CANARY-T10C-ph9";
+    // A phone's secret events come at once, or never.
+    const PHONE_WAIT: Duration = Duration::from_secs(20);
+    let scratch = Scratch::new("web-secret");
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    let port = (port, web.prefix.as_str());
+    let session = opened_and_attached(&scratch, &client, false);
+    let elsewhere = scratch.client();
+    let other = opened_and_attached(&scratch, &elsewhere, false);
+    // This machine's app shows the session's secrets too.
+    let desk = scratch.client();
+    attach(&desk, &session, true);
+
+    let mut phone = Events::open(
+        port,
+        &format!("/api/session?machine=this&session={session}"),
+    );
+    phone.next_of("snapshot");
+    let mut other_phone = Events::open(port, &format!("/api/session?machine=this&session={other}"));
+    other_phone.next_of("snapshot");
+    let (endpoint, secret) = agent_env(&client, &session, "e1");
+    let (_, token) = relay::server_secret(&secret).unwrap();
+    let answer = |id: &str, answer: Value| {
+        let mut body = json!({"machine": "this", "session": session, "id": id});
+        body.as_object_mut()
+            .unwrap()
+            .extend(answer.as_object().unwrap().clone());
+        http(port, "POST", "/api/secret", None, Some(&body))
+    };
+    let asking = asker(&endpoint);
+    let ask = |id: &str, request: &Value| {
+        asking
+            .send(&relay::secret_ask(&session, token, id, request))
+            .unwrap();
+    };
+
+    // `capabilities` needs nobody: the server answers it, as the desktop
+    // dialog would; an op the phone can't show is refused by the hub.
+    ask("c1", &json!({"op": "capabilities"}));
+    let answered = loop {
+        let answered = next(&asking, "secret_answer");
+        // This machine's app may answer it as well; the first wins.
+        if answered["id"] == "c1" {
+            break answered;
+        }
+    };
+    assert_eq!(
+        answered["answer"],
+        json!({"ok": {"version": 1, "ops": ["ask", "confirm"], "toggles": true}})
+    );
+    // Only the phone takes this one: the app's attachment leaves first.
+    desk.send(&relay::detach(&session)).unwrap();
+    next(&desk, "detached");
+    ask("b1", &json!({"op": "eval", "title": "x"}));
+    let refused = next(&asking, "secret_answer");
+    assert_eq!(refused["id"], "b1");
+    assert_eq!(refused["answer"]["error"]["kind"], "bad_request");
+
+    // A masked value: the phone sees the request as asked, under the
+    // server's id, never the token.
+    let request = json!({"op": "ask", "title": "Secret requested",
+        "rows": [{"label": "Name", "value": "prod-db"},
+            {"label": "Command that will receive this secret on stdin",
+             "value": "  ssh host \\\n    ./tool create-tenant", "block": true}],
+        "fieldLabel": "Secret:",
+        "toggle": {"label": "Also save to the vault as \"prod-db\"", "suggested": true}});
+    ask("1", &request);
+    let shown = phone.next_of_within("secret", PHONE_WAIT);
+    assert_eq!(shown["request"], request);
+    let id = shown["id"].as_str().unwrap().to_string();
+    assert_eq!(shown, json!({"id": id, "request": request}));
+    assert!(!shown.to_string().contains(token));
+    // An answer that doesn't fit an `ask`, or names another session, goes
+    // nowhere.
+    assert_eq!(answer(&id, json!({"approved": true})).0, 400);
+    assert_eq!(answer(&id, json!({"value": 7})).0, 400);
+    let body = json!({"machine": "this", "session": other, "id": id, "value": "x"});
+    let (status, wrong) = http(port, "POST", "/api/secret", None, Some(&body));
+    assert_eq!(status, 200);
+    assert!(wrong["error"].is_string(), "{wrong}");
+    assert_eq!(
+        answer(&id, json!({"value": CANARY, "toggle": true})),
+        (200, json!({"ok": true}))
+    );
+    let answered = next(&asking, "secret_answer");
+    assert_eq!(answered["id"], "1");
+    assert_eq!(
+        answered["answer"],
+        json!({"ok": {"value": CANARY, "toggle": true}})
+    );
+    let (status, again) = answer(&id, json!({"value": "late"}));
+    assert_eq!(status, 200);
+    assert!(again["error"].is_string(), "{again}");
+    assert!(!again.to_string().contains("late"), "{again}");
+
+    // An empty value, or Cancel, is `cancelled`.
+    for (n, given) in [
+        json!({"value": "", "toggle": true}),
+        json!({"cancelled": true}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let asked = format!("x{n}");
+        ask(&asked, &request);
+        let id = phone.next_of_within("secret", PHONE_WAIT)["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(answer(&id, given), (200, json!({"ok": true})));
+        let answered = next(&asking, "secret_answer");
+        assert_eq!(answered["id"], asked.as_str());
+        assert_eq!(answered["answer"], json!({"ok": {"cancelled": true}}));
+    }
+
+    // Running a command with a stored secret: approve or reject.
+    let confirm = json!({"op": "confirm", "title": "Run with vault secret",
+        "rows": [{"label": "Command", "value": "deploy --env prod", "block": true}],
+        "question": "Run this command with the vault secret on its stdin?",
+        "approveLabel": "Run", "rejectLabel": "Reject", "defaultAnswer": "approve"});
+    for approved in [false, true] {
+        ask("2", &confirm);
+        let shown = phone.next_of_within("secret", PHONE_WAIT);
+        assert_eq!(shown["request"], confirm);
+        let id = shown["id"].as_str().unwrap().to_string();
+        assert_eq!(answer(&id, json!({"value": "x"})).0, 400);
+        assert_eq!(
+            answer(&id, json!({"approved": approved})),
+            (200, json!({"ok": true}))
+        );
+        let answered = next(&asking, "secret_answer");
+        assert_eq!(answered["answer"], json!({"ok": {"approved": approved}}));
+    }
+
+    // Answered on the computer: gone from the phone.
+    attach(&desk, &session, true);
+    ask("3", &request);
+    let id = phone.next_of_within("secret", PHONE_WAIT)["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let on_desk = next(&desk, "secret")["id"].as_str().unwrap().to_string();
+    let cancelled = json!({"ok": {"cancelled": true}});
+    desk.send(&relay::secret_answer(&session, &on_desk, &cancelled))
+        .unwrap();
+    // T10b B2: the phone hears who answered, before the card goes.
+    assert_eq!(
+        phone.next_of_within("secret_answered", PHONE_WAIT),
+        json!({"id": id, "by": "this computer"})
+    );
+    assert_eq!(
+        phone.next_of_within("secret_gone", PHONE_WAIT),
+        json!({"id": id})
+    );
+    assert_eq!(next(&asking, "secret_answer")["answer"], cancelled);
+    // Answered on the phone: gone from the computer, and from another tab
+    // of the phone following the same session, which has its own id for it.
+    let mut tab = Events::open(
+        port,
+        &format!("/api/session?machine=this&session={session}"),
+    );
+    tab.next_of("snapshot");
+    ask("4", &request);
+    let id = phone.next_of_within("secret", PHONE_WAIT)["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let on_desk = next(&desk, "secret")["id"].as_str().unwrap().to_string();
+    let in_tab = tab.next_of_within("secret", PHONE_WAIT)["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(in_tab, id);
+    assert_eq!(
+        answer(&in_tab, json!({"cancelled": true})),
+        (200, json!({"ok": true}))
+    );
+    // T10b B2: the computer and the phone's other tab hear it was the phone.
+    assert_eq!(
+        answered_then_gone(&desk, &on_desk),
+        Some(relay::secret_answered(&session, &on_desk, "Phone"))
+    );
+    assert_eq!(
+        phone.next_of_within("secret_answered", PHONE_WAIT),
+        json!({"id": id, "by": "Phone"})
+    );
+    assert_eq!(
+        phone.next_of_within("secret_gone", PHONE_WAIT),
+        json!({"id": id})
+    );
+    assert!(answer(&id, json!({"cancelled": true})).1["error"].is_string());
+    next(&asking, "secret_answer");
+    drop(tab);
+    // Its asker gone: gone from the phone, and answering it does nothing.
+    let leaving = asker(&endpoint);
+    leaving
+        .send(&relay::secret_ask(&session, token, "5", &request))
+        .unwrap();
+    let id = phone.next_of_within("secret", PHONE_WAIT)["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    drop(leaving);
+    assert_eq!(
+        phone.next_of_within("secret_gone", PHONE_WAIT),
+        json!({"id": id})
+    );
+    assert!(answer(&id, json!({"cancelled": true})).1["error"].is_string());
+
+    // Its session restarted: the server ends the phone's attachment, and the
+    // request is gone from the phone before its stream ends.
+    ask("6", &request);
+    let id = phone.next_of_within("secret", PHONE_WAIT)["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let project = scratch.project().join("project");
+    client
+        .send(&relay::restart(
+            &session,
+            project.to_str().unwrap(),
+            None,
+            None,
+        ))
+        .unwrap();
+    let mut gone = false;
+    loop {
+        let (name, data) = phone.next();
+        gone |= name == "secret_gone" && data == json!({"id": id});
+        if name == "ended" {
+            break;
+        }
+    }
+    assert!(
+        gone,
+        "the phone never heard the restarted session's request is gone"
+    );
+    let answered = next(&asking, "secret_answer");
+    assert_eq!(answered["id"], "6");
+    assert_eq!(answered["answer"]["error"]["kind"], "closed");
+
+    // The phone following the other session saw none of it.
+    let run = json!({"machine": "this", "session": other, "command": {"type": "run"}});
+    assert_eq!(http(port, "POST", "/api/command", None, Some(&run)).0, 200);
+    let seen = until_record(&mut other_phone);
+    assert!(
+        seen.iter().all(|(name, _)| !name.starts_with("secret")),
+        "{seen:?}"
+    );
+    assert!(!format!("{seen:?}").contains(CANARY), "{seen:?}");
+
+    // Nor the server's log and files.
+    drop((phone, other_phone, client, elsewhere, desk, asking));
+    let _ = scratch.command("stop").output();
+    let mut folders = vec![scratch.0.join("state")];
+    while let Some(dir) = folders.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if let Ok(bytes) = std::fs::read(&path) {
+                let text = String::from_utf8_lossy(&bytes);
+                assert!(
+                    !text.contains(CANARY),
+                    "{} holds the answer",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+/// T10f F1/F2/F5: a request asked while no phone has the session open (its
+/// screen off) waits: the machines the phone and its notifications read
+/// say the session is `waiting`, with nothing of the request; once the
+/// phone opens the session, the request comes after its snapshot, and the
+/// phone's answer reaches the asker; the session reads `idle` again.
+#[test]
+fn phone_access_shows_a_secret_that_waited_once_the_phone_opens_the_session() {
+    const PHONE_WAIT: Duration = Duration::from_secs(20);
+    const TITLE: &str = "REQ-CANARY-T10F";
+    let scratch = Scratch::new("web-secret-wait");
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    let port = (port, web.prefix.as_str());
+    let session = opened_and_attached(&scratch, &client, false);
+    let (endpoint, secret) = agent_env(&client, &session, "e1");
+    let (_, token) = relay::server_secret(&secret).unwrap();
+    let mut events = Events::open(port, "/api/events");
+    let state_of = |machines: &Value| {
+        machines[0]["sessions"]
+            .as_array()
+            .and_then(|sessions| sessions.iter().find(|s| s["id"] == session.as_str()))
+            .map(|s| s["state"].clone())
+    };
+    while state_of(&events.next_of_within("machines", PHONE_WAIT)) != Some(json!("idle")) {}
+
+    let request = json!({"op": "ask", "title": TITLE, "fieldLabel": "Secret:"});
+    let asking = asker(&endpoint);
+    asking
+        .send(&relay::secret_ask(&session, token, "1", &request))
+        .unwrap();
+    let waiting = loop {
+        let machines = events.next_of_within("machines", PHONE_WAIT);
+        if state_of(&machines) == Some(json!("waiting")) {
+            break machines;
+        }
+    };
+    assert!(!waiting.to_string().contains(TITLE), "{waiting}");
+    let before = until_listed(&asking);
+    assert!(
+        before.iter().all(|m| m["type"] != "secret_answer"),
+        "{before:?}"
+    );
+
+    let mut phone = Events::open(
+        port,
+        &format!("/api/session?machine=this&session={session}"),
+    );
+    phone.next_of("snapshot");
+    let shown = phone.next_of_within("secret", PHONE_WAIT);
+    assert_eq!(shown["request"], request);
+    let id = shown["id"].as_str().unwrap().to_string();
+    let body =
+        json!({"machine": "this", "session": session, "id": id, "value": "PHONE", "toggle": false});
+    assert_eq!(
+        http(port, "POST", "/api/secret", None, Some(&body)),
+        (200, json!({"ok": true}))
+    );
+    let answered = next(&asking, "secret_answer");
+    assert_eq!(answered["id"], "1");
+    assert_eq!(
+        answered["answer"],
+        json!({"ok": {"value": "PHONE", "toggle": false}})
+    );
+    while state_of(&events.next_of_within("machines", PHONE_WAIT)) != Some(json!("idle")) {}
 }
 
 /// Through `tailscale serve`, only this machine's owner in Tailscale gets
