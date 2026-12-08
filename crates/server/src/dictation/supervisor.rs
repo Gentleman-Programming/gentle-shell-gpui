@@ -16,6 +16,9 @@
 //!   busy), and one whose client has gone is dropped as soon as the server
 //!   says a client left ([`Dictation::client_left`]) or when its turn
 //!   comes; a check of the client that panics counts as the client gone.
+//!   One given a time for its turn (phone access) that still waits then is
+//!   told it took too long ([`LATE`]); once its run starts, that time no
+//!   longer counts (nor for its reload on the CPU after a lost GPU).
 //!   Each gets 30 s plus three times the audio's length; a worker that
 //!   doesn't answer in time is killed, and the next transcription starts a
 //!   new one. A run the worker answered with an error leaves it in use.
@@ -97,6 +100,10 @@ pub(crate) const STOPPING: &str = "the server is stopping";
 
 /// What a transcription past [`MAX_WAITING`] is told.
 pub(crate) const BUSY: &str = "dictation is busy, try again";
+
+/// What a transcription still waiting for its turn past the time it was
+/// given is told.
+pub(crate) const LATE: &str = "dictation took too long to start; try again";
 
 /// What a transcription whose client left is told (nobody hears it).
 const GONE: &str = "the client that asked is gone";
@@ -746,17 +753,19 @@ impl Dictation {
         pcm: &[f32],
         language: Option<&str>,
     ) -> Result<DictationText, String> {
-        self.transcribe_for(pcm, language, &|| false)
+        self.transcribe_for(pcm, language, &|| false, None)
     }
 
     /// [`Self::transcribe`] for a client that may leave while it waits:
     /// `gone` says whether it has, and one that has is dropped when its
-    /// turn comes.
+    /// turn comes. Given a time `by`, one still waiting for its turn then is
+    /// told [`LATE`]; a run that started by then answers what it comes to.
     pub fn transcribe_for(
         self: &Arc<Self>,
         pcm: &[f32],
         language: Option<&str>,
         gone: &dyn Fn() -> bool,
+        by: Option<Instant>,
     ) -> Result<DictationText, String> {
         if pcm.is_empty() {
             return Err("no audio to transcribe".into());
@@ -775,7 +784,7 @@ impl Dictation {
                 generation,
                 language,
                 style,
-            } = self.acquire(language, gone, fell_back)?;
+            } = self.acquire(language, gone, fell_back, by)?;
             let ran = worker.transcribe(
                 pcm,
                 language.as_deref(),
@@ -1423,19 +1432,22 @@ impl Dictation {
     /// most [`MAX_WAITING`] others), and starting a load when the model
     /// isn't loaded. A load waited for that fails is the answer; a failure
     /// found before is retried. The `retry` of a run the GPU lost is never
-    /// told dictation is busy, and takes the worker first.
+    /// told dictation is busy, nor that it took too long (it started in
+    /// time), and takes the worker first.
     fn acquire(
         self: &Arc<Self>,
         language: Option<&str>,
         gone: &dyn Fn() -> bool,
         retry: bool,
+        by: Option<Instant>,
     ) -> Result<Taken, String> {
         let mut inner = self.lock();
         if !retry && inner.waiting >= MAX_WAITING {
             return Err(BUSY.into());
         }
         inner.waiting += 1;
-        let (mut inner, taken) = self.wait_for_worker(inner, language, gone, retry);
+        let by = by.filter(|_| !retry);
+        let (mut inner, taken) = self.wait_for_worker(inner, language, gone, retry, by);
         inner.waiting -= 1;
         if retry {
             // Taken, or failed: whoever waits may take the worker again.
@@ -1451,6 +1463,7 @@ impl Dictation {
         language: Option<&str>,
         gone: &dyn Fn() -> bool,
         retry: bool,
+        by: Option<Instant>,
     ) -> (MutexGuard<'a, Inner>, Result<Taken, String>) {
         enum Next {
             Take,
@@ -1530,10 +1543,22 @@ impl Dictation {
                 }
                 Next::Wait => {}
             }
-            inner = self
-                .changed
-                .wait(inner)
-                .unwrap_or_else(PoisonError::into_inner);
+            inner = match by {
+                None => self
+                    .changed
+                    .wait(inner)
+                    .unwrap_or_else(PoisonError::into_inner),
+                Some(by) => {
+                    let left = by.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return (inner, Err(LATE.into()));
+                    }
+                    self.changed
+                        .wait_timeout(inner, left)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+            };
         }
     }
 

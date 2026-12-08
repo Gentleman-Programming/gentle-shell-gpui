@@ -484,6 +484,9 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 .voice .vx { background: var(--surface); color: var(--fg) }
 .voice .vx:hover { background: var(--hover) }
 .voice .vgo { background: var(--petal); color: var(--bg) }
+/* A take kept after a failure that may pass: why, with Retry and Cancel. */
+.voice.held { border-radius: var(--row-radius) }
+.voice.held .vs { white-space: normal; color: var(--fg) }
 
 /* Sheets */
 .sheet-back { position: fixed; inset: 0; z-index: 20; background: rgb(0 0 0 / 55%); display: flex; align-items: flex-end; justify-content: center; overscroll-behavior: contain }

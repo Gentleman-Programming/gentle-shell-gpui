@@ -342,7 +342,7 @@ fn crash(pid: u32) {
 
 /// How many transcriptions wait for the worker.
 #[cfg(unix)]
-fn waiting(dictation: &Dictation) -> usize {
+pub(crate) fn waiting(dictation: &Dictation) -> usize {
     dictation.lock().waiting
 }
 
@@ -381,7 +381,7 @@ fn text(dictation: &Arc<Dictation>, samples: usize, language: Option<&str>) -> S
 
 /// `transcribe` of `samples` on a thread of its own.
 #[cfg(unix)]
-fn transcribing(
+pub(crate) fn transcribing(
     dictation: &Arc<Dictation>,
     samples: usize,
 ) -> std::thread::JoinHandle<Result<String, String>> {
@@ -395,7 +395,7 @@ fn transcribing(
 
 /// A thread's result; a failure if it doesn't end within [`WAIT`].
 #[cfg(unix)]
-fn joined<T: Send + 'static>(thread: std::thread::JoinHandle<T>) -> T {
+pub(crate) fn joined<T: Send + 'static>(thread: std::thread::JoinHandle<T>) -> T {
     eventually("the thread ended", || thread.is_finished());
     thread.join().unwrap()
 }
@@ -858,7 +858,7 @@ fn a_waiter_whose_client_left_during_a_load_frees_its_place() {
         let (dictation, left) = (dictation.clone(), left.clone());
         std::thread::spawn(move || {
             dictation
-                .transcribe_for(&[0.1], None, &|| left.load(Ordering::SeqCst))
+                .transcribe_for(&[0.1], None, &|| left.load(Ordering::SeqCst), None)
                 .map(|text| text.text)
         })
     };
@@ -886,7 +886,7 @@ fn a_gone_check_that_panics_frees_its_place() {
         let dictation = dictation.clone();
         std::thread::spawn(move || {
             dictation
-                .transcribe_for(&[0.1], None, &|| panic!("the host state is poisoned"))
+                .transcribe_for(&[0.1], None, &|| panic!("the host state is poisoned"), None)
                 .map(|text| text.text)
         })
     };
@@ -1003,7 +1003,7 @@ fn a_waiting_transcription_whose_client_left_is_dropped() {
         let (dictation, left) = (dictation.clone(), left.clone());
         std::thread::spawn(move || {
             dictation
-                .transcribe_for(&[0.1], None, &|| left.load(Ordering::SeqCst))
+                .transcribe_for(&[0.1], None, &|| left.load(Ordering::SeqCst), None)
                 .map(|text| text.text)
         })
     };
@@ -1060,6 +1060,37 @@ fn a_gpu_lost_mid_run_reloads_on_the_cpu_once_and_says_so() {
     let args = std::fs::read_to_string(signals.join("args-3")).unwrap();
     assert!(args.contains(r#"--device {"kind":"auto"}"#), "{args}");
     assert_eq!(dictation.status().loaded.unwrap().fallback, None);
+}
+
+/// T4s.1: a transcription given a time for its turn that started its run
+/// in time keeps going past that time, the reload on the CPU after a lost
+/// GPU included: it gets its text, never [`LATE`].
+#[cfg(unix)]
+#[test]
+fn a_run_started_in_time_reloads_on_the_cpu_past_its_time_for_a_turn() {
+    let (_scratch, dictation, signals, spawned) = staged(
+        "gpulate",
+        json!({}),
+        &[("RUN_GATE", "1"), ("BACKEND_ON", "1-1"), ("LOAD_GATE", "2")],
+        |_| {},
+    );
+    let by = Instant::now() + Duration::from_millis(500);
+    let run = {
+        let dictation = dictation.clone();
+        std::thread::spawn(move || {
+            dictation
+                .transcribe_for(&[0.1], None, &|| false, Some(by))
+                .map(|text| text.text)
+        })
+    };
+    signalled(&signals, "running-1-1");
+    std::thread::sleep(by.saturating_duration_since(Instant::now()) + Duration::from_millis(100));
+    open(&signals, "run-1-1");
+    // The CPU's load waits past that time; the run waits for it.
+    signalled(&signals, "pid-2");
+    open(&signals, "load-2");
+    assert_eq!(joined(run), Ok("1 auto verbatim".into()));
+    assert_eq!(spawned.load(Ordering::SeqCst), 2);
 }
 
 /// T2s.13: the run the GPU lost gets its text on the CPU.
@@ -1861,7 +1892,12 @@ fn a_retry_whose_client_left_does_not_hold_the_others() {
         let (dictation, left) = (dictation.clone(), left.clone());
         std::thread::spawn(move || {
             dictation
-                .transcribe_for(&[0.1, 0.1, 0.1], None, &|| left.load(Ordering::SeqCst))
+                .transcribe_for(
+                    &[0.1, 0.1, 0.1],
+                    None,
+                    &|| left.load(Ordering::SeqCst),
+                    None,
+                )
                 .map(|text| text.text)
         })
     };

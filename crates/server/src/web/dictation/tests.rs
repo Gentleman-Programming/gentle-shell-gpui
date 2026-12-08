@@ -270,6 +270,9 @@ fn a_transcription_goes_through_every_gate_of_phone_access_before_its_audio_is_r
 /// before it is decoded.
 #[test]
 fn audio_past_five_minutes_is_refused_by_its_size_before_it_is_read_or_decoded() {
+    let _serial = super::super::LARGE_TESTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let (scratch, dictation) = stand_in::setup(
         "web-size",
         json!({}),
@@ -416,4 +419,305 @@ fn a_phone_that_leaves_while_its_transcription_waits_frees_its_place() {
         !signals.join("running-1-2").exists(),
         "the audio of the phone that left never ran"
     );
+}
+
+/// A transcription that waits past its time for a turn (the model still
+/// loading here) is told it took too long, and frees the phone's turn; the
+/// load goes on, and the next transcription is answered.
+#[cfg(unix)]
+#[test]
+fn a_transcription_that_waits_too_long_for_its_turn_is_told_so() {
+    let (scratch, dictation, signals, _spawned) =
+        stand_in::staged("web-late", json!({}), &[("LOAD_GATE", "1")], |_| {});
+    let phone = Phone::serve(&scratch.0, dictation);
+    phone
+        .voice()
+        .set_times(|times| times.wait = Duration::from_secs(1));
+    let own = phone.own();
+    assert_eq!(
+        phone.post("/api/transcribe", &own, &spoken(800)),
+        (504, json!({"error": supervisor::LATE}))
+    );
+    assert!(!phone.voice().busy());
+    stand_in::open(&signals, "load-1");
+    assert_eq!(
+        phone.post("/api/transcribe", &own, &spoken(800)),
+        heard(800)
+    );
+    assert!(
+        !signals.join("running-1-2").exists(),
+        "the late one never ran"
+    );
+}
+
+/// A run that started within its time for a turn answers what it comes to,
+/// however long it takes: its own failure here, never that it took too
+/// long to start.
+#[cfg(unix)]
+#[test]
+fn a_run_that_started_in_time_answers_its_own_failure_however_long_it_takes() {
+    let (scratch, dictation, signals, _spawned) = stand_in::staged(
+        "web-runlate",
+        json!({}),
+        &[("RUN_GATE", "1"), ("FAIL_ON", "1-2")],
+        |_| {},
+    );
+    let phone = Phone::serve(&scratch.0, dictation);
+    let own = phone.own();
+    // The model loaded, so the next one starts at once.
+    stand_in::open(&signals, "run-1-1");
+    assert_eq!(
+        phone.post("/api/transcribe", &own, &spoken(800)),
+        heard(800)
+    );
+    phone
+        .voice()
+        .set_times(|times| times.wait = Duration::from_secs(1));
+    std::thread::scope(|scope| {
+        let failing = scope.spawn(|| phone.post("/api/transcribe", &own, &spoken(800)));
+        stand_in::signalled(&signals, "running-1-2");
+        // Past its time for a turn, while it runs.
+        std::thread::sleep(Duration::from_millis(1500));
+        stand_in::open(&signals, "run-1-2");
+        assert_eq!(
+            failing.join().unwrap(),
+            (502, json!({"error": "the model refused it"}))
+        );
+    });
+    assert!(!phone.voice().busy());
+}
+
+/// A phone that leaves while its transcription runs frees the phone's turn
+/// at once: the next phone's transcription isn't told one is under way; it
+/// waits for the host's run (which ends on its own) and is then answered.
+#[cfg(unix)]
+#[test]
+fn a_phone_that_leaves_mid_run_frees_the_phone_turn_at_once() {
+    let (scratch, dictation, signals, _spawned) =
+        stand_in::staged("web-midrun", json!({}), &[("RUN_GATE", "1")], |_| {});
+    let phone = Phone::serve(&scratch.0, dictation);
+    let own = phone.own();
+    let mut leaving = TcpStream::connect(("127.0.0.1", phone.port)).unwrap();
+    leaving
+        .write_all(
+            phone
+                .request("POST", "/api/transcribe", &own, &spoken(1600))
+                .as_bytes(),
+        )
+        .unwrap();
+    stand_in::signalled(&signals, "running-1-1");
+    assert!(phone.voice().busy());
+    drop(leaving);
+    until("the phone's turn is freed while the run goes on", || {
+        !phone.voice().busy()
+    });
+    std::thread::scope(|scope| {
+        let next = scope.spawn(|| phone.post("/api/transcribe", &own, &spoken(800)));
+        until("the next one takes the turn", || phone.voice().busy());
+        stand_in::open(&signals, "run-1-1");
+        stand_in::signalled(&signals, "running-1-2");
+        stand_in::open(&signals, "run-1-2");
+        assert_eq!(next.join().unwrap(), heard(800));
+    });
+    assert!(!phone.voice().busy());
+}
+
+/// The phone hears the end of its answer as soon as it is written, however
+/// seldom its connection is looked at meanwhile.
+#[cfg(unix)]
+#[test]
+fn the_phone_hears_the_end_of_its_answer_at_once() {
+    let (scratch, dictation, _signals, _spawned) =
+        stand_in::staged("web-end", json!({}), &[], |_| {});
+    let phone = Phone::serve(&scratch.0, dictation);
+    phone
+        .voice()
+        .set_times(|times| times.watch = Duration::from_secs(20));
+    let started = Instant::now();
+    assert_eq!(
+        phone.post("/api/transcribe", &phone.own(), &spoken(800)),
+        heard(800)
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the connection closed only after {:?}",
+        started.elapsed()
+    );
+}
+
+/// A body whose length isn't told honestly is refused: one sent in chunks
+/// (411), and one longer than its `Content-Length`, read only as far as
+/// that says (not the JSON object it should be: 400); either way the
+/// phone's turn is free afterwards. Unix only: what these leave unread may
+/// reset the connection before Windows lets the answer be read.
+#[cfg(unix)]
+#[test]
+fn a_transcription_without_an_honest_length_is_refused() {
+    let (scratch, dictation) = stand_in::setup(
+        "web-length",
+        json!({}),
+        stand_in::no_worker(stand_in::no_fetch()),
+    );
+    let phone = Phone::serve(&scratch.0, dictation);
+    let own = phone.own();
+    let body = spoken(400_000);
+    let chunked = format!(
+        "POST /{}/api/transcribe HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{own}\
+         Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+        phone.prefix,
+        phone.port,
+        body.len()
+    );
+    assert_eq!(
+        read(&phone.raw(&chunked)),
+        (
+            411,
+            json!({"error": "a body must come with a Content-Length"})
+        )
+    );
+    let lie = format!(
+        "POST /{}/api/transcribe HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{own}\
+         Content-Length: 20\r\n\r\n{body}",
+        phone.prefix, phone.port
+    );
+    assert_eq!(
+        read(&phone.raw(&lie)),
+        (400, json!({"error": "the body must be a JSON object"}))
+    );
+    assert!(!phone.voice().busy());
+}
+
+/// A body slower than its deadline is refused once that runs out (408),
+/// and the phone's turn stays free.
+#[test]
+fn a_transcription_whose_body_is_too_slow_is_refused() {
+    let (scratch, dictation) = stand_in::setup(
+        "web-slow",
+        json!({}),
+        stand_in::no_worker(stand_in::no_fetch()),
+    );
+    let phone = Phone::serve(&scratch.0, dictation);
+    phone
+        .voice()
+        .set_times(|times| times.body = Duration::from_millis(300));
+    let slow = format!(
+        "POST /{}/api/transcribe HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}\
+         Content-Length: 100\r\n\r\n{{\"audio\": ",
+        phone.prefix,
+        phone.port,
+        phone.own()
+    );
+    let started = Instant::now();
+    assert_eq!(
+        read(&phone.raw(&slow)),
+        (408, json!({"error": "the request took too long"}))
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(!phone.voice().busy());
+}
+
+/// While two bodies over 1 MiB are read, a third transcription that large
+/// is refused from its head (503); once they go, the places are free.
+#[test]
+fn a_third_large_transcription_is_refused_while_two_are_read() {
+    let _serial = super::super::LARGE_TESTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let (scratch, dictation) = stand_in::setup(
+        "web-large",
+        json!({}),
+        stand_in::no_worker(stand_in::no_fetch()),
+    );
+    let phone = Phone::serve(&scratch.0, dictation);
+    let head = |length: usize| {
+        format!(
+            "POST /{}/api/transcribe HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}\
+             Content-Length: {length}\r\n\r\n",
+            phone.prefix,
+            phone.port,
+            phone.own()
+        )
+    };
+    let large = || super::super::LARGE_READING.load(Ordering::SeqCst);
+    let holding: Vec<TcpStream> = (0..2)
+        .map(|_| {
+            let mut socket = TcpStream::connect(("127.0.0.1", phone.port)).unwrap();
+            let started = format!("{}0123456789", head(2_000_000));
+            socket.write_all(started.as_bytes()).unwrap();
+            socket
+        })
+        .collect();
+    until("both large places are taken", || large() == 2);
+    assert_eq!(
+        read(&phone.raw(&head(spoken(600_000).len()))),
+        (503, json!({"error": "too many large requests at once"}))
+    );
+    drop(holding);
+    until("the large places are free", || large() == 0);
+    assert!(!phone.voice().busy());
+}
+
+/// Once dictation stops, a transcription and a preload are told so, to
+/// try again later (503).
+#[test]
+fn a_transcription_once_dictation_stops_is_told_to_try_again_later() {
+    let (scratch, dictation) = stand_in::setup(
+        "web-stopping",
+        json!({}),
+        stand_in::no_worker(stand_in::no_fetch()),
+    );
+    let phone = Phone::serve(&scratch.0, dictation.clone());
+    dictation.shutdown();
+    let own = phone.own();
+    let stopping = (503, json!({"error": supervisor::STOPPING}));
+    assert_eq!(phone.post("/api/transcribe", &own, &spoken(800)), stopping);
+    assert_eq!(phone.post("/api/transcribe/preload", &own, "{}"), stopping);
+    assert!(!phone.voice().busy());
+}
+
+/// A transcription past dictation's places to wait (taken by this
+/// machine's own clients here) is told it is busy, to try again (503).
+#[cfg(unix)]
+#[test]
+fn a_transcription_past_dictations_places_to_wait_is_told_it_is_busy() {
+    let (scratch, dictation, signals, _spawned) =
+        stand_in::staged("web-busy", json!({}), &[("RUN_GATE", "1")], |_| {});
+    let phone = Phone::serve(&scratch.0, dictation.clone());
+    let mut runs = vec![stand_in::transcribing(&dictation, 1)];
+    stand_in::signalled(&signals, "running-1-1");
+    runs.extend((0..supervisor::MAX_WAITING).map(|_| stand_in::transcribing(&dictation, 1)));
+    until("dictation's places to wait are taken", || {
+        stand_in::waiting(&dictation) == supervisor::MAX_WAITING
+    });
+    assert_eq!(
+        phone.post("/api/transcribe", &phone.own(), &spoken(800)),
+        (503, json!({"error": supervisor::BUSY}))
+    );
+    assert!(!phone.voice().busy());
+    for run in 1..=supervisor::MAX_WAITING + 1 {
+        stand_in::open(&signals, &format!("run-1-{run}"));
+    }
+    for run in runs {
+        assert_eq!(stand_in::joined(run), Ok("1 auto verbatim".into()));
+    }
+}
+
+/// Dictation's refusals by their kind, as the shared texts tell them:
+/// busy or stopping is to try again later (503), a wait for a turn that
+/// ran out 504, and any other (the engine's own) 502.
+#[test]
+fn dictations_refusals_answer_by_their_kind() {
+    for (why, status) in [
+        (supervisor::BUSY, 503),
+        (supervisor::STOPPING, 503),
+        (supervisor::LATE, 504),
+        ("the model refused it", 502),
+        ("choose a dictation model first", 502),
+    ] {
+        assert_eq!(refused(why.to_string()), (status, why.to_string()));
+    }
 }

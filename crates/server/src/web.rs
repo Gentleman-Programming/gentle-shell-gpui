@@ -77,6 +77,10 @@ const COMMAND_DEADLINE: Duration = Duration::from_secs(120);
 /// another gets 503, so memory stays bounded.
 const LARGE_BODIES: usize = 2;
 static LARGE_READING: AtomicUsize = AtomicUsize::new(0);
+/// Held by each test that reads a body over [`BODY_LIMIT`]: they share
+/// [`LARGE_READING`], as every server in the process does.
+#[cfg(test)]
+static LARGE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The Desktop requests the phone may make of a session: what it reads, and
 /// the few changes the composer offers (cancel a subagent or a job, refresh
@@ -634,6 +638,8 @@ fn read_body(
     } else {
         None
     };
+    // Room for all of it at once, as its length was let in.
+    body.reserve_exact(length.saturating_sub(body.len()));
     let mut chunk = [0u8; 4096];
     while body.len() < length {
         let read = receive(stream, &mut chunk, deadline)?;
@@ -752,9 +758,10 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, served: &Served, stop: &Atomic
     // dictation's audio may be large.
     let (limit, deadline) = match (request.method.as_str(), path) {
         ("POST", "/api/command") => (COMMAND_LIMIT, Instant::now() + COMMAND_DEADLINE),
-        ("POST", "/api/transcribe") => {
-            (dictation::LIMIT, Instant::now() + dictation::BODY_DEADLINE)
-        }
+        ("POST", "/api/transcribe") => (
+            dictation::LIMIT,
+            Instant::now() + served.voice.body_deadline(),
+        ),
         _ => (BODY_LIMIT, deadline),
     };
     match read_body(&mut stream, deadline, &request, rest, limit) {
@@ -791,7 +798,10 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, served: &Served, stop: &Atomic
         ("GET", "/api/push") => push_state(auth, &request),
         ("POST", "/api/push") => push_change(auth, &request),
         ("POST", "/api/close") => close(hub, &request),
-        ("POST", "/api/transcribe") => served.voice.transcribe(&request, &stream),
+        ("POST", "/api/transcribe") => {
+            served.voice.transcribe(&mut request, &mut stream);
+            return;
+        }
         ("POST", "/api/transcribe/preload") => served.voice.preload(&request),
         (_, "/api/events" | "/api/session" | "/api/browse")
         | (_, "/api/command" | "/api/answer" | "/api/open" | "/api/desktop")
@@ -815,13 +825,18 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, served: &Served, stop: &Atomic
         }
         _ => Err((405, "that method is not served there".into())),
     };
-    let _ = match answered {
-        Ok(body) => reply(&mut stream, 200, &body),
-        Err((status, why)) => reply(&mut stream, status, &json!({"error": why})),
-    };
+    let _ = write_answer(&mut stream, answered);
 }
 
 type Answer = Result<Value, (u16, String)>;
+
+/// Write `answered` on `stream`: its JSON, or `{error}` with its status.
+fn write_answer(stream: &mut TcpStream, answered: Answer) -> std::io::Result<()> {
+    match answered {
+        Ok(body) => reply(stream, 200, &body),
+        Err((status, why)) => reply(stream, status, &json!({"error": why})),
+    }
+}
 
 /// `request`'s body as a JSON object.
 fn body(request: &Request) -> Result<Value, (u16, String)> {

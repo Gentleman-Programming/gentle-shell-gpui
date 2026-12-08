@@ -112,6 +112,129 @@ export function insertAt(value, start, end, text) {
   return { value: before + lead + words + trail + after, caret: before.length + lead.length + words.length };
 }
 
+// What a take that came to nothing says.
+export const NOTHING_RECORDED = 'Nothing was recorded. Check that the microphone isn’t muted, then try again.';
+export const NOTHING_RECOGNIZED = 'Nothing was recognized. Check that the microphone isn’t muted, then try again.';
+
+// -- The take flow: what dictation in the composer does, as pure steps the
+// page drives. A flow is `{take, takes, problem}`: `take` is null (no take)
+// or `{n, phase, audio}`, `phase` one of
+//   'starting'      the microphone is being opened,
+//   'recording'     it listens,
+//   'transcribing'  the take is being encoded or the host transcribes it,
+//   'held'          a transient failure kept its encoded `audio` for Retry;
+// `takes` counts the takes started, and `problem` is what to tell the
+// person. Each step answers `[flow, effects]`: what the page does next, in
+// order, each `{do}` one of
+//   'preload'     ask the host to load the model, for take `n`,
+//   'capture'     open the microphone, for take `n`,
+//   'listen'      the microphone is open: show its level,
+//   'release'     close the microphone, keeping nothing,
+//   'discard'     close the microphone that just opened: its take is gone,
+//   'encode'      stop the microphone and encode what it heard,
+//   'transcribe'  send `audio` to the host,
+//   'abort'       stop waiting for the host's text,
+//   'insert'      put `text` into the draft.
+// A step for another take than the current one (an answer that came late)
+// changes nothing.
+
+export function takeFlow() {
+  return { take: null, takes: 0, problem: '' };
+}
+
+const is = (flow, n, ...phases) => flow.take?.n === n && phases.includes(flow.take.phase);
+const ended = (flow, problem = '') => ({ ...flow, take: null, problem });
+
+// The mic: a new take when none listens or transcribes (one held for Retry
+// is dropped); stop when one listens; else nothing.
+export function micPressed(flow) {
+  const phase = flow.take?.phase;
+  if (phase === 'recording') return stopTake(flow, flow.take.n);
+  if (phase && phase !== 'held') return [flow, []];
+  const n = flow.takes + 1;
+  return [
+    { take: { n, phase: 'starting', audio: null }, takes: n, problem: '' },
+    [{ do: 'preload', n }, { do: 'capture', n }],
+  ];
+}
+
+// Take `n`'s microphone opened; a take cancelled meanwhile closes it.
+export function captured(flow, n) {
+  if (!is(flow, n, 'starting')) return [flow, [{ do: 'discard' }]];
+  return [{ ...flow, take: { ...flow.take, phase: 'recording' } }, [{ do: 'listen' }]];
+}
+
+// Take `n`'s microphone couldn't open: `problem` says why.
+export function captureFailed(flow, n, problem) {
+  return is(flow, n, 'starting') ? [ended(flow, problem), []] : [flow, []];
+}
+
+// Stop take `n` and transcribe it (Stop, the mic, or five minutes heard).
+export function stopTake(flow, n) {
+  if (!is(flow, n, 'recording')) return [flow, []];
+  return [{ ...flow, take: { ...flow.take, phase: 'transcribing' } }, [{ do: 'encode' }]];
+}
+
+// Take `n` encoded as `audio` (base64; empty when nothing was heard).
+export function encoded(flow, n, audio) {
+  if (!is(flow, n, 'transcribing')) return [flow, []];
+  if (!audio) return [ended(flow, NOTHING_RECORDED), []];
+  return [{ ...flow, take: { ...flow.take, audio } }, [{ do: 'transcribe', audio }]];
+}
+
+// The host's `text` for take `n`: into the draft; none heard says so.
+export function transcribed(flow, n, text) {
+  if (!is(flow, n, 'transcribing')) return [flow, []];
+  const words = String(text || '').trim();
+  if (!words) return [ended(flow, NOTHING_RECOGNIZED), []];
+  return [ended(flow), [{ do: 'insert', text: words }]];
+}
+
+// Whether a failure to transcribe may pass if tried again: the host busy
+// (503: another phone's dictation, dictation busy or stopping, too many
+// large requests) or the network failing on the way. Its audio is kept.
+export function passing(error) {
+  return error?.status === 503 || Boolean(error?.network);
+}
+
+// Take `n`'s transcription failed with `error`: held for Retry when that
+// may pass, else ended; its message is the problem either way.
+export function failed(flow, n, error) {
+  if (!is(flow, n, 'transcribing')) return [flow, []];
+  const problem = error?.message || String(error);
+  if (!passing(error) || !flow.take.audio) return [ended(flow, problem), []];
+  return [{ ...flow, take: { ...flow.take, phase: 'held' }, problem }, []];
+}
+
+// Send a held take's audio again.
+export function retryTake(flow) {
+  if (flow.take?.phase !== 'held') return [flow, []];
+  const take = { ...flow.take, phase: 'transcribing' };
+  return [{ ...flow, take, problem: '' }, [{ do: 'transcribe', audio: take.audio }]];
+}
+
+// The host refused to load the model for take `n` (an HTTP refusal: no
+// model chosen, say): that take ends, unless it already transcribes (its
+// own answer says). A network failure ends nothing: the transcription
+// tries the host again anyway.
+export function preloadFailed(flow, n, error) {
+  if (typeof error?.status !== 'number' || !is(flow, n, 'starting', 'recording')) return [flow, []];
+  return [ended(flow, error.message), [{ do: 'release' }]];
+}
+
+// Cancel, or leaving the conversation: whatever the take does stops, and
+// nothing of it is kept.
+export function cancelTake(flow) {
+  if (!flow.take) return [{ ...flow, problem: '' }, []];
+  return [ended(flow), [{ do: 'release' }, { do: 'abort' }]];
+}
+
+// Whether the draft may be sent: never while a take listens or transcribes
+// (its text joins the draft first); a take held for Retry doesn't wait.
+export function maySend(flow) {
+  return !flow.take || flow.take.phase === 'held';
+}
+
 // Whether this page may ask for the microphone: browsers offer it only to a
 // secure page (HTTPS, or the host itself).
 export function canRecord(nav = globalThis.navigator, secure = globalThis.isSecureContext) {

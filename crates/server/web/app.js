@@ -7,7 +7,8 @@
 import { h, append, icon } from './dom.js';
 import { markdown } from './rich.js';
 import { surface, snapshotOf, eventMessage, kindName, diffBlock } from './surfaces.js';
-import { BARS, bars, canRecord, capture, clockOf, insertAt, micProblem, pcm16Base64 } from './voice.js';
+import { BARS, bars, canRecord, capture, clockOf, insertAt, micProblem, pcm16Base64, takeFlow } from './voice.js';
+import * as take from './voice.js';
 
 // Absent when the unit tests import the pure helpers below.
 const screen = globalThis.document?.getElementById('screen');
@@ -230,7 +231,9 @@ async function request(url, body, signal) {
       ? { headers: { accept: 'application/json' }, signal }
       : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal });
   } catch {
-    throw new Error(`Couldn't reach ${hostName()}. Check the connection and try again.`);
+    // `network`: the request may pass if tried again (dictation keeps its
+    // take for that).
+    throw Object.assign(new Error(`Couldn't reach ${hostName()}. Check the connection and try again.`), { network: true });
   }
   let data = null;
   try {
@@ -239,7 +242,8 @@ async function request(url, body, signal) {
     // An empty or non-JSON body; the status says the rest.
   }
   if (!response.ok || data?.success === false || data?.error || data?.type === 'error') {
-    throw new Error(data?.error || data?.message || `${hostName()} answered ${response.status} ${response.statusText}`.trim());
+    const why = data?.error || data?.message || `${hostName()} answered ${response.status} ${response.statusText}`.trim();
+    throw Object.assign(new Error(why), { status: response.status });
   }
   return data;
 }
@@ -1247,10 +1251,11 @@ function conversation(machineId, sessionId) {
   const voiceSpin = icon('spin', 'spin');
   const voiceClock = h('span', { class: 'vt' });
   const voiceStatus = h('span', { class: 'vs', role: 'status' });
-  const voiceCancel = h('button', { class: 'vx', type: 'button', 'aria-label': 'Cancel dictation', onclick: cancelTake }, icon('x'));
-  const voiceStop = h('button', { class: 'vgo', type: 'button', 'aria-label': 'Stop and transcribe', onclick: finishTake }, icon('check'));
+  const voiceCancel = h('button', { class: 'vx', type: 'button', 'aria-label': 'Cancel dictation', onclick: cancelDictation }, icon('x'));
+  const voiceStop = h('button', { class: 'vgo', type: 'button', 'aria-label': 'Stop and transcribe', onclick: () => step(take.stopTake(flow, flow.take?.n)) }, icon('check'));
+  const voiceRetry = h('button', { class: 'btn primary small', type: 'button', onclick: () => step(take.retryTake(flow)) }, 'Retry');
   const bubble = h('div', { class: 'voice', role: 'group', 'aria-label': 'Dictation', hidden: true },
-    wave, voiceSpin, voiceClock, voiceStatus, h('div', { class: 'acts' }, voiceCancel, voiceStop));
+    wave, voiceSpin, voiceClock, voiceStatus, h('div', { class: 'acts' }, voiceCancel, voiceRetry, voiceStop));
   const voiceError = h('p', { class: 'err', role: 'alert' });
   const form = h('form', { class: 'composer', onsubmit: (e) => {
     e.preventDefault();
@@ -1354,7 +1359,7 @@ function conversation(machineId, sessionId) {
     input.disabled = blocked;
     closeButton.hidden = Boolean(c.ended) || c.gone;
     // While dictation listens or transcribes, the draft waits for its text.
-    sendButton.disabled = blocked || c.sending || Boolean(voice);
+    sendButton.disabled = blocked || c.sending || !take.maySend(flow);
     attachButton.disabled = blocked;
     drawVoice(blocked);
     input.placeholder = working ? 'Steer the agent…' : 'Message the agent…';
@@ -1432,7 +1437,7 @@ function conversation(machineId, sessionId) {
     const text = input.value.trim();
     // Never while dictation listens or transcribes: its text joins the
     // draft first, and only the person sends it.
-    if ((!text && !images.length) || c.sending || input.disabled || voice) return;
+    if ((!text && !images.length) || c.sending || input.disabled || !take.maySend(flow)) return;
     const steer = isWorking();
     c.sending = true;
     sendError.textContent = '';
@@ -1492,137 +1497,161 @@ function conversation(machineId, sessionId) {
   // -- dictation: the host transcribes what the phone records; the text
   // goes into the draft at the caret, never sent on its own.
 
-  let voice = null; // {take, phase: 'starting'|'recording'|'transcribing', at, draft, rec, startedAt, levels, abort}
-  let takes = 0;
+  // The take's flow is voice.js's (pure, and tested there); this does what
+  // its steps ask. A transient failure keeps the take's audio: Retry sends
+  // it again, Cancel or a new take drops it.
+  let flow = takeFlow();
+  let rec = null; // the open microphone
+  let abort = null; // the transcription under way
+  let placing = null; // where the take's text goes: the caret and draft it started from
+  let levels = [];
+  let startedAt = 0;
   let stopVoiceTick = null;
   const still = globalThis.matchMedia?.('(prefers-reduced-motion: reduce)');
 
+  function step([next, effects]) {
+    flow = next;
+    for (const effect of effects) {
+      switch (effect.do) {
+        case 'preload':
+          request('api/transcribe/preload', {}).catch((error) => step(take.preloadFailed(flow, effect.n, error)));
+          break;
+        case 'capture':
+          placing = { at: [input.selectionStart, input.selectionEnd], draft: input.value };
+          openMic(effect.n);
+          break;
+        case 'listen':
+          startedAt = Date.now();
+          levels = [];
+          stopVoiceTick = every(still?.matches ? 250 : 80, voiceTick);
+          break;
+        case 'release':
+          stopVoiceTick?.();
+          stopVoiceTick = null;
+          rec?.cancel();
+          rec = null;
+          break;
+        case 'encode':
+          encodeTake(flow.take.n);
+          break;
+        case 'transcribe':
+          transcribeTake(flow.take.n, effect.audio);
+          break;
+        case 'abort':
+          abort?.abort();
+          abort = null;
+          break;
+        case 'insert':
+          placeText(effect.text);
+          break;
+      }
+    }
+    drawChrome();
+  }
+
   function toggleMic() {
-    if (voice?.phase === 'recording') finishTake();
-    else if (!voice) startTake();
-  }
-
-  async function startTake() {
-    voiceError.textContent = '';
-    if (!canRecord()) {
-      voiceError.textContent = micProblem(null, globalThis.isSecureContext);
+    const phase = flow.take?.phase;
+    if ((!phase || phase === 'held') && !canRecord()) {
+      flow = { ...flow, problem: micProblem(null, globalThis.isSecureContext) };
+      drawChrome();
       return;
     }
-    const take = ++takes;
-    const v = { take, phase: 'starting', at: [input.selectionStart, input.selectionEnd], draft: input.value, levels: [] };
-    voice = v;
-    drawChrome();
-    // The model loads while the person speaks; a refusal (no model chosen,
-    // say) ends this take alone, never one already transcribing.
-    request('api/transcribe/preload', {}).catch((error) => {
-      if (voice === v && v.phase !== 'transcribing') {
-        cancelTake();
-        voiceError.textContent = error.message;
-      }
-    });
-    let rec;
+    step(take.micPressed(flow));
+  }
+
+  // Stop listening, stop waiting for the text, or drop the audio kept for
+  // Retry: nothing is kept.
+  function cancelDictation() {
+    step(take.cancelTake(flow));
+  }
+
+  async function openMic(n) {
+    let opened;
     try {
-      rec = await capture({ onFull: () => { if (voice === v) finishTake(); } });
+      opened = await capture({ onFull: () => step(take.stopTake(flow, n)) });
     } catch (error) {
-      if (voice === v) {
-        voice = null;
-        voiceError.textContent = micProblem(error, true);
-        drawChrome();
-      }
+      step(take.captureFailed(flow, n, micProblem(error, true)));
       return;
     }
-    if (voice !== v) {
-      rec.cancel();
-      return;
-    }
-    Object.assign(v, { rec, phase: 'recording', startedAt: Date.now() });
-    stopVoiceTick = every(still?.matches ? 250 : 80, () => voiceTick(v));
-    drawChrome();
+    const [next, effects] = take.captured(flow, n);
+    if (effects.some((effect) => effect.do === 'discard')) opened.cancel();
+    else rec = opened;
+    step([next, effects.filter((effect) => effect.do !== 'discard')]);
   }
 
-  function voiceTick(v) {
-    if (voice !== v || v.phase !== 'recording') return;
-    v.levels.push(v.rec.level());
-    if (v.levels.length > BARS) v.levels.shift();
-    drawWave(v);
+  function voiceTick() {
+    if (flow.take?.phase !== 'recording' || !rec) return;
+    levels.push(rec.level());
+    if (levels.length > BARS) levels.shift();
+    drawWave();
   }
 
-  async function finishTake() {
-    const v = voice;
-    if (!v || v.phase !== 'recording') return;
-    v.phase = 'transcribing';
+  async function encodeTake(n) {
     stopVoiceTick?.();
-    drawChrome();
-    const pcm = await v.rec.stop();
-    v.rec = null;
-    if (voice !== v) return;
-    if (!pcm.length) return endTake(v, 'Nothing was recorded. Check that the microphone isn’t muted, then try again.');
-    v.abort = new AbortController();
+    stopVoiceTick = null;
+    const mic = rec;
+    rec = null;
+    const pcm = mic ? await mic.stop() : new Int16Array(0);
+    step(take.encoded(flow, n, pcm.length ? pcm16Base64(pcm) : ''));
+  }
+
+  async function transcribeTake(n, audio) {
+    const ours = new AbortController();
+    abort = ours;
     let answer;
     try {
-      answer = await request('api/transcribe', { audio: pcm16Base64(pcm) }, v.abort.signal);
+      answer = await request('api/transcribe', { audio }, ours.signal);
     } catch (error) {
-      if (voice === v) endTake(v, error.message);
+      if (abort === ours) abort = null;
+      step(take.failed(flow, n, error));
       return;
     }
-    if (voice !== v) return;
-    const text = String(answer?.text || '').trim();
-    if (!text) return endTake(v, 'Nothing was recognized. Check that the microphone isn’t muted, then try again.');
-    // At the caret the take started from, unless the draft changed since:
-    // then at the caret now.
-    const [start, end] = input.value === v.draft ? v.at : [input.selectionStart, input.selectionEnd];
+    if (abort === ours) abort = null;
+    step(take.transcribed(flow, n, answer?.text));
+  }
+
+  // At the caret the take started from, unless the draft changed since:
+  // then at the caret now.
+  function placeText(text) {
+    const [start, end] = placing && input.value === placing.draft ? placing.at : [input.selectionStart, input.selectionEnd];
     const placed = insertAt(input.value, start, end, text);
     input.value = placed.value;
     input.setSelectionRange(placed.caret, placed.caret);
     grow();
-    endTake(v, '');
   }
 
-  function endTake(v, problem) {
-    if (voice !== v) return;
-    voice = null;
-    voiceError.textContent = problem;
-    drawChrome();
-  }
-
-  // Stop listening, or stop waiting for the text: nothing is kept.
-  function cancelTake() {
-    const v = voice;
-    if (!v) return;
-    voice = null;
-    stopVoiceTick?.();
-    v.rec?.cancel();
-    v.abort?.abort();
-    drawChrome();
-  }
-
-  function drawWave(v) {
-    const heights = bars(v.levels);
+  function drawWave() {
+    const heights = bars(levels);
     if (still?.matches) {
       // No movement: the wave keeps its shape and brightens with the voice.
-      wave.style.opacity = String(0.35 + 0.65 * (v.levels.at(-1) || 0));
+      wave.style.opacity = String(0.35 + 0.65 * (levels.at(-1) || 0));
       waveBars.forEach((bar, i) => bar.style.setProperty('--h', String(0.3 + 0.4 * Math.sin((i + 1) / (BARS + 1) * Math.PI))));
     } else {
       wave.style.opacity = '';
       waveBars.forEach((bar, i) => bar.style.setProperty('--h', String(heights[i])));
     }
-    voiceClock.textContent = clockOf(Date.now() - v.startedAt);
+    voiceClock.textContent = clockOf(Date.now() - startedAt);
   }
 
   function drawVoice(blocked) {
-    const phase = voice?.phase;
-    bubble.hidden = !voice;
+    const phase = flow.take?.phase;
+    bubble.hidden = !phase;
+    bubble.classList.toggle('held', phase === 'held');
+    // A held take says what went wrong in its bubble, by Retry.
+    const problem = phase ? '' : flow.problem;
+    if (voiceError.textContent !== problem) voiceError.textContent = problem;
     micButton.classList.toggle('on', phase === 'recording');
     micButton.setAttribute('aria-pressed', String(phase === 'recording'));
     micButton.setAttribute('aria-label', phase === 'recording' ? 'Stop and transcribe' : 'Dictate');
-    micButton.disabled = phase === 'starting' || phase === 'transcribing' || (!voice && blocked);
-    if (!voice) return;
+    micButton.disabled = phase === 'starting' || phase === 'transcribing' || ((!phase || phase === 'held') && blocked);
+    if (!phase) return;
     wave.hidden = phase !== 'recording';
-    voiceSpin.style.display = phase === 'recording' ? 'none' : '';
+    voiceSpin.style.display = phase === 'starting' || phase === 'transcribing' ? '' : 'none';
     voiceClock.hidden = phase !== 'recording';
     voiceStop.hidden = phase !== 'recording';
-    voiceStatus.textContent = phase === 'starting' ? 'Starting the microphone…' : phase === 'recording' ? 'Listening' : 'Transcribing…';
-    if (phase === 'recording') drawWave(voice);
+    voiceRetry.hidden = phase !== 'held';
+    voiceStatus.textContent = { starting: 'Starting the microphone…', recording: 'Listening', transcribing: 'Transcribing…', held: flow.problem }[phase];
+    if (phase === 'recording') drawWave();
   }
 
   // -- images
@@ -2065,7 +2094,7 @@ function conversation(machineId, sessionId) {
     revive: () => live.revive(),
     streamDown: () => !c.linked,
     leave() {
-      cancelTake();
+      cancelDictation();
       live.close();
       stopTick();
       stopPoll();

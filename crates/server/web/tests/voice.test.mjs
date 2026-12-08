@@ -4,16 +4,31 @@ import assert from 'node:assert/strict';
 import {
   BARS,
   MAX_SAMPLES,
+  NOTHING_RECOGNIZED,
+  NOTHING_RECORDED,
   bars,
   canRecord,
+  cancelTake,
+  captureFailed,
+  captured,
   clockOf,
   downmix,
+  encoded,
+  failed,
   insertAt,
   loudness,
+  maySend,
+  micPressed,
   micProblem,
+  passing,
   pcm16Base64,
+  preloadFailed,
   resampler,
+  retryTake,
+  stopTake,
+  takeFlow,
   toPcm16,
+  transcribed,
 } from '../voice.js';
 
 test('the host takes five minutes at 16 kHz at most', () => {
@@ -107,4 +122,153 @@ test('the microphone is offered only to a secure page that can ask for it', () =
   assert.match(micProblem({ name: 'NotAllowedError' }, true), /blocked/);
   assert.match(micProblem({ name: 'NotFoundError' }, true), /No microphone/);
   assert.match(micProblem({ name: 'Weird', message: 'odd' }, true), /odd/);
+});
+
+// -- the take flow
+
+// What `effects` ask the page to do, by name.
+const does = (effects) => effects.map((effect) => effect.do);
+
+// A flow through `steps` from a fresh one, each `(flow) => [flow, effects]`:
+// the last flow and the effects of the last step.
+function through(...steps) {
+  let flow = takeFlow();
+  let effects = [];
+  for (const step of steps) [flow, effects] = step(flow);
+  return [flow, effects];
+}
+
+const start = (flow) => micPressed(flow);
+const open = (n = 1) => (flow) => captured(flow, n);
+const stop = (n = 1) => (flow) => stopTake(flow, n);
+const encode = (audio = 'AAAA', n = 1) => (flow) => encoded(flow, n, audio);
+const refusal = (status, message = 'refused') => Object.assign(new Error(message), { status });
+const offline = () => Object.assign(new Error("Couldn't reach the host."), { network: true });
+
+test('a take opens the microphone, listens, and transcribes once stopped', () => {
+  let [flow, effects] = through(start);
+  assert.deepEqual(flow.take, { n: 1, phase: 'starting', audio: null });
+  assert.deepEqual(effects, [{ do: 'preload', n: 1 }, { do: 'capture', n: 1 }]);
+  [flow, effects] = captured(flow, 1);
+  assert.equal(flow.take.phase, 'recording');
+  assert.deepEqual(does(effects), ['listen']);
+  // The mic again stops it, as Stop does.
+  [flow, effects] = micPressed(flow);
+  assert.equal(flow.take.phase, 'transcribing');
+  assert.deepEqual(does(effects), ['encode']);
+  [flow, effects] = encoded(flow, 1, 'AAAA');
+  assert.deepEqual(effects, [{ do: 'transcribe', audio: 'AAAA' }]);
+  [flow, effects] = transcribed(flow, 1, '  hello world ');
+  assert.deepEqual(flow, { take: null, takes: 1, problem: '' });
+  assert.deepEqual(effects, [{ do: 'insert', text: 'hello world' }]);
+});
+
+test('the draft is not sent while a take listens or transcribes', () => {
+  assert.equal(maySend(takeFlow()), true);
+  assert.equal(maySend(through(start)[0]), false);
+  assert.equal(maySend(through(start, open())[0]), false);
+  assert.equal(maySend(through(start, open(), stop())[0]), false);
+  assert.equal(maySend(through(start, open(), stop(), encode())[0]), false);
+  // A take held for Retry doesn't hold the draft back.
+  assert.equal(maySend(through(start, open(), stop(), encode(), (f) => failed(f, 1, refusal(503)))[0]), true);
+  // Nor does one that ended.
+  assert.equal(maySend(through(start, open(), stop(), encode(), (f) => transcribed(f, 1, 'hi'))[0]), true);
+  // The mic does nothing while one starts or transcribes.
+  for (const busy of [through(start)[0], through(start, open(), stop())[0]]) {
+    assert.deepEqual(micPressed(busy), [busy, []]);
+  }
+});
+
+test('a refused preload ends only its own take, and never one transcribing', () => {
+  // While the microphone opens, or while it listens: that take ends.
+  for (const steps of [[start], [start, open()]]) {
+    const [flow, effects] = preloadFailed(through(...steps)[0], 1, refusal(502, 'choose a dictation model first'));
+    assert.deepEqual(flow, { take: null, takes: 1, problem: 'choose a dictation model first' });
+    assert.deepEqual(does(effects), ['release']);
+  }
+  // An earlier take's refusal, arriving late, leaves this one be.
+  const second = through(start, cancelTake, start, open(2))[0];
+  assert.equal(second.take.n, 2);
+  assert.deepEqual(preloadFailed(second, 1, refusal(502)), [second, []]);
+  // A take already transcribing waits for its own answer.
+  const sending = through(start, open(), stop(), encode())[0];
+  assert.deepEqual(preloadFailed(sending, 1, refusal(502)), [sending, []]);
+});
+
+test('a preload that fails on the network never cancels a take', () => {
+  for (const steps of [[start], [start, open()]]) {
+    const flow = through(...steps)[0];
+    assert.deepEqual(preloadFailed(flow, 1, offline()), [flow, []]);
+    assert.deepEqual(preloadFailed(flow, 1, new Error('odd')), [flow, []]);
+  }
+});
+
+test('cancel closes the microphone or aborts the transcription, keeping nothing', () => {
+  for (const steps of [[start], [start, open()], [start, open(), stop()], [start, open(), stop(), encode()]]) {
+    const [flow, effects] = cancelTake(through(...steps)[0]);
+    assert.deepEqual(flow, { take: null, takes: 1, problem: '' });
+    assert.deepEqual(does(effects), ['release', 'abort']);
+  }
+  // Its answer, arriving after, changes nothing.
+  const [after] = through(start, open(), stop(), encode(), cancelTake);
+  assert.deepEqual(transcribed(after, 1, 'late'), [after, []]);
+  assert.deepEqual(failed(after, 1, refusal(503)), [after, []]);
+  // A microphone that opens once its take was cancelled is closed.
+  assert.deepEqual(does(captured(after, 1)[1]), ['discard']);
+  // Nothing to cancel clears what was said.
+  assert.deepEqual(cancelTake({ take: null, takes: 3, problem: 'old' }), [{ take: null, takes: 3, problem: '' }, []]);
+});
+
+test('leaving the conversation cancels the take', () => {
+  // `leave()` calls cancelTake: a take listening stops listening.
+  const [flow, effects] = cancelTake(through(start, open())[0]);
+  assert.equal(flow.take, null);
+  assert.ok(does(effects).includes('release'));
+});
+
+test('five minutes heard stop the take that listens, not a later one', () => {
+  const [flow, effects] = stopTake(through(start, open())[0], 1);
+  assert.equal(flow.take.phase, 'transcribing');
+  assert.deepEqual(does(effects), ['encode']);
+  // A full capture of an earlier take does nothing to this one.
+  const second = through(start, cancelTake, start, open(2))[0];
+  assert.deepEqual(stopTake(second, 1), [second, []]);
+});
+
+test('a take that comes to nothing says so', () => {
+  assert.deepEqual(through(start, open(), stop(), encode(''))[0], { take: null, takes: 1, problem: NOTHING_RECORDED });
+  assert.deepEqual(through(start, open(), stop(), encode(), (f) => transcribed(f, 1, '  '))[0], { take: null, takes: 1, problem: NOTHING_RECOGNIZED });
+  assert.deepEqual(captureFailed(through(start)[0], 1, 'No microphone was found.')[0], { take: null, takes: 1, problem: 'No microphone was found.' });
+});
+
+test('a failure that may pass keeps the audio for Retry, which sends it again', () => {
+  assert.equal(passing(refusal(503)), true);
+  assert.equal(passing(offline()), true);
+  for (const status of [400, 408, 413, 502, 504]) assert.equal(passing(refusal(status)), false, `${status}`);
+  for (const error of [refusal(503, 'a dictation from the phone is under way; try again once it ends'), offline()]) {
+    let [flow, effects] = through(start, open(), stop(), encode('AUDIO'), (f) => failed(f, 1, error));
+    assert.deepEqual(flow, { take: { n: 1, phase: 'held', audio: 'AUDIO' }, takes: 1, problem: error.message });
+    assert.deepEqual(effects, []);
+    [flow, effects] = retryTake(flow);
+    assert.deepEqual(flow, { take: { n: 1, phase: 'transcribing', audio: 'AUDIO' }, takes: 1, problem: '' });
+    assert.deepEqual(effects, [{ do: 'transcribe', audio: 'AUDIO' }]);
+    // Its answer lands as any take's.
+    assert.deepEqual(transcribed(flow, 1, 'again')[1], [{ do: 'insert', text: 'again' }]);
+  }
+  // Retry with nothing held does nothing.
+  const idle = takeFlow();
+  assert.deepEqual(retryTake(idle), [idle, []]);
+});
+
+test('held audio is dropped by Cancel, by a new take, and by a failure that will not pass', () => {
+  const held = through(start, open(), stop(), encode('AUDIO'), (f) => failed(f, 1, refusal(503)))[0];
+  assert.deepEqual(cancelTake(held)[0], { take: null, takes: 1, problem: '' });
+  const [next, effects] = micPressed(held);
+  assert.deepEqual(next, { take: { n: 2, phase: 'starting', audio: null }, takes: 2, problem: '' });
+  assert.deepEqual(does(effects), ['preload', 'capture']);
+  assert.deepEqual(through(start, open(), stop(), encode('AUDIO'), (f) => failed(f, 1, refusal(502, 'the model refused it')))[0], {
+    take: null,
+    takes: 1,
+    problem: 'the model refused it',
+  });
 });

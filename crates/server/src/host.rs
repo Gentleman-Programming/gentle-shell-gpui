@@ -1621,9 +1621,10 @@ impl Server {
                                 .client(number)
                                 .is_none()
                         };
-                        let ran = server
-                            .dictation
-                            .transcribe_for(&pcm, language.as_deref(), &gone);
+                        let ran =
+                            server
+                                .dictation
+                                .transcribe_for(&pcm, language.as_deref(), &gone, None);
                         let reply = match ran {
                             Ok(text) => wire::dictation_text(&DictationText {
                                 id: id.clone(),
