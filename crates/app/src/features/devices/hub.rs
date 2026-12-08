@@ -161,12 +161,14 @@ impl HubProcess {
         // If that file can't be written the hub starts as before: iOS and
         // newer emulators keep working, older ones still exit.
         let blocker = dir.join("camera-unsupported");
-        let camera_off = super::sdk::emulator_has_image_camera() == Some(false)
+        let probe = super::sdk::emulator_has_image_camera();
+        let blocker_written = probe == Some(false)
             && std::fs::write(
                 &blocker,
                 "This Android Emulator has no imagefile camera; see hub.rs.\n",
             )
             .is_ok();
+        let camera_off = gentle_core::devices::hub_camera_off(probe, blocker_written);
         if camera_off {
             command.env("SERVE_EMU_CAMERA_DIR", &blocker);
         }

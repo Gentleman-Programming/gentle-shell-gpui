@@ -102,6 +102,14 @@ pub fn emulator_major_version(text: &str) -> Option<u32> {
     rest.trim().split('.').next()?.parse().ok()
 }
 
+/// Whether the device hub boots Android emulators without the `imagefile`
+/// camera: only when the emulator is known to lack it (`Some(false)`) and the
+/// blocker file serve-emu trips over was written. A failed probe (`None`) or
+/// an emulator that has the mode (`Some(true)`) keeps the hub's default.
+pub fn hub_camera_off(probe: Option<bool>, blocker_written: bool) -> bool {
+    probe == Some(false) && blocker_written
+}
+
 /// AVD names use underscores where the emulator model uses spaces
 /// (`Pixel_7` vs `Pixel 7`); compare them that way when deciding whether an
 /// AVD is already listed as running.
@@ -672,6 +680,46 @@ mod tests {
         );
         assert_eq!(emulator_major_version(""), None);
         assert_eq!(emulator_major_version("emulator version unknown"), None);
+    }
+
+    // Real Android Emulator 35.6.11.0 stdout, captured on Windows.
+    const HELP_35: &str = "\r\n  Use -camera-back <mode> to control emulation of a camera facing back.\r\n  Valid values for <mode> are:\r\n\r\n     emulated     -> camera will be emulated using software ('fake') camera emulation\r\n     webcam<N>    -> camera will be emulated using a webcamera connected to the host\r\n     virtualscene -> If the feature is enabled, camera will render a virtual scene\r\n     videoplayback -> If the feature is enabled, camera will support playing back a video\r\n     none         -> camera emulation will be disabled\r\n\r\n";
+    const VERSION_35: &str = "Android emulator version 35.6.11.0 (build_id 13610412) (CL:N/A)\r\nCopyright (C) 2006-2024 The Android Open Source Project and many others.\r\nINFO         | Android emulator version 35.6.11.0 (build_id 13610412) (CL:N/A)\r\nINFO         | Graphics backend: gfxstream\r\n";
+
+    #[test]
+    fn real_emulator_35_output_has_no_image_camera() {
+        assert!(!camera_help_lists_image(HELP_35));
+        assert_eq!(emulator_major_version(VERSION_35), Some(35));
+    }
+
+    #[test]
+    fn emulator_upgrade_keeps_the_camera() {
+        assert!(camera_help_lists_image(
+            "        imagefile:<path> -> still image"
+        ));
+        assert_eq!(
+            emulator_major_version("Android emulator version 36.2.0.0"),
+            Some(36)
+        );
+    }
+
+    #[test]
+    fn version_line_without_a_number_is_unknown() {
+        assert_eq!(
+            emulator_major_version("Android emulator version (build_id 1)"),
+            None
+        );
+        assert_eq!(emulator_major_version("emulator -version failed"), None);
+    }
+
+    #[test]
+    fn hub_turns_the_camera_off_only_for_a_known_old_emulator_with_the_blocker() {
+        assert!(hub_camera_off(Some(false), true));
+        assert!(!hub_camera_off(Some(false), false));
+        assert!(!hub_camera_off(None, true));
+        assert!(!hub_camera_off(None, false));
+        assert!(!hub_camera_off(Some(true), true));
+        assert!(!hub_camera_off(Some(true), false));
     }
 
     #[test]
