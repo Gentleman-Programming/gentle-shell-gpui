@@ -8,6 +8,7 @@ pub mod browser;
 pub mod canvas;
 pub mod devices;
 pub mod diagnostics;
+pub mod dictation;
 pub mod docs;
 pub mod explorer;
 pub mod files;

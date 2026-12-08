@@ -21,6 +21,7 @@ mod changelog;
 mod claude;
 mod devices;
 mod diagnostics;
+mod dictation;
 mod events;
 mod fonts;
 mod hydration;
@@ -161,6 +162,8 @@ pub struct SettingsView {
     runs_on: runs_on::RunsOn,
     /// Remote access: the fields typed into and why one was refused.
     remote: remote::RemoteUi,
+    /// Dictation: the fixed language as typed and why it was refused.
+    dictation: dictation::DictationUi,
     /// The anonymous-usage-telemetry consent (`get_telemetry`,
     /// `set_telemetry`), which gentle-ai owns.
     telemetry: telemetry::TelemetryUi,
@@ -331,6 +334,7 @@ impl SettingsView {
             sign_ins: sign_ins::SignIns::default(),
             runs_on: runs_on::RunsOn::new(window, cx),
             remote: remote::RemoteUi::new(window, cx),
+            dictation: dictation::DictationUi::new(window, cx),
             telemetry: telemetry::TelemetryUi::default(),
         };
         #[cfg(test)]
@@ -465,6 +469,10 @@ impl SettingsView {
         }
         if page == SettingsPage::UpdatesNews && self.changelog.needs_load() {
             self.load_changelog(cx);
+        }
+        // Dictation shows what this machine's server says now.
+        if page == SettingsPage::Dictation {
+            crate::features::dictation::refresh(cx);
         }
         self.page_opened(page, cx);
         cx.notify();

@@ -55,6 +55,7 @@ flowchart TD
 | `profiles`: routing model, `profiles.json` format, pins, agent frontmatter, notes, the Claude account names and profile bindings of `claude-profile-accounts.json` (never its tokens) | `profiles/`: homes and agent discovery, atomic writes, saved and materialized routing, Pi settings, pin and worktree files, Make default. |
 | `hydration`: the water reminder's settings (`hydration` in the app's `settings.json`) and when the next one is due | `hydration/`: the clock from launch, the timer, saving the setting, the drops animation. |
 | `remote_host`: Remote access's setting (`remoteHost` in the app's `settings.json`: on or off, the listen address and port, the address others reach the machine by), its defaults and what a typed address or port may be; `remote_machines`: the machines this computer reaches (`machines.json`'s format, pairing a host again, a name) | `remote/`: sending the setting to this machine's server (which listens with `pi_rpc::remote::Host`, `crates/server/src/pairing.rs`), asking it for pairing codes and devices and showing its answers, the title bar's Host chip (`workspace/render.rs`); `remote/machines.rs`: pairing with a machine, reading and saving `machines.json`, keeping each machine connected; `settings/remote.rs`: the Remote access page; `shared/qr.rs`: drawing the pairing QR. |
+| `dictation`: Configuration › Dictation's rules: a model's size, word error rate and languages as the catalog shows them, a download's progress, which sentence says how the engine stands (`StateLabel`), the CPU threads stepper's bounds, and which actions each state allows (`engine_actions`: Load now, Unload; `model_actions`: Download, Cancel, Delete, Use) | `dictation/`: asking this machine's server (through `remote::tell_this_machine`) and mirroring what it says, every `dictation` as the whole state, refusals told apart by the `dictation:` id; `settings/dictation.rs`: the page's sections. The settings, the downloads and the engine are the server's (`pi_rpc::remote::dictation`, `crates/server/src/dictation/`). |
 | `diagnostics`: a recording's lines (header, sample per tab and process tree, each tab's backend startup steps and the login `PATH` read), grouping a process table into the trees under the app, rates, file names and retention, the report that ranks a recording, and a crash log entry | `diagnostics/`: the sampler (`sysinfo`, the tabs, writing the file), each tab's `StartupClock`, `--diagnostics-report`, the panic hook that writes `crash.log` (`crash.rs`); `shared/diagnostics.rs`: the frame, render and poll counters every view calls, and the launch the startup steps count from. |
 | `markdown`: where the Mermaid blocks are in a document; a sent message as the Markdown its bubble renders (`sent_message`: HTML fragments literal, line breaks kept; `trim_folded`) | `files/mermaid.rs`: drawing them with merman's CLI (installed on demand by `setup`), measured with the system sans font, light or dark theme, and swapping them for images in the file preview and the conversation (`session/view.rs`: `shown_markdown`, `markdown_view`), with the install banner where they can't be drawn yet; `session/view.rs`: the bubble (`BubbleText`, `user_bubble`), its images only from `data:` URLs and local files (`files::offline_image`). |
 | `preview`: the file pane's size limits: what loads at once, what waits for Load anyway, what never loads, what shows without syntax colors | `files/viewer.rs`: reading files and running git off the UI thread, the notice and its Load anyway button, the *Plain text* chip. |
@@ -89,7 +90,7 @@ crates/
 │       ├── cli.rs               # arguments (`[FOLDER] [--cwd] [-p TEXT]`) and initial folder
 │       ├── features/            # one folder per feature; its entry point is mod.rs
 │       │   ├── session/  workspace/  workspaces/  sessions/  palette/  profiles/  settings/  usage/  setup/
-│       │   ├── browser/  devices/  music/  files/  terminal/  git/  history/  providers/  memory/  onboarding/  notices/  alerts/  hydration/  docs/  remote/
+│       │   ├── browser/  devices/  music/  files/  terminal/  git/  history/  providers/  memory/  onboarding/  notices/  alerts/  hydration/  docs/  remote/  dictation/
 │       │   └── app_update/  updates/  welcome/  genui/  diagnostics/  canvas/  tower/  review/  agents_dock/
 │       ├── platform/            # OS integration: single instance, agent command shims, Dock and window icons, installed editors, power state, whether a terminal's shell is idle, the system's trash
 │       └── shared/              # pieces used by several features, with no logic of their own:
@@ -208,7 +209,7 @@ settings/mod.rs      # SettingsView: state, loading, page navigation
 settings/
 ├── events.rs       # SettingsEvent, what the workspace handles
 ├── view.rs         # Render: header, category rail, page body
-├── navigation.rs   # Category (the twelve categories) and SettingsPage (their pages), search, rail and compact picker
+├── navigation.rs   # Category (the thirteen categories) and SettingsPage (their pages), search, rail and compact picker
 ├── pages/          # one file per category, composing the sections below
 ├── services/       # blocking work off the UI thread: snapshot load, upgrades
 ├── layout.rs       # row, section, or_dash
@@ -217,7 +218,7 @@ settings/
 ├── background.rs   # background subagents policy and Gentle AI section
 ├── upgrade.rs      # gentle-shell upgrade, its result and the card
 ├── packages.rs     # install and remove packages
-└── notifications.rs, theme.rs, app.rs, models.rs, devices.rs, maestro.rs, music.rs, hydration.rs, agent_ui.rs, remote.rs  # one section each
+└── notifications.rs, theme.rs, app.rs, models.rs, devices.rs, maestro.rs, music.rs, hydration.rs, agent_ui.rs, remote.rs, dictation.rs  # one section each
 
 palette/mod.rs       # PaletteView, actions, events, categories
 palette/

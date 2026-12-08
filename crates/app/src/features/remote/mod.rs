@@ -450,9 +450,16 @@ pub fn test_notify(channel: wire::NotifyChannel, cx: &mut App) {
     cx.refresh_windows();
 }
 
+/// Send `message` to this machine's server; why not when it isn't
+/// connected. Dictation talks to the server through it too
+/// (`features::dictation`).
+pub(crate) fn tell_this_machine(message: &Value, cx: &App) -> Result<(), String> {
+    machines::tell_this_machine(message, cx)
+}
+
 /// This machine's server connected: it gets the setting, which it saves
-/// and listens by, and is asked for its devices and its notification
-/// channels.
+/// and listens by, and is asked for its devices, its notification channels
+/// and how its dictation stands.
 pub(crate) fn this_machine_connected(connection: &pi_rpc::remote::Connection, cx: &App) {
     let Some(remote) = get(cx) else {
         return;
@@ -460,10 +467,12 @@ pub(crate) fn this_machine_connected(connection: &pi_rpc::remote::Connection, cx
     let _ = connection.send(&wire::host(Some(&remote.host_setting())));
     let _ = connection.send(&serde_json::json!({"type": "devices"}));
     let _ = connection.send(&wire::notify());
+    crate::features::dictation::connected(connection);
 }
 
 /// This machine's server went: nothing listens that the app can tell.
 pub(crate) fn this_machine_lost(cx: &mut App) {
+    crate::features::dictation::lost(cx);
     if !cx.has_global::<Remote>() {
         return;
     }
@@ -481,6 +490,10 @@ pub(crate) fn this_machine_lost(cx: &mut App) {
 /// Take `message` from this machine's server when it is about its host;
 /// whether it was.
 pub(crate) fn heard_from_this_machine(message: &Value, cx: &mut App) -> bool {
+    // Dictation's answers first: its refusals are `error`s too.
+    if crate::features::dictation::heard(message, cx) {
+        return true;
+    }
     if !cx.has_global::<Remote>() {
         return false;
     }

@@ -28,6 +28,7 @@ pub(super) enum Category {
     Devices,
     Integrations,
     RemoteAccess,
+    Dictation,
     Notifications,
     Extensions,
     Updates,
@@ -35,7 +36,7 @@ pub(super) enum Category {
 }
 
 impl Category {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::General,
         Self::Appearance,
         Self::Keyboard,
@@ -44,6 +45,7 @@ impl Category {
         Self::Devices,
         Self::Integrations,
         Self::RemoteAccess,
+        Self::Dictation,
         Self::Notifications,
         Self::Extensions,
         Self::Updates,
@@ -60,6 +62,7 @@ impl Category {
             Self::Devices => "settings-nav-devices",
             Self::Integrations => "settings-nav-integrations",
             Self::RemoteAccess => "settings-nav-remote-access",
+            Self::Dictation => "settings-nav-dictation",
             Self::Notifications => "settings-nav-notifications",
             Self::Extensions => "settings-nav-extensions",
             Self::Updates => "settings-nav-updates",
@@ -78,6 +81,7 @@ impl Category {
             Self::Devices => "settings.nav.devices",
             Self::Integrations => "settings.nav.integrations",
             Self::RemoteAccess => "settings.nav.remote_access",
+            Self::Dictation => "settings.nav.dictation",
             Self::Notifications => "settings.nav.notifications",
             Self::Extensions => "settings.nav.extensions",
             Self::Updates => "settings.nav.updates",
@@ -95,6 +99,7 @@ impl Category {
             Self::Devices => IconName::Smartphone,
             Self::Integrations => IconName::Bot,
             Self::RemoteAccess => IconName::Globe,
+            Self::Dictation => IconName::Mic,
             Self::Notifications => IconName::Bell,
             Self::Extensions => IconName::Layers,
             Self::Updates => IconName::RefreshCw,
@@ -143,6 +148,7 @@ pub(super) enum SettingsPage {
     IntegrationsMusic,
     IntegrationsTower,
     RemoteAccess,
+    Dictation,
     NotificationsAlerts,
     NotificationsWater,
     Extensions,
@@ -166,7 +172,7 @@ struct PageInfo {
 
 impl SettingsPage {
     /// Every page, in the rail's order.
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 34] = [
         Self::GeneralShell,
         Self::GeneralBackend,
         Self::GeneralWorkspaces,
@@ -191,6 +197,7 @@ impl SettingsPage {
         Self::IntegrationsMusic,
         Self::IntegrationsTower,
         Self::RemoteAccess,
+        Self::Dictation,
         Self::NotificationsAlerts,
         Self::NotificationsWater,
         Self::Extensions,
@@ -372,6 +379,13 @@ impl SettingsPage {
                 "settings.nav.remote_access",
                 "settings.nav.remote_access.description",
                 "remote access host hosting listen listening address port reach reachable pair pairing code qr link phone paired devices revoke connections network lan vpn tailscale",
+            ),
+            Self::Dictation => (
+                C::Dictation,
+                "settings-nav-dictation-page",
+                "settings.nav.dictation",
+                "settings.nav.dictation.description",
+                "dictation dictate speech voice transcribe transcription transcript stt microphone mic whisper parakeet gguf engine gpu cpu vulkan cuda metal threads keep loaded unload language verbatim clean",
             ),
             Self::NotificationsAlerts => (
                 C::Notifications,
@@ -783,12 +797,20 @@ mod tests {
             }
         }
         assert_eq!(order, Category::ALL, "a category's pages sit together");
-        // Remote access and Extensions are each their own page; the others
-        // unfold.
+        // Remote access, Dictation and Extensions are each their own page;
+        // the others unfold.
         let leaves: Vec<_> = Category::ALL.into_iter().filter(|c| !c.unfolds()).collect();
-        assert_eq!(leaves, [Category::RemoteAccess, Category::Extensions]);
+        assert_eq!(
+            leaves,
+            [
+                Category::RemoteAccess,
+                Category::Dictation,
+                Category::Extensions
+            ]
+        );
         assert_eq!(SettingsPage::Extensions.parent_label(), None);
         assert_eq!(SettingsPage::RemoteAccess.parent_label(), None);
+        assert_eq!(SettingsPage::Dictation.parent_label(), None);
         assert_eq!(
             SettingsPage::AppearanceThemes.parent_label(),
             Some("settings.nav.appearance")
@@ -922,6 +944,30 @@ mod tests {
             "listen port",
         ] {
             assert_eq!(first(query), Some(SettingsPage::RemoteAccess), "{query:?}");
+        }
+    }
+
+    #[test]
+    fn searching_for_dictation_lands_on_its_page() {
+        for query in [
+            "dictation",
+            "speech",
+            "transcribe",
+            "microphone",
+            "whisper",
+            "gpu",
+            "verbatim",
+            "keep loaded",
+        ] {
+            assert_eq!(first(query), Some(SettingsPage::Dictation), "{query:?}");
+        }
+        // Where an earlier page already owned a word, it still does.
+        for (query, owner) in [
+            ("cpu", SettingsPage::GeneralDiagnostics),
+            ("language", SettingsPage::AppearanceWorkspace),
+            ("model", SettingsPage::ModelsDefaults),
+        ] {
+            assert_eq!(first(query), Some(owner), "{query:?}");
         }
     }
 
