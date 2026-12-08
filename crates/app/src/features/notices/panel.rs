@@ -105,59 +105,78 @@ pub(super) fn panel(
     let action = |id: &'static str, label: String| {
         div()
             .id(id)
+            .debug_selector(move || id.into())
+            .flex_none()
             .px_2()
             .h(rems(24. / 16.))
             .flex()
             .items_center()
             .rounded(rems(6. / 16.))
             .text_size(rems(11.5 / 16.))
+            .whitespace_nowrap()
             .text_color(ui::muted())
             .cursor_pointer()
             .hover(|s| s.bg(ui::surface_hover()).text_color(ui::fg()))
             .child(label)
     };
-    let header = h_flex()
-        .px_3()
-        .pt_2p5()
-        .pb_2()
+    // The title and its count yield first; when the actions still don't fit
+    // beside them (longer labels, a larger interface size) they wrap to a
+    // row of their own, kept to the right, instead of running past the edge.
+    let heading = h_flex()
+        .min_w_0()
         .gap_2()
         .child(
             div()
+                .min_w_0()
+                .truncate()
                 .text_size(rems(13. / 16.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(ui::fg())
                 .child(language::text(cx, "notices.title")),
         )
         .when(unread > 0, |d| {
-            d.child(ui::chip(format!("{unread}{unread_suffix}"), ui::petal()))
-        })
-        .child(div().flex_1())
-        .when(unread > 0, |d| {
-            let store = store.clone();
-            d.child(action("notices-read", mark_all_read).on_click(cx.listener(
-                move |_, _, _, cx| {
-                    store.update(cx, |s, cx| {
-                        s.mark_all_read();
-                        cx.notify();
-                    });
-                    cx.notify();
-                },
-            )))
-        })
+            d.child(ui::chip(format!("{unread}{unread_suffix}"), ui::petal()).flex_none())
+        });
+    let header = h_flex()
+        .debug_selector(|| "notices-header".into())
+        .flex_wrap()
+        .px_3()
+        .pt_2p5()
+        .pb_2()
+        .gap_2()
+        .child(heading)
         .when(!notices.is_empty(), |d| {
-            let store = store.clone();
+            let read_store = store.clone();
+            let clear_store = store.clone();
             d.child(
-                // Nothing is left to read: close the list instead of leaving
-                // an empty card open.
-                action("notices-clear", clear).on_click(cx.listener(
-                    move |state: &mut PopoverState, _, window, cx| {
-                        store.update(cx, |s, cx| {
-                            s.clear();
-                            cx.notify();
-                        });
-                        state.dismiss(window, cx);
-                    },
-                )),
+                h_flex()
+                    .flex_none()
+                    .ml_auto()
+                    .gap_2()
+                    .when(unread > 0, |d| {
+                        d.child(action("notices-read", mark_all_read).on_click(cx.listener(
+                            move |_, _, _, cx| {
+                                read_store.update(cx, |s, cx| {
+                                    s.mark_all_read();
+                                    cx.notify();
+                                });
+                                cx.notify();
+                            },
+                        )))
+                    })
+                    .child(
+                        // Nothing is left to read: close the list instead of
+                        // leaving an empty card open.
+                        action("notices-clear", clear).on_click(cx.listener(
+                            move |state: &mut PopoverState, _, window, cx| {
+                                clear_store.update(cx, |s, cx| {
+                                    s.clear();
+                                    cx.notify();
+                                });
+                                state.dismiss(window, cx);
+                            },
+                        )),
+                    ),
             )
         });
 
@@ -299,5 +318,77 @@ mod tests {
         assert_eq!(ago(Duration::from_secs(300), "now"), "5m");
         assert_eq!(ago(Duration::from_secs(7200), "now"), "2h");
         assert_eq!(ago(Duration::from_secs(200_000), "now"), "2d");
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use std::rc::Rc;
+    use std::time::Instant;
+
+    use gentle_core::transcript::NoticeLevel;
+    use gpui_kit::{
+        AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, Modifiers,
+        ParentElement as _, Render, Styled as _, TestAppContext, Window, div, px, size,
+    };
+
+    use crate::shared::language;
+
+    use super::super::{Notices, Reach, bell};
+
+    struct Host {
+        store: Entity<Notices>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().flex().justify_end().items_start().child(
+                div().debug_selector(|| "bell".into()).child(bell(
+                    &self.store,
+                    Rc::new(|_, _, _| {}),
+                    Rc::new(|_, _| Reach::Open),
+                    cx,
+                )),
+            )
+        }
+    }
+
+    /// Spanish's longer labels used to push "Limpiar" past the card's right
+    /// edge (#666): both actions must stay inside the header.
+    #[gpui::test]
+    fn spanish_header_actions_stay_inside_the_card(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            language::use_for_test("es", cx);
+        });
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let store = cx.new(|_| Notices::default());
+            store.update(cx, |s, _| {
+                s.push(
+                    NoticeLevel::Info,
+                    "Hola".into(),
+                    "".into(),
+                    None,
+                    Instant::now(),
+                )
+            });
+            Host { store }
+        });
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        cx.run_until_parked();
+        let bell = cx.debug_bounds("bell").expect("bell is drawn");
+        cx.simulate_click(bell.center(), Modifiers::none());
+        cx.run_until_parked();
+        let header = cx.debug_bounds("notices-header").expect("list is open");
+        assert_eq!(header.size.width, px(380.), "the card's width");
+        for action in ["notices-read", "notices-clear"] {
+            let bounds = cx
+                .debug_bounds(action)
+                .unwrap_or_else(|| panic!("{action} is drawn"));
+            assert!(
+                bounds.left() >= header.left() && bounds.right() <= header.right(),
+                "{action} {bounds:?} runs out of the header {header:?}"
+            );
+        }
     }
 }
