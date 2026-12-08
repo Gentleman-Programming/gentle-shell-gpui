@@ -27,14 +27,18 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rio_vt::ansi::CursorShape;
 use rio_vt::ansi::graphics::{
-    KittyOverlayGeometry, OverlayViewport, UpdateQueues, atlas_overlay_geometry,
+    KITTY_PLACEHOLDER, KittyOverlayGeometry, OverlayViewport, UpdateQueues, atlas_overlay_geometry,
     kitty_overlay_geometry,
+};
+use rio_vt::ansi::kitty_virtual::{
+    IncompletePlacement, PlaceholderRun, compute_run_geometry, resolve_virtual_placement,
 };
 use rio_vt::corcovado::channel::Sender as MachineSender;
 use rio_vt::crosswords::grid::Scroll;
+use rio_vt::crosswords::grid::row::Row;
 use rio_vt::crosswords::pos::{Column, Line, Pos, Side};
-use rio_vt::crosswords::square::Wide;
-use rio_vt::crosswords::style::StyleFlags;
+use rio_vt::crosswords::square::{Square, Wide};
+use rio_vt::crosswords::style::{Style, StyleFlags};
 use rio_vt::crosswords::{Crosswords, CrosswordsSize, Mode};
 use rio_vt::event::sync::FairMutex;
 use rio_vt::event::{EventListener, Msg, RioEvent, TerminalDamage, WindowId, WindowSize};
@@ -1644,7 +1648,9 @@ fn build_frame(
 
             // Text.
             let decorated = flags.intersects(StyleFlags::ALL_UNDERLINES | StyleFlags::STRIKEOUT);
-            let c = square.c();
+            // A Unicode image placeholder shows its image, never a glyph.
+            let placeholder = square.c() == KITTY_PLACEHOLDER;
+            let c = if placeholder { ' ' } else { square.c() };
             let blank = (c == ' ' || c == '\0' || c == '\t') && !decorated;
             let contiguous = batch
                 .as_ref()
@@ -1676,7 +1682,7 @@ fn build_frame(
             let mut utf8 = [0u8; 4];
             let combined: String;
             let text: &str = match square.extras_id_checked().and_then(|id| extras.get(&id)) {
-                Some(extra) if !extra.zerowidth.is_empty() => {
+                Some(extra) if !placeholder && !extra.zerowidth.is_empty() => {
                     combined = std::iter::once(c)
                         .chain(extra.zerowidth.iter().copied())
                         .collect();
@@ -1728,7 +1734,13 @@ fn build_frame(
         display_offset: term.display_offset() as i64,
         screen_lines: rows.len() as i64,
     };
-    frame.images = image_paints(term, images, &viewport);
+    let combining = |square: &Square| {
+        square
+            .extras_id_checked()
+            .and_then(|id| extras.get(&id))
+            .map_or_else(Vec::new, |extra| extra.zerowidth.clone())
+    };
+    frame.images = image_paints(term, images, &rows, &row_styles, combining, &viewport);
     frame
 }
 
@@ -1871,10 +1883,14 @@ impl ImagePaint {
 }
 
 /// The images the engine placed, each once its pixels arrived: the sixel
-/// and iTerm2 ones under the text, then Kitty's by z-index.
+/// and iTerm2 ones and the Unicode placeholders under the text, then
+/// Kitty's by z-index.
 fn image_paints(
     term: &Crosswords<Listener>,
     images: &ImageStore,
+    rows: &[Row<Square>],
+    styles: &[Vec<Style>],
+    combining: impl Fn(&Square) -> Vec<char>,
     viewport: &OverlayViewport,
 ) -> Vec<ImagePaint> {
     let mut paints = Vec::new();
@@ -1887,6 +1903,9 @@ fn image_paints(
             paints.push(paint);
         }
     }
+    paints.extend(placeholder_paints(
+        term, images, rows, styles, combining, viewport,
+    ));
     let mut kitty: Vec<_> = graphics.kitty_placements.values().collect();
     kitty.sort_by_key(|placement| {
         (
@@ -1918,6 +1937,105 @@ fn placement_paint(
 ) -> Option<ImagePaint> {
     let decoded = images.images.get(&key)?;
     ImagePaint::new(decoded.image.clone(), geometry(decoded)?, layer)
+}
+
+/// The Kitty Unicode-placeholder images in the visible rows: each run of
+/// placeholder cells that shows one row of an image, as the engine decodes
+/// it from the cells' colors and combining marks. They paint under the text.
+fn placeholder_paints(
+    term: &Crosswords<Listener>,
+    images: &ImageStore,
+    rows: &[Row<Square>],
+    styles: &[Vec<Style>],
+    combining: impl Fn(&Square) -> Vec<char>,
+    viewport: &OverlayViewport,
+) -> Vec<ImagePaint> {
+    let mut paints = Vec::new();
+    for (screen_line, cells) in rows.iter().enumerate() {
+        if !cells.kitty_virtual_placeholder {
+            continue;
+        }
+        let mut run: Option<(IncompletePlacement, usize)> = None;
+        for (col, square) in cells.inner.iter().enumerate() {
+            let cell = (square.c() == KITTY_PLACEHOLDER).then(|| {
+                let style = styles[screen_line][col];
+                IncompletePlacement::from_cell(style.fg, style.underline_color, &combining(square))
+            });
+            // A run ends at a cell that doesn't extend it.
+            let ends = run
+                .as_ref()
+                .is_some_and(|(open, _)| cell.as_ref().is_none_or(|next| !open.can_append(next)));
+            if ends && let Some((done, start)) = run.take() {
+                paints.extend(run_paints(
+                    term,
+                    images,
+                    done.complete(),
+                    screen_line,
+                    start,
+                    viewport,
+                ));
+            }
+            match (run.as_mut(), cell) {
+                (Some((open, _)), Some(_)) => open.append(),
+                (None, Some(cell)) => run = Some((cell, col)),
+                _ => {}
+            }
+        }
+        if let Some((done, start)) = run.take() {
+            paints.extend(run_paints(
+                term,
+                images,
+                done.complete(),
+                screen_line,
+                start,
+                viewport,
+            ));
+        }
+    }
+    paints
+}
+
+/// The image a run of placeholder cells shows, when its pixels arrived and
+/// some of it lies in the viewport.
+fn run_paints(
+    term: &Crosswords<Listener>,
+    images: &ImageStore,
+    run: PlaceholderRun,
+    screen_line: usize,
+    start_col: usize,
+    viewport: &OverlayViewport,
+) -> Option<ImagePaint> {
+    let placement = resolve_virtual_placement(
+        &term.graphics.kitty_virtual_placements,
+        run.image_id,
+        run.placement_id,
+    )?;
+    let decoded = images.images.get(&u64::from(run.image_id))?;
+    let geometry = compute_run_geometry(
+        &run,
+        placement.columns,
+        placement.rows,
+        decoded.width as u32,
+        decoded.height as u32,
+        (placement.x, placement.y, placement.width, placement.height),
+        viewport.cell_width,
+        viewport.cell_height,
+        viewport.origin_x,
+        viewport.origin_y,
+        screen_line,
+        start_col,
+    )?;
+    ImagePaint::new(
+        decoded.image.clone(),
+        KittyOverlayGeometry {
+            x: geometry.x,
+            y: geometry.y,
+            width: geometry.width,
+            height: geometry.height,
+            source_rect: geometry.source_rect,
+        },
+        ImageLayer::BelowText,
+    )
 }
 
 fn paint_frame(
@@ -2228,7 +2346,8 @@ mod tests {
     };
     use gpui_kit::{Bounds, point, px, size};
     use rio_vt::ansi::CursorShape;
-    use rio_vt::ansi::graphics::{KittyOverlayGeometry, UpdateQueues};
+    use rio_vt::ansi::graphics::{KITTY_PLACEHOLDER, KittyOverlayGeometry, UpdateQueues};
+    use rio_vt::ansi::kitty_virtual::{encode_placeholder, id_to_rgb};
     use rio_vt::crosswords::grid::Scroll;
     use rio_vt::crosswords::pos::Side;
     use rio_vt::crosswords::{Crosswords, CrosswordsSize};
@@ -3058,6 +3177,61 @@ mod tests {
         let png = png.into_inner();
         let data = base64::engine::general_purpose::STANDARD.encode(&png);
         format!("{escape}]1337;File=inline=1:{data}{bell}").into_bytes()
+    }
+
+    /// A Kitty Unicode-placeholder image: the image transmitted with `a=t`,
+    /// placed with `a=p,U=1`, then two placeholder cells whose foreground
+    /// color encodes the image id.
+    fn kitty_placeholder_image(image_id: u32, width: usize, height: usize) -> Vec<u8> {
+        use base64::Engine as _;
+        let rgb = id_to_rgb(image_id);
+        let (escape, backslash) = (char::from(27), char::from(92));
+        let mut pixels = Vec::new();
+        for _ in 0..width * height {
+            pixels.extend([255, 0, 0, 255]);
+        }
+        let data = base64::engine::general_purpose::STANDARD.encode(pixels);
+        let transmit = format!(
+            "{escape}_Gf=32,s={width},v={height},a=t,i={image_id};{data}{escape}{backslash}"
+        );
+        let place = format!("{escape}_Ga=p,U=1,i={image_id}{escape}{backslash}");
+        let cells = format!(
+            "{escape}[38;2;{};{};{}m{}{}{escape}[0m",
+            rgb.r,
+            rgb.g,
+            rgb.b,
+            encode_placeholder(0, 0, None),
+            encode_placeholder(0, 1, None),
+        );
+        format!("{transmit}{place}{cells}").into_bytes()
+    }
+
+    #[test]
+    fn placeholder_cells_paint_their_image_and_no_glyph() {
+        let (mut term, events) = term_with_events(&kitty_placeholder_image(7, 2, 2));
+        let mut images = ImageStore::default();
+        receive(&events, &mut images);
+        let frame = build_frame(
+            &mut term,
+            &mut images,
+            point(px(0.), px(0.)),
+            cell(true),
+            true,
+        );
+        assert_eq!(frame.images.len(), 1);
+        assert_eq!(frame.images[0].layer, ImageLayer::BelowText);
+        // A 2 x 2 image in a one-cell box (8 x 16): scaled to 8 x 8 and
+        // centered in the box.
+        assert_eq!(
+            frame.images[0].visible,
+            Bounds::new(point(px(0.), px(4.)), size(px(8.), px(8.)))
+        );
+        assert!(
+            frame
+                .batches
+                .iter()
+                .all(|batch| !batch.text.contains(KITTY_PLACEHOLDER))
+        );
     }
 
     #[test]
