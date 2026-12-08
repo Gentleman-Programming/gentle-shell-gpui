@@ -102,6 +102,7 @@ impl OnboardingView {
                 }
                 let alive = this.update(cx, |this, cx| {
                     push_lines(&mut this.log, &chunk);
+                    this.log_scroll.scroll_to_bottom();
                     cx.notify();
                 });
                 if alive.is_err() {
@@ -123,6 +124,7 @@ impl OnboardingView {
             }
             Err(message) => {
                 self.failure = Some((id, message));
+                self.log_scroll.scroll_to_bottom();
                 self.queue.clear();
             }
         }

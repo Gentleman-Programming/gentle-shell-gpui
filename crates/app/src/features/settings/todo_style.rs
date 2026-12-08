@@ -1,14 +1,19 @@
 //! Task list for Configuration → Appearance: where agent tabs show the
 //! agent's todo list, and its two extras. The choice lives in
-//! `session::todo_style`.
+//! `session::todo_style`; each is drawn as a miniature while the page is
+//! wide enough (`previews.rs`).
 
+use gentle_core::appearance_preview::Grid;
+use gentle_core::chat_width::ChatWidth;
 use gentle_core::todo_view::TodoStyle;
 use gpui_kit::assets::IconName;
 use gpui_kit::*;
 
 use super::SettingsView;
 use super::layout::{section, setting, stacked, switch};
-use crate::features::session::todo_style;
+use super::miniatures;
+use super::previews::{Choice, Group, with_summary};
+use crate::features::session::{chat_width, input_style, todo_style};
 use crate::shared::{language, ui};
 
 /// What each task list is called, as the catalog key of its label.
@@ -42,10 +47,68 @@ fn summary_key(style: TodoStyle) -> &'static str {
 impl SettingsView {
     pub(super) fn todo_style_section(&self, cx: &mut Context<Self>) -> Div {
         let current = todo_style::style(cx);
+        let selected = TodoStyle::ALL
+            .iter()
+            .position(|s| *s == current)
+            .unwrap_or_default();
         let labels: Vec<String> = TodoStyle::ALL
             .iter()
             .map(|style| language::text(cx, label_key(*style)))
             .collect();
+        let title = language::text(cx, "settings.appearance.task_list.show_as");
+        let show_as = match Grid::TASK_LIST.columns(self.preview_fit()) {
+            Some(columns) => {
+                let input = input_style::style(cx);
+                let reading = chat_width::width(cx) == ChatWidth::Reading;
+                let choices = TodoStyle::ALL
+                    .iter()
+                    .zip(labels)
+                    .map(|(style, label)| Choice {
+                        label: label.into(),
+                        thumb: miniatures::task_list(input, *style, reading).into_any_element(),
+                        trailing: None,
+                    })
+                    .collect();
+                stacked(
+                    title,
+                    None,
+                    with_summary(
+                        self.choice_grid(
+                            Group::TaskList,
+                            columns,
+                            choices,
+                            Some(selected),
+                            |index, _, cx| todo_style::set_style(TodoStyle::ALL[index], cx),
+                            cx,
+                        ),
+                        self.choice_summary(
+                            Group::TaskList,
+                            selected,
+                            |index| summary_key(TodoStyle::ALL[index]),
+                            cx,
+                        ),
+                    ),
+                )
+            }
+            None => stacked(
+                title,
+                Some(language::text(cx, summary_key(current)).into()),
+                ui::segmented(
+                    "todo-style",
+                    &labels,
+                    Some(selected),
+                    cx.listener(|_, index: &usize, _, cx| {
+                        todo_style::set_style(TodoStyle::ALL[*index], cx);
+                        cx.notify();
+                    }),
+                )
+                // Eight choices: in a narrow Configuration they wrap onto a
+                // second line instead of overflowing.
+                .flex_shrink(1.)
+                .min_w_0()
+                .flex_wrap(),
+            ),
+        };
         let toggle = |id: &'static str, on: bool, set: fn(bool, &mut App)| {
             switch(
                 id,
@@ -60,24 +123,7 @@ impl SettingsView {
             IconName::ListTodo,
             language::text(cx, "settings.appearance.task_list.section"),
         )
-        .child(stacked(
-            language::text(cx, "settings.appearance.task_list.show_as"),
-            Some(language::text(cx, summary_key(current)).into()),
-            ui::segmented(
-                "todo-style",
-                &labels,
-                TodoStyle::ALL.iter().position(|s| *s == current),
-                cx.listener(|_, index: &usize, _, cx| {
-                    todo_style::set_style(TodoStyle::ALL[*index], cx);
-                    cx.notify();
-                }),
-            )
-            // Eight choices: in a narrow Configuration they wrap onto a
-            // second line instead of overflowing.
-            .flex_shrink(1.)
-            .min_w_0()
-            .flex_wrap(),
-        ))
+        .child(show_as)
         .child(setting(
             language::text(cx, "settings.appearance.task_list.progress"),
             Some(language::text(cx, "settings.appearance.task_list.progress_hint").into()),

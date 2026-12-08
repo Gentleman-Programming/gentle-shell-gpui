@@ -2454,6 +2454,88 @@ fn phone_access_drops_a_request_that_trickles_and_caps_its_connections() {
     assert!(!answer.starts_with("HTTP/1.1 200"), "{answer}");
 }
 
+/// `gentle-shell-server phone-url` says how the phone reaches this machine
+/// (the `tailscale serve` command with the secret prefix, then the address
+/// to open), or why it can't; `status` only says that it serves, never the
+/// prefix.
+#[test]
+fn phone_url_says_how_the_phone_reaches_this_machine_or_why_not() {
+    let scratch = Scratch::new("phoneurl");
+    let tailscale = stand_in_tailscale(&scratch);
+    tailnet_status(&scratch, json!(null));
+    let phone_url = || {
+        scratch
+            .command("phone-url")
+            .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+            .output()
+            .unwrap()
+    };
+    let status = || {
+        let status = scratch.command("status").output().unwrap();
+        assert!(status.status.success(), "{status:?}");
+        String::from_utf8_lossy(&status.stdout).into_owned()
+    };
+    let refused = |output: std::process::Output, why: &str| {
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(said.contains(why), "{said}");
+    };
+
+    // No server: it says so and doesn't start one.
+    refused(phone_url(), "no server runs here");
+    assert!(status().starts_with("not running"));
+
+    // Switched on, but this machine isn't the host.
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    refused(
+        phone_url(),
+        "phone access is not serving: this machine isn't the host",
+    );
+    assert!(
+        status().contains("\nphone access: not serving (this machine isn't the host"),
+        "{}",
+        status()
+    );
+
+    // The host serves it: the command with the prefix, then the address.
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let prefix = web_of(&client).prefix;
+    assert_eq!(prefix.len(), 64);
+    let url = phone_url();
+    assert!(url.status.success(), "{url:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&url.stdout),
+        format!(
+            "Run this once on this machine:\n  \
+             tailscale serve --bg http://127.0.0.1:{port}/{prefix}\n\
+             Then open https://box.tail1234.ts.net/ on your phone, on the same tailnet, \
+             signed in to Tailscale as this machine's owner.\n"
+        )
+    );
+    let said = status();
+    assert!(
+        said.contains(
+            "\nphone access: serving; `gentle-shell-server phone-url` says how to reach it\n"
+        ),
+        "{said}"
+    );
+    assert!(!said.contains(&prefix), "{said}");
+
+    // Switched off.
+    client.send(&relay::web(Some(false))).unwrap();
+    web_of(&client);
+    refused(phone_url(), "phone access is off");
+    assert!(!status().contains("phone access"));
+}
+
 /// A stand-in `ssh` in `scratch`'s `bin` that notes each call in
 /// `bin/ssh.log` and fails, with the login shell the server reads its
 /// search PATH from: the `bin` folder.
