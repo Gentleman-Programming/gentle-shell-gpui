@@ -4,7 +4,8 @@
 //! other machines reach it by), its pairing code, the device asking to pair
 //! and its paired devices, and whether it is reachable from the tailnet,
 //! with its tailnet address as a QR, and while it is the host, Phone
-//! access with the `tailscale serve` command. Each machine may be made the host,
+//! access with the `tailscale serve` command and Notifications (the Web Push
+//! phones and ntfy, each with a test). Each machine may be made the host,
 //! which keeps the machine list every computer shares. Listening, pairing,
 //! revoking, keeping machines connected and the host are
 //! `features::remote`'s.
@@ -18,9 +19,10 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use pi_rpc::remote::relay::{NotifyChannel, NtfySetting};
 
 use super::SettingsView;
-use super::layout::{control, field, section, stacked};
+use super::layout::{control, field, section, setting, stacked};
 use crate::features::remote;
 use crate::shared::{language, qr, ui};
 
@@ -97,6 +99,13 @@ pub(super) struct RemoteUi {
     name_refused: Option<&'static str>,
     /// The add count last seen: a newer one clears `machine_add`.
     seen_adds: u64,
+    /// ntfy's topic URL and access token, as typed.
+    ntfy_url: Entity<InputState>,
+    ntfy_token: Entity<InputState>,
+    /// The catalog key of why the ntfy fields were refused.
+    ntfy_refused: Option<&'static str>,
+    /// ntfy's URL as the server last said it: a new one fills `ntfy_url`.
+    seen_ntfy_url: Option<String>,
     _inputs: Vec<Subscription>,
 }
 
@@ -136,6 +145,31 @@ impl RemoteUi {
             state
         });
         let machine_name = cx.new(|cx| InputState::new(window, cx));
+        let ntfy_url = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(language::text(
+                cx,
+                "settings.remote.notify.ntfy.url_placeholder",
+            ))
+        });
+        let ntfy_token = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder(language::text(
+                    cx,
+                    "settings.remote.notify.ntfy.token_placeholder",
+                ))
+        });
+        for input in [&ntfy_url, &ntfy_token] {
+            subscriptions.push(cx.subscribe_in(
+                input,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                        this.apply_ntfy(false, window, cx);
+                    }
+                },
+            ));
+        }
         subscriptions.push(cx.subscribe(
             &machine_add,
             |this, _, event: &InputEvent, cx| match event {
@@ -154,9 +188,12 @@ impl RemoteUi {
         );
         subscriptions.push(
             cx.observe_global_in::<remote::Remote>(window, |this, window, cx| {
-                this.clear_added_field(window, cx)
+                this.clear_added_field(window, cx);
+                this.show_ntfy_url(window, cx);
             }),
         );
+        // How many phones subscribed changes on the phone: asked afresh.
+        remote::ask_notify(cx);
         Self {
             inputs,
             refused: [None; Field::ALL.len()],
@@ -166,6 +203,10 @@ impl RemoteUi {
             renaming: None,
             name_refused: None,
             seen_adds: remote::get(cx).map_or(0, |state| state.adds()),
+            ntfy_url,
+            ntfy_token,
+            ntfy_refused: None,
+            seen_ntfy_url: None,
             _inputs: subscriptions,
         }
     }
@@ -189,6 +230,60 @@ impl SettingsView {
         self.remote
             .machine_add
             .update(cx, |state, cx| state.set_value("", window, cx));
+        cx.notify();
+    }
+
+    /// The server said another ntfy URL: show it.
+    fn show_ntfy_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let said = remote::get(cx)
+            .and_then(|state| state.notify()?.ntfy.as_ref())
+            .map(|ntfy| ntfy.url.clone());
+        if said.is_none() || said == self.remote.seen_ntfy_url {
+            return;
+        }
+        self.remote.seen_ntfy_url = said.clone();
+        self.remote.ntfy_url.update(cx, |state, cx| {
+            state.set_value(said.unwrap_or_default(), window, cx)
+        });
+    }
+
+    /// Send ntfy as typed: when `switch_on`, or while it is on and the
+    /// fields changed. A token typed is sent once and cleared; left empty,
+    /// the server keeps the one it has for the same URL. What isn't valid
+    /// is refused under the fields and changes nothing.
+    fn apply_ntfy(&mut self, switch_on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let kept = remote::get(cx).and_then(|state| state.notify()?.ntfy.clone());
+        if !switch_on && kept.is_none() {
+            return;
+        }
+        let url = self.remote.ntfy_url.read(cx).value().trim().to_string();
+        let token = self.remote.ntfy_token.read(cx).value().trim().to_string();
+        if !switch_on && token.is_empty() && kept.is_some_and(|kept| kept.url == url) {
+            self.remote.ntfy_refused = None;
+            cx.notify();
+            return;
+        }
+        let mut typed = serde_json::json!({"url": url});
+        if !token.is_empty() {
+            typed["token"] = token.into();
+        }
+        match NtfySetting::parse(&typed) {
+            Ok(setting) => {
+                self.remote.ntfy_refused = None;
+                remote::set_ntfy(Some(&setting), cx);
+                self.remote
+                    .ntfy_token
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+            }
+            Err(_) => {
+                let url_ok = NtfySetting::parse(&serde_json::json!({"url": url})).is_ok();
+                self.remote.ntfy_refused = Some(if url_ok {
+                    "settings.remote.notify.ntfy.token_invalid"
+                } else {
+                    "settings.remote.notify.ntfy.url_invalid"
+                });
+            }
+        }
         cx.notify();
     }
 
@@ -624,6 +719,142 @@ impl SettingsView {
                             }),
                     ),
             ),
+        )
+    }
+
+    /// Notifications, while this machine is the host: the phones Web Push
+    /// reaches, ntfy (on or off, its topic URL and access token), a test
+    /// for each and how the last one went.
+    pub(super) fn remote_notify_section(&self, cx: &mut Context<Self>) -> Div {
+        let Some(state) = remote::get(cx).filter(|state| state.host() == Some(THIS_MACHINE)) else {
+            return div();
+        };
+        let status = state.notify().cloned();
+        let tested = state.notify_test().cloned();
+        let outcome = |channel: NotifyChannel, cx: &App| {
+            let (tested_channel, outcome) = tested.as_ref()?;
+            (*tested_channel == channel).then(|| match outcome {
+                None => status_line(
+                    IconName::Loader,
+                    ui::muted(),
+                    language::text(cx, "settings.remote.notify.testing"),
+                ),
+                Some(Ok(())) => status_line(
+                    IconName::CircleCheck,
+                    ui::success(),
+                    language::text(cx, "settings.remote.notify.tested"),
+                ),
+                Some(Err(why)) => status_line(
+                    IconName::CircleAlert,
+                    ui::danger(),
+                    language::text(cx, "settings.remote.notify.test_failed").replace("{}", why),
+                ),
+            })
+        };
+        let test_button = |id: &'static str, channel: NotifyChannel, enabled: bool, cx: &App| {
+            Button::new(id)
+                .ghost()
+                .small()
+                .icon(Icon::new(IconName::Bell))
+                .label(language::text(cx, "settings.remote.notify.test"))
+                .disabled(!enabled)
+                .on_click(move |_, _, cx| remote::test_notify(channel, cx))
+        };
+        let phones = status.as_ref().map_or(0, |status| status.push_phones);
+        let phones_text = match phones {
+            0 => language::text(cx, "settings.remote.notify.push.none"),
+            1 => language::text(cx, "settings.remote.notify.push.one"),
+            n => {
+                language::text(cx, "settings.remote.notify.push.many").replace("{}", &n.to_string())
+            }
+        };
+        let ntfy = status.as_ref().map(|status| status.ntfy.clone());
+        let ntfy_on = ntfy.as_ref().map(Option::is_some);
+        let token_set = ntfy.flatten().is_some_and(|ntfy| ntfy.token_set);
+        let switch = cx.listener(|this, index: &usize, window, cx| {
+            if *index == 1 {
+                this.apply_ntfy(true, window, cx);
+            } else {
+                remote::set_ntfy(None, cx);
+            }
+            cx.notify();
+        });
+        let refused = self.remote.ntfy_refused.map(|key| {
+            div()
+                .text_xs()
+                .text_color(ui::danger())
+                .child(language::text(cx, key))
+        });
+        section(
+            IconName::Bell,
+            language::text(cx, "settings.remote.notify.section"),
+        )
+        .child(
+            setting(
+                language::text(cx, "settings.remote.notify.push"),
+                Some(phones_text.into()),
+                test_button("remote-test-push", NotifyChannel::Push, phones > 0, cx),
+            )
+            .when(status.is_none(), |row| row.opacity(0.6)),
+        )
+        .children(outcome(NotifyChannel::Push, cx))
+        .child(control(
+            language::text(cx, "settings.remote.notify.ntfy"),
+            ntfy_on.is_none(),
+            ui::segmented(
+                "remote-ntfy",
+                &[
+                    language::text(cx, "settings.toggle.off"),
+                    language::text(cx, "settings.toggle.on"),
+                ],
+                ntfy_on.map(usize::from),
+                switch,
+            ),
+        ))
+        .child(stacked(
+            language::text(cx, "settings.remote.notify.ntfy.url"),
+            Some(language::text(cx, "settings.remote.notify.ntfy.url_hint").into()),
+            field(
+                Input::new(&self.remote.ntfy_url).appearance(false).small(),
+                self.remote.ntfy_refused == Some("settings.remote.notify.ntfy.url_invalid"),
+            ),
+        ))
+        .child(stacked(
+            language::text(cx, "settings.remote.notify.ntfy.token"),
+            Some(
+                language::text(
+                    cx,
+                    if token_set {
+                        "settings.remote.notify.ntfy.token_saved"
+                    } else {
+                        "settings.remote.notify.ntfy.token_hint"
+                    },
+                )
+                .into(),
+            ),
+            v_flex()
+                .gap_1()
+                .child(field(
+                    Input::new(&self.remote.ntfy_token)
+                        .appearance(false)
+                        .small(),
+                    self.remote.ntfy_refused == Some("settings.remote.notify.ntfy.token_invalid"),
+                ))
+                .children(refused),
+        ))
+        .child(h_flex().child(test_button(
+            "remote-test-ntfy",
+            NotifyChannel::Ntfy,
+            ntfy_on == Some(true),
+            cx,
+        )))
+        .children(outcome(NotifyChannel::Ntfy, cx))
+        .child(
+            div()
+                .pt_2()
+                .text_xs()
+                .text_color(ui::faint())
+                .child(language::text(cx, "settings.remote.notify.hint")),
         )
     }
 

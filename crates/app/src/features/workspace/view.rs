@@ -407,11 +407,13 @@ impl Workspace {
                         // stays reachable and the title bar's buttons keep their place.
                         ui::appear(
                             ("tab-in", tab.id),
-                            div()
-                                .flex()
-                                .flex_none()
-                                .max_w(rems(TAB_MAX_WIDTH / 16.))
-                                .child(item),
+                            div().flex().flex_none().max_w_full().child(
+                                div()
+                                    .flex()
+                                    .min_w_0()
+                                    .max_w(rems(TAB_MAX_WIDTH / 16.))
+                                    .child(item),
+                            ),
                         )
                     }),
             );

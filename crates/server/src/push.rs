@@ -22,6 +22,8 @@ use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as 
 use ring::{aead, agreement, hkdf};
 use serde_json::{Value, json};
 
+use pi_rpc::remote::relay::NotifyChannel;
+
 use crate::hub::Hub;
 
 /// Who the push services may contact about this sender (RFC 8292 `sub`).
@@ -377,22 +379,27 @@ pub struct Sender {
     agent: ureq::Agent,
 }
 
+/// The HTTPS client notifications go out with: the platform's roots, 20 s
+/// at most, a status that isn't 2xx answered rather than failed.
+pub fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(20)))
+        .build()
+        .into()
+}
+
 impl Sender {
     pub fn new(state: &Path) -> Result<Self> {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .tls_config(
-                ureq::tls::TlsConfig::builder()
-                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-                    .build(),
-            )
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(20)))
-            .build()
-            .into();
         Ok(Self {
             vapid: Vapid::load(state)?,
             store: Store::load(state),
-            agent,
+            agent: agent(),
         })
     }
 
@@ -471,22 +478,44 @@ enum Delivery {
     Failed(String),
 }
 
-/// Watch `hub` and notify every phone of what needs its owner, until the
-/// hub stops.
-pub fn notify(hub: Arc<Hub>, sender: Arc<Sender>) {
+/// Watch `hub` and notify every phone, and every channel `state` keeps
+/// (`notify.rs`), of what needs its owner, until the hub stops.
+pub fn notify(hub: Arc<Hub>, sender: Arc<Sender>, state: PathBuf) {
     let changes_seen = hub.watch();
     let mut before = states(&hub.machines());
     while changes_seen.recv().is_ok() {
         let after = states(&hub.machines());
-        if !sender.store.list().is_empty() {
-            for (key, change) in changes(&before, &after) {
+        let found = changes(&before, &after);
+        // Read as they are now: the owner may have changed them.
+        let channels = crate::notify::Channels::load(&state);
+        let targets = channels.targets(!sender.store.list().is_empty());
+        if !found.is_empty() && !targets.is_empty() {
+            // For ntfy's link to the session; read once for them all.
+            let tailnet = channels
+                .ntfy
+                .as_ref()
+                .and_then(|_| crate::notify::tailnet_name());
+            for (key, change) in found {
                 let (_, title, machine_name) = &after[&key];
                 // Approve and Deny on the notification for a yes/no question.
                 let question = (change == Change::NeedsYou)
                     .then(|| hub.confirm_question(&key.0, &key.1))
                     .flatten();
                 let message = message(&key, (title, machine_name), &change, question.as_deref());
-                sender.send_all(&message, change == Change::NeedsYou);
+                let urgent = change == Change::NeedsYou;
+                crate::notify::fan_out(&targets, |channel| match channel {
+                    NotifyChannel::Push => {
+                        sender.send_all(&message, urgent);
+                        Ok(())
+                    }
+                    NotifyChannel::Ntfy => match &channels.ntfy {
+                        Some(ntfy) => crate::notify::send(
+                            &sender.agent,
+                            &crate::notify::ntfy_post(ntfy, &message, tailnet.as_deref()),
+                        ),
+                        None => Ok(()),
+                    },
+                });
             }
         }
         before = after;
@@ -494,10 +523,14 @@ pub fn notify(hub: Arc<Hub>, sender: Arc<Sender>) {
 }
 
 /// Run [`notify`] on its own thread.
-pub fn start(hub: Arc<Hub>, sender: Arc<Sender>) -> Result<std::thread::JoinHandle<()>> {
+pub fn start(
+    hub: Arc<Hub>,
+    sender: Arc<Sender>,
+    state: PathBuf,
+) -> Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("web-push".into())
-        .spawn(move || notify(hub, sender))
+        .spawn(move || notify(hub, sender, state))
         .context("could not start notifications")
 }
 

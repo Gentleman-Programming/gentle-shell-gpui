@@ -1,6 +1,7 @@
 //! Remote access: the machines this computer reaches first; then, under
 //! Share this machine, this machine as a host, pairing a device and the
-//! devices paired with it, and whether it is reachable from the tailnet.
+//! devices paired with it, whether it is reachable from the tailnet and,
+//! while it is the host, its notifications.
 
 use gpui_kit::component::v_flex;
 use gpui_kit::*;
@@ -20,4 +21,5 @@ pub(super) fn render(view: &SettingsView, cx: &mut Context<SettingsView>) -> Div
         .child(view.remote_pairing_section(cx))
         .child(view.remote_devices_section(cx))
         .child(view.remote_tailnet_section(cx))
+        .child(view.remote_notify_section(cx))
 }

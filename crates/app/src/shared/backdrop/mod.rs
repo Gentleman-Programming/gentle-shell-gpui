@@ -25,6 +25,7 @@ use crate::platform::power::{self, Power};
 use crate::shared::themes::Themes;
 use crate::shared::ui;
 pub use model::{Backdrop, SHARE_EXTENSION};
+pub use scene::AppState;
 use scene::{Pace, STRIDE, Scene, Setup};
 
 /// The scenes the app ships, adapted from claude-desktop-themes (MIT, see
@@ -32,6 +33,27 @@ use scene::{Pace, STRIDE, Scene, Setup};
 const SCENES: &[(&str, &str)] = &[
     ("aurora", include_str!("../../../themes/scenes/aurora.js")),
     ("petals", include_str!("../../../themes/scenes/petals.js")),
+    (
+        "rosefall",
+        include_str!("../../../themes/scenes/rosefall.js"),
+    ),
+    (
+        "heavy-rain-forest",
+        include_str!("../../../themes/scenes/heavy-rain-forest.js"),
+    ),
+    (
+        "tube-amp",
+        include_str!("../../../themes/scenes/tube-amp.js"),
+    ),
+    (
+        "context-rain",
+        include_str!("../../../themes/scenes/context-rain.js"),
+    ),
+    (
+        "egdev-pulso",
+        include_str!("../../../themes/scenes/egdev-pulso.js"),
+    ),
+    ("panda", include_str!("../../../themes/scenes/panda.js")),
     (
         "cloud-drift",
         include_str!("../../../themes/scenes/cloud-drift.js"),
@@ -460,9 +482,11 @@ const IDLE: Duration = Duration::from_secs(120);
 /// redraw it and the window root only: the content (the workspace) is
 /// reused from its cache unless it changed itself. A scene holds still
 /// after [`IDLE`] without a key, click, scroll or pointer move in the
-/// window, and moves again with the next one.
+/// window, and moves again with the next one. The scene reads the shown
+/// conversation (`g.app`) from `app`.
 pub struct Shell {
     content: AnyView,
+    app: Box<dyn Fn(&App) -> AppState>,
     last_input: Instant,
     /// The scene rests for want of input.
     idle: bool,
@@ -471,9 +495,10 @@ pub struct Shell {
 }
 
 impl Shell {
-    pub fn new(content: impl Into<AnyView>) -> Self {
+    pub fn new(content: impl Into<AnyView>, app: impl Fn(&App) -> AppState + 'static) -> Self {
         Self {
             content: content.into(),
+            app: Box::new(app),
             last_input: Instant::now(),
             idle: false,
             check: None,
@@ -513,7 +538,8 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::shared::diagnostics::render("Backdrop");
         self.idle = self.last_input.elapsed() >= IDLE;
-        let layer = layer(self.idle, window, cx);
+        let app = (self.app)(cx);
+        let layer = layer(self.idle, app, window, cx);
         if !self.idle && layer.as_ref().is_some_and(|l| l.moves) {
             self.check_idle_at(self.last_input + IDLE, cx);
         }
@@ -559,8 +585,9 @@ struct Layer {
 /// The backdrop layer for the window, or `None` when the active theme has
 /// none or its decorations are hidden. Without the layer its keyed state
 /// leaves with the frame, and the scene thread with it. `idle`: nobody has
-/// touched the window for a while, so the scene holds still.
-fn layer(idle: bool, window: &mut Window, cx: &mut App) -> Option<Layer> {
+/// touched the window for a while, so the scene holds still. `app`: the
+/// shown conversation, which the scene reads without restarting.
+fn layer(idle: bool, app: AppState, window: &mut Window, cx: &mut App) -> Option<Layer> {
     let backdrop = shown(cx)?.clone();
     let theme = cx.global::<Themes>().active_theme().clone();
     let motion = motion_now(cx);
@@ -656,6 +683,7 @@ fn layer(idle: bool, window: &mut Window, cx: &mut App) -> Option<Layer> {
             }
             let scene = &slot.running.as_ref().unwrap().scene;
             scene.set_moving(moving);
+            scene.set_app(app);
             scene.set_pace(motion.pace());
             scene.frame()
         })

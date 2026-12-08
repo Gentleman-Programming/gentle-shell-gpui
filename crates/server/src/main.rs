@@ -31,6 +31,7 @@ mod bridge;
 mod host;
 mod hub;
 mod local;
+mod notify;
 mod pairing;
 mod paths;
 mod push;

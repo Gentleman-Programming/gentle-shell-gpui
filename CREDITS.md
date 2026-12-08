@@ -9,6 +9,7 @@ Generated from the git history by `scripts/credits.sh` (bots left out; `.mailmap
 - Alan Buscaglia (@Alan-TheGentleman)
 - Carlos Gómez (@carlosgomez0915)
 - cv-darkend (@cv-darkend)
+- Dylan Ospina (@SrDylanCol)
 - fAcuggod (@fAcuggod)
 - FrankiNarvaez (@FrankiNarvaez)
 - Ismael Osuna (@ismaelosuna7824)

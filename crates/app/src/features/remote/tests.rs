@@ -9,7 +9,9 @@ use pi_rpc::remote::{Device, PairingRequest};
 use serde_json::json;
 
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
-use super::{KEY, decide, get, heard_from_this_machine, listening, load, set};
+use super::{
+    KEY, decide, get, heard_from_this_machine, listening, load, set, test_notify, this_machine_lost,
+};
 use crate::shared::themes;
 
 mod machines;
@@ -174,6 +176,55 @@ fn the_host_shows_what_this_machines_server_says(cx: &mut TestAppContext) {
         cx
     ));
     assert!(!hear(json!({"type": "sessions", "sessions": []}), cx));
+}
+
+/// Notifications show as this machine's server says them: the phones Web
+/// Push reaches, ntfy without its token, and how the last test went.
+#[gpui_kit::test]
+fn the_notification_channels_and_the_last_test_show_as_the_server_says(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("notify");
+    scratch.start(cx);
+    cx.update(|cx| assert!(get(cx).unwrap().notify().is_none()));
+    let status = wire::NotifyStatus {
+        ntfy: Some(wire::NtfyStatus {
+            url: "https://ntfy.sh/gentle-x1".into(),
+            token_set: true,
+        }),
+        push_phones: 2,
+    };
+    assert!(hear(wire::notify_status(&status), cx));
+    cx.update(|cx| assert_eq!(get(cx).unwrap().notify(), Some(&status)));
+
+    // No server to send it: the test says so at once.
+    cx.update(|cx| test_notify(wire::NotifyChannel::Ntfy, cx));
+    cx.update(|cx| {
+        let (channel, outcome) = get(cx).unwrap().notify_test().cloned().unwrap();
+        assert_eq!(channel, wire::NotifyChannel::Ntfy);
+        assert!(
+            outcome
+                .unwrap()
+                .unwrap_err()
+                .contains("gentle-shell-server")
+        );
+    });
+    let failed = Err("ntfy answered 403: forbidden".to_string());
+    assert!(hear(
+        wire::notify_tested(wire::NotifyChannel::Ntfy, &failed),
+        cx
+    ));
+    cx.update(|cx| {
+        assert_eq!(
+            get(cx).unwrap().notify_test(),
+            Some(&(wire::NotifyChannel::Ntfy, Some(failed.clone())))
+        );
+    });
+
+    // The server gone, nothing of it is shown.
+    cx.update(this_machine_lost);
+    cx.update(|cx| {
+        let remote = get(cx).unwrap();
+        assert!(remote.notify().is_none() && remote.notify_test().is_none());
+    });
 }
 
 #[gpui_kit::test]

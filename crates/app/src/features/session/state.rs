@@ -313,6 +313,8 @@ pub(super) struct Usage {
     pub(super) cost: f64,
     /// A compaction (manual or automatic) is running.
     pub(super) compacting: bool,
+    /// Compactions finished since the tab opened.
+    pub(super) compactions: u64,
     /// `get_state.autoCompactionEnabled`.
     pub(super) auto_compaction: Option<bool>,
     /// Context usage crossed the alert threshold.

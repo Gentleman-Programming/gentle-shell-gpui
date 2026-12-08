@@ -9,8 +9,9 @@
 //! the tailnet reaches the server at shows as a QR. Reachable from the
 //! tailnet switches the server's tailnet listener on and off ([`set_tailnet`]),
 //! which it keeps across restarts, and Phone access, while this machine is
-//! the host, its web client for the phone on loopback ([`set_web`]). The
-//! server keeps
+//! the host, its web client for the phone on loopback ([`set_web`]), and the
+//! channels it notifies through besides Web Push ([`set_ntfy`],
+//! [`test_notify`]). The server keeps
 //! listening after the app quits, so a paired device reaches the agents
 //! running here. The title bar shows a Host chip while it listens.
 //!
@@ -142,6 +143,11 @@ pub struct Remote {
     tailnet: Option<Tailnet>,
     /// How phone access stands, as `hosting` said.
     web: Option<wire::WebStatus>,
+    /// How the server's notification channels stand (`notify`); `None`
+    /// until it answers.
+    notify: Option<wire::NotifyStatus>,
+    /// The last test sent, and how it went (`None` while it goes).
+    notify_test: Option<(wire::NotifyChannel, Option<Result<(), String>>)>,
     /// The code asked for last, or why it could not be minted; `None` while
     /// the server mints it too.
     pairing: Option<Result<Pairing, String>>,
@@ -224,6 +230,8 @@ pub(crate) fn load(store: Option<PathBuf>, dir: Option<PathBuf>, this_machine: b
         hosting: None,
         tailnet: None,
         web: None,
+        notify: None,
+        notify_test: None,
         pairing: None,
         pairing_id: None,
         pairings: 0,
@@ -304,6 +312,18 @@ impl Remote {
     /// server isn't connected.
     pub fn web(&self) -> Option<&wire::WebStatus> {
         self.web.as_ref()
+    }
+
+    /// How this machine's server's notification channels stand; `None`
+    /// until it answers.
+    pub fn notify(&self) -> Option<&wire::NotifyStatus> {
+        self.notify.as_ref()
+    }
+
+    /// The last notification test: its channel, and how it went (`None`
+    /// while it goes).
+    pub fn notify_test(&self) -> Option<&(wire::NotifyChannel, Option<Result<(), String>>)> {
+        self.notify_test.as_ref()
     }
 
     /// The code this computer shows while another machine's owner confirms
@@ -407,14 +427,39 @@ pub fn set_web(on: bool, cx: &mut App) {
     let _ = machines::tell_this_machine(&wire::web(Some(on)), cx);
 }
 
+/// Ask this machine's server how its notification channels stand (how
+/// many phones subscribed changes on the phone). Not connected, nothing.
+pub fn ask_notify(cx: &App) {
+    let _ = machines::tell_this_machine(&wire::notify(), cx);
+}
+
+/// Send through ntfy as `ntfy` says, or with `None` no longer; the server
+/// answers how its channels stand. Not connected, nothing changes.
+pub fn set_ntfy(ntfy: Option<&wire::NtfySetting>, cx: &mut App) {
+    let _ = machines::tell_this_machine(&wire::set_ntfy(ntfy), cx);
+}
+
+/// Have this machine's server send a test through `channel`; how it went
+/// shows when it answers.
+pub fn test_notify(channel: wire::NotifyChannel, cx: &mut App) {
+    if !cx.has_global::<Remote>() {
+        return;
+    }
+    let sent = machines::tell_this_machine(&wire::notify_test(channel), cx);
+    cx.global_mut::<Remote>().notify_test = Some((channel, sent.err().map(Err)));
+    cx.refresh_windows();
+}
+
 /// This machine's server connected: it gets the setting, which it saves
-/// and listens by, and is asked for its devices.
+/// and listens by, and is asked for its devices and its notification
+/// channels.
 pub(crate) fn this_machine_connected(connection: &pi_rpc::remote::Connection, cx: &App) {
     let Some(remote) = get(cx) else {
         return;
     };
     let _ = connection.send(&wire::host(Some(&remote.host_setting())));
     let _ = connection.send(&serde_json::json!({"type": "devices"}));
+    let _ = connection.send(&wire::notify());
 }
 
 /// This machine's server went: nothing listens that the app can tell.
@@ -426,6 +471,8 @@ pub(crate) fn this_machine_lost(cx: &mut App) {
     remote.hosting = None;
     remote.tailnet = None;
     remote.web = None;
+    remote.notify = None;
+    remote.notify_test = None;
     if remote.pairing_id.take().is_some() {
         remote.pairing = None;
     }
@@ -456,6 +503,11 @@ pub(crate) fn heard_from_this_machine(message: &Value, cx: &mut App) -> bool {
                     Some(Tailnet { address, qr })
                 });
             }
+        }
+        Some("notify") => remote.notify = wire::parse_notify_status(message),
+        Some("notify_tested") => {
+            let tested = wire::parse_notify_tested(message);
+            remote.notify_test = tested.map(|(channel, outcome)| (channel, Some(outcome)));
         }
         Some("devices") => {
             remote.devices = wire::parse_devices(message);

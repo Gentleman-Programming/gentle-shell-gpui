@@ -208,7 +208,13 @@ pub fn run(
                     .unwrap_or(true)
             });
             built = Some(workspace.clone());
-            cx.new(|_| crate::shared::backdrop::Shell::new(workspace))
+            // The scene reads the shown tab's conversation.
+            let shown = workspace.clone();
+            cx.new(|_| {
+                crate::shared::backdrop::Shell::new(workspace, move |cx| {
+                    shown.read(cx).scene_app(cx)
+                })
+            })
         })
         .expect("failed to open the Gentle Shell window");
         let workspace = built.expect("open_window ran its build closure");

@@ -65,6 +65,15 @@
 //!   `{"type":"web","enabled":true,"port":47472}` switches it, the port
 //!   optional, kept across restarts; answered `hosting`, whose `web` is
 //!   [`WebStatus`].
+//! - To a server, from its own machine's clients or its owner over the
+//!   tailnet only, the notification channels it sends through besides Web
+//!   Push: `{"type":"notify"}` asks how they stand and
+//!   `{"type":"notify","ntfy":{"url":"https://ntfy.sh/<topic>","token":"…"}}`
+//!   sets ntfy ([`NtfySetting`]; `"ntfy":null` switches it off), both
+//!   answered `notify` ([`NotifyStatus`]: the access token is never sent
+//!   back, only whether one is kept); `{"type":"notify_test","channel":"ntfy"}`
+//!   (or `"push"`, every subscribed phone) sends a test, answered
+//!   `notify_tested` with whether it went and why not ([`notify_tested`]).
 //! - To a server, the machine list it keeps as the host ([`MachineList`]),
 //!   read by any client but a paired device and changed only by the
 //!   machine's own programs or its owner over the tailnet:
@@ -328,6 +337,15 @@ pub enum DeviceMessage {
     StepDown {
         host: String,
     },
+    /// Notification channels: `None` asks how they stand, `Some(None)`
+    /// switches ntfy off, `Some(Some(_))` sets it.
+    Notify {
+        ntfy: Option<Option<NtfySetting>>,
+    },
+    /// Send a test through `channel`.
+    NotifyTest {
+        channel: NotifyChannel,
+    },
 }
 
 /// Whether a server's pairing host listens, and where.
@@ -413,6 +431,119 @@ impl WebStatus {
             prefix: web["prefix"].as_str().unwrap_or_default().to_string(),
         })
     }
+}
+
+/// ntfy as the host sends through it: a topic's URL, on ntfy.sh or a
+/// self-hosted server, and its access token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NtfySetting {
+    /// `https://<server>/<topic>`.
+    pub url: String,
+    /// `None` keeps the token saved for this same URL (`token` left out);
+    /// `Some(None)` sends none (`null` or empty); `Some(Some(_))` replaces it.
+    pub token: Option<Option<String>>,
+}
+
+/// The longest ntfy URL a client may set.
+const NTFY_URL_LIMIT: usize = 2048;
+/// The longest ntfy access token a client may set.
+const NTFY_TOKEN_LIMIT: usize = 256;
+
+impl NtfySetting {
+    /// `{"url": …, "token"?: …}`, as a client sends it; why not, otherwise.
+    pub fn parse(value: &Value) -> Result<Self, String> {
+        let url = value["url"]
+            .as_str()
+            .map(str::trim)
+            .filter(|url| is_ntfy_url(url))
+            .ok_or("ntfy's url must be an https URL with a topic, as https://ntfy.sh/<topic>")?;
+        let token = match value.get("token") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(Value::String(token)) if token.trim().is_empty() => Some(None),
+            Some(Value::String(token))
+                if token.trim().len() <= NTFY_TOKEN_LIMIT
+                    && token.trim().chars().all(|c| c.is_ascii_graphic()) =>
+            {
+                Some(Some(token.trim().to_string()))
+            }
+            Some(_) => {
+                return Err(format!(
+                    "ntfy's token must be text of up to {NTFY_TOKEN_LIMIT} letters, digits or symbols"
+                ));
+            }
+        };
+        Ok(Self {
+            url: url.to_string(),
+            token,
+        })
+    }
+
+    fn to_json(&self) -> Value {
+        let mut value = json!({"url": self.url});
+        if let Some(token) = &self.token {
+            value["token"] = json!(token);
+        }
+        value
+    }
+}
+
+/// `https://<server>/<topic>`, visible characters only, no fragment.
+fn is_ntfy_url(url: &str) -> bool {
+    let Some((server, topic)) = url
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split_once('/'))
+    else {
+        return false;
+    };
+    // No credentials in the URL (they go in the token, never echoed), and a
+    // topic before any query.
+    let path = topic.split('?').next().unwrap_or_default();
+    url.len() <= NTFY_URL_LIMIT
+        && !server.is_empty()
+        && !server.contains('@')
+        && !path.trim_matches('/').is_empty()
+        && url.chars().all(|c| c.is_ascii_graphic() && c != '#')
+}
+
+/// A channel the host notifies through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotifyChannel {
+    /// Web Push, to the phones that subscribed.
+    Push,
+    Ntfy,
+}
+
+impl NotifyChannel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Push => "push",
+            Self::Ntfy => "ntfy",
+        }
+    }
+
+    fn parse(text: Option<&str>) -> Option<Self> {
+        match text? {
+            "push" => Some(Self::Push),
+            "ntfy" => Some(Self::Ntfy),
+            _ => None,
+        }
+    }
+}
+
+/// How a server's notification channels stand (`notify`): ntfy's URL and
+/// whether a token is kept for it (the token itself is never sent), and how
+/// many phones subscribed to Web Push.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NotifyStatus {
+    pub ntfy: Option<NtfyStatus>,
+    pub push_phones: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NtfyStatus {
+    pub url: String,
+    pub token_set: bool,
 }
 
 /// A server's machine list (`machines`): the list while it is the host
@@ -544,6 +675,18 @@ impl DeviceMessage {
                     }
                     _ => return Err(format!("host must be text of 1 to {ID_LIMIT} bytes")),
                 },
+            },
+            "notify" => Self::Notify {
+                ntfy: match message.get("ntfy") {
+                    None => None,
+                    Some(Value::Null) => Some(None),
+                    Some(ntfy) if ntfy.is_object() => Some(Some(NtfySetting::parse(ntfy)?)),
+                    Some(_) => return Err("ntfy must be an object or null".into()),
+                },
+            },
+            "notify_test" => Self::NotifyTest {
+                channel: NotifyChannel::parse(message["channel"].as_str())
+                    .ok_or("channel must be \"push\" or \"ntfy\"")?,
             },
             other => return Err(format!("unknown message type {other:?}")),
         })
@@ -1049,6 +1192,67 @@ pub fn web(enabled: Option<bool>) -> Value {
     }
 }
 
+/// `notify`, to a server: how its notification channels stand.
+pub fn notify() -> Value {
+    json!({"type": "notify"})
+}
+
+/// `notify`, to a server: send through ntfy as `ntfy` says, or with `None`
+/// no longer.
+pub fn set_ntfy(ntfy: Option<&NtfySetting>) -> Value {
+    json!({"type": "notify", "ntfy": ntfy.map(NtfySetting::to_json)})
+}
+
+/// `notify_test`, to a server: send a test through `channel`.
+pub fn notify_test(channel: NotifyChannel) -> Value {
+    json!({"type": "notify_test", "channel": channel.as_str()})
+}
+
+/// `notify`, from a server.
+pub fn notify_status(status: &NotifyStatus) -> Value {
+    json!({
+        "type": "notify",
+        "ntfy": status.ntfy.as_ref().map(|ntfy| json!({"url": ntfy.url, "tokenSet": ntfy.token_set})),
+        "pushPhones": status.push_phones,
+    })
+}
+
+/// A `notify` message read back.
+pub fn parse_notify_status(message: &Value) -> Option<NotifyStatus> {
+    let ntfy = &message["ntfy"];
+    Some(NotifyStatus {
+        ntfy: match ntfy {
+            Value::Null => None,
+            ntfy => Some(NtfyStatus {
+                url: ntfy["url"].as_str()?.to_string(),
+                token_set: ntfy["tokenSet"] == true,
+            }),
+        },
+        push_phones: usize::try_from(message["pushPhones"].as_u64()?).ok()?,
+    })
+}
+
+/// `notify_tested`, from a server: whether the test through `channel` went,
+/// and why not.
+pub fn notify_tested(channel: NotifyChannel, outcome: &Result<(), String>) -> Value {
+    json!({
+        "type": "notify_tested",
+        "channel": channel.as_str(),
+        "ok": outcome.is_ok(),
+        "error": outcome.as_ref().err(),
+    })
+}
+
+/// A `notify_tested` message read back.
+pub fn parse_notify_tested(message: &Value) -> Option<(NotifyChannel, Result<(), String>)> {
+    let channel = NotifyChannel::parse(message["channel"].as_str())?;
+    let outcome = match message["ok"].as_bool()? {
+        true => Ok(()),
+        false => Err(message["error"].as_str().unwrap_or_default().to_string()),
+    };
+    Some((channel, outcome))
+}
+
 /// `make_host`, to a server: keep `machines` as the host.
 pub fn make_host(machines: &[Value]) -> Value {
     json!({"type": "make_host", "machines": machines})
@@ -1431,6 +1635,94 @@ mod tests {
         let hosting = json!({"type": "hosting", "web": status.to_json()});
         assert_eq!(WebStatus::parse(&hosting), Some(status));
         assert_eq!(WebStatus::parse(&json!({"type": "hosting"})), None);
+    }
+
+    #[test]
+    fn notification_channels_are_asked_set_and_tested_and_the_token_never_comes_back() {
+        assert!(matches!(
+            DeviceMessage::parse(&notify()),
+            Ok(DeviceMessage::Notify { ntfy: None })
+        ));
+        assert!(matches!(
+            DeviceMessage::parse(&set_ntfy(None)),
+            Ok(DeviceMessage::Notify { ntfy: Some(None) })
+        ));
+        let set = NtfySetting {
+            url: "https://ntfy.sh/gentle-x1".into(),
+            token: Some(Some("tk_abc".into())),
+        };
+        let Ok(DeviceMessage::Notify {
+            ntfy: Some(Some(parsed)),
+        }) = DeviceMessage::parse(&set_ntfy(Some(&set)))
+        else {
+            panic!("ntfy not set");
+        };
+        assert_eq!(parsed, set);
+        // Left out, the token saved is kept; null or empty, none is sent.
+        for (token, expected) in [
+            (None, None),
+            (Some(json!(null)), Some(None)),
+            (Some(json!("  ")), Some(None)),
+        ] {
+            let mut value = json!({"url": "https://ntfy.example.com/alerts"});
+            if let Some(token) = token {
+                value["token"] = token;
+            }
+            assert_eq!(NtfySetting::parse(&value).unwrap().token, expected);
+        }
+        for bad in [
+            json!({"type": "notify", "ntfy": "https://ntfy.sh/x"}),
+            json!({"type": "notify", "ntfy": {"url": "http://ntfy.sh/x"}}),
+            json!({"type": "notify", "ntfy": {"url": "https://ntfy.sh/"}}),
+            json!({"type": "notify", "ntfy": {"url": "https://user:pass@ntfy.sh/x"}}),
+            json!({"type": "notify", "ntfy": {"url": "https://ntfy.sh/?topic=x"}}),
+            json!({"type": "notify", "ntfy": {"url": "https://ntfy.sh"}}),
+            json!({"type": "notify", "ntfy": {"url": "https://ntfy.sh/a b"}}),
+            json!({"type": "notify", "ntfy": {"url": "https://ntfy.sh/x", "token": "a\r\nX: y"}}),
+            json!({"type": "notify", "ntfy": {"url": "https://ntfy.sh/x", "token": 5}}),
+            json!({"type": "notify_test", "channel": "moshi"}),
+            json!({"type": "notify_test"}),
+        ] {
+            assert!(DeviceMessage::parse(&bad).is_err(), "{bad}");
+        }
+        assert!(matches!(
+            DeviceMessage::parse(&notify_test(NotifyChannel::Ntfy)),
+            Ok(DeviceMessage::NotifyTest {
+                channel: NotifyChannel::Ntfy
+            })
+        ));
+
+        let status = NotifyStatus {
+            ntfy: Some(NtfyStatus {
+                url: "https://ntfy.sh/gentle-x1".into(),
+                token_set: true,
+            }),
+            push_phones: 2,
+        };
+        let sent = notify_status(&status);
+        assert_eq!(
+            sent,
+            json!({"type": "notify", "ntfy": {"url": "https://ntfy.sh/gentle-x1", "tokenSet": true}, "pushPhones": 2})
+        );
+        assert_eq!(parse_notify_status(&sent), Some(status));
+        assert_eq!(
+            parse_notify_status(&notify_status(&NotifyStatus::default())),
+            Some(NotifyStatus::default())
+        );
+
+        let failed = notify_tested(NotifyChannel::Ntfy, &Err("ntfy answered 403".into()));
+        assert_eq!(
+            failed,
+            json!({"type": "notify_tested", "channel": "ntfy", "ok": false, "error": "ntfy answered 403"})
+        );
+        assert_eq!(
+            parse_notify_tested(&failed),
+            Some((NotifyChannel::Ntfy, Err("ntfy answered 403".into())))
+        );
+        assert_eq!(
+            parse_notify_tested(&notify_tested(NotifyChannel::Push, &Ok(()))),
+            Some((NotifyChannel::Push, Ok(())))
+        );
     }
 
     #[test]

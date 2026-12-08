@@ -715,6 +715,12 @@ fn only_the_owner_writes_the_machine_list_from_the_tailnet() {
             relay::step_down("ssh://me@vps"),
             "change which machine is the host",
         ),
+        (relay::notify(), "change its notifications"),
+        (relay::set_ntfy(None), "change its notifications"),
+        (
+            relay::notify_test(relay::NotifyChannel::Ntfy),
+            "change its notifications",
+        ),
     ] {
         stranger.send(&message).unwrap();
         assert_eq!(
@@ -731,6 +737,67 @@ fn only_the_owner_writes_the_machine_list_from_the_tailnet() {
     assert!(greeted.unwrap().is_some());
     owner.send(&relay::put_machines(&[])).unwrap();
     assert!(machines_of(&owner).machines.is_empty());
+    owner.send(&relay::notify()).unwrap();
+    assert!(relay::parse_notify_status(&next(&owner, "notify")).is_some());
+}
+
+/// ntfy is kept owner-only, its token never comes back, and a test that
+/// doesn't go says why.
+#[test]
+fn ntfy_is_set_kept_owner_only_and_a_test_says_why_it_did_not_go() {
+    let scratch = Scratch::new("ntfy");
+    let local = scratch.client();
+    local.send(&relay::notify()).unwrap();
+    assert_eq!(
+        relay::parse_notify_status(&next(&local, "notify")),
+        Some(relay::NotifyStatus::default())
+    );
+
+    // Nothing listens there: the test fails, and says so.
+    let url = format!("https://127.0.0.1:{}/gentle-x1", free_port());
+    let ntfy = relay::NtfySetting {
+        url: url.clone(),
+        token: Some(Some("tk_secret".into())),
+    };
+    local.send(&relay::set_ntfy(Some(&ntfy))).unwrap();
+    let told = next(&local, "notify");
+    assert!(!told.to_string().contains("tk_secret"), "{told}");
+    assert_eq!(
+        relay::parse_notify_status(&told),
+        Some(relay::NotifyStatus {
+            ntfy: Some(relay::NtfyStatus {
+                url,
+                token_set: true
+            }),
+            push_phones: 0,
+        })
+    );
+    let kept = scratch.0.join("state/notify.json");
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = std::fs::metadata(&kept).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    local
+        .send(&relay::notify_test(relay::NotifyChannel::Ntfy))
+        .unwrap();
+    let (channel, outcome) = relay::parse_notify_tested(&next(&local, "notify_tested")).unwrap();
+    assert_eq!(channel, relay::NotifyChannel::Ntfy);
+    let why = outcome.unwrap_err();
+    assert!(why.starts_with("could not reach ntfy"), "{why}");
+
+    // No phone subscribed: a Web Push test says so.
+    local
+        .send(&relay::notify_test(relay::NotifyChannel::Push))
+        .unwrap();
+    let (_, outcome) = relay::parse_notify_tested(&next(&local, "notify_tested")).unwrap();
+    assert!(outcome.unwrap_err().starts_with("no phone is subscribed"));
+
+    // Off.
+    local.send(&relay::set_ntfy(None)).unwrap();
+    assert_eq!(
+        relay::parse_notify_status(&next(&local, "notify")),
+        Some(relay::NotifyStatus::default())
+    );
 }
 
 fn machine(name: &str, fingerprint: &str) -> Value {

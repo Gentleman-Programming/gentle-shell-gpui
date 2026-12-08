@@ -27,18 +27,32 @@ impl Workspace {
     /// in the tab, else any in the workspace.
     pub(super) fn active_session(&self) -> Option<Entity<SessionView>> {
         let session = |id: &PaneId| self.panes.get(id).and_then(|p| p.session.clone());
+        self.tab()?;
+        self.shown_session().or_else(|| {
+            // Unbuilt tabs have no panes, so they are skipped.
+            self.space()?
+                .tabs
+                .iter()
+                .flat_map(|t| t.leaves())
+                .find_map(|id| session(&id))
+        })
+    }
+
+    /// The shown tab's agent: its focused pane's, else its first.
+    fn shown_session(&self) -> Option<Entity<SessionView>> {
+        let session = |id: &PaneId| self.panes.get(id).and_then(|p| p.session.clone());
         let tab = self.tab()?;
         tab.focused()
             .and_then(|id| session(&id))
             .or_else(|| tab.leaves().iter().find_map(session))
-            .or_else(|| {
-                // Unbuilt tabs have no panes, so they are skipped.
-                self.space()?
-                    .tabs
-                    .iter()
-                    .flat_map(|t| t.leaves())
-                    .find_map(|id| session(&id))
-            })
+    }
+
+    /// What the theme's scene reads of the shown tab's conversation
+    /// (`g.app`); the defaults when the tab has no agent.
+    pub fn scene_app(&self, cx: &App) -> crate::shared::backdrop::AppState {
+        self.shown_session()
+            .map(|session| session.read(cx).scene_app())
+            .unwrap_or_default()
     }
 
     /// Build the current workspace's first unbuilt tab holding an agent when

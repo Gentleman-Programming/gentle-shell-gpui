@@ -2,6 +2,74 @@
 
 How Gentle Shell Desktop runs agents in a `gentle-shell-server` that outlives the app: on this computer for its local tabs, and on another machine (a build box, a cloud VM, a Linux PC with no one at it), or in another computer's open app. This page is the overview, with diagrams. The exact messages, files and edge cases are in [`integrations.md`](integrations.md#remote-access-featuresremote); how to try it without touching your real app is in [`development.md`](development.md#isolated-testing).
 
+## Quick start: your phone in five minutes
+
+Your phone talks to one machine, the **host**, which reaches every other machine for you. Pick an always-on one (a Linux mini PC, a home server, a Mac that stays awake); this computer works too.
+
+1. **Tailscale everywhere.** Install [Tailscale](https://tailscale.com/download) on the host, on each machine with agents and on the phone, all signed in to your account. In the admin console, turn on MagicDNS and HTTPS certificates.
+2. **The server on the host** (Gentle Shell installed and signed in there):
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/Gentleman-Programming/gentle-shell-gpui/main/packaging/server/install.sh | sh
+   gentle-shell-server install --tailnet --web   # starts with the machine, reachable on the tailnet, phone access on
+   ```
+   On Linux, keep it running while you're logged out: `sudo loginctl enable-linger $USER`.
+3. **Every other machine reachable**: in Gentle Shell Desktop, Configuration → Remote access → **Reachable from the tailnet**, or `gentle-shell-server install --tailnet` on a machine without the app.
+4. **Make it the host**: Configuration → Remote access → Machines → **Add a machine** (`tailscale://<host>`), then **Make host** on its row, and switch **Phone access** on.
+5. **Put it on HTTPS**: run, on the host, the command the page shows: `tailscale serve --bg http://127.0.0.1:47472/<secret>`. If Tailscale answers *Access denied*, run `sudo tailscale set --operator=$USER` once and try again.
+6. **On the phone**: open `https://<host>.<tailnet>.ts.net`, add it to the home screen, and in ⚙︎ Settings → Notifications switch **Notify this phone** on and **Send a test**.
+
+<table>
+  <tr>
+    <td align="center"><img src="images/phone-inbox.jpg" width="190" alt="Inbox by state across machines"><br><sub>Inbox: what needs you first</sub></td>
+    <td align="center"><img src="images/phone-conversation.jpg" width="190" alt="A conversation with a diagram, the plan and the composer bar"><br><sub>A session, live</sub></td>
+    <td align="center"><img src="images/phone-machines.jpg" width="190" alt="Machines and a new session in a folder"><br><sub>New session anywhere</sub></td>
+    <td align="center"><img src="images/phone-stats.jpg" width="190" alt="Subscription usage per machine"><br><sub>What's left of your plans</sub></td>
+  </tr>
+</table>
+
+### Let an agent set it up
+
+Paste this into Gentle Shell (or any coding agent with a shell) on the computer you use every day. It sets everything up as described above, asks before anything that needs `sudo`, and never prints the secret path.
+
+```text
+Set up Gentle Shell's remote and phone access for me, following
+https://github.com/Gentleman-Programming/gentle-shell-gpui/blob/main/docs/remote.md
+(read "Quick start", "Make host", "Phone access" and "Setting up a server" first).
+
+1. Ask me which machine should be the host (always on) and how you reach it
+   (ssh user@host, or Tailscale SSH). Check that Tailscale is installed and signed
+   in to my account on the host, on this computer and on my phone
+   (`tailscale status`), with MagicDNS and HTTPS certificates on. Confirm the
+   host's SSH key fingerprint with me the first time you connect.
+2. On the host: check `gentle-shell --version` (installed and signed in; if not,
+   stop and tell me). Install the server with packaging/server/install.sh, or, if
+   that build lacks phone access (`gentle-shell-server --help` has no --web),
+   build it from source: `cargo build --release --locked -p gentle-shell-server`
+   and put the binary in ~/.local/bin. Then run
+   `gentle-shell-server install --tailnet --web` and check the service is active.
+   On Linux, if `loginctl show-user $USER -p Linger` says no, ask me to run
+   `sudo loginctl enable-linger $USER`.
+3. On every other machine with agents, this computer included, make the server
+   reachable on the tailnet (`gentle-shell-server install --tailnet`, or
+   Configuration → Remote access → Reachable from the tailnet in the app).
+4. Make the host the host with the other machines in its list: ask me to click
+   Make host in Configuration → Remote access → Machines, or do it over
+   `gentle-shell-server stdio` on the host with the relay's `make_host` and
+   `web` messages (docs/integrations.md, "Remote access"). Phone access must
+   say it serves.
+5. On the host run `tailscale serve --bg http://127.0.0.1:47472/<prefix>`, the
+   prefix read from the server's state folder (`web-prefix`; on Linux
+   ~/.local/state/gentle-shell-server, on macOS ~/Library/Application
+   Support/gentle-shell-server). Never print the prefix. If it says
+   "Access denied", ask me to run `sudo tailscale set --operator=$USER`.
+6. Check from this computer that https://<host>.<tailnet>.ts.net/ answers 200,
+   then tell me to open it on my phone, add it to the home screen and turn on
+   Settings → Notifications → Notify this phone → Send a test.
+
+Rules: never run sudo yourself (give me the exact command); don't change my
+Tailscale access rules without asking; report each step's result briefly.
+```
+
 ## This computer's agents
 
 One server per account owns the agents, and the app is only a client: a local agent tab asks this computer's server to start its agent (`open`) and follows it (`attach`). The server finds `gentle-shell` itself and adds only what the tab gives it: variables from a fixed list (`relay::LAUNCH_ENV`: the Agent UI mode, where design pages open, the canvas, the app's instance record; never others such as `NODE_OPTIONS`), and the app's instructions, Pi extensions and toolchain folders, which only a client on this machine may send. Quitting or closing the window doesn't stop it; the next app start reattaches each saved tab to the same session. Closing a tab ends its agent: the server keeps it running hidden for 5 minutes first, so ⇧⌘T brings it back as it was. This machine's sessions list under Workspaces, each once: as its tab, or, with no tab (left running in background), detached under the workspace whose folder holds its own; Machines lists only the other machines and isn't shown when there are none.
@@ -22,8 +90,8 @@ sequenceDiagram
   Tab->>Server: attach → snapshot, events
   Note over Tab,Server: Restart on a stopped tab whose session is still listed and not failed: attach again (fresh snapshot)
   Note over Tab,Server: /reload, a folder change, Restart of a failed session: restart {session, launch, resume}
-  Note over Tab,Server: Tab closed: close {session, undo: 300}; hidden, it stops in 5 min unless ⇧⌘T attaches again
-  Note over App,Agent: App quits: detach; the agent keeps running
+  Note over Tab,Server: Tab closed: close {session, undo: 300}, hidden, it stops in 5 min unless ⇧⌘T attaches again
+  Note over App,Agent: App quits: detach, the agent keeps running
 ```
 
 - **Files, Git, Terminal and Browser** stay: the folder is on this computer. Only other machines' tabs are conversation-only.
@@ -181,6 +249,8 @@ flowchart LR
 - **Limits.** Up to 64 connections at once, event streams included (one more is closed at once); a request's head and body must arrive within 10 seconds in all, however slowly they trickle (408 otherwise); the head is let in (prefix, `Host`, owner, origin) before its body is read; up to 64 headers (431 past them), a head up to 16 KiB and a body up to 1 MiB (a message to the agent, which may carry images, up to 24 MiB within 2 minutes, two such at once; a third gets 503), only with a `Content-Length` (`Transfer-Encoding` gets 411). A phone viewing a session that falls 256 records behind has its stream closed, and its page reconnects for a fresh snapshot.
 - **What the phone shows.** A session reads as it does on the computer: markdown with tables, nested and task lists, quotes and code (a mermaid flowchart drawn as a diagram), and the agent's generative UI (`gentle_ui`): diagrams and state machines laid out in layers, sequence diagrams, data models, timelines, tables, charts, checklists, boards, forms, change reviews, and html pages in a sandboxed iframe with an opaque origin: it can't reach the host's API, and its CSP blocks fetching anything, though its scripts could still navigate the frame itself away. A checklist tick, a card moved or a form sent goes back to the agent as the computer sends it, a `/gentle-ui:event` message. Above the composer, the agent's plan (its latest `todo`); under it, the model and effort (`get_state`, `set_model`, `set_thinking_level`), the context used (`get_session_stats`, with Compact), and what the session's Gentle Shell extension reports: profiles, subagents, background processes and uncommitted changes with their diffs. Images can be attached or pasted; the phone shrinks them to at most 1600 px a side before sending them with the message. **Stats** shows each machine's subscription usage (`get_subscription_usage`, with Refresh) and the project's last 7 days (`get_usage_stats`).
 - **Notifications.** On the phone, Settings → Notifications → **Notify this phone** subscribes it to Web Push with the host's own VAPID key (P-256, made on first use, owner-only in `<server state>/web-push-key.json`; subscriptions in `<server state>/web-push.json`, at most 16, one the push service says is gone dropped). While Phone access serves, the host watches its machines (`push.rs`) and, when a session starts waiting for you, stops with an error or finishes working, pushes each subscribed phone its title and state alone, `Needs you · mac`: nothing of the conversation goes through the push service (Google's for Chrome, Apple's for Safari), and each message is encrypted for its phone (RFC 8291, `aes128gcm`). A yes/no question comes with **Approve** and **Deny**, answered from the notification (`POST /api/approve`) without opening the app; tapping it opens the session. A phone already showing that session isn't notified. **Send a test** checks the whole way. The phone must be on the tailnet to approve or open, not to be notified.
+- **More channels.** On the host, Configuration → Remote access → **Notifications** lists the phones Web Push reaches and sets up **ntfy**: a topic URL (`https://ntfy.sh/<topic>` or one on your own server) and an optional access token, switched on and off there, kept owner-only in `<server state>/notify.json` (`notify.rs`). The same events go to every channel switched on, with the same privacy: the session's title as the `Title`, `Needs you · mac` as the body, `Priority: high` when a session needs you, and a `Click` link opening the session on the phone only when the host has a `*.ts.net` name; nothing of the conversation. A channel that fails is logged and the others still go. **Send a test** on each says why one didn't go (ntfy's own answer when it isn't 2xx). The token is never shown again: the page only says one is saved. Like Web Push, they go out while Phone access is on.
+- **Moshi isn't offered.** Its end-to-end encryption keeps the key in `moshi-hook` on the machine that sends and the phone fetches it over SSH, and its public webhook takes plaintext; so the host can't send an end-to-end encrypted Moshi notification through Moshi's documented API.
 - **Desktop requests.** `POST /api/desktop` (`{machine, session, method, params}`) asks a session's extension one Desktop request (`hub.rs` sends it as the relay's `desktop` message and waits for the widget that answers it), only among those offered to the phone: the usage and subscription reads and refresh, `list_subagents`, `cancel_subagent`, `list_jobs`, `get_job_output`, `cancel_job`, `get_changes`, `get_change_diff`, `get_status`, `get_config` of the profiles alone, and `apply_profile` to the session only (`mode: "session"`). Anything else gets 403: settings, telemetry, sessions and credentials stay with the computer.
 - **If it can't listen.** With its port taken, Phone access says why on the page and its hub stays off (no machine is connected); it tries again every 30 seconds while it is switched on and the machine is the host, and serves once the port is free.
 - **Shared machines.** Use a host that only you log in to. The prefix also lives in `tailscale serve`'s configuration, and on Linux `tailscaled` lets every local account read its status and that configuration (`tailscale serve status --json`) unless it is set up to restrict them; another account on the host can then read the prefix and reach Phone access as `tailscale serve` does. The server can't prevent that.

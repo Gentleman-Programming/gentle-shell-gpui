@@ -1476,6 +1476,36 @@ impl Server {
                 owner("change which machine is the host")?;
                 self.change_role(|role| role.step_down(host))
             }
+            // An ntfy topic's URL is as good as a password: read only by
+            // whoever may change it.
+            DeviceMessage::Notify { ntfy } => {
+                owner("change its notifications")?;
+                let dir = &self.paths.dir;
+                let mut channels = crate::notify::Channels::load(dir);
+                if let Some(ntfy) = ntfy {
+                    channels = channels.with_ntfy(ntfy);
+                    channels.save(dir).map_err(|error| format!("{error:#}"))?;
+                }
+                let phones = crate::push::Store::load(dir).list().len();
+                Ok(Some(wire::notify_status(&channels.status(phones))))
+            }
+            // Sent on a thread of its own: a slow service holds up nothing
+            // else this client asked for.
+            DeviceMessage::NotifyTest { channel } => {
+                owner("change its notifications")?;
+                let server = self.clone();
+                std::thread::Builder::new()
+                    .name("notify-test".into())
+                    .spawn(move || {
+                        let outcome = crate::notify::test(&server.paths.dir, channel);
+                        let reply = wire::notify_tested(channel, &outcome);
+                        if let Some(client) = server.state.lock().unwrap().client(number) {
+                            let _ = client.connection.send(&reply);
+                        }
+                    })
+                    .map_err(|error| format!("could not send a test: {error}"))?;
+                Ok(None)
+            }
         }
     }
 

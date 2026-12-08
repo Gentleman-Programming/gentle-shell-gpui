@@ -91,6 +91,7 @@ impl SessionView {
             }
             Some("compaction_end") => {
                 self.usage.compacting = false;
+                self.usage.compactions += 1;
                 self.usage.context_revision = self.usage.context_revision.wrapping_add(1);
                 if event["aborted"] != true
                     && event["cancelled"] != true
