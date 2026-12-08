@@ -1011,13 +1011,19 @@ impl FileView {
         cx.notify();
     }
 
-    /// Leave some whitespace differences out; the patch loads again.
+    /// Leave some whitespace differences out; the patch loads again, or,
+    /// while editing in the diff, the changes are recomputed over the buffer
+    /// (see [`ignore_reloads`]).
     fn set_ignore(&mut self, ignore: IgnoreMode, window: &mut Window, cx: &mut Context<Self>) {
         if self.ignore == ignore {
             return;
         }
         self.ignore = ignore;
-        self.load_diff(false, window, cx);
+        if ignore_reloads(matches!(self.body, Body::Compare(_))) {
+            self.load_diff(false, window, cx);
+        } else {
+            self.schedule_recompute(std::time::Duration::ZERO, cx);
+        }
         cx.notify();
     }
 
@@ -2833,6 +2839,13 @@ fn diff_context(ignore: IgnoreMode, full: bool) -> Vec<&'static str> {
 /// apply), or over the notice an ignore mode left (so it can be switched
 /// back); never over other notices (too large, binary, no changes) nor
 /// outside a diff.
+/// Whether a new ignore mode reloads the patch. While editing in the diff it
+/// does not: reloading would drop the editors and their unsaved edits, so
+/// the live recompute picks the new options up instead.
+fn ignore_reloads(comparing: bool) -> bool {
+    !comparing
+}
+
 fn offers_gear(diff_view: bool, showing_diff: bool, comparing: bool, ignored_notice: bool) -> bool {
     diff_view && (showing_diff || comparing || ignored_notice)
 }
@@ -3099,10 +3112,10 @@ mod tests {
 
     use super::{
         Detail, DiffChoices, EmbeddedImages, FULL_CONTEXT, IgnoreMode, Notice, Outside, Rope,
-        atomic_write, data_image, diff_context, editor_looks_enabled, has_scheme, ignored_notice,
-        is_markdown, local_target, looks_binary, offers_gear, offline_image, outside_write,
-        parse_patch, percent_decode, pick_patch, read_text, rope_lines, save_rope, scroll_share,
-        side_hashes, status_key, untracked_patch,
+        atomic_write, data_image, diff_context, editor_looks_enabled, has_scheme, ignore_reloads,
+        ignored_notice, is_markdown, local_target, looks_binary, offers_gear, offline_image,
+        outside_write, parse_patch, percent_decode, pick_patch, read_text, rope_lines, save_rope,
+        scroll_share, side_hashes, status_key, untracked_patch,
     };
     use gentle_core::preview;
     use gpui_kit::assets::IconName;
@@ -3151,6 +3164,15 @@ mod tests {
         assert_eq!(fallback, ["-w", "--ignore-blank-lines"]);
         assert_eq!(diff_context(IgnoreMode::None, true), [FULL_CONTEXT]);
         assert!(diff_context(IgnoreMode::None, false).is_empty());
+    }
+
+    #[test]
+    fn an_ignore_mode_keeps_the_edits_while_editing_in_the_diff() {
+        // Over the read-only diff the patch loads again with the new options.
+        assert!(ignore_reloads(false));
+        // In "Edit here" a reload would throw the editors and their unsaved
+        // edits away: the changes are recomputed live instead.
+        assert!(!ignore_reloads(true));
     }
 
     #[test]
