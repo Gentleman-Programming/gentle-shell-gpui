@@ -289,6 +289,17 @@ async fn request(connection: &Connection, message: Value, answer: &str) -> Resul
     bail!("the terminal connection ended before the relay replied")
 }
 
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MAX_ID
+}
+
+fn error(message: &Value) -> Result<String> {
+    Ok(message["message"]
+        .as_str()
+        .context("missing terminal error message")?
+        .into())
+}
+
 #[cfg(test)]
 mod tests {
     use std::future::Future;
@@ -451,15 +462,4 @@ mod tests {
             "dropping a pane must not send terminal_close"
         );
     }
-}
-
-fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= MAX_ID
-}
-
-fn error(message: &Value) -> Result<String> {
-    Ok(message["message"]
-        .as_str()
-        .context("missing terminal error message")?
-        .into())
 }
