@@ -34,6 +34,7 @@ const LIBRARY: &str = "libtranscribe.so";
 // `transcribe_status`, `transcribe_abi_struct`, `transcribe_log_level`,
 // `transcribe_backend_request` and `transcribe_device_type` values used here.
 const OK: c_int = 0;
+const ERR_BACKEND: c_int = 8;
 const ABI_MODEL_LOAD_PARAMS: c_int = 0;
 const ABI_SESSION_PARAMS: c_int = 1;
 const ABI_RUN_PARAMS: c_int = 2;
@@ -165,8 +166,9 @@ impl Engine {
                 engine.dir.display()
             );
         }
-        let library = load(&dir.join(LIBRARY))?;
-        let api = Api::resolve(&library)?;
+        let path = dir.join(LIBRARY);
+        let library = load(&path)?;
+        let api = Api::resolve(&library, &path)?;
         // The backends it registers can't be unloaded safely, and the
         // functions in `api` point into it: it stays for the process.
         std::mem::forget(library);
@@ -253,46 +255,43 @@ impl Engine {
         self.ok(status, "could not start transcribe.cpp's backends")
     }
 
-    /// The devices a model can run on, in the library's order.
-    pub fn devices(&self) -> Result<Vec<EngineDevice>> {
+    /// The devices a model can run on, in the library's order. One the
+    /// library can't describe is left out (and logged), not the whole list.
+    pub fn devices(&self) -> Vec<EngineDevice> {
         // SAFETY: takes nothing; the backends are registered.
         let count = unsafe { (self.api.device_count)() };
-        let mut devices = Vec::new();
-        for index in 0..count {
-            // SAFETY: `index` is within the count the library gave.
-            let device = unsafe { (self.api.device_get)(index) };
-            if device.is_null() {
-                continue;
-            }
-            let info = self.device_info(device)?;
-            // SAFETY: the strings `info` points to are runtime-owned and live
-            // for the process.
-            let (name, description, kind, device_id, uuid) = unsafe {
-                (
-                    text(info.name),
-                    text(info.description),
-                    text(info.kind),
-                    text(info.device_id),
-                    text(info.device_uuid),
-                )
-            };
-            let kind = kind.unwrap_or_else(|| "unknown".into());
-            devices.push(EngineDevice {
-                id: device_key(uuid, device_id, &kind, index),
-                index,
-                name: name.unwrap_or_default(),
-                description: description.unwrap_or_default(),
-                kind,
-                device_type: match info.device_type {
-                    0 => DeviceType::Cpu,
-                    2 => DeviceType::Igpu,
-                    3 => DeviceType::Accel,
-                    _ => DeviceType::Gpu,
-                },
-                memory_total: info.memory_total,
-            });
+        list_devices(count, |index| self.device(index))
+    }
+
+    /// The device at `index`; `None` when the library has none there.
+    fn device(&self, index: c_int) -> Result<Option<EngineDevice>> {
+        // SAFETY: `index` is within the count the library gave.
+        let device = unsafe { (self.api.device_get)(index) };
+        if device.is_null() {
+            return Ok(None);
         }
-        Ok(devices)
+        let info = self.device_info(device)?;
+        // SAFETY: the strings `info` points to are runtime-owned and live
+        // for the process.
+        let (name, description, kind, device_id, uuid) = unsafe {
+            (
+                text(info.name),
+                text(info.description),
+                text(info.kind),
+                text(info.device_id),
+                text(info.device_uuid),
+            )
+        };
+        let kind = kind.unwrap_or_else(|| "unknown".into());
+        Ok(Some(EngineDevice {
+            id: device_key(uuid, device_id, &kind, index),
+            index,
+            name: name.unwrap_or_default(),
+            description: description.unwrap_or_default(),
+            kind,
+            device_type: device_type(info.device_type),
+            memory_total: info.memory_total,
+        }))
     }
 
     fn device_info(&self, device: *mut c_void) -> Result<DeviceInfo> {
@@ -312,12 +311,19 @@ impl Engine {
     /// Load the model at `model` on the device at `gpu` (an index from
     /// [`Engine::devices`]), or on the CPU when `None`, with at most
     /// `threads` CPU threads (0: the library's choice).
-    pub fn load(&'static self, model: &Path, gpu: Option<i32>, threads: u16) -> Result<Session> {
+    pub fn load(
+        &'static self,
+        model: &Path,
+        gpu: Option<i32>,
+        threads: u16,
+    ) -> Result<Session, LoadError> {
         let path = c_path(model)?;
         let device = match gpu {
             // SAFETY: the library returns NULL for an index out of range.
             Some(index) => match unsafe { (self.api.device_get)(index) } {
-                device if device.is_null() => bail!("device {index} is gone"),
+                device if device.is_null() => {
+                    return Err(anyhow!("device {index} is gone").into());
+                }
                 device => device,
             },
             None => std::ptr::null_mut(),
@@ -348,7 +354,11 @@ impl Engine {
         self.ok(
             status,
             &format!("could not load the model {}", model.display()),
-        )?;
+        )
+        .map_err(|error| LoadError {
+            backend: status == ERR_BACKEND,
+            error,
+        })?;
         let handle =
             NonNull::new(handle).ok_or_else(|| anyhow!("transcribe.cpp gave no session"))?;
         Ok(Session {
@@ -371,6 +381,56 @@ impl Engine {
             Some(logged) => Err(anyhow!("{what}: {said} ({logged})")),
             None => Err(anyhow!("{what}: {said}")),
         }
+    }
+}
+
+/// Why a model did not load.
+#[derive(Debug)]
+pub struct LoadError {
+    /// The backend or its driver failed (`TRANSCRIBE_ERR_BACKEND`), so
+    /// another device may still work.
+    pub backend: bool,
+    pub error: anyhow::Error,
+}
+
+impl From<anyhow::Error> for LoadError {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            backend: false,
+            error,
+        }
+    }
+}
+
+/// The devices `read` gives for each index below `count`, in order. One it
+/// fails to read is skipped and logged, so one broken device doesn't hide
+/// the others.
+fn list_devices(
+    count: c_int,
+    mut read: impl FnMut(c_int) -> Result<Option<EngineDevice>>,
+) -> Vec<EngineDevice> {
+    (0..count)
+        .filter_map(|index| {
+            read(index).unwrap_or_else(|error| {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "dictation worker: skipped device {index}: {error:#}"
+                );
+                None
+            })
+        })
+        .collect()
+}
+
+/// A `transcribe_device_type`. One this view doesn't know is taken for a
+/// host accelerator, which is never chosen to run a model, rather than for
+/// a GPU it may not be.
+fn device_type(raw: c_int) -> DeviceType {
+    match raw {
+        0 => DeviceType::Cpu,
+        1 => DeviceType::Gpu,
+        2 => DeviceType::Igpu,
+        _ => DeviceType::Accel,
     }
 }
 
@@ -451,35 +511,42 @@ impl Drop for Session {
 }
 
 impl Api {
-    fn resolve(library: &Library) -> Result<Self> {
+    /// The functions of `library`, opened from `path`.
+    fn resolve(library: &Library, path: &Path) -> Result<Self> {
         Ok(Self {
-            version: symbol(library, b"transcribe_version\0")?,
-            abi_struct_size: symbol(library, b"transcribe_abi_struct_size\0")?,
-            status_string: symbol(library, b"transcribe_status_string\0")?,
-            log_set: symbol(library, b"transcribe_log_set\0")?,
-            backend_init_params_init: symbol(library, b"transcribe_backend_init_params_init\0")?,
-            init_backends_ex: symbol(library, b"transcribe_init_backends_ex\0")?,
-            device_count: symbol(library, b"transcribe_device_count\0")?,
-            device_get: symbol(library, b"transcribe_device_get\0")?,
-            device_info_init: symbol(library, b"transcribe_device_info_init\0")?,
-            device_get_info: symbol(library, b"transcribe_device_get_info\0")?,
-            model_load_params_init: symbol(library, b"transcribe_model_load_params_init\0")?,
-            session_params_init: symbol(library, b"transcribe_session_params_init\0")?,
-            run_params_init: symbol(library, b"transcribe_run_params_init\0")?,
-            open: symbol(library, b"transcribe_open\0")?,
-            get_model: symbol(library, b"transcribe_get_model\0")?,
-            model_backend: symbol(library, b"transcribe_model_backend\0")?,
-            model_device: symbol(library, b"transcribe_model_device\0")?,
-            run: symbol(library, b"transcribe_run\0")?,
-            full_text: symbol(library, b"transcribe_full_text\0")?,
-            session_free: symbol(library, b"transcribe_session_free\0")?,
+            version: symbol(library, path, b"transcribe_version\0")?,
+            abi_struct_size: symbol(library, path, b"transcribe_abi_struct_size\0")?,
+            status_string: symbol(library, path, b"transcribe_status_string\0")?,
+            log_set: symbol(library, path, b"transcribe_log_set\0")?,
+            backend_init_params_init: symbol(
+                library,
+                path,
+                b"transcribe_backend_init_params_init\0",
+            )?,
+            init_backends_ex: symbol(library, path, b"transcribe_init_backends_ex\0")?,
+            device_count: symbol(library, path, b"transcribe_device_count\0")?,
+            device_get: symbol(library, path, b"transcribe_device_get\0")?,
+            device_info_init: symbol(library, path, b"transcribe_device_info_init\0")?,
+            device_get_info: symbol(library, path, b"transcribe_device_get_info\0")?,
+            model_load_params_init: symbol(library, path, b"transcribe_model_load_params_init\0")?,
+            session_params_init: symbol(library, path, b"transcribe_session_params_init\0")?,
+            run_params_init: symbol(library, path, b"transcribe_run_params_init\0")?,
+            open: symbol(library, path, b"transcribe_open\0")?,
+            get_model: symbol(library, path, b"transcribe_get_model\0")?,
+            model_backend: symbol(library, path, b"transcribe_model_backend\0")?,
+            model_device: symbol(library, path, b"transcribe_model_device\0")?,
+            run: symbol(library, path, b"transcribe_run\0")?,
+            full_text: symbol(library, path, b"transcribe_full_text\0")?,
+            session_free: symbol(library, path, b"transcribe_session_free\0")?,
         })
     }
 }
 
-/// A function of `library` by its NUL-terminated `name`, typed as the
-/// field it is stored in, which mirrors the header's declaration.
-fn symbol<T: Copy>(library: &Library, name: &[u8]) -> Result<T> {
+/// A function of `library` (opened from `path`) by its NUL-terminated
+/// `name`, typed as the field it is stored in, which mirrors the header's
+/// declaration. Its version is not known yet, so a missing one is told
+/// against the file.
+fn symbol<T: Copy>(library: &Library, path: &Path, name: &[u8]) -> Result<T> {
     // SAFETY: every `T` asked for is the `unsafe extern "C" fn` type of the
     // header's declaration of `name`; the copied pointer is used only while
     // the library stays loaded, which is for the process.
@@ -487,7 +554,7 @@ fn symbol<T: Copy>(library: &Library, name: &[u8]) -> Result<T> {
         .map(|function| *function)
         .with_context(|| {
             let name = String::from_utf8_lossy(&name[..name.len() - 1]);
-            format!("transcribe.cpp {VERSION} has no {name}")
+            format!("{} has no function {name}", path.display())
         })
 }
 
@@ -597,6 +664,61 @@ mod tests {
             "0000:03:00.0"
         );
         assert_eq!(device_key(None, None, "cpu", 0), "cpu:0");
+    }
+
+    #[test]
+    fn device_types_unknown_to_this_view_are_never_taken_for_a_gpu() {
+        for (raw, expected) in [
+            (0, DeviceType::Cpu),
+            (1, DeviceType::Gpu),
+            (2, DeviceType::Igpu),
+            (3, DeviceType::Accel),
+            (4, DeviceType::Accel),
+            (-1, DeviceType::Accel),
+        ] {
+            assert_eq!(device_type(raw), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_device_that_cannot_be_read_is_skipped() {
+        let device = |index: c_int| EngineDevice {
+            id: format!("cpu:{index}"),
+            index,
+            name: "CPU".into(),
+            description: String::new(),
+            kind: "cpu".into(),
+            device_type: DeviceType::Cpu,
+            memory_total: 0,
+        };
+        let mut asked = Vec::new();
+        let devices = list_devices(4, |index| {
+            asked.push(index);
+            match index {
+                1 => Err(anyhow!("could not read a device: backend failure")),
+                2 => Ok(None),
+                _ => Ok(Some(device(index))),
+            }
+        });
+        assert_eq!(asked, vec![0, 1, 2, 3]);
+        assert_eq!(devices, vec![device(0), device(3)]);
+    }
+
+    /// A library without one of the functions is told by its path: its
+    /// version isn't known yet.
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_function_names_the_library_file() {
+        let this: Library = libloading::os::unix::Library::this().into();
+        let path = Path::new("/bundle/libtranscribe.so");
+        let Err(error) = Api::resolve(&this, path) else {
+            panic!("this test program has transcribe.cpp's functions");
+        };
+        // The loader's own words follow, in the error's chain.
+        assert_eq!(
+            error.to_string(),
+            "/bundle/libtranscribe.so has no function transcribe_version"
+        );
     }
 
     #[test]

@@ -107,7 +107,9 @@ fn main() -> ExitCode {
             Ok(())
         }
         // Not in the help: the server starts it for dictation
-        // (`dictation/worker.rs`), and its stdout carries the protocol.
+        // (`dictation/worker.rs`). Its stdout carries the protocol, so any
+        // failure, bad arguments included, is told there too as one error
+        // line before it exits 1; this line on stderr is for the log.
         "dictation-worker" => dictation::worker::run_worker(&arguments()),
         other => run(other),
     };

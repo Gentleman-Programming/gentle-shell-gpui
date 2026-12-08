@@ -2,11 +2,17 @@
 //! bundle (`native-<version>-<lane>/`) and the models (`models/<id>.gguf`).
 //!
 //! Every download is checked against its pin in `catalog` (size and
-//! SHA-256) before anything is kept, and lands under a `.partial` name
-//! first: only a verified, complete download is renamed into place, so a
-//! digest mismatch, a dropped connection or a cancel leaves nothing behind.
-//! A bundle is unpacked only after it is verified, and even then no entry
-//! may land outside its folder.
+//! SHA-256) before anything is kept, and lands under a temporary name of
+//! its own first (`<name>.<pid>-<n>.partial`): only a verified, complete
+//! download is renamed into place, so a digest mismatch, a dropped
+//! connection or a cancel leaves nothing behind, and two downloads of the
+//! same thing at once never write into each other's files. A bundle is
+//! unpacked only after it is verified, and even then no entry may land
+//! outside its folder.
+//!
+//! One server owns a state folder, so a temporary file there named for
+//! another process was left by one that ended mid-download; it is cleared
+//! the next time the same thing is fetched.
 
 // The supervisor that calls these isn't wired in yet.
 #![allow(dead_code)]
@@ -14,7 +20,7 @@
 use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::catalog::{self, MODELS, Model, NATIVE_VERSION, NativeBundle, Pin};
@@ -56,9 +62,7 @@ pub fn native_dir(state: &Path, bundle: &NativeBundle) -> PathBuf {
 
 /// Where `model` is kept.
 pub fn model_path(state: &Path, model: &Model) -> PathBuf {
-    dictation_dir(state)
-        .join("models")
-        .join(format!("{}.gguf", model.id))
+    models_dir(state).join(format!("{}.gguf", model.id))
 }
 
 /// `bundle` unpacked, downloading it first when it isn't yet; its folder.
@@ -69,15 +73,18 @@ pub fn ensure_native(
     cancel: &AtomicBool,
 ) -> Result<PathBuf, FetchError> {
     let target = native_dir(state, bundle);
-    if target.is_dir() {
+    if is_unpacked(&target) {
         return Ok(target);
     }
     let dir = dictation_dir(state);
     create_dir(&dir)?;
     let name = target.file_name().unwrap_or_default().to_string_lossy();
-    let archive = Leftover::new(dir.join(format!("{name}.tar.gz.partial")));
+    let archive_name = format!("{name}.tar.gz");
+    clear_stale(&dir, &archive_name);
+    clear_stale(&dir, &name);
+    let archive = Leftover(dir.join(temp_name(&archive_name)));
     download(bundle.pin(), &archive.0, progress, cancel)?;
-    let unpacked = Leftover::new(dir.join(format!("{name}.partial")));
+    let unpacked = Leftover(dir.join(temp_name(&name)));
     extract_tar_gz(&archive.0, &unpacked.0).map_err(FetchError::Failed)?;
     let root = unpacked.0.join(bundle.root);
     if !root.is_dir() {
@@ -86,12 +93,19 @@ pub fn ensure_native(
             bundle.root
         )));
     }
+    if !is_unpacked(&root) {
+        return Err(FetchError::Failed(format!(
+            "the transcribe.cpp bundle has no {CONTRACT}"
+        )));
+    }
     if cancel.load(Ordering::Relaxed) {
         return Err(FetchError::Cancelled);
     }
     if let Err(error) = fs::rename(&root, &target) {
-        // Another download got there first; it was verified the same way.
-        if !target.is_dir() {
+        // A folder can't be renamed over another: when a download running
+        // at the same time moved its own in first, that one is used (it was
+        // checked the same way). Ours goes with `unpacked`.
+        if !is_unpacked(&target) {
             return Err(failed("could not move the bundle into", &target, error));
         }
     }
@@ -120,16 +134,23 @@ fn fetch_model(
     if is_complete(&target, model) {
         return Ok(target);
     }
-    let partial = Leftover::new(partial_path(&target));
-    if let Some(dir) = target.parent() {
-        create_dir(dir)?;
-    }
+    let dir = models_dir(state);
+    create_dir(&dir)?;
+    let name = file_name(&target);
+    clear_stale(&dir, &name);
+    let partial = Leftover(dir.join(temp_name(&name)));
     download(model.pin(url), &partial.0, progress, cancel)?;
     if cancel.load(Ordering::Relaxed) {
         return Err(FetchError::Cancelled);
     }
-    fs::rename(&partial.0, &target)
-        .map_err(|error| failed("could not move the model into", &target, error))?;
+    if let Err(error) = fs::rename(&partial.0, &target) {
+        // A download running at the same time may hold it (on Windows a
+        // file in use can't be replaced); its copy, once whole, is as good
+        // as ours. Ours goes with `partial`.
+        if !is_complete(&target, model) {
+            return Err(failed("could not move the model into", &target, error));
+        }
+    }
     Ok(target)
 }
 
@@ -139,7 +160,7 @@ fn fetch_model(
 pub fn delete_model(state: &Path, id: &str) -> Result<bool, String> {
     let model = catalog::model(id).ok_or_else(|| format!("{id} is not a dictation model"))?;
     let target = model_path(state, model);
-    let _ = fs::remove_file(partial_path(&target));
+    clear_stale(&models_dir(state), &file_name(&target));
     match fs::remove_file(&target) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -161,10 +182,64 @@ fn is_complete(path: &Path, model: &Model) -> bool {
     fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == model.bytes)
 }
 
-fn partial_path(target: &Path) -> PathBuf {
-    let mut name = target.file_name().unwrap_or_default().to_os_string();
-    name.push(".partial");
-    target.with_file_name(name)
+/// The file a bundle folder holds once it is unpacked whole; the last thing
+/// moved in is the folder itself, so having it means the rest is there.
+const CONTRACT: &str = "contract.json";
+
+/// Whether `dir` is an unpacked bundle.
+fn is_unpacked(dir: &Path) -> bool {
+    dir.join(CONTRACT).is_file()
+}
+
+fn models_dir(state: &Path) -> PathBuf {
+    dictation_dir(state).join("models")
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Told apart the temporary names this process gives out.
+static TEMPORARY: AtomicU64 = AtomicU64::new(0);
+
+/// A temporary name for `name` no other download uses:
+/// `<name>.<pid>-<n>.partial`.
+fn temp_name(name: &str) -> String {
+    let n = TEMPORARY.fetch_add(1, Ordering::Relaxed);
+    format!("{name}.{}-{n}.partial", std::process::id())
+}
+
+/// Remove what an interrupted download of `name` left in `dir`: its
+/// temporary files from other processes (one that ended mid-download; a
+/// state folder has one server), and the `<name>.partial` older builds
+/// used. Those of this process belong to downloads still running.
+fn clear_stale(dir: &Path, name: &str) {
+    let Ok(read) = fs::read_dir(dir) else {
+        return;
+    };
+    let ours = std::process::id();
+    for entry in read.flatten() {
+        let file = entry.file_name();
+        let Some(rest) = file
+            .to_str()
+            .and_then(|file| file.strip_prefix(name))
+            .and_then(|rest| rest.strip_suffix(".partial"))
+        else {
+            continue;
+        };
+        let stale = rest.is_empty()
+            || rest
+                .strip_prefix('.')
+                .and_then(|tag| tag.split_once('-'))
+                .and_then(|(pid, n)| Some((pid.parse::<u32>().ok()?, n.parse::<u64>().ok()?)))
+                .is_some_and(|(pid, _)| pid != ours);
+        if stale {
+            Leftover(entry.path()).remove();
+        }
+    }
 }
 
 /// A file or folder removed when dropped: an unfinished download, or what
@@ -172,13 +247,6 @@ fn partial_path(target: &Path) -> PathBuf {
 struct Leftover(PathBuf);
 
 impl Leftover {
-    /// Takes over `path`, clearing whatever an interrupted run left there.
-    fn new(path: PathBuf) -> Self {
-        let leftover = Self(path);
-        leftover.remove();
-        leftover
-    }
-
     fn remove(&self) {
         let _ = fs::remove_file(&self.0);
         let _ = fs::remove_dir_all(&self.0);
@@ -249,16 +317,13 @@ fn download(
             host(url)
         )));
     }
-    let too_long = |bytes: u64| {
-        FetchError::Failed(format!(
-            "{url} is {bytes} bytes, not the pinned {}",
-            pin.bytes
-        ))
-    };
     if let Some(length) = response.body().content_length()
         && length != pin.bytes
     {
-        return Err(too_long(length));
+        return Err(FetchError::Failed(format!(
+            "{url} is {length} bytes, not the pinned {}",
+            pin.bytes
+        )));
     }
     let mut file =
         fs::File::create(dest).map_err(|error| failed("could not create", dest, error))?;
@@ -277,8 +342,13 @@ fn download(
             break;
         }
         done += read as u64;
+        // No length was given (or it lied): stop at the first byte past
+        // the pin, saying how much came.
         if done > pin.bytes {
-            return Err(too_long(done));
+            return Err(FetchError::Failed(format!(
+                "{url} sent at least {done} bytes, more than the pinned {}",
+                pin.bytes
+            )));
         }
         hasher.update(&buf[..read]);
         file.write_all(&buf[..read])
@@ -406,35 +476,71 @@ mod tests {
     /// Answer `times` requests on loopback with `body`; the URL and the
     /// number of requests answered.
     fn serve(body: Vec<u8>, times: usize) -> (String, JoinHandle<usize>) {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        serve_raw(head, body, times)
+    }
+
+    /// Answer `times` requests on loopback, each on its own thread, with
+    /// `head` then `body`, then hang up; the URL and the number answered.
+    fn serve_raw(head: String, body: Vec<u8>, times: usize) -> (String, JoinHandle<usize>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/file", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
-            let mut answered = 0;
+            let mut answering = Vec::new();
             for _ in 0..times {
                 let Ok((stream, _)) = listener.accept() else {
                     break;
                 };
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
-                        break;
+                let (head, body) = (head.clone(), body.clone());
+                answering.push(std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                            break;
+                        }
                     }
-                }
-                let mut stream = stream;
-                let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                // The client may hang up early (a cancel, a refused size).
-                let _ = stream
-                    .write_all(head.as_bytes())
-                    .and_then(|()| stream.write_all(&body));
-                answered += 1;
+                    let mut stream = stream;
+                    // The client may hang up early (a cancel, a refused size).
+                    let _ = stream
+                        .write_all(head.as_bytes())
+                        .and_then(|()| stream.write_all(&body));
+                }));
+            }
+            let answered = answering.len();
+            for thread in answering {
+                thread.join().unwrap();
             }
             answered
         });
         (url, server)
+    }
+
+    /// A model pinned to `body`.
+    fn model_of(body: &[u8]) -> Model {
+        Model {
+            sha256: Box::leak(sha256(body).into_boxed_str()),
+            bytes: body.len() as u64,
+            ..MODELS[0]
+        }
+    }
+
+    /// A progress callback that, on its first call, waits (at most 10 s)
+    /// until `racers` callbacks made their first call too.
+    fn meet(started: &std::sync::atomic::AtomicUsize, racers: usize) -> impl FnMut(u64, u64) {
+        let mut first = true;
+        move |_, _| {
+            if std::mem::take(&mut first) {
+                started.fetch_add(1, Ordering::SeqCst);
+                let until = std::time::Instant::now() + Duration::from_secs(10);
+                while started.load(Ordering::SeqCst) < racers && std::time::Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
     }
 
     enum Kind<'a> {
@@ -442,6 +548,8 @@ mod tests {
         Dir,
         Symlink(&'a str),
         Hardlink(&'a str),
+        Device,
+        Fifo,
     }
 
     /// A `.tar.gz` with these entries, names written as they are (the tar
@@ -451,12 +559,28 @@ mod tests {
         let mut tar = tar::Builder::new(gz);
         for (name, kind) in entries {
             let mut header = tar::Header::new_gnu();
-            header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+            if name.len() > 100 {
+                // A GNU long name: an `L` entry holding it, then the entry.
+                let mut long = tar::Header::new_gnu();
+                long.as_old_mut().name[..13].copy_from_slice(b"././@LongLink");
+                long.set_entry_type(tar::EntryType::GNULongName);
+                long.set_size(name.len() as u64 + 1);
+                long.set_mode(0o644);
+                long.set_cksum();
+                let mut data = name.as_bytes().to_vec();
+                data.push(0);
+                tar.append(&long, data.as_slice()).unwrap();
+                header.as_old_mut().name[..100].copy_from_slice(&name.as_bytes()[..100]);
+            } else {
+                header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+            }
             let (kind_byte, data, link): (tar::EntryType, &[u8], &str) = match kind {
                 Kind::File(data) => (tar::EntryType::Regular, data, ""),
                 Kind::Dir => (tar::EntryType::Directory, &[], ""),
                 Kind::Symlink(target) => (tar::EntryType::Symlink, &[], target),
                 Kind::Hardlink(target) => (tar::EntryType::Link, &[], target),
+                Kind::Device => (tar::EntryType::Char, &[], ""),
+                Kind::Fifo => (tar::EntryType::Fifo, &[], ""),
             };
             header.as_old_mut().linkname[..link.len()].copy_from_slice(link.as_bytes());
             header.set_entry_type(kind_byte);
@@ -581,6 +705,43 @@ mod tests {
                 vec![("root/evil", Kind::Hardlink("/etc/passwd"))],
                 "root/evil is not a file, folder or link",
             ),
+            // Even a hard link to a file inside: links are only symbolic.
+            (
+                "hardlink-inside",
+                vec![
+                    ("root/file", Kind::File(b"x")),
+                    ("root/evil", Kind::Hardlink("root/file")),
+                ],
+                "root/evil is not a file, folder or link",
+            ),
+            (
+                "device",
+                vec![("root/evil", Kind::Device)],
+                "root/evil is not a file, folder or link",
+            ),
+            (
+                "fifo",
+                vec![("root/evil", Kind::Fifo)],
+                "root/evil is not a file, folder or link",
+            ),
+            // `..` past the old header's 100 bytes, in a GNU long name.
+            (
+                "long-dotdot",
+                vec![(LONG_DOTDOT, Kind::File(b"x"))],
+                long_dotdot_refusal(),
+            ),
+            // A chain of links: the first points down, the one it names
+            // climbs out.
+            (
+                "link-chain",
+                vec![
+                    ("root/evil", Kind::Symlink("next")),
+                    ("root/next", Kind::Symlink("../../outside")),
+                ],
+                "root/next links to ../../outside, outside the bundle",
+            ),
+            // Only the folder itself: nothing inside it.
+            ("dot", vec![("./", Kind::Dir)], "./ is outside the bundle"),
         ];
         for (name, entries, said) in hostile {
             let scratch = Scratch::new(name);
@@ -594,8 +755,205 @@ mod tests {
             );
             assert!(!scratch.0.join("x").exists() && !scratch.0.join("outside").exists());
             assert!(!out.join("root/evil").exists(), "{name}");
+            assert!(
+                fs::symlink_metadata(out.join("root/next")).is_err(),
+                "{name}"
+            );
         }
         assert!(!Path::new("/tmp/gss-dictation-absolute").exists());
+    }
+
+    const LONG_DOTDOT: &str = "root/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/../../../x";
+
+    fn long_dotdot_refusal() -> &'static str {
+        Box::leak(format!("{LONG_DOTDOT} is outside the bundle").into_boxed_str())
+    }
+
+    /// A body that stops before its announced length leaves nothing.
+    #[test]
+    fn a_body_cut_short_leaves_nothing() {
+        let scratch = Scratch::new("cut-short");
+        let body: Vec<u8> = (0..1000u32).map(|i| (i % 7) as u8).collect();
+        let head = "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n";
+        let (url, server) = serve_raw(head.into(), body[..500].to_vec(), 1);
+        let error = fetch_model(
+            &scratch.0,
+            &model_of(&body),
+            &url,
+            &mut |_, _| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        let FetchError::Failed(said) = error else {
+            panic!("not a failure: {error:?}");
+        };
+        assert!(said.starts_with(&url), "{said}");
+        assert_eq!(
+            entries(&scratch.0.join("dictation/models")),
+            Vec::<String>::new()
+        );
+        server.join().unwrap();
+    }
+
+    /// A body with no length that runs past the pin is cut off there, and
+    /// the message gives the pin and what was seen.
+    #[test]
+    fn a_body_with_no_length_past_the_pin_leaves_nothing() {
+        let scratch = Scratch::new("no-length");
+        let body: Vec<u8> = (0..200_000u32).map(|i| (i % 11) as u8).collect();
+        let head = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+        let (url, server) = serve_raw(head.into(), body.clone(), 1);
+        let error = fetch_model(
+            &scratch.0,
+            &model_of(&body[..1000]),
+            &url,
+            &mut |_, _| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        let FetchError::Failed(said) = error else {
+            panic!("not a failure: {error:?}");
+        };
+        let seen = said
+            .strip_prefix(&format!("{url} sent at least "))
+            .and_then(|rest| rest.strip_suffix(" bytes, more than the pinned 1000"))
+            .and_then(|seen| seen.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("{said}"));
+        assert!(seen > 1000, "{said}");
+        assert_eq!(
+            entries(&scratch.0.join("dictation/models")),
+            Vec::<String>::new()
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_cancel_during_a_bundle_leaves_nothing() {
+        let scratch = Scratch::new("cancel-native");
+        let archive = good_bundle();
+        let (url, server) = serve(archive.clone(), 1);
+        let bundle = bundle(url, &archive);
+        let cancel = AtomicBool::new(false);
+        let error = ensure_native(
+            &scratch.0,
+            &bundle,
+            &mut |_, _| cancel.store(true, Ordering::Relaxed),
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(error, FetchError::Cancelled);
+        assert_eq!(entries(&scratch.0.join("dictation")), Vec::<String>::new());
+        server.join().unwrap();
+    }
+
+    /// What an interrupted run left (a short model, half downloads under
+    /// the old name or another process's) is replaced or cleared.
+    #[test]
+    fn leftovers_of_an_interrupted_run_are_replaced() {
+        let scratch = Scratch::new("stale");
+        let body: Vec<u8> = (0..70_000u32).map(|i| (i % 5) as u8).collect();
+        let model = model_of(&body);
+        let archive = good_bundle();
+        let (model_url, model_server) = serve(body.clone(), 1);
+        let (native_url, native_server) = serve(archive.clone(), 1);
+        let bundle = bundle(native_url, &archive);
+        let models = scratch.0.join("dictation/models");
+        fs::create_dir_all(&models).unwrap();
+        let file = format!("{}.gguf", model.id);
+        fs::write(models.join(&file), b"short").unwrap();
+        fs::write(models.join(format!("{file}.partial")), b"old").unwrap();
+        fs::write(models.join(format!("{file}.999999999-3.partial")), b"dead").unwrap();
+        fs::write(models.join("notes.txt"), b"mine").unwrap();
+        let dictation = scratch.0.join("dictation");
+        fs::create_dir_all(dictation.join("native-0.6.0-test-lane.partial/x")).unwrap();
+        fs::write(
+            dictation.join("native-0.6.0-test-lane.tar.gz.999999999-1.partial"),
+            b"dead",
+        )
+        .unwrap();
+
+        let path = fetch_model(
+            &scratch.0,
+            &model,
+            &model_url,
+            &mut |_, _| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), body);
+        assert_eq!(entries(&models), vec![file, "notes.txt".to_string()]);
+        ensure_native(&scratch.0, &bundle, &mut |_, _| {}, &AtomicBool::new(false)).unwrap();
+        assert_eq!(
+            entries(&dictation),
+            vec!["models", "native-0.6.0-test-lane"]
+        );
+        model_server.join().unwrap();
+        native_server.join().unwrap();
+    }
+
+    /// Two downloads of the same model, and of the same bundle, at once:
+    /// both end with it whole and verified, and no temporary file is left.
+    #[test]
+    fn two_downloads_of_one_target_at_once_both_end_with_it_whole() {
+        use std::sync::atomic::AtomicUsize;
+        let scratch = Scratch::new("race");
+        let body: Vec<u8> = (0..300_000u32).map(|i| (i % 241) as u8).collect();
+        let model = model_of(&body);
+        let archive = good_bundle();
+        let (model_url, model_server) = serve(body.clone(), 2);
+        let (native_url, native_server) = serve(archive.clone(), 2);
+        let bundle = bundle(native_url, &archive);
+        let (models_met, natives_met) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            let models: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        fetch_model(
+                            &scratch.0,
+                            &model,
+                            &model_url,
+                            &mut meet(&models_met, 2),
+                            &AtomicBool::new(false),
+                        )
+                    })
+                })
+                .collect();
+            let natives: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        ensure_native(
+                            &scratch.0,
+                            &bundle,
+                            &mut meet(&natives_met, 2),
+                            &AtomicBool::new(false),
+                        )
+                    })
+                })
+                .collect();
+            for run in models {
+                assert_eq!(run.join().unwrap(), Ok(model_path(&scratch.0, &model)));
+            }
+            for run in natives {
+                assert_eq!(run.join().unwrap(), Ok(native_dir(&scratch.0, &bundle)));
+            }
+        });
+        assert_eq!(model_server.join().unwrap(), 2);
+        assert_eq!(native_server.join().unwrap(), 2);
+        assert_eq!(fs::read(model_path(&scratch.0, &model)).unwrap(), body);
+        let native = native_dir(&scratch.0, &bundle);
+        assert_eq!(fs::read(native.join("libtranscribe.so")).unwrap(), b"elf");
+        assert_eq!(
+            entries(&native),
+            vec!["contract.json", "libtranscribe.so", "licenses"]
+        );
+        assert_eq!(
+            entries(&scratch.0.join("dictation")),
+            vec!["models", "native-0.6.0-test-lane"]
+        );
+        assert_eq!(
+            entries(&scratch.0.join("dictation/models")),
+            vec![format!("{}.gguf", model.id)]
+        );
     }
 
     #[test]
@@ -650,6 +1008,27 @@ mod tests {
             FetchError::Failed(
                 "the transcribe.cpp bundle has no transcribe-native-test-lane folder".into()
             )
+        );
+        assert_eq!(entries(&scratch.0.join("dictation")), Vec::<String>::new());
+        server.join().unwrap();
+
+        // Its folder without the contract that marks a whole bundle.
+        let archive = tar_gz(&[(
+            "transcribe-native-test-lane/libtranscribe.so",
+            Kind::File(b"elf"),
+        )]);
+        let (url, server) = serve(archive.clone(), 1);
+        let no_contract = self::bundle(url, &archive);
+        let error = ensure_native(
+            &scratch.0,
+            &no_contract,
+            &mut |_, _| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            FetchError::Failed("the transcribe.cpp bundle has no contract.json".into())
         );
         assert_eq!(entries(&scratch.0.join("dictation")), Vec::<String>::new());
         server.join().unwrap();
