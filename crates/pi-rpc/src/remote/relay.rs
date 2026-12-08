@@ -325,8 +325,10 @@ impl Launch {
 #[derive(Debug, Clone)]
 pub enum DeviceMessage {
     List,
+    /// `secrets`: it shows the session's `gentle-secret` requests.
     Attach {
         session: String,
+        secrets: bool,
     },
     Detach {
         session: String,
@@ -419,6 +421,23 @@ pub enum DeviceMessage {
     /// Send a test through `channel`.
     NotifyTest {
         channel: NotifyChannel,
+    },
+    /// A `gentle-secret` request of `session`'s agent, presenting its
+    /// `token`; `request` is a JSON object.
+    Secret {
+        session: String,
+        token: String,
+        id: String,
+        request: Value,
+    },
+    /// An attachment's answer to secret `id`; `answer` is a JSON object.
+    /// `by`: who answers, as the client names itself (only a client on the
+    /// server's machine is taken at its word).
+    SecretAnswer {
+        session: String,
+        id: String,
+        answer: Value,
+        by: Option<String>,
     },
 }
 
@@ -639,6 +658,10 @@ impl DeviceMessage {
             "list" => Self::List,
             "attach" => Self::Attach {
                 session: id(message, "session")?,
+                secrets: match message.get("secrets").filter(|on| !on.is_null()) {
+                    None => false,
+                    Some(on) => on.as_bool().ok_or("secrets must be true or false")?,
+                },
             },
             "detach" => Self::Detach {
                 session: id(message, "session")?,
@@ -762,9 +785,39 @@ impl DeviceMessage {
                 channel: NotifyChannel::parse(message["channel"].as_str())
                     .ok_or("channel must be \"push\" or \"ntfy\"")?,
             },
+            "secret" => Self::Secret {
+                session: id(message, "session")?,
+                token: id(message, "token")?,
+                id: id(message, "id")?,
+                request: secret_object(message, "request")?,
+            },
+            "secret_answer" => Self::SecretAnswer {
+                session: id(message, "session")?,
+                id: id(message, "id")?,
+                answer: secret_object(message, "answer")?,
+                by: match message.get("by").filter(|by| !by.is_null()) {
+                    None => None,
+                    Some(by) => match by.as_str() {
+                        Some(by) if by.len() <= ID_LIMIT => Some(by.to_string()),
+                        _ => return Err(format!("by must be text of at most {ID_LIMIT} bytes")),
+                    },
+                },
+            },
             other => return Err(format!("unknown message type {other:?}")),
         })
     }
+}
+
+/// `message[field]`: a JSON object of at most [`SECRET_LIMIT`] bytes.
+fn secret_object(message: &Value, field: &str) -> Result<Value, String> {
+    let object = message
+        .get(field)
+        .filter(|object| object.is_object())
+        .ok_or(format!("{field} must be a JSON object"))?;
+    if !serde_json::to_vec(object).is_ok_and(|bytes| bytes.len() <= SECRET_LIMIT) {
+        return Err(format!("{field} must be at most {SECRET_LIMIT} bytes"));
+    }
+    Ok(object.clone())
 }
 
 /// `GENTLE_SHELL_SERVER_SECRET`'s value read back: the session and the
@@ -2030,6 +2083,80 @@ mod tests {
             DeviceMessage::parse(&answer),
             Ok(DeviceMessage::Answer { answer: UiAnswer::Value(value), .. }) if value == "yes"
         ));
+    }
+
+    /// T10a: a `gentle-secret` request and its answer parse as sent, an
+    /// attach may take secrets, and a refusal echoes only the session and
+    /// id: never the token, the request or an answer.
+    #[test]
+    fn secret_messages_parse_and_a_refusal_never_echoes_their_content() {
+        let request = json!({"op": "ask", "title": "Secret requested"});
+        let Ok(DeviceMessage::Secret {
+            session,
+            token,
+            id,
+            request: asked,
+        }) = DeviceMessage::parse(&secret_ask("s1", "t0k", "1", &request))
+        else {
+            panic!("refused");
+        };
+        assert_eq!(
+            (session.as_str(), token.as_str(), id.as_str()),
+            ("s1", "t0k", "1")
+        );
+        assert_eq!(asked, request);
+        let answer = json!({"ok": {"value": "CANARY-ANSWER", "toggle": false}});
+        assert!(matches!(
+            DeviceMessage::parse(&secret_answer("s1", "x1", &answer)),
+            Ok(DeviceMessage::SecretAnswer { answer: given, .. }) if given == answer
+        ));
+        assert!(matches!(
+            DeviceMessage::parse(&attach_taking_secrets("s1")),
+            Ok(DeviceMessage::Attach { secrets: true, .. })
+        ));
+        assert!(matches!(
+            DeviceMessage::parse(&attach("s1")),
+            Ok(DeviceMessage::Attach { secrets: false, .. })
+        ));
+
+        let huge = json!({"op": "ask", "title": "x".repeat(SECRET_LIMIT)});
+        for (wrong, why) in [
+            (
+                json!({"type": "secret", "session": "s1", "id": "1", "request": request}),
+                "token must be",
+            ),
+            (
+                json!({"type": "secret", "session": "s1", "token": "t", "id": "1", "request": "ask"}),
+                "request must be a JSON object",
+            ),
+            (
+                json!({"type": "secret", "session": "s1", "token": "t", "id": "1", "request": huge}),
+                "request must be at most",
+            ),
+            (
+                json!({"type": "secret_answer", "session": "s1", "id": "x1", "answer": "CANARY-ANSWER"}),
+                "answer must be a JSON object",
+            ),
+            (
+                json!({"type": "attach", "session": "s1", "secrets": "yes"}),
+                "secrets must be true or false",
+            ),
+        ] {
+            let reason = DeviceMessage::parse(&wrong).unwrap_err();
+            assert!(reason.starts_with(why), "{wrong}: {reason}");
+            let refused = error(&wrong, &reason).to_string();
+            for secret in ["t0k", "CANARY-ANSWER", "\"op\""] {
+                assert!(!refused.contains(secret), "{refused}");
+            }
+        }
+
+        assert_eq!(server_secret("s1:abc"), Some(("s1", "abc")));
+        for wrong in ["", "s1", ":abc", "s1:"] {
+            assert_eq!(server_secret(wrong), None, "{wrong}");
+        }
+        let failed = secret_failed("s1", "1", "no_app", "nobody");
+        assert_eq!(failed["answer"]["error"]["kind"], "no_app");
+        assert_eq!(failed["id"], "1");
     }
 
     /// T10b B2: who answered, as shown: no control, bidi or invisible

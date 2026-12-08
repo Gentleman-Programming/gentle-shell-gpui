@@ -56,6 +56,14 @@ const HELLO_DEADLINE: Duration = Duration::from_secs(10);
 /// How many records may wait for a phone viewing a session.
 const VIEW_BACKLOG: usize = 256;
 
+/// What `gentle-secret`'s `capabilities` answers, from the server (at once,
+/// whoever shows the session) or for the phone: what the desktop dialog
+/// answers (`gentle_core::secret::capabilities`, which this crate can't
+/// depend on).
+pub(crate) fn secret_capabilities() -> Value {
+    json!({"ok": {"version": 1, "ops": ["ask", "confirm"], "toggles": true}})
+}
+
 /// How the hub reaches a machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Target {

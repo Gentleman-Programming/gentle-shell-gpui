@@ -21,8 +21,9 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// `--session <file>`), `get_state` naming its conversation file
 /// `conversation.jsonl` in its folder, `ask` with a confirm dialog whose id
 /// is the command's `tag`, `run` and `settle` with a run's start and end,
-/// `crash` by exiting with 3, `pid` with its own process id, and an Agent
-/// UI event with the outcome widget, its `reply` back.
+/// `crash` by exiting with 3, `pid` with its own process id, `env` with the
+/// server's variables it got (`endpoint`, `secret`), and an Agent UI event
+/// with the outcome widget, its `reply` back.
 const STAND_IN: &str = r#"#!/bin/sh
 message=${GENTLE_UI_MODE:-hello}
 prev=
@@ -44,6 +45,7 @@ while IFS= read -r line; do
     *'"type":"run"'*) printf '{"type":"agent_start"}\n' ;;
     *'"type":"settle"'*) printf '{"type":"agent_settled","aborted":false}\n' ;;
     *'"type":"pid"'*) data="{\"pid\":$$}" ;;
+    *'"type":"env"'*) data="{\"endpoint\":\"$GENTLE_SHELL_SERVER_ENDPOINT\",\"secret\":\"$GENTLE_SHELL_SERVER_SECRET\"}" ;;
     *gentle:desktop*)
       request=$(printf '%s' "$line" | sed -n 's/.*\\"requestId\\":\\"\([^\\]*\)\\".*/\1/p')
       printf '{"type":"extension_ui_request","id":"d","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"requestId\\":\\"%s\\",\\"ok\\":true,\\"data\\":{\\"jobs\\":[]}}"]}\n' "$request" ;;
@@ -80,8 +82,10 @@ impl Scratch {
             .env("GENTLE_SHELL_SERVER_DIR", self.0.join("state"))
             .env("GENTLE_SHELL_BIN", self.0.join("gentle-shell"));
         // A run from inside an agent tab inherits the tab's launch variables
-        // (`GENTLE_UI_MODE`…), which the stand-in would answer with.
-        for key in relay::LAUNCH_ENV {
+        // (`GENTLE_UI_MODE`…), which the stand-in would answer with, and
+        // the server variables of the agent it runs under.
+        let server = [relay::SERVER_ENDPOINT_ENV, relay::SERVER_SECRET_ENV];
+        for key in relay::LAUNCH_ENV.into_iter().chain(server) {
             command.env_remove(key);
         }
         command
@@ -1370,6 +1374,365 @@ fn a_paired_device_never_learns_the_agent_pid() {
     device.send(&relay::attach(&session)).unwrap();
     let snapshot = next(&device, "snapshot");
     assert_eq!(snapshot.get("pid"), None, "{snapshot}");
+}
+
+/// The server's variables `session`'s agent got, as the stand-in says
+/// them, asked by `client` (attached to it) with request `id`.
+fn agent_env(client: &Connection, session: &str, id: &str) -> (String, String) {
+    client
+        .send(&relay::request(session, id, json!({"type": "env"})))
+        .unwrap();
+    let data = next(client, "response")["record"]["data"].clone();
+    let text = |field: &str| data[field].as_str().unwrap_or_default().to_string();
+    (text("endpoint"), text("secret"))
+}
+
+/// A session opened by `client` in the scratch project, attached to it
+/// (taking secrets or not); its id.
+fn opened_and_attached(scratch: &Scratch, client: &Connection, secrets: bool) -> String {
+    let project = scratch.project().join("project");
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    attach(client, &session, secrets);
+    session
+}
+
+/// `client` attaches to `session`, taking secrets or not, and has its
+/// snapshot.
+fn attach(client: &Connection, session: &str, secrets: bool) {
+    let attach = if secrets {
+        relay::attach_taking_secrets(session)
+    } else {
+        relay::attach(session)
+    };
+    client.send(&attach).unwrap();
+    next(client, "snapshot");
+}
+
+/// A `gentle-secret` command: a client of the server's local endpoint, as
+/// the agent's variables name it, past `hello`.
+fn asker(endpoint: &str) -> Connection {
+    let socket = std::os::unix::net::UnixStream::connect(endpoint).unwrap();
+    let connection = Connection::plain(Stream::Unix(socket), "asker".into()).unwrap();
+    plain::greet(&connection, Duration::from_secs(10))
+        .unwrap()
+        .expect("hello");
+    connection
+}
+
+/// Every message `client` gets until the response to a request it sends
+/// now to `session` (which it follows): what came before it.
+fn until_answered(client: &Connection, session: &str, id: &str) -> Vec<Value> {
+    client
+        .send(&relay::request(session, id, json!({"type": "ping"})))
+        .unwrap();
+    let mut seen = Vec::new();
+    loop {
+        let message = plain::first_message(client, Duration::from_secs(10)).expect("no answer");
+        if message["type"] == "response" && message["id"] == id {
+            return seen;
+        }
+        seen.push(message);
+    }
+}
+
+/// Every message `asker` gets until the answer to a `list` it sends now.
+fn until_listed(asker: &Connection) -> Vec<Value> {
+    asker.send(&json!({"type": "list"})).unwrap();
+    let mut seen = Vec::new();
+    loop {
+        let message = plain::first_message(asker, Duration::from_secs(10)).expect("no list");
+        if message["type"] == "sessions" {
+            return seen;
+        }
+        seen.push(message);
+    }
+}
+
+const SECRET_REQUEST: &str = r#"{"op":"ask","title":"Secret requested"}"#;
+
+/// T10a A1: an agent the server starts gets the server's endpoint and
+/// `<session>:<token>`, a new token each time its agent starts again; the
+/// old agent's token asks nothing any more.
+#[test]
+fn an_agent_gets_its_servers_endpoint_and_a_token_renewed_on_restart() {
+    let scratch = Scratch::new("secret-env");
+    let client = scratch.client();
+    let session = opened_and_attached(&scratch, &client, false);
+    let (endpoint, secret) = agent_env(&client, &session, "e1");
+    assert_eq!(
+        Path::new(&endpoint),
+        scratch.0.join("state").join("server.sock")
+    );
+    let (named, token) = relay::server_secret(&secret).expect("<session>:<token>");
+    assert_eq!(named, session);
+    assert_eq!(token.len(), 64, "{token}");
+    assert!(token.chars().all(|c| c.is_ascii_hexdigit()), "{token}");
+
+    let project = scratch.project().join("project");
+    client
+        .send(&relay::restart(
+            &session,
+            project.to_str().unwrap(),
+            None,
+            None,
+        ))
+        .unwrap();
+    next(&client, "detached");
+    attach(&client, &session, true);
+    let (again, renewed) = agent_env(&client, &session, "e2");
+    assert_eq!(again, endpoint);
+    let (named, new_token) = relay::server_secret(&renewed).unwrap();
+    assert_eq!(named, session);
+    assert_ne!(new_token, token, "a restart renews the token");
+
+    let old = asker(&endpoint);
+    let request: Value = serde_json::from_str(SECRET_REQUEST).unwrap();
+    old.send(&relay::secret_ask(&session, token, "1", &request))
+        .unwrap();
+    assert_eq!(next(&old, "error")["id"], "1");
+    let seen = until_answered(&client, &session, "p1");
+    assert!(seen.iter().all(|m| m["type"] != "secret"), "{seen:?}");
+}
+
+/// T10a A1/A2/A3/A5: a request with the agent's token reaches only the
+/// attachments of its session that take secrets; the first answer goes to
+/// the asker alone and the others are told it's gone; a later answer is
+/// dropped; a wrong token, or another session's, shows nothing. The answer
+/// never reaches another client, the log or the server's files.
+#[test]
+fn a_secret_reaches_only_attachments_taking_secrets_and_its_first_answer_only_the_asker() {
+    const CANARY: &str = "CANARY-T10A-zq8";
+    let scratch = Scratch::new("secret-route");
+    let first = scratch.client();
+    let session = opened_and_attached(&scratch, &first, true);
+    let second = scratch.client();
+    attach(&second, &session, true);
+    let watcher = scratch.client();
+    attach(&watcher, &session, false);
+    // Another session, followed by a client that takes secrets.
+    let elsewhere = scratch.client();
+    let other = opened_and_attached(&scratch, &elsewhere, true);
+    let (endpoint, secret) = agent_env(&first, &session, "e1");
+    let (_, token) = relay::server_secret(&secret).unwrap();
+    let request: Value = serde_json::from_str(SECRET_REQUEST).unwrap();
+
+    let wrong = asker(&endpoint);
+    let last = if token.ends_with('0') { "1" } else { "0" };
+    let forged = format!("{}{last}", &token[..63]);
+    wrong
+        .send(&relay::secret_ask(&session, &forged, "w1", &request))
+        .unwrap();
+    assert_eq!(next(&wrong, "error")["id"], "w1");
+    wrong
+        .send(&relay::secret_ask(&other, token, "w2", &request))
+        .unwrap();
+    assert_eq!(next(&wrong, "error")["id"], "w2");
+    for (client, followed) in [(&first, &session), (&elsewhere, &other)] {
+        let seen = until_answered(client, followed, "p0");
+        assert!(seen.iter().all(|m| m["type"] != "secret"), "{seen:?}");
+    }
+
+    let asking = asker(&endpoint);
+    asking
+        .send(&relay::secret_ask(&session, token, "1", &request))
+        .unwrap();
+    let shown = next(&first, "secret");
+    assert_eq!(shown["session"], session.as_str());
+    assert_eq!(shown["request"], request);
+    let id = shown["id"].as_str().unwrap().to_string();
+    assert_eq!(next(&second, "secret")["id"], id.as_str());
+
+    let answer = json!({"ok": {"value": CANARY, "toggle": false}});
+    first
+        .send(&relay::secret_answer(&session, &id, &answer))
+        .unwrap();
+    let answered = next(&asking, "secret_answer");
+    assert_eq!(answered["id"], "1");
+    assert_eq!(answered["answer"], answer);
+    assert_eq!(next(&second, "secret_gone")["id"], id.as_str());
+
+    // A second answer is dropped: the asker hears nothing more of it.
+    let late = json!({"ok": {"value": "late", "toggle": false}});
+    second
+        .send(&relay::secret_answer(&session, &id, &late))
+        .unwrap();
+    let after = until_listed(&asking);
+    assert!(
+        after.iter().all(|m| m["type"] != "secret_answer"),
+        "{after:?}"
+    );
+
+    // Nobody else saw the question or the answer.
+    for (client, followed) in [(&watcher, &session), (&elsewhere, &other)] {
+        let seen = until_answered(client, followed, "p1");
+        assert!(seen.iter().all(|m| m["type"] != "secret"), "{seen:?}");
+        assert!(!format!("{seen:?}").contains(CANARY), "{seen:?}");
+    }
+    // Nor the server's log and files.
+    drop((first, second, watcher, elsewhere, asking));
+    let _ = scratch.command("stop").output();
+    let mut folders = vec![scratch.0.join("state")];
+    while let Some(dir) = folders.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if let Ok(bytes) = std::fs::read(&path) {
+                let text = String::from_utf8_lossy(&bytes);
+                assert!(
+                    !text.contains(CANARY),
+                    "{} holds the answer",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+/// T10a A4, T10f F3: an asker that leaves ends the request for every
+/// attachment asked; a request whose every attachment asked leaves keeps
+/// waiting (the session reads `waiting`) and is shown again to the next
+/// one taking secrets, whose answer goes to the asker.
+#[test]
+fn a_secret_ends_when_its_asker_goes_and_waits_when_everyone_asked_leaves() {
+    let scratch = Scratch::new("secret-end");
+    let client = scratch.client();
+    let session = opened_and_attached(&scratch, &client, false);
+    let (endpoint, secret) = agent_env(&client, &session, "e1");
+    let (_, token) = relay::server_secret(&secret).unwrap();
+    let request: Value = serde_json::from_str(SECRET_REQUEST).unwrap();
+
+    // The asker goes: the attachment asked is told.
+    let shower = scratch.client();
+    attach(&shower, &session, true);
+    let leaving = asker(&endpoint);
+    leaving
+        .send(&relay::secret_ask(&session, token, "2", &request))
+        .unwrap();
+    let id = next(&shower, "secret")["id"].clone();
+    listed_as(&client, "waiting");
+    drop(leaving);
+    assert_eq!(next(&shower, "secret_gone")["id"], id);
+    listed_as(&client, "idle");
+
+    // Every attachment asked leaves: it is gone for them, and waits.
+    let asking = asker(&endpoint);
+    asking
+        .send(&relay::secret_ask(&session, token, "3", &request))
+        .unwrap();
+    let id = next(&shower, "secret")["id"].clone();
+    listed_as(&client, "waiting");
+    shower.send(&relay::detach(&session)).unwrap();
+    assert_eq!(next(&shower, "secret_gone")["id"], id);
+    let after = until_listed(&asking);
+    assert!(
+        after.iter().all(|m| m["type"] != "secret_answer"),
+        "{after:?}"
+    );
+    asking.send(&json!({"type": "list"})).unwrap();
+    let listed = next(&asking, "sessions");
+    assert_eq!(listed["sessions"][0]["state"], "waiting", "{listed}");
+
+    // Back, it is shown it again, and its answer goes to the asker.
+    attach(&shower, &session, true);
+    let shown = next(&shower, "secret");
+    assert_eq!(shown["request"], request);
+    let answer = json!({"ok": {"cancelled": true}});
+    shower
+        .send(&relay::secret_answer(
+            &session,
+            shown["id"].as_str().unwrap(),
+            &answer,
+        ))
+        .unwrap();
+    let answered = next(&asking, "secret_answer");
+    assert_eq!(
+        (&answered["id"], &answered["answer"]),
+        (&json!("3"), &answer)
+    );
+    listed_as(&client, "idle");
+}
+
+/// T10f F1/F3/F4: with no client taking secrets attached, a request waits
+/// instead of failing: the session reads `waiting` (over a run: it comes
+/// back to `working` once the request ends), `capabilities` still answers
+/// at once, and the request is shown to each client that attaches taking
+/// secrets while it waits, whose answer reaches the asker.
+#[test]
+fn a_secret_nobody_shows_waits_reads_waiting_and_is_shown_to_whoever_attaches() {
+    let (scratch, client, session, endpoint, token, request) = ready_to_ask("secret-wait");
+    client
+        .send(&relay::request(&session, "r1", json!({"type": "run"})))
+        .unwrap();
+    listed_as(&client, "working");
+
+    let asking = asker(&endpoint);
+    asking
+        .send(&relay::secret_ask(&session, &token, "1", &request))
+        .unwrap();
+    let waiting = listed_as(&client, "waiting");
+    assert_eq!(waiting["id"], session.as_str());
+    let before = until_listed(&asking);
+    assert!(
+        before.iter().all(|m| m["type"] != "secret_answer"),
+        "{before:?}"
+    );
+
+    // `capabilities` never waits, and isn't something to wait for.
+    let probing = asker(&endpoint);
+    probing
+        .send(&relay::secret_ask(
+            &session,
+            &token,
+            "c1",
+            &json!({"op": "capabilities"}),
+        ))
+        .unwrap();
+    let answered = next(&probing, "secret_answer");
+    assert_eq!(answered["id"], "c1");
+    assert_eq!(
+        answered["answer"],
+        json!({"ok": {"version": 1, "ops": ["ask", "confirm"], "toggles": true}})
+    );
+
+    // Whoever attaches taking secrets is shown it, after its snapshot; a
+    // client that doesn't take them never is.
+    let watcher = scratch.client();
+    attach(&watcher, &session, false);
+    let first = scratch.client();
+    attach(&first, &session, true);
+    let shown = next(&first, "secret");
+    assert_eq!(shown["session"], session.as_str());
+    assert_eq!(shown["request"], request);
+    let id = shown["id"].as_str().unwrap().to_string();
+    let second = scratch.client();
+    attach(&second, &session, true);
+    assert_eq!(next(&second, "secret")["id"], id.as_str());
+
+    // A later opt-in's answer counts.
+    let answer = json!({"ok": {"value": "LATE-OPT-IN", "toggle": false}});
+    second
+        .send(&relay::secret_answer(&session, &id, &answer))
+        .unwrap();
+    let answered = next(&asking, "secret_answer");
+    assert_eq!(
+        (&answered["id"], &answered["answer"]),
+        (&json!("1"), &answer)
+    );
+    assert_eq!(next(&first, "secret_gone")["id"], id.as_str());
+    listed_as(&client, "working");
+    let seen = until_answered(&watcher, &session, "p1");
+    assert!(
+        seen.iter()
+            .all(|m| !m["type"].as_str().unwrap().starts_with("secret")),
+        "{seen:?}"
+    );
 }
 
 #[test]
@@ -2956,4 +3319,18 @@ fn the_host_follows_its_machines_over_ssh_and_keeps_the_last_known_when_one_goes
     let status = other.command("status").output().unwrap();
     assert!(String::from_utf8_lossy(&status.stdout).starts_with("not running"));
     assert_eq!(calls(), before, "the hub reached the machine again");
+}
+
+/// A session opened in a fresh scratch `name`, followed by the returned
+/// client (not taking secrets), with its agent's endpoint and token and a
+/// request to ask.
+fn ready_to_ask(name: &str) -> (Scratch, Connection, String, String, String, Value) {
+    let scratch = Scratch::new(name);
+    let client = scratch.client();
+    let session = opened_and_attached(&scratch, &client, false);
+    let (endpoint, secret) = agent_env(&client, &session, "e1");
+    let (_, token) = relay::server_secret(&secret).unwrap();
+    let token = token.to_string();
+    let request: Value = serde_json::from_str(SECRET_REQUEST).unwrap();
+    (scratch, client, session, endpoint, token, request)
 }
