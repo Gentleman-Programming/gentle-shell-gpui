@@ -80,20 +80,30 @@
 //!   `{"type":"dictation","settings":{"unloadAfter":"10m"}}` changes the
 //!   settings it carries, kept across restarts. With an `action`:
 //!   `preload` loads the model in the background (when recording starts),
-//!   `unload` unloads it, `download` and `delete` (with `"model":"<id>"`)
+//!   `unload` unloads it (a worker still loading at once, one transcribing
+//!   when its run ends), `download` and `delete` (with `"model":"<id>"`)
 //!   fetch a catalog model (and the engine, when missing) or remove one
-//!   (refused while it is loaded or downloading), `cancel` stops the
-//!   downloads, `devices` lists the devices again: each answered
-//!   `dictation` ([`DictationStatus`]: the full settings, whether the model
-//!   is loaded and where, the models downloaded, the download under way and
-//!   the devices). `catalog` is answered
-//!   `{"type":"dictation_catalog","models":[…]}` ([`CatalogEntry`]).
+//!   (refused while it is loaded or loading; a download of it, queued or
+//!   under way, is cancelled first, and until it is gone it can't be loaded
+//!   or downloaded again), `cancel` stops the downloads, `devices` lists
+//!   the devices again: each answered `dictation` ([`DictationStatus`]: the
+//!   full settings, whether the model is loaded and where, the models
+//!   downloaded, the download under way and the devices); `change`,
+//!   `unload` and `delete` only by the `dictation` every local client gets.
+//!   `catalog` is answered `{"type":"dictation_catalog","models":[…]}`
+//!   ([`CatalogEntry`]). A client on another machine is refused before its
+//!   message is read. Every `error` a `dictation` message gets, sent at
+//!   once or later (a download that failed, the engine's included; a list
+//!   of devices that couldn't be made; a delete refused), carries that
+//!   message's `id` when it had one (any `dictation` message may carry one).
 //!   `{"type":"dictation","action":"transcribe","id":"…","audio":"<base64>","language":"es"}`
 //!   (16 kHz mono PCM16 little-endian, at most five minutes, refused by its
 //!   length before it is decoded; `id` and `language` optional, the
 //!   language else the setting's) is answered
 //!   `{"type":"dictation_text","id":"…","text":"…","ms":…,"audioMs":…}`
-//!   ([`DictationText`]) or an `error` with its `id`. Five minutes is about
+//!   ([`DictationText`]) or an `error` with its `id`; at most four wait
+//!   for one under way (more are told `dictation is busy, try again`), and
+//!   one whose client left is dropped. Five minutes is about
 //!   12.8 MB of base64, well within a relay line, so no larger limit is
 //!   needed. Every local client also gets the `dictation` that follows a
 //!   change: a load, an unload, a download's progress, a setting.

@@ -18,6 +18,7 @@
 //!                    "warmupMs":95}                      (+ "fallback":"cpu","reason":"…")
 //!                  {"type":"text","id":1,"text":"…","ms":140}
 //!                  {"type":"error","id":1,"message":"…"}        that run failed
+//!                    (+ "backend":true: the GPU's backend failed it, the CPU may not)
 //!                  {"type":"rejected","id":4|null,"message":"…"} a request it can't act on
 //!                  {"type":"error","id":null,"message":"…"}     the worker's own failure
 //! ```
@@ -53,6 +54,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -204,6 +206,9 @@ pub enum Reply {
     Error {
         id: Option<u64>,
         message: String,
+        /// The GPU's backend failed the run (a device lost, a driver
+        /// fault): the model may still run on the CPU.
+        backend: bool,
     },
     /// A request it couldn't act on; it reads on.
     Rejected {
@@ -399,7 +404,17 @@ pub fn encode_reply(reply: &Reply) -> String {
             value
         }
         Reply::Text { id, text, ms } => json!({"type": "text", "id": id, "text": text, "ms": ms}),
-        Reply::Error { id, message } => json!({"type": "error", "id": id, "message": message}),
+        Reply::Error {
+            id,
+            message,
+            backend,
+        } => {
+            let mut value = json!({"type": "error", "id": id, "message": message});
+            if *backend {
+                value["backend"] = json!(true);
+            }
+            value
+        }
         Reply::Rejected { id, message } => {
             json!({"type": "rejected", "id": id, "message": message})
         }
@@ -448,6 +463,7 @@ pub fn decode_reply(line: &str) -> Result<Reply, String> {
         Some("error") => Ok(Reply::Error {
             id: number("id"),
             message: text("message").ok_or("an error reply needs a message")?,
+            backend: value.get("backend").and_then(Value::as_bool) == Some(true),
         }),
         Some("rejected") => Ok(Reply::Rejected {
             id: number("id"),
@@ -624,6 +640,7 @@ pub fn run_worker(args: &[String]) -> Result<()> {
             &Reply::Error {
                 id: None,
                 message: format!("{error:#}"),
+                backend: false,
             },
         );
     }
@@ -698,9 +715,7 @@ fn serve(args: &WorkerArgs, input: &mut impl BufRead, output: &mut impl Write) -
         },
     )?;
     answer(input, output, &devices, |pcm, language, style| {
-        session
-            .run(pcm, language, style)
-            .map_err(|failed| failed.error)
+        session.run(pcm, language, style)
     })?;
     Ok(())
 }
@@ -771,12 +786,12 @@ fn get_ready<S>(
 }
 
 /// Answer each request on `input` until it ends, transcribing runs with
-/// `transcribe`.
+/// `transcribe`; a run its backend failed says so.
 fn answer(
     input: &mut impl BufRead,
     output: &mut impl Write,
     devices: &[EngineDevice],
-    mut transcribe: impl FnMut(&[f32], Option<&str>, Style) -> Result<String>,
+    mut transcribe: impl FnMut(&[f32], Option<&str>, Style) -> Result<String, ffi::Failure>,
 ) -> io::Result<()> {
     loop {
         let reply = match read_request(input)? {
@@ -796,9 +811,10 @@ fn answer(
                         text,
                         ms: millis(started),
                     },
-                    Err(error) => Reply::Error {
+                    Err(failed) => Reply::Error {
                         id: Some(id),
-                        message: format!("{error:#}"),
+                        message: format!("{:#}", failed.error),
+                        backend: failed.backend,
                     },
                 }
             }
@@ -838,6 +854,39 @@ pub struct Transcript {
     pub ms: u64,
 }
 
+/// A run the GPU's backend failed (its error said `"backend":true`): the
+/// same model may still run on the CPU. Found in a failed run's error with
+/// `downcast_ref`.
+#[derive(Debug)]
+pub struct BackendFailure(pub String);
+
+impl std::fmt::Display for BackendFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BackendFailure {}
+
+/// Kills a worker from another thread, even while it loads its model;
+/// one already stopped is left alone (its process id may be another's by
+/// then).
+#[derive(Clone)]
+pub struct Killer(Arc<Mutex<Option<Child>>>);
+
+impl Killer {
+    pub fn kill(&self) {
+        if let Some(child) = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            let _ = child.kill();
+        }
+    }
+}
+
 /// This program, to start a worker as: the server re-executed.
 pub fn this_program() -> Result<Command> {
     let program = std::env::current_exe()
@@ -868,8 +917,8 @@ pub fn list_devices(
 /// kills the worker, which frees the model. Once stopped (killed at a
 /// deadline, or ended), it can't be used again.
 pub struct WorkerProcess {
-    /// `None` once stopped.
-    child: Option<Child>,
+    /// `None` once stopped; shared with its [`Killer`]s.
+    child: Arc<Mutex<Option<Child>>>,
     /// `None` once stopped, and while a run's audio is being written.
     stdin: Option<ChildStdin>,
     replies: mpsc::Receiver<Reply>,
@@ -880,14 +929,14 @@ pub struct WorkerProcess {
 
 impl WorkerProcess {
     /// Start a worker as `program` (see [`this_program`]) for the bundle in
-    /// `native` and the model at `model` on `device`, and wait up to
-    /// `timeout` for the model to load.
-    pub fn spawn(
+    /// `native` and the model at `model` on `device`; [`Self::wait_loaded`]
+    /// waits for the model to load (and [`Self::killer`] can stop it
+    /// meanwhile).
+    pub fn launch_model(
         mut program: Command,
         native: &Path,
         model: &Path,
         device: &Device,
-        timeout: Duration,
     ) -> Result<Self> {
         let args = WorkerArgs {
             native: native.to_path_buf(),
@@ -899,11 +948,20 @@ impl WorkerProcess {
             },
         };
         program.args(args.to_args());
-        Self::start(program, timeout)
+        Self::launch(program)
     }
 
+    #[cfg(test)]
     fn start(command: Command, timeout: Duration) -> Result<Self> {
         let mut worker = Self::launch(command)?;
+        worker.wait_loaded(timeout)?;
+        Ok(worker)
+    }
+
+    /// Wait up to `timeout` for the model to load; a worker that fails to
+    /// load it, or doesn't in time, is stopped.
+    pub fn wait_loaded(&mut self, timeout: Duration) -> Result<()> {
+        let worker = self;
         let deadline = Instant::now() + timeout;
         loop {
             match worker.next_reply(deadline, "load the model")? {
@@ -922,9 +980,12 @@ impl WorkerProcess {
                         warmup_ms,
                         fallback,
                     };
-                    return Ok(worker);
+                    return Ok(());
                 }
-                Reply::Error { message, .. } => bail!(message),
+                Reply::Error { message, .. } => {
+                    worker.stop();
+                    bail!(message);
+                }
                 Reply::Rejected { message, .. } => {
                     eprintln!("dictation worker: rejected a request: {message}");
                 }
@@ -951,7 +1012,7 @@ impl WorkerProcess {
         };
         let (sender, replies) = mpsc::channel();
         let worker = Self {
-            child: Some(child),
+            child: Arc::new(Mutex::new(Some(child))),
             stdin: Some(stdin),
             replies,
             next_id: 0,
@@ -975,7 +1036,26 @@ impl WorkerProcess {
     /// Whether it stopped (it ended, or was killed at a deadline): it
     /// can't be used again.
     pub fn stopped(&self) -> bool {
-        self.child.is_none()
+        self.child().is_none()
+    }
+
+    /// How it ended, if it has (crashed, or killed by someone else, while
+    /// idle): it is stopped then. `None` while it runs.
+    pub fn ended(&mut self) -> Option<String> {
+        let exited = match self.child().as_mut() {
+            None => true,
+            Some(child) => !matches!(child.try_wait(), Ok(None)),
+        };
+        exited.then(|| self.stop())
+    }
+
+    /// What kills it from another thread, even while it loads.
+    pub fn killer(&self) -> Killer {
+        Killer(self.child.clone())
+    }
+
+    fn child(&self) -> std::sync::MutexGuard<'_, Option<Child>> {
+        self.child.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The devices the engine found.
@@ -1035,13 +1115,22 @@ impl WorkerProcess {
                 Reply::Error {
                     id: Some(answered),
                     message,
+                    backend,
+                } if answered == id => {
+                    break Err(if backend {
+                        anyhow::Error::new(BackendFailure(message))
+                    } else {
+                        anyhow!(message)
+                    });
                 }
-                | Reply::Rejected {
+                Reply::Rejected {
                     id: Some(answered),
                     message,
                 } if answered == id => break Err(anyhow!(message)),
                 // The worker's own failure; it is ending.
-                Reply::Error { id: None, message } => {
+                Reply::Error {
+                    id: None, message, ..
+                } => {
                     self.stop();
                     bail!(message);
                 }
@@ -1088,9 +1177,9 @@ impl WorkerProcess {
     /// Kill the worker, if it still runs, reap it, and say how it ended.
     /// One that hasn't ended [`REAP_WAIT`] after the kill (stuck in a
     /// driver) is left to a thread that waits for it.
-    fn stop(&mut self) -> String {
+    pub fn stop(&mut self) -> String {
         self.stdin = None;
-        let Some(mut child) = self.child.take() else {
+        let Some(mut child) = self.child().take() else {
             return "stopped before".into();
         };
         let _ = child.kill();
@@ -1460,13 +1549,23 @@ mod tests {
                 Reply::Error {
                     id: Some(9),
                     message: "out of memory".into(),
+                    backend: false,
                 },
                 json!({"type": "error", "id": 9, "message": "out of memory"}),
             ),
             (
                 Reply::Error {
+                    id: Some(9),
+                    message: "vulkan: device lost".into(),
+                    backend: true,
+                },
+                json!({"type": "error", "id": 9, "message": "vulkan: device lost", "backend": true}),
+            ),
+            (
+                Reply::Error {
                     id: None,
                     message: "no model".into(),
+                    backend: false,
                 },
                 json!({"type": "error", "id": null, "message": "no model"}),
             ),
@@ -1681,7 +1780,10 @@ mod tests {
                 heard.push((pcm.to_vec(), language.map(String::from)));
                 match language {
                     Some(language) => Ok(format!("{} samples in {language}", pcm.len())),
-                    None => Err(anyhow!("the model stopped")),
+                    None => Err(ffi::Failure {
+                        backend: false,
+                        error: anyhow!("the model stopped"),
+                    }),
                 }
             },
         )
@@ -1705,6 +1807,7 @@ mod tests {
             Reply::Error {
                 id: Some(2),
                 message: failed,
+                backend: false,
             },
         ] = replies.as_slice()
         else {
@@ -1716,6 +1819,36 @@ mod tests {
         assert_eq!(failed, "the model stopped");
     }
 
+    /// A run the GPU's backend failed says so in its error, so the server
+    /// can load the model on the CPU; any other failed run doesn't.
+    #[test]
+    fn a_run_the_gpu_backend_failed_is_answered_as_such() {
+        let mut stream = encode_run(1, None, Style::Verbatim, &[0.5]);
+        stream.extend_from_slice(&encode_run(2, None, Style::Verbatim, &[0.5]));
+        let mut output = Vec::new();
+        let mut runs = 0;
+        answer(&mut io::Cursor::new(stream), &mut output, &[], |_, _, _| {
+            runs += 1;
+            Err(ffi::Failure {
+                backend: runs == 1,
+                error: anyhow!("vulkan: device lost"),
+            })
+        })
+        .unwrap();
+        let lines: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                json!({"type": "error", "id": 1, "message": "vulkan: device lost", "backend": true}),
+                json!({"type": "error", "id": 2, "message": "vulkan: device lost"}),
+            ]
+        );
+    }
+
     #[test]
     fn a_broken_stream_stops_the_worker() {
         let mut stream = encode_run(1, None, Style::Verbatim, &[0.5, 0.5]);
@@ -1724,7 +1857,7 @@ mod tests {
             &mut io::Cursor::new(stream),
             &mut Vec::new(),
             &[],
-            |_, _, _| Ok(String::new()),
+            |_, _, _| Ok::<_, ffi::Failure>(String::new()),
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
@@ -2051,9 +2184,12 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
             assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{header}");
             assert_eq!(error.to_string(), message, "{header}");
             let mut output = Vec::new();
-            let error = answer(&mut io::Cursor::new(stream), &mut output, &[], |_, _, _| {
-                panic!("nothing to transcribe")
-            })
+            let error = answer(
+                &mut io::Cursor::new(stream),
+                &mut output,
+                &[],
+                |_, _, _| -> Result<String, ffi::Failure> { panic!("nothing to transcribe") },
+            )
             .unwrap_err();
             assert_eq!(error.to_string(), message, "{header}");
             assert!(output.is_empty(), "{header}");
@@ -2102,7 +2238,13 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
 
     #[cfg(unix)]
     fn pid(worker: &WorkerProcess) -> u32 {
-        worker.child.as_ref().expect("the worker runs").id()
+        worker
+            .child
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("the worker runs")
+            .id()
     }
 
     /// `transcribe` on another thread, so a hang fails the test instead of
@@ -2266,6 +2408,102 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
         assert!(exists(pid));
         drop(worker);
         assert!(!exists(pid), "the worker {pid} is still there");
+    }
+
+    /// A worker killed from another thread while it loads its model ends
+    /// the wait for it at once, and is reaped; killing it again once it is
+    /// gone does nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_killer_ends_a_worker_that_is_still_loading() {
+        let mut worker = WorkerProcess::launch(script("exec sleep 30")).unwrap();
+        let pid = pid(&worker);
+        let killer = worker.killer();
+        let started = Instant::now();
+        let waiting = std::thread::spawn(move || {
+            let loaded = worker
+                .wait_loaded(Duration::from_secs(20))
+                .map_err(|error| format!("{error:#}"));
+            (loaded, worker)
+        });
+        killer.kill();
+        let (loaded, worker) = waiting.join().unwrap();
+        let error = loaded.unwrap_err();
+        assert!(error.starts_with("the dictation worker ended"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(worker.stopped());
+        assert!(!exists(pid), "the worker {pid} is still there");
+        killer.kill();
+    }
+
+    /// A worker that died while idle is found ended, saying how, before
+    /// anyone hands it audio; one alive is not.
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_that_died_while_idle_is_found_ended() {
+        let mut worker = WorkerProcess::start(
+            script(&format!("printf '%s\\n' '{LOADED}'; exec sleep 30")),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(worker.ended(), None);
+        let pid = pid(&worker);
+        assert!(
+            Command::new("sh")
+                .arg("-c")
+                .arg(format!("kill -9 {pid}"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        let until = Instant::now() + Duration::from_secs(5);
+        let how = loop {
+            if let Some(how) = worker.ended() {
+                break how;
+            }
+            assert!(Instant::now() < until, "never found ended");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(how.contains('9'), "{how}");
+        assert!(worker.stopped());
+        assert!(!exists(pid), "the worker {pid} is still there");
+    }
+
+    /// A run the GPU's backend failed is told apart from any other failed
+    /// run, and neither stops the worker.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_the_gpu_backend_failed_says_so() {
+        let mut worker = WorkerProcess::start(
+            script(&format!(
+                r#"printf '%s\n' '{LOADED}'
+IFS= read -r header
+head -c 4 >/dev/null
+printf '%s\n' '{{"type":"error","id":1,"message":"vulkan: device lost","backend":true}}'
+IFS= read -r header
+head -c 4 >/dev/null
+printf '%s\n' '{{"type":"error","id":2,"message":"the model refused it"}}'
+exec cat >/dev/null"#
+            )),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let error = worker
+            .transcribe(&[0.1], None, Style::Verbatim, Duration::from_secs(10))
+            .unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<BackendFailure>()
+                .map(|failed| failed.0.as_str()),
+            Some("vulkan: device lost")
+        );
+        assert_eq!(format!("{error:#}"), "vulkan: device lost");
+        let error = worker
+            .transcribe(&[0.1], None, Style::Verbatim, Duration::from_secs(10))
+            .unwrap_err();
+        assert!(error.downcast_ref::<BackendFailure>().is_none());
+        assert_eq!(format!("{error:#}"), "the model refused it");
+        assert!(!worker.stopped());
     }
 
     /// Lines on the worker's stdout that aren't replies (not UTF-8, cut

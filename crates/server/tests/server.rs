@@ -2806,16 +2806,13 @@ fn dictation_answers_this_machines_clients_and_keeps_what_they_set() {
         0o600
     );
 
-    // An invalid change keeps nothing.
-    local
-        .send(&relay::set_dictation(
-            json!({"unloadAfter": "2m", "style": "pretty"}),
-        ))
-        .unwrap();
-    assert_eq!(
-        next(&local, "error")["message"],
-        "style must be verbatim or clean"
-    );
+    // An invalid change keeps nothing, and its refusal carries its id.
+    let mut invalid = relay::set_dictation(json!({"unloadAfter": "2m", "style": "pretty"}));
+    invalid["id"] = json!("dictation:change");
+    local.send(&invalid).unwrap();
+    let error = next(&local, "error");
+    assert_eq!(error["message"], "style must be verbatim or clean");
+    assert_eq!(error["id"], "dictation:change");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), kept);
 
     local.send(&relay::dictation_action("catalog")).unwrap();
@@ -2842,12 +2839,27 @@ fn dictation_answers_this_machines_clients_and_keeps_what_they_set() {
             relay::dictation_transcribe(Some("t1"), &[0; 1600], None),
             "choose a dictation model first",
         ),
+        // Exactly five minutes passes the limit; one sample more doesn't.
+        (
+            relay::dictation_transcribe(Some("t1"), &vec![0; 4_800_000], None),
+            "choose a dictation model first",
+        ),
+        (
+            relay::dictation_transcribe(Some("t1"), &vec![0; 4_800_001], None),
+            "audio must be at most 5 minutes (4800000 samples at 16 kHz)",
+        ),
+        (
+            relay::dictation_transcribe(Some("t1"), &[], None),
+            "no audio to transcribe",
+        ),
     ] {
         local.send(&message).unwrap();
         let error = next(&local, "error");
         assert_eq!(error["message"], reason);
         assert_eq!(error["id"], "t1");
     }
+    // Each refusal carries the id its request had, and none without one;
+    // a delete's is told from its own thread.
     for (message, reason) in [
         (
             relay::dictation_action("preload"),
@@ -2867,7 +2879,15 @@ fn dictation_answers_this_machines_clients_and_keeps_what_they_set() {
         ),
     ] {
         local.send(&message).unwrap();
-        assert_eq!(next(&local, "error")["message"], reason);
+        let error = next(&local, "error");
+        assert_eq!(error["message"], reason);
+        assert!(error.get("id").is_none(), "{error}");
+        let mut asked = message.clone();
+        asked["id"] = json!("dictation:7");
+        local.send(&asked).unwrap();
+        let error = next(&local, "error");
+        assert_eq!(error["message"], reason, "{asked}");
+        assert_eq!(error["id"], "dictation:7", "{asked}");
     }
     // Nothing above changed what is kept.
     assert_eq!(std::fs::read_to_string(&file).unwrap(), kept);
@@ -2894,8 +2914,51 @@ fn dictation_settings_that_cannot_be_read_refuse_a_change() {
     assert!(file.is_dir());
 }
 
+/// Errors told later carry the id of the request they answer: a download
+/// that failed (the engine's and the model's), and a list of devices that
+/// couldn't be made. The engine's failure is in the status too. Nothing is
+/// fetched: the folder downloads go to is a file.
+#[test]
+fn dictation_errors_told_later_carry_the_request_id() {
+    let scratch = Scratch::new("dictid");
+    std::fs::create_dir_all(scratch.0.join("state")).unwrap();
+    std::fs::write(scratch.0.join("state/dictation"), "not a folder").unwrap();
+    let local = scratch.client();
+    let mut download = relay::dictation_download("whisper-base-q5_k_m");
+    download["id"] = json!("dictation:download");
+    local.send(&download).unwrap();
+    let engine = next(&local, "error");
+    assert_eq!(engine["id"], "dictation:download");
+    let engine = engine["message"].as_str().unwrap().to_string();
+    assert!(
+        engine.starts_with("could not download the transcribe.cpp engine: "),
+        "{engine}"
+    );
+    let model = next(&local, "error");
+    assert_eq!(model["id"], "dictation:download");
+    assert!(
+        model["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("could not download Whisper base (Q5_K_M): "),
+        "{model}"
+    );
+    local.send(&relay::dictation()).unwrap();
+    assert_eq!(
+        dictation_of(&local).state,
+        pi_rpc::remote::dictation::EngineState::Failed(engine.clone())
+    );
+    let mut devices = relay::dictation_action("devices");
+    devices["id"] = json!("dictation:devices");
+    local.send(&devices).unwrap();
+    let error = next(&local, "error");
+    assert_eq!(error["id"], "dictation:devices");
+    assert_eq!(error["message"], engine.as_str());
+}
+
 /// Dictation is this machine's alone: its owner over the tailnet is
-/// refused every dictation request, and nothing it sent is kept.
+/// refused every dictation request, before it is read (malformed audio,
+/// an unknown action), with the request's id, and nothing it sent is kept.
 #[test]
 fn dictation_refuses_a_client_from_another_machine() {
     let scratch = Scratch::new("dictnet");
@@ -2919,14 +2982,20 @@ fn dictation_refuses_a_client_from_another_machine() {
         relay::dictation_action("cancel"),
         relay::dictation_download("whisper-base-q5_k_m"),
         relay::dictation_delete("whisper-base-q5_k_m"),
+        relay::dictation_action("unload"),
+        relay::dictation_action("dance"),
         relay::dictation_transcribe(Some("t1"), &[0; 16], None),
+        json!({"type": "dictation", "action": "transcribe", "audio": "not base64!"}),
     ] {
+        let mut message = message;
+        message["id"] = json!("dictation:9");
         owner.send(&message).unwrap();
+        let error = next(&owner, "error");
         assert_eq!(
-            next(&owner, "error")["message"],
-            "only a client on this machine may use this machine's dictation",
+            error["message"], "only a client on this machine may use this machine's dictation",
             "{message}"
         );
+        assert_eq!(error["id"], "dictation:9", "{message}");
     }
     assert!(!scratch.0.join("state/dictation.json").exists());
 }

@@ -1,6 +1,9 @@
 //! The supervisor with stand-ins: a shell script speaking the worker's
 //! protocol (Unix only), downloads that never touch the network, and
-//! minutes of milliseconds.
+//! minutes of milliseconds. Where a test needs the worker at a given point
+//! (loading, mid-run), the stand-in waits there for a file the test
+//! creates and says where it is with files of its own, so no test relies
+//! on how long something takes.
 
 use super::*;
 use serde_json::json;
@@ -11,11 +14,16 @@ use std::sync::atomic::AtomicUsize;
 struct Scratch(PathBuf);
 
 impl Scratch {
-    fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!(
+    /// Where the state folder of the test `name` goes.
+    fn path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
             "gss-dictation-supervisor-{name}-{}",
             std::process::id()
-        ));
+        ))
+    }
+
+    fn new(name: &str) -> Self {
+        let dir = Self::path(name);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
@@ -31,6 +39,12 @@ impl Drop for Scratch {
 const BASE: &str = "whisper-base-q5_k_m";
 const SMALL: &str = "whisper-small-q5_k_m";
 
+/// An engine for the stand-ins: any platform's does, as nothing runs it.
+const NATIVE: Option<&NativeBundle> = Some(&catalog::NATIVE_BUNDLES[0]);
+
+/// How long a test waits for something it is sure to see.
+const WAIT: Duration = Duration::from_secs(10);
+
 /// `id` downloaded: a file of its pinned size (sparse, so cheap) where it
 /// is kept.
 fn install(state: &Path, id: &str) {
@@ -43,26 +57,55 @@ fn install(state: &Path, id: &str) {
         .unwrap();
 }
 
-/// A stand-in worker. It lists one CPU, says `loaded` after
-/// `$LOAD_DELAY` seconds, then answers each run with
+/// A stand-in worker, the `$SPAWN`th started. It lists one CPU, says
+/// `loaded` after `$LOAD_DELAY` seconds, then answers each run with
 /// `<samples> <language or auto> <style>` after `$RUN_DELAY` seconds; the
-/// run of start number `$CRASH_ON` ends it instead. Started with
+/// runs of start number `$CRASH_ON` end it instead. Started with
 /// `--list-devices`, it lists the CPU and ends.
+///
+/// With `$DIR` it signals there: `pid-<start>` (its process id) and
+/// `args-<start>` (its arguments) as it starts, `overlap` if a worker
+/// started before it is still alive then, and `running-<start>-<run>` once
+/// it has a run's audio. Starts listed in `$LOAD_GATE` wait for
+/// `load-<start>` before `loaded`, and those in `$RUN_GATE` for
+/// `run-<start>-<run>` before answering a run. Runs listed (as
+/// `<start>-<run>`) in `$FAIL_ON` get an error reply, and in `$BACKEND_ON`
+/// one the GPU's backend failed.
 #[cfg(unix)]
 const WORKER: &str = r#"
 devices='{"type":"devices","devices":[{"id":"cpu:0","name":"CPU","description":"Test CPU","kind":"cpu","type":"cpu","memoryTotal":0}]}'
 case " $* " in *" --list-devices "*) printf '%s\n' "$devices"; exit 0 ;; esac
+listed() { case " $1 " in *" $2 "*) return 0 ;; esac; return 1; }
+gate() { while [ ! -e "$DIR/$1" ]; do sleep 0.01; done; }
+if [ -n "${DIR:-}" ]; then
+  for other in "$DIR"/pid-*; do
+    [ -f "$other" ] && kill -0 "$(cat "$other")" 2>/dev/null && : > "$DIR/overlap"
+  done
+  printf '%s\n' "$*" > "$DIR/args-$SPAWN"
+  printf '%s' "$$" > "$DIR/new-$SPAWN" && mv "$DIR/new-$SPAWN" "$DIR/pid-$SPAWN"
+fi
+listed "${LOAD_GATE:-}" "$SPAWN" && gate "load-$SPAWN"
 sleep "${LOAD_DELAY:-0}"
 printf '%s\n' "$devices" '{"type":"loaded","backend":"cpu","device":"Test CPU","ms":5,"warmupMs":2}'
+run=0
 while IFS= read -r header; do
+  run=$((run + 1))
   id=$(printf '%s' "$header" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   samples=$(printf '%s' "$header" | sed -n 's/.*"samples":\([0-9]*\).*/\1/p')
   language=$(printf '%s' "$header" | sed -n 's/.*"language":"\([^"]*\)".*/\1/p')
   style=$(printf '%s' "$header" | sed -n 's/.*"style":"\([^"]*\)".*/\1/p')
   dd bs=1 count=$((samples * 4)) of=/dev/null 2>/dev/null
   [ "$SPAWN" = "${CRASH_ON:-}" ] && exit 3
+  [ -n "${DIR:-}" ] && : > "$DIR/running-$SPAWN-$run"
+  listed "${RUN_GATE:-}" "$SPAWN" && gate "run-$SPAWN-$run"
   sleep "${RUN_DELAY:-0}"
-  printf '{"type":"text","id":%s,"text":"%s %s %s","ms":1}\n' "$id" "$samples" "${language:-auto}" "${style:-verbatim}"
+  if listed "${FAIL_ON:-}" "$SPAWN-$run"; then
+    printf '{"type":"error","id":%s,"message":"the model refused it"}\n' "$id"
+  elif listed "${BACKEND_ON:-}" "$SPAWN-$run"; then
+    printf '{"type":"error","id":%s,"message":"vulkan: device lost","backend":true}\n' "$id"
+  else
+    printf '{"type":"text","id":%s,"text":"%s %s %s","ms":1}\n' "$id" "$samples" "${language:-auto}" "${style:-verbatim}"
+  fi
 done
 "#;
 
@@ -95,6 +138,8 @@ fn parts(spawned: &Arc<AtomicUsize>, env: &[(&'static str, &str)], fetch: Fetch)
         minute: Duration::from_secs(60),
         check: Duration::from_millis(10),
         load_timeout: Duration::from_secs(20),
+        run_base: Duration::from_secs(20),
+        native: NATIVE,
     }
 }
 
@@ -106,6 +151,8 @@ fn no_worker(fetch: Fetch) -> Parts {
         minute: Duration::from_secs(60),
         check: Duration::from_millis(10),
         load_timeout: Duration::from_secs(20),
+        run_base: Duration::from_secs(20),
+        native: NATIVE,
     }
 }
 
@@ -124,9 +171,40 @@ fn setup(name: &str, settings: Value, parts: Parts) -> (Scratch, Arc<Dictation>)
     (scratch, dictation)
 }
 
-/// Wait up to five seconds for `dictation`'s status to satisfy `ready`.
+/// A setup whose stand-in signals in a folder of the state folder (the
+/// third), with `env` and its starts counted (the fourth); `tune` changes
+/// its parts.
+#[cfg(unix)]
+fn staged(
+    name: &str,
+    settings: Value,
+    env: &[(&'static str, &str)],
+    tune: impl FnOnce(&mut Parts),
+) -> (Scratch, Arc<Dictation>, PathBuf, Arc<AtomicUsize>) {
+    let spawned = Arc::new(AtomicUsize::new(0));
+    let signals = Scratch::path(name).join("signals");
+    let dir = signals.to_str().unwrap().to_string();
+    let mut env = env.to_vec();
+    env.push(("DIR", &dir));
+    let mut parts = parts(&spawned, &env, no_fetch());
+    tune(&mut parts);
+    let (scratch, dictation) = setup(name, settings, parts);
+    std::fs::create_dir_all(&signals).unwrap();
+    (scratch, dictation, signals, spawned)
+}
+
+/// Wait for `holds`, up to [`WAIT`].
+fn eventually(what: &str, holds: impl Fn() -> bool) {
+    let until = Instant::now() + WAIT;
+    while !holds() {
+        assert!(Instant::now() < until, "never: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Wait for `dictation`'s status to satisfy `ready`.
 fn wait_for(dictation: &Dictation, ready: impl Fn(&DictationStatus) -> bool) -> DictationStatus {
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + WAIT;
     loop {
         let status = dictation.status();
         if ready(&status) {
@@ -137,6 +215,94 @@ fn wait_for(dictation: &Dictation, ready: impl Fn(&DictationStatus) -> bool) -> 
     }
 }
 
+/// Wait for the stand-in's signal `name`.
+#[cfg(unix)]
+fn signalled(signals: &Path, name: &str) {
+    eventually(&format!("the signal {name}"), || {
+        signals.join(name).exists()
+    });
+}
+
+/// Let the stand-in waiting for `name` go on.
+#[cfg(unix)]
+fn open(signals: &Path, name: &str) {
+    std::fs::File::create(signals.join(name)).unwrap();
+}
+
+/// The process id of the `spawn`th stand-in, once it has started.
+#[cfg(unix)]
+fn pid(signals: &Path, spawn: usize) -> u32 {
+    let name = format!("pid-{spawn}");
+    signalled(signals, &name);
+    std::fs::read_to_string(signals.join(name))
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// Whether the process `pid` exists, even as a zombie nobody reaped.
+#[cfg(unix)]
+fn exists(pid: u32) -> bool {
+    Command::new("sh")
+        .arg("-c")
+        .arg(format!("kill -0 {pid} 2>/dev/null"))
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// Whether the process `pid` has ended (a zombie nobody reaped yet, or
+/// gone).
+#[cfg(unix)]
+fn finished(pid: u32) -> bool {
+    let out = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let state = String::from_utf8_lossy(&out.stdout);
+    state.trim().is_empty() || state.trim_start().starts_with('Z')
+}
+
+/// Kill the process `pid` as a crash would, and wait for it to end.
+#[cfg(unix)]
+fn crash(pid: u32) {
+    assert!(
+        Command::new("sh")
+            .arg("-c")
+            .arg(format!("kill -9 {pid}"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    eventually(&format!("{pid} ended"), || finished(pid));
+}
+
+/// How many transcriptions wait for the worker.
+#[cfg(unix)]
+fn waiting(dictation: &Dictation) -> usize {
+    dictation.lock().waiting
+}
+
+/// Wait until the idle watcher has looked `times` more times.
+#[cfg(unix)]
+fn idle_checked(dictation: &Dictation, times: u64) {
+    let from = dictation.idle_checks.load(Ordering::SeqCst);
+    eventually("the idle watcher looked", || {
+        dictation.idle_checks.load(Ordering::SeqCst) >= from + times
+    });
+}
+
+/// Wait until no download is queued or under way.
+fn downloads_done(dictation: &Dictation) {
+    eventually("the downloads ended", || {
+        !dictation
+            .queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .thread
+    });
+}
+
 #[cfg(unix)]
 fn text(dictation: &Arc<Dictation>, samples: usize, language: Option<&str>) -> String {
     dictation
@@ -145,23 +311,51 @@ fn text(dictation: &Arc<Dictation>, samples: usize, language: Option<&str>) -> S
         .text
 }
 
+/// `transcribe` of `samples` on a thread of its own.
+#[cfg(unix)]
+fn transcribing(
+    dictation: &Arc<Dictation>,
+    samples: usize,
+) -> std::thread::JoinHandle<Result<String, String>> {
+    let dictation = dictation.clone();
+    std::thread::spawn(move || {
+        dictation
+            .transcribe(&vec![0.1; samples], None)
+            .map(|text| text.text)
+    })
+}
+
+/// A thread's result; a failure if it doesn't end within [`WAIT`].
+#[cfg(unix)]
+fn joined<T: Send + 'static>(thread: std::thread::JoinHandle<T>) -> T {
+    eventually("the thread ended", || thread.is_finished());
+    thread.join().unwrap()
+}
+
+/// Told the state each time it changes.
+fn told_states(dictation: &Dictation) -> Arc<Mutex<Vec<DictationStatus>>> {
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let heard = told.clone();
+    dictation.listen(move |status| heard.lock().unwrap().push(status.clone()));
+    told
+}
+
 #[cfg(unix)]
 #[test]
 fn preload_returns_at_once_and_a_transcription_meanwhile_waits_for_the_load() {
-    let spawned = Arc::new(AtomicUsize::new(0));
-    let (_scratch, dictation) = setup(
-        "preload",
-        json!({}),
-        parts(&spawned, &[("LOAD_DELAY", "0.5")], no_fetch()),
-    );
-    let asked = Instant::now();
+    let (_scratch, dictation, signals, spawned) =
+        staged("preload", json!({}), &[("LOAD_GATE", "1")], |_| {});
+    // The worker can't load until its gate opens: preload returned first.
     dictation.preload().unwrap();
-    assert!(asked.elapsed() < Duration::from_millis(300), "{asked:?}");
     assert_eq!(dictation.status().state, EngineState::Loading);
+    pid(&signals, 1);
     // Asked again while loading: still the one load.
     dictation.preload().unwrap();
+    let run = transcribing(&dictation, 4);
+    eventually("the transcription waits", || waiting(&dictation) == 1);
+    open(&signals, "load-1");
+    assert_eq!(joined(run), Ok("4 auto verbatim".into()));
     let transcript = dictation.transcribe(&[0.1; 4], None).unwrap();
-    assert!(asked.elapsed() >= Duration::from_millis(450));
     assert_eq!(transcript.text, "4 auto verbatim");
     assert_eq!(transcript.ms, 1);
     assert_eq!(transcript.audio_ms, 0);
@@ -202,15 +396,11 @@ fn one_transcription_runs_at_a_time() {
     dictation.preload().unwrap();
     wait_for(&dictation, |status| status.state == EngineState::Loaded);
     let started = Instant::now();
-    let runs: Vec<_> = (0..2)
-        .map(|_| {
-            let dictation = dictation.clone();
-            std::thread::spawn(move || text(&dictation, 2, None))
-        })
-        .collect();
+    let runs: Vec<_> = (0..2).map(|_| transcribing(&dictation, 2)).collect();
     for run in runs {
-        assert_eq!(run.join().unwrap(), "2 auto verbatim");
+        assert_eq!(joined(run), Ok("2 auto verbatim".into()));
     }
+    // Each run takes at least 0.3 s: overlapping, both would end sooner.
     assert!(
         started.elapsed() >= Duration::from_millis(600),
         "overlapped"
@@ -218,27 +408,34 @@ fn one_transcription_runs_at_a_time() {
     assert_eq!(spawned.load(Ordering::SeqCst), 1);
 }
 
-/// With a minute of 20 ms, `2m` is 40 ms: an idle model goes, one being
-/// transcribed with stays until the run ends.
+/// With a minute of 20 ms, `2m` is 40 ms: an idle model goes; one being
+/// transcribed with stays, however often the watcher looks, until the run
+/// ends.
 #[cfg(unix)]
 #[test]
 fn an_idle_model_is_unloaded_on_time_but_never_while_busy() {
-    let spawned = Arc::new(AtomicUsize::new(0));
-    let mut parts = parts(&spawned, &[("RUN_DELAY", "0.3")], no_fetch());
-    parts.minute = Duration::from_millis(20);
-    let (_scratch, dictation) = setup("idle", json!({"unloadAfter": "2m"}), parts);
-    let run = {
-        let dictation = dictation.clone();
-        std::thread::spawn(move || text(&dictation, 1, None))
-    };
-    wait_for(&dictation, |status| status.state == EngineState::Loaded);
-    std::thread::sleep(Duration::from_millis(150));
+    let (_scratch, dictation, signals, spawned) = staged(
+        "idle",
+        json!({"unloadAfter": "2m"}),
+        &[("RUN_GATE", "1 2")],
+        |parts| parts.minute = Duration::from_millis(20),
+    );
+    let run = transcribing(&dictation, 1);
+    signalled(&signals, "running-1-1");
+    eventually("well past due", || {
+        dictation.lock().last_use.elapsed() > Duration::from_millis(200)
+    });
+    idle_checked(&dictation, 5);
     assert_eq!(dictation.status().state, EngineState::Loaded, "while busy");
-    assert_eq!(run.join().unwrap(), "1 auto verbatim");
+    open(&signals, "run-1-1");
+    assert_eq!(joined(run), Ok("1 auto verbatim".into()));
     wait_for(&dictation, |status| status.state == EngineState::Unloaded);
     assert_eq!(dictation.status().loaded, None);
     // The next use loads it again.
-    assert_eq!(text(&dictation, 1, None), "1 auto verbatim");
+    let run = transcribing(&dictation, 1);
+    signalled(&signals, "running-2-1");
+    open(&signals, "run-2-1");
+    assert_eq!(joined(run), Ok("1 auto verbatim".into()));
     assert_eq!(spawned.load(Ordering::SeqCst), 2);
 }
 
@@ -250,7 +447,10 @@ fn a_model_kept_for_ever_is_never_unloaded() {
     parts.minute = Duration::from_millis(1);
     let (_scratch, dictation) = setup("never", json!({"unloadAfter": "never"}), parts);
     assert_eq!(text(&dictation, 1, None), "1 auto verbatim");
-    std::thread::sleep(Duration::from_millis(300));
+    eventually("long idle", || {
+        dictation.lock().last_use.elapsed() > Duration::from_millis(100)
+    });
+    idle_checked(&dictation, 5);
     assert_eq!(dictation.status().state, EngineState::Loaded);
     assert_eq!(spawned.load(Ordering::SeqCst), 1);
 }
@@ -264,9 +464,7 @@ fn a_crash_fails_the_engine_and_the_next_use_starts_a_new_worker() {
         json!({}),
         parts(&spawned, &[("CRASH_ON", "1")], no_fetch()),
     );
-    let told = Arc::new(Mutex::new(Vec::new()));
-    let heard = told.clone();
-    dictation.listen(move |status| heard.lock().unwrap().push(status.state.clone()));
+    let told = told_states(&dictation);
     let error = dictation.transcribe(&[0.1; 3], None).unwrap_err();
     assert!(error.contains("ended"), "{error}");
     let EngineState::Failed(reason) = dictation.status().state else {
@@ -276,12 +474,421 @@ fn a_crash_fails_the_engine_and_the_next_use_starts_a_new_worker() {
     assert!(
         told.lock()
             .unwrap()
-            .contains(&EngineState::Failed(reason.clone())),
+            .iter()
+            .any(|status| status.state == EngineState::Failed(reason.clone())),
         "the failure was told"
     );
     assert_eq!(text(&dictation, 3, None), "3 auto verbatim");
     assert_eq!(dictation.status().state, EngineState::Loaded);
     assert_eq!(spawned.load(Ordering::SeqCst), 2);
+}
+
+/// T2s.1, probe p10: a worker that died while idle, before the idle
+/// watcher could find it, is replaced by the next transcription, which
+/// gets its text.
+#[cfg(unix)]
+#[test]
+fn a_worker_that_died_while_idle_is_replaced_by_the_next_transcription() {
+    let (_scratch, dictation, signals, spawned) = staged("idlecrash", json!({}), &[], |parts| {
+        parts.check = Duration::from_secs(3600)
+    });
+    assert_eq!(text(&dictation, 2, None), "2 auto verbatim");
+    crash(pid(&signals, 1));
+    assert_eq!(dictation.status().state, EngineState::Loaded);
+    assert_eq!(text(&dictation, 2, None), "2 auto verbatim");
+    assert_eq!(dictation.status().state, EngineState::Loaded);
+    assert_eq!(spawned.load(Ordering::SeqCst), 2);
+}
+
+/// T2s.1: the idle watcher finds a worker that died while idle, fails the
+/// engine saying how, and tells it; the next use starts a new one.
+#[cfg(unix)]
+#[test]
+fn the_idle_watcher_finds_a_worker_that_died_and_says_so() {
+    let (_scratch, dictation, signals, spawned) =
+        staged("idledead", json!({"unloadAfter": "never"}), &[], |_| {});
+    let told = told_states(&dictation);
+    assert_eq!(text(&dictation, 2, None), "2 auto verbatim");
+    crash(pid(&signals, 1));
+    let status = wait_for(&dictation, |status| {
+        matches!(status.state, EngineState::Failed(_))
+    });
+    let EngineState::Failed(reason) = status.state else {
+        unreachable!("it failed")
+    };
+    assert!(
+        reason.starts_with("the dictation worker stopped while idle ("),
+        "{reason}"
+    );
+    assert!(
+        told.lock()
+            .unwrap()
+            .iter()
+            .any(|status| status.state == EngineState::Failed(reason.clone()))
+    );
+    assert_eq!(text(&dictation, 2, None), "2 auto verbatim");
+    assert_eq!(spawned.load(Ordering::SeqCst), 2);
+}
+
+/// T2s.2: two transcriptions wait for one load; the run that gets the
+/// worker crashes it, and the other starts a new worker instead of failing
+/// with that crash.
+#[cfg(unix)]
+#[test]
+fn a_waiter_never_inherits_another_runs_crash() {
+    let (_scratch, dictation, signals, spawned) = staged(
+        "inherit",
+        json!({}),
+        &[("LOAD_GATE", "1"), ("CRASH_ON", "1")],
+        |_| {},
+    );
+    let runs = [transcribing(&dictation, 1), transcribing(&dictation, 1)];
+    eventually("both wait for the load", || waiting(&dictation) == 2);
+    open(&signals, "load-1");
+    let mut results: Vec<_> = runs.into_iter().map(joined).collect();
+    results.sort();
+    assert_eq!(results[0], Ok("1 auto verbatim".into()), "{results:?}");
+    let error = results[1].clone().unwrap_err();
+    assert!(error.contains("ended"), "{error}");
+    assert_eq!(spawned.load(Ordering::SeqCst), 2);
+}
+
+/// T2s.3: a run that doesn't answer in time kills its worker; the next
+/// transcription gets its own text from a new one.
+#[cfg(unix)]
+#[test]
+fn a_timed_out_run_kills_its_worker_and_the_next_gets_a_new_one() {
+    let (_scratch, dictation, signals, spawned) =
+        staged("timeout", json!({}), &[("RUN_GATE", "1")], |parts| {
+            parts.run_base = Duration::from_millis(300)
+        });
+    // The first worker's gate never opens.
+    assert_eq!(
+        dictation.transcribe(&[0.1; 2], None).err().as_deref(),
+        Some("the dictation worker did not transcribe in time")
+    );
+    let first = pid(&signals, 1);
+    eventually("the first worker is gone", || !exists(first));
+    assert_eq!(text(&dictation, 3, None), "3 auto verbatim");
+    assert_eq!(spawned.load(Ordering::SeqCst), 2);
+}
+
+/// T2s.3: a run the worker answered with an error leaves it in use.
+#[cfg(unix)]
+#[test]
+fn a_run_that_failed_cleanly_keeps_its_worker() {
+    let spawned = Arc::new(AtomicUsize::new(0));
+    let (_scratch, dictation) = setup(
+        "cleanfail",
+        json!({}),
+        parts(&spawned, &[("FAIL_ON", "1-1")], no_fetch()),
+    );
+    assert_eq!(
+        dictation.transcribe(&[0.1; 2], None).err().as_deref(),
+        Some("the model refused it")
+    );
+    assert_eq!(dictation.status().state, EngineState::Loaded);
+    assert_eq!(text(&dictation, 2, None), "2 auto verbatim");
+    assert_eq!(spawned.load(Ordering::SeqCst), 1);
+}
+
+/// T2s.4, probe p1: a change of device while the model loads kills that
+/// worker at once; the next use starts a fresh one.
+#[cfg(unix)]
+#[test]
+fn changing_the_device_while_loading_kills_that_worker_at_once() {
+    let (_scratch, dictation, signals, spawned) =
+        staged("loadkill", json!({}), &[("LOAD_GATE", "1")], |_| {});
+    dictation.preload().unwrap();
+    let loading = pid(&signals, 1);
+    dictation
+        .change(&json!({"device": {"kind": "cpu"}}))
+        .unwrap();
+    assert_eq!(dictation.status().state, EngineState::Unloaded);
+    // Killed without its gate ever opening.
+    eventually("the loading worker is gone", || !exists(loading));
+    assert_eq!(dictation.status().state, EngineState::Unloaded);
+    assert_eq!(text(&dictation, 1, None), "1 auto verbatim");
+    assert_eq!(spawned.load(Ordering::SeqCst), 2);
+    assert!(!signals.join("overlap").exists(), "two workers at once");
+}
+
+/// Probe p2: a transcription waiting for a load that a change overtakes
+/// loads again with the new settings and gets its text.
+#[cfg(unix)]
+#[test]
+fn a_transcription_waiting_for_an_overtaken_load_loads_again() {
+    let (_scratch, dictation, signals, spawned) =
+        staged("overtaken", json!({}), &[("LOAD_GATE", "1")], |_| {});
+    let run = transcribing(&dictation, 2);
+    pid(&signals, 1);
+    dictation
+        .change(&json!({"device": {"kind": "cpu", "threads": 2}}))
+        .unwrap();
+    assert_eq!(joined(run), Ok("2 auto verbatim".into()));
+    let args = std::fs::read_to_string(signals.join("args-2")).unwrap();
+    assert!(args.contains(r#"{"kind":"cpu","threads":2}"#), "{args}");
+    assert_eq!(spawned.load(Ordering::SeqCst), 2);
+}
+
+/// T2s.4, probe p3: an unload mid-run returns at once (the run is still
+/// held), the run still gets its text, and then its worker is killed.
+#[cfg(unix)]
+#[test]
+fn unloading_mid_run_lets_the_run_finish_then_kills_its_worker() {
+    let (_scratch, dictation, signals, spawned) =
+        staged("midrun", json!({}), &[("RUN_GATE", "1")], |_| {});
+    let run = transcribing(&dictation, 2);
+    signalled(&signals, "running-1-1");
+    let worker = pid(&signals, 1);
+    let unloading = {
+        let dictation = dictation.clone();
+        std::thread::spawn(move || dictation.unload())
+    };
+    joined(unloading);
+    assert_eq!(dictation.status().state, EngineState::Unloaded);
+    assert!(exists(worker), "killed mid-run");
+    open(&signals, "run-1-1");
+    assert_eq!(joined(run), Ok("2 auto verbatim".into()));
+    eventually("the worker is gone", || !exists(worker));
+    assert_eq!(dictation.status().state, EngineState::Unloaded);
+    assert_eq!(spawned.load(Ordering::SeqCst), 1);
+}
+
+/// T2s.4: a load asked for while an unloaded worker still finishes its run
+/// starts its worker only once that one is gone.
+#[cfg(unix)]
+#[test]
+fn never_two_workers_at_once() {
+    let (_scratch, dictation, signals, spawned) =
+        staged("twoworkers", json!({}), &[("RUN_GATE", "1 2")], |_| {});
+    let first = transcribing(&dictation, 1);
+    signalled(&signals, "running-1-1");
+    dictation.unload();
+    let second = transcribing(&dictation, 1);
+    eventually("a new load", || {
+        dictation.status().state == EngineState::Loading
+    });
+    open(&signals, "run-1-1");
+    assert_eq!(joined(first), Ok("1 auto verbatim".into()));
+    signalled(&signals, "running-2-1");
+    open(&signals, "run-2-1");
+    assert_eq!(joined(second), Ok("1 auto verbatim".into()));
+    assert!(!signals.join("overlap").exists(), "two workers at once");
+    assert_eq!(spawned.load(Ordering::SeqCst), 2);
+}
+
+/// Probe p6: a load and a run each get their own time: a run longer than
+/// a load's time gets its text; a load longer than it fails.
+#[cfg(unix)]
+#[test]
+fn a_load_and_a_run_each_have_their_own_time() {
+    let (_scratch, dictation, signals, _spawned) = staged(
+        "times",
+        json!({}),
+        &[("RUN_GATE", "1"), ("LOAD_GATE", "2")],
+        |parts| parts.load_timeout = Duration::from_millis(400),
+    );
+    let run = transcribing(&dictation, 1);
+    signalled(&signals, "running-1-1");
+    // Held past a load's time.
+    std::thread::sleep(Duration::from_millis(600));
+    open(&signals, "run-1-1");
+    assert_eq!(joined(run), Ok("1 auto verbatim".into()));
+    dictation.unload();
+    // The second worker's load gate never opens.
+    let error = "the dictation worker did not load the model in time";
+    assert_eq!(
+        dictation.transcribe(&[0.1], None).err().as_deref(),
+        Some(error)
+    );
+    assert_eq!(dictation.status().state, EngineState::Failed(error.into()));
+}
+
+/// T2s.5, probe p7: a model loading is not deleted.
+#[cfg(unix)]
+#[test]
+fn a_model_is_not_deleted_while_it_loads() {
+    let (_scratch, dictation, signals, _spawned) =
+        staged("delload", json!({}), &[("LOAD_GATE", "1")], |_| {});
+    dictation.preload().unwrap();
+    pid(&signals, 1);
+    assert_eq!(
+        dictation.delete(BASE),
+        Err("Whisper base (Q5_K_M) is loading; unload it first".to_string())
+    );
+    assert_eq!(dictation.status().installed, vec![BASE.to_string()]);
+    open(&signals, "load-1");
+    wait_for(&dictation, |status| status.state == EngineState::Loaded);
+}
+
+/// T2s.7, probe p9: the server stopping frees a transcription waiting for
+/// a load at once, kills the loading worker, and nothing loads after.
+#[cfg(unix)]
+#[test]
+fn after_shutdown_who_waits_is_told_and_nothing_loads() {
+    let (_scratch, dictation, signals, spawned) =
+        staged("shutdown", json!({}), &[("LOAD_GATE", "1")], |_| {});
+    let run = transcribing(&dictation, 1);
+    let loading = pid(&signals, 1);
+    eventually("the transcription waits", || waiting(&dictation) == 1);
+    dictation.shutdown();
+    assert_eq!(joined(run), Err(STOPPING.into()));
+    eventually("the loading worker is gone", || !exists(loading));
+    assert_eq!(dictation.preload(), Err(STOPPING.into()));
+    assert_eq!(
+        dictation.transcribe(&[0.1], None).err().as_deref(),
+        Some(STOPPING)
+    );
+    assert_eq!(dictation.status().state, EngineState::Unloaded);
+    assert_eq!(spawned.load(Ordering::SeqCst), 1);
+}
+
+/// T2s.7: the server stopping kills a worker mid-run too.
+#[cfg(unix)]
+#[test]
+fn shutdown_kills_a_worker_mid_run() {
+    let (_scratch, dictation, signals, _spawned) =
+        staged("shutrun", json!({}), &[("RUN_GATE", "1")], |_| {});
+    let run = transcribing(&dictation, 1);
+    signalled(&signals, "running-1-1");
+    let worker = pid(&signals, 1);
+    dictation.shutdown();
+    let error = joined(run).unwrap_err();
+    assert!(error.contains("ended"), "{error}");
+    eventually("the worker is gone", || !exists(worker));
+}
+
+/// T2s.8: one transcription runs and four wait; a sixth is told dictation
+/// is busy, and the others all get their text.
+#[cfg(unix)]
+#[test]
+fn at_most_four_transcriptions_wait() {
+    let (_scratch, dictation, signals, spawned) =
+        staged("busy", json!({}), &[("RUN_GATE", "1")], |_| {});
+    let mut runs = vec![transcribing(&dictation, 1)];
+    signalled(&signals, "running-1-1");
+    runs.extend((0..MAX_WAITING).map(|_| transcribing(&dictation, 1)));
+    eventually("four wait", || waiting(&dictation) == MAX_WAITING);
+    assert_eq!(
+        dictation.transcribe(&[0.1], None).err().as_deref(),
+        Some(BUSY)
+    );
+    for run in 1..=MAX_WAITING + 1 {
+        open(&signals, &format!("run-1-{run}"));
+    }
+    for run in runs {
+        assert_eq!(joined(run), Ok("1 auto verbatim".into()));
+    }
+    assert_eq!(spawned.load(Ordering::SeqCst), 1);
+}
+
+/// T2s.8: a transcription waiting whose client left is dropped when its
+/// turn comes, never run.
+#[cfg(unix)]
+#[test]
+fn a_waiting_transcription_whose_client_left_is_dropped() {
+    let (_scratch, dictation, signals, _spawned) =
+        staged("left", json!({}), &[("RUN_GATE", "1")], |_| {});
+    let first = transcribing(&dictation, 1);
+    signalled(&signals, "running-1-1");
+    let left = Arc::new(AtomicBool::new(false));
+    let second = {
+        let (dictation, left) = (dictation.clone(), left.clone());
+        std::thread::spawn(move || {
+            dictation
+                .transcribe_for(&[0.1], None, &|| left.load(Ordering::SeqCst))
+                .map(|text| text.text)
+        })
+    };
+    eventually("the second waits", || waiting(&dictation) == 1);
+    left.store(true, Ordering::SeqCst);
+    open(&signals, "run-1-1");
+    assert_eq!(joined(first), Ok("1 auto verbatim".into()));
+    assert_eq!(joined(second), Err(GONE.into()));
+    // The worker's next run is the next client's.
+    let third = transcribing(&dictation, 1);
+    signalled(&signals, "running-1-2");
+    open(&signals, "run-1-2");
+    assert_eq!(joined(third), Ok("1 auto verbatim".into()));
+}
+
+/// T2s.13: a run the GPU's backend fails (a device lost after the warm-up)
+/// loads the model on the CPU, once, and says why; failing there too is
+/// the answer. A change of device tries the GPU again.
+#[cfg(unix)]
+#[test]
+fn a_gpu_lost_mid_run_reloads_on_the_cpu_once_and_says_so() {
+    let (_scratch, dictation, signals, spawned) =
+        staged("gpulost", json!({}), &[("BACKEND_ON", "1-1 2-1")], |_| {});
+    let told = told_states(&dictation);
+    assert_eq!(
+        dictation.transcribe(&[0.1; 2], None).err().as_deref(),
+        Some("vulkan: device lost")
+    );
+    let args = std::fs::read_to_string(signals.join("args-2")).unwrap();
+    assert!(args.contains(r#"--device {"kind":"cpu"}"#), "{args}");
+    let reason = "the GPU failed a transcription (vulkan: device lost); dictation runs on the CPU";
+    let status = dictation.status();
+    assert_eq!(status.state, EngineState::Loaded);
+    assert_eq!(
+        status.loaded.and_then(|loaded| loaded.fallback).as_deref(),
+        Some(reason)
+    );
+    assert!(told.lock().unwrap().iter().any(|status| {
+        status
+            .loaded
+            .as_ref()
+            .and_then(|loaded| loaded.fallback.as_deref())
+            == Some(reason)
+    }));
+    assert_eq!(text(&dictation, 2, None), "2 auto verbatim");
+    assert_eq!(spawned.load(Ordering::SeqCst), 2);
+    dictation
+        .change(&json!({"device": {"kind": "gpu", "id": "cpu:0"}}))
+        .unwrap();
+    dictation
+        .change(&json!({"device": {"kind": "auto"}}))
+        .unwrap();
+    assert_eq!(text(&dictation, 2, None), "2 auto verbatim");
+    let args = std::fs::read_to_string(signals.join("args-3")).unwrap();
+    assert!(args.contains(r#"--device {"kind":"auto"}"#), "{args}");
+    assert_eq!(dictation.status().loaded.unwrap().fallback, None);
+}
+
+/// T2s.13: the run the GPU lost gets its text on the CPU.
+#[cfg(unix)]
+#[test]
+fn a_run_the_gpu_lost_gets_its_text_on_the_cpu() {
+    let spawned = Arc::new(AtomicUsize::new(0));
+    let (_scratch, dictation) = setup(
+        "gputext",
+        json!({}),
+        parts(&spawned, &[("BACKEND_ON", "1-1")], no_fetch()),
+    );
+    assert_eq!(text(&dictation, 3, None), "3 auto verbatim");
+    assert!(dictation.status().loaded.unwrap().fallback.is_some());
+    assert_eq!(spawned.load(Ordering::SeqCst), 2);
+}
+
+/// T2s.13: on the CPU by the settings, a backend failure is only that
+/// run's error.
+#[cfg(unix)]
+#[test]
+fn a_backend_failure_on_the_cpu_is_only_that_runs_error() {
+    let spawned = Arc::new(AtomicUsize::new(0));
+    let (_scratch, dictation) = setup(
+        "cpuback",
+        json!({"device": {"kind": "cpu"}}),
+        parts(&spawned, &[("BACKEND_ON", "1-1")], no_fetch()),
+    );
+    assert_eq!(
+        dictation.transcribe(&[0.1], None).err().as_deref(),
+        Some("vulkan: device lost")
+    );
+    assert_eq!(text(&dictation, 1, None), "1 auto verbatim");
+    assert_eq!(dictation.status().loaded.unwrap().fallback, None);
+    assert_eq!(spawned.load(Ordering::SeqCst), 1);
 }
 
 #[cfg(unix)]
@@ -402,6 +1009,21 @@ fn what_cannot_be_loaded_or_transcribed_says_why_before_any_worker_starts() {
     assert_eq!(dictation.status().state, EngineState::Unloaded);
 }
 
+/// T2s.11: where transcribe.cpp has no engine, a load says so before any
+/// worker starts.
+#[test]
+fn a_platform_with_no_engine_says_so() {
+    let mut parts = no_worker(no_fetch());
+    parts.native = None;
+    let (_scratch, dictation) = setup("nolane", json!({}), parts);
+    let error = dictation.preload().unwrap_err();
+    assert!(
+        error.starts_with("transcribe.cpp has no engine for "),
+        "{error}"
+    );
+    assert_eq!(dictation.status().state, EngineState::Unloaded);
+}
+
 /// A load a client waits for that fails is its answer; it fails the engine
 /// with the reason, and the worker never started more than asked.
 #[test]
@@ -502,18 +1124,22 @@ fn gated(
     })
 }
 
-/// A callback that sends how its download ended.
-fn ended() -> (Done, mpsc::Receiver<Result<(), String>>) {
+/// How each download a report was told of ended.
+type Reported = mpsc::Receiver<Result<(), String>>;
+
+/// A report that sends how each download it is told of ended.
+fn ended() -> (
+    impl Fn(Result<(), String>) + Send + Sync + 'static,
+    Reported,
+) {
     let (sender, receiver) = mpsc::channel();
     (
-        Box::new(move |ended| {
+        move |ended| {
             let _ = sender.send(ended);
-        }),
+        },
         receiver,
     )
 }
-
-const WAIT: Duration = Duration::from_secs(5);
 
 #[test]
 fn a_second_download_of_the_same_model_joins_the_first() {
@@ -549,15 +1175,14 @@ fn a_second_download_of_the_same_model_joins_the_first() {
     gate.store(true, Ordering::SeqCst);
     assert_eq!(first_ended.recv_timeout(WAIT).unwrap(), Ok(()));
     assert_eq!(second_ended.recv_timeout(WAIT).unwrap(), Ok(()));
-    wait_for(&dictation, |status| status.download.is_none());
-    std::thread::sleep(Duration::from_millis(50));
+    downloads_done(&dictation);
     // The engine came with the model (the stand-in never unpacks it, so
     // each request asks again); the model was fetched once.
     let asked = asked.lock().unwrap();
     assert_eq!(asked[0], "native");
     assert_eq!(asked.iter().filter(|target| **target == SMALL).count(), 1);
     assert_eq!(
-        dictation.download("whisper-tiny", Box::new(|_| {})),
+        dictation.download("whisper-tiny", |_| {}),
         Err("whisper-tiny is not a dictation model".to_string())
     );
 }
@@ -582,6 +1207,8 @@ fn cancel_stops_the_download_under_way_and_drops_those_waiting() {
     assert_eq!(base_ended.recv_timeout(WAIT).unwrap(), cancelled);
     let status = wait_for(&dictation, |status| status.download.is_none());
     assert!(status.installed.is_empty());
+    // A cancelled engine download fails nothing.
+    assert_eq!(status.state, EngineState::Unloaded);
     assert_eq!(*asked.lock().unwrap(), vec!["native"]);
 }
 
@@ -614,7 +1241,7 @@ fn deleting_a_model_being_downloaded_stops_the_download_first() {
         model_ended.recv_timeout(WAIT).unwrap(),
         Err("the download was cancelled".to_string())
     );
-    std::thread::sleep(Duration::from_millis(50));
+    downloads_done(&dictation);
     assert!(dictation.status().installed.is_empty());
     assert!(!fetch::model_path(&scratch.0, catalog::model(SMALL).unwrap()).exists());
 }
@@ -638,9 +1265,116 @@ fn deleting_a_model_queued_for_download_drops_it() {
         Err("the download was cancelled: the model was deleted".to_string())
     );
     gate.store(true, Ordering::SeqCst);
-    wait_for(&dictation, |status| status.download.is_none());
+    downloads_done(&dictation);
     assert_eq!(*asked.lock().unwrap(), vec!["native"]);
     assert!(dictation.status().installed.is_empty());
+}
+
+/// T2s.5: while a model is being deleted (its download still stopping) it
+/// can't be loaded or downloaded again, nor deleted twice; once deleted,
+/// it can be downloaded again.
+#[test]
+fn a_model_being_deleted_is_neither_loaded_nor_downloaded() {
+    let release = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicBool::new(false));
+    // The model's download takes its time to stop once cancelled.
+    let fetch: Fetch = {
+        let (release, started) = (release.clone(), started.clone());
+        Box::new(move |_, target, _, _| {
+            if let Target::Model(_) = target {
+                started.store(true, Ordering::SeqCst);
+                while !release.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                return Err(FetchError::Cancelled);
+            }
+            Ok(())
+        })
+    };
+    let (_scratch, dictation) = setup("deleting", json!({"model": SMALL}), no_worker(fetch));
+    let (report, _reported) = ended();
+    dictation.download(SMALL, report).unwrap();
+    eventually("the download started", || started.load(Ordering::SeqCst));
+    let deleting = {
+        let dictation = dictation.clone();
+        std::thread::spawn(move || dictation.delete(SMALL))
+    };
+    eventually("the delete waits", || {
+        dictation.lock().deleting.contains(&SMALL)
+    });
+    let being = "Whisper small (Q5_K_M) is being deleted".to_string();
+    assert_eq!(dictation.preload(), Err(being.clone()));
+    assert_eq!(
+        dictation.transcribe(&[0.1], None).err(),
+        Some(being.clone())
+    );
+    assert_eq!(dictation.download(SMALL, |_| {}), Err(being.clone()));
+    assert_eq!(dictation.delete(SMALL), Err(being));
+    assert_eq!(dictation.status().state, EngineState::Unloaded);
+    release.store(true, Ordering::SeqCst);
+    eventually("the delete ended", || deleting.is_finished());
+    deleting.join().unwrap().unwrap();
+    assert_eq!(dictation.status().installed, vec![BASE.to_string()]);
+    assert!(dictation.lock().deleting.is_empty());
+    let (report, reported) = ended();
+    dictation.download(SMALL, report).unwrap();
+    release.store(true, Ordering::SeqCst);
+    assert_eq!(
+        reported.recv_timeout(WAIT).unwrap(),
+        Err("the download was cancelled".into())
+    );
+}
+
+/// T2s.6: the engine's download failing is told to who asked for the
+/// model, and said in the status.
+#[test]
+fn an_engine_download_that_fails_is_told_to_who_asked_and_in_the_status() {
+    let scratch = Scratch::new("enginefail");
+    let fetch: Fetch = Box::new(|state, target, _, _| match target {
+        Target::Native => Err(FetchError::Failed("no route to github.com".into())),
+        Target::Model(model) => {
+            install(state, model.id);
+            Ok(())
+        }
+    });
+    let dictation = Dictation::new(scratch.0.clone(), no_worker(fetch));
+    let told = told_states(&dictation);
+    let (report, reported) = ended();
+    dictation.download(SMALL, report).unwrap();
+    let why = "could not download the transcribe.cpp engine: no route to github.com";
+    assert_eq!(reported.recv_timeout(WAIT).unwrap(), Err(why.into()));
+    assert_eq!(reported.recv_timeout(WAIT).unwrap(), Ok(()));
+    let status = wait_for(&dictation, |status| status.installed == [SMALL]);
+    assert_eq!(status.state, EngineState::Failed(why.into()));
+    assert!(
+        told.lock()
+            .unwrap()
+            .iter()
+            .any(|status| status.state == EngineState::Failed(why.into()))
+    );
+}
+
+/// T2s.7: once the server stops, no download starts.
+#[test]
+fn after_shutdown_nothing_downloads() {
+    let scratch = Scratch::new("shutdl");
+    let asked = Arc::default();
+    let open = Arc::new(AtomicBool::new(true));
+    let dictation = Dictation::new(
+        scratch.0.clone(),
+        no_worker(gated(&asked, &open, &open, true)),
+    );
+    dictation.shutdown();
+    let (report, reported) = ended();
+    dictation.download(SMALL, report).unwrap();
+    assert_eq!(reported.recv_timeout(WAIT).unwrap(), Err(STOPPING.into()));
+    assert_eq!(reported.recv_timeout(WAIT).unwrap(), Err(STOPPING.into()));
+    assert_eq!(
+        dictation.list_devices(),
+        Err(STOPPING.into()),
+        "the engine was downloaded"
+    );
+    assert!(asked.lock().unwrap().is_empty());
 }
 
 /// Each change of state is told, a download's progress included.
@@ -652,22 +1386,23 @@ fn changes_of_state_are_told() {
         scratch.0.clone(),
         no_worker(gated(&asked, &gate, &gate, true)),
     );
-    let told = Arc::new(Mutex::new(Vec::<DictationStatus>::new()));
-    let heard = told.clone();
-    dictation.listen(move |status| heard.lock().unwrap().push(status.clone()));
+    let told = told_states(&dictation);
     dictation.change(&json!({"language": "es"})).unwrap();
     let (done, finished) = ended();
     dictation.download(SMALL, done).unwrap();
     finished.recv_timeout(WAIT).unwrap().unwrap();
-    wait_for(&dictation, |status| status.download.is_none());
-    std::thread::sleep(Duration::from_millis(20));
+    eventually("the download's end was told", || {
+        told.lock()
+            .unwrap()
+            .last()
+            .is_some_and(|status| status.download.is_none() && status.installed == [SMALL])
+    });
     let told = told.lock().unwrap();
     assert_eq!(told[0].settings.language.as_deref(), Some("es"));
     assert!(
         told.iter()
             .any(|status| status.download.as_ref().is_some_and(|d| d.target == SMALL))
     );
-    assert_eq!(told.last().unwrap().installed, vec![SMALL.to_string()]);
 }
 
 /// A load gets minutes, not the run's seconds: a first GPU load on a cold
@@ -678,6 +1413,11 @@ fn the_real_parts_give_a_load_minutes_and_check_idle_every_15_s() {
     assert!(parts.load_timeout >= Duration::from_secs(180));
     assert_eq!(parts.check, Duration::from_secs(15));
     assert_eq!(parts.minute, Duration::from_secs(60));
+    assert_eq!(parts.run_base, Duration::from_secs(30));
+    assert_eq!(
+        parts.native.map(|bundle| bundle.lane),
+        catalog::native_lane().map(|bundle| bundle.lane)
+    );
 }
 
 #[test]

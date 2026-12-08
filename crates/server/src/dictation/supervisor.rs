@@ -12,25 +12,44 @@
 //!   the first load if it isn't there; a model must have been downloaded,
 //!   and one that wasn't is named.
 //! - **One at a time.** A transcription takes the worker for itself: the
-//!   next one waits. Each gets 30 s plus three times the audio's length.
+//!   next one waits, [`MAX_WAITING`] at most (more are told dictation is
+//!   busy), and one whose client has gone is dropped when its turn comes.
+//!   Each gets 30 s plus three times the audio's length; a worker that
+//!   doesn't answer in time is killed, and the next transcription starts a
+//!   new one. A run the worker answered with an error leaves it in use.
+//! - **One worker.** A new worker starts only once the last one is gone,
+//!   so two models never fill memory at once.
 //! - **Unloading.** The worker is killed (so every byte the model held is
 //!   freed) once it has been idle as long as `unloadAfter` says (checked
 //!   every [`CHECK_EVERY`], never while loading or transcribing), when a
 //!   setting it was loaded with changes (engine, model, device), or when a
-//!   client asks. A worker that crashes leaves the engine failed, saying
-//!   why; the next use starts a new one.
+//!   client asks: a worker still loading is killed at once, one
+//!   transcribing when its run ends. A worker that crashes leaves the
+//!   engine failed, saying why; one found dead while idle (by the idle
+//!   check, or by the next transcription, which then starts a new one) as
+//!   well. A transcription never fails for another one's crash: who was
+//!   waiting starts a new worker.
+//! - **The CPU instead of a lost GPU.** A run the GPU's backend fails (a
+//!   device lost after the warm-up) loads the model again on the CPU, once,
+//!   and runs it there; `loaded.fallback` says why. It runs there until a
+//!   setting it was loaded with changes or a client unloads it.
 //! - **Downloads** run one at a time on a thread of their own; asking for a
-//!   target already queued or under way joins it. Deleting a model waits
-//!   for its download to stop (cancelled) first, so a download never brings
-//!   back a model that was deleted, and is refused while it is loaded.
+//!   target already queued or under way joins it. Deleting a model is
+//!   refused while it is loaded or loading; its download, queued or under
+//!   way, is stopped first, so a download never brings back a model that
+//!   was deleted, and while it is being deleted it can neither be loaded
+//!   nor downloaded again.
+//! - **Stopping.** [`Dictation::shutdown`] kills the worker, even one
+//!   transcribing, tells whoever waits, and nothing loads after it.
 //!
 //! Every change of state is told to [`Dictation::listen`]'s listener: the
 //! server sends it to this machine's clients.
 
 use std::collections::VecDeque;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
 
@@ -44,10 +63,19 @@ use serde_json::Value;
 
 use super::catalog::{self, Model, NativeBundle};
 use super::fetch::{self, FetchError, Progress};
-use super::worker::{self, EngineDevice, Loaded, WorkerProcess};
+use super::worker::{self, BackendFailure, EngineDevice, Killer, Loaded, WorkerProcess};
 
 /// What the Gentle Shell voice engine answers until it exists.
 const NOT_YET: &str = "the gentle-voice engine is not available yet; choose transcribe-cpp";
+
+/// What everyone is told once the server stops.
+const STOPPING: &str = "the server is stopping";
+
+/// What a transcription past [`MAX_WAITING`] is told.
+const BUSY: &str = "dictation is busy, try again";
+
+/// What a transcription whose client left is told (nobody hears it).
+const GONE: &str = "the client that asked is gone";
 
 /// How long a worker has to load its model and warm it up: a first GPU run
 /// on a cold driver cache has taken 47 s in a debug build.
@@ -58,6 +86,9 @@ pub const CHECK_EVERY: Duration = Duration::from_secs(15);
 
 /// A transcription's time on top of three times its audio's length.
 const RUN_BASE: Duration = Duration::from_secs(30);
+
+/// The most transcriptions waiting for the worker at once.
+pub const MAX_WAITING: usize = 4;
 
 /// How often a download's progress is told.
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
@@ -120,6 +151,10 @@ pub struct Parts {
     pub check: Duration,
     /// How long a worker has to load its model, and to list the devices.
     pub load_timeout: Duration,
+    /// A transcription's time on top of three times its audio's length.
+    pub run_base: Duration,
+    /// The engine built for this platform; `None` where there is none.
+    pub native: Option<&'static NativeBundle>,
 }
 
 impl Parts {
@@ -131,6 +166,8 @@ impl Parts {
             minute: Duration::from_secs(60),
             check: CHECK_EVERY,
             load_timeout: LOAD_TIMEOUT,
+            run_base: RUN_BASE,
+            native: catalog::native_lane(),
         }
     }
 }
@@ -144,16 +181,16 @@ fn fetch_target(
 ) -> Result<(), FetchError> {
     match target {
         Target::Native => {
-            let bundle = native_bundle().map_err(FetchError::Failed)?;
+            let bundle = native_bundle(catalog::native_lane()).map_err(FetchError::Failed)?;
             fetch::ensure_native(state, bundle, progress, cancel).map(drop)
         }
         Target::Model(model) => fetch::ensure_model(state, model, progress, cancel).map(drop),
     }
 }
 
-/// The engine built for this platform.
-fn native_bundle() -> Result<&'static NativeBundle, String> {
-    catalog::native_lane().ok_or_else(|| {
+/// `bundle`, or why this platform has none.
+fn native_bundle(bundle: Option<&'static NativeBundle>) -> Result<&'static NativeBundle, String> {
+    bundle.ok_or_else(|| {
         format!(
             "transcribe.cpp has no engine for {} {}",
             std::env::consts::OS,
@@ -181,40 +218,111 @@ pub fn catalog() -> Vec<CatalogEntry> {
         .collect()
 }
 
+/// How many workers are alive (none or one): a load waits for the last
+/// one to be gone before it starts its own.
+#[derive(Default)]
+struct Alive {
+    count: Mutex<usize>,
+    changed: Condvar,
+}
+
+impl Alive {
+    /// Wait until no worker is alive and count one; `false`, counting
+    /// none, once the server stops.
+    fn claim(&self, stopping: &AtomicBool) -> bool {
+        let mut count = self.count.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if stopping.load(Ordering::SeqCst) {
+                return false;
+            }
+            if *count == 0 {
+                *count = 1;
+                return true;
+            }
+            count = self
+                .changed
+                .wait(count)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn release(&self) {
+        let mut count = self.count.lock().unwrap_or_else(PoisonError::into_inner);
+        *count = count.saturating_sub(1);
+        self.changed.notify_all();
+    }
+
+    /// Wake whoever waits to claim, to find the server stopping.
+    fn wake(&self) {
+        let _count = self.count.lock().unwrap_or_else(PoisonError::into_inner);
+        self.changed.notify_all();
+    }
+}
+
+/// A worker counted in [`Alive`] while it lives: dropping it kills and
+/// reaps it, then lets the next one start.
+struct Counted {
+    process: WorkerProcess,
+    alive: Arc<Alive>,
+}
+
+impl Deref for Counted {
+    type Target = WorkerProcess;
+    fn deref(&self) -> &WorkerProcess {
+        &self.process
+    }
+}
+
+impl DerefMut for Counted {
+    fn deref_mut(&mut self) -> &mut WorkerProcess {
+        &mut self.process
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.process.stop();
+        self.alive.release();
+    }
+}
+
 /// Whether the model is in memory.
 enum Engine {
     Unloaded,
     Loading {
         model: &'static str,
+        /// The worker's, once it started.
+        killer: Option<Killer>,
     },
     Ready {
         model: &'static str,
         /// `None` while a transcription has it.
-        worker: Option<Box<WorkerProcess>>,
+        worker: Option<Box<Counted>>,
         loaded: Loaded,
+        /// Its worker's, for the server stopping mid-run.
+        killer: Killer,
     },
     Failed(String),
-}
-
-impl Engine {
-    /// The model it holds or is loading.
-    fn model(&self) -> Option<&'static str> {
-        match self {
-            Self::Loading { model } | Self::Ready { model, .. } => Some(model),
-            Self::Unloaded | Self::Failed(_) => None,
-        }
-    }
 }
 
 struct Inner {
     settings: DictationSettings,
     engine: Engine,
-    /// Bumped by each load and unload: a load or a transcription that
-    /// finds another one when it ends lost its worker meanwhile.
+    /// Bumped by each load, unload and crash: a load or a transcription
+    /// that finds another one when it ends lost its worker meanwhile, and
+    /// a transcription waiting for a load knows whether the failure it
+    /// finds is that load's.
     generation: u64,
     last_use: Instant,
     devices: Vec<EngineDevice>,
     download: Option<DownloadStatus>,
+    /// Transcriptions waiting for the worker.
+    waiting: usize,
+    /// Models being deleted: neither loaded nor downloaded meanwhile.
+    deleting: Vec<&'static str>,
+    /// Why the model runs on the CPU instead of the GPU asked for, after
+    /// the GPU failed a run.
+    cpu_fallback: Option<String>,
 }
 
 /// The downloads: the one under way, those waiting, and who waits for
@@ -239,6 +347,15 @@ impl Queue {
         self.waiters = kept;
         taken.into_iter().map(|(_, done)| done).collect()
     }
+
+    /// `target` taken out of those queued, with who waited for it.
+    fn drop_pending(&mut self, target: Target) -> Vec<Done> {
+        if !self.pending.contains(&target) {
+            return Vec::new();
+        }
+        self.pending.retain(|pending| *pending != target);
+        self.take_waiters(|waited| waited == target)
+    }
 }
 
 /// What loading the chosen model takes.
@@ -247,6 +364,16 @@ struct Plan {
     path: PathBuf,
     native: PathBuf,
     device: Device,
+    /// It goes on the CPU because the GPU failed a run.
+    on_cpu_instead: bool,
+}
+
+/// A worker taken for one transcription, with how to run it.
+struct Taken {
+    worker: Box<Counted>,
+    generation: u64,
+    language: Option<String>,
+    style: Style,
 }
 
 pub struct Dictation {
@@ -258,8 +385,11 @@ pub struct Dictation {
     queue: Mutex<Queue>,
     /// A download ended.
     queue_changed: Condvar,
+    alive: Arc<Alive>,
     listener: OnceLock<Listener>,
     stopping: AtomicBool,
+    /// How many times the idle watcher has looked.
+    idle_checks: AtomicU64,
 }
 
 impl Dictation {
@@ -280,12 +410,17 @@ impl Dictation {
                 last_use: Instant::now(),
                 devices: Vec::new(),
                 download: None,
+                waiting: 0,
+                deleting: Vec::new(),
+                cpu_fallback: None,
             }),
             changed: Condvar::new(),
             queue: Mutex::default(),
             queue_changed: Condvar::new(),
+            alive: Arc::default(),
             listener: OnceLock::new(),
             stopping: AtomicBool::new(false),
+            idle_checks: AtomicU64::new(0),
         });
         let watched = Arc::downgrade(&dictation);
         let check = dictation.parts.check;
@@ -358,7 +493,10 @@ impl Dictation {
                 || next.model != inner.settings.model
                 || next.device != inner.settings.device;
             inner.settings = next;
-            reload.then(|| self.reset(&mut inner))
+            reload.then(|| {
+                inner.cpu_fallback = None;
+                self.reset(&mut inner, false)
+            })
         };
         drop(unloaded);
         self.announce();
@@ -367,7 +505,8 @@ impl Dictation {
 
     /// Start loading the model in the background, unless it is loaded or
     /// loading; returns at once. Why it can't be loaded (no model chosen
-    /// or downloaded, an engine that isn't there) is the error.
+    /// or downloaded, an engine that isn't there, the server stopping) is
+    /// the error.
     pub fn preload(self: &Arc<Self>) -> Result<(), String> {
         let mut inner = self.lock();
         inner.last_use = Instant::now();
@@ -377,9 +516,14 @@ impl Dictation {
         }
     }
 
-    /// Unload the model now (a transcription under way ends first).
+    /// Unload the model now: a worker still loading is killed at once, one
+    /// transcribing when its run ends. The next load tries the GPU again.
     pub fn unload(&self) {
-        let unloaded = self.reset(&mut self.lock());
+        let unloaded = {
+            let mut inner = self.lock();
+            inner.cpu_fallback = None;
+            self.reset(&mut inner, false)
+        };
         drop(unloaded);
         self.announce();
     }
@@ -387,10 +531,23 @@ impl Dictation {
     /// The text spoken in `pcm` (16 kHz mono), in `language`, else the
     /// setting's, else the one the model detects; loading the model first
     /// when it isn't, and waiting for a load or a transcription under way.
+    #[cfg(test)]
     pub fn transcribe(
         self: &Arc<Self>,
         pcm: &[f32],
         language: Option<&str>,
+    ) -> Result<DictationText, String> {
+        self.transcribe_for(pcm, language, &|| false)
+    }
+
+    /// [`Self::transcribe`] for a client that may leave while it waits:
+    /// `gone` says whether it has, and one that has is dropped when its
+    /// turn comes.
+    pub fn transcribe_for(
+        self: &Arc<Self>,
+        pcm: &[f32],
+        language: Option<&str>,
+        gone: &dyn Fn() -> bool,
     ) -> Result<DictationText, String> {
         if pcm.is_empty() {
             return Err("no audio to transcribe".into());
@@ -402,44 +559,76 @@ impl Dictation {
             ));
         }
         let audio = Duration::from_secs_f64(pcm.len() as f64 / SAMPLE_RATE as f64);
-        let (mut worker, generation, language, style) = self.acquire(language)?;
-        let ran = worker.transcribe(pcm, language.as_deref(), style, RUN_BASE + audio * 3);
-        let (stale, failed) = {
-            let mut inner = self.lock();
-            inner.last_use = Instant::now();
-            let ours = inner.generation == generation
-                && matches!(inner.engine, Engine::Ready { worker: None, .. });
-            let mut failed = false;
-            let stale = if !ours {
-                Some(worker)
-            } else if worker.stopped() {
-                let reason = match &ran {
-                    Err(error) => format!("{error:#}"),
-                    Ok(_) => "the dictation worker stopped".into(),
+        let mut fell_back = false;
+        loop {
+            let Taken {
+                mut worker,
+                generation,
+                language,
+                style,
+            } = self.acquire(language, gone)?;
+            let ran = worker.transcribe(
+                pcm,
+                language.as_deref(),
+                style,
+                self.parts.run_base + audio * 3,
+            );
+            let backend = ran
+                .as_ref()
+                .err()
+                .and_then(|error| error.downcast_ref::<BackendFailure>())
+                .map(|failed| failed.0.clone());
+            let (stale, told, again) = {
+                let mut inner = self.lock();
+                inner.last_use = Instant::now();
+                let ours = inner.generation == generation
+                    && matches!(inner.engine, Engine::Ready { worker: None, .. });
+                let outcome = if !ours {
+                    (Some(worker), false, false)
+                } else if let Some(why) = backend.filter(|_| !fell_back && on_gpu(&inner)) {
+                    let reason = format!(
+                        "the GPU failed a transcription ({why}); dictation runs on the CPU"
+                    );
+                    eprintln!("dictation: {reason}");
+                    inner.cpu_fallback = Some(reason);
+                    inner.generation += 1;
+                    inner.engine = Engine::Unloaded;
+                    (Some(worker), true, true)
+                } else if worker.stopped() {
+                    let reason = match &ran {
+                        Err(error) => format!("{error:#}"),
+                        Ok(_) => "the dictation worker stopped".into(),
+                    };
+                    // Who waits for the worker starts a new one: this
+                    // crash is this transcription's alone.
+                    inner.generation += 1;
+                    inner.engine = Engine::Failed(reason);
+                    (Some(worker), true, false)
+                } else {
+                    if let Engine::Ready { worker: slot, .. } = &mut inner.engine {
+                        *slot = Some(worker);
+                    }
+                    (None, false, false)
                 };
-                inner.engine = Engine::Failed(reason);
-                failed = true;
-                Some(worker)
-            } else {
-                if let Engine::Ready { worker: slot, .. } = &mut inner.engine {
-                    *slot = Some(worker);
-                }
-                None
+                self.changed.notify_all();
+                outcome
             };
-            self.changed.notify_all();
-            (stale, failed)
-        };
-        drop(stale);
-        if failed {
-            self.announce();
+            drop(stale);
+            if told {
+                self.announce();
+            }
+            if again {
+                fell_back = true;
+                continue;
+            }
+            let transcript = ran.map_err(|error| format!("{error:#}"))?;
+            return Ok(DictationText {
+                id: None,
+                text: transcript.text,
+                ms: transcript.ms,
+                audio_ms: u64::try_from(audio.as_millis()).unwrap_or(u64::MAX),
+            });
         }
-        let transcript = ran.map_err(|error| format!("{error:#}"))?;
-        Ok(DictationText {
-            id: None,
-            text: transcript.text,
-            ms: transcript.ms,
-            audio_ms: u64::try_from(audio.as_millis()).unwrap_or(u64::MAX),
-        })
     }
 
     /// List the devices again with a worker of their own (the engine
@@ -454,7 +643,7 @@ impl Dictation {
                 return Err(NOT_YET.into());
             }
         }
-        let bundle = native_bundle()?;
+        let bundle = native_bundle(self.parts.native)?;
         self.ensure(Target::Native)?;
         let program = (self.parts.program)().map_err(|error| format!("{error:#}"))?;
         let devices = worker::list_devices(
@@ -469,36 +658,73 @@ impl Dictation {
     }
 
     /// Download the catalog model `id`, and the engine with it when
-    /// missing; `done` is told how the model's download ended.
-    pub fn download(self: &Arc<Self>, id: &str, done: Done) -> Result<(), String> {
+    /// missing; `report` is told how the model's download ended, and why
+    /// the engine's failed (which the status says too, while no model is
+    /// loaded).
+    pub fn download(
+        self: &Arc<Self>,
+        id: &str,
+        report: impl Fn(Result<(), String>) + Send + Sync + 'static,
+    ) -> Result<(), String> {
         let model = catalog::model(id).ok_or_else(|| format!("{id} is not a dictation model"))?;
+        if self.lock().deleting.contains(&model.id) {
+            return Err(format!("{} is being deleted", model.label));
+        }
+        let report = Arc::new(report);
+        let engine = report.clone();
+        let dictation = Arc::downgrade(self);
         self.fetch(
             Target::Native,
-            Box::new(|ended| {
-                if let Err(error) = ended {
-                    eprintln!("dictation: {error}");
+            Box::new(move |ended| {
+                let Err(reason) = ended else { return };
+                eprintln!("dictation: {reason}");
+                if reason == FetchError::Cancelled.to_string() {
+                    return;
                 }
+                if let Some(dictation) = dictation.upgrade() {
+                    dictation.engine_failed(&reason);
+                }
+                engine(Err(reason));
             }),
         );
-        self.fetch(Target::Model(model), done);
+        self.fetch(Target::Model(model), Box::new(move |ended| report(ended)));
         Ok(())
     }
 
-    /// Delete the downloaded model `id`: refused while it is loaded; its
-    /// download, queued or under way, is stopped first.
+    /// Delete the downloaded model `id`: refused while it is loaded or
+    /// loading; its download, queued or under way, is stopped first, and
+    /// meanwhile it can neither be loaded nor downloaded again.
     pub fn delete(&self, id: &str) -> Result<(), String> {
         let model = catalog::model(id).ok_or_else(|| format!("{id} is not a dictation model"))?;
-        if self.lock().engine.model() == Some(model.id) {
-            return Err(format!("{} is loaded; unload it first", model.label));
+        {
+            let mut inner = self.lock();
+            match &inner.engine {
+                Engine::Ready { model: loaded, .. } if *loaded == model.id => {
+                    return Err(format!("{} is loaded; unload it first", model.label));
+                }
+                Engine::Loading { model: loading, .. } if *loading == model.id => {
+                    return Err(format!("{} is loading; unload it first", model.label));
+                }
+                _ => {}
+            }
+            if inner.deleting.contains(&model.id) {
+                return Err(format!("{} is being deleted", model.label));
+            }
+            inner.deleting.push(model.id);
         }
+        let deleted = self.delete_file(model);
+        self.lock()
+            .deleting
+            .retain(|deleting| *deleting != model.id);
+        self.announce();
+        deleted
+    }
+
+    /// Stop `model`'s download and remove its file.
+    fn delete_file(&self, model: &'static Model) -> Result<(), String> {
         let target = Target::Model(model);
         let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        let dropped = if queue.pending.contains(&target) {
-            queue.pending.retain(|pending| *pending != target);
-            queue.take_waiters(|waited| waited == target)
-        } else {
-            Vec::new()
-        };
+        let mut dropped = queue.drop_pending(target);
         if queue.running == Some(target) {
             queue.cancel.store(true, Ordering::SeqCst);
             while queue.running == Some(target) {
@@ -508,15 +734,16 @@ impl Dictation {
                     .unwrap_or_else(PoisonError::into_inner);
             }
         }
+        // Queued again while it was waiting: dropped too.
+        dropped.extend(queue.drop_pending(target));
         // Under the queue's lock: no download of it starts meanwhile.
-        let deleted = fetch::delete_model(&self.state, id);
+        let deleted = fetch::delete_model(&self.state, model.id);
         drop(queue);
         for done in dropped {
             done(Err(
                 "the download was cancelled: the model was deleted".into()
             ));
         }
-        self.announce();
         deleted.map(drop)
     }
 
@@ -533,13 +760,15 @@ impl Dictation {
         }
     }
 
-    /// The server stops: downloads stop, the worker is killed, and anyone
-    /// waiting is told.
+    /// The server stops: downloads stop, the worker is killed (even one
+    /// loading or transcribing), anyone waiting is told, and nothing loads
+    /// from then on.
     pub fn shutdown(&self) {
         self.stopping.store(true, Ordering::SeqCst);
         self.cancel();
-        let unloaded = self.reset(&mut self.lock());
+        let unloaded = self.reset(&mut self.lock(), true);
         drop(unloaded);
+        self.alive.wake();
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -553,21 +782,59 @@ impl Dictation {
         }
     }
 
-    /// Unload: the engine is unloaded at once, and a load or transcription
-    /// under way finds a new generation when it ends and drops its worker.
-    /// An idle worker comes back, to be dropped (killed) out of the lock.
-    fn reset(&self, inner: &mut Inner) -> Option<Box<WorkerProcess>> {
+    /// The engine's download failed for `reason`: said in the status while
+    /// no model is loaded or loading.
+    fn engine_failed(&self, reason: &str) {
+        {
+            let mut inner = self.lock();
+            let idle = matches!(inner.engine, Engine::Unloaded | Engine::Failed(_));
+            if !idle || self.stopping.load(Ordering::SeqCst) {
+                return;
+            }
+            inner.engine = Engine::Failed(reason.into());
+        }
+        self.announce();
+    }
+
+    /// Unload: the engine is unloaded at once, a worker still loading is
+    /// killed, and a load or transcription under way finds a new generation
+    /// when it ends and drops its worker; with `kill_running`, a worker
+    /// transcribing is killed too. An idle worker comes back, to be dropped
+    /// (killed) out of the lock.
+    fn reset(&self, inner: &mut Inner, kill_running: bool) -> Option<Box<Counted>> {
         inner.generation += 1;
         let worker = match std::mem::replace(&mut inner.engine, Engine::Unloaded) {
-            Engine::Ready { worker, .. } => worker,
-            _ => None,
+            Engine::Loading {
+                killer: Some(killer),
+                ..
+            } => {
+                killer.kill();
+                None
+            }
+            Engine::Ready {
+                worker: Some(worker),
+                ..
+            } => Some(worker),
+            Engine::Ready {
+                worker: None,
+                killer,
+                ..
+            } => {
+                if kill_running {
+                    killer.kill();
+                }
+                None
+            }
+            Engine::Loading { killer: None, .. } | Engine::Unloaded | Engine::Failed(_) => None,
         };
         self.changed.notify_all();
         worker
     }
 
-    /// What loading the model `settings` choose takes, or why it can't be.
-    fn plan(&self, settings: &DictationSettings) -> Result<Plan, String> {
+    /// What loading the model the settings choose takes, or why it can't
+    /// be.
+    fn plan(&self, inner: &Inner) -> Result<Plan, String> {
+        let settings = &inner.settings;
         if settings.engine == EngineKind::GentleVoice {
             return Err(NOT_YET.into());
         }
@@ -577,28 +844,42 @@ impl Dictation {
             .ok_or("choose a dictation model first")?;
         let model = catalog::model(id)
             .ok_or_else(|| format!("{id} is not a dictation model; choose one from the catalog"))?;
+        if inner.deleting.contains(&model.id) {
+            return Err(format!("{} is being deleted", model.label));
+        }
         if !fetch::is_installed(&self.state, model) {
             return Err(format!(
                 "the model {} ({id}) is not downloaded; download it first",
                 model.label
             ));
         }
-        let bundle = native_bundle()?;
+        let bundle = native_bundle(self.parts.native)?;
+        let on_cpu_instead =
+            inner.cpu_fallback.is_some() && !matches!(settings.device, Device::Cpu(_));
         Ok(Plan {
             model,
             path: fetch::model_path(&self.state, model),
             native: fetch::native_dir(&self.state, bundle),
-            device: settings.device.clone(),
+            device: if on_cpu_instead {
+                Device::Cpu(None)
+            } else {
+                settings.device.clone()
+            },
+            on_cpu_instead,
         })
     }
 
     /// Mark the engine loading and load it on a thread of its own.
     fn start_load(self: &Arc<Self>, inner: &mut Inner) -> Result<(), String> {
-        let plan = self.plan(&inner.settings)?;
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(STOPPING.into());
+        }
+        let plan = self.plan(inner)?;
         inner.generation += 1;
         let generation = inner.generation;
         inner.engine = Engine::Loading {
             model: plan.model.id,
+            killer: None,
         };
         let dictation = self.clone();
         let spawned = std::thread::Builder::new()
@@ -617,17 +898,9 @@ impl Dictation {
     /// its worker.
     fn load(self: Arc<Self>, generation: u64, plan: Plan) {
         self.announce();
-        let started = self.ensure(Target::Native).and_then(|()| {
-            let program = (self.parts.program)().map_err(|error| format!("{error:#}"))?;
-            WorkerProcess::spawn(
-                program,
-                &plan.native,
-                &plan.path,
-                &plan.device,
-                self.parts.load_timeout,
-            )
-            .map_err(|error| format!("{error:#}"))
-        });
+        let started = self
+            .ensure(Target::Native)
+            .and_then(|()| self.start_worker(generation, &plan));
         let stale = {
             let mut inner = self.lock();
             if inner.generation != generation {
@@ -635,7 +908,10 @@ impl Dictation {
             } else {
                 match started {
                     Ok(worker) => {
-                        let loaded = worker.loaded().clone();
+                        let mut loaded = worker.loaded().clone();
+                        if plan.on_cpu_instead && loaded.fallback.is_none() {
+                            loaded.fallback = inner.cpu_fallback.clone();
+                        }
                         eprintln!(
                             "dictation: {} loaded on {} ({}) in {} ms, warm-up {} ms{}",
                             plan.model.id,
@@ -653,6 +929,7 @@ impl Dictation {
                         inner.last_use = Instant::now();
                         inner.engine = Engine::Ready {
                             model: plan.model.id,
+                            killer: worker.killer(),
                             worker: Some(Box::new(worker)),
                             loaded,
                         };
@@ -670,14 +947,77 @@ impl Dictation {
         self.announce();
     }
 
+    /// Start the worker for load `generation` once the last one is gone,
+    /// letting an unload kill it while it loads, and wait for its model.
+    fn start_worker(&self, generation: u64, plan: &Plan) -> Result<Counted, String> {
+        const OVERTAKEN: &str = "the load was overtaken";
+        if !self.alive.claim(&self.stopping) {
+            return Err(STOPPING.into());
+        }
+        if self.lock().generation != generation {
+            self.alive.release();
+            return Err(OVERTAKEN.into());
+        }
+        let launched = (self.parts.program)().and_then(|program| {
+            WorkerProcess::launch_model(program, &plan.native, &plan.path, &plan.device)
+        });
+        let process = match launched {
+            Ok(process) => process,
+            Err(error) => {
+                self.alive.release();
+                return Err(format!("{error:#}"));
+            }
+        };
+        let mut worker = Counted {
+            process,
+            alive: self.alive.clone(),
+        };
+        let overtaken = {
+            let mut inner = self.lock();
+            if inner.generation != generation || self.stopping.load(Ordering::SeqCst) {
+                true
+            } else {
+                if let Engine::Loading { killer, .. } = &mut inner.engine {
+                    *killer = Some(worker.killer());
+                }
+                false
+            }
+        };
+        if overtaken {
+            return Err(OVERTAKEN.into());
+        }
+        worker
+            .wait_loaded(self.parts.load_timeout)
+            .map_err(|error| format!("{error:#}"))?;
+        Ok(worker)
+    }
+
     /// Take the worker for one transcription, with the language and style
-    /// it runs in: waiting for a load or another transcription, and
-    /// starting a load when the model isn't loaded. A load waited for that
-    /// fails is the answer; a failure found before is retried.
+    /// it runs in: waiting for a load or another transcription (with at
+    /// most [`MAX_WAITING`] others), and starting a load when the model
+    /// isn't loaded. A load waited for that fails is the answer; a failure
+    /// found before is retried.
     fn acquire(
         self: &Arc<Self>,
         language: Option<&str>,
-    ) -> Result<(Box<WorkerProcess>, u64, Option<String>, Style), String> {
+        gone: &dyn Fn() -> bool,
+    ) -> Result<Taken, String> {
+        let mut inner = self.lock();
+        if inner.waiting >= MAX_WAITING {
+            return Err(BUSY.into());
+        }
+        inner.waiting += 1;
+        let (mut inner, taken) = self.wait_for_worker(inner, language, gone);
+        inner.waiting -= 1;
+        taken
+    }
+
+    fn wait_for_worker<'a>(
+        self: &'a Arc<Self>,
+        mut inner: MutexGuard<'a, Inner>,
+        language: Option<&str>,
+        gone: &dyn Fn() -> bool,
+    ) -> (MutexGuard<'a, Inner>, Result<Taken, String>) {
         enum Next {
             Take,
             Wait,
@@ -685,10 +1025,26 @@ impl Dictation {
             Load,
         }
         let mut waited = None;
-        let mut inner = self.lock();
         loop {
             if self.stopping.load(Ordering::SeqCst) {
-                return Err("the server is stopping".into());
+                return (inner, Err(STOPPING.into()));
+            }
+            if gone() {
+                return (inner, Err(GONE.into()));
+            }
+            // A worker that died while idle is let go (it is dead: dropping
+            // it only reaps it), and a new one loaded.
+            let died = match &mut inner.engine {
+                Engine::Ready {
+                    worker: Some(worker),
+                    ..
+                } => worker.ended(),
+                _ => None,
+            };
+            if let Some(how) = died {
+                eprintln!("dictation: the worker had ended ({how}); starting a new one");
+                inner.generation += 1;
+                inner.engine = Engine::Unloaded;
             }
             let generation = inner.generation;
             let next = match &inner.engine {
@@ -713,11 +1069,22 @@ impl Dictation {
                     let language = language
                         .map(String::from)
                         .or_else(|| inner.settings.language.clone());
-                    return Ok((worker, generation, language, inner.settings.style));
+                    let style = inner.settings.style;
+                    return (
+                        inner,
+                        Ok(Taken {
+                            worker,
+                            generation,
+                            language,
+                            style,
+                        }),
+                    );
                 }
-                Next::Fail(reason) => return Err(reason),
+                Next::Fail(reason) => return (inner, Err(reason)),
                 Next::Load => {
-                    self.start_load(&mut inner)?;
+                    if let Err(reason) = self.start_load(&mut inner) {
+                        return (inner, Err(reason));
+                    }
                     waited = Some(inner.generation);
                     continue;
                 }
@@ -730,21 +1097,44 @@ impl Dictation {
         }
     }
 
-    /// Unload the model if it has been idle long enough.
+    /// Unload the model if it has been idle long enough; a worker found
+    /// dead meanwhile fails the engine, saying how it ended.
     fn unload_if_idle(&self) {
-        let unloaded = {
+        let (unloaded, died) = {
             let mut inner = self.lock();
-            let idle = matches!(
-                inner.engine,
+            let died = match &mut inner.engine {
                 Engine::Ready {
-                    worker: Some(_),
+                    worker: Some(worker),
                     ..
-                }
-            );
-            (idle && self.due(inner.settings.unload_after, inner.last_use.elapsed()))
-                .then(|| self.reset(&mut inner))
+                } => worker.ended(),
+                _ => None,
+            };
+            if let Some(how) = died {
+                inner.generation += 1;
+                let reason = format!("the dictation worker stopped while idle ({how})");
+                let dead = match std::mem::replace(&mut inner.engine, Engine::Failed(reason)) {
+                    Engine::Ready { worker, .. } => worker,
+                    _ => None,
+                };
+                self.changed.notify_all();
+                (dead, true)
+            } else {
+                let idle = matches!(
+                    inner.engine,
+                    Engine::Ready {
+                        worker: Some(_),
+                        ..
+                    }
+                );
+                let due = idle && self.due(inner.settings.unload_after, inner.last_use.elapsed());
+                (due.then(|| self.reset(&mut inner, false)).flatten(), false)
+            }
         };
-        if let Some(worker) = unloaded {
+        if died {
+            drop(unloaded);
+            eprintln!("dictation: the worker stopped while idle");
+            self.announce();
+        } else if let Some(worker) = unloaded {
             drop(worker);
             eprintln!("dictation: the model was idle; unloaded");
             self.announce();
@@ -775,18 +1165,24 @@ impl Dictation {
     /// Whether `target` is here already.
     fn present(&self, target: Target) -> bool {
         match target {
-            Target::Native => {
-                native_bundle().is_ok_and(|bundle| fetch::native_ready(&self.state, bundle))
-            }
+            Target::Native => self
+                .parts
+                .native
+                .is_some_and(|bundle| fetch::native_ready(&self.state, bundle)),
             Target::Model(model) => fetch::is_installed(&self.state, model),
         }
     }
 
     /// Download `target`, telling `done`: joining its download when it is
-    /// queued or under way, else queuing it.
+    /// queued or under way, else queuing it. Nothing starts once the
+    /// server stops.
     fn fetch(self: &Arc<Self>, target: Target, done: Done) {
         if self.present(target) {
             done(Ok(()));
+            return;
+        }
+        if self.stopping.load(Ordering::SeqCst) {
+            done(Err(STOPPING.into()));
             return;
         }
         let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
@@ -882,6 +1278,15 @@ impl Dictation {
     }
 }
 
+/// Whether the model runs on a GPU, so a failure of the GPU's backend can
+/// be met by loading it on the CPU: it is loaded, not on the CPU already
+/// by the settings or after a fallback.
+fn on_gpu(inner: &Inner) -> bool {
+    inner.cpu_fallback.is_none()
+        && !matches!(inner.settings.device, Device::Cpu(_))
+        && matches!(&inner.engine, Engine::Ready { loaded, .. } if loaded.fallback.is_none())
+}
+
 /// Unload `dictation`'s model once idle long enough, checking every
 /// `check`, until it is dropped or stops.
 fn watch(dictation: &Weak<Dictation>, check: Duration) {
@@ -894,6 +1299,7 @@ fn watch(dictation: &Weak<Dictation>, check: Duration) {
             return;
         }
         dictation.unload_if_idle();
+        dictation.idle_checks.fetch_add(1, Ordering::SeqCst);
     }
 }
 
