@@ -132,6 +132,9 @@ pub struct FileView {
     /// Whether the loaded patch carries the whole file as context, so the
     /// unchanged code can be shown (false past the patch size limit).
     full_context: bool,
+    /// This pane is the diff's own window (see `window.rs`): it does not
+    /// offer another.
+    separate: bool,
 }
 
 /// What a file pane asks of whoever hosts it.
@@ -245,6 +248,8 @@ impl Default for DiffChoices {
 /// The ⚙ menu's content: Ignore differences, Highlighting differences and
 /// Appearance, each with a check on what is active.
 struct GearMenu {
+    /// "Show diff in separate window"; `None` inside that window.
+    window_label: Option<String>,
     ignore_title: String,
     ignores: Vec<(String, IgnoreMode)>,
     highlight_title: String,
@@ -260,6 +265,17 @@ struct GearMenu {
 
 impl GearMenu {
     fn build(&self, menu: PopupMenu, view: &WeakEntity<FileView>) -> PopupMenu {
+        let mut menu = menu;
+        if let Some(label) = &self.window_label {
+            let view = view.clone();
+            menu = menu
+                .item(
+                    PopupMenuItem::new(label.clone()).on_click(move |_, window, cx| {
+                        let _ = view.update(cx, |this, cx| this.show_in_window(window, cx));
+                    }),
+                )
+                .separator();
+        }
         let mut menu = menu.label(self.ignore_title.clone());
         for (label, ignore) in &self.ignores {
             let (view, ignore) = (view.clone(), *ignore);
@@ -307,6 +323,13 @@ impl GearMenu {
                     }),
             )
     }
+}
+
+/// A diff pane's source and choices, for the diff's own window.
+pub(super) struct SeparateDiff {
+    path: PathBuf,
+    patch: Option<PatchSource>,
+    choices: DiffChoices,
 }
 
 /// What a diff pane runs git for.
@@ -443,6 +466,7 @@ impl FileView {
             line_numbers: true,
             collapse_unchanged: true,
             full_context: false,
+            separate: false,
         };
         // Stat before reading: a write in between shows up as a change.
         let stamp = stamp_of(&this.path);
@@ -697,6 +721,7 @@ impl FileView {
             line_numbers: choices.line_numbers,
             collapse_unchanged: choices.collapsed,
             full_context: false,
+            separate: false,
         };
         this.load_diff(false, window, cx);
         this
@@ -756,6 +781,48 @@ impl FileView {
             self.load_file_anyway(window, cx);
         }
         cx.notify();
+    }
+
+    /// The file this pane shows.
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// What a window needs to show this diff again.
+    pub(super) fn separate_diff(&self) -> SeparateDiff {
+        SeparateDiff {
+            path: self.path.clone(),
+            patch: self.patch.clone(),
+            choices: self.choices(),
+        }
+    }
+
+    /// A pane for `spec`'s diff in its own window.
+    pub(super) fn separate_from(
+        spec: SeparateDiff,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let Some(source) = spec.patch else {
+            return Self::open(spec.path, window, cx);
+        };
+        let mut this = Self::patch_view(
+            source.root,
+            spec.path,
+            source.commit,
+            spec.choices,
+            window,
+            cx,
+        );
+        this.separate = true;
+        this
+    }
+
+    /// The ⚙ menu's "Show diff in separate window".
+    fn show_in_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (origin, main) = (cx.entity(), window.window_handle());
+        // Deferred: the menu's click is still inside this window's update.
+        cx.defer(move |cx| super::window::open(origin, main, cx));
     }
 
     /// The tab title: the file name, marked for diffs and unsaved edits.
@@ -1668,6 +1735,8 @@ impl FileView {
         );
         let gear_title = language::text(cx, "files.viewer.options");
         let gear_menu = GearMenu {
+            window_label: super::window::offers_window(self.diff, self.separate)
+                .then(|| language::text(cx, "files.viewer.separate_window")),
             ignore_title: language::text(cx, "files.viewer.ignore_title"),
             ignores: IgnoreMode::ALL
                 .iter()

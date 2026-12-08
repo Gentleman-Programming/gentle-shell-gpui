@@ -1590,6 +1590,7 @@
   "files.viewer.highlight_chars": "Caracteres",
   "files.viewer.highlight_none": "Ninguno",
   "files.viewer.options": "Opciones del diff",
+  "files.viewer.separate_window": "Mostrar diff en ventana separada",
   "files.viewer.ignore_title": "Ignorar diferencias",
   "files.viewer.ignore_none": "Ninguna",
   "files.viewer.ignore_trim": "Recortar espacios",

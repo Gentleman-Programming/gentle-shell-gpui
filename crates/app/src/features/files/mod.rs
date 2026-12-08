@@ -10,6 +10,7 @@ mod overview;
 mod refs;
 mod tree;
 mod viewer;
+mod window;
 
 pub use changes::{ChangesEvent, ChangesView};
 pub(crate) use listing::list_dir;

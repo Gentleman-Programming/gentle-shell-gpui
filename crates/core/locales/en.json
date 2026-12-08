@@ -1590,6 +1590,7 @@
   "files.viewer.highlight_chars": "Characters",
   "files.viewer.highlight_none": "None",
   "files.viewer.options": "Diff options",
+  "files.viewer.separate_window": "Show diff in separate window",
   "files.viewer.ignore_title": "Ignore differences",
   "files.viewer.ignore_none": "None",
   "files.viewer.ignore_trim": "Trim whitespaces",
