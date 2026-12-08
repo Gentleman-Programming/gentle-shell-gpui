@@ -83,7 +83,7 @@
   "settings.appearance.theme.window_interface": "Window & interface",
   "settings.appearance.theme.transparency": "Transparency",
   "settings.appearance.theme.transparency_hint": "How much the desktop or the theme's background shows through the window.",
-  "settings.appearance.theme.blur": "Blur",
+  "settings.appearance.theme.blur": "Theme blur",
   "settings.appearance.theme.blur_hint": "Blurs the theme's background picture.",
   "settings.appearance.theme.blur_none": "This theme has no background picture to blur.",
   "settings.appearance.theme.blur_hidden": "The theme's decorations are hidden, so there is nothing to blur.",

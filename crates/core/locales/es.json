@@ -83,7 +83,7 @@
   "settings.appearance.theme.window_interface": "Ventana e interfaz",
   "settings.appearance.theme.transparency": "Transparencia",
   "settings.appearance.theme.transparency_hint": "Cuánto se ve el escritorio o el fondo del tema a través de la ventana.",
-  "settings.appearance.theme.blur": "Desenfoque",
+  "settings.appearance.theme.blur": "Desenfoque del tema",
   "settings.appearance.theme.blur_hint": "Desenfoca la imagen de fondo del tema.",
   "settings.appearance.theme.blur_none": "Este tema no tiene una imagen de fondo para desenfocar.",
   "settings.appearance.theme.blur_hidden": "Las decoraciones del tema están ocultas, así que no hay nada que desenfocar.",
