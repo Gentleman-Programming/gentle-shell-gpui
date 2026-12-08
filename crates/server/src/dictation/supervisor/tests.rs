@@ -2086,6 +2086,7 @@ fn the_language_id_model_is_not_deleted_while_a_worker_holds_it() {
 }
 
 /// The identification model placed where it is kept.
+#[cfg(unix)]
 fn place_langid(state: &Path) -> PathBuf {
     let langid = fetch::model_path(state, &catalog::LANGID);
     std::fs::create_dir_all(langid.parent().unwrap()).unwrap();
