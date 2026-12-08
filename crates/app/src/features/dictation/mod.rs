@@ -453,7 +453,7 @@ impl Global for HeardInTests {}
 
 /// Every take started from now on in this test hears `samples` (16 kHz
 /// mono).
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn hear_in_tests(samples: Vec<f32>, cx: &mut App) {
     cx.set_global(HeardInTests(samples));
 }

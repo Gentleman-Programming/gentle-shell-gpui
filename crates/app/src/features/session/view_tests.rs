@@ -7323,6 +7323,7 @@ fn an_empty_transcription_says_so_in_the_composer(cx: &mut TestAppContext) {
 }
 
 /// The dictation shortcut going down, `held` when the system repeats it.
+#[cfg(unix)]
 fn dictation_key_down(held: bool, cx: &mut VisualTestContext) {
     cx.simulate_event(gpui_kit::KeyDownEvent {
         keystroke: gpui_kit::Keystroke::parse("ctrl-shift-space").unwrap(),
@@ -7332,6 +7333,7 @@ fn dictation_key_down(held: bool, cx: &mut VisualTestContext) {
 }
 
 /// The dictation shortcut's key coming up (Ctrl and Shift let go first).
+#[cfg(unix)]
 fn dictation_key_up(cx: &mut VisualTestContext) {
     cx.simulate_event(gpui_kit::KeyUpEvent {
         keystroke: gpui_kit::Keystroke::parse("space").unwrap(),
@@ -7339,6 +7341,7 @@ fn dictation_key_up(cx: &mut VisualTestContext) {
 }
 
 /// Put the composer's cursor at the end of the draft, with the focus.
+#[cfg(unix)]
 fn focus_composer_end(view: &Entity<SessionView>, cx: &mut VisualTestContext) {
     view.update_in(cx, |view, window, cx| {
         view.composer.update(cx, |state, cx| {
@@ -7434,6 +7437,7 @@ fn the_dictation_shortcut_toggles_a_take_into_the_draft(cx: &mut TestAppContext)
 
 /// The server's `dictation_text` for transcription `id`, as the wire
 /// carries it.
+#[cfg(unix)]
 fn dictated(id: &str, text: &str) -> Value {
     json!({"type": "dictation_text", "id": id, "text": text, "ms": 20, "audioMs": 100})
 }

@@ -51,7 +51,7 @@ pub fn set(shortcut: DictationShortcut, cx: &mut App) {
 }
 
 /// The shortcut for a test, without writing the user's settings.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub fn set_for_test(shortcut: DictationShortcut, cx: &mut App) {
     cx.set_global(Chosen(shortcut));
 }

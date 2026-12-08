@@ -53,7 +53,7 @@ pub fn update(cx: &mut App, change: impl FnOnce(&mut BubbleStyle)) {
 }
 
 /// The look for a test, without writing the user's settings.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub fn set_for_test(style: BubbleStyle, cx: &mut App) {
     cx.set_global(Chosen(style));
 }
