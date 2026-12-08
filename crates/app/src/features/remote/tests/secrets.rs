@@ -279,3 +279,105 @@ fn another_machines_secret_shows_here_and_its_answer_goes_back_there(cx: &mut Te
     cx.update(|cx| machines::route(THIS_MACHINE, &gone, cx));
     assert!(matches!(handed(&requests), Incoming::SecretGone { id } if id == ours));
 }
+
+/// T10d D1: who answered another machine's request shown here reaches the
+/// tab following that machine's session, never this machine's tab of a
+/// session with the same id; a request of the same id this machine's
+/// server showed doesn't make that machine's note reach a tab.
+#[gpui_kit::test]
+fn who_answered_another_machines_secret_reaches_its_tab_alone(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("secrets-there-answered");
+    let (from_here, other, from_there) = two_servers(&scratch, cx);
+    let (to_window, requests) = async_channel::unbounded();
+    cx.update(|cx| route_secrets(to_window, cx));
+    let (_here_tab, here) = cx
+        .update(|cx| machines::follow(&at(THIS_MACHINE, "s1"), cx))
+        .unwrap();
+    let (_there_tab, there) = cx
+        .update(|cx| machines::follow(&at(&other.fingerprint, "s1"), cx))
+        .unwrap();
+    sent(&from_here, "attach").expect("the tab here attaches");
+    sent(&from_there, "attach").expect("the tab there attaches");
+    let snapshot = wire::snapshot("s1", json!([]), json!({}), vec![], None);
+    cx.update(|cx| machines::route(THIS_MACHINE, &snapshot, cx));
+    cx.update(|cx| machines::route(&other.fingerprint, &snapshot, cx));
+    let request = json!({"op": "ask", "title": "Secret requested"});
+
+    // Shown from this machine only: that machine's note of the same id
+    // isn't one of ours.
+    let asked = wire::secret("s1", "secret-1", &request);
+    cx.update(|cx| machines::route(THIS_MACHINE, &asked, cx));
+    let _shown_here = handed(&requests);
+    let elsewhere = wire::secret_answered("s1", "secret-1", "Phone");
+    cx.update(|cx| machines::route(&other.fingerprint, &elsewhere, cx));
+    assert!(told(&there).is_empty());
+    assert!(told(&here).is_empty());
+
+    // Shown from that machine too, answered elsewhere: its tab hears who.
+    cx.update(|cx| machines::route(&other.fingerprint, &asked, cx));
+    let _shown_there = handed(&requests);
+    let pixel = wire::secret_answered("s1", "secret-1", "Pixel 8");
+    cx.update(|cx| machines::route(&other.fingerprint, &pixel, cx));
+    assert_eq!(told(&there), [json!("Pixel 8")]);
+    assert!(told(&here).is_empty());
+}
+
+/// Who the tab following the session was told answered its secrets.
+fn told(incoming: &async_channel::Receiver<pi_rpc::Incoming>) -> Vec<Value> {
+    std::iter::from_fn(|| incoming.try_recv().ok())
+        .filter_map(|item| match item {
+            pi_rpc::Incoming::Event(event) if event["type"] == pi_rpc::remote::SECRET_ANSWERED => {
+                Some(event["by"].clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// T10b B2: the app's answer names this computer. Who answered a request
+/// this app showed reaches the tab following its session when another
+/// client answered it; once this app answered it itself, or for a request
+/// it never showed, nothing does.
+#[gpui_kit::test]
+fn who_answered_reaches_the_tab_only_when_another_client_answered(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("secrets-answered");
+    let (from_here, _other, _from_there) = two_servers(&scratch, cx);
+    let (to_window, requests) = async_channel::unbounded();
+    cx.update(|cx| route_secrets(to_window, cx));
+    let (_tab, incoming) = cx
+        .update(|cx| machines::follow(&at(THIS_MACHINE, "s1"), cx))
+        .unwrap();
+    sent(&from_here, "attach").expect("the tab attaches");
+    let snapshot = wire::snapshot("s1", json!([]), json!({}), vec![], None);
+    cx.update(|cx| machines::route(THIS_MACHINE, &snapshot, cx));
+    assert!(told(&incoming).is_empty());
+    let request = json!({"op": "ask", "title": "Secret requested"});
+
+    // Shown here, answered elsewhere: the tab hears who.
+    cx.update(|cx| machines::route(THIS_MACHINE, &wire::secret("s1", "secret-1", &request), cx));
+    let (shown, _reply) = match handed(&requests) {
+        Incoming::ServedSecret { id, reply, .. } => (id, reply),
+        _ => panic!("expected a routed secret request"),
+    };
+    let elsewhere = wire::secret_answered("s1", "secret-1", "Phone");
+    cx.update(|cx| machines::route(THIS_MACHINE, &elsewhere, cx));
+    cx.update(|cx| machines::route(THIS_MACHINE, &wire::secret_gone("s1", "secret-1"), cx));
+    assert!(matches!(handed(&requests), Incoming::SecretGone { id } if id == shown));
+    assert_eq!(told(&incoming), [json!("Phone")]);
+
+    // Answered here: named this computer, and nothing for the tab.
+    cx.update(|cx| machines::route(THIS_MACHINE, &wire::secret("s1", "secret-2", &request), cx));
+    let reply = match handed(&requests) {
+        Incoming::ServedSecret { reply, .. } => reply,
+        _ => panic!("expected a routed secret request"),
+    };
+    reply.send(answered("CANARY-B2", false)).unwrap();
+    let answer = sent(&from_here, "secret_answer").expect("the answer goes back");
+    assert_eq!(answer["by"], wire::BY_THIS_COMPUTER);
+    let ours = wire::secret_answered("s1", "secret-2", wire::BY_THIS_COMPUTER);
+    cx.update(|cx| machines::route(THIS_MACHINE, &ours, cx));
+    // Never shown here.
+    let unseen = wire::secret_answered("s1", "secret-3", "Phone");
+    cx.update(|cx| machines::route(THIS_MACHINE, &unseen, cx));
+    assert!(told(&incoming).is_empty());
+}

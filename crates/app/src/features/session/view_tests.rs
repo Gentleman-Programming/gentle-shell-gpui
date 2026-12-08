@@ -7789,6 +7789,40 @@ fn a_tab_takes_only_its_own_machines_session_secrets(cx: &mut TestAppContext) {
     assert!(!follows(&view, cx, ("SHA256:studio", "t")));
 }
 
+/// T10d D1: a tab following another machine's session, told another
+/// client answered one of its conversation's secrets, says so there too.
+#[cfg(unix)]
+#[gpui::test]
+fn another_machines_secret_answered_elsewhere_is_noted_in_its_tab(cx: &mut TestAppContext) {
+    use gentle_core::transcript::Item;
+    use pi_rpc::remote::relay;
+
+    let (view, cx) = tab(cx);
+    let (server, _socket) = view.update_in(cx, |view, window, cx| {
+        view.remote = Some(crate::features::remote::SessionRef {
+            machine: "SHA256:studio".into(),
+            machine_name: "studio".into(),
+            session: "s".into(),
+            title: "s".into(),
+        });
+        view.follow_stand_in("s", window, cx)
+    });
+    server.deliver(&relay::snapshot("s", json!([]), json!({}), vec![], None));
+    cx.run_until_parked();
+    server.deliver(&relay::secret_answered("s", "secret-1", "Pixel 8"));
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert!(
+            matches!(
+                view.transcript.items.last(),
+                Some(Item::Notice { text, .. }) if text == "Secret answered from Pixel 8"
+            ),
+            "{:?}",
+            view.transcript.items.last()
+        );
+    });
+}
+
 /// T11 R8: a tab following another machine's session never names a pid,
 /// even marked as served by this machine's server: the remote check alone
 /// keeps that machine's agent from matching a local command's ancestors.
@@ -7810,4 +7844,36 @@ fn a_remote_tab_never_names_a_pid_even_when_marked_served(cx: &mut TestAppContex
     server.deliver(&snapshot);
     cx.run_until_parked();
     assert_eq!(view.read_with(cx, |view, _| view.backend_pid()), None);
+}
+
+/// T10b B2: a tab this machine's server serves, told another client
+/// answered one of its conversation's secrets, says so there, by name, so
+/// an answer nobody expected doesn't go unnoticed.
+#[cfg(unix)]
+#[gpui::test]
+fn a_secret_answered_elsewhere_is_noted_in_the_conversation(cx: &mut TestAppContext) {
+    use gentle_core::transcript::Item;
+    use pi_rpc::remote::relay;
+
+    let (view, cx) = tab(cx);
+    let (server, _socket) = view.update_in(cx, |view, window, cx| {
+        view.follow_served(Some("s".into()));
+        view.follow_stand_in("s", window, cx)
+    });
+    server.deliver(&relay::snapshot("s", json!([]), json!({}), vec![], None));
+    cx.run_until_parked();
+    let before = view.read_with(cx, |view, _| view.transcript.items.len());
+    server.deliver(&relay::secret_answered("s", "secret-1", "Phone"));
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.transcript.items.len(), before + 1);
+        assert!(
+            matches!(
+                view.transcript.items.last(),
+                Some(Item::Notice { text, .. }) if text == "Secret answered from Phone"
+            ),
+            "{:?}",
+            view.transcript.items.last()
+        );
+    });
 }

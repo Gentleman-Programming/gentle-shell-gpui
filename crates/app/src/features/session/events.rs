@@ -124,6 +124,13 @@ impl SessionView {
                 }
             }
             Some(pi_rpc::remote::RECONNECTING) => self.reconnecting = true,
+            // Another client answered one of its `gentle-secret` requests:
+            // said here, so an answer nobody expected doesn't go unnoticed.
+            Some(pi_rpc::remote::SECRET_ANSWERED) => {
+                let by = event["by"].as_str().unwrap_or_default();
+                let said = language::text(cx, "secret.answered_from").replace("{}", by);
+                self.note(said, cx);
+            }
             Some("session_info_changed") => {
                 self.session_name = event["name"].as_str().map(str::to_string);
             }
