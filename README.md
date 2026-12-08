@@ -286,13 +286,13 @@ To check a download, compare its SHA-256 with `SHA256SUMS` in the same release. 
 
 ### First run — Setup checks what's missing
 
-On first launch a setup screen checks what the app needs: Node.js, Gentle Shell (`gentle-pi`) and its one-time setup, a signed-in provider, Git, and optionally Engram. What can be installed without your password is installed in place with a live log; what needs `sudo` opens in a terminal tab with the command typed. Nothing touches your system Node or shell profile.
+Releases bring their own Gentle Shell (Node, `gentle-pi` with Pi, and Engram) inside the app, so there's nothing else to install. On first launch a setup screen checks what's still needed: Gentle Shell's one-time setup, a signed-in provider, Git, and optionally Engram (built from source, the app also checks Node.js and Gentle Shell). What can be installed without your password is installed in place with a live log; what needs `sudo` opens in a terminal tab with the command typed. Nothing touches your system Node or shell profile.
 
 ---
 
 ### From source
 
-Needs Gentle Shell, Node.js and Rust 1.88 or newer ([requirements](docs/install.md#requirements)).
+Needs Gentle Shell, Node.js and Rust 1.88 or newer (a source build carries no embedded Gentle Shell) ([requirements](docs/install.md#requirements)).
 
 ```bash
 git clone https://github.com/Gentleman-Programming/gentle-shell-gpui.git
