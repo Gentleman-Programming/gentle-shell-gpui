@@ -5,18 +5,16 @@
 //! nothing here is saved: each `dictation` message is the whole state, the
 //! answer to a request and the push after any change alike.
 //!
-//! Every request carries an id starting with [`ID_PREFIX`], so a refusal
-//! (`error` with that id) is told apart from what Remote access hears. Two
-//! refusals come without one: a download that failed and a device list
-//! that couldn't be made. They are taken here while one of those is under
-//! way ([`Dictation::claims_errors`]); any other error without an id stays
+//! Every request carries an id starting with [`ID_PREFIX`] ([`stamp`]),
+//! and the server echoes it on every error the request gets, late ones (a
+//! download that failed) included. So dictation takes only the errors
+//! whose id starts with it; every other error, with another id or none, is
 //! Remote access's.
 
 use std::collections::BTreeSet;
-use std::time::{Duration, Instant};
 
 use gpui_kit::{App, Global};
-use pi_rpc::remote::dictation::{CatalogEntry, DictationStatus, EngineState};
+use pi_rpc::remote::dictation::{CatalogEntry, DeviceStatus, DictationStatus, EngineState};
 use pi_rpc::remote::relay as wire;
 use serde_json::{Value, json};
 
@@ -28,9 +26,17 @@ mod tests;
 /// What every dictation request's id starts with.
 pub const ID_PREFIX: &str = "dictation:";
 
-/// How long after a Cancel the errors it causes (one per download it
-/// stopped) still come here.
-const CANCEL_ECHO: Duration = Duration::from_secs(10);
+/// What a download request's action is, before its model's id: one id per
+/// model, so its error says which model failed.
+const DOWNLOAD: &str = "download:";
+
+/// What last went wrong with a request of this page.
+enum Problem {
+    /// The server refused it, or couldn't do it, and said why.
+    Refused(String),
+    /// It never left: this machine's server isn't connected.
+    NotSent,
+}
 
 #[derive(Default)]
 pub struct Dictation {
@@ -39,14 +45,18 @@ pub struct Dictation {
     status: Option<DictationStatus>,
     /// The models the server offers.
     catalog: Vec<CatalogEntry>,
-    /// Why the server refused the last request, or couldn't do it.
-    error: Option<String>,
-    /// Models asked for that aren't downloaded yet.
+    /// What went wrong with the last request, if anything.
+    problem: Option<Problem>,
+    /// Models asked for that aren't downloaded yet. Each leaves once a
+    /// status lists it as downloaded, or its download's error comes.
     requested: BTreeSet<String>,
-    /// A new device list was asked for and hasn't come.
-    devices_asked: bool,
-    /// When Cancel was pressed last.
-    cancelled: Option<Instant>,
+    /// Models whose download this page's Cancel stopped: the error that
+    /// says so is expected, not shown.
+    cancelled: BTreeSet<String>,
+    /// A new device list was asked for and hasn't come: the devices known
+    /// when it was asked. It ends with the request's error, or a status
+    /// that lists other devices or has no download under way.
+    devices_asked: Option<Vec<DeviceStatus>>,
 }
 
 impl Global for Dictation {}
@@ -65,8 +75,18 @@ impl Dictation {
         &self.catalog
     }
 
+    /// Why the server refused the last request, or couldn't do it.
     pub fn error(&self) -> Option<&str> {
-        self.error.as_deref()
+        match &self.problem {
+            Some(Problem::Refused(reason)) => Some(reason),
+            _ => None,
+        }
+    }
+
+    /// Whether the last request never left, this machine's server not
+    /// being connected.
+    pub fn not_sent(&self) -> bool {
+        matches!(self.problem, Some(Problem::NotSent))
     }
 
     /// Whether the model `id` was asked for and hasn't arrived yet.
@@ -74,56 +94,77 @@ impl Dictation {
         self.requested.contains(id)
     }
 
-    /// Whether a new device list is on its way.
-    pub fn devices_asked(&self) -> bool {
-        self.devices_asked
+    /// Whether any model asked for hasn't arrived yet.
+    pub fn any_requested(&self) -> bool {
+        !self.requested.is_empty()
     }
 
-    /// Whether an `error` without an id is about dictation: a download is
-    /// asked for or under way, a device list was asked for, or a Cancel was
-    /// pressed a moment ago.
-    fn claims_errors(&self) -> bool {
-        !self.requested.is_empty()
-            || self.devices_asked
-            || self.status.as_ref().is_some_and(|s| s.download.is_some())
-            || self.cancelled.is_some_and(|at| at.elapsed() < CANCEL_ECHO)
+    /// Whether a new device list is on its way.
+    pub fn devices_asked(&self) -> bool {
+        self.devices_asked.is_some()
+    }
+
+    /// The devices the server listed last.
+    fn known_devices(&self) -> Vec<DeviceStatus> {
+        self.status
+            .as_ref()
+            .map(|status| status.devices.clone())
+            .unwrap_or_default()
+    }
+
+    /// Cancel was sent: every model asked for is no longer waited for, and
+    /// the error each one's stopped download brings is expected.
+    fn cancelled_now(&mut self) {
+        let requested = std::mem::take(&mut self.requested);
+        self.cancelled.extend(requested);
     }
 
     /// Take a new status: models that arrived are no longer waited for,
-    /// and devices listed end the wait for them.
+    /// and the wait for devices ends once the list is another, or nothing
+    /// downloads (the engine a listing may need is there).
     fn take_status(&mut self, status: DictationStatus) {
         self.requested
             .retain(|id| !status.installed.iter().any(|installed| installed == id));
-        if self.devices_asked && !status.devices.is_empty() {
-            self.devices_asked = false;
+        if let Some(known) = &self.devices_asked
+            && (status.devices != *known || status.download.is_none())
+        {
+            self.devices_asked = None;
         }
         self.status = Some(status);
     }
 
-    /// Take a refusal of something this page asked.
-    fn take_error(&mut self, message: &str, with_id: bool) {
-        self.error = Some(message.to_string());
-        if !with_id {
-            // What failed without an id was a download or the device list:
-            // whichever was waited for has ended.
-            self.devices_asked = false;
-            if self.status.as_ref().is_none_or(|s| s.download.is_none()) {
-                self.requested.clear();
-            }
+    /// Take the server's refusal of the request whose action (its id after
+    /// [`ID_PREFIX`]) is `action`: whatever that request was waited for
+    /// ends. A download this page cancelled says so without showing it.
+    fn take_error(&mut self, action: &str, reason: &str) {
+        if action == "devices" {
+            self.devices_asked = None;
         }
+        if let Some(model) = action.strip_prefix(DOWNLOAD) {
+            if self.cancelled.remove(model) {
+                return;
+            }
+            self.requested.remove(model);
+        }
+        self.problem = Some(Problem::Refused(reason.to_string()));
     }
 }
 
-/// Send `message` (a `dictation` request) to this machine's server with an
-/// id for `action`; why not, when it isn't connected, shows as the error.
-fn tell(mut message: Value, action: &str, cx: &mut App) -> bool {
+/// `message` with the id of a dictation request for `action`: what the
+/// server echoes on every error it gets.
+fn stamp(mut message: Value, action: &str) -> Value {
     message["id"] = json!(format!("{ID_PREFIX}{action}"));
-    let sent = remote::tell_this_machine(&message, cx);
+    message
+}
+
+/// Send `message` (a `dictation` request) to this machine's server with an
+/// id for `action`; when it isn't connected, that it wasn't sent shows.
+fn tell(message: Value, action: &str, cx: &mut App) -> bool {
+    let sent = remote::tell_this_machine(&stamp(message, action), cx).is_ok();
     let dictation = cx.default_global::<Dictation>();
-    let told = sent.is_ok();
-    dictation.error = sent.err();
+    dictation.problem = (!sent).then_some(Problem::NotSent);
     cx.refresh_windows();
-    told
+    sent
 }
 
 /// Ask how dictation stands and what it offers.
@@ -151,7 +192,7 @@ pub fn unload(cx: &mut App) {
 
 /// Download the catalog model `id` (and the engine, when it's missing).
 pub fn download(id: &str, cx: &mut App) {
-    if tell(wire::dictation_download(id), "download", cx) {
+    if tell(wire::dictation_download(id), &format!("{DOWNLOAD}{id}"), cx) {
         cx.default_global::<Dictation>()
             .requested
             .insert(id.to_string());
@@ -163,35 +204,37 @@ pub fn delete(id: &str, cx: &mut App) {
     tell(wire::dictation_delete(id), "delete", cx);
 }
 
-/// Stop the download under way and those waiting.
+/// Stop the download under way and those waiting (the server cancels them
+/// all at once).
 pub fn cancel(cx: &mut App) {
     if tell(wire::dictation_action("cancel"), "cancel", cx) {
-        let dictation = cx.default_global::<Dictation>();
-        dictation.requested.clear();
-        dictation.cancelled = Some(Instant::now());
+        cx.default_global::<Dictation>().cancelled_now();
     }
 }
 
 /// List the devices again (downloads the engine first when it's missing).
 pub fn find_devices(cx: &mut App) {
     if tell(wire::dictation_action("devices"), "devices", cx) {
-        cx.default_global::<Dictation>().devices_asked = true;
+        let dictation = cx.default_global::<Dictation>();
+        dictation.devices_asked = Some(dictation.known_devices());
     }
 }
 
 /// This machine's server connected: ask how dictation stands and what it
 /// offers, so the page shows it at once.
 pub(crate) fn connected(connection: &pi_rpc::remote::Connection) {
-    for (mut message, action) in [
+    for (message, action) in [
         (wire::dictation(), "status"),
         (wire::dictation_action("catalog"), "catalog"),
     ] {
-        message["id"] = json!(format!("{ID_PREFIX}{action}"));
-        let _ = connection.send(&message);
+        let _ = connection.send(&stamp(message, action));
     }
 }
 
-/// This machine's server went: nothing is known of its dictation.
+/// This machine's server went: nothing is known of its dictation, and
+/// nothing asked of it is waited for any more (models asked for, a device
+/// list, the errors a Cancel brings). The catalog and the last problem
+/// stay: the page says the server isn't answering.
 pub(crate) fn lost(cx: &mut App) {
     if !cx.has_global::<Dictation>() {
         return;
@@ -199,14 +242,17 @@ pub(crate) fn lost(cx: &mut App) {
     let dictation = cx.global_mut::<Dictation>();
     dictation.status = None;
     dictation.requested.clear();
-    dictation.devices_asked = false;
+    dictation.cancelled.clear();
+    dictation.devices_asked = None;
 }
 
-/// Take `message` from this machine's server when it is about dictation;
-/// whether it was.
+/// Take `message` from this machine's server when it is about dictation (a
+/// `dictation` status, the catalog, or an `error` whose id starts with
+/// [`ID_PREFIX`]); whether it was.
 pub(crate) fn heard(message: &Value, cx: &mut App) -> bool {
-    let id = message["id"].as_str();
-    let ours = id.is_some_and(|id| id.starts_with(ID_PREFIX));
+    let action = message["id"]
+        .as_str()
+        .and_then(|id| id.strip_prefix(ID_PREFIX));
     match message["type"].as_str() {
         Some("dictation") => {
             let Some(status) = wire::parse_dictation_status(message) else {
@@ -220,17 +266,12 @@ pub(crate) fn heard(message: &Value, cx: &mut App) -> bool {
             };
             cx.default_global::<Dictation>().catalog = models;
         }
-        Some("error") if ours => {
+        Some("error") => {
+            let Some(action) = action else {
+                return false;
+            };
             let reason = message["message"].as_str().unwrap_or_default();
-            cx.default_global::<Dictation>().take_error(reason, true);
-        }
-        Some("error")
-            if id.is_none()
-                && message.get("session").is_none()
-                && get(cx).is_some_and(Dictation::claims_errors) =>
-        {
-            let reason = message["message"].as_str().unwrap_or_default();
-            cx.default_global::<Dictation>().take_error(reason, false);
+            cx.default_global::<Dictation>().take_error(action, reason);
         }
         _ => return false,
     }

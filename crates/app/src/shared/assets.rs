@@ -178,7 +178,13 @@ gpui_kit::assets::icon_assets!(
         Atom,
         Bug,
         Puzzle,
-        Cat
+        Cat,
+        // Configuration → Dictation: section headers and the engine's state.
+        AudioLines,
+        Languages,
+        Speech,
+        HardDriveDownload,
+        CirclePower
     ]
 );
 
@@ -374,5 +380,46 @@ impl AssetSource for AppAssets {
         paths.sort();
         paths.dedup();
         Ok(paths)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::AssetSource as _;
+    use gpui_kit::assets::IconName;
+
+    use super::AppAssets;
+
+    /// Every icon Configuration › Dictation draws resolves to an embedded
+    /// SVG: one missing from both GPUI Kit's default bundle and
+    /// `ExtraIcons` draws blank.
+    #[test]
+    fn the_dictation_page_s_icons_resolve_to_embedded_assets() {
+        for icon in [
+            IconName::AudioLines,
+            IconName::Languages,
+            IconName::Speech,
+            IconName::HardDriveDownload,
+            IconName::CirclePower,
+            IconName::Cpu,
+            IconName::Gauge,
+            IconName::Download,
+            IconName::Trash,
+            IconName::RefreshCw,
+            IconName::CircleCheck,
+            IconName::CircleAlert,
+            IconName::TriangleAlert,
+            IconName::Minus,
+            IconName::Plus,
+            IconName::X,
+        ] {
+            let path = icon.path();
+            let bytes = AppAssets
+                .load(&path)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| panic!("{path} is not embedded"));
+            assert!(bytes.starts_with(b"<svg"), "{path} is not an SVG");
+        }
     }
 }

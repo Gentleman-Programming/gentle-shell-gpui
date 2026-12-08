@@ -165,27 +165,41 @@ pub struct ModelState {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ModelActions {
     pub download: bool,
-    pub cancel: bool,
+    /// Delete may be pressed.
     pub delete: bool,
+    /// Delete is on the row, pressable or not (shown refused, with why,
+    /// while the engine holds the model).
+    pub show_delete: bool,
     /// Make it the active model.
     pub choose: bool,
 }
 
-/// What a catalog model's row offers in `state`: Cancel while its download
-/// runs or waits, Download while it is neither there nor coming, Delete
-/// once it is there unless the engine holds it (the server refuses that:
-/// unload first), and Use once it is there and not already the active one.
+/// What a catalog model's row offers in `state`: Download while it is
+/// neither there nor coming; Delete once it is there and not coming,
+/// refused while the engine holds it (the server refuses that: unload
+/// first); and Use once it is there and not already the active one. A
+/// model coming offers nothing on its row: the section's single Cancel
+/// downloads ([`cancel_downloads`]) stops it, as the server cancels every
+/// download at once.
 pub fn model_actions(state: ModelState) -> ModelActions {
     if !state.connected {
         return ModelActions::default();
     }
     let coming = state.downloading || state.waiting;
+    let show_delete = state.installed && !coming;
     ModelActions {
         download: !state.installed && !coming,
-        cancel: coming,
-        delete: state.installed && !coming && !state.in_use,
+        delete: show_delete && !state.in_use,
+        show_delete,
         choose: state.installed && !coming && !state.active,
     }
+}
+
+/// Whether the catalog offers Cancel downloads: a download is under way
+/// (`downloading`, any target, the engine's included) or one this page
+/// asked for waits its turn (`waiting`), and the server answers.
+pub fn cancel_downloads(downloading: bool, waiting: bool, connected: bool) -> bool {
+    connected && (downloading || waiting)
 }
 
 #[cfg(test)]
@@ -293,6 +307,15 @@ mod tests {
     }
 
     #[test]
+    fn cancel_downloads_shows_while_anything_is_coming_and_the_server_answers() {
+        assert!(cancel_downloads(true, false, true));
+        assert!(cancel_downloads(false, true, true));
+        assert!(cancel_downloads(true, true, true));
+        assert!(!cancel_downloads(false, false, true));
+        assert!(!cancel_downloads(true, true, false));
+    }
+
+    #[test]
     fn each_model_row_offers_what_its_state_allows() {
         let base = ModelState {
             connected: true,
@@ -306,7 +329,8 @@ mod tests {
                 ..ModelActions::default()
             }
         );
-        // Coming (arriving or waiting): only Cancel.
+        // Coming (arriving or waiting): nothing on its row (the section's
+        // Cancel downloads stops it), not even a Delete.
         for coming in [
             ModelState {
                 downloading: true,
@@ -317,12 +341,14 @@ mod tests {
                 ..base
             },
         ] {
+            assert_eq!(model_actions(coming), ModelActions::default());
+            // Downloaded once and coming again (being replaced): no Delete.
             assert_eq!(
-                model_actions(coming),
-                ModelActions {
-                    cancel: true,
-                    ..ModelActions::default()
-                }
+                model_actions(ModelState {
+                    installed: true,
+                    ..coming
+                }),
+                ModelActions::default()
             );
         }
         // There: Use and Delete.
@@ -334,6 +360,7 @@ mod tests {
             model_actions(installed),
             ModelActions {
                 delete: true,
+                show_delete: true,
                 choose: true,
                 ..ModelActions::default()
             }
@@ -347,16 +374,20 @@ mod tests {
             model_actions(active),
             ModelActions {
                 delete: true,
+                show_delete: true,
                 ..ModelActions::default()
             }
         );
-        // Held by the engine: no Delete (unload first).
+        // Held by the engine: Delete shown but refused (unload first).
         assert_eq!(
             model_actions(ModelState {
                 in_use: true,
                 ..active
             }),
-            ModelActions::default()
+            ModelActions {
+                show_delete: true,
+                ..ModelActions::default()
+            }
         );
         // The server gone: nothing.
         assert_eq!(

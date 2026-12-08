@@ -470,7 +470,9 @@ pub(crate) fn this_machine_connected(connection: &pi_rpc::remote::Connection, cx
     crate::features::dictation::connected(connection);
 }
 
-/// This machine's server went: nothing listens that the app can tell.
+/// This machine's server went: nothing listens that the app can tell, and
+/// dictation forgets how it stood and stops waiting for what it asked
+/// (`dictation::lost`).
 pub(crate) fn this_machine_lost(cx: &mut App) {
     crate::features::dictation::lost(cx);
     if !cx.has_global::<Remote>() {
@@ -487,10 +489,14 @@ pub(crate) fn this_machine_lost(cx: &mut App) {
     }
 }
 
-/// Take `message` from this machine's server when it is about its host;
-/// whether it was.
+/// Take `message` from this machine's server when it is about its host or
+/// its dictation; whether it was. Dictation takes its statuses, its catalog
+/// and only the `error`s whose id starts with `dictation:`
+/// (`dictation::ID_PREFIX`); every other error is Remote access's, as if
+/// dictation weren't there.
 pub(crate) fn heard_from_this_machine(message: &Value, cx: &mut App) -> bool {
-    // Dictation's answers first: its refusals are `error`s too.
+    // Dictation's answers first: its refusals are `error`s too, told apart
+    // by their id.
     if crate::features::dictation::heard(message, cx) {
         return true;
     }

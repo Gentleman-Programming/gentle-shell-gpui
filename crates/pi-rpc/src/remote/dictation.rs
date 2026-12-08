@@ -103,8 +103,11 @@ pub enum EngineState {
     Failed(String),
 }
 
-/// A download under way: `target` is `native` (the transcribe.cpp engine)
-/// or a model id.
+/// The download target that names the transcribe.cpp engine itself.
+pub const ENGINE_TARGET: &str = "native";
+
+/// A download under way: `target` is [`ENGINE_TARGET`] (the transcribe.cpp
+/// engine) or a model id.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DownloadStatus {
     pub target: String,

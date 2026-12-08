@@ -1,6 +1,7 @@
 //! Dictation: how this machine turns speech into text, for the desktop
 //! composer and the phone. The engine; the model catalog (size, word error
-//! rate, languages, license; Download, Cancel, Use, Delete); the device
+//! rate, languages, license; Download, Use, Delete, and one Cancel
+//! downloads for all, as the server cancels them together); the device
 //! (Automatic, each GPU the engine found, or the CPU with a thread cap);
 //! how long the model stays loaded and how it stands now (Load now,
 //! Unload); the spoken language; and the text style. Everything here is
@@ -17,8 +18,8 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use pi_rpc::remote::dictation::{
-    CatalogEntry, Device, DeviceStatus, DictationSettings, DictationStatus, Engine, EngineState,
-    MAX_THREADS, Style, UnloadAfter,
+    CatalogEntry, Device, DeviceStatus, DictationSettings, DictationStatus, ENGINE_TARGET, Engine,
+    EngineState, MAX_THREADS, Style, UnloadAfter,
 };
 use serde_json::json;
 
@@ -135,12 +136,14 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// What applies to the whole page: the server hasn't answered, or why
-    /// it refused the last request.
+    /// What applies to the whole page: the server hasn't answered, the
+    /// last request wasn't sent (the server isn't connected), or why the
+    /// server refused it.
     pub(super) fn dictation_notes(&self, cx: &mut Context<Self>) -> Option<Div> {
         let error = dictation::get(cx).and_then(|d| d.error().map(str::to_string));
+        let not_sent = dictation::get(cx).is_some_and(Dictation::not_sent);
         let waiting = status(cx).is_none();
-        if !waiting && error.is_none() {
+        if !waiting && !not_sent && error.is_none() {
             return None;
         }
         Some(
@@ -165,6 +168,12 @@ impl SettingsView {
                                     .on_click(|_, _, cx| dictation::refresh(cx)),
                             ),
                     )
+                })
+                .when(not_sent, |notes| {
+                    notes.child(note(
+                        Tone::Info,
+                        language::text(cx, "settings.dictation.not_sent"),
+                    ))
                 })
                 .children(error.map(|error| {
                     note(
@@ -226,6 +235,11 @@ impl SettingsView {
         let catalog: Vec<CatalogEntry> = state.catalog().to_vec();
         let status = state.status().cloned();
         let requested: Vec<bool> = catalog.iter().map(|m| state.requested(&m.id)).collect();
+        let can_cancel = rules::cancel_downloads(
+            status.as_ref().is_some_and(|s| s.download.is_some()),
+            state.any_requested(),
+            status.is_some(),
+        );
         let section = model_section(cx);
         if catalog.is_empty() {
             return section.child(empty_catalog(cx));
@@ -236,13 +250,31 @@ impl SettingsView {
             .enumerate()
             .map(|(ix, (model, requested))| model_row(ix, model, status.as_ref(), requested, cx))
             .collect::<Vec<_>>();
-        section.children(rows).child(
-            div()
-                .pt_2()
-                .text_xs()
-                .text_color(ui::faint())
-                .child(language::text(cx, "settings.dictation.model.wer_hint")),
-        )
+        section
+            .children(rows)
+            .when(can_cancel, |section| {
+                section.child(
+                    actions().child(
+                        ActionButton::new("dictation-cancel-downloads")
+                            .debug_selector(|| "dictation-cancel-downloads".into())
+                            .secondary()
+                            .small()
+                            .icon(Icon::new(IconName::X))
+                            .label(language::text(
+                                cx,
+                                "settings.dictation.model.cancel_downloads",
+                            ))
+                            .on_click(|_, _, cx| dictation::cancel(cx)),
+                    ),
+                )
+            })
+            .child(
+                div()
+                    .pt_2()
+                    .text_xs()
+                    .text_color(ui::faint())
+                    .child(language::text(cx, "settings.dictation.model.wer_hint")),
+            )
     }
 
     /// The device: Automatic, each GPU the engine found, or the CPU (with
@@ -314,13 +346,15 @@ impl SettingsView {
                 |_, _, _| {},
             ));
         }
-        let threads = match &device {
+        // The CPU's thread cap while the CPU is chosen (`None` inside: the
+        // engine's default).
+        let cpu_threads = match &device {
             Device::Cpu(threads) => Some(*threads),
             _ => None,
         };
         list = list.child(choice(
             "dictation-device-cpu",
-            threads.is_some(),
+            cpu_threads.is_some(),
             connected,
             language::text(cx, "settings.dictation.device.cpu"),
             Some(language::text(cx, "settings.dictation.device.cpu_hint")),
@@ -342,7 +376,7 @@ impl SettingsView {
                     .child(language::text(cx, "settings.dictation.device.none_found")),
             )
         })
-        .children(threads.map(|threads| threads_row(threads, connected, cx)))
+        .children(cpu_threads.map(|threads| threads_row(threads, connected, cx)))
         .child(
             actions().child(
                 ActionButton::new("dictation-find-devices")
@@ -631,16 +665,6 @@ fn model_row(
     .join(" · ");
     let id = model.id.clone();
     let mut buttons = h_flex().flex_none().gap_1().items_center();
-    if can.cancel {
-        buttons = buttons.child(
-            ActionButton::new(("dictation-model-cancel", ix))
-                .debug_selector(move || format!("dictation-model-cancel-{ix}"))
-                .ghost()
-                .small()
-                .label(language::text(cx, "settings.dictation.model.cancel"))
-                .on_click(|_, _, cx| dictation::cancel(cx)),
-        );
-    }
     if can.download {
         let id = id.clone();
         buttons = buttons.child(
@@ -653,7 +677,7 @@ fn model_row(
                 .on_click(move |_, _, cx| dictation::download(&id, cx)),
         );
     }
-    if installed && !waiting && downloading.is_none() {
+    if can.show_delete {
         let delete_id = id.clone();
         buttons = buttons.child(
             ActionButton::new(("dictation-model-delete", ix))
@@ -692,7 +716,7 @@ fn model_row(
             rules::download_fraction(download.done, download.total),
         ))
     } else if waiting {
-        Some(match download.filter(|d| d.target == "native") {
+        Some(match download.filter(|d| d.target == ENGINE_TARGET) {
             Some(engine) => progress(
                 language::text(cx, "settings.dictation.model.engine_first")
                     .replace("{}", &rules::download_progress(engine.done, engine.total)),
@@ -1023,7 +1047,7 @@ mod tests {
             "dictation-unload",
             "dictation-find-devices",
             "dictation-model-delete-0",
-            "dictation-model-cancel-1",
+            "dictation-cancel-downloads",
             "dictation-model-download-2",
             "dictation-threads-more",
         ];

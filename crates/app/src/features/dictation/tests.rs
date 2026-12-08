@@ -1,6 +1,7 @@
 use gpui_kit::TestAppContext;
 use pi_rpc::remote::dictation::{
-    CatalogEntry, DictationSettings, DictationStatus, DownloadStatus, EngineState,
+    CatalogEntry, DeviceStatus, DictationSettings, DictationStatus, DownloadStatus, ENGINE_TARGET,
+    EngineState,
 };
 use pi_rpc::remote::relay as wire;
 use serde_json::{Value, json};
@@ -98,22 +99,221 @@ fn a_refusal_of_a_dictation_request_never_shows_under_paired_devices(cx: &mut Te
     );
 }
 
+/// While a download runs and a device list is asked for, an error without
+/// an id is still Remote access's: a revoke that failed reaches Paired
+/// devices, and dictation shows nothing.
 #[gpui::test]
-fn a_failed_download_without_an_id_is_dictation_s_while_one_runs(cx: &mut TestAppContext) {
+fn a_revoke_error_during_a_download_reaches_paired_devices(cx: &mut TestAppContext) {
     cx.update(|cx| remote::load(None, None, false, cx));
+    cx.update(|cx| {
+        let dictation = cx.default_global::<super::Dictation>();
+        dictation.requested.insert("whisper-small-q5_k_m".into());
+        dictation.devices_asked = Some(Vec::new());
+    });
     assert!(hear(
         wire::dictation_status(&status(&[], Some("whisper-small-q5_k_m"))),
         cx
     ));
     assert!(hear(
-        json!({"type": "error", "message": "could not download Whisper small: timed out"}),
+        json!({"type": "error", "message": "could not revoke the device"}),
+        cx
+    ));
+    assert_eq!(
+        devices_error(cx).as_deref(),
+        Some("could not revoke the device")
+    );
+    assert_eq!(dictation_error(cx), None);
+    // Nothing dictation waited for ended because of it.
+    cx.update(|cx| {
+        let dictation = get(cx).unwrap();
+        assert!(dictation.requested("whisper-small-q5_k_m"));
+        assert!(dictation.devices_asked());
+    });
+}
+
+/// Dictation takes only errors whose id starts with `dictation:`; any other
+/// id, or none, is never dictation's, even with a download asked for, a
+/// device list asked for and a Cancel just sent.
+#[gpui::test]
+fn dictation_errors_without_the_dictation_prefix_are_not_taken(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        let mut dictation = super::Dictation::default();
+        dictation.requested.insert("whisper-base-q5_k_m".into());
+        dictation.devices_asked = Some(Vec::new());
+        dictation.cancelled.insert("whisper-small-q5_k_m".into());
+        cx.set_global(dictation);
+    });
+    for error in [
+        json!({"type": "error", "message": "the download was cancelled"}),
+        json!({"type": "error", "id": "download", "message": "timed out"}),
+        json!({"type": "error", "id": "pair-1", "message": "no code"}),
+        json!({"type": "error", "id": "Dictation:devices", "message": "no"}),
+        json!({"type": "error", "id": 7, "message": "no"}),
+    ] {
+        assert!(
+            !cx.update(|cx| super::heard(&error, cx)),
+            "dictation took {error}"
+        );
+    }
+    assert_eq!(dictation_error(cx), None);
+    cx.update(|cx| {
+        let dictation = get(cx).unwrap();
+        assert!(dictation.requested("whisper-base-q5_k_m"));
+        assert!(dictation.devices_asked());
+    });
+}
+
+/// A failed download says why under the page, and its model is no longer
+/// waited for; a failed device list ends the wait for it.
+#[gpui::test]
+fn requested_and_devices_asked_clear_on_their_own_error(cx: &mut TestAppContext) {
+    cx.update(|cx| remote::load(None, None, false, cx));
+    cx.update(|cx| {
+        let dictation = cx.default_global::<super::Dictation>();
+        dictation.requested.insert("whisper-small-q5_k_m".into());
+        dictation.requested.insert("whisper-base-q5_k_m".into());
+        dictation.devices_asked = Some(Vec::new());
+    });
+    assert!(hear(
+        json!({"type": "error", "id": "dictation:download:whisper-small-q5_k_m",
+            "message": "could not download Whisper small: timed out"}),
         cx
     ));
     assert_eq!(
         dictation_error(cx).as_deref(),
         Some("could not download Whisper small: timed out")
     );
+    cx.update(|cx| {
+        let dictation = get(cx).unwrap();
+        assert!(!dictation.requested("whisper-small-q5_k_m"));
+        // Another model's request is untouched.
+        assert!(dictation.requested("whisper-base-q5_k_m"));
+        assert!(dictation.devices_asked());
+    });
+    assert!(hear(
+        json!({"type": "error", "id": "dictation:devices",
+            "message": "the engine could not start"}),
+        cx
+    ));
+    cx.update(|cx| assert!(!get(cx).unwrap().devices_asked()));
+    assert_eq!(
+        dictation_error(cx).as_deref(),
+        Some("the engine could not start")
+    );
     assert_eq!(devices_error(cx), None);
+}
+
+fn gpu(id: &str) -> DeviceStatus {
+    DeviceStatus {
+        id: id.into(),
+        name: "Vulkan0".into(),
+        description: "NVIDIA GeForce RTX 5060 Laptop GPU".into(),
+        kind: "vulkan".into(),
+        device_type: "gpu".into(),
+        memory_total: 8 << 30,
+    }
+}
+
+/// The wait for a device list ends with a status that lists other devices
+/// than were known when it was asked, or one with no download under way
+/// (the listing's answer); a download's progress alone doesn't end it.
+/// Losing the server ends every wait.
+#[gpui::test]
+fn devices_asked_clears_once_a_status_shows_the_list_refreshed(cx: &mut TestAppContext) {
+    cx.update(|cx| remote::load(None, None, false, cx));
+    let with = |devices: Vec<DeviceStatus>, download: Option<&str>| DictationStatus {
+        devices,
+        ..status(&[], download)
+    };
+    assert!(hear(
+        wire::dictation_status(&with(vec![gpu("a")], None)),
+        cx
+    ));
+    let ask = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let dictation = cx.global_mut::<super::Dictation>();
+            dictation.devices_asked = Some(dictation.known_devices());
+        })
+    };
+
+    // The same devices, while the engine downloads: still waiting.
+    ask(cx);
+    assert!(hear(
+        wire::dictation_status(&with(vec![gpu("a")], Some(ENGINE_TARGET))),
+        cx
+    ));
+    cx.update(|cx| assert!(get(cx).unwrap().devices_asked()));
+    // Another list, even mid-download: refreshed.
+    assert!(hear(
+        wire::dictation_status(&with(vec![gpu("a"), gpu("b")], Some(ENGINE_TARGET))),
+        cx
+    ));
+    cx.update(|cx| assert!(!get(cx).unwrap().devices_asked()));
+
+    // The same list with nothing downloading: the listing answered.
+    ask(cx);
+    assert!(hear(
+        wire::dictation_status(&with(vec![gpu("a"), gpu("b")], None)),
+        cx
+    ));
+    cx.update(|cx| assert!(!get(cx).unwrap().devices_asked()));
+    // An empty list answered: not waited for forever either.
+    ask(cx);
+    assert!(hear(wire::dictation_status(&with(Vec::new(), None)), cx));
+    cx.update(|cx| assert!(!get(cx).unwrap().devices_asked()));
+
+    // The server went: nothing is waited for.
+    ask(cx);
+    cx.update(|cx| {
+        cx.global_mut::<super::Dictation>()
+            .requested
+            .insert("whisper-base-q5_k_m".into());
+    });
+    cx.update(remote::this_machine_lost);
+    cx.update(|cx| {
+        let dictation = get(cx).unwrap();
+        assert!(!dictation.devices_asked());
+        assert!(!dictation.requested("whisper-base-q5_k_m"));
+    });
+}
+
+/// What the user's own Cancel stops answers with each download's id: no
+/// danger error, and not Remote access's either. A real failure after it
+/// still shows.
+#[gpui::test]
+fn the_user_s_own_cancel_echo_is_not_shown_as_an_error(cx: &mut TestAppContext) {
+    cx.update(|cx| remote::load(None, None, false, cx));
+    cx.update(|cx| {
+        let dictation = cx.default_global::<super::Dictation>();
+        dictation.requested.insert("whisper-small-q5_k_m".into());
+        dictation.requested.insert("whisper-base-q5_k_m".into());
+        // As `cancel` leaves it once sent.
+        dictation.cancelled_now();
+    });
+    for model in ["whisper-small-q5_k_m", "whisper-base-q5_k_m"] {
+        assert!(hear(
+            json!({"type": "error", "id": format!("dictation:download:{model}"),
+                "message": "the download was cancelled"}),
+            cx
+        ));
+    }
+    assert_eq!(dictation_error(cx), None);
+    assert_eq!(devices_error(cx), None);
+    // Downloaded again later, its failure is shown.
+    cx.update(|cx| {
+        cx.global_mut::<super::Dictation>()
+            .requested
+            .insert("whisper-base-q5_k_m".into());
+    });
+    assert!(hear(
+        json!({"type": "error", "id": "dictation:download:whisper-base-q5_k_m",
+            "message": "the checksum did not match"}),
+        cx
+    ));
+    assert_eq!(
+        dictation_error(cx).as_deref(),
+        Some("the checksum did not match")
+    );
 }
 
 /// What the page sends reaches this machine's server as the relay's
@@ -189,12 +389,12 @@ fn the_page_s_requests_reach_the_server_with_dictation_ids(cx: &mut TestAppConte
     assert_eq!(
         next(),
         json!({"type": "dictation", "action": "download", "model": "whisper-small-q5_k_m",
-            "id": "dictation:download"})
+            "id": "dictation:download:whisper-small-q5_k_m"})
     );
     cx.update(|cx| assert!(get(cx).unwrap().requested("whisper-small-q5_k_m")));
     // Still waiting behind the engine's download.
     assert!(hear(
-        wire::dictation_status(&status(&[], Some("native"))),
+        wire::dictation_status(&status(&[], Some(ENGINE_TARGET))),
         cx
     ));
     cx.update(|cx| assert!(get(cx).unwrap().requested("whisper-small-q5_k_m")));
@@ -216,26 +416,39 @@ fn the_page_s_requests_reach_the_server_with_dictation_ids(cx: &mut TestAppConte
         assert!(!dictation.requested("whisper-base-q5_k_m"));
         assert_eq!(dictation.error(), None);
     });
-    // What Cancel stopped answers without an id: dictation's, not Remote
-    // access's.
+    // What Cancel stopped answers with the download's id: dictation's,
+    // shown neither as its error nor as Remote access's.
     assert!(hear(
-        json!({"type": "error", "message": "the download was cancelled"}),
+        json!({"type": "error", "id": "dictation:download:whisper-base-q5_k_m",
+            "message": "the download was cancelled"}),
         cx
     ));
+    assert_eq!(dictation_error(cx), None);
     assert_eq!(devices_error(cx), None);
 }
 
-/// Not connected, a request says why instead of vanishing.
+/// Not connected, a request says it wasn't sent, apart from what the server
+/// refuses, instead of vanishing.
 #[gpui::test]
-fn a_request_while_the_server_is_away_says_why(cx: &mut TestAppContext) {
+fn a_request_while_the_server_is_away_says_it_was_not_sent(cx: &mut TestAppContext) {
     cx.update(|cx| remote::load(None, None, false, cx));
     cx.update(|cx| super::download("whisper-base-q5_k_m", cx));
     cx.update(|cx| {
         let dictation = get(cx).unwrap();
-        assert_eq!(
-            dictation.error(),
-            Some("this machine's gentle-shell-server isn't connected")
-        );
+        assert!(dictation.not_sent());
+        assert_eq!(dictation.error(), None);
         assert!(!dictation.requested("whisper-base-q5_k_m"));
+    });
+    cx.update(super::find_devices);
+    cx.update(|cx| assert!(!get(cx).unwrap().devices_asked()));
+    // A refusal heard later replaces it.
+    assert!(hear(
+        json!({"type": "error", "id": "dictation:preload", "message": "no model is chosen"}),
+        cx
+    ));
+    cx.update(|cx| {
+        let dictation = get(cx).unwrap();
+        assert!(!dictation.not_sent());
+        assert_eq!(dictation.error(), Some("no model is chosen"));
     });
 }
