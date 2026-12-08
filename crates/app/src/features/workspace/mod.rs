@@ -1119,6 +1119,22 @@ impl Workspace {
             return;
         };
         let item = factory(path.clone(), window, cx);
+        // The diff's ✎ opens the file where its change is.
+        if let Ok(view) = item
+            .view
+            .clone()
+            .downcast::<crate::features::files::FileView>()
+        {
+            cx.subscribe_in(
+                &view,
+                window,
+                |this, _, event: &crate::features::files::FileViewEvent, window, cx| {
+                    let crate::features::files::FileViewEvent::OpenAt { path, line } = event;
+                    this.open_file_at(path.clone(), Some(*line), window, cx);
+                },
+            )
+            .detach();
+        }
         let id = self.file_pane(item, path, cx);
         self.place_preview(id, window, cx);
     }

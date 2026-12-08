@@ -17,13 +17,16 @@ use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use gentle_core::diff_changes::{self, Change, Side};
 use gentle_core::header_layout::{HeaderBudget, needs_action_row};
 use gentle_core::preview::{self, Fit, Limits};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::diff::{
-    Diff, DiffFile, DiffFileStatus, DiffHoverHighlight, DiffMode, DiffState,
+    Diff, DiffFile, DiffFileStatus, DiffHoverHighlight, DiffInlineUnit, DiffLinePosition, DiffMode,
+    DiffSide, DiffState,
 };
 use gpui_kit::component::input::{Editor, EditorState, InputEvent, Rope, RopeExt as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::text::{FrontmatterPlugin, MarkdownExtensions, TextView, TextViewState};
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
@@ -35,7 +38,7 @@ use crate::shared::language;
 use crate::shared::pane::{CloseViewer, ShowInPane};
 use crate::shared::ui;
 
-actions!(file_view, [Save]);
+actions!(file_view, [Save, NextChange, PreviousChange]);
 
 /// Key context of a file pane, where ⌘S saves.
 const CONTEXT: &str = "GentleFileView";
@@ -101,7 +104,39 @@ pub struct FileView {
     /// Long diff lines wrap; `None` follows the mode (Split wraps, so the
     /// new side stays in view) until the header's wrap button picks.
     diff_wrap: Option<bool>,
+    /// A diff's differences, in file order (see [`diff_changes`]).
+    changes: Vec<Change>,
+    /// The change the buttons and keys last reached, or the last line
+    /// clicked belongs to; `None` until either.
+    current: Option<usize>,
+    /// The diff file's path in the kit's document, to address its lines.
+    diff_key: SharedString,
+    /// The work tree diff's short HEAD hash; `None` without a commit.
+    head: Option<String>,
+    /// What inline highlighting marks inside a changed line: `None` is whole
+    /// lines only. Kept across diffs like `diff_mode`.
+    inline_unit: Option<DiffInlineUnit>,
 }
+
+/// What a file pane asks of whoever hosts it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileViewEvent {
+    /// A diff's ✎: open the local file in the editor with the cursor at
+    /// `line` (1-based).
+    OpenAt { path: PathBuf, line: u32 },
+}
+
+impl EventEmitter<FileViewEvent> for FileView {}
+
+/// A diff's highlighting units, in menu order: whole lines, words, characters.
+const INLINE_UNITS: [(&str, Option<DiffInlineUnit>); 3] = [
+    ("files.viewer.highlight_lines", None),
+    ("files.viewer.highlight_words", Some(DiffInlineUnit::Word)),
+    (
+        "files.viewer.highlight_chars",
+        Some(DiffInlineUnit::Character),
+    ),
+];
 
 /// What a diff pane runs git for.
 #[derive(Clone)]
@@ -227,6 +262,11 @@ impl FileView {
             header_width: Rc::default(),
             diff_mode: DiffMode::Unified,
             diff_wrap: None,
+            changes: Vec::new(),
+            current: None,
+            diff_key: SharedString::default(),
+            head: None,
+            inline_unit: Some(DiffInlineUnit::Word),
         };
         // Stat before reading: a write in between shows up as a change.
         let stamp = stamp_of(&this.path);
@@ -384,6 +424,8 @@ impl FileView {
     crate::app::shortcuts::define_shortcuts! {
         bind_keys, shortcut_catalog;
         ("File editor", "Save file", if cfg!(target_os = "macos") { "cmd-s" } else { "ctrl-s" }, Save, Some(CONTEXT)),
+        ("File editor", "Next change in a diff", "f7", NextChange, Some(CONTEXT)),
+        ("File editor", "Previous change in a diff", "shift-f7", PreviousChange, Some(CONTEXT)),
     }
 
     /// Show `git diff HEAD -- path` for a file in the repository at `root`
@@ -449,6 +491,11 @@ impl FileView {
             header_width: Rc::default(),
             diff_mode: DiffMode::Unified,
             diff_wrap: None,
+            changes: Vec::new(),
+            current: None,
+            diff_key: SharedString::default(),
+            head: None,
+            inline_unit: Some(DiffInlineUnit::Word),
         };
         this.load_diff(false, window, cx);
         this
@@ -467,13 +514,23 @@ impl FileView {
                 .background_executor()
                 .spawn(async move {
                     let PatchSource { root, rel, commit } = source;
+                    let head = commit
+                        .is_none()
+                        .then(|| git(&root, &["rev-parse", "--short", "HEAD"]))
+                        .flatten()
+                        .map(|hash| hash.trim().to_string());
                     let patch = match commit {
                         Some((hash, parent)) => {
                             load_commit_patch(&root, &abs, &hash, parent.as_deref(), asked)
                         }
                         None => load_patch(&root, &abs, &rel, asked),
                     }?;
-                    Ok((parse_patch(&patch)?, patch.len() as u64))
+                    Ok(Patch {
+                        file: parse_patch(&patch)?,
+                        size: patch.len() as u64,
+                        changes: diff_changes::changes(&patch),
+                        head,
+                    })
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -553,11 +610,161 @@ impl FileView {
         self.diff_wrap.unwrap_or(self.diff_mode == DiffMode::Split)
     }
 
+    /// What inline highlighting marks in changed lines (see `inline_unit`).
+    pub fn inline_unit(&self) -> Option<DiffInlineUnit> {
+        self.inline_unit
+    }
+
+    /// Mark changed lines whole (`None`), by word or by character.
+    pub fn set_inline_unit(&mut self, unit: Option<DiffInlineUnit>, cx: &mut Context<Self>) {
+        self.inline_unit = unit;
+        if let Body::Diff(state) = &self.body {
+            state.update(cx, |state, cx| state.set_inline_unit(unit, cx));
+        }
+        cx.notify();
+    }
+
+    /// Move to the next or previous change, wrapping, and scroll to it.
+    fn step_change(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(at) = diff_changes::step(self.current, self.changes.len(), forward) else {
+            return;
+        };
+        self.current = Some(at);
+        let (side, line) = self.changes[at].focus();
+        let side = match side {
+            Side::Original => DiffSide::Original,
+            Side::Local => DiffSide::Modified,
+        };
+        if let Body::Diff(state) = &self.body {
+            let position = DiffLinePosition::new(self.diff_key.clone(), side, line as usize);
+            state.update(cx, |state, cx| state.scroll_to_line(position, cx));
+        }
+        cx.notify();
+    }
+
+    fn next_change(&mut self, _: &NextChange, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_change(true, cx);
+    }
+
+    fn previous_change(&mut self, _: &PreviousChange, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_change(false, cx);
+    }
+
+    /// A line clicked in the diff makes its change the current one.
+    fn select_line(&mut self, position: &DiffLinePosition) {
+        let side = match position.side() {
+            DiffSide::Original => Side::Original,
+            DiffSide::Modified => Side::Local,
+        };
+        let line = u32::try_from(position.line()).unwrap_or(u32::MAX);
+        if let Some(at) = diff_changes::nearest(&self.changes, side, line) {
+            self.current = Some(at);
+        }
+    }
+
+    /// Why the ✎ is off, or `None` when it can open the local file: commit
+    /// diffs compare history, and a deleted file has no local side.
+    fn edit_blocked(&self) -> Option<&'static str> {
+        if self.commit.is_some() {
+            Some("files.viewer.edit_unavailable_commit")
+        } else if self.meta.size.is_none()
+            || self
+                .meta
+                .change
+                .is_some_and(|(status, ..)| status == DiffFileStatus::Deleted)
+        {
+            Some("files.viewer.edit_unavailable_missing")
+        } else {
+            None
+        }
+    }
+
+    /// The ✎: open the local file at the current change.
+    fn edit_at_change(&mut self, cx: &mut Context<Self>) {
+        let Some(change) = self.changes.get(self.current.unwrap_or(0)) else {
+            return;
+        };
+        if self.edit_blocked().is_none() {
+            cx.emit(FileViewEvent::OpenAt {
+                path: self.path.clone(),
+                line: change.edit_line(),
+            });
+        }
+    }
+
+    /// The side-label row above a diff: the left side's name (a lock marks it
+    /// read-only) and the right's, in the interface language.
+    fn side_labels(&self, cx: &App) -> (String, String) {
+        let source = self.patch.as_ref().and_then(|p| p.commit.as_ref());
+        let status = self.meta.change.map(|(status, ..)| status);
+        let (left, right) = side_hashes(
+            source.map(|(hash, parent)| (hash.as_str(), parent.as_deref())),
+            self.head.as_deref(),
+            status,
+        );
+        (
+            left.unwrap_or_else(|| language::text(cx, "files.viewer.side_no_commit")),
+            right.unwrap_or_else(|| language::text(cx, "files.viewer.side_local")),
+        )
+    }
+
+    fn render_sides(&self, cx: &App) -> impl IntoElement {
+        let (left, right) = self.side_labels(cx);
+        let label = |text: String| {
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(rems(12. / 16.))
+                .text_color(ui::muted())
+                .child(text)
+        };
+        h_flex()
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .px_4()
+            .py_1()
+            .gap_2()
+            .child(if self.diff_mode == DiffMode::Split {
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(Icon::new(IconName::Lock).xsmall().text_color(ui::faint()))
+                            .child(label(left)),
+                    )
+                    .child(div().flex_1().min_w_0().child(label(right)))
+                    .into_any_element()
+            } else {
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(Icon::new(IconName::Lock).xsmall().text_color(ui::faint()))
+                    .child(label(format!("{left} → {right}")))
+                    .into_any_element()
+            })
+    }
+
     /// Show a parsed patch of `size` bytes, without syntax colors when it's
     /// too large for them, or the notice that took its place.
-    fn install_patch(&mut self, loaded: Result<(DiffFile, u64), Notice>, cx: &mut Context<Self>) {
+    fn install_patch(&mut self, loaded: Result<Patch, Notice>, cx: &mut Context<Self>) {
         match loaded {
-            Ok((file, size)) => {
+            Ok(Patch {
+                file,
+                size,
+                changes,
+                head,
+            }) => {
+                self.changes = changes;
+                self.current = None;
+                self.head = head;
+                self.diff_key = file.path().clone();
                 self.meta.change = Some((file.status(), file.additions(), file.deletions()));
                 self.meta.plain = !preview::colors(size);
                 let file = if self.meta.plain {
@@ -565,8 +772,12 @@ impl FileView {
                 } else {
                     file
                 };
-                let mode = self.diff_mode;
-                self.body = Body::Diff(cx.new(|cx| DiffState::new([file], cx).with_mode(mode)));
+                let (mode, unit) = (self.diff_mode, self.inline_unit);
+                self.body = Body::Diff(cx.new(|cx| {
+                    DiffState::new([file], cx)
+                        .with_mode(mode)
+                        .with_inline_unit(unit)
+                }));
             }
             Err(notice) => self.show_notice(notice, cx),
         }
@@ -982,10 +1193,11 @@ impl FileView {
         let has_mode = !toggle_labels.is_empty();
         // Include conservative room for xsmall buttons and their gaps.
         // The compact mode menu and diff wrapping control remain usable.
+        // A diff adds ↑ ↓ ✎, the wrap button and the highlighting gear.
         let action_count = 2
             + usize::from(edit.is_some())
             + usize::from(has_mode)
-            + usize::from(diff_mode.is_some());
+            + if diff_mode.is_some() { 5 } else { 0 };
         let reserved = 32. + 8. + action_count as f32 * 32.;
         let stacked = needs_action_row(available, reserved, 56.);
         let name_width =
@@ -1037,6 +1249,21 @@ impl FileView {
             && save_keys
                 .as_ref()
                 .is_some_and(|keys| budget.take(chars(keys) * 7. + 8.));
+        // Last in line: the count is what goes first when space runs out.
+        let differences = (diff_mode.is_some() && !self.changes.is_empty()).then(|| {
+            let n = self.changes.len();
+            let unit = language::text(
+                cx,
+                if n == 1 {
+                    "files.viewer.difference_one"
+                } else {
+                    "files.viewer.difference_other"
+                },
+            );
+            format!("{n} {unit}")
+        });
+        let differences =
+            differences.filter(|text| !stacked && budget.take(chars(text) * 6.6 + 8.));
 
         let path = self.path.clone();
         let width = self.header_width.clone();
@@ -1111,6 +1338,15 @@ impl FileView {
                     )
                 },
             )
+            .when_some(differences, |d, text| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_size(rems(12. / 16.))
+                        .text_color(ui::muted())
+                        .child(text),
+                )
+            })
             .when(show_facts, |d| {
                 d.child(
                     div()
@@ -1156,7 +1392,59 @@ impl FileView {
                 )
             });
 
+        let no_changes = self.changes.is_empty();
+        let blocked = self.edit_blocked();
+        let edit_tip = language::text(cx, blocked.unwrap_or("files.viewer.edit_at_change"));
+        let next_tip = ui::with_action_keys(
+            &language::text(cx, "files.viewer.next_change"),
+            &NextChange,
+            Some(CONTEXT),
+            cx,
+        );
+        let previous_tip = ui::with_action_keys(
+            &language::text(cx, "files.viewer.previous_change"),
+            &PreviousChange,
+            Some(CONTEXT),
+            cx,
+        );
+        let highlight_title = language::text(cx, "files.viewer.highlight_title");
+        let highlight_items: Rc<Vec<(String, Option<DiffInlineUnit>)>> = Rc::new(
+            INLINE_UNITS
+                .iter()
+                .map(|(key, unit)| (language::text(cx, key), *unit))
+                .collect(),
+        );
+        let inline_unit = self.inline_unit;
         let actions = ui::header_actions()
+            .when(diff_mode.is_some(), |d| {
+                d.child(
+                    ActionButton::new("file-view-previous-change")
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::ArrowUp))
+                        .tooltip(previous_tip)
+                        .disabled(no_changes)
+                        .on_click(cx.listener(|this, _, _, cx| this.step_change(false, cx))),
+                )
+                .child(
+                    ActionButton::new("file-view-next-change")
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::ArrowDown))
+                        .tooltip(next_tip)
+                        .disabled(no_changes)
+                        .on_click(cx.listener(|this, _, _, cx| this.step_change(true, cx))),
+                )
+                .child(
+                    ActionButton::new("file-view-edit-change")
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::Pencil))
+                        .tooltip(edit_tip)
+                        .disabled(no_changes || blocked.is_some())
+                        .on_click(cx.listener(|this, _, _, cx| this.edit_at_change(cx))),
+                )
+            })
             .when_some(mode, |d, mode| {
                 let view = cx.entity().downgrade();
                 d.child(ui::adaptive_segmented(
@@ -1202,6 +1490,33 @@ impl FileView {
                             this.diff_wrap = Some(!wraps);
                             cx.notify();
                         })),
+                )
+            })
+            .when(diff_mode.is_some(), |d| {
+                let view = cx.entity().downgrade();
+                d.child(
+                    ActionButton::new("file-view-diff-highlight")
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::Settings))
+                        .tooltip(highlight_title.clone())
+                        .dropdown_menu(move |menu, _, _| {
+                            highlight_items.iter().fold(
+                                menu.label(highlight_title.clone()),
+                                |menu, (label, unit)| {
+                                    let (view, unit) = (view.clone(), *unit);
+                                    menu.item(
+                                        PopupMenuItem::new(label.clone())
+                                            .checked(inline_unit == unit)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = view.update(cx, |this, cx| {
+                                                    this.set_inline_unit(unit, cx)
+                                                });
+                                            }),
+                                    )
+                                },
+                            )
+                        }),
                 )
             })
             .when(edit.is_some(), |d| {
@@ -1440,6 +1755,12 @@ impl Render for FileView {
             }
             Body::Diff(state) => Diff::new(state)
                 .header_visible(false)
+                .on_line_click({
+                    let view = cx.entity().downgrade();
+                    move |position, _, _, cx| {
+                        let _ = view.update(cx, |this, _| this.select_line(position));
+                    }
+                })
                 .hover_highlight(DiffHoverHighlight::Line)
                 // Side by side, each side wraps to its half of the pane:
                 // unwrapped, the widest line sets both columns and pushes
@@ -1501,11 +1822,16 @@ impl Render for FileView {
             .key_context(CONTEXT)
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::save))
+            .on_action(cx.listener(Self::next_change))
+            .on_action(cx.listener(Self::previous_change))
             .size_full()
             .min_h_0()
             .child(self.render_header(window, cx))
             .when_some(banner, |d, banner| {
                 d.child(ui::appear("file-view-banner", banner))
+            })
+            .when(matches!(self.body, Body::Diff(_)), |d| {
+                d.child(self.render_sides(cx))
             })
             .child(div().flex_1().min_h_0().overflow_hidden().child(body))
     }
@@ -2055,6 +2381,37 @@ fn untracked_patch(path: &str, text: &str) -> String {
     patch
 }
 
+/// A loaded one-file patch: what the kit shows and what the toolbar needs.
+struct Patch {
+    file: DiffFile,
+    size: u64,
+    changes: Vec<Change>,
+    head: Option<String>,
+}
+
+/// The two side names of a diff, as text, `None` where the interface says it
+/// ("No commit", "Local"). A commit's diff names `<c>^` and `<c>` (no left for
+/// a root commit); the work tree's names the short HEAD hash, absent without
+/// a commit or for a file HEAD doesn't have.
+fn side_hashes(
+    commit: Option<(&str, Option<&str>)>,
+    head: Option<&str>,
+    status: Option<DiffFileStatus>,
+) -> (Option<String>, Option<String>) {
+    let short = |hash: &str| hash.get(..7).unwrap_or(hash).to_string();
+    match commit {
+        Some((hash, parent)) => (
+            parent.map(|_| format!("{}^", short(hash))),
+            Some(short(hash)),
+        ),
+        None => (
+            head.filter(|_| status != Some(DiffFileStatus::Added))
+                .map(short),
+            None,
+        ),
+    }
+}
+
 /// The single file of a one-path patch, or a notice for binary, empty or
 /// malformed patches.
 fn parse_patch(patch: &str) -> Result<DiffFile, Notice> {
@@ -2140,8 +2497,36 @@ mod tests {
     use super::{
         EmbeddedImages, Outside, Rope, atomic_write, data_image, has_scheme, is_markdown,
         local_target, looks_binary, offline_image, outside_write, parse_patch, percent_decode,
-        read_text, rope_lines, save_rope, scroll_share, status_key, untracked_patch,
+        read_text, rope_lines, save_rope, scroll_share, side_hashes, status_key, untracked_patch,
     };
+    use gpui_kit::component::diff::DiffFileStatus;
+
+    #[test]
+    fn diff_sides_are_named_by_what_they_compare() {
+        let head = Some("abc1234");
+        let modified = Some(DiffFileStatus::Modified);
+        // The work tree against HEAD: the hash on the left, "Local" implied.
+        assert_eq!(
+            side_hashes(None, head, modified),
+            (Some("abc1234".into()), None)
+        );
+        // Unborn branch, or a file HEAD doesn't have: "No commit".
+        assert_eq!(side_hashes(None, None, modified), (None, None));
+        assert_eq!(
+            side_hashes(None, head, Some(DiffFileStatus::Added)),
+            (None, None)
+        );
+        // A history commit's file: its parent against it.
+        let hash = "0123456789abcdef";
+        assert_eq!(
+            side_hashes(Some((hash, Some("fedcba9876"))), head, modified),
+            (Some("0123456^".into()), Some("0123456".into()))
+        );
+        assert_eq!(
+            side_hashes(Some((hash, None)), head, modified),
+            (None, Some("0123456".into()))
+        );
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

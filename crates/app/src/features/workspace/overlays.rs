@@ -781,9 +781,9 @@ impl Workspace {
                 ReviewEvent::Close => this.close_overlay(window, cx),
                 // Opened like the Files sidebar opens it, once the review
                 // is out of the way.
-                ReviewEvent::OpenFile(path) => {
+                ReviewEvent::OpenFile(path, line) => {
                     this.close_overlay(window, cx);
-                    this.open_file(path.clone(), window, cx);
+                    this.open_file_at(path.clone(), *line, window, cx);
                 }
             },
         );
