@@ -50,6 +50,8 @@
   "settings.appearance.composer.width_full": "Full",
   "settings.appearance.composer.width_summary_reading": "A centered column; text keeps a comfortable line length.",
   "settings.appearance.composer.width_summary_full": "The pane's width: closing a side panel gives the conversation and the composer its room.",
+  "settings.appearance.preview.apply_hint": "Click or Enter to apply.",
+  "settings.appearance.preview.widen": "Widen Configuration to compare the choices side by side.",
   "settings.appearance.task_list.section": "Task list",
   "settings.appearance.task_list.show_as": "Show it as",
   "settings.appearance.task_list.choice_island": "Island",

@@ -50,6 +50,8 @@
   "settings.appearance.composer.width_full": "Completo",
   "settings.appearance.composer.width_summary_reading": "Una columna centrada; el texto mantiene una longitud de línea cómoda.",
   "settings.appearance.composer.width_summary_full": "El ancho del panel: al cerrar un panel lateral, la conversación y el compositor ocupan su espacio.",
+  "settings.appearance.preview.apply_hint": "Haz clic o pulsa Enter para aplicarlo.",
+  "settings.appearance.preview.widen": "Ensancha Configuración para comparar las opciones una al lado de la otra.",
   "settings.appearance.task_list.section": "Lista de tareas",
   "settings.appearance.task_list.show_as": "Muéstrala como",
   "settings.appearance.task_list.choice_island": "Isla",

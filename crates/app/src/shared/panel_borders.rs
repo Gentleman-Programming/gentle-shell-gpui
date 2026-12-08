@@ -61,8 +61,13 @@ fn neutral() -> Hsla {
 /// frame of screens and islands (`border` is too faint over the glass);
 /// Custom before a color is picked draws the neutral line.
 pub fn edge(cx: &App) -> Hsla {
+    edge_of(saved(cx).choice, cx)
+}
+
+/// The edge `choice` draws (`edge`), whether or not it is the saved one.
+pub fn edge_of(choice: PanelBorders, cx: &App) -> Hsla {
     let saved = saved(cx);
-    match saved.choice {
+    match choice {
         PanelBorders::Off => transparent_black(),
         PanelBorders::Theme => ui::border_strong(),
         PanelBorders::Neutral => neutral(),
