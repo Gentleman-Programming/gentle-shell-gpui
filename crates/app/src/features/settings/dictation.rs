@@ -194,47 +194,29 @@ impl SettingsView {
         )
     }
 
-    /// The engine: transcribe.cpp, or Gentle Shell's voice once it exists.
+    /// The engine: transcribe.cpp, the only one offered (Gentle Shell's voice
+    /// runs on the CPU only and can't take the phone's audio, so it is not
+    /// offered until Gentle Shell has an interface that accepts audio).
     pub(super) fn dictation_engine_section(&self, cx: &mut Context<Self>) -> Div {
         let connected = status(cx).is_some();
         let engine = settings(cx).engine;
-        let soon = ui::chip(
-            language::text(cx, "settings.dictation.engine.soon"),
-            ui::muted(),
-        );
         section_described(
             IconName::AudioLines,
             language::text(cx, "settings.dictation.engine.section"),
             language::text(cx, "settings.dictation.engine.description"),
         )
-        .child(
-            v_flex()
-                .gap_1()
-                .child(choice(
-                    "dictation-engine-transcribe",
-                    engine == Engine::TranscribeCpp,
-                    connected,
-                    language::text(cx, "settings.dictation.engine.transcribe_cpp"),
-                    Some(language::text(
-                        cx,
-                        "settings.dictation.engine.transcribe_cpp_hint",
-                    )),
-                    None,
-                    |_, _, cx| dictation::change(json!({"engine": "transcribe-cpp"}), cx),
-                ))
-                .child(choice(
-                    "dictation-engine-voice",
-                    engine == Engine::GentleVoice,
-                    false,
-                    language::text(cx, "settings.dictation.engine.gentle_voice"),
-                    Some(language::text(
-                        cx,
-                        "settings.dictation.engine.gentle_voice_hint",
-                    )),
-                    Some(soon),
-                    |_, _, _| {},
-                )),
-        )
+        .child(v_flex().gap_1().child(choice(
+            "dictation-engine-transcribe",
+            engine == Engine::TranscribeCpp,
+            connected,
+            language::text(cx, "settings.dictation.engine.transcribe_cpp"),
+            Some(language::text(
+                cx,
+                "settings.dictation.engine.transcribe_cpp_hint",
+            )),
+            None,
+            |_, _, cx| dictation::change(json!({"engine": "transcribe-cpp"}), cx),
+        )))
     }
 
     /// The catalog: each model, how it stands and what it offers.
