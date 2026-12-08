@@ -7,6 +7,7 @@
 import { h, append, icon } from './dom.js';
 import { markdown } from './rich.js';
 import { surface, snapshotOf, eventMessage, kindName, diffBlock } from './surfaces.js';
+import { BARS, bars, canRecord, capture, clockOf, insertAt, micProblem, pcm16Base64 } from './voice.js';
 
 // Absent when the unit tests import the pure helpers below.
 const screen = globalThis.document?.getElementById('screen');
@@ -222,12 +223,12 @@ function showBanner() {
 // ---------------------------------------------------------------------------
 // POSTs and GETs, with the host's refusal as the error
 
-async function request(url, body) {
+async function request(url, body, signal) {
   let response;
   try {
     response = await fetch(url, body === undefined
-      ? { headers: { accept: 'application/json' } }
-      : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      ? { headers: { accept: 'application/json' }, signal }
+      : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal });
   } catch {
     throw new Error(`Couldn't reach ${hostName()}. Check the connection and try again.`);
   }
@@ -1238,10 +1239,23 @@ function conversation(machineId, sessionId) {
   const todoBar = h('button', { class: 'todo-pill', type: 'button', hidden: true, onclick: showTodo });
   const sendButton = h('button', { class: 'round send', type: 'submit', 'aria-label': 'Send' }, icon('up'));
   const sendError = h('p', { class: 'err', role: 'alert' });
+  // Dictation: the mic in the composer, and while it listens a bubble
+  // floating above it with the voice wave, the time and its controls.
+  const micButton = h('button', { class: 'round mic', type: 'button', 'aria-label': 'Dictate', onclick: toggleMic }, icon('mic'));
+  const waveBars = Array.from({ length: BARS }, () => h('span', {}));
+  const wave = h('div', { class: 'wave', 'aria-hidden': 'true' }, waveBars);
+  const voiceSpin = icon('spin', 'spin');
+  const voiceClock = h('span', { class: 'vt' });
+  const voiceStatus = h('span', { class: 'vs', role: 'status' });
+  const voiceCancel = h('button', { class: 'vx', type: 'button', 'aria-label': 'Cancel dictation', onclick: cancelTake }, icon('x'));
+  const voiceStop = h('button', { class: 'vgo', type: 'button', 'aria-label': 'Stop and transcribe', onclick: finishTake }, icon('check'));
+  const bubble = h('div', { class: 'voice', role: 'group', 'aria-label': 'Dictation', hidden: true },
+    wave, voiceSpin, voiceClock, voiceStatus, h('div', { class: 'acts' }, voiceCancel, voiceStop));
+  const voiceError = h('p', { class: 'err', role: 'alert' });
   const form = h('form', { class: 'composer', onsubmit: (e) => {
     e.preventDefault();
     send();
-  } }, thumbs, h('div', { class: 'box' }, attachButton, h('label', { class: 'sr', for: 'composer' }, 'Message to the agent'), input, sendButton), chips, sendError, picker);
+  } }, bubble, thumbs, h('div', { class: 'box' }, attachButton, h('label', { class: 'sr', for: 'composer' }, 'Message to the agent'), input, micButton, sendButton), chips, voiceError, sendError, picker);
 
   const closeButton = h('button', { class: 'iconbtn close', type: 'button', 'aria-label': 'Close this session', onclick: askClose }, icon('x'));
   screen.replaceChildren(
@@ -1339,8 +1353,10 @@ function conversation(machineId, sessionId) {
     const blocked = Boolean(c.ended) || c.gone || off;
     input.disabled = blocked;
     closeButton.hidden = Boolean(c.ended) || c.gone;
-    sendButton.disabled = blocked || c.sending;
+    // While dictation listens or transcribes, the draft waits for its text.
+    sendButton.disabled = blocked || c.sending || Boolean(voice);
     attachButton.disabled = blocked;
+    drawVoice(blocked);
     input.placeholder = working ? 'Steer the agent…' : 'Message the agent…';
     sendButton.setAttribute('aria-label', working ? 'Send to the running agent' : 'Send');
     follow();
@@ -1414,7 +1430,9 @@ function conversation(machineId, sessionId) {
 
   async function send() {
     const text = input.value.trim();
-    if ((!text && !images.length) || c.sending || input.disabled) return;
+    // Never while dictation listens or transcribes: its text joins the
+    // draft first, and only the person sends it.
+    if ((!text && !images.length) || c.sending || input.disabled || voice) return;
     const steer = isWorking();
     c.sending = true;
     sendError.textContent = '';
@@ -1469,6 +1487,142 @@ function conversation(machineId, sessionId) {
       h('div', { class: 'acts' }, h('button', { class: 'btn sec', type: 'button', onclick: () => sheet.close() }, 'Cancel'), go),
       error,
     ]);
+  }
+
+  // -- dictation: the host transcribes what the phone records; the text
+  // goes into the draft at the caret, never sent on its own.
+
+  let voice = null; // {take, phase: 'starting'|'recording'|'transcribing', at, draft, rec, startedAt, levels, abort}
+  let takes = 0;
+  let stopVoiceTick = null;
+  const still = globalThis.matchMedia?.('(prefers-reduced-motion: reduce)');
+
+  function toggleMic() {
+    if (voice?.phase === 'recording') finishTake();
+    else if (!voice) startTake();
+  }
+
+  async function startTake() {
+    voiceError.textContent = '';
+    if (!canRecord()) {
+      voiceError.textContent = micProblem(null, globalThis.isSecureContext);
+      return;
+    }
+    const take = ++takes;
+    const v = { take, phase: 'starting', at: [input.selectionStart, input.selectionEnd], draft: input.value, levels: [] };
+    voice = v;
+    drawChrome();
+    // The model loads while the person speaks; a refusal (no model chosen,
+    // say) ends this take alone, never one already transcribing.
+    request('api/transcribe/preload', {}).catch((error) => {
+      if (voice === v && v.phase !== 'transcribing') {
+        cancelTake();
+        voiceError.textContent = error.message;
+      }
+    });
+    let rec;
+    try {
+      rec = await capture({ onFull: () => { if (voice === v) finishTake(); } });
+    } catch (error) {
+      if (voice === v) {
+        voice = null;
+        voiceError.textContent = micProblem(error, true);
+        drawChrome();
+      }
+      return;
+    }
+    if (voice !== v) {
+      rec.cancel();
+      return;
+    }
+    Object.assign(v, { rec, phase: 'recording', startedAt: Date.now() });
+    stopVoiceTick = every(still?.matches ? 250 : 80, () => voiceTick(v));
+    drawChrome();
+  }
+
+  function voiceTick(v) {
+    if (voice !== v || v.phase !== 'recording') return;
+    v.levels.push(v.rec.level());
+    if (v.levels.length > BARS) v.levels.shift();
+    drawWave(v);
+  }
+
+  async function finishTake() {
+    const v = voice;
+    if (!v || v.phase !== 'recording') return;
+    v.phase = 'transcribing';
+    stopVoiceTick?.();
+    drawChrome();
+    const pcm = await v.rec.stop();
+    v.rec = null;
+    if (voice !== v) return;
+    if (!pcm.length) return endTake(v, 'Nothing was recorded. Check that the microphone isn’t muted, then try again.');
+    v.abort = new AbortController();
+    let answer;
+    try {
+      answer = await request('api/transcribe', { audio: pcm16Base64(pcm) }, v.abort.signal);
+    } catch (error) {
+      if (voice === v) endTake(v, error.message);
+      return;
+    }
+    if (voice !== v) return;
+    const text = String(answer?.text || '').trim();
+    if (!text) return endTake(v, 'Nothing was recognized. Check that the microphone isn’t muted, then try again.');
+    // At the caret the take started from, unless the draft changed since:
+    // then at the caret now.
+    const [start, end] = input.value === v.draft ? v.at : [input.selectionStart, input.selectionEnd];
+    const placed = insertAt(input.value, start, end, text);
+    input.value = placed.value;
+    input.setSelectionRange(placed.caret, placed.caret);
+    grow();
+    endTake(v, '');
+  }
+
+  function endTake(v, problem) {
+    if (voice !== v) return;
+    voice = null;
+    voiceError.textContent = problem;
+    drawChrome();
+  }
+
+  // Stop listening, or stop waiting for the text: nothing is kept.
+  function cancelTake() {
+    const v = voice;
+    if (!v) return;
+    voice = null;
+    stopVoiceTick?.();
+    v.rec?.cancel();
+    v.abort?.abort();
+    drawChrome();
+  }
+
+  function drawWave(v) {
+    const heights = bars(v.levels);
+    if (still?.matches) {
+      // No movement: the wave keeps its shape and brightens with the voice.
+      wave.style.opacity = String(0.35 + 0.65 * (v.levels.at(-1) || 0));
+      waveBars.forEach((bar, i) => bar.style.setProperty('--h', String(0.3 + 0.4 * Math.sin((i + 1) / (BARS + 1) * Math.PI))));
+    } else {
+      wave.style.opacity = '';
+      waveBars.forEach((bar, i) => bar.style.setProperty('--h', String(heights[i])));
+    }
+    voiceClock.textContent = clockOf(Date.now() - v.startedAt);
+  }
+
+  function drawVoice(blocked) {
+    const phase = voice?.phase;
+    bubble.hidden = !voice;
+    micButton.classList.toggle('on', phase === 'recording');
+    micButton.setAttribute('aria-pressed', String(phase === 'recording'));
+    micButton.setAttribute('aria-label', phase === 'recording' ? 'Stop and transcribe' : 'Dictate');
+    micButton.disabled = phase === 'starting' || phase === 'transcribing' || (!voice && blocked);
+    if (!voice) return;
+    wave.hidden = phase !== 'recording';
+    voiceSpin.style.display = phase === 'recording' ? 'none' : '';
+    voiceClock.hidden = phase !== 'recording';
+    voiceStop.hidden = phase !== 'recording';
+    voiceStatus.textContent = phase === 'starting' ? 'Starting the microphone…' : phase === 'recording' ? 'Listening' : 'Transcribing…';
+    if (phase === 'recording') drawWave(voice);
   }
 
   // -- images
@@ -1911,6 +2065,7 @@ function conversation(machineId, sessionId) {
     revive: () => live.revive(),
     streamDown: () => !c.linked,
     leave() {
+      cancelTake();
       live.close();
       stopTick();
       stopPoll();

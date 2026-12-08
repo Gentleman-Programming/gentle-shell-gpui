@@ -13,18 +13,18 @@ use std::sync::atomic::AtomicUsize;
 /// A fresh state folder, removed on drop, with every stand-in that signals
 /// in it killed first: a test that fails while one waits at a gate leaves
 /// none behind (holding the test's output open).
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(pub(crate) PathBuf);
 
 impl Scratch {
     /// Where the state folder of the test `name` goes.
-    fn path(name: &str) -> PathBuf {
+    pub(crate) fn path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "gss-dictation-supervisor-{name}-{}",
             std::process::id()
         ))
     }
 
-    fn new(name: &str) -> Self {
+    pub(crate) fn new(name: &str) -> Self {
         let dir = Self::path(name);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -64,7 +64,7 @@ exit 0"#,
         .status();
 }
 
-const BASE: &str = "whisper-base-q5_k_m";
+pub(crate) const BASE: &str = "whisper-base-q5_k_m";
 const SMALL: &str = "whisper-small-q5_k_m";
 
 /// An engine for the stand-ins: any platform's does, as nothing runs it.
@@ -160,7 +160,7 @@ done
 "#;
 
 /// Downloads that do nothing.
-fn no_fetch() -> Fetch {
+pub(crate) fn no_fetch() -> Fetch {
     Box::new(|_, _, _, _| Ok(()))
 }
 
@@ -199,7 +199,7 @@ fn parts(spawned: &Arc<AtomicUsize>, env: &[(&'static str, &str)], fetch: Fetch)
 const STUCK_GRACE: Duration = Duration::from_millis(100);
 
 /// Parts whose worker can't start: for what must never get that far.
-fn no_worker(fetch: Fetch) -> Parts {
+pub(crate) fn no_worker(fetch: Fetch) -> Parts {
     Parts {
         program: Box::new(|| anyhow::bail!("no worker in this test")),
         fetch,
@@ -221,7 +221,7 @@ fn install_engine(state: &Path) {
 
 /// A state folder with whisper base downloaded and chosen, plus
 /// `settings`, and its dictation.
-fn setup(name: &str, settings: Value, parts: Parts) -> (Scratch, Arc<Dictation>) {
+pub(crate) fn setup(name: &str, settings: Value, parts: Parts) -> (Scratch, Arc<Dictation>) {
     let scratch = Scratch::new(name);
     install(&scratch.0, BASE);
     let mut chosen = json!({"model": BASE});
@@ -238,7 +238,7 @@ fn setup(name: &str, settings: Value, parts: Parts) -> (Scratch, Arc<Dictation>)
 /// third), with `env` and its starts counted (the fourth); `tune` changes
 /// its parts.
 #[cfg(unix)]
-fn staged(
+pub(crate) fn staged(
     name: &str,
     settings: Value,
     env: &[(&'static str, &str)],
@@ -280,7 +280,7 @@ fn wait_for(dictation: &Dictation, ready: impl Fn(&DictationStatus) -> bool) -> 
 
 /// Wait for the stand-in's signal `name`.
 #[cfg(unix)]
-fn signalled(signals: &Path, name: &str) {
+pub(crate) fn signalled(signals: &Path, name: &str) {
     eventually(&format!("the signal {name}"), || {
         signals.join(name).exists()
     });
@@ -288,7 +288,7 @@ fn signalled(signals: &Path, name: &str) {
 
 /// Let the stand-in waiting for `name` go on.
 #[cfg(unix)]
-fn open(signals: &Path, name: &str) {
+pub(crate) fn open(signals: &Path, name: &str) {
     std::fs::File::create(signals.join(name)).unwrap();
 }
 

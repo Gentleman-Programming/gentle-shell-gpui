@@ -2760,6 +2760,53 @@ fn the_host_follows_its_machines_over_ssh_and_keeps_the_last_known_when_one_goes
     assert_eq!(calls(), before, "the hub reached the machine again");
 }
 
+/// The phone's dictation goes to this machine's own: with no model chosen
+/// it says so (502, the engine didn't run), for a preload and for exactly
+/// five minutes of audio, which passes the size limit; a sample more is
+/// refused by its length.
+#[test]
+fn phone_dictation_reaches_this_machines_dictation() {
+    use pi_rpc::remote::dictation::encode_pcm16;
+    let scratch = Scratch::new("webdictation");
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    assert_eq!(web.error, None);
+    let phone = (port, web.prefix.as_str());
+    let none = json!({"error": "choose a dictation model first"});
+    assert_eq!(
+        http(
+            phone,
+            "POST",
+            "/api/transcribe/preload",
+            None,
+            Some(&json!({}))
+        ),
+        (502, none.clone())
+    );
+    let five = json!({"audio": encode_pcm16(&vec![0; 4_800_000])});
+    assert_eq!(
+        http(phone, "POST", "/api/transcribe", None, Some(&five)),
+        (502, none)
+    );
+    let more = json!({"audio": encode_pcm16(&vec![0; 4_800_001])});
+    assert_eq!(
+        http(phone, "POST", "/api/transcribe", None, Some(&more)),
+        (
+            400,
+            json!({"error": "audio must be at most 5 minutes (4800000 samples at 16 kHz)"})
+        )
+    );
+}
+
 /// The next `dictation` status, read.
 fn dictation_of(connection: &Connection) -> pi_rpc::remote::dictation::DictationStatus {
     relay::parse_dictation_status(&next(connection, "dictation")).unwrap()

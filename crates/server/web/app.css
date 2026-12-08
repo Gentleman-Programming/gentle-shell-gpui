@@ -466,6 +466,25 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 .chip-btn.live { color: var(--petal) }
 .chip-btn svg { width: .9rem; height: .9rem }
 
+/* Dictation: the mic in the composer, and while it listens a bubble floating
+   above the composer with the voice wave (the bars follow the microphone's
+   level), the time, Cancel and Stop. */
+.composer { position: relative }
+.round.mic { color: var(--muted); width: 36px }
+.round.mic:hover:not(:disabled) { color: var(--fg) }
+.round.mic.on { width: 42px; background: var(--petal); color: var(--bg) }
+.round.mic:disabled { color: var(--muted); opacity: .5 }
+.voice { position: absolute; z-index: 5; left: var(--inset); right: var(--inset); bottom: calc(100% + var(--gutter)); display: flex; align-items: center; gap: var(--gap); min-height: 52px; padding: 5px 5px 5px var(--section); border-radius: 999px; background: var(--raised); border: 1px solid var(--edge) }
+.voice .wave { flex: none; display: flex; align-items: center; gap: 3px; height: 28px }
+.voice .wave span { width: 3px; height: 28px; border-radius: 2px; background: var(--petal); transform: scaleY(var(--h, .12)); transition: transform 80ms linear }
+.voice .vt { flex: none; font: var(--tab-size) var(--mono); font-variant-numeric: tabular-nums }
+.voice .vs { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: var(--tab-size) }
+.voice .acts { margin-left: auto; display: flex; gap: 4px; flex: none }
+.voice .vx, .voice .vgo { width: 40px; height: 40px; border-radius: 999px; display: grid; place-items: center }
+.voice .vx { background: var(--surface); color: var(--fg) }
+.voice .vx:hover { background: var(--hover) }
+.voice .vgo { background: var(--petal); color: var(--bg) }
+
 /* Sheets */
 .sheet-back { position: fixed; inset: 0; z-index: 20; background: rgb(0 0 0 / 55%); display: flex; align-items: flex-end; justify-content: center; overscroll-behavior: contain }
 .sheet { width: 100%; max-width: 40rem; max-height: 85dvh; display: flex; flex-direction: column; background: var(--window); border-radius: var(--panel-radius) var(--panel-radius) 0 0; padding-bottom: env(safe-area-inset-bottom) }

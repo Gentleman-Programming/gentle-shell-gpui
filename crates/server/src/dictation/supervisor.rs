@@ -93,10 +93,10 @@ use super::worker::{self, BackendFailure, EngineDevice, Killer, Loaded, WorkerPr
 const NOT_YET: &str = "the gentle-voice engine is not available yet; choose transcribe-cpp";
 
 /// What everyone is told once the server stops.
-const STOPPING: &str = "the server is stopping";
+pub(crate) const STOPPING: &str = "the server is stopping";
 
 /// What a transcription past [`MAX_WAITING`] is told.
-const BUSY: &str = "dictation is busy, try again";
+pub(crate) const BUSY: &str = "dictation is busy, try again";
 
 /// What a transcription whose client left is told (nobody hears it).
 const GONE: &str = "the client that asked is gone";
@@ -1759,4 +1759,4 @@ fn watch(dictation: &Weak<Dictation>, check: Duration) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

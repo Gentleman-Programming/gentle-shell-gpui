@@ -1089,7 +1089,7 @@ impl Server {
                     let hub = self
                         .apply_role(true)
                         .ok_or_else(|| anyhow::anyhow!(NOT_HOST))?;
-                    bound.serve(hub, local)
+                    bound.serve(hub, self.dictation.clone(), local)
                 });
                 match started {
                     Ok(running) => {

@@ -31,8 +31,9 @@ pub const SAMPLE_RATE: usize = 16_000;
 /// The most audio one transcription may carry: five minutes at 16 kHz.
 pub const MAX_AUDIO_SAMPLES: usize = SAMPLE_RATE * 60 * 5;
 
-/// The longest base64 text that holds [`MAX_AUDIO_SAMPLES`] PCM16 samples.
-const MAX_AUDIO_BASE64: usize = (MAX_AUDIO_SAMPLES * 2).div_ceil(3) * 4;
+/// The longest base64 text that holds [`MAX_AUDIO_SAMPLES`] PCM16 samples:
+/// what a request carrying audio is sized by before any of it is read.
+pub const MAX_AUDIO_BASE64: usize = (MAX_AUDIO_SAMPLES * 2).div_ceil(3) * 4;
 
 /// The longest request id a client may send with a transcription.
 const ID_LIMIT: usize = 256;
