@@ -15,8 +15,12 @@
 //! On Linux and macOS the server also learns which process connected
 //! ([`peer`]), so a program one of its agents started ([`descends_from`])
 //! is told apart from the owner's: it may not take or answer secrets.
-//! Windows' loopback port doesn't say, so there every client counts as the
-//! owner's, as before.
+//! That narrows who can, it doesn't close the door: a process that left
+//! the agent's tree before connecting (its parent exited and it was
+//! reparented, a double fork, `setsid` under a service manager) looks like
+//! any other of the owner's. Windows' loopback port doesn't say who
+//! connected, nor does a Linux architecture [`peer`] doesn't know, so
+//! there every client counts as the owner's, as before.
 
 use std::io::Write as _;
 use std::path::Path;
@@ -218,52 +222,113 @@ fn socket_option<T>(
     Ok(())
 }
 
-/// A process's parent: Linux's `/proc/<pid>/stat`, macOS's `ps`. `Some(0)`
-/// above the first process; None when it can't be read (the process is
-/// gone, or the system doesn't say).
-pub fn parent(pid: u32) -> Option<u32> {
+/// What [`parent`] says of a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Up {
+    /// Its parent's id; 0 above the first process.
+    Parent(u32),
+    /// It can't be read and belongs to another account: it is there, but
+    /// this account may not signal it (Linux's `/proc` mounted with
+    /// `hidepid` hides other accounts' processes).
+    Foreign,
+    /// It can't be read otherwise: gone, or the system doesn't say.
+    Unknown,
+}
+
+/// Where a process's line of parents leads ([`descends_from`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// To one of the agents: it is one, or one of them started it.
+    Agent,
+    /// To no agent.
+    Owner,
+    /// Nobody can tell: it counts as an agent's.
+    Unknown,
+}
+
+/// A process's parent: Linux's `/proc/<pid>/stat`, macOS's `ps`.
+pub fn parent(pid: u32) -> Up {
     #[cfg(target_os = "linux")]
     {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return unreadable(pid);
+        };
         // "pid (comm) state ppid …"; comm may hold spaces and parentheses.
-        let rest = &stat[stat.rfind(')')? + 1..];
-        rest.split_whitespace().nth(1)?.parse().ok()
+        let ppid = stat
+            .rfind(')')
+            .and_then(|end| stat[end + 1..].split_whitespace().nth(1))
+            .and_then(|ppid| ppid.parse().ok());
+        ppid.map_or(Up::Unknown, Up::Parent)
     }
     #[cfg(target_os = "macos")]
     {
         let out = std::process::Command::new("/bin/ps")
             .args(["-o", "ppid=", "-p", &pid.to_string()])
-            .output()
-            .ok()?;
-        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+            .output();
+        let ppid = out
+            .ok()
+            .and_then(|out| String::from_utf8_lossy(&out.stdout).trim().parse().ok());
+        ppid.map_or_else(|| unreadable(pid), Up::Parent)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = pid;
-        None
+        Up::Unknown
     }
 }
 
-/// Whether process `pid` is one of `agents` or descends from one, going
-/// up through `parent` until the first process (whose parent is 0). Fails
-/// closed: a process that can't be told (id 0, an ancestor that can't be
-/// read, a line deeper than [`DEPTH`]) counts as an agent's.
-pub fn descends_from(pid: u32, agents: &[u32], parent: impl Fn(u32) -> Option<u32>) -> bool {
+/// What a process whose parent can't be read is: [`Up::Foreign`] when it
+/// is there but another account's (signal 0 refused with `EPERM`), else
+/// [`Up::Unknown`].
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn unreadable(pid: u32) -> Up {
+    unsafe extern "C" {
+        fn kill(pid: i32, signal: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    // Same number on Linux and macOS.
+    const EPERM: i32 = 1;
+    let Some(pid) = i32::try_from(pid).ok().filter(|pid| *pid > 0) else {
+        return Up::Unknown;
+    };
+    // SAFETY: signal 0 sends nothing; it only says whether the process is
+    // there and this account may signal it.
+    let sent = unsafe { kill(pid, 0) };
+    if sent == -1 && std::io::Error::last_os_error().raw_os_error() == Some(EPERM) {
+        Up::Foreign
+    } else {
+        Up::Unknown
+    }
+}
+
+/// Where the line of process `pid` leads: to one of `agents` (it is one or
+/// descends from one), going up through `parent`. It stops at the first
+/// process (id 1, never read: under `hidepid` it can't be, and it is no
+/// agent's), above it (parent 0), or at an ancestor that is another
+/// account's ([`Up::Foreign`]): agents run as this account, so nothing
+/// above that one is an agent's child line. Fails closed
+/// ([`Origin::Unknown`]): `pid` 0, `pid` itself unreadable (gone, or
+/// another account's), an ancestor that is gone or the system won't
+/// describe, a line deeper than [`DEPTH`].
+pub fn descends_from(pid: u32, agents: &[u32], parent: impl Fn(u32) -> Up) -> Origin {
     if pid == 0 {
-        return true;
+        return Origin::Unknown;
     }
     let mut current = pid;
     for _ in 0..DEPTH {
         if agents.contains(&current) {
-            return true;
+            return Origin::Agent;
+        }
+        if current == 1 {
+            return Origin::Owner;
         }
         match parent(current) {
-            Some(0) => return false,
-            Some(up) => current = up,
-            None => return true,
+            Up::Parent(0) => return Origin::Owner,
+            Up::Parent(up) => current = up,
+            Up::Foreign if current != pid => return Origin::Owner,
+            Up::Foreign | Up::Unknown => return Origin::Unknown,
         }
     }
-    true
+    Origin::Unknown
 }
 
 /// 32 random bytes, in hex.
@@ -308,42 +373,91 @@ mod tests {
         assert!(!presents(&json!({"type": "local"}), &token));
     }
 
-    /// A fake process table: each pid's parent.
-    fn table(pairs: &[(u32, u32)]) -> impl Fn(u32) -> Option<u32> + '_ {
+    /// A fake process table: what [`parent`] says of each pid (pids not
+    /// listed are gone).
+    fn table(rows: &[(u32, Up)]) -> impl Fn(u32) -> Up + '_ {
         |pid| {
-            pairs
-                .iter()
+            rows.iter()
                 .find(|(child, _)| *child == pid)
-                .map(|(_, up)| *up)
+                .map_or(Up::Unknown, |(_, up)| *up)
         }
+    }
+
+    /// Each pid's parent, every one readable.
+    fn tree(pairs: &[(u32, u32)]) -> Vec<(u32, Up)> {
+        pairs
+            .iter()
+            .map(|(pid, up)| (*pid, Up::Parent(*up)))
+            .collect()
     }
 
     #[test]
     fn an_agent_and_what_it_started_descend_from_it_and_nothing_else_does() {
         // 1 ← 10 (the app) ← 20 (the server) ← 30 (an agent) ← 40 ← 50
-        let processes = [(1, 0), (10, 1), (20, 10), (30, 20), (40, 30), (50, 40)];
+        let processes = tree(&[(1, 0), (10, 1), (20, 10), (30, 20), (40, 30), (50, 40)]);
         let parent = table(&processes);
         let agents = [30, 99];
-        assert!(descends_from(30, &agents, &parent), "the agent itself");
-        assert!(descends_from(40, &agents, &parent));
-        assert!(descends_from(50, &agents, &parent), "its grandchild");
-        assert!(!descends_from(20, &agents, &parent), "the server (the hub)");
-        assert!(!descends_from(10, &agents, &parent), "the app");
-        assert!(!descends_from(1, &agents, &parent));
-        assert!(!descends_from(40, &[], &parent), "no agents");
+        let origin = |pid, agents: &[u32]| descends_from(pid, agents, &parent);
+        assert_eq!(origin(30, &agents), Origin::Agent, "the agent itself");
+        assert_eq!(origin(40, &agents), Origin::Agent);
+        assert_eq!(origin(50, &agents), Origin::Agent, "its grandchild");
+        assert_eq!(origin(20, &agents), Origin::Owner, "the server (the hub)");
+        assert_eq!(origin(10, &agents), Origin::Owner, "the app");
+        assert_eq!(origin(1, &agents), Origin::Owner);
+        assert_eq!(origin(40, &[]), Origin::Owner, "no agents");
     }
 
     #[test]
     fn a_process_that_cant_be_told_counts_as_an_agents() {
-        let processes = [(1, 0), (10, 1), (40, 77)];
+        let processes = tree(&[(1, 0), (10, 1), (40, 77)]);
         let parent = table(&processes);
-        assert!(descends_from(0, &[30], &parent), "no id");
-        assert!(descends_from(5, &[30], &parent), "gone");
-        assert!(descends_from(40, &[30], &parent), "an ancestor is gone");
-        assert!(!descends_from(10, &[30], &parent));
+        let origin = |pid| descends_from(pid, &[30], &parent);
+        assert_eq!(origin(0), Origin::Unknown, "no id");
+        assert_eq!(origin(5), Origin::Unknown, "gone");
+        assert_eq!(origin(40), Origin::Unknown, "an ancestor is gone");
+        assert_eq!(origin(10), Origin::Owner);
         // A loop (pids reused while walking) ends, failing closed.
-        let looped = [(60, 61), (61, 60)];
-        assert!(descends_from(60, &[30], table(&looped)));
+        let looped = tree(&[(60, 61), (61, 60)]);
+        assert_eq!(descends_from(60, &[30], table(&looped)), Origin::Unknown);
+    }
+
+    /// On a host whose `/proc` hides other accounts' processes (`hidepid`),
+    /// the line of an owner's program ends at the first process or at an
+    /// ancestor of another account, never read: it is the owner's, not
+    /// unknown. The process that connected must itself be readable.
+    #[test]
+    fn the_line_ends_at_the_first_process_or_at_another_accounts() {
+        // 1 (never read) ← 10 (systemd --user) ← 20 (the app) ← 30 (an agent) ← 40
+        let hidden = [
+            (1, Up::Foreign),
+            (10, Up::Parent(1)),
+            (20, Up::Parent(10)),
+            (30, Up::Parent(20)),
+            (40, Up::Parent(30)),
+        ];
+        let parent = table(&hidden);
+        let origin = |pid| descends_from(pid, &[30], &parent);
+        assert_eq!(origin(20), Origin::Owner, "stops at 1, unread");
+        assert_eq!(origin(10), Origin::Owner);
+        assert_eq!(origin(1), Origin::Owner);
+        assert_eq!(origin(40), Origin::Agent);
+        // Under a login of another account (sshd as root, unreadable): the
+        // line ends there.
+        let login = [
+            (500, Up::Foreign),
+            (510, Up::Parent(500)),
+            (520, Up::Parent(510)),
+        ];
+        let parent = table(&login);
+        assert_eq!(descends_from(520, &[30], &parent), Origin::Owner);
+        assert_eq!(descends_from(520, &[510], &parent), Origin::Agent);
+        // The process that connected unreadable, another account's or gone:
+        // nobody can tell.
+        assert_eq!(descends_from(500, &[30], &parent), Origin::Unknown);
+        assert_eq!(descends_from(600, &[30], &parent), Origin::Unknown);
+        // An ancestor gone (not another account's) still fails closed.
+        let gone = [(700, Up::Parent(710)), (710, Up::Unknown)];
+        assert_eq!(descends_from(700, &[30], table(&gone)), Origin::Unknown);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -353,10 +467,33 @@ mod tests {
         let me = std::process::id();
         assert_eq!(peer(&ours).unwrap().unwrap(), me);
         assert_eq!(peer(&theirs).unwrap().unwrap(), me);
-        let up = parent(me).expect("this test's parent");
+        let Up::Parent(up) = parent(me) else {
+            panic!("this test's parent");
+        };
         assert_ne!(up, me);
-        assert!(!descends_from(me, &[], parent));
-        assert!(descends_from(me, &[up], parent));
+        assert_eq!(descends_from(me, &[], parent), Origin::Owner);
+        assert_eq!(descends_from(me, &[up], parent), Origin::Agent);
+        // Gone: no process has the largest id a pid can be.
+        assert_eq!(parent(i32::MAX as u32), Up::Unknown);
+    }
+
+    /// The first process is root's: to any other account, signal 0 is
+    /// refused, so it reads as foreign; a process that isn't there, or no
+    /// pid, is unknown.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn another_accounts_process_that_cant_be_read_is_foreign() {
+        use std::os::unix::fs::MetadataExt as _;
+        assert_eq!(unreadable(0), Up::Unknown);
+        assert_eq!(unreadable(i32::MAX as u32), Up::Unknown, "gone");
+        // A file this test makes is owned by the account it runs as.
+        let file = std::env::temp_dir().join(format!("gss-uid-{}", std::process::id()));
+        std::fs::write(&file, b"").unwrap();
+        let uid = std::fs::metadata(&file).unwrap().uid();
+        let _ = std::fs::remove_file(&file);
+        if uid != 0 {
+            assert_eq!(unreadable(1), Up::Foreign);
+        }
     }
 
     #[test]

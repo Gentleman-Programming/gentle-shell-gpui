@@ -31,28 +31,40 @@
 //! Each agent gets the server's endpoint and a token of its own
 //! (`GENTLE_SHELL_SERVER_ENDPOINT`, `GENTLE_SHELL_SERVER_SECRET`), renewed
 //! whenever it starts. A `gentle-secret` command under it presents the
-//! token (`secret`) and the server hands the request to the session's
-//! attachments that take secrets, directly on their connections (never
-//! through the forwarders, which every attachment shares), and the first
-//! answer to the asker alone. Only the owner's clients take secrets or
-//! answer them ([`Via::owner`]): this machine's programs, paired devices
-//! and the owner over the tailnet; someone else the tailnet policy lets in
-//! never sees one. Nor does a program one of the server's agents started
-//! (Linux and macOS: the process that connected to the local endpoint,
-//! or one of its ancestors, is an agent; [`local::descends_from`]): its
-//! offer and answers are refused with why. With none attached, or once
-//! every one asked left, the request waits: the session reads `waiting`
-//! (so the phone's notifications say it needs you) and each attachment
-//! that takes secrets is shown it after its snapshot, until it is answered, its asker leaves
-//! or the agent that asked stops. An attachment asked that ends before an
-//! answer hears the request is gone. Once answered, the session's other
-//! clients taking secrets hear who answered (`secret_answered`: the name a
-//! program on this machine gives itself, a paired device's name, the
-//! owner's tailnet machine), never what. `capabilities` is answered here,
-//! at once. Requests and answers are never logged. On a machine where no
-//! app runs, the agents still have `gentle-secret`: the server's own
-//! (`secret.rs`), a shim in `<state>/bin` put last on each agent's PATH,
-//! so the app's comes first when the app gave the agent its toolchain.
+//! token (`secret`); the contract is `relay.rs`'s, and `docs/remote.md`
+//! (Secrets) says it for people. Here:
+//!
+//! - The request goes to the session's attachments that take secrets,
+//!   directly on their connections (never through the forwarders, which
+//!   every attachment shares), and the first answer to the asker alone. A
+//!   client's `{"error"}` answer is it declining ([`wire::declines`]): the
+//!   others still may answer.
+//! - Only the owner's clients take secrets or answer them
+//!   ([`Via::owner`]): this machine's programs, paired devices and the
+//!   owner over the tailnet; someone else the tailnet policy lets in never
+//!   sees one.
+//! - Nor does a program one of the server's agents started, as far as the
+//!   server can tell ([`local::descends_from`], Linux and macOS): it is
+//!   attached without secrets, told why, and its answers are refused. This
+//!   narrows the hole, it doesn't close it: a process that left the
+//!   agent's tree first (reparented, double-forked, `setsid`) passes, and
+//!   where the kernel doesn't name the peer (Windows, Linux architectures
+//!   [`local::peer`] doesn't know) no client is told apart.
+//! - With none attached, or once every one asked left or declined, the
+//!   request waits: the session reads `waiting` (so the phone's
+//!   notifications say it needs you) and each attachment that takes
+//!   secrets is shown it after its snapshot, until it is answered, its
+//!   asker leaves or the agent that asked stops. At most
+//!   [`wire::SECRET_PENDING_LIMIT`] wait per session.
+//! - An attachment asked that ends before an answer hears the request is
+//!   gone. Once answered, the session's other clients taking secrets hear
+//!   who answered (`secret_answered`), never what.
+//! - `capabilities` is answered here, at once. Requests and answers are
+//!   never logged.
+//! - On a machine where no app runs, the agents still have
+//!   `gentle-secret`: the server's own (`secret.rs`), a shim in
+//!   `<state>/bin` put last on each agent's PATH, so the app's comes first
+//!   when the app gave the agent its toolchain.
 
 use std::collections::HashMap;
 use std::net::TcpListener;
@@ -178,6 +190,7 @@ const NOT_ATTACHED: &str = "this client is not attached to that session";
 const NO_SESSION: &str = "there is no such session";
 const WRONG_TOKEN: &str = "that token is not one of this server's agents'";
 const AGENT_GONE: &str = "the agent that asked stopped or restarted before an answer";
+const TOO_MANY_SECRETS: &str = "this session already waits on as many secret requests as it may";
 const NOT_OWNER_SECRET: &str = "only this machine's owner may answer a secret";
 const BY_AGENT_TAKES: &str = "a process started by an agent may not take secrets";
 const BY_AGENT_ANSWERS: &str = "a process started by an agent may not answer a secret";
@@ -289,7 +302,8 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         let spawned = std::thread::Builder::new()
             .name("client".into())
             .spawn(move || {
-                // Told at once, before an ancestor that started it can go.
+                // Told at once, before an ancestor that started it can go;
+                // said in the log only if it offers to take secrets.
                 let by_agent = server.started_by_agent(local::peer(&socket));
                 let Ok(connection) = Connection::plain(local::relay_stream(socket), "local".into())
                 else {
@@ -560,9 +574,9 @@ struct Client {
     /// agent starts; a paired device may not touch the machine list.
     via: Via,
     /// A program one of the server's agents started, or that can't be told
-    /// apart from one ([`Server::started_by_agent`]): it never takes or
-    /// answers a secret.
-    by_agent: bool,
+    /// apart from one ([`Server::started_by_agent`]), and why the server
+    /// thinks so: it never takes or answers a secret.
+    by_agent: Option<String>,
     /// Who it is, as the server knows it: a paired device's name, a tailnet
     /// caller's machine; empty for a program on this machine, which names
     /// itself in each answer to a secret.
@@ -585,6 +599,9 @@ struct Attachment {
     /// It asked to show the session's `gentle-secret` requests (one of the
     /// owner's clients that attached with `"secrets": true`).
     takes_secrets: bool,
+    /// It asked to, but may not (a program an agent started): told so
+    /// after its snapshot (`secrets_refused`).
+    refused_secrets: bool,
     /// It shows them: it took them, and its snapshot went, so a request
     /// never reaches its client before it.
     secrets: bool,
@@ -1024,7 +1041,7 @@ impl Server {
                             .map_or("connected".into(), |why| format!("refused: {why}"))
                     );
                     if let Ok(connection) = Connection::plain(Stream::Tcp(socket), label) {
-                        server.admit(connection, Via::Tailnet { owner }, name, refusal, false);
+                        server.admit(connection, Via::Tailnet { owner }, name, refusal, None);
                     }
                 });
         }
@@ -1040,7 +1057,7 @@ impl Server {
         via: Via,
         name: String,
         refusal: Option<String>,
-        by_agent: bool,
+        by_agent: Option<String>,
     ) {
         let hello = plain::first_message(&connection, HELLO_DEADLINE);
         if hello
@@ -1079,7 +1096,7 @@ impl Server {
         connection: Connection,
         via: Via,
         name: String,
-        by_agent: bool,
+        by_agent: Option<String>,
     ) {
         let local = via == Via::Local;
         let messages = connection.incoming();
@@ -1143,7 +1160,7 @@ impl Server {
                         server.announce_devices();
                         let name = server.device_name(connection.peer_key());
                         let device =
-                            move || server.serve_client(connection, Via::Paired, name, false);
+                            move || server.serve_client(connection, Via::Paired, name, None);
                         let _ = std::thread::Builder::new()
                             .name("device".into())
                             .spawn(device);
@@ -1427,6 +1444,10 @@ impl Server {
         }
         let reply = match DeviceMessage::parse(message) {
             Ok(parsed) => self.act(number, parsed),
+            // A `gentle-secret` command prints the kind.
+            Err(reason) if message["type"] == "secret" => {
+                Ok(Some(wire::error_with_kind(message, "bad_request", &reason)))
+            }
             Err(reason) => Err(reason),
         };
         let reply = match reply {
@@ -1572,8 +1593,13 @@ impl Server {
                 id,
                 request,
             } => {
-                only_here("ask for a secret")?;
-                self.ask_secret(number, &session, &token, &id, &request)
+                // Refused with the kind its `gentle-secret` command prints.
+                let asked = only_here("ask for a secret")
+                    .and_then(|()| self.ask_secret(number, &session, &token, &id, &request));
+                Ok(asked.unwrap_or_else(|why| {
+                    let message = json!({"session": session, "id": id});
+                    Some(wire::error_with_kind(&message, "no_session", &why))
+                }))
             }
             DeviceMessage::SecretAnswer {
                 session,
@@ -1693,9 +1719,10 @@ impl Server {
     /// (a close, or a restart until its new agent runs, which comes with a
     /// new token), anything else is answered `closed` at once, as a request
     /// that waited when the stop began was: its agent goes, so must it.
-    /// Anything else waits, the session reading `waiting`, shown to the
-    /// attachments that take secrets now and to each one that comes while
-    /// it waits.
+    /// With [`wire::SECRET_PENDING_LIMIT`] of the session's waiting
+    /// already, it is answered `busy`. Anything else waits, the session
+    /// reading `waiting`, shown to the attachments that take secrets now
+    /// and to each one that comes while it waits.
     fn ask_secret(
         &self,
         number: u64,
@@ -1718,13 +1745,23 @@ impl Server {
         // Nobody need show it: a request waits for whoever does, so the
         // ops are there whether anybody shows the session now or not.
         if request["op"] == "capabilities" {
-            let answer = crate::hub::secret_capabilities();
+            let answer = crate::secret::capabilities();
             return Ok(Some(wire::secret_answer(session, id, &answer)));
         }
         // A restart moved the generation on before the old agent stopped:
         // its request would otherwise wait on into the new agent's.
         if closing {
             return Ok(Some(wire::secret_failed(session, id, "closed", AGENT_GONE)));
+        }
+        // A command that asks again and again holds no more than this.
+        let waiting = state.asked.iter().filter(|a| a.session == session);
+        if waiting.count() >= wire::SECRET_PENDING_LIMIT {
+            return Ok(Some(wire::secret_failed(
+                session,
+                id,
+                "busy",
+                TOO_MANY_SECRETS,
+            )));
         }
         let shown: Vec<u64> = state
             .clients
@@ -1760,20 +1797,25 @@ impl Server {
 
     /// Attachment `serial` of client `number` sent its snapshot: one that
     /// takes secrets shows them from now on, and is shown each request of
-    /// its session that waits (never one its own client asked).
+    /// its session that waits (never one its own client asked); one whose
+    /// offer was refused is told why.
     fn secrets_ready(&self, number: u64, serial: u64) {
         let mut state = self.state.lock().unwrap();
         let State { clients, asked, .. } = &mut *state;
         let Some(client) = clients.iter_mut().find(|c| c.number == number) else {
             return;
         };
-        let Some(attachment) = client
-            .attached
-            .iter_mut()
-            .find(|a| a.number == serial && a.takes_secrets)
-        else {
+        let Some(attachment) = client.attached.iter_mut().find(|a| a.number == serial) else {
             return;
         };
+        if attachment.refused_secrets {
+            let refused = wire::secrets_refused(&attachment.session, BY_AGENT_TAKES);
+            let _ = client.connection.send(&refused);
+            return;
+        }
+        if !attachment.takes_secrets {
+            return;
+        }
         attachment.secrets = true;
         let session = attachment.session.as_str();
         for asked in asked.iter_mut() {
@@ -1789,7 +1831,10 @@ impl Server {
     /// the first answer from a client it was shown to goes to its asker
     /// alone; the session's other clients taking secrets are told who
     /// answered ([`answered_by`]), and those it was shown to that
-    /// it's gone. Any other answer from the owner's clients is dropped,
+    /// it's gone. An `{"error"}` answer ([`wire::declines`]) is that client
+    /// declining: it is told it's gone and the request waits on for the
+    /// others (and, shown to nobody, for the next attachment that takes
+    /// secrets). Any other answer from the owner's clients is dropped,
     /// unanswered; one from anybody else is refused.
     fn answer_secret(
         &self,
@@ -1806,7 +1851,7 @@ impl Server {
         if !client.via.owner() {
             return Err(NOT_OWNER_SECRET.into());
         }
-        if client.by_agent {
+        if client.by_agent.is_some() {
             return Err(BY_AGENT_ANSWERS.into());
         }
         let by = answered_by(client, by);
@@ -1817,6 +1862,14 @@ impl Server {
         else {
             return Ok(());
         };
+        if wire::declines(answer) {
+            state.asked[at].shown.retain(|shown| *shown != number);
+            let gone = wire::secret_gone(session, id);
+            if let Some(client) = state.client(number) {
+                let _ = client.connection.send(&gone);
+            }
+            return Ok(());
+        }
         let asked = state.asked.remove(at);
         let answered = wire::secret_answered(session, &asked.id, &by);
         let gone = wire::secret_gone(session, &asked.id);
@@ -1845,23 +1898,34 @@ impl Server {
         Ok(())
     }
 
-    /// Whether the process that connected to the local endpoint (`peer`,
-    /// [`local::peer`]) is one of this server's agents or descends from
-    /// one: an agent's tool could otherwise take its own session's secrets
-    /// and answer them with no human. One whose id the kernel wouldn't give
-    /// counts as one; where no system says (Windows), none does. Not under
-    /// the state lock: on macOS each step runs `ps`.
-    fn started_by_agent(&self, peer: Option<std::io::Result<u32>>) -> bool {
+    /// Why the process that connected to the local endpoint (`peer`,
+    /// [`local::peer`]) counts as one of this server's agents or as
+    /// descending from one, if it does: an agent's tool could otherwise
+    /// take its own session's secrets and answer them with no human. One
+    /// whose id the kernel wouldn't give, or whose line of parents can't be
+    /// read, counts as one; where no system says (Windows), none does. Not
+    /// under the state lock: on macOS each step runs `ps`.
+    fn started_by_agent(&self, peer: Option<std::io::Result<u32>>) -> Option<String> {
         let pid = match peer {
-            None => return false,
-            Some(Err(_)) => return true,
+            None => return None,
+            Some(Err(error)) => {
+                return Some(format!(
+                    "the kernel didn't say which process it is ({error})"
+                ));
+            }
             Some(Ok(pid)) => pid,
         };
         let agents: Vec<u32> = {
             let state = self.state.lock().unwrap();
             state.sessions.iter().map(|s| s.process.pid()).collect()
         };
-        local::descends_from(pid, &agents, local::parent)
+        match local::descends_from(pid, &agents, local::parent) {
+            local::Origin::Owner => None,
+            local::Origin::Agent => Some(format!(
+                "process {pid} is one of the agents or one of them started it"
+            )),
+            local::Origin::Unknown => Some(format!("process {pid}'s parents can't be read")),
+        }
     }
 
     /// The name the pairing host's device with public key `key` paired
@@ -2043,6 +2107,9 @@ impl Server {
         resume: Option<String>,
     ) -> Result<(), String> {
         let cwd = folder(cwd)?;
+        // The new agent's token, before anything changes: without one the
+        // session is left as it was.
+        let token = local::token().map_err(|err| format!("{err:#}"))?;
         // Out of the way first: the attachments end quietly, and the old
         // agent's exit is no failure.
         let (old, launch, attached) = {
@@ -2077,8 +2144,7 @@ impl Server {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        // The old agent's token asks nothing any more.
-        let token = local::token().map_err(|err| format!("{err:#}"))?;
+        // The old agent's token asks nothing any more once this one is set.
         let spawned = Self::spawn_agent(
             &cwd,
             launch.as_ref(),
@@ -2298,8 +2364,9 @@ impl Server {
     /// requests whose answers make the snapshot, before any record goes.
     /// With `secrets`, one of the owner's clients ([`Via::owner`]) is shown
     /// the session's `gentle-secret` requests once its snapshot went, those
-    /// waiting already too; anybody else's offer is ignored, but a program
-    /// an agent started ([`Client::by_agent`]) is refused, nothing attached.
+    /// waiting already too; anybody else's offer is ignored. A program an
+    /// agent started ([`Client::by_agent`]) is attached without them, told
+    /// why after its snapshot (`secrets_refused`), and the log says why.
     fn attach(self: &Arc<Self>, number: u64, session: String, secrets: bool) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();
         let process = match state.session(&session) {
@@ -2313,13 +2380,15 @@ impl Server {
         // Only a program on this machine can tell which of its processes
         // the agent is (the app finds a `gentle-secret` command's tab).
         let pid = (client.via == Via::Local).then(|| process.pid());
-        let secrets = secrets && client.via.owner();
-        if secrets && client.by_agent {
-            return Err(BY_AGENT_TAKES.into());
-        }
+        let offered = secrets && client.via.owner();
         if client.attached.iter().any(|a| a.session == session) {
             return Err("this client is already attached to that session".into());
         }
+        let refused = offered.then(|| client.by_agent.clone()).flatten();
+        if let Some(why) = &refused {
+            eprintln!("session {session}: a local client may not take secrets: {why}");
+        }
+        let secrets = offered && refused.is_none();
         let (sink, records) = async_channel::bounded(BACKLOG);
         process.tap(sink);
         let asked = (|| {
@@ -2344,6 +2413,7 @@ impl Server {
             session: session.clone(),
             number: serial,
             takes_secrets: secrets,
+            refused_secrets: refused.is_some(),
             secrets: false,
             pending,
             gate,

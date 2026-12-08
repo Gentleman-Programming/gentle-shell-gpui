@@ -13,7 +13,10 @@
 //!   machine, a paired device, the owner over the tailnet) may add
 //!   `"secrets":true`: it shows the session's `gentle-secret` requests
 //!   (`secret` below). Anybody else's is ignored: a caller the tailnet
-//!   policy lets in without being the owner never sees one.
+//!   policy lets in without being the owner never sees one. One the server
+//!   won't take it from (a program one of its agents started) is attached
+//!   all the same, without secrets, and told why after its `snapshot`
+//!   (`secrets_refused`).
 //! - `{"type":"detach","session":"…"}`: the host answers `detached`.
 //! - `{"type":"request","session":"…","id":"…","command":{…}}`: any RPC
 //!   command of an attached session; the host answers `response` with the
@@ -56,34 +59,46 @@
 //!   to a server, from a program on its own machine only: a `gentle-secret`
 //!   command run under the session's agent asks for a secret. `token` is
 //!   the one the server gave that agent ([`SERVER_SECRET_ENV`]), compared in
-//!   constant time; a wrong one or an unknown session gets `error` and
-//!   nothing is shown. `request` is a JSON object of up to
-//!   [`SECRET_LIMIT`] bytes the server passes on unread. The server answers
-//!   `{"op":"capabilities"}` itself, at once. Any other request it sends as
-//!   `secret` to every attachment of that session that said
-//!   `"secrets":true`, and only to those, and answers the asker
-//!   `secret_answer` under its `id` with the first attachment's answer.
-//!   With no such attachment, or once every one asked left, the request
-//!   waits, with no time limit: the session is listed `waiting` meanwhile,
-//!   and each attachment that says `"secrets":true` while it waits is sent
-//!   it right after its `snapshot` (and may answer it). It ends when
-//!   answered, when the asker's connection closes (each attachment asked
-//!   gets `secret_gone`), or when the agent that asked stops or is
-//!   restarted (the same, and the asker gets the server's own
-//!   `{"error":{"kind":"closed",…}}`). An attachment asked that ends first
-//!   while its client stays connected (it detaches, or the server ends it:
-//!   the agent restarting, stopping or exiting, the session closing) gets
-//!   `secret_gone` too, before any `detached`.
+//!   constant time. `request` is a JSON object of up to [`SECRET_LIMIT`]
+//!   bytes the server passes on unread.
+//!   - Refused: `error` with a `kind`, what `gentle-secret` prints:
+//!     `no_session` (a wrong token, an unknown session, or not from the
+//!     server's machine) or `bad_request` (the message is malformed).
+//!     Nothing is shown.
+//!   - `{"op":"capabilities"}`: the server answers it itself, at once.
+//!   - Anything else goes as `secret` to every attachment of that session
+//!     that said `"secrets":true`, and only to those. The asker gets
+//!     `secret_answer` under its `id` with the first answer (below).
+//!   - With no such attachment, or once every one asked left or declined,
+//!     the request waits, with no time limit: the session is listed
+//!     `waiting`, and each attachment that says `"secrets":true` while it
+//!     waits is sent it right after its `snapshot` (and may answer it).
+//!   - At most [`SECRET_PENDING_LIMIT`] wait per session: one more is
+//!     answered at once with the server's own `{"error":{"kind":"busy",…}}`.
+//!   - It ends when answered; when the asker's connection closes (each
+//!     attachment asked gets `secret_gone`); or when the agent that asked
+//!     stops or is restarted (the same, and the asker gets the server's
+//!     own `{"error":{"kind":"closed",…}}`).
+//!   - An attachment asked that ends first while its client stays
+//!     connected (it detaches, or the server ends it: the agent
+//!     restarting, stopping or exiting, the session closing) gets
+//!     `secret_gone` too, before any `detached`.
 //! - `{"type":"secret_answer","session":"…","id":"…","answer":{…}}`: an
 //!   attachment's answer to `secret` `id` (the JSON `gentle-secret` prints,
 //!   at most [`SECRET_LIMIT`] bytes), with `"by":"…"`, who answers, from a
 //!   program on the server's machine ([`BY_THIS_COMPUTER`] the app,
-//!   [`BY_PHONE`] the phone's web client). The first one wins: it goes to
-//!   the asker alone, the session's other attachments taking secrets get
-//!   `secret_answered`, those asked then `secret_gone`, and any later answer
-//!   is dropped. One from a client that isn't the owner's is refused
-//!   (`error`). Answers are never logged, saved, sent as an `event` or
-//!   echoed in an `error`.
+//!   [`BY_PHONE`] the phone's web client).
+//!   - The first answer wins: it goes to the asker alone, the session's
+//!     other attachments taking secrets get `secret_answered`, those asked
+//!     then `secret_gone`, and any later answer is dropped.
+//!   - An `{"error"}` answer of any kind but `bad_request` (the client is
+//!     busy, has no tab for the session, its dialog went) is that client
+//!     declining, not an answer ([`declines`]): it gets `secret_gone` and
+//!     the request goes on waiting for the others. A `bad_request` is
+//!     about the request itself, the same for every client: it wins.
+//!   - One from a client that isn't the owner's is refused (`error`).
+//!   - Answers are never logged, saved, sent as an `event` or echoed in an
+//!     `error`.
 //! - To a server, from a client on its own machine only, its pairing host
 //!   (paired devices, a phone's way in): `{"type":"host"}` asks how it
 //!   stands and `{"type":"host","enabled":true,"address":"0.0.0.0","port":47470}`
@@ -158,7 +173,12 @@
 //!   a paired device's name as it paired; the owner's tailnet machine as
 //!   Tailscale names it, whatever those say.
 //! - `{"type":"secret_gone","session":"…","id":"…"}`: secret `id` needs no
-//!   answer any more (another attachment answered, or its asker went).
+//!   answer any more (another attachment answered, its asker went, or this
+//!   attachment declined it).
+//! - `{"type":"secrets_refused","session":"…","reason":"…"}`: after the
+//!   `snapshot` of an `attach` that said `"secrets":true`, when the server
+//!   won't take it from this client: it follows the session without
+//!   secrets.
 //! - `{"type":"response","session":"…","id":"…","record":{…}}`: the
 //!   backend's response record, its `id` the device's.
 //! - `{"type":"resolved","session":"…","id":"…"}`: a question was answered,
@@ -166,7 +186,9 @@
 //! - `{"type":"detached","session":"…","reason":"…"}`: on `detach`, when the
 //!   session closes or its backend stops, and when the host stops.
 //! - `{"type":"error","message":"…"}`, with the `session` and `id` of the
-//!   message it refuses when it has them; nothing changed.
+//!   message it refuses when it has them; nothing changed. A refused
+//!   `secret` adds `"kind"` ([`error_with_kind`]), which a `gentle-secret`
+//!   command prints as its error's kind.
 //! - `{"type":"machines","host":true,"hostMoved":null,"machines":[…]}`:
 //!   a server's machine list while it is the host; not the host, an empty
 //!   list and, once it stepped down, where the host moved (`hostMoved`).
@@ -232,6 +254,9 @@ pub const SERVER_SECRET_ENV: &str = "GENTLE_SHELL_SERVER_SECRET";
 /// The most bytes a `secret`'s request or a `secret_answer`'s answer may
 /// take, as JSON.
 pub const SECRET_LIMIT: usize = 1024 * 1024;
+
+/// The most `secret` requests a server keeps waiting for one session.
+pub const SECRET_PENDING_LIMIT: usize = 4;
 
 /// The generative UI's event prompt (`gentle_core::genui::EVENT_COMMAND`,
 /// which this crate can't depend on: the app's tests check the two match).
@@ -808,23 +833,50 @@ impl DeviceMessage {
     }
 }
 
-/// `message[field]`: a JSON object of at most [`SECRET_LIMIT`] bytes.
+/// `message[field]`: a JSON object of at most [`SECRET_LIMIT`] bytes. Its
+/// size is counted as it serializes, never written out, so no copy of an
+/// answer is left behind to wipe.
 fn secret_object(message: &Value, field: &str) -> Result<Value, String> {
+    /// Counts what is written, refusing past [`SECRET_LIMIT`].
+    struct Counted(usize);
+    impl std::io::Write for Counted {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            if self.0 > SECRET_LIMIT {
+                return Err(std::io::Error::other("too long"));
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
     let object = message
         .get(field)
         .filter(|object| object.is_object())
         .ok_or(format!("{field} must be a JSON object"))?;
-    if !serde_json::to_vec(object).is_ok_and(|bytes| bytes.len() <= SECRET_LIMIT) {
+    if serde_json::to_writer(Counted(0), object).is_err() {
         return Err(format!("{field} must be at most {SECRET_LIMIT} bytes"));
     }
     Ok(object.clone())
 }
 
 /// `GENTLE_SHELL_SERVER_SECRET`'s value read back: the session and the
-/// token; `None` when it isn't `<session>:<token>`, both non-empty.
+/// token (after the last `:`; a token is hex); `None` when it isn't
+/// `<session>:<token>`, both non-empty.
 pub fn server_secret(value: &str) -> Option<(&str, &str)> {
-    let (session, token) = value.split_once(':')?;
+    let (session, token) = value.rsplit_once(':')?;
     (!session.is_empty() && !token.is_empty()).then_some((session, token))
+}
+
+/// Whether `answer`, a client's to a `secret`, is that client declining
+/// rather than an answer: an `{"error"}` of any kind but `bad_request`
+/// (it is busy, has no tab for the session, its dialog went). A
+/// `bad_request` is about the request, the same for every client.
+pub fn declines(answer: &Value) -> bool {
+    answer
+        .get("error")
+        .is_some_and(|error| error["kind"] != "bad_request")
 }
 
 /// `secret`, from a `gentle-secret` command to its server.
@@ -918,6 +970,12 @@ pub fn secret_failed(session: &str, id: &str, kind: &str, message: &str) -> Valu
 /// `secret_gone`: secret `id` needs no answer any more.
 pub fn secret_gone(session: &str, id: &str) -> Value {
     json!({"type": "secret_gone", "session": session, "id": id})
+}
+
+/// `secrets_refused`: the server attached this client to `session` without
+/// the secrets it offered to take, for `reason`.
+pub fn secrets_refused(session: &str, reason: &str) -> Value {
+    json!({"type": "secrets_refused", "session": session, "reason": reason})
 }
 
 /// `message[field]` as an id: a string of 1 to [`ID_LIMIT`] bytes.
@@ -1732,6 +1790,14 @@ pub fn error(message: &Value, reason: &str) -> Value {
     error
 }
 
+/// [`error`] with a `kind`: a refused `secret`, which its `gentle-secret`
+/// command prints as `{"error":{"kind",…}}` (`no_session`, `bad_request`).
+pub fn error_with_kind(message: &Value, kind: &str, reason: &str) -> Value {
+    let mut error = error(message, reason);
+    error["kind"] = json!(kind);
+    error
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2085,9 +2151,9 @@ mod tests {
         ));
     }
 
-    /// T10a: a `gentle-secret` request and its answer parse as sent, an
-    /// attach may take secrets, and a refusal echoes only the session and
-    /// id: never the token, the request or an answer.
+    /// A `gentle-secret` request and its answer parse as sent, an attach
+    /// may take secrets, and a refusal echoes only the session and id:
+    /// never the token, the request or an answer.
     #[test]
     fn secret_messages_parse_and_a_refusal_never_echoes_their_content() {
         let request = json!({"op": "ask", "title": "Secret requested"});
@@ -2150,16 +2216,79 @@ mod tests {
             }
         }
 
-        assert_eq!(server_secret("s1:abc"), Some(("s1", "abc")));
-        for wrong in ["", "s1", ":abc", "s1:"] {
-            assert_eq!(server_secret(wrong), None, "{wrong}");
-        }
         let failed = secret_failed("s1", "1", "no_app", "nobody");
         assert_eq!(failed["answer"]["error"]["kind"], "no_app");
         assert_eq!(failed["id"], "1");
+        let asked = secret_ask("s1", "t0k", "1", &request);
+        assert_eq!(
+            error_with_kind(&asked, "no_session", "refused"),
+            json!({"type": "error", "session": "s1", "id": "1",
+                "message": "refused", "kind": "no_session"})
+        );
+        assert_eq!(
+            secrets_refused("s1", "why"),
+            json!({"type": "secrets_refused", "session": "s1", "reason": "why"})
+        );
     }
 
-    /// T10b B2: an answer may name who gives it (`by`), text only and never
+    /// A request or an answer may take up to [`SECRET_LIMIT`] bytes as
+    /// JSON, not one more.
+    #[test]
+    fn a_secret_object_takes_up_to_its_limit() {
+        let sized = |bytes: usize| {
+            // `{"t":"…"}` is 8 bytes around the text.
+            let answer = json!({"t": "x".repeat(bytes - 8)});
+            assert_eq!(serde_json::to_vec(&answer).unwrap().len(), bytes);
+            DeviceMessage::parse(&secret_answer("s1", "x1", &answer))
+        };
+        assert!(sized(SECRET_LIMIT).is_ok());
+        let refused = sized(SECRET_LIMIT + 1).unwrap_err();
+        assert!(refused.starts_with("answer must be at most"), "{refused}");
+    }
+
+    /// `GENTLE_SHELL_SERVER_SECRET` read back: the token is what follows the
+    /// last `:` (it is hex), both parts non-empty.
+    #[test]
+    fn a_server_secret_is_a_session_and_the_token_after_its_last_colon() {
+        for (value, read) in [
+            ("s1:abc", Some(("s1", "abc"))),
+            ("a:b:c0", Some(("a:b", "c0"))),
+            ("s1::ab", Some(("s1:", "ab"))),
+            ("", None),
+            ("s1", None),
+            (":abc", None),
+            ("s1:", None),
+            ("s1:abc:", None),
+            (":", None),
+        ] {
+            assert_eq!(server_secret(value), read, "{value:?}");
+        }
+    }
+
+    /// A client's `{"error"}` answer is it declining, unless the request
+    /// itself is wrong (`bad_request`); any `ok` is an answer.
+    #[test]
+    fn an_error_answer_declines_unless_the_request_is_bad() {
+        let error = |kind: Value| json!({"error": {"kind": kind, "message": "m"}});
+        for kind in [
+            json!("busy"),
+            json!("no_session"),
+            json!("closed"),
+            json!(null),
+        ] {
+            assert!(declines(&error(kind.clone())), "{kind}");
+        }
+        assert!(!declines(&error(json!("bad_request"))));
+        for answer in [
+            json!({"ok": {"value": "v", "toggle": false}}),
+            json!({"ok": {"cancelled": true}}),
+            json!({"ok": {"approved": false}}),
+        ] {
+            assert!(!declines(&answer), "{answer}");
+        }
+    }
+
+    /// An answer may name who gives it (`by`), text only and never
     /// echoed in a refusal; `secret_answered` says who answered and never
     /// carries the answer.
     #[test]
@@ -2197,7 +2326,7 @@ mod tests {
         assert_eq!(BY_THIS_COMPUTER, "this computer");
     }
 
-    /// T10b B2: who answered, as shown: no control, bidi or invisible
+    /// Who answered, as shown: no control, bidi or invisible
     /// characters, spaces collapsed and trimmed, at most
     /// [`ANSWER_LABEL_LIMIT`] characters.
     #[test]

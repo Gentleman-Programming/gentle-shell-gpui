@@ -30,9 +30,11 @@
 //! answer ([`Hub::answer_secret`]) goes back on the same connection, naming
 //! the phone as who answered (`by`). When another client answered one the
 //! stream was shown, the stream hears who (`secret_answered`) before it's
-//! gone. The hub answers `capabilities` itself and refuses an op
-//! the phone can't show. It keeps only which requests its stream was shown
-//! and their op; neither a request nor an answer is logged or saved.
+//! gone. The hub refuses an op the phone can't show (the server answers
+//! `capabilities` itself). It keeps only which requests its stream was
+//! shown, their op and whether they offered the checkbox; neither a
+//! request nor an answer is logged or saved. Should the server refuse the
+//! stream's offer to take secrets outright, the stream attaches without.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -69,32 +71,47 @@ const VIEW_BACKLOG: usize = 256;
 
 const SECRET_GONE: &str = "that secret request was answered or is gone";
 
-/// What `gentle-secret`'s `capabilities` answers, from the server (at once,
-/// whoever shows the session) or for the phone: what the desktop dialog
-/// answers (`gentle_core::secret::capabilities`, which this crate can't
-/// depend on).
-pub(crate) fn secret_capabilities() -> Value {
-    json!({"ok": {"version": 1, "ops": ["ask", "confirm"], "toggles": true}})
+/// A secret request a phone's stream was shown: its op (`ask`, `confirm`)
+/// and whether it offered the checkbox (`toggle`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asked {
+    pub op: String,
+    pub toggle: bool,
 }
 
-/// The answer a phone's reply to a secret request of `op` (`ask` or
-/// `confirm`) gives the asking command: the JSON the desktop dialog gives
+impl Asked {
+    /// What the hub keeps of `request`; None for an op the phone can't
+    /// show.
+    fn of(request: &Value) -> Option<Self> {
+        let op = request["op"]
+            .as_str()
+            .filter(|op| matches!(*op, "ask" | "confirm"))?;
+        Some(Self {
+            op: op.to_string(),
+            toggle: request["toggle"].is_object(),
+        })
+    }
+}
+
+/// The answer a phone's reply to secret request `asked` gives the asking
+/// command: the JSON the desktop dialog gives
 /// (`gentle_core::secret::{answered, cancelled, confirmed}`). An `ask`
-/// takes `value` and `toggle`, an empty value being `cancelled`; a
+/// takes `value` and `toggle` (false whatever the phone says when the
+/// request offered no checkbox), an empty value being `cancelled`; a
 /// `confirm` takes `approved`; either takes `cancelled: true`. Why not,
 /// never echoing what was typed.
-pub fn secret_reply(op: &str, reply: &Value) -> Result<Value, String> {
+pub fn secret_reply(asked: &Asked, reply: &Value) -> Result<Value, String> {
     if reply["cancelled"] == true {
         return Ok(json!({"ok": {"cancelled": true}}));
     }
-    match op {
+    match asked.op.as_str() {
         "ask" => {
             let value = reply["value"]
                 .as_str()
                 .ok_or("an ask is answered with value, or cancelled")?;
             let toggle = match &reply["toggle"] {
                 Value::Null => false,
-                Value::Bool(on) => *on,
+                Value::Bool(on) => *on && asked.toggle,
                 _ => return Err("toggle must be true or false".into()),
             };
             Ok(if value.is_empty() {
@@ -507,24 +524,33 @@ impl Hub {
                 .map_err(|error| Failure::Unreachable(error.to_string()))?;
         }
         // Only this machine's server: another machine's requests aren't
-        // the phone's to answer yet.
-        let attach = if secrets && link.target == Target::This {
-            wire::attach_taking_secrets(session)
+        // the phone's to answer yet. An attach refused for its offer to
+        // take secrets is tried again without: the phone still follows.
+        let attaches = if secrets && link.target == Target::This {
+            vec![wire::attach_taking_secrets(session), wire::attach(session)]
         } else {
-            wire::attach(session)
+            vec![wire::attach(session)]
         };
-        connection
-            .send(&attach)
-            .map_err(|error| Failure::Unreachable(format!("{error:#}")))?;
-        let snapshot = match received.recv_timeout(ANSWER_DEADLINE) {
-            Ok(message) if message["type"] == "snapshot" => message,
-            Ok(message) => return Err(refusal(&message)),
-            Err(_) => {
-                return Err(Failure::Unreachable(format!(
-                    "{name} did not send the session"
-                )));
+        let mut snapshot = None;
+        for (tried, attach) in attaches.iter().enumerate() {
+            connection
+                .send(attach)
+                .map_err(|error| Failure::Unreachable(format!("{error:#}")))?;
+            match received.recv_timeout(ANSWER_DEADLINE) {
+                Ok(message) if message["type"] == "snapshot" => {
+                    snapshot = Some(message);
+                    break;
+                }
+                Ok(message) if message["type"] == "error" && tried + 1 < attaches.len() => {}
+                Ok(message) => return Err(refusal(&message)),
+                Err(_) => {
+                    return Err(Failure::Unreachable(format!(
+                        "{name} did not send the session"
+                    )));
+                }
             }
-        };
+        }
+        let snapshot = snapshot.ok_or_else(|| Failure::Refused("refused".into()))?;
         let viewer = Arc::new(Viewer {
             machine: machine.to_string(),
             session: session.to_string(),
@@ -589,14 +615,14 @@ impl Hub {
                 viewer.serial == serial && viewer.machine == machine && viewer.session == session
             })
             .ok_or_else(gone)?;
-        let op = viewer
+        let asked = viewer
             .shown
             .lock()
             .unwrap()
             .get(id)
             .cloned()
             .ok_or_else(gone)?;
-        let mut answer = secret_reply(&op, reply).map_err(|_| None)?;
+        let mut answer = secret_reply(&asked, reply).map_err(|_| None)?;
         // Taken once: a second reply finds it gone.
         if viewer.shown.lock().unwrap().remove(id).is_none() {
             wipe_value(&mut answer);
@@ -924,8 +950,8 @@ impl Watching {
 }
 
 /// The secret requests shown on a viewer's connection and not answered or
-/// gone yet: each one's op (`ask`, `confirm`), by the server's id.
-type Shown = Arc<Mutex<HashMap<String, String>>>;
+/// gone yet, by the server's id.
+type Shown = Arc<Mutex<HashMap<String, Asked>>>;
 
 /// One attachment of the phone to one session; dropping it detaches.
 pub struct Viewer {
@@ -965,10 +991,11 @@ struct Dispatched {
 impl Dispatched {
     /// Take a `secret`, `secret_answered` or `secret_gone` of the viewer's
     /// session: what goes on to the phone, if anything, under the phone's
-    /// id for it (`<viewer>/<server's id>`). `capabilities` is answered
-    /// here, an op the phone can't show refused; an `ask` or `confirm` is
-    /// remembered until answered or gone, and who answered one the phone
-    /// still shows goes on before its `secret_gone`.
+    /// id for it (`<viewer>/<server's id>`). An op the phone can't show is
+    /// refused (`capabilities` never comes: the server answers it); an
+    /// `ask` or `confirm` is remembered until answered or gone, and who
+    /// answered one the phone still shows goes on before its
+    /// `secret_gone`.
     fn secret(&self, mut message: Value) -> Option<Value> {
         let id = message["id"].as_str()?.to_string();
         let phones = json!(format!("{}/{id}", self.serial));
@@ -984,16 +1011,13 @@ impl Dispatched {
             message["id"] = phones;
             return Some(message);
         }
-        let answer = match message["request"]["op"].as_str() {
-            Some(op @ ("ask" | "confirm")) => {
-                self.shown.lock().unwrap().insert(id, op.to_string());
-                message["id"] = phones;
-                return Some(message);
-            }
-            Some("capabilities") => secret_capabilities(),
-            _ => json!({"error": {"kind": "bad_request",
-                "message": "the phone shows only ask and confirm requests"}}),
-        };
+        if let Some(asked) = Asked::of(&message["request"]) {
+            self.shown.lock().unwrap().insert(id, asked);
+            message["id"] = phones;
+            return Some(message);
+        }
+        let answer = json!({"error": {"kind": "bad_request",
+            "message": "the phone shows only ask and confirm requests"}});
         if let Some(connection) = self.connection.upgrade() {
             let _ = connection.send(&wire::secret_answer(&self.session, &id, &answer));
         }
@@ -1125,13 +1149,23 @@ fn named(tailnet: Option<&str>, hostname: impl FnOnce() -> Option<String>) -> St
 mod tests {
     use super::*;
 
-    /// T10c C4: the phone's replies give the asking command exactly what
-    /// the desktop dialog prints (`gentle_core::secret`'s `answered`,
+    /// What the hub keeps of a request it showed: an `ask` with its
+    /// checkbox (with the toggle offered).
+    fn shown(op: &str) -> Asked {
+        Asked {
+            op: op.to_string(),
+            toggle: true,
+        }
+    }
+
+    /// The phone's replies give the asking command exactly what the
+    /// desktop dialog prints (`gentle_core::secret`'s `answered`,
     /// `cancelled`, `confirmed`), and a reply that doesn't fit is refused
     /// without echoing what was typed.
     #[test]
     fn a_phones_secret_reply_is_the_answer_the_desktop_dialog_gives() {
-        let reply = |op: &str, reply: Value| secret_reply(op, &reply).map(|a| a.to_string());
+        let reply =
+            |op: &str, reply: Value| secret_reply(&shown(op), &reply).map(|a| a.to_string());
         assert_eq!(
             reply("ask", json!({"value": "s3cret", "toggle": false})),
             Ok(r#"{"ok":{"value":"s3cret","toggle":false}}"#.into())
@@ -1171,12 +1205,36 @@ mod tests {
             ("confirm", json!({"approved": "yes"})),
             ("capabilities", json!({"value": "CANARY"})),
         ] {
-            let refused = secret_reply(op, &wrong).unwrap_err();
+            let refused = secret_reply(&shown(op), &wrong).unwrap_err();
             assert!(!refused.contains("CANARY"), "{op} {wrong}: {refused}");
         }
-        let mut answer = secret_reply("ask", &json!({"value": "CANARY"})).unwrap();
+        let mut answer = secret_reply(&shown("ask"), &json!({"value": "CANARY"})).unwrap();
         wipe_value(&mut answer);
         assert_eq!(answer["ok"]["value"], "");
+    }
+
+    /// A request that offered no checkbox is answered `toggle: false`
+    /// whatever the phone says; the hub remembers which offered one, and
+    /// keeps nothing of an op the phone can't show.
+    #[test]
+    fn a_toggle_the_request_never_offered_is_false() {
+        let bare = Asked::of(&json!({"op": "ask", "title": "t"})).unwrap();
+        assert_eq!(
+            bare,
+            Asked {
+                op: "ask".into(),
+                toggle: false
+            }
+        );
+        let boxed = json!({"op": "ask", "toggle": {"label": "Save", "suggested": true}});
+        assert!(Asked::of(&boxed).unwrap().toggle);
+        assert_eq!(Asked::of(&json!({"op": "capabilities"})), None);
+        assert_eq!(Asked::of(&json!({"op": "eval"})), None);
+        assert_eq!(
+            secret_reply(&bare, &json!({"value": "v", "toggle": true})),
+            Ok(json!({"ok": {"value": "v", "toggle": false}}))
+        );
+        assert!(secret_reply(&bare, &json!({"value": "v", "toggle": 1})).is_err());
     }
 
     #[test]

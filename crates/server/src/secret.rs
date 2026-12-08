@@ -7,7 +7,7 @@
 //! a secret) on stdin, the answer printed once on stdout as one line,
 //! `{"ok": …}` with exit 0 (a cancel or a rejection too) or
 //! `{"error":{"kind","message"}}` with exit 1: `bad_request`, `no_app`,
-//! `no_session`, `closed`, `timeout`.
+//! `no_session`, `busy`, `closed`, `timeout`.
 //!
 //! The request goes to the server that started the agent, presenting the
 //! token it gave it (`GENTLE_SHELL_SERVER_SECRET`, `<session>:<token>`) at
@@ -45,6 +45,13 @@ const KEEPALIVE: Duration = Duration::from_secs(15);
 /// How long `capabilities` (answered without the user) and the server's
 /// `hello` may take.
 const QUICK: Duration = Duration::from_secs(10);
+
+/// What `gentle-secret`'s `capabilities` answers, from the server at once
+/// whoever shows the session: what the desktop dialog answers
+/// (`gentle_core::secret::capabilities`, which this crate can't depend on).
+pub(crate) fn capabilities() -> Value {
+    json!({"ok": {"version": 1, "ops": ["ask", "confirm"], "toggles": true}})
+}
 
 /// The shim's file name.
 pub const SHIM: &str = if cfg!(windows) {
@@ -164,10 +171,11 @@ fn server(secret: Option<OsString>, endpoint: Option<OsString>) -> Result<Server
 /// Ask `at` for `request` (already checked) and wait for its answer: as
 /// long as the user takes for anything but `capabilities`. A failure is
 /// the `{"error"}` to print: `no_app` when the server can't be reached,
-/// `no_session` when it refuses the request, `closed` when it closes
-/// before answering, `timeout` when `capabilities` takes too long. An
-/// answer the server makes itself (the agent that asked stopped or
-/// restarted first: `closed`) is an `{"error"}` answer too.
+/// the server's `kind` when it refuses the request ([`wait`]), `closed`
+/// when it closes before answering, `timeout` when `capabilities` takes
+/// too long. An answer the server makes itself (the agent that asked
+/// stopped or restarted first: `closed`; too many waiting: `busy`) is an
+/// `{"error"}` answer too.
 fn ask(at: &Server, request: &Value) -> Result<Value, Value> {
     let mut stream = connect_endpoint(&at.endpoint).map_err(|e| {
         error(
@@ -196,7 +204,8 @@ fn ask(at: &Server, request: &Value) -> Result<Value, Value> {
 }
 
 /// The server's answer to this command's request: its `secret_answer`, or
-/// why there is none.
+/// why there is none. A refusal (`error`) prints the `kind` the server
+/// gives it, `no_session` when it gives none fit to print.
 fn wait(stream: &mut LocalStream, line: &mut Vec<u8>) -> Result<Value, Value> {
     loop {
         let mut message = match next_message(stream, line) {
@@ -220,11 +229,24 @@ fn wait(stream: &mut LocalStream, line: &mut Vec<u8>) -> Result<Value, Value> {
             }
             Some("error") => {
                 let why = message["message"].as_str().unwrap_or("the server refused");
-                return Err(error("no_session", why));
+                return Err(error(refusal_kind(&message), why));
             }
             _ => {}
         }
     }
+}
+
+/// The kind a server's `error` gives (`relay::error_with_kind`): a short
+/// lower-case word, else `no_session`, what an older server's refusals
+/// meant.
+fn refusal_kind(error: &Value) -> &str {
+    error["kind"]
+        .as_str()
+        .filter(|kind| {
+            (1..=32).contains(&kind.len())
+                && kind.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        })
+        .unwrap_or("no_session")
 }
 
 /// The next message on `stream`, keepalives skipped, read into `line`
@@ -380,9 +402,13 @@ fn shim(exe: &Path) -> String {
     format!("@echo off\r\n\"{exe}\" secret %*\r\n")
 }
 
-/// Put `dir` last on the PATH an agent gets in `env` (the last PATH set
-/// there, else this process's), so a `gentle-secret` earlier on it (the
-/// app's) is the one run; once only.
+/// Put `dir` last on the PATH an agent gets in `env`, so a `gentle-secret`
+/// earlier on it (the app's) is the one run; once only. That PATH is the
+/// last one set there: the spawner always sets one (`pi_rpc`'s launch
+/// spec carries the login shell's PATH merged ahead of this process's, the
+/// app's toolchain first), and `dir` is only appended to it. With none set
+/// the agent would inherit this process's, so that one is extended:
+/// nothing the agent would have found is lost either way.
 pub fn add_to_path(env: &mut Vec<(String, OsString)>, dir: &Path) {
     let is_path = |key: &str| {
         if cfg!(windows) {
@@ -491,6 +517,48 @@ mod tests {
         assert_eq!((exit, asked), (0, Some(serde_json::from_str(odd).unwrap())));
     }
 
+    /// A refusal from the server prints the kind it gives; one it doesn't
+    /// give, or one unfit to print, is `no_session`, as older servers meant.
+    #[cfg(unix)]
+    #[test]
+    fn a_refusal_prints_the_servers_kind() {
+        for (refused, kind) in [
+            (
+                json!({"type": "error", "id": ID, "kind": "busy", "message": "m"}),
+                "busy",
+            ),
+            (
+                json!({"type": "error", "id": ID, "kind": "bad_request", "message": "m"}),
+                "bad_request",
+            ),
+            (
+                json!({"type": "error", "id": ID, "message": "m"}),
+                "no_session",
+            ),
+            (
+                json!({"type": "error", "id": ID, "kind": 7, "message": "m"}),
+                "no_session",
+            ),
+            (
+                json!({"type": "error", "id": ID, "kind": "", "message": "m"}),
+                "no_session",
+            ),
+            (
+                json!({"type": "error", "id": ID, "kind": "Evil\u{202e}", "message": "m"}),
+                "no_session",
+            ),
+        ] {
+            let (mut ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            // Another request's refusal first: not this command's.
+            let other = json!({"type": "error", "id": "9", "kind": "closed", "message": "x"});
+            for message in [&other, &refused] {
+                theirs.write_all(format!("{message}\n").as_bytes()).unwrap();
+            }
+            let printed = wait(&mut ours, &mut Vec::new()).unwrap_err();
+            assert_eq!(printed, error(kind, "m"), "{refused}");
+        }
+    }
+
     /// The server's variables name it, or the command says `no_app`.
     #[test]
     fn the_servers_variables_name_it_or_it_is_no_app() {
@@ -564,10 +632,19 @@ mod tests {
         assert_eq!(path, [app, usr, shims.clone()]);
         assert_eq!(env.len(), 2);
 
+        // With none set, the PATH the agent would inherit, all of it, then
+        // the shims.
         let mut bare = Vec::new();
         add_to_path(&mut bare, &shims);
         let (key, path) = &bare[0];
         assert_eq!(key, "PATH");
-        assert_eq!(std::env::split_paths(path).last(), Some(shims));
+        let mut inherited: Vec<PathBuf> =
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .collect();
+        if !inherited.contains(&shims) {
+            inherited.push(shims.clone());
+        }
+        assert_eq!(std::env::split_paths(path).collect::<Vec<_>>(), inherited);
     }
 }
