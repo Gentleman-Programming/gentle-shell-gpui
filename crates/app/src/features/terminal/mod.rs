@@ -33,6 +33,7 @@ use rio_vt::ansi::graphics::{
 use rio_vt::ansi::kitty_virtual::{
     IncompletePlacement, PlaceholderRun, compute_run_geometry, resolve_virtual_placement,
 };
+use rio_vt::config::colors::{AnsiColor, NamedColor};
 use rio_vt::corcovado::channel::Sender as MachineSender;
 use rio_vt::crosswords::grid::Scroll;
 use rio_vt::crosswords::grid::row::Row;
@@ -217,6 +218,12 @@ pub struct TerminalView {
     exited: bool,
     geometry: Rc<RefCell<Geometry>>,
     images: Rc<RefCell<ImageStore>>,
+    /// Images pasted into the shell: each one's file and its picture.
+    pasted: Rc<RefCell<Vec<PastedImage>>>,
+    /// The pasted image whose token the pointer is over, if any.
+    hovered: Rc<RefCell<Option<usize>>>,
+    /// Where the last frame painted each token, for the pointer.
+    token_bounds: Rc<RefCell<TokenBounds>>,
     /// The cell measured for a font size and family; measured again when the
     /// interface size or the terminal font changes.
     cell: Option<(Pixels, SharedString, CellMetrics)>,
@@ -474,32 +481,196 @@ fn clipboard_paste(item: &ClipboardItem) -> ClipboardPaste {
     }
 }
 
-/// `bytes` (an image file) as the iTerm2 inline-image sequence that shows it
-/// at the cursor: what a pasted image goes through, so it scrolls and
-/// clears with the text like any image a program prints.
-fn inline_image(bytes: &[u8]) -> Vec<u8> {
-    use base64::Engine as _;
-    const ESC: u8 = 0x1b;
-    const BEL: u8 = 0x07;
-    let mut sequence = vec![ESC];
-    sequence.extend_from_slice(b"]1337;File=inline=1;size=");
-    sequence.extend_from_slice(bytes.len().to_string().as_bytes());
-    sequence.extend_from_slice(b":");
-    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-    sequence.extend_from_slice(data.as_bytes());
-    sequence.push(BEL);
-    sequence
+/// A pasted image saved for the shell: where, and its pixels for the pane.
+struct SavedImage {
+    path: String,
+    width: usize,
+    height: usize,
+    /// RGBA8, as the engine's images come.
+    pixels: Vec<u8>,
+    /// What the file is, for the token's card: `png · 510×333 · 34 KB`.
+    details: String,
 }
 
-/// What a paste of `images` feeds the terminal: each as an inline image,
-/// then a new line, so the cursor sits below it.
-fn pasted_images_sequence(images: &[Vec<u8>]) -> Vec<u8> {
-    let mut sequence = Vec::new();
-    for bytes in images {
-        sequence.extend(inline_image(bytes));
-        sequence.extend_from_slice(&[0x0d, 0x0a]);
+/// An image pasted into the shell: the file its picture was saved as, and
+/// the picture, painted in place of the path the shell received.
+struct PastedImage {
+    path: String,
+    image: DecodedImage,
+    details: String,
+}
+
+/// Where a frame painted each token, with its pasted image: for the pointer.
+type TokenBounds = Vec<(Bounds<Pixels>, usize)>;
+
+/// Space around a token's thumbnail, and around its card.
+const TOKEN_PADDING: f32 = 3.;
+
+/// Saves each pasted image as a PNG in `dir`, for the shell to open. A PNG
+/// is written as it came; anything else is decoded and encoded as PNG.
+fn save_images(images: Vec<Vec<u8>>, dir: &Path) -> Vec<SavedImage> {
+    let serial = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos() as u64);
+    images
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, bytes)| {
+            let (png, width, height, pixels) = as_png(&bytes)?;
+            let path = write_image(dir, &png, serial + index as u64)?;
+            let details = format!("png · {width}×{height} · {} KB", (png.len() + 512) / 1024);
+            Some(SavedImage {
+                path,
+                width,
+                height,
+                pixels,
+                details,
+            })
+        })
+        .collect()
+}
+
+/// `bytes` as the PNG file to save and as RGBA pixels to show; `None` when
+/// they aren't an image.
+fn as_png(bytes: &[u8]) -> Option<(Vec<u8>, usize, usize, Vec<u8>)> {
+    const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    let picture = image::load_from_memory(bytes).ok()?;
+    let rgba = picture.to_rgba8();
+    let (width, height) = (rgba.width() as usize, rgba.height() as usize);
+    let pixels = rgba.into_raw();
+    if bytes.starts_with(&PNG_SIGNATURE) {
+        return Some((bytes.to_vec(), width, height, pixels));
     }
-    sequence
+    let mut png = std::io::Cursor::new(Vec::new());
+    picture.write_to(&mut png, image::ImageFormat::Png).ok()?;
+    Some((png.into_inner(), width, height, pixels))
+}
+
+/// Writes `bytes` to a new `gentle-shell-image-N.png` in `dir` that only its
+/// owner may read; `None` when it can't be written.
+fn write_image(dir: &Path, bytes: &[u8], serial: u64) -> Option<String> {
+    use std::io::Write as _;
+    let path = dir.join(format!("gentle-shell-image-{serial}.png"));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path).ok()?;
+    file.write_all(bytes).ok()?;
+    Some(path.display().to_string())
+}
+
+/// A pasted image's path as the visible rows show it: for each row it runs
+/// through, `(row, first column, cells)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TokenSpan {
+    image: usize,
+    parts: Vec<(usize, usize, usize)>,
+}
+
+/// Where the visible rows show a pasted image's path: each place it occurs,
+/// across the soft wrap of a line too.
+fn token_spans(rows: &[Row<Square>], pasted: &[PastedImage]) -> Vec<TokenSpan> {
+    let mut spans = Vec::new();
+    let mut first = 0;
+    while first < rows.len() {
+        // One logical line: this row and every row it soft-wraps into, as
+        // its characters and the cell of each.
+        let mut text = Vec::new();
+        let mut cells = Vec::new();
+        let mut last = first;
+        loop {
+            for (col, square) in rows[last].inner.iter().enumerate() {
+                if matches!(square.wide(), Wide::Spacer | Wide::LeadingSpacer) {
+                    continue;
+                }
+                let c = square.c();
+                text.push(if c.is_control() { ' ' } else { c });
+                cells.push((last, col));
+            }
+            let wrapped = rows[last]
+                .inner
+                .last()
+                .is_some_and(|square| square.wrapline());
+            last += 1;
+            if !wrapped || last == rows.len() {
+                break;
+            }
+        }
+        for (image, pasted) in pasted.iter().enumerate() {
+            let needle: Vec<char> = pasted.path.chars().collect();
+            if needle.is_empty() || text.len() < needle.len() {
+                continue;
+            }
+            for start in 0..=text.len() - needle.len() {
+                if text[start..start + needle.len()] != needle[..] {
+                    continue;
+                }
+                let mut parts: Vec<(usize, usize, usize)> = Vec::new();
+                let mut end = None;
+                for (row, col) in cells[start..start + needle.len()].iter().copied() {
+                    if end != Some((row, col)) {
+                        parts.push((row, col, 0));
+                    }
+                    if let Some((_, _, count)) = parts.last_mut() {
+                        *count += 1;
+                    }
+                    end = Some((row, col + 1));
+                }
+                spans.push(TokenSpan { image, parts });
+            }
+        }
+        first = last;
+    }
+    spans
+}
+
+/// The pasted image whose token contains `position`, if any.
+fn hovered_token(
+    token_bounds: &[(Bounds<Pixels>, usize)],
+    position: Point<Pixels>,
+) -> Option<usize> {
+    token_bounds
+        .iter()
+        .find(|(bounds, _)| bounds.contains(&position))
+        .map(|(_, index)| *index)
+}
+
+/// The size of a picture in the hover card: its own, until the pane's width
+/// or three fifths of its height make it smaller.
+fn picture_size(natural: (usize, usize), pane: Size<Pixels>) -> Size<Pixels> {
+    let (natural_width, natural_height) = (natural.0.max(1) as f32, natural.1.max(1) as f32);
+    let scale = (f32::from(pane.width) / natural_width)
+        .min(f32::from(pane.height) * 0.6 / natural_height)
+        .min(1.);
+    size(px(natural_width * scale), px(natural_height * scale))
+}
+
+/// Where a token's card (its header line and picture, `card` big) fits in
+/// the pane: under the token, or above it when the pane ends first.
+fn preview_bounds(
+    token: Bounds<Pixels>,
+    card: Size<Pixels>,
+    pane: Bounds<Pixels>,
+) -> Bounds<Pixels> {
+    let pane_end = pane.origin + pane.size.into();
+    let mut origin = point(
+        token.origin.x,
+        token.origin.y + token.size.height + px(TOKEN_PADDING),
+    );
+    if origin.y + card.height > pane_end.y {
+        origin.y = token.origin.y - card.height - px(TOKEN_PADDING);
+    }
+    if origin.x + card.width > pane_end.x {
+        origin.x = pane_end.x - card.width;
+    }
+    Bounds::new(
+        point(origin.x.max(pane.origin.x), origin.y.max(pane.origin.y)),
+        card,
+    )
 }
 
 fn mono_font() -> Font {
@@ -658,6 +829,9 @@ impl TerminalView {
             exited: false,
             geometry: Rc::new(RefCell::new(geometry)),
             images: Rc::new(RefCell::new(ImageStore::default())),
+            pasted: Rc::new(RefCell::new(Vec::new())),
+            hovered: Rc::new(RefCell::new(None)),
+            token_bounds: Rc::new(RefCell::new(Vec::new())),
             cell: Some((font_size, ui::terminal_mono(), metrics)),
             selecting: false,
             scroll_accum: 0.,
@@ -1103,7 +1277,8 @@ impl TerminalView {
 
     /// Paste (⌘V; Ctrl+Shift+V or Shift+Insert off macOS, Ctrl+V too on
     /// Windows): the clipboard's text to the shell, bracketed when the
-    /// program asked for it; an image and no text is shown at the cursor.
+    /// program asked for it; an image and no text is saved for the shell and
+    /// typed as its path, which the pane shows as a token with its picture.
     fn paste(&mut self, _: &keys::Paste, _: &mut Window, cx: &mut Context<Self>) {
         self.drop_first_interrupt(cx);
         let Some(item) = cx.read_from_clipboard() else {
@@ -1111,7 +1286,7 @@ impl TerminalView {
         };
         match clipboard_paste(&item) {
             ClipboardPaste::Text(text) => self.paste_text(&text, cx),
-            ClipboardPaste::Images(images) => self.show_images(&images, cx),
+            ClipboardPaste::Images(images) => self.paste_images(images, cx),
             ClipboardPaste::Nothing => {}
         }
     }
@@ -1142,15 +1317,42 @@ impl TerminalView {
         self.input(bytes, cx);
     }
 
-    /// Shows each image at the cursor, as a program printing it would (an
-    /// iTerm2 inline image), and moves the cursor below: the shell is told
-    /// nothing, as iTerm2 tells it nothing for a pasted image.
-    fn show_images(&mut self, images: &[Vec<u8>], cx: &mut Context<Self>) {
+    /// Saves each image where the shell can open it and types the paths, as
+    /// a text paste; the pane then shows each path as a token.
+    fn paste_images(&mut self, images: Vec<Vec<u8>>, cx: &mut Context<Self>) {
         if self.exited {
             return;
         }
-        Processor::default().advance(&mut *self.term.lock(), &pasted_images_sequence(images));
-        cx.notify();
+        cx.spawn(async move |this, cx| {
+            // Off the UI thread: decoding and encoding a screenshot takes a moment.
+            let saved = cx
+                .background_executor()
+                .spawn(async move { save_images(images, &std::env::temp_dir()) })
+                .await;
+            let _ = this.update(cx, |this, cx| this.images_saved(saved, cx));
+        })
+        .detach();
+    }
+
+    /// Types the saved images' paths and keeps each picture for its token.
+    fn images_saved(&mut self, saved: Vec<SavedImage>, cx: &mut Context<Self>) {
+        let paths: Vec<String> = saved.iter().map(|image| image.path.clone()).collect();
+        self.pasted
+            .borrow_mut()
+            .extend(saved.into_iter().filter_map(|image| {
+                Some(PastedImage {
+                    details: image.details,
+                    path: image.path,
+                    image: DecodedImage {
+                        image: render_image(image.width, image.height, &image.pixels)?,
+                        width: image.width,
+                        height: image.height,
+                    },
+                })
+            }));
+        if !paths.is_empty() {
+            self.paste_text(&paths.join(" "), cx);
+        }
     }
 
     /// Any key but Ctrl+C drops a first Ctrl+C waiting for its second.
@@ -1285,6 +1487,14 @@ impl TerminalView {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.selecting {
+            // A token under the pointer shows its picture.
+            let hovered = hovered_token(&self.token_bounds.borrow(), event.position);
+            if hovered != *self.hovered.borrow() {
+                *self.hovered.borrow_mut() = hovered;
+                cx.notify();
+            }
+        }
         if !self.selecting || event.pressed_button != Some(MouseButton::Left) {
             return;
         }
@@ -1303,6 +1513,14 @@ impl TerminalView {
         }
         drop(term);
         cx.notify();
+    }
+
+    /// The pointer left the pane: no token is hovered any more.
+    fn on_hover(&mut self, hovered: &bool, _: &mut Window, cx: &mut Context<Self>) {
+        if !*hovered && self.hovered.borrow().is_some() {
+            *self.hovered.borrow_mut() = None;
+            cx.notify();
+        }
     }
 
     fn on_scroll_event(
@@ -1489,6 +1707,10 @@ struct Frame {
     /// Images the engine dropped since the last repaint; their textures
     /// are freed when this frame is painted.
     freed: Vec<Arc<RenderImage>>,
+    /// A pasted image's path, as a token with its picture.
+    tokens: Vec<TokenPaint>,
+    /// The pasted image whose token the pointer is over, for its card.
+    hovered: Option<usize>,
 }
 
 impl Frame {
@@ -1590,6 +1812,24 @@ impl Batch {
     }
 }
 
+/// An `[Image#N]` token painted over the cells that hold a pasted image's
+/// path: the picture's thumbnail and its name, and the whole picture in a
+/// card while the pointer rests on it.
+struct TokenPaint {
+    index: usize,
+    label: String,
+    /// The file's kind, size in pixels and weight, for the card's header.
+    details: String,
+    image: Arc<RenderImage>,
+    /// The picture's pixel size, for the card.
+    natural: (usize, usize),
+    /// The token's cells, from where its path starts.
+    bounds: Bounds<Pixels>,
+    background: Hsla,
+    edge: Hsla,
+    style: RunStyle,
+}
+
 /// A cell the pane draws beyond its box-drawing lines (a dashed, double or
 /// diagonal line, or a Block Element): the shape, the cell's size, where, in
 /// its color.
@@ -1602,6 +1842,8 @@ struct ShapePaint {
 fn build_frame(
     term: &mut Crosswords<Listener>,
     images: &mut ImageStore,
+    pasted: &[PastedImage],
+    hovered: Option<usize>,
     origin: Point<Pixels>,
     metrics: CellMetrics,
     focused: bool,
@@ -1644,7 +1886,55 @@ fn build_frame(
         cell,
         images: Vec::new(),
         freed: std::mem::take(&mut images.dropped),
+        tokens: Vec::new(),
+        hovered,
     };
+    // A pasted image's path paints as a token: its cells show no glyph.
+    let spans = token_spans(&rows, pasted);
+    let columns = rows.first().map_or(0, |cells| cells.inner.len());
+    let mut hidden = vec![vec![false; columns]; rows.len()];
+    for span in &spans {
+        for &(row, col, count) in &span.parts {
+            hidden[row][col..col + count].fill(true);
+        }
+    }
+    for span in &spans {
+        let Some(&(row, col, count)) = span.parts.first() else {
+            continue;
+        };
+        let picture = &pasted[span.image];
+        let label = format!("[Image#{}]", span.image + 1);
+        let thumbnail = f32::from(cell.height) - 2. * TOKEN_PADDING;
+        let chip = TOKEN_PADDING
+            + thumbnail
+            + TOKEN_PADDING
+            + label.chars().count() as f32 * f32::from(cell.width)
+            + TOKEN_PADDING;
+        frame.tokens.push(TokenPaint {
+            index: span.image,
+            label,
+            details: picture.details.clone(),
+            image: picture.image.image.clone(),
+            natural: (picture.image.width, picture.image.height),
+            bounds: Bounds::new(
+                origin + gpui_kit::point(cell.width * col as f32, cell.height * row as f32),
+                size(
+                    px(chip.min(count as f32 * f32::from(cell.width))),
+                    cell.height,
+                ),
+            ),
+            background: selection_bg,
+            edge: ui::petal(),
+            style: RunStyle {
+                color: palette.foreground(AnsiColor::Named(NamedColor::Foreground), false),
+                bold: false,
+                italic: false,
+                underline: false,
+                undercurl: false,
+                strike: false,
+            },
+        });
+    }
     let mut bg_run: Option<(usize, usize, usize, Hsla)> = None; // row, start col, end col, color
     let mut batch: Option<Batch> = None;
     let cell_origin = |row: usize, col: usize| {
@@ -1673,6 +1963,7 @@ fn build_frame(
             let point = Pos::new(Line(row as i32 - offset), Column(col));
             let style = styles[col];
             let flags = style.flags;
+            let hidden = hidden[row][col];
 
             let mut fg = palette.foreground(style.fg, flags.contains(StyleFlags::DIM));
             let mut bg = palette.background(style.bg);
@@ -1713,10 +2004,16 @@ fn build_frame(
             }
 
             // Text.
-            let decorated = flags.intersects(StyleFlags::ALL_UNDERLINES | StyleFlags::STRIKEOUT);
-            // A Unicode image placeholder shows its image, never a glyph.
+            let decorated =
+                !hidden && flags.intersects(StyleFlags::ALL_UNDERLINES | StyleFlags::STRIKEOUT);
+            // A Unicode image placeholder shows its image and a token's path
+            // shows its picture, never a glyph.
             let placeholder = square.c() == KITTY_PLACEHOLDER;
-            let c = if placeholder { ' ' } else { square.c() };
+            let c = if placeholder || hidden {
+                ' '
+            } else {
+                square.c()
+            };
             let blank = (c == ' ' || c == '\0' || c == '\t') && !decorated;
             let contiguous = batch
                 .as_ref()
@@ -2112,6 +2409,7 @@ fn paint_frame(
     cx: &mut App,
 ) {
     let cursor_color = ui::petal_active();
+    let text_system = window.text_system().clone();
     // One layer for the grid: a screen of text is thousands of glyphs, and
     // each took its own place in the window's draw order on every frame
     // the shell wrote. Within it backgrounds still go under the text.
@@ -2135,7 +2433,6 @@ fn paint_frame(
                 BorderStyle::default(),
             ));
         }
-        let text_system = window.text_system().clone();
         for batch in &frame.batches {
             let origin = frame.batch_origin(batch);
             let line =
@@ -2148,7 +2445,7 @@ fn paint_frame(
         }
         paint_images(&frame.images, ImageLayer::AboveText, window);
     });
-    if let Some(cursor) = frame.cursor {
+    if let Some(cursor) = frame.cursor.as_ref() {
         let b = cursor.bounds;
         match (cursor.focused, cursor.shape) {
             (true, CursorShape::Block) | (_, CursorShape::Hidden) => {}
@@ -2170,9 +2467,111 @@ fn paint_frame(
             }
         }
     }
+    let shaped = |text: &str, style: &RunStyle| {
+        let runs = [style.run(text.chars().count())];
+        text_system.shape_line(text.to_string().into(), font_size, &runs, None)
+    };
+    paint_tokens(&frame, bounds, &shaped, window, cx);
     for image in frame.freed {
         let _ = window.drop_image(image);
     }
+}
+
+/// The tokens: each a chip with its thumbnail and name over its path's
+/// cells, and a card with the whole picture while the pointer rests on it.
+fn paint_tokens(
+    frame: &Frame,
+    pane: Bounds<Pixels>,
+    shaped: &dyn Fn(&str, &RunStyle) -> ShapedLine,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    for token in &frame.tokens {
+        let edge = if Some(token.index) == frame.hovered {
+            ui::petal_active()
+        } else {
+            token.edge
+        };
+        window.paint_quad(quad(
+            token.bounds,
+            px(4.),
+            token.background,
+            px(1.),
+            edge,
+            BorderStyle::default(),
+        ));
+        let side = f32::from(token.bounds.size.height) - 2. * TOKEN_PADDING;
+        let thumbnail = token.bounds.origin + gpui_kit::point(px(TOKEN_PADDING), px(TOKEN_PADDING));
+        let _ = window.paint_image(
+            token.bounds,
+            Bounds::new(thumbnail, size(px(side), px(side))),
+            Corners::default(),
+            token.image.clone(),
+            0,
+            false,
+        );
+        let label = shaped(&token.label, &token.style);
+        let at = gpui_kit::point(
+            thumbnail.x + px(side + TOKEN_PADDING),
+            token.bounds.origin.y,
+        );
+        let _ = label.paint(
+            at,
+            token.bounds.size.height,
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
+    }
+    let Some(token) = frame
+        .tokens
+        .iter()
+        .find(|token| Some(token.index) == frame.hovered)
+    else {
+        return;
+    };
+    let picture = picture_size(token.natural, pane.size);
+    let header = format!("{} {}", token.label, token.details);
+    let header_width = px(header.chars().count() as f32 * f32::from(frame.cell.width));
+    let card = preview_bounds(
+        token.bounds,
+        size(
+            picture.width.max(header_width),
+            frame.cell.height + picture.height,
+        ),
+        pane,
+    );
+    let panel = Bounds::new(
+        card.origin - gpui_kit::point(px(TOKEN_PADDING), px(TOKEN_PADDING)),
+        card.size + size(px(2. * TOKEN_PADDING), px(2. * TOKEN_PADDING)),
+    );
+    window.paint_quad(quad(
+        panel,
+        px(4.),
+        colors::hsla(colors::background_default()),
+        px(1.),
+        ui::petal_active(),
+        BorderStyle::default(),
+    ));
+    let line = shaped(&header, &token.style);
+    let _ = line.paint(
+        card.origin,
+        frame.cell.height,
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
+    let at = card.origin + gpui_kit::point(px(0.), frame.cell.height);
+    let _ = window.paint_image(
+        panel,
+        Bounds::new(at, picture),
+        Corners::default(),
+        token.image.clone(),
+        0,
+        false,
+    );
 }
 
 /// One layer of the frame's images; GPUI clips each to its visible part.
@@ -2268,6 +2667,9 @@ impl Render for TerminalView {
         let menu_entity = cx.entity().downgrade();
         let geometry = self.geometry.clone();
         let images = self.images.clone();
+        let pasted = self.pasted.clone();
+        let hovered = self.hovered.clone();
+        let token_bounds = self.token_bounds.clone();
         let focus_handle = self.focus_handle.clone();
         let entity = cx.entity();
 
@@ -2293,7 +2695,21 @@ impl Render for TerminalView {
                     let _ = connection.resize(size.rows, size.cols);
                 }
                 let mut images = images.borrow_mut();
-                build_frame(&mut term, &mut images, bounds.origin, metrics, focused)
+                let frame = build_frame(
+                    &mut term,
+                    &mut images,
+                    &pasted.borrow(),
+                    *hovered.borrow(),
+                    bounds.origin,
+                    metrics,
+                    focused,
+                );
+                *token_bounds.borrow_mut() = frame
+                    .tokens
+                    .iter()
+                    .map(|token| (token.bounds, token.index))
+                    .collect();
+                frame
             },
             move |bounds, frame, window, cx| {
                 window.handle_input(&focus_handle, ElementInputHandler::new(bounds, entity), cx);
@@ -2333,6 +2749,7 @@ impl Render for TerminalView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_scroll(cx.listener(Self::on_scroll_event))
+            .on_hover(cx.listener(Self::on_hover))
             .child(grid)
             .when_some(self.error.clone(), |this, error| {
                 this.child(
@@ -2407,16 +2824,17 @@ impl Render for TerminalView {
 #[cfg(test)]
 mod tests {
     use super::{
-        BACKSLASH, CellMetrics, ClipboardPaste, DEFAULT_CURSOR, Geometry, ImageLayer, ImagePaint,
-        ImageStore, Listener, SCROLLBACK_LINES, bgra_pixels, build_frame, clipboard_paste,
-        inline_image, pasted_images_sequence, render_image, same_advance, windows_argv,
+        BACKSLASH, CellMetrics, ClipboardPaste, DEFAULT_CURSOR, DecodedImage, Geometry, ImageLayer,
+        ImagePaint, ImageStore, Listener, PastedImage, SCROLLBACK_LINES, TokenSpan, bgra_pixels,
+        build_frame, clipboard_paste, hovered_token, picture_size, preview_bounds, render_image,
+        same_advance, save_images, token_spans, windows_argv,
     };
     use gpui_kit::{Bounds, ClipboardEntry, ClipboardItem, point, px, size};
     use rio_vt::ansi::CursorShape;
     use rio_vt::ansi::graphics::{KITTY_PLACEHOLDER, KittyOverlayGeometry, UpdateQueues};
     use rio_vt::ansi::kitty_virtual::{encode_placeholder, id_to_rgb};
     use rio_vt::crosswords::grid::Scroll;
-    use rio_vt::crosswords::pos::{Column, Line, Pos, Side};
+    use rio_vt::crosswords::pos::Side;
     use rio_vt::crosswords::{Crosswords, CrosswordsSize};
     use rio_vt::event::{RioEvent, WindowId};
     use rio_vt::performer::handler::Processor;
@@ -3094,6 +3512,8 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut ImageStore::default(),
+            &[],
+            None,
             point(px(0.), px(0.)),
             cell(true),
             true,
@@ -3123,6 +3543,8 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut ImageStore::default(),
+            &[],
+            None,
             point(px(0.), px(0.)),
             cell(false),
             true,
@@ -3158,7 +3580,15 @@ mod tests {
     #[test]
     fn box_drawing_is_painted_by_the_terminal_and_text_stays_on_the_grid() {
         let mut term = term_with("╭─╮\r\n│a│\r\n\x1b[4m─\x1b[0m═".as_bytes());
-        let frame = build_frame(&mut term, &mut ImageStore::default(), point(px(0.), px(0.)), cell(true), true);
+        let frame = build_frame(
+            &mut term,
+            &mut ImageStore::default(),
+            &[],
+            None,
+            point(px(0.), px(0.)),
+            cell(true),
+            true,
+        );
         let boxes: Vec<_> = frame.boxes.iter().map(|b| (b.0, b.1, b.2)).collect();
         assert_eq!(
             boxes,
@@ -3285,6 +3715,8 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut images,
+            &[],
+            None,
             point(px(0.), px(0.)),
             cell(true),
             true,
@@ -3379,6 +3811,8 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut images,
+            &[],
+            None,
             point(px(0.), px(0.)),
             cell(true),
             true,
@@ -3399,6 +3833,8 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut images,
+            &[],
+            None,
             point(px(0.), px(0.)),
             cell(true),
             true,
@@ -3416,6 +3852,8 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut images,
+            &[],
+            None,
             point(px(0.), px(0.)),
             cell(true),
             true,
@@ -3472,6 +3910,19 @@ mod tests {
             "{}",
             version[0]
         );
+    }
+
+    /// A pasted image whose file is `path`, with a 2 x 2 picture.
+    fn pasted(path: &str) -> PastedImage {
+        PastedImage {
+            path: path.to_string(),
+            image: DecodedImage {
+                image: render_image(2, 2, &[0; 16]).unwrap(),
+                width: 2,
+                height: 2,
+            },
+            details: "png · 2×2 · 0 KB".to_string(),
+        }
     }
 
     /// The wheel scrolls back through history and input returns to the
@@ -3568,33 +4019,117 @@ mod tests {
     }
 
     #[test]
-    fn a_pasted_image_is_shown_below_the_cursor() {
-        let (mut term, events) = term_with_events(&pasted_images_sequence(&[png_bytes(2)]));
+    fn a_pasted_image_is_saved_as_a_png_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "gs-pasted-image-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut bmp = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_raw(2, 2, vec![7; 16])
+            .unwrap()
+            .write_to(&mut bmp, image::ImageFormat::Bmp)
+            .unwrap();
+        let png = png_bytes(2);
+        let saved = save_images(vec![bmp.into_inner(), png.clone()], &dir);
+        assert_eq!(saved.len(), 2);
+        for image in &saved {
+            assert!(image.path.starts_with(&dir.display().to_string()));
+            assert!(image.path.ends_with(".png"));
+            assert_eq!(
+                &std::fs::read(&image.path).unwrap()[..8],
+                &[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+            );
+            assert_eq!((image.width, image.height, image.pixels.len()), (2, 2, 16));
+        }
+        // A PNG is kept byte for byte; a screenshot in another format
+        // becomes one.
+        assert_eq!(std::fs::read(&saved[1].path).unwrap(), png);
+        assert_ne!(saved[0].path, saved[1].path);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_paths_cells_become_one_token_even_across_a_wrap() {
+        // 29 characters.
+        let path = "/tmp/gentle-shell-image-1.png";
+        let wide = term_with(format!("日{path}").as_bytes());
+        // After the two-cell glyph, 18 cells fit on the first row, 11 wrap.
+        assert_eq!(
+            token_spans(&wide.visible_rows(), &[pasted(path)]),
+            [TokenSpan {
+                image: 0,
+                parts: vec![(0, 2, 18), (1, 0, 11)],
+            }]
+        );
+        // On the 20-wide terminal: 16 cells on the first row, then 13.
+        let wrapped = term_with(format!("abcd{path}").as_bytes());
+        let spans = token_spans(&wrapped.visible_rows(), &[pasted(path)]);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].parts, vec![(0, 4, 16), (1, 0, 13)]);
+
+        let mut term = term_with(path.as_bytes());
         let mut images = ImageStore::default();
-        receive(&events, &mut images);
         let frame = build_frame(
             &mut term,
             &mut images,
+            &[pasted(path)],
+            Some(0),
             point(px(0.), px(0.)),
             cell(true),
             true,
         );
-        assert_eq!(frame.images.len(), 1);
-        assert_eq!(frame.images[0].layer, ImageLayer::BelowText);
-        // 2 x 2 pixels at the cursor, and the cursor on the line below.
-        assert_eq!(
-            frame.images[0].visible,
-            Bounds::new(point(px(0.), px(0.)), size(px(2.), px(2.)))
+        assert_eq!(frame.tokens.len(), 1);
+        assert_eq!(frame.tokens[0].label, "[Image#1]");
+        assert_eq!(frame.tokens[0].index, 0);
+        // The token sits on the path's first cells and is never wider than they are.
+        assert_eq!(frame.tokens[0].bounds.origin, point(px(0.), px(0.)));
+        assert!(frame.tokens[0].bounds.size.width < px(29. * 8.));
+        assert_eq!(frame.tokens[0].bounds.size.height, px(16.));
+        // The path's glyphs are not painted as text.
+        assert!(
+            frame
+                .batches
+                .iter()
+                .all(|batch| !batch.text.contains("gentle"))
         );
-        assert_eq!(term.cursor().pos, Pos::new(Line(1), Column(0)));
     }
 
     #[test]
-    fn an_inline_image_sequence_carries_its_file() {
-        let (escape, bell) = (char::from(27), char::from(7));
+    fn the_pointer_picks_the_token_under_it() {
+        let token = (
+            Bounds::new(point(px(10.), px(0.)), size(px(80.), px(16.))),
+            0,
+        );
+        assert_eq!(hovered_token(&[token], point(px(50.), px(8.))), Some(0));
+        assert_eq!(hovered_token(&[token], point(px(95.), px(8.))), None);
+        // The whole picture goes under the token as a card with a header
+        // line, or above it when the pane ends first; one larger than the
+        // pane is scaled to fit.
+        let pane = Bounds::new(point(px(0.), px(0.)), size(px(400.), px(100.)));
+        assert_eq!(picture_size((40, 20), pane.size), size(px(40.), px(20.)));
+        assert_eq!(picture_size((800, 40), pane.size), size(px(400.), px(20.)));
+        let tall = picture_size((40, 400), pane.size);
+        assert_eq!(tall.width, px(6.));
+        assert!((f32::from(tall.height) - 60.).abs() < 0.01);
+        // A card of a 40 x 20 picture under a 16-high header line.
+        let card = size(px(40.), px(36.));
         assert_eq!(
-            inline_image(&[1, 2, 3]),
-            format!("{escape}]1337;File=inline=1;size=3:AQID{bell}").into_bytes()
+            preview_bounds(token.0, card, pane),
+            Bounds::new(point(px(10.), px(19.)), card)
+        );
+        let near_bottom = Bounds::new(point(px(10.), px(90.)), token.0.size);
+        assert_eq!(
+            preview_bounds(near_bottom, card, pane),
+            Bounds::new(point(px(10.), px(51.)), card)
+        );
+        assert_eq!(
+            preview_bounds(token.0, size(px(400.), px(36.)), pane),
+            Bounds::new(point(px(0.), px(19.)), size(px(400.), px(36.)))
         );
     }
 
