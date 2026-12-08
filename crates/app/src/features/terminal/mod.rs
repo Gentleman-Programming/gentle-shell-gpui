@@ -2,6 +2,7 @@
 //! `tty` + `EventLoop` + `Term`), painted cell-accurately with GPUI.
 
 mod colors;
+mod drop_paths;
 mod keys;
 
 pub(crate) use keys::{CONTEXT as KEY_CONTEXT, SendKeystroke, shortcut_catalog};
@@ -549,14 +550,16 @@ impl TerminalView {
             return;
         };
         let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
-        let bytes = if bracketed {
-            // Strip ESC so pasted text cannot end the bracket early.
-            let body = text.replace('\x1b', "");
-            format!("\x1b[200~{body}\x1b[201~").into_bytes()
-        } else {
-            text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
-        };
-        self.input(bytes, cx);
+        self.input(drop_paths::paste_bytes(&text, bracketed), cx);
+    }
+
+    fn drop_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+        if let Some(bytes) = drop_paths::dropped_paste(paths, bracketed) {
+            window.focus(&self.focus_handle, cx);
+            self.drop_first_interrupt(cx);
+            self.input(bytes, cx);
+        }
     }
 
     /// Any key but Ctrl+C drops a first Ctrl+C waiting for its second.
@@ -1310,6 +1313,14 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::send_keystroke))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.drop_paths(paths.paths(), window, cx);
+            }))
+            .on_drop(cx.listener(
+                |this, drag: &crate::features::files::FileDrag, window, cx| {
+                    this.drop_paths(std::slice::from_ref(&drag.path), window, cx);
+                },
+            ))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
