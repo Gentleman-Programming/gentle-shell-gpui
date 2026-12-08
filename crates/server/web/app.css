@@ -255,7 +255,7 @@ button.shead:hover .eyebrow { color: var(--fg) }
 .line { font-size: var(--tab-size); color: var(--muted); overflow-wrap: anywhere }
 .line.warn { color: var(--warning) }
 .line.bad { color: var(--error) }
-.ended { flex: none; margin: 0 var(--inset) var(--gutter); padding: var(--gap) var(--inset); border-radius: var(--row-radius); background: var(--well); color: var(--muted); font-size: var(--tab-size) }
+.ended, .answered { flex: none; margin: 0 var(--inset) var(--gutter); padding: var(--gap) var(--inset); border-radius: var(--row-radius); background: var(--well); color: var(--muted); font-size: var(--tab-size) }
 
 /* A pending question or permission */
 .asks { flex: none; max-height: 55dvh; overflow-y: auto; overscroll-behavior: contain; padding: 0 var(--inset); display: grid; gap: var(--gutter) }
@@ -270,6 +270,31 @@ button.shead:hover .eyebrow { color: var(--fg) }
 .ask textarea { min-height: 7rem; resize: vertical }
 .ask .outcome { font-size: var(--tab-size); color: var(--muted) }
 .ask .outcome:empty { display: none }
+/* A secret request: model text as it is, a block row's real lines numbered
+   and never wrapped (a long line scrolls), spelled-out characters apart. */
+.secret { border-color: color-mix(in srgb, var(--petal) 45%, transparent) }
+.secret .srows { display: grid; gap: var(--gutter); margin: 0 }
+.secret dt { color: var(--muted); font-size: var(--meta-size) }
+.secret dd { margin: 0; font-size: var(--tab-size); overflow-wrap: anywhere }
+.secret .sblock { max-height: 12rem; overflow: auto; overscroll-behavior: contain; padding: var(--gap) 0; border-radius: var(--row-radius); background: var(--well); font: var(--meta-size)/1.6 var(--mono); overflow-wrap: normal }
+.secret .sl { display: flex; min-width: max-content }
+.secret .sn { flex: none; min-width: 2.5em; padding: 0 var(--gap); text-align: right; color: var(--muted); user-select: none }
+.secret .st { white-space: pre; padding-right: var(--inset) }
+.secret .esc { padding: 0 2px; border-radius: 3px; background: color-mix(in srgb, var(--warning) 16%, transparent); color: var(--warning); font-family: var(--mono) }
+.secret .slabel { font-size: var(--tab-size); font-weight: 600 }
+/* The eye inside the field's end: the open eye shows the secret, the
+   crossed one hides it again. */
+.secret .sfield { position: relative }
+.ask.secret .sfield input { padding-right: 48px }
+.secret .sreveal { position: absolute; top: 50%; right: 1px; transform: translateY(-50%) }
+.secret .sreveal:disabled { opacity: .55 }
+.secret .sreveal .eyeoff, .secret .sreveal[aria-pressed=true] .eye { display: none }
+.secret .sreveal[aria-pressed=true] .eyeoff { display: block }
+/* The vault checkbox: a whole row to tap, well clear of Submit and Cancel. */
+.secret .stoggle { display: flex; flex-wrap: wrap; align-items: center; gap: var(--gutter) var(--gap); min-height: 44px; padding: var(--gap) var(--inset); border-radius: var(--row-radius); background: var(--well); font-size: var(--tab-size); cursor: pointer }
+.ask.secret .stoggle input { flex: none; width: 20px; height: 20px; min-height: 0; margin: 0; padding: 0 }
+.ask.secret .acts { margin-top: calc(1.25rem - var(--gap)) }
+.secret .snote { color: var(--muted) }
 .ask .dismiss { justify-self: start; min-height: 40px; padding: 0 var(--gap); color: var(--muted); font-size: var(--tab-size); border-radius: var(--row-radius) }
 .ask .dismiss:hover { background: var(--hover); color: var(--fg) }
 

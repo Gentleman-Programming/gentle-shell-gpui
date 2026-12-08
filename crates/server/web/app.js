@@ -7,6 +7,7 @@
 import { h, append, icon } from './dom.js';
 import { markdown } from './rich.js';
 import { surface, snapshotOf, eventMessage, kindName, diffBlock } from './surfaces.js';
+import { answeredLine, secretCard } from './secret.js';
 
 // Absent when the unit tests import the pure helpers below.
 const screen = globalThis.document?.getElementById('screen');
@@ -1218,6 +1219,11 @@ function conversation(machineId, sessionId) {
     stick: true, // the transcript follows its end until the reader scrolls up
   });
   const expanded = new Set(); // the tool calls the reader opened, by id
+  // `gentle-secret` requests of this session shown to this stream, by the
+  // stream's id for each ({id, request, busy, error}); the oldest is drawn.
+  // Never kept anywhere else, and gone with the stream that was shown them.
+  const secrets = new Map();
+  let secretDrawn = null; // {key, clear} of the card drawn
   // The composer bar: what the agent runs with, and what the session's
   // Gentle Shell extension reports (null: not asked yet; `desktop` false:
   // the session has no extension that answers).
@@ -1238,6 +1244,9 @@ function conversation(machineId, sessionId) {
   const tx = h('div', { class: 'tx', role: 'log', 'aria-label': 'Transcript' });
   const ended = h('p', { class: 'ended', role: 'status', hidden: true });
   const asks = h('section', { class: 'asks', 'aria-label': 'Questions from the agent' });
+  const secretBox = h('section', { class: 'asks', 'aria-label': 'Secret requests' });
+  // Who answered a secret this stream showed, when another client did.
+  const answeredNote = h('p', { class: 'answered', role: 'status', hidden: true });
   const elapsedText = h('span', { class: 'el' });
   const thinkingLabel = h('span', {});
   const stopButton = h('button', { class: 'stop', type: 'button', 'aria-label': 'Stop the agent', onclick: stop }, icon('stop', 'fill'), 'Stop');
@@ -1269,7 +1278,7 @@ function conversation(machineId, sessionId) {
   const closeButton = h('button', { class: 'iconbtn close', type: 'button', 'aria-label': 'Close this session', onclick: askClose }, icon('x'));
   screen.replaceChildren(
     h('header', { class: 'convhead' }, backLink(), h('div', { class: 'tw' }, title, where), closeButton),
-    h('main', {}, tx, ended, asks, todoBar, h('div', { class: 'thinkwrap' }, thinking, stopError), queued, form),
+    h('main', {}, tx, ended, secretBox, answeredNote, asks, todoBar, h('div', { class: 'thinkwrap' }, thinking, stopError), queued, form),
   );
   tx.append(h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Loading the conversation…'));
   const follow = () => {
@@ -1336,7 +1345,7 @@ function conversation(machineId, sessionId) {
     const { machine } = meta();
     const off = machine?.status === 'unreachable';
     const working = isWorking() && !c.ended && !c.gone;
-    const waits = [...c.questions.values()].some((q) => !q.done);
+    const waits = secrets.size > 0 || [...c.questions.values()].some((q) => !q.done);
     thinking.hidden = !working;
     thinking.classList.toggle('waits', waits);
     thinkingLabel.textContent = waits ? 'Waiting for you' : 'Thinking…';
@@ -1355,6 +1364,7 @@ function conversation(machineId, sessionId) {
       c.asked = asked;
       refill(asks, [...c.questions.values()].map(askCard));
     }
+    drawSecret();
     refill(queued, c.queue.map((text) => h('li', {}, `Queued · ${firstLine(text, 120)}`)));
     drawTodo();
     drawBar();
@@ -1419,7 +1429,41 @@ function conversation(machineId, sessionId) {
       h('p', { class: 'err', role: 'alert' }, q.error));
   }
 
+  // The oldest secret request, redrawn only when it changes: a new card
+  // starts with an empty field, and the old one's field is emptied.
+  function drawSecret() {
+    const s = secrets.values().next().value;
+    const key = s ? JSON.stringify([s.id, s.busy, s.error]) : '';
+    if (key === (secretDrawn?.key ?? '')) return;
+    secretDrawn?.clear();
+    secretDrawn = null;
+    secretBox.replaceChildren();
+    if (!s) return;
+    const card = secretCard(s, (reply) => sendSecret(s, reply));
+    secretDrawn = { key, clear: card.clear };
+    secretBox.append(card.el);
+  }
+
+  function forgetSecrets() {
+    secrets.clear();
+    drawSecret();
+  }
+
   // -- actions
+
+  async function sendSecret(s, reply) {
+    s.busy = true;
+    s.error = '';
+    drawChrome();
+    try {
+      await request('api/secret', { machine: machineId, session: sessionId, id: s.id, ...reply });
+      secrets.delete(s.id);
+    } catch (error) {
+      s.error = `${error.message} You can try again.`;
+    }
+    s.busy = false;
+    drawChrome();
+  }
 
   async function sendAnswer(q, payload) {
     q.busy = true;
@@ -1866,6 +1910,8 @@ function conversation(machineId, sessionId) {
     `api/session?machine=${encodeURIComponent(machineId)}&session=${encodeURIComponent(sessionId)}`,
     {
       snapshot(snap) {
+        // A new attachment: requests shown to the last one went with it.
+        forgetSecrets();
         loadSnapshot(snap);
         schedule();
         refreshAll();
@@ -1881,7 +1927,28 @@ function conversation(machineId, sessionId) {
         c.questions.delete(data?.id);
         drawChrome();
       },
+      secret(data) {
+        const op = data?.request?.op;
+        if (typeof data?.id !== 'string' || (op !== 'ask' && op !== 'confirm')) return;
+        secrets.set(data.id, { id: data.id, request: data.request, busy: false, error: '' });
+        answeredNote.hidden = true;
+        drawChrome();
+      },
+      // Another client answered one this stream shows: say who, before its
+      // card goes (`secret_gone` follows).
+      secret_answered(data) {
+        if (!secrets.has(data?.id)) return;
+        answeredNote.textContent = answeredLine(data?.by);
+        answeredNote.hidden = false;
+      },
+      // Answered elsewhere, or its command went: the card goes, its field
+      // emptied.
+      secret_gone(data) {
+        secrets.delete(data?.id);
+        drawChrome();
+      },
       ended(data) {
+        forgetSecrets();
         c.ended = data?.reason || true;
         c.working = false;
         live.close();
@@ -1891,6 +1958,7 @@ function conversation(machineId, sessionId) {
       },
     },
     (up, refusals) => {
+      if (!up) forgetSecrets();
       c.linked = up;
       c.refusals = refusals;
       showBanner();
@@ -1934,6 +2002,7 @@ function conversation(machineId, sessionId) {
     revive: () => live.revive(),
     streamDown: () => !c.linked,
     leave() {
+      forgetSecrets();
       live.close();
       stopTick();
       stopPoll();

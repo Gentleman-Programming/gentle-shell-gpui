@@ -5,8 +5,9 @@
 //! streams stay open. Every path below is served only under `/<prefix>`
 //! ([`prefix`]); anything else is 404.
 //!
-//! - `GET /`, `/app.js`, `/app.css`, `/manifest.webmanifest`, `/sw.js`,
-//!   `/icon.svg`: the client, built into the server (`crates/server/web`).
+//! - `GET /`, `/app.js` (and the modules it imports), `/app.css`,
+//!   `/manifest.webmanifest`, `/sw.js`, `/icon.svg`: the client, built into
+//!   the server (`crates/server/web`).
 //! - `GET /api/events`: Server-Sent Events, `machines` with every machine
 //!   of the hub (`hub.rs`) on connect and on every change.
 //! - `GET /api/session?machine=<id>&session=<id>`: Server-Sent Events,
@@ -122,7 +123,7 @@ const MACHINE_FOR: Duration = Duration::from_secs(5 * 60);
 
 /// The client, by path: its type and its bytes, from `crates/server/web/`,
 /// which is committed with the server and built into it (no build step).
-const FILES: [(&str, &str, &[u8]); 12] = [
+const FILES: [(&str, &str, &[u8]); 13] = [
     (
         "/",
         "text/html; charset=utf-8",
@@ -147,6 +148,11 @@ const FILES: [(&str, &str, &[u8]); 12] = [
         "/surfaces.js",
         "text/javascript; charset=utf-8",
         include_bytes!("../web/surfaces.js"),
+    ),
+    (
+        "/secret.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../web/secret.js"),
     ),
     (
         "/app.css",
@@ -1399,7 +1405,7 @@ mod tests {
         assert!(index.contains("href=\"app.css\""), "{index}");
         // The modules app.js imports are served too.
         let app = String::from_utf8(FILES[1].2.to_vec()).unwrap();
-        for module in ["dom.js", "rich.js", "surfaces.js"] {
+        for module in ["dom.js", "rich.js", "surfaces.js", "secret.js"] {
             assert!(app.contains(&format!("'./{module}'")), "{module}");
             assert!(
                 FILES
