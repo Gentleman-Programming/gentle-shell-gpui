@@ -116,6 +116,12 @@ pub struct FileView {
     /// What inline highlighting marks inside a changed line: `None` is whole
     /// lines only. Kept across diffs like `diff_mode`.
     inline_unit: Option<DiffInlineUnit>,
+    /// Whether a diff folds its unchanged code (the default) or shows the
+    /// whole file. Kept across diffs like `diff_mode`.
+    collapse_unchanged: bool,
+    /// Whether the loaded patch carries the whole file as context, so the
+    /// unchanged code can be shown (false past the patch size limit).
+    full_context: bool,
 }
 
 /// What a file pane asks of whoever hosts it.
@@ -267,6 +273,8 @@ impl FileView {
             diff_key: SharedString::default(),
             head: None,
             inline_unit: Some(DiffInlineUnit::Word),
+            collapse_unchanged: true,
+            full_context: false,
         };
         // Stat before reading: a write in between shows up as a change.
         let stamp = stamp_of(&this.path);
@@ -496,6 +504,8 @@ impl FileView {
             diff_key: SharedString::default(),
             head: None,
             inline_unit: Some(DiffInlineUnit::Word),
+            collapse_unchanged: true,
+            full_context: false,
         };
         this.load_diff(false, window, cx);
         this
@@ -519,7 +529,7 @@ impl FileView {
                         .then(|| git(&root, &["rev-parse", "--short", "HEAD"]))
                         .flatten()
                         .map(|hash| hash.trim().to_string());
-                    let patch = match commit {
+                    let (patch, full_context) = match commit {
                         Some((hash, parent)) => {
                             load_commit_patch(&root, &abs, &hash, parent.as_deref(), asked)
                         }
@@ -530,6 +540,7 @@ impl FileView {
                         size: patch.len() as u64,
                         changes: diff_changes::changes(&patch),
                         head,
+                        full_context,
                     })
                 })
                 .await;
@@ -620,6 +631,28 @@ impl FileView {
         self.inline_unit = unit;
         if let Body::Diff(state) = &self.body {
             state.update(cx, |state, cx| state.set_inline_unit(unit, cx));
+        }
+        cx.notify();
+    }
+
+    /// Whether a diff folds its unchanged code (see `collapse_unchanged`).
+    pub fn collapse_unchanged(&self) -> bool {
+        self.collapse_unchanged
+    }
+
+    /// Fold the unchanged code (`true`) or show the whole file. Without the
+    /// whole file in the patch there is nothing more to show: the choice is
+    /// only kept.
+    pub fn set_collapse_unchanged(&mut self, collapsed: bool, cx: &mut Context<Self>) {
+        self.collapse_unchanged = collapsed;
+        if let (Body::Diff(state), true) = (&self.body, self.full_context) {
+            state.update(cx, |state, cx| {
+                if collapsed {
+                    state.collapse_unchanged(cx);
+                } else {
+                    state.expand_unchanged(cx);
+                }
+            });
         }
         cx.notify();
     }
@@ -760,7 +793,9 @@ impl FileView {
                 size,
                 changes,
                 head,
+                full_context,
             }) => {
+                self.full_context = full_context;
                 self.changes = changes;
                 self.current = None;
                 self.head = head;
@@ -773,10 +808,15 @@ impl FileView {
                     file
                 };
                 let (mode, unit) = (self.diff_mode, self.inline_unit);
+                let expand = full_context && !self.collapse_unchanged;
                 self.body = Body::Diff(cx.new(|cx| {
-                    DiffState::new([file], cx)
+                    let mut state = DiffState::new([file], cx)
                         .with_mode(mode)
-                        .with_inline_unit(unit)
+                        .with_inline_unit(unit);
+                    if expand {
+                        state.expand_unchanged(cx);
+                    }
+                    state
                 }));
             }
             Err(notice) => self.show_notice(notice, cx),
@@ -1193,11 +1233,12 @@ impl FileView {
         let has_mode = !toggle_labels.is_empty();
         // Include conservative room for xsmall buttons and their gaps.
         // The compact mode menu and diff wrapping control remain usable.
-        // A diff adds ↑ ↓ ✎, the wrap button and the highlighting gear.
+        // A diff adds ↑ ↓ ✎, the fold button, the wrap button and the
+        // highlighting gear.
         let action_count = 2
             + usize::from(edit.is_some())
             + usize::from(has_mode)
-            + if diff_mode.is_some() { 5 } else { 0 };
+            + if diff_mode.is_some() { 6 } else { 0 };
         let reserved = 32. + 8. + action_count as f32 * 32.;
         let stacked = needs_action_row(available, reserved, 56.);
         let name_width =
@@ -1416,6 +1457,15 @@ impl FileView {
                 .collect(),
         );
         let inline_unit = self.inline_unit;
+        let (collapsed, full_context) = (self.collapse_unchanged, self.full_context);
+        let fold_tip = language::text(
+            cx,
+            match (full_context, collapsed) {
+                (false, _) => "files.viewer.unchanged_unavailable",
+                (true, true) => "files.viewer.expand_unchanged",
+                (true, false) => "files.viewer.collapse_unchanged",
+            },
+        );
         let actions = ui::header_actions()
             .when(diff_mode.is_some(), |d| {
                 d.child(
@@ -1444,6 +1494,21 @@ impl FileView {
                         .tooltip(edit_tip)
                         .disabled(no_changes || blocked.is_some())
                         .on_click(cx.listener(|this, _, _, cx| this.edit_at_change(cx))),
+                )
+                .child(
+                    ActionButton::new("file-view-fold-unchanged")
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(if collapsed {
+                            IconName::ChevronsUpDown
+                        } else {
+                            IconName::ChevronsDownUp
+                        }))
+                        .tooltip(fold_tip)
+                        .disabled(!full_context)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_collapse_unchanged(!collapsed, cx)
+                        })),
                 )
             })
             .when_some(mode, |d, mode| {
@@ -2281,22 +2346,49 @@ fn patch_fits(size: u64, asked: bool) -> Result<(), Notice> {
     }
 }
 
+/// Git's context option for a patch that carries the whole file. It counts
+/// lines, so it must exceed the longest file a patch can hold: the hard limit
+/// is 64 MB and a line takes two bytes of patch at least, so 32 M lines;
+/// 100 M clears that and stays far from the `int` overflow git's diff does
+/// on twice the value.
+const FULL_CONTEXT: &str = "--unified=100000000";
+
+/// The patch with the whole file as context while that fits the diff size
+/// limit without asking (and `true`); otherwise the default patch, which
+/// keeps its size notice and Load anyway, with `false`.
+fn pick_patch(
+    full: Option<String>,
+    default: impl FnOnce() -> Option<String>,
+) -> Option<(String, bool)> {
+    match full {
+        Some(patch) if preview::PATCH.fit(patch.len() as u64, false) == Fit::Load => {
+            Some((patch, true))
+        }
+        _ => default().map(|patch| (patch, false)),
+    }
+}
+
 /// What `commit` changed in one file, against `parent` (the empty tree for a
-/// root commit); `asked` loads it past the soft size limit.
+/// root commit); `asked` loads it past the soft size limit. Also whether the
+/// patch holds the whole file (see [`pick_patch`]).
 fn load_commit_patch(
     root: &Path,
     abs: &Path,
     commit: &str,
     parent: Option<&str>,
     asked: bool,
-) -> Result<String, Notice> {
+) -> Result<(String, bool), Notice> {
     let target = crate::features::backend::there(root, abs);
-    let mut args = match parent {
-        Some(parent) => vec!["diff", "--no-color", "--no-ext-diff", parent, commit],
-        None => vec!["show", "--format=", "--no-color", "--no-ext-diff", commit],
+    let run = |context: &[&str]| {
+        let mut args = match parent {
+            Some(parent) => vec!["diff", "--no-color", "--no-ext-diff", parent, commit],
+            None => vec!["show", "--format=", "--no-color", "--no-ext-diff", commit],
+        };
+        args.extend_from_slice(context);
+        args.extend(["--", target.as_ref()]);
+        git(root, &args)
     };
-    args.extend(["--", target.as_ref()]);
-    let Some(patch) = git(root, &args) else {
+    let Some((patch, full)) = pick_patch(run(&[FULL_CONTEXT]), || run(&[])) else {
         return Err(Notice::new(
             IconName::GitBranch,
             "files.viewer.notice.commit_missing",
@@ -2304,28 +2396,32 @@ fn load_commit_patch(
         ));
     };
     patch_fits(patch.len() as u64, asked)?;
-    Ok(patch)
+    Ok((patch, full))
 }
 
 /// The unified diff for one file: staged and unstaged changes against HEAD,
 /// or the whole file as added when it is untracked; `asked` loads it past
-/// the soft size limit.
-fn load_patch(root: &Path, abs: &Path, rel: &str, asked: bool) -> Result<String, Notice> {
+/// the soft size limit. Also whether the patch holds the whole file (see
+/// [`pick_patch`]).
+fn load_patch(root: &Path, abs: &Path, rel: &str, asked: bool) -> Result<(String, bool), Notice> {
     // The path as git reads it where the repository's agents run.
     let target = crate::features::backend::there(root, abs);
-    let diff = |extra: &[&str]| {
-        let mut args = vec!["diff", "--no-color", "--no-ext-diff"];
-        args.extend_from_slice(extra);
-        args.extend(["--", target.as_ref()]);
-        git(root, &args)
+    let tracked = |context: &[&str]| {
+        let diff = |extra: &[&str]| {
+            let mut args = vec!["diff", "--no-color", "--no-ext-diff"];
+            args.extend_from_slice(context);
+            args.extend_from_slice(extra);
+            args.extend(["--", target.as_ref()]);
+            git(root, &args)
+        };
+        // A repository without commits has no HEAD: staged, else unstaged.
+        diff(&["HEAD"]).or_else(|| {
+            diff(&["--cached"])
+                .filter(|p| !p.trim().is_empty())
+                .or_else(|| diff(&[]))
+        })
     };
-    // A repository without commits has no HEAD: staged, else unstaged.
-    let tracked = diff(&["HEAD"]).or_else(|| {
-        diff(&["--cached"])
-            .filter(|p| !p.trim().is_empty())
-            .or_else(|| diff(&[]))
-    });
-    let Some(patch) = tracked else {
+    let Some((patch, full)) = pick_patch(tracked(&[FULL_CONTEXT]), || tracked(&[])) else {
         return Err(Notice::new(
             IconName::GitBranch,
             "files.not_a_git_repo",
@@ -2334,7 +2430,7 @@ fn load_patch(root: &Path, abs: &Path, rel: &str, asked: bool) -> Result<String,
     };
     if !patch.trim().is_empty() {
         patch_fits(patch.len() as u64, asked)?;
-        return Ok(patch);
+        return Ok((patch, full));
     }
     let untracked = git(
         root,
@@ -2358,7 +2454,8 @@ fn load_patch(root: &Path, abs: &Path, rel: &str, asked: bool) -> Result<String,
     // Its patch is the file plus a byte a line: the file's size decides.
     patch_fits(fs::metadata(abs).map_or(0, |m| m.len()), asked)?;
     let (text, _) = read_text(abs, true)?;
-    Ok(untracked_patch(rel, &text))
+    // Every line of it is added: the patch already holds the whole file.
+    Ok((untracked_patch(rel, &text), true))
 }
 
 /// A git-style patch adding `text` as the new file `path`.
@@ -2388,6 +2485,8 @@ struct Patch {
     size: u64,
     changes: Vec<Change>,
     head: Option<String>,
+    /// The patch holds the whole file as context (see `FileView::full_context`).
+    full_context: bool,
 }
 
 /// The two side names of a diff, as text, `None` where the interface says it
@@ -2498,9 +2597,32 @@ mod tests {
     use super::{
         EmbeddedImages, Outside, Rope, atomic_write, data_image, has_scheme, is_markdown,
         local_target, looks_binary, offline_image, outside_write, parse_patch, percent_decode,
-        read_text, rope_lines, save_rope, scroll_share, side_hashes, status_key, untracked_patch,
+        pick_patch, read_text, rope_lines, save_rope, scroll_share, side_hashes, status_key,
+        untracked_patch,
     };
+    use gentle_core::preview;
     use gpui_kit::component::diff::DiffFileStatus;
+
+    #[test]
+    fn full_context_patch_is_used_while_it_fits() {
+        let full = Some("full".to_string());
+        let picked = pick_patch(full, || panic!("the default patch isn't needed"));
+        assert_eq!(picked, Some(("full".to_string(), true)));
+    }
+
+    #[test]
+    fn oversized_full_context_falls_back_to_the_default_patch() {
+        // Over the soft limit it would ask before loading: today's patch
+        // (and so today's notice) decides instead.
+        let huge = Some("x".repeat(usize::try_from(preview::PATCH.soft).unwrap() + 1));
+        let picked = pick_patch(huge, || Some("short".to_string()));
+        assert_eq!(picked, Some(("short".to_string(), false)));
+        // A failed full-context run falls back the same way, and a failed
+        // default run is still a failure.
+        let picked = pick_patch(None, || Some("short".to_string()));
+        assert_eq!(picked, Some(("short".to_string(), false)));
+        assert_eq!(pick_patch(None, || None), None);
+    }
 
     #[test]
     fn diff_sides_are_named_by_what_they_compare() {

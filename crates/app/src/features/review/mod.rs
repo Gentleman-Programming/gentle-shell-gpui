@@ -126,18 +126,23 @@ impl ReviewView {
         if self.shown.as_ref() == Some(&path) {
             return;
         }
-        let (mode, unit) =
-            self.diff
-                .as_ref()
-                .map_or((DiffMode::Unified, Some(DiffInlineUnit::Word)), |diff| {
-                    let diff = diff.read(cx);
-                    (diff.diff_mode(), diff.inline_unit())
-                });
+        let (mode, unit, collapsed) = self.diff.as_ref().map_or(
+            (DiffMode::Unified, Some(DiffInlineUnit::Word), true),
+            |diff| {
+                let diff = diff.read(cx);
+                (
+                    diff.diff_mode(),
+                    diff.inline_unit(),
+                    diff.collapse_unchanged(),
+                )
+            },
+        );
         let root = self.root.clone();
         let diff = cx.new(|cx| FileView::diff(root, path.clone(), window, cx));
         diff.update(cx, |diff, cx| {
             diff.set_diff_mode(mode, cx);
             diff.set_inline_unit(unit, cx);
+            diff.set_collapse_unchanged(collapsed, cx);
         });
         self._diff_events = Some(cx.subscribe(&diff, |_, _, event: &FileViewEvent, cx| {
             let FileViewEvent::OpenAt { path, line } = event;
