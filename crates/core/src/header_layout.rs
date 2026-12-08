@@ -31,9 +31,20 @@ pub fn needs_action_row(width: f32, reserved: f32, minimum_title: f32) -> bool {
     width < reserved + minimum_title
 }
 
+/// Estimated advance of one character of a short interface label (px at
+/// 100 %); generous enough for wider fallback faces such as DejaVu Sans.
+const LABEL_CHAR: f32 = 7.;
+
+/// The width a box needs to keep `label` on one line: the label's estimated
+/// width plus the box's horizontal `padding`.
+pub fn label_width(label: &str, padding: f32) -> f32 {
+    label.chars().count() as f32 * LABEL_CHAR + padding
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{HeaderBudget, needs_action_row};
+    use super::{HeaderBudget, label_width, needs_action_row};
+    use crate::locale::Catalog;
 
     #[test]
     fn optional_content_never_uses_the_reserved_space() {
@@ -63,5 +74,23 @@ mod tests {
         assert_eq!(visible(200.), [false, false, false]);
         assert_eq!(visible(280.), [true, false, false]);
         assert_eq!(visible(350.), [true, true, true]);
+    }
+
+    #[test]
+    fn agent_stat_cards_share_one_row_in_english_and_wrap_longer_translations() {
+        // The agent detail pane's narrowest content (240 px pane, less its
+        // padding); cards have 24 px of padding and 8 px between them.
+        let catalog = Catalog::builtin();
+        let row = |language: &str| {
+            let cards = [
+                "session.agents.column.time",
+                "session.agents.column.turns",
+                "session.agents.column.tools",
+            ]
+            .map(|key| label_width(&catalog.text(language, key).to_uppercase(), 24.));
+            cards.iter().sum::<f32>() + 2. * 8.
+        };
+        assert!(row("en") <= 200.);
+        assert!(row("es") > 200.);
     }
 }

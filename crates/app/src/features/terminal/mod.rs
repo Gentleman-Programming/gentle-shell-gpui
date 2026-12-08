@@ -25,6 +25,7 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::tty;
 use alacritty_terminal::vte::ansi::CursorShape;
+use gentle_core::box_drawing::{self, Corner, Piece};
 use gentle_core::double_interrupt::{self, DoubleInterrupt, Outcome};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -880,6 +881,9 @@ struct CursorPaint {
 struct Frame {
     backgrounds: Vec<(Bounds<Pixels>, Hsla)>,
     batches: Vec<Batch>,
+    /// Box-drawing glyphs the terminal draws itself (row, col, glyph, color),
+    /// so their lines join across rows at any line spacing.
+    boxes: Vec<(usize, usize, char, Hsla)>,
     cursor: Option<CursorPaint>,
     origin: Point<Pixels>,
     cell: Size<Pixels>,
@@ -1005,6 +1009,7 @@ fn build_frame(
     let mut frame = Frame {
         backgrounds: Vec::new(),
         batches: Vec::new(),
+        boxes: Vec::new(),
         cursor: None,
         origin,
         cell,
@@ -1095,6 +1100,14 @@ fn build_frame(
             }
             continue;
         }
+        if width == 1
+            && !decorated
+            && cell_ref.zerowidth().is_none()
+            && box_drawing::is_box_drawing(c)
+        {
+            frame.boxes.push((row, col, c, fg));
+            continue;
+        }
         let mut text = String::new();
         text.push(if c == '\0' { ' ' } else { c });
         if let Some(zerowidth) = cell_ref.zerowidth() {
@@ -1161,6 +1174,7 @@ fn paint_frame(frame: Frame, font_size: Pixels, window: &mut Window, cx: &mut Ap
         let line = text_system.shape_line(batch.text.clone().into(), font_size, &batch.runs, None);
         let _ = line.paint(origin, frame.cell.height, TextAlign::Left, None, window, cx);
     }
+    paint_boxes(&frame, font_size, window);
     if let Some(cursor) = frame.cursor {
         let b = cursor.bounds;
         match (cursor.focused, cursor.shape) {
@@ -1182,6 +1196,61 @@ fn paint_frame(frame: Frame, font_size: Pixels, window: &mut Window, cx: &mut Ap
                 window.paint_quad(outline(b, cursor_color, BorderStyle::default()));
             }
         }
+    }
+}
+
+/// Paints the box-drawing glyphs as quads that fill their cells, 1 px thick
+/// at 100 % (heavy ones twice that).
+fn paint_boxes(frame: &Frame, font_size: Pixels, window: &mut Window) {
+    let light = (f32::from(font_size) / FONT_SIZE).round().max(1.);
+    let (width, height) = (f32::from(frame.cell.width), f32::from(frame.cell.height));
+    for &(row, col, c, color) in &frame.boxes {
+        let origin = frame.origin
+            + gpui_kit::point(
+                frame.cell.width * col as f32,
+                frame.cell.height * row as f32,
+            );
+        let bounds = |r: box_drawing::Rect| {
+            Bounds::new(
+                origin + gpui_kit::point(px(r.x), px(r.y)),
+                size(px(r.w), px(r.h)),
+            )
+        };
+        box_drawing::pieces(c, width, height, light, |piece| match piece {
+            Piece::Fill(rect) => window.paint_quad(fill(bounds(rect), color)),
+            Piece::Arc {
+                rect,
+                corner,
+                thickness,
+                radius,
+            } => {
+                let (t, r, zero) = (px(thickness), px(radius), px(0.));
+                let (radii, edges) = match corner {
+                    Corner::TopLeft => ((r, zero, zero, zero), (t, zero, zero, t)),
+                    Corner::TopRight => ((zero, r, zero, zero), (t, t, zero, zero)),
+                    Corner::BottomRight => ((zero, zero, r, zero), (zero, t, t, zero)),
+                    Corner::BottomLeft => ((zero, zero, zero, r), (zero, zero, t, t)),
+                };
+                window.paint_quad(quad(
+                    bounds(rect),
+                    Corners {
+                        top_left: radii.0,
+                        top_right: radii.1,
+                        bottom_right: radii.2,
+                        bottom_left: radii.3,
+                    },
+                    transparent_black(),
+                    Edges {
+                        top: edges.0,
+                        right: edges.1,
+                        bottom: edges.2,
+                        left: edges.3,
+                    },
+                    color,
+                    BorderStyle::default(),
+                ));
+            }
+        });
     }
 }
 
@@ -1373,6 +1442,30 @@ mod tests {
         assert_eq!(frame.backgrounds.len(), 1);
         let cursor = frame.cursor.expect("cursor");
         assert_eq!(cursor.bounds.origin, point(px(16.), px(16.)));
+    }
+
+    #[test]
+    fn box_drawing_is_painted_by_the_terminal_and_text_stays_on_the_grid() {
+        let term = term_with("╭─╮\r\n│a│\r\n\x1b[4m─\x1b[0m═".as_bytes());
+        let frame = build_frame(&term, point(px(0.), px(0.)), cell(true), true);
+        let boxes: Vec<_> = frame.boxes.iter().map(|b| (b.0, b.1, b.2)).collect();
+        assert_eq!(
+            boxes,
+            vec![
+                (0, 0, '╭'),
+                (0, 1, '─'),
+                (0, 2, '╮'),
+                (1, 0, '│'),
+                (1, 2, '│'),
+            ]
+        );
+        // An underlined line and a double line keep the font.
+        let batches: Vec<_> = frame
+            .batches
+            .iter()
+            .map(|b| (b.row, b.col, b.text.as_str()))
+            .collect();
+        assert_eq!(batches, vec![(1, 1, "a"), (2, 0, "─"), (2, 1, "═")]);
     }
 
     #[test]

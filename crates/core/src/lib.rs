@@ -7,6 +7,7 @@ pub mod agent_settings;
 pub mod alert_timing;
 pub mod attachments;
 pub mod backend;
+pub mod box_drawing;
 pub mod browser;
 pub mod canvas;
 pub mod chat_width;

@@ -2674,6 +2674,7 @@
   "onboarding.chip.outdated": "Desactualizado",
   "onboarding.chip.failed": "Falló",
   "onboarding.log.starting": "Arrancando…",
+  "onboarding.log.copy": "Copiar registro",
   "onboarding.action.retry": "Reintentar",
   "onboarding.action.update": "Actualizar",
   "onboarding.action.install": "Instalar",
