@@ -9,15 +9,24 @@
 //! meet), as `Incoming::ServedSecret` naming the machine; the dialog's
 //! answer goes back over that machine's connection under that server's
 //! id, and a request that server says is gone, or every request of a
-//! machine once its connection is lost, closes its dialog. The answer names
-//! this computer: "this computer" to its own server, its host name to
-//! another machine's (whose server names a paired or tailnet caller
-//! itself). When another client answered a request shown here, who did
-//! (`secret_answered`) goes on to the tab following its session, which
-//! says so.
+//! machine once its connection is lost, closes its dialog. A dialog that
+//! closes after its request stopped being this app's sends nothing back.
+//!
+//! What the window can't show is still answered, as an error: no tab
+//! follows the session (`no_session`), its conversation already shows a
+//! dialog (`busy`), the window is gone (`closed`). The server takes an
+//! error answer as this app declining: other clients may still answer.
+//!
+//! The answer names this computer: "this computer" to its own server, its
+//! host name to another machine's (whose server names a paired or tailnet
+//! caller itself). When another client answered a request shown here, who
+//! did (`secret_answered`) goes on to the tab following its session, which
+//! says so; the server never tells the client whose answer won.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use gentle_core::remote_machines::THIS_MACHINE;
 use gentle_core::secret::{Request, error, wipe_answer};
@@ -33,27 +42,57 @@ use crate::platform::instance::{self, Incoming};
 /// server's id for it.
 type Shown = (String, String);
 
+/// How long a request this app replied to is remembered, so who answered
+/// it in the end still reaches its tab: long enough for the owner to get to
+/// the phone after this app declined, short enough that the record stays
+/// small.
+const REPLIED_FOR: Duration = Duration::from_secs(10 * 60);
+
 /// Where routed requests go, and the ones shown, by machine and server id.
-#[derive(Default)]
+/// Kept across remote access being set up again ([`kept`]).
+#[derive(Default, Clone)]
 pub(super) struct Secrets {
     /// The window's request loop (`app/mod.rs`); none before it runs.
     window: Option<async_channel::Sender<Incoming>>,
+    ledger: Arc<Mutex<Ledger>>,
+}
+
+/// The requests shown here, under one lock, so a request moving from
+/// shown to replied is never in neither.
+#[derive(Default)]
+struct Ledger {
     /// The app's id of each request shown and not answered yet: its answer
     /// takes it out, on the thread that sends it.
-    shown: Arc<Mutex<HashMap<Shown, u64>>>,
+    shown: HashMap<Shown, u64>,
+    /// Requests this app replied to, and when; `true` for an answer the
+    /// user gave here (a value, a cancel, a confirm), `false` for an error
+    /// that declined it.
+    replied: HashMap<Shown, (Instant, bool)>,
+}
+
+/// The routing to keep when remote access is set up again: the window's
+/// route and the requests shown (their dialogs still wait).
+pub(super) fn kept(cx: &App) -> Secrets {
+    cx.try_global::<Remote>()
+        .map(|remote| remote.secrets.clone())
+        .unwrap_or_default()
 }
 
 /// Hand the servers' `gentle-secret` requests to `window`.
 pub(crate) fn route_to(window: async_channel::Sender<Incoming>, cx: &mut App) {
     if cx.has_global::<Remote>() {
         cx.global_mut::<Remote>().secrets.window = Some(window);
+    } else {
+        eprintln!(
+            "gentle-shell-gpui: remote access isn't set up, so no server's secret request can reach the window"
+        );
     }
 }
 
 /// Take `message` from machine `fingerprint` when it is a `gentle-secret`
-/// request or its end: whether it was taken. Who answered a request still
-/// shown here from that machine isn't: it goes on to the tab following the
-/// session.
+/// request or its end: whether it was taken. Who answered a request shown
+/// here from that machine isn't, unless this app's own answer won: it goes
+/// on to the tab following the session.
 pub(super) fn heard(fingerprint: &str, message: &Value, cx: &mut App) -> bool {
     let kind = message["type"].as_str();
     if kind == Some("secret_answered") {
@@ -93,8 +132,8 @@ fn asked(fingerprint: &str, session: &str, id: &str, request: &Value, cx: &mut A
     let secrets = &mut cx.global_mut::<Remote>().secrets;
     let local = instance::next_secret_id();
     let (reply, answers) = std::sync::mpsc::channel();
-    let handed = secrets.window.as_ref().is_some_and(|window| {
-        window
+    let handed = match &secrets.window {
+        Some(window) => window
             .try_send(Incoming::ServedSecret {
                 id: local,
                 machine: fingerprint.to_string(),
@@ -102,31 +141,64 @@ fn asked(fingerprint: &str, session: &str, id: &str, request: &Value, cx: &mut A
                 request,
                 reply,
             })
-            .is_ok()
-    });
+            .is_ok(),
+        None => {
+            no_window_yet();
+            false
+        }
+    };
     let key = (fingerprint.to_string(), id.to_string());
     if handed {
-        secrets.shown.lock().unwrap().insert(key.clone(), local);
+        secrets
+            .ledger
+            .lock()
+            .unwrap()
+            .shown
+            .insert(key.clone(), local);
     }
-    let shown = secrets.shown.clone();
+    let ledger = secrets.ledger.clone();
     let session = session.to_string();
     let _ = std::thread::Builder::new()
         .name("secret-answer".into())
         .spawn(move || {
-            // The dialog dropped unanswered (the window closed): `closed`.
-            let given = answers
+            // The dialog dropped unanswered (the window closed, or never
+            // took it): `closed`.
+            let mut given = answers
                 .recv()
                 .unwrap_or_else(|_| error("closed", "the app closed the dialog without answering"));
             {
-                let mut shown = shown.lock().unwrap();
-                // Only this dialog's: once its machine was lost, the same
-                // server id may be another request's by now.
-                if shown.get(&key) == Some(&local) {
-                    shown.remove(&key);
+                let mut ledger = ledger.lock().unwrap();
+                // Only this dialog's: once its server said it's gone or its
+                // machine was lost, the same server id may be another
+                // request's by now, and the server needs nothing more from
+                // this one.
+                if handed && ledger.shown.get(&key) != Some(&local) {
+                    drop(ledger);
+                    wipe_answer(&mut given);
+                    return;
                 }
+                ledger.shown.remove(&key);
+                ledger
+                    .replied
+                    .retain(|_, (at, _)| at.elapsed() < REPLIED_FOR);
+                let answered = given.get("error").is_none();
+                ledger
+                    .replied
+                    .insert(key.clone(), (Instant::now(), answered));
             }
             answer(&connection, &session, &key.1, &by, given);
         });
+}
+
+/// Say once that a server's request came before the window could take it
+/// (it is answered `closed`).
+fn no_window_yet() {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "gentle-shell-gpui: a server's secret request came before the window could take it; it was answered `closed`"
+        );
+    }
 }
 
 /// Who this computer is to machine `fingerprint`'s server: "this computer"
@@ -144,19 +216,33 @@ fn answered_by(fingerprint: &str) -> String {
 }
 
 /// Whether `message` (a `secret_answered`) says another client answered a
-/// request machine `fingerprint`'s server had shown here: one this app
-/// answered left `shown` before its answer went.
+/// request machine `fingerprint`'s server showed here: one still shown, or
+/// one this app replied to whose reply didn't win (an error declining it,
+/// or an answer that came after another client's). The server tells only
+/// the clients whose answer lost; a `by` naming this computer after this
+/// app's own answer is taken as that answer winning all the same.
 fn answered_elsewhere(fingerprint: &str, message: &Value, cx: &App) -> bool {
-    cx.try_global::<Remote>().is_some_and(|remote| {
-        message["id"].as_str().is_some_and(|id| {
-            let key = (fingerprint.to_string(), id.to_string());
-            remote.secrets.shown.lock().unwrap().contains_key(&key)
-        })
-    })
+    let (Some(remote), Some(id)) = (cx.try_global::<Remote>(), message["id"].as_str()) else {
+        return false;
+    };
+    let key = (fingerprint.to_string(), id.to_string());
+    let mut ledger = remote.secrets.ledger.lock().unwrap();
+    if ledger.shown.contains_key(&key) {
+        return true;
+    }
+    match ledger.replied.remove(&key) {
+        Some((_, true)) => {
+            let by = wire::answer_label(message["by"].as_str().unwrap_or_default());
+            by != answered_by(fingerprint)
+        }
+        Some((_, false)) => true,
+        None => false,
+    }
 }
 
 /// Send `given` as the answer to request `id`, naming this computer `by`,
-/// then overwrite the value.
+/// then overwrite the value. The line `Connection::send` serializes is
+/// its own and isn't wiped.
 fn answer(connection: &Arc<Connection>, session: &str, id: &str, by: &str, given: Value) {
     let mut message = wire::secret_answer_by(session, id, &Value::Null, by);
     message["answer"] = given;
@@ -169,27 +255,36 @@ fn answer(connection: &Arc<Connection>, session: &str, id: &str, by: &str, given
 fn gone(fingerprint: &str, id: &str, cx: &mut App) {
     let secrets = &cx.global::<Remote>().secrets;
     let key = (fingerprint.to_string(), id.to_string());
-    let local = secrets.shown.lock().unwrap().remove(&key);
+    let local = secrets.ledger.lock().unwrap().shown.remove(&key);
     if let (Some(local), Some(window)) = (local, &secrets.window) {
         let _ = window.try_send(Incoming::SecretGone { id: local });
     }
 }
 
 /// Machine `fingerprint`'s connection is gone: every dialog its server
-/// asked for closes; other machines' stay.
+/// asked for closes, and what this app replied to it is forgotten (a
+/// server that comes back may number its requests anew); other machines'
+/// stay.
 pub(super) fn lost(fingerprint: &str, cx: &mut App) {
     if !cx.has_global::<Remote>() {
         return;
     }
     let secrets = &cx.global::<Remote>().secrets;
     let closed: Vec<u64> = {
-        let mut shown = secrets.shown.lock().unwrap();
-        let theirs: Vec<Shown> = shown
+        let mut ledger = secrets.ledger.lock().unwrap();
+        ledger
+            .replied
+            .retain(|(machine, _), _| machine != fingerprint);
+        let theirs: Vec<Shown> = ledger
+            .shown
             .keys()
             .filter(|(machine, _)| machine == fingerprint)
             .cloned()
             .collect();
-        theirs.iter().filter_map(|key| shown.remove(key)).collect()
+        theirs
+            .iter()
+            .filter_map(|key| ledger.shown.remove(key))
+            .collect()
     };
     for local in closed {
         if let Some(window) = &secrets.window {

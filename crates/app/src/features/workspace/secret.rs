@@ -12,6 +12,12 @@ use serde_json::Value;
 
 use super::*;
 
+/// Why a request a server routed here gets `no_session`: no tab follows
+/// its session (the server takes it as this app declining, and other
+/// clients may still answer).
+pub(super) const NO_TAB_FOLLOWS: &str =
+    "no tab of this Gentle Shell app follows the session that asked";
+
 impl Workspace {
     /// Answer or show a `gentle-secret` request from the process whose
     /// `ancestors` (itself first, read off the UI thread) are given: only a
@@ -71,10 +77,7 @@ impl Workspace {
             .into_iter()
             .find(|(_, session)| session.read(cx).follows(machine, served));
         let Some((pane, session)) = found else {
-            let _ = reply.send(error(
-                "no_session",
-                "gentle-secret only works under an agent of this Gentle Shell app",
-            ));
+            let _ = reply.send(error("no_session", NO_TAB_FOLLOWS));
             return false;
         };
         if !request.opens_dialog() {
@@ -520,7 +523,16 @@ mod tests {
             };
             let (opened, answers) = routed(ws, 1, "elsewhere", ASK, window, cx);
             assert!(!opened);
-            assert_eq!(answers.try_recv().unwrap()["error"]["kind"], "no_session");
+            // C08 R4-002: said as it is on this path (no process tree was
+            // read); the server takes it as this app declining.
+            assert_eq!(
+                answers.try_recv().unwrap(),
+                gentle_core::secret::error("no_session", super::NO_TAB_FOLLOWS)
+            );
+            assert_eq!(
+                super::NO_TAB_FOLLOWS,
+                "no tab of this Gentle Shell app follows the session that asked"
+            );
             // The same session id on another machine isn't this tab's.
             let (reply, answers) = std::sync::mpsc::channel();
             let request = Request::parse(ASK).unwrap();

@@ -234,6 +234,8 @@ pub(crate) fn load(store: Option<PathBuf>, dir: Option<PathBuf>, this_machine: b
         .and_then(|path| themes::read_key(path, KEY));
     let setting = RemoteHost::from_json(saved.as_ref(), &host_name);
     let machines = machines::Machines::load(dir, this_machine, cx);
+    // Set up again: the window's route for servers' secret requests stays.
+    let secrets = secrets::kept(cx);
     cx.set_global(Remote {
         setting,
         store,
@@ -249,7 +251,7 @@ pub(crate) fn load(store: Option<PathBuf>, dir: Option<PathBuf>, this_machine: b
         devices: Vec::new(),
         devices_error: None,
         machines,
-        secrets: secrets::Secrets::default(),
+        secrets,
     });
 }
 
