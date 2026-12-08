@@ -1325,6 +1325,54 @@ fn only_this_machines_clients_learn_the_agent_pid_and_a_restart_gives_the_new_on
 }
 
 #[test]
+fn a_paired_device_never_learns_the_agent_pid() {
+    use pi_rpc::remote::{Identity, PairingLink};
+
+    let scratch = Scratch::new("paired-pid");
+    let client = scratch.client();
+    let setting = relay::HostSetting {
+        enabled: true,
+        address: "127.0.0.1".parse().unwrap(),
+        port: free_port(),
+    };
+    client.send(&relay::host(Some(&setting))).unwrap();
+    let hosting = relay::parse_hosting(&next(&client, "hosting")).unwrap();
+    assert_eq!(hosting.error, None);
+    client.send(&relay::pair("p1", "localhost")).unwrap();
+    let link = PairingLink::parse(next(&client, "pairing")["link"].as_str().unwrap()).unwrap();
+    let identity = Identity::load_or_create(&scratch.0.join("device")).unwrap();
+    let (_shown, device) = pairing_in_background(&link, "Laptop", &identity);
+    let request = asked(&client);
+    client.send(&relay::confirm(&request.key)).unwrap();
+    let device = device
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let cwd = project.to_str().unwrap();
+    client.send(&relay::open("o1", cwd)).unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    assert!(next(&client, "snapshot")["pid"].as_u64().is_some());
+    device.send(&relay::attach(&session)).unwrap();
+    let snapshot = next(&device, "snapshot");
+    assert_eq!(snapshot["messages"][0]["content"], "hello");
+    assert_eq!(snapshot.get("pid"), None, "{snapshot}");
+
+    client
+        .send(&relay::restart(&session, cwd, None, None))
+        .unwrap();
+    next(&device, "detached");
+    device.send(&relay::attach(&session)).unwrap();
+    let snapshot = next(&device, "snapshot");
+    assert_eq!(snapshot.get("pid"), None, "{snapshot}");
+}
+
+#[test]
 fn an_agent_ui_outcome_reaches_only_the_client_whose_event_it_answers() {
     let scratch = Scratch::new("uievent");
     let project = scratch.project().join("project");
