@@ -307,6 +307,19 @@ stateDiagram-v2
 
 While a machine reconnects, its tabs say "Reconnecting to <machine>…" and attach again with a fresh snapshot once it is back.
 
+## Terminals on a relay
+
+In the desktop **Machines** sidebar, click **+** on a connected machine:
+
+- **Agent** opens the remote folder picker. Choose a folder to start a Gentle Shell agent there.
+- **Terminal** opens a shell in the remote account's home directory, without a folder picker. It is enabled only on eligible SSH or tailnet connections to a Linux relay started with `--terminal-sessions`. Older relays still offer **Agent**. Over the tailnet, only the machine owner's untagged devices are eligible; paired links and phone access aren't.
+
+Live relay terminals appear automatically under their owning machine in the expanded **Machines** sidebar when Desktop connects or reconnects, even if the machine isn't selected. A standalone relay terminal tab doesn't also appear under local **Workspaces**. Click a row to show its attached pane or to attach to a listed shell that isn't connected to a pane. Reattaching to a disconnected pane reuses it and shows the relay's recent output; if the attach fails, its old scrollback remains available. Only one connection at a time can control a shell.
+
+The row's **×**, closing the terminal's pane or an individual terminal tab, **End Terminal** in the terminal's context menu, and typing `exit` all end the remote shell. There is no undo. Quitting Desktop or losing the connection only detaches: the shell keeps running on the relay. A pane that loses its connection keeps its scrollback. Shells aren't restored when the relay restarts, and remote terminal tabs aren't restored with the workspace.
+
+Copy and paste still work when you initiate them. A remote shell can't read or replace your desktop clipboard through terminal escape sequences.
+
 ## The Gentle Desktop channel through the relay
 
 Profiles, the permission mode, subagents and jobs, review mode and the rest of Configuration's live state come from Gentle Shell's Desktop channel: the app sends `/gentle:desktop <json>` prompts and Gentle Shell answers with a widget record carrying the same `requestId`. On a remote tab those must come from the remote machine, and the session may be followed by several clients at once (this computer, another computer, a paired device), each numbering its requests `desktop-1`, `desktop-2`…
@@ -339,7 +352,7 @@ sequenceDiagram
 | --- | --- |
 | Sidebar → **Workspaces** | This machine's sessions: each open tab with its agent's state (a spinner while it works, an amber dot while it waits for you, a red one once it stopped failing), then the sessions left running in background with no tab, detached; **Other folders** holds the detached ones in no workspace's folder. A detached session opens as a tab attached to it; its **×** stops it. |
 | Tab menu (right click) → **Leave running in background** | On a tab whose agent a server runs: closes the tab and leaves the agent running, detached. |
-| Sidebar → **Machines** (under Workspaces, only with another machine) | Each other machine with its connection dot (green connected, amber unreachable, red refused, a spinner while connecting) and session count. A click selects the machine; **+** browses its folders to start a session; each session opens or shows its tab, and its **×** ends it there. |
+| Sidebar → **Machines** (under Workspaces, only with another machine) | Each other machine with its connection dot (green connected, amber unreachable, red refused, a spinner while connecting) and session count. A click selects the machine. In **+**, **Agent** opens the remote folder picker and **Terminal**, when available, opens the remote home directly. Each agent session opens or shows its tab, and its **×** ends it there. Live relay terminals also list under their owner without selecting it; each terminal's **×** ends that shell. |
 | Palette (⌘K) → **Workspaces** | The same machines and sessions, and **New session on …**. In **All**, once something is typed. |
 | Palette (⌘K) → **Tabs** | This machine's detached sessions too, after the tabs, marked detached: choosing one opens it. |
 | Palette (⌘K) → **Add a machine** | Opens Configuration → Remote access, where machines are added. |
@@ -348,7 +361,7 @@ sequenceDiagram
 | Configuration → **Remote access** → Machines (first on the page) | The other machines, and This machine with how its own server stands (its sessions are under Workspaces); **Make host** on each that can be the host, a **Host** chip on the one that is. One **Add a machine** field takes a pairing link (`gentle-shell://pair…`), an SSH address (`ssh://user@host`, `user@host`) or a tailnet one (`tailscale://host`, `ts://host`), told apart by `gentle_core::remote_machines::NewMachine`; **This computer's name there** shows only while it holds a pairing link. **Add** (or Enter) adds it; rename, remove. While a pairing link is added, the code the other machine's owner confirms shows here. The last add's result shows under the field. |
 | Configuration → **Remote access** → Share this machine (Host, Pair a device, Paired devices, Tailnet) | This machine's server as a pairing host: on/off, listen address and port, the address devices reach, a one-time code as QR and link, the device asking to pair with the code it shows and Confirm or Deny, paired devices with Revoke; **Reachable from the tailnet** on or off, and while it listens there, the tailnet address as a QR. The app sends the setting to its server and shows what the server answers; the server keeps listening after the app quits. A **Host** chip in the title bar while it listens. |
 
-A remote tab is conversation-only: Files, Git, Terminal and Browser read this computer, so they say so instead of showing the wrong machine. Providers still reads this computer's sign-ins; the models the picker lists are the remote agent's.
+A remote agent tab shows its conversation. Files, Git and Browser are local to Desktop and unavailable for that tab. Open a shell on a capable relay from its machine's **+ → Terminal**. Providers still reads this computer's sign-ins; the models the picker lists are the remote agent's.
 
 ## Setting up a server
 

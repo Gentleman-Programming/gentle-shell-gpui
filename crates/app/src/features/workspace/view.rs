@@ -2590,7 +2590,7 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
-    fn files_git_terminal_and_browser_say_why_a_remote_tab_has_none(cx: &mut TestAppContext) {
+    fn relay_terminal_files_panel_notice_preserves_action_refusals(cx: &mut TestAppContext) {
         use gpui_kit::component::WindowExt as _;
 
         let (workspace, mut cx) = with_remote_tab(cx);
@@ -2603,10 +2603,9 @@ pub(super) mod tests {
                 ws.sidebar = Some(tree.clone());
                 ws.sync_sidebar_cwd(cx);
             });
-            let reason = tree.read(cx).unavailable().map(str::to_string);
-            assert!(
-                reason.is_some_and(|r| r.contains("studio")),
-                "Files and Git"
+            assert_eq!(
+                tree.read(cx).unavailable(),
+                Some("This tab's agent runs on studio. Files, Git and Browser show this computer, so they aren't available for this tab.")
             );
         });
         // Each says why instead of opening: a terminal, a page, a file.

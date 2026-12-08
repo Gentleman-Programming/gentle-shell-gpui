@@ -36,17 +36,30 @@ use serde_json::Value;
 use crate::shared::{data_dir, qr::Qr, themes};
 
 mod machines;
+mod terminals;
 #[cfg(test)]
 mod tests;
 
 pub use gentle_core::remote_machines::Machine as SavedMachine;
+#[cfg(test)]
+pub(crate) use machines::set_terminal_list;
 pub use machines::{
     Machine, State as MachineState, add as add_machine, browse, close as close_session, follow,
     is_server, make_host, open_session, opening as opening_session, remove as remove_machine,
     rename as rename_machine, serves, start_here, this_machine,
 };
+pub(crate) use machines::{
+    close_detached_terminal, refresh_terminals, terminal_ended, terminal_target,
+};
+#[cfg(test)]
+pub(crate) use machines::{reconnect, serve_machine};
 #[cfg(all(test, unix))]
-pub(crate) use machines::{serve_machine, serve_this_machine, set_this_machine};
+pub(crate) use machines::{serve_this_machine, set_this_machine};
+#[cfg(test)]
+pub(crate) use terminals::TestTerminalConnections;
+pub(crate) use terminals::{
+    RelayTerminal, StartTerminal, TerminalInfo, TerminalRecord, start_terminal,
+};
 
 /// One of a machine's sessions, as a tab follows it.
 #[derive(Clone, Debug, PartialEq, Eq)]

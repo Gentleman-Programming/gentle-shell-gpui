@@ -324,6 +324,16 @@ impl Workspace {
             .collect()
     }
 
+    /// The expanded Workspaces rows. Palette and rail navigation keep every
+    /// terminal tab because neither lists the open terminals under Machines.
+    fn accordion_tabs(&self, index: usize, cx: &App) -> Vec<TabEntry> {
+        let mut tabs = self.visible_tabs(index, cx);
+        tabs.retain(|tab| {
+            !self.tab_lists_under_machine(&self.spaces[index].tabs[tab.index].state, cx)
+        });
+        tabs
+    }
+
     /// A click on a tab of any workspace: switch there first, then show it;
     /// a double-click on one of the shown workspace renames it. Modifier
     /// clicks in the shown workspace update the multi-selection instead.
@@ -346,7 +356,12 @@ impl Workspace {
             self.switch_workspace(space, window, cx);
         } else {
             // Ranges follow the tabs the search leaves visible.
-            let visible: Vec<usize> = self.visible_tabs(space, cx).iter().map(|t| t.id).collect();
+            let tabs = if self.tab_list.rail_shown.get() {
+                self.visible_tabs(space, cx)
+            } else {
+                self.accordion_tabs(space, cx)
+            };
+            let visible: Vec<usize> = tabs.into_iter().map(|t| t.id).collect();
             self.on_tab_click(index, event, Some(visible), window, cx);
         }
     }
@@ -377,11 +392,12 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (space, index, id) = (tab.space, tab.index, tab.id);
-        let row = row.cursor_pointer().on_click(cx.listener(
-            move |this, event: &ClickEvent, window, cx| {
+        let row = row
+            .debug_selector(|| format!("sidebar-tab-{space}-{index}"))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.open_sidebar_tab(space, index, event, window, cx)
-            },
-        ));
+            }));
         let tabs = &self.spaces[space].tabs;
         let actions = TabMenu {
             space,

@@ -1,5 +1,5 @@
-//! A real terminal pane: the user's login shell in a PTY (alacritty_terminal's
-//! `tty` + `EventLoop` + `Term`), painted cell-accurately with GPUI.
+//! An Alacritty terminal painted cell-accurately with GPUI, driven by a
+//! local PTY or a relay-owned shell.
 
 mod colors;
 mod keys;
@@ -24,13 +24,15 @@ use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::tty;
-use alacritty_terminal::vte::ansi::CursorShape;
+use alacritty_terminal::vte::ansi::{CursorShape, Processor, StdSyncHandler};
 use gentle_core::box_drawing::{self, Corner, Piece};
 use gentle_core::double_interrupt::{self, DoubleInterrupt, Outcome};
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::features::remote::{self, RelayTerminal, TerminalRecord};
 use crate::platform::shell_idle::ShellIdle;
 use crate::shared::language;
 use crate::shared::ui;
@@ -39,6 +41,8 @@ use crate::shared::ui;
 const FONT_SIZE: f32 = 13.;
 const LINE_HEIGHT: f32 = 1.3;
 const PADDING: f32 = 10.;
+
+pub(crate) const INITIAL_GRID: (u16, u16) = (24, 80);
 
 /// The terminal's font size: its own chosen size at the interface zoom,
 /// independent of the interface font size (which sets the rem).
@@ -59,11 +63,23 @@ pub enum TerminalEvent {
 
 /// Forwards PTY/terminal events from the I/O thread to the view.
 #[derive(Clone)]
-struct Listener(async_channel::Sender<TermEvent>);
+struct Listener {
+    events: async_channel::Sender<TermEvent>,
+    relay: bool,
+}
 
 impl EventListener for Listener {
     fn send_event(&self, event: TermEvent) {
-        let _ = self.0.try_send(event);
+        // OSC 52 from a relay is untrusted. Human copy and paste bypass
+        // these emulator events and still use the host clipboard.
+        if !self.relay
+            || !matches!(
+                event,
+                TermEvent::ClipboardStore(..) | TermEvent::ClipboardLoad(..)
+            )
+        {
+            let _ = self.events.try_send(event);
+        }
     }
 }
 
@@ -120,12 +136,26 @@ impl Geometry {
     }
 }
 
+enum Launch {
+    Pty(PathBuf, Option<Vec<String>>),
+    Relay(RemoteShell),
+}
+
+struct RemoteShell {
+    machine: String,
+    id: String,
+    title: SharedString,
+    connection: Option<Rc<RelayTerminal>>,
+    ending_detached: bool,
+}
+
 pub struct TerminalView {
     term: Arc<FairMutex<Term<Listener>>>,
     pty: Option<EventLoopSender>,
+    relay: Option<RemoteShell>,
     error: Option<SharedString>,
     focus_handle: FocusHandle,
-    cwd: PathBuf,
+    cwd: Option<PathBuf>,
     osc_title: Option<String>,
     exited: bool,
     geometry: Rc<RefCell<Geometry>>,
@@ -273,26 +303,44 @@ pub(crate) fn bind_keys(cx: &mut App) {
 impl TerminalView {
     pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let backend = crate::features::backend::terminal(&cwd);
-        Self::with_shell(cwd, backend, window, cx)
+        Self::build(Launch::Pty(cwd, backend), window, cx)
     }
 
     /// The floating shell runs on this computer, independently of where
     /// the workspace runs its agents and terminal panes.
     pub fn new_local(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::with_shell(cwd, None, window, cx)
+        Self::build(Launch::Pty(cwd, None), window, cx)
     }
 
-    fn with_shell(
-        cwd: PathBuf,
-        backend: Option<Vec<String>>,
+    pub(crate) fn new_remote(
+        machine: String,
+        title: SharedString,
+        connection: RelayTerminal,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::build(
+            Launch::Relay(RemoteShell {
+                machine,
+                id: connection.id().to_owned(),
+                title,
+                connection: Some(Rc::new(connection)),
+                ending_detached: false,
+            }),
+            window,
+            cx,
+        )
+    }
+
+    fn build(launch: Launch, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (tx, rx) = async_channel::unbounded::<TermEvent>();
-        let listener = Listener(tx);
+        let listener = Listener {
+            events: tx,
+            relay: matches!(launch, Launch::Relay(_)),
+        };
         let dims = TermDims {
-            columns: 80,
-            lines: 24,
+            columns: INITIAL_GRID.1.into(),
+            lines: INITIAL_GRID.0.into(),
         };
         let term = Arc::new(FairMutex::new(Term::new(
             TermConfig::default(),
@@ -306,22 +354,30 @@ impl TerminalView {
             cell: metrics.size,
             dims,
         };
-        let (pty, shell_idle, error) = match spawn_pty(
-            &cwd,
-            term.clone(),
-            listener,
-            geometry.window_size(),
-            backend,
-        ) {
-            Ok((sender, shell_idle)) => (Some(sender), shell_idle, None),
-            Err(err) => (
-                None,
-                None,
-                Some(SharedString::from(format!(
-                    "{} {err}",
-                    language::text(cx, "terminal.error.start.prefix")
-                ))),
-            ),
+        let (cwd, relay, pty, shell_idle, error) = match launch {
+            Launch::Pty(cwd, backend) => match spawn_pty(
+                &cwd,
+                term.clone(),
+                listener,
+                geometry.window_size(),
+                backend,
+            ) {
+                Ok((sender, shell_idle)) => (Some(cwd), None, Some(sender), shell_idle, None),
+                Err(err) => (
+                    Some(cwd),
+                    None,
+                    None,
+                    None,
+                    Some(SharedString::from(format!(
+                        "{} {err}",
+                        language::text(cx, "terminal.error.start.prefix")
+                    ))),
+                ),
+            },
+            Launch::Relay(relay) => {
+                Self::read_relay(relay.connection.as_ref().unwrap().incoming(), cx);
+                (None, Some(relay), None, None, None)
+            }
         };
 
         cx.spawn(async move |this, cx| {
@@ -346,6 +402,7 @@ impl TerminalView {
         Self {
             term,
             pty,
+            relay,
             error,
             focus_handle: cx.focus_handle(),
             cwd,
@@ -360,6 +417,154 @@ impl TerminalView {
             double_interrupt: DoubleInterrupt::default(),
             close_hints: 0,
         }
+    }
+
+    fn read_relay(incoming: async_channel::Receiver<serde_json::Value>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            // Escape sequences (including UTF-8) can span output records.
+            let mut parser: Processor<StdSyncHandler> = Processor::new();
+            loop {
+                let received = if let Some(deadline) = parser.sync_timeout().sync_timeout() {
+                    let timer = cx
+                        .background_executor()
+                        .timer(deadline.saturating_duration_since(Instant::now()));
+                    smol::future::or(async { Some(incoming.recv().await) }, async {
+                        timer.await;
+                        None
+                    })
+                    .await
+                } else {
+                    Some(incoming.recv().await)
+                };
+                let alive = this.update(cx, |this, cx| {
+                    let Some(relay) = &mut this.relay else {
+                        return false;
+                    };
+                    let Some(connection) = &relay.connection else {
+                        return false;
+                    };
+                    let was_closing = connection.closing();
+                    let record = match received {
+                        None => {
+                            parser.stop_sync(&mut *this.term.lock());
+                            cx.notify();
+                            return true;
+                        }
+                        Some(Ok(message)) => connection.record(&message),
+                        Some(Err(_)) => {
+                            // EOF only detaches. Keep the screen readable.
+                            parser.stop_sync(&mut *this.term.lock());
+                            relay.connection = None;
+                            if was_closing {
+                                remote::refresh_terminals(&relay.machine, cx);
+                            }
+                            cx.notify();
+                            return false;
+                        }
+                    };
+                    match record {
+                        Ok(Some(TerminalRecord::Output(bytes))) => {
+                            parser.advance(&mut *this.term.lock(), &bytes);
+                        }
+                        Ok(Some(TerminalRecord::Ended)) => {
+                            relay.connection = None;
+                            remote::terminal_ended(&relay.machine, &relay.id, cx);
+                            this.on_term_event(TermEvent::Exit, cx);
+                            cx.notify();
+                            return false;
+                        }
+                        Ok(Some(TerminalRecord::Refused(why))) => {
+                            if was_closing && !connection.closing() {
+                                remote::refresh_terminals(&relay.machine, cx);
+                            }
+                            this.error = Some(why.into());
+                        }
+                        Err(error) => {
+                            relay.connection = None;
+                            if was_closing {
+                                remote::refresh_terminals(&relay.machine, cx);
+                            }
+                            this.error = Some(error.to_string().into());
+                            cx.notify();
+                            return false;
+                        }
+                        Ok(None) => return true,
+                    }
+                    cx.notify();
+                    true
+                });
+                if !matches!(alive, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn is_remote(&self) -> bool {
+        self.relay.is_some()
+    }
+
+    pub(crate) fn relay_machine(&self) -> Option<&str> {
+        self.relay.as_ref().map(|relay| relay.machine.as_str())
+    }
+
+    /// Shell identity survives EOF so its pane and inventory still list once.
+    pub(crate) fn follows_terminal(&self, machine: &str, id: &str) -> bool {
+        !self.exited
+            && self
+                .relay
+                .as_ref()
+                .is_some_and(|relay| relay.machine == machine && relay.id == id)
+    }
+
+    pub(crate) fn can_reattach(&self) -> bool {
+        !self.exited
+            && self
+                .relay
+                .as_ref()
+                .is_some_and(|relay| relay.connection.is_none() && !relay.ending_detached)
+    }
+
+    pub(crate) fn end_relay(&mut self, cx: &mut Context<Self>) {
+        let Some(relay) = &mut self.relay else {
+            return;
+        };
+        if self.exited || relay.ending_detached {
+            return;
+        }
+        if let Some(connection) = &relay.connection {
+            if connection.closing() {
+                return;
+            }
+            self.error = connection.end().err().map(|error| {
+                remote::refresh_terminals(&relay.machine, cx);
+                error.to_string().into()
+            });
+        } else {
+            match remote::close_detached_terminal(&relay.machine, &relay.id, cx) {
+                Ok(close) => {
+                    relay.ending_detached = true;
+                    self.error = None;
+                    cx.spawn(async move |this, cx| {
+                        let result = close.await;
+                        let _ = this.update(cx, |this, cx| {
+                            if let Some(relay) = &mut this.relay {
+                                relay.ending_detached = false;
+                            }
+                            match result {
+                                Ok(()) => this.on_term_event(TermEvent::Exit, cx),
+                                Err(error) => this.error = Some(error.to_string().into()),
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+                Err(error) => self.error = Some(error.to_string().into()),
+            }
+        }
+        cx.notify();
     }
 
     pub(crate) fn has_pty(&self) -> bool {
@@ -378,14 +583,17 @@ impl TerminalView {
         if let Some(title) = self.osc_title.as_ref().filter(|t| !t.trim().is_empty()) {
             return title.clone().into();
         }
+        if let Some(relay) = &self.relay {
+            return relay.title.clone();
+        }
+        let cwd = self.cwd.as_deref().unwrap_or_else(|| Path::new(""));
         let user = std::env::var("USER")
             .or_else(|_| std::env::var("USERNAME"))
             .unwrap_or_default();
-        let leaf = self
-            .cwd
+        let leaf = cwd
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| self.cwd.display().to_string());
+            .unwrap_or_else(|| cwd.display().to_string());
         if user.is_empty() {
             leaf.into()
         } else {
@@ -432,6 +640,12 @@ impl TerminalView {
         }
         if let Some(pty) = &self.pty {
             let _ = pty.send(Msg::Input(bytes));
+        } else if let Some(connection) = self
+            .relay
+            .as_ref()
+            .and_then(|relay| relay.connection.as_ref())
+        {
+            let _ = connection.input(&bytes);
         }
     }
 
@@ -1264,6 +1478,19 @@ impl Render for TerminalView {
         self.term.lock().is_focused = focused;
         let term = self.term.clone();
         let pty = self.pty.clone();
+        let relay = self
+            .relay
+            .as_ref()
+            .and_then(|relay| relay.connection.as_ref());
+        let relay_resize = relay.map(Rc::downgrade);
+        let relay_closing = relay.is_some_and(|connection| connection.closing())
+            || self
+                .relay
+                .as_ref()
+                .is_some_and(|shell| shell.ending_detached);
+        let relay_detached =
+            self.relay.is_some() && relay.is_none() && !self.exited && !relay_closing;
+        let menu_entity = cx.entity().downgrade();
         let geometry = self.geometry.clone();
         let focus_handle = self.focus_handle.clone();
         let entity = cx.entity();
@@ -1284,6 +1511,10 @@ impl Render for TerminalView {
                         let _ = pty.send(Msg::Resize(geometry.window_size()));
                     }
                 }
+                if let Some(connection) = relay_resize.as_ref().and_then(std::rc::Weak::upgrade) {
+                    let size = geometry.window_size();
+                    let _ = connection.resize(size.num_lines, size.num_cols);
+                }
                 build_frame(&term, bounds.origin, metrics, focused)
             },
             move |bounds, frame, window, cx| {
@@ -1295,7 +1526,7 @@ impl Render for TerminalView {
         )
         .size_full();
 
-        div()
+        let terminal = div()
             .id("terminal")
             .debug_selector(|| "terminal-input".into())
             .key_context(keys::CONTEXT)
@@ -1333,13 +1564,25 @@ impl Render for TerminalView {
                         ),
                 )
             })
-            .when(self.exited, |this| {
+            .when(self.exited || relay_detached || relay_closing, |this| {
                 this.child(
                     div()
                         .absolute()
                         .bottom(rems(PADDING / 16.))
                         .right(rems(PADDING / 16.))
-                        .child(ui::chip(language::text(cx, "terminal.exited"), ui::faint())),
+                        .child(ui::chip(
+                            language::text(
+                                cx,
+                                if relay_detached {
+                                    "terminal.relay.detached"
+                                } else if relay_closing {
+                                    "terminal.relay.ending"
+                                } else {
+                                    "terminal.exited"
+                                },
+                            ),
+                            ui::faint(),
+                        )),
                 )
             })
             .when(self.double_interrupt.armed().is_some(), |this| {
@@ -1355,7 +1598,23 @@ impl Render for TerminalView {
                             cx.theme().font_family.clone(),
                         )),
                 )
-            })
+            });
+        if self.relay.is_some() && !self.exited {
+            terminal
+                .context_menu(move |menu, _, cx| {
+                    let entity = menu_entity.clone();
+                    menu.item(
+                        PopupMenuItem::new(language::text(cx, "terminal.relay.end"))
+                            .disabled(relay_closing)
+                            .on_click(move |_, _, cx| {
+                                let _ = entity.update(cx, Self::end_relay);
+                            }),
+                    )
+                })
+                .into_any_element()
+        } else {
+            terminal.into_any_element()
+        }
     }
 }
 
@@ -1375,11 +1634,62 @@ mod tests {
                 columns: 20,
                 lines: 4,
             },
-            Listener(tx),
+            Listener {
+                events: tx,
+                relay: false,
+            },
         );
         let mut parser: Processor<StdSyncHandler> = Processor::new();
         parser.advance(&mut term, bytes);
         term
+    }
+
+    #[test]
+    fn relay_terminal_blocks_both_clipboard_events_but_keeps_emulator_replies() {
+        use alacritty_terminal::event::Event;
+        use alacritty_terminal::term::Osc52;
+
+        for relay in [true, false] {
+            let (events, rx) = async_channel::unbounded();
+            // Exercise both clipboard events even if the default config allows only one.
+            let config = Config {
+                osc52: Osc52::CopyPaste,
+                ..Default::default()
+            };
+            let dims = TermDims {
+                columns: 20,
+                lines: 4,
+            };
+            let mut term = Term::new(config, &dims, Listener { events, relay });
+            let mut parser: Processor<StdSyncHandler> = Processor::new();
+            for record in [
+                b"x\x1b]5".as_slice(),
+                b"2;c;SGk=\x07\x1b]52;c;?",
+                b"\x07\x1b[",
+                b"6n",
+            ] {
+                parser.advance(&mut term, record);
+            }
+            let mut stored = Vec::new();
+            let mut loaded = 0;
+            let mut replies = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                match event {
+                    Event::ClipboardStore(_, text) => stored.push(text),
+                    Event::ClipboardLoad(..) => loaded += 1,
+                    Event::PtyWrite(text) => replies.push(text),
+                    _ => {}
+                }
+            }
+            if relay {
+                assert!(stored.is_empty());
+                assert_eq!(loaded, 0);
+            } else {
+                assert_eq!(stored, ["Hi"]);
+                assert_eq!(loaded, 1);
+            }
+            assert_eq!(replies, ["\x1b[1;2R"]);
+        }
     }
 
     fn cell(monospace: bool) -> CellMetrics {

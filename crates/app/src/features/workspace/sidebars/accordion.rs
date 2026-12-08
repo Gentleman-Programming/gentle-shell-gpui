@@ -33,8 +33,13 @@ impl Workspace {
         let query = self.tab_search.read(cx).value().trim().to_lowercase();
         let detached = self.detached_sessions(cx);
         let mut matches = 0;
-        for space in self.sidebar_spaces(cx) {
-            let tabs = self.visible_tabs(space.index, cx);
+        for mut space in self.sidebar_spaces(cx) {
+            space.tabs -= self.spaces[space.index]
+                .tabs
+                .iter()
+                .filter(|tab| self.tab_lists_under_machine(&tab.state, cx))
+                .count();
+            let tabs = self.accordion_tabs(space.index, cx);
             let named = space.name.to_lowercase().contains(&query);
             let sessions: Vec<&Detached> = detached
                 .iter()

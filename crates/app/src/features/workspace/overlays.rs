@@ -463,6 +463,62 @@ impl Workspace {
         }
     }
 
+    pub(super) fn open_relay_terminal(
+        &mut self,
+        fingerprint: &str,
+        start: crate::features::remote::StartTerminal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::remote::{self, StartTerminal};
+        let existing = match &start {
+            StartTerminal::Attach(id) => self.relay_terminal_pane(fingerprint, id, cx),
+            StartTerminal::Open { .. } => None,
+        };
+        if let Some((pane, terminal)) = existing
+            && !terminal.can_reattach()
+        {
+            self.reveal_pane(pane, window, cx);
+            return;
+        }
+        let reconnecting = existing.map(|(pane, _)| pane);
+        let unavailable = language::text(cx, "workspace.machines.terminal_unavailable");
+        let Some(target) = remote::terminal_target(fingerprint, cx) else {
+            window.push_notification(Notification::warning(unavailable), cx);
+            return;
+        };
+        let opening = matches!(start, StartTerminal::Open { .. });
+        let machine = target.fingerprint.clone();
+        let title: SharedString = format!(
+            "{} · {}",
+            target.name,
+            language::text(cx, "workspace.pane_kind.terminal")
+        )
+        .into();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = remote::start_terminal(target, start, unavailable, cx).await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(connection) => {
+                    if reconnecting.is_some_and(|pane| {
+                        this.relay_terminal_pane(&machine, connection.id(), cx)
+                            .is_none_or(|(current, terminal)| {
+                                current != pane || !terminal.can_reattach()
+                            })
+                    }) {
+                        // Don't bring back a pane that was closed while attaching.
+                        return;
+                    }
+                    if opening {
+                        remote::refresh_terminals(&machine, cx);
+                    }
+                    this.show_relay_terminal(machine, title, connection, window, cx);
+                }
+                Err(why) => window.push_notification(Notification::warning(why.to_string()), cx),
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn on_browse_machine(
         &mut self,
         action: &crate::features::remote::BrowseMachine,

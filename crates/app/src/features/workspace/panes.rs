@@ -581,6 +581,98 @@ impl Workspace {
         id
     }
 
+    pub(super) fn relay_terminal_pane<'a>(
+        &self,
+        machine: &str,
+        id: &str,
+        cx: &'a App,
+    ) -> Option<(PaneId, &'a crate::features::terminal::TerminalView)> {
+        self.panes.iter().find_map(|(&pane, entry)| {
+            let terminal = entry.terminal_view()?.read(cx);
+            terminal
+                .follows_terminal(machine, id)
+                .then_some((pane, terminal))
+        })
+    }
+
+    pub(super) fn show_relay_terminal(
+        &mut self,
+        machine: String,
+        title: SharedString,
+        connection: crate::features::remote::RelayTerminal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::terminal::{TerminalEvent, TerminalView};
+        let existing = self.relay_terminal_pane(&machine, connection.id(), cx);
+        if let Some((id, terminal)) = existing
+            && !terminal.can_reattach()
+        {
+            self.reveal_pane(id, window, cx);
+            return;
+        }
+        let replace = existing.map(|(id, _)| id);
+        // Attach replays recent output, so start with an empty emulator.
+        let terminal =
+            cx.new(|cx| TerminalView::new_remote(machine, title, connection, window, cx));
+        let title_view = terminal.clone();
+        let item = PaneItem {
+            kind: PaneKind::Terminal,
+            view: terminal.clone().into(),
+            focus: terminal.focus_handle(cx),
+            title: Rc::new(move |cx| title_view.read(cx).title()),
+            unsaved: None,
+        };
+        let id = if let Some(id) = replace {
+            let pane = self.panes.get_mut(&id).unwrap();
+            pane.item = item;
+            pane._subscriptions.clear();
+            pane.sync_chrome(cx);
+            id
+        } else {
+            // This root only places the tab; the relay supplies the shell's folder.
+            self.register_built_pane(item, self.root(), None, cx)
+        };
+        let subscription =
+            cx.subscribe_in(
+                &terminal,
+                window,
+                move |this, _, event, window, cx| match event {
+                    TerminalEvent::Exited => {
+                        if let Some((space, index)) =
+                            this.spaces.iter().enumerate().find_map(|(space, entry)| {
+                                entry
+                                    .tabs
+                                    .iter()
+                                    .position(|tab| tab.state.contains(&id))
+                                    .map(|index| (space, index))
+                            })
+                        {
+                            this.close_panes_now_in_tab(space, index, &[id], window, cx);
+                        }
+                    }
+                    TerminalEvent::TitleChanged => {
+                        if let Some(pane) = this.panes.get_mut(&id)
+                            && pane.sync_chrome(cx)
+                        {
+                            cx.notify();
+                        }
+                    }
+                    TerminalEvent::CloseRequested => this.close_pane(id, window, cx),
+                },
+            );
+        self.panes
+            .get_mut(&id)
+            .unwrap()
+            ._subscriptions
+            .push(subscription);
+        if replace.is_some() {
+            self.reveal_pane(id, window, cx);
+        } else {
+            self.push_pane_tab(id, window, cx);
+        }
+    }
+
     pub(super) fn new_pane(
         &mut self,
         kind: PaneKind,
@@ -961,6 +1053,13 @@ impl Workspace {
             Some(what) => what,
             None => {
                 let pane = &self.panes[&focused];
+                // The relay terminal's workspace folder is only for tab placement.
+                if pane
+                    .terminal_view()
+                    .is_some_and(|view| view.read(cx).is_remote())
+                {
+                    return;
+                }
                 // Browser pages aren't created by duplicating an existing stage.
                 let kind = if pane.item.kind == PaneKind::Browser {
                     PaneKind::Agent
@@ -1380,6 +1479,9 @@ impl Workspace {
     /// Close `pane`, asking first when it holds unsaved edits or its agent
     /// is working or waiting on you.
     pub(super) fn close_pane(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.end_relay_pane(pane, cx) {
+            return;
+        }
         let unsaved = self.unsaved_titles([pane], cx);
         let busy = self.busy_titles([pane], cx);
         if unsaved.is_empty() && busy.is_empty() {
@@ -1389,6 +1491,18 @@ impl Workspace {
                 this.close_pane_now(pane, window, cx)
             });
         }
+    }
+
+    /// Explicit close of a relay shell waits for the relay to end it.
+    fn end_relay_pane(&self, pane: PaneId, cx: &mut App) -> bool {
+        let Some(terminal) = self.panes.get(&pane).and_then(|pane| pane.terminal_view()) else {
+            return false;
+        };
+        if !terminal.read(cx).is_remote() {
+            return false;
+        }
+        terminal.update(cx, |terminal, cx| terminal.end_relay(cx));
+        true
     }
 
     /// Titles of the file panes among `panes` with edits not yet saved.
@@ -1546,14 +1660,30 @@ impl Workspace {
         };
         if self.spaces[space].tabs[index].state.len() == 1 {
             self.close_tab_now(index, window, cx);
+        } else {
+            self.close_panes_now_in_tab(space, index, &[pane], window, cx);
+        }
+    }
+
+    fn close_panes_now_in_tab(
+        &mut self,
+        space: usize,
+        index: usize,
+        panes: &[PaneId],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if panes.len() == self.spaces[space].tabs[index].state.len() {
+            self.close_tab_now_in_space(space, index, window, cx);
             return;
         }
-        self.remember_close(space, index, &[pane], cx);
-        let active = index == self.spaces[space].active;
-        self.spaces[space].tabs[index].state.remove_pane(&pane);
-        // Dropping a session drops its PiProcess, which shuts the backend down.
-        self.drop_pane(pane, cx);
-        if active {
+        self.remember_close(space, index, panes, cx);
+        for pane in panes {
+            self.spaces[space].tabs[index].state.remove_pane(pane);
+            // Dropping a session drops its PiProcess, which shuts the backend down.
+            self.drop_pane(*pane, cx);
+        }
+        if space == self.current && index == self.spaces[space].active {
             self.focus_active(window, cx);
         }
         self.announce_close(window, cx);
@@ -1607,7 +1737,7 @@ impl Workspace {
         let unsaved = self.unsaved_titles(leaves.clone(), cx);
         let busy = self.busy_titles(leaves, cx);
         if unsaved.is_empty() && busy.is_empty() {
-            self.close_tab_now_in_space(space, index, window, cx);
+            self.request_tab_close(space, index, window, cx);
         } else {
             let id = tab.id;
             self.confirm_close(unsaved, busy, window, cx, move |this, window, cx| {
@@ -1617,9 +1747,23 @@ impl Workspace {
                     .get(space)
                     .and_then(|s| s.tabs.iter().position(|t| t.id == id));
                 if let Some(index) = index {
-                    this.close_tab_now_in_space(space, index, window, cx);
+                    this.request_tab_close(space, index, window, cx);
                 }
             });
+        }
+    }
+
+    fn request_tab_close(
+        &mut self,
+        space: usize,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut panes = self.spaces[space].tabs[index].leaves();
+        panes.retain(|pane| !self.end_relay_pane(*pane, cx));
+        if !panes.is_empty() {
+            self.close_panes_now_in_tab(space, index, &panes, window, cx);
         }
     }
 
@@ -1939,6 +2083,69 @@ mod tests {
         ws.open_tab(PaneKind::Terminal, root, None, None, window, cx);
         let tab = ws.tab().unwrap();
         (tab.id, tab.focused().unwrap())
+    }
+
+    #[gpui::test]
+    fn relay_terminal_same_kind_split_never_uses_local_factory(cx: &mut TestAppContext) {
+        use std::cell::Cell;
+        use std::net::{TcpListener, TcpStream};
+
+        use pi_rpc::remote::{Connection, Stream};
+
+        use crate::features::remote::RelayTerminal;
+
+        let space = Space::new("A".into(), std::env::temp_dir());
+        with_workspace(cx, vec![space], 0, |ws, window, cx| {
+            let calls = Rc::new(Cell::new(0));
+            let counter = calls.clone();
+            let mut factories = PaneFactories::get(cx);
+            let local_terminal = factories.terminal.take().unwrap();
+            factories.terminal = Some(Rc::new(move |cwd, window, cx| {
+                counter.set(counter.get() + 1);
+                local_terminal(cwd, window, cx)
+            }));
+            cx.set_global(factories);
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let desktop = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (_peer, _) = listener.accept().unwrap();
+            let connection = Connection::plain(Stream::Tcp(desktop), "relay".into()).unwrap();
+            let terminal = RelayTerminal::for_test(connection, "shell");
+            ws.show_relay_terminal("relay".into(), "Remote shell".into(), terminal, window, cx);
+            let relay = ws.focused_pane().unwrap();
+            let original_tab = ws.tab().unwrap().id;
+            let original_view = ws.panes[&relay].item.view.entity_id();
+
+            let outcomes =
+                [Some(SplitAxis::Horizontal), Some(SplitAxis::Vertical), None].map(|axis| {
+                    // On the unfixed build, refocus the relay after each local pane opens.
+                    if ws.focused_pane() != Some(relay) {
+                        ws.activate(0, window, cx);
+                        ws.focus_pane(relay, window, cx);
+                    }
+                    match axis {
+                        Some(axis) => ws.split(axis, None, false, window, cx),
+                        None => ws.tile(None, window, cx),
+                    }
+                    let tab = ws.tab().unwrap();
+                    let unchanged = ws.space().unwrap().tabs.len() == 1
+                        && tab.id == original_tab
+                        && tab.built_tree() == Some(&PaneTree::Leaf(relay))
+                        && ws.focused_pane() == Some(relay)
+                        && ws.panes[&relay].item.view.entity_id() == original_view
+                        && ws.panes[&relay]
+                            .terminal_view()
+                            .unwrap()
+                            .read(cx)
+                            .follows_terminal("relay", "shell");
+                    (calls.replace(0), unchanged)
+                });
+            assert_eq!(
+                outcomes,
+                [(0, true); 3],
+                "local factory calls and unchanged relay pane after Split Right, Split Down, Tile"
+            );
+        });
     }
 
     fn views(ws: &Workspace, panes: &[PaneId]) -> Vec<EntityId> {

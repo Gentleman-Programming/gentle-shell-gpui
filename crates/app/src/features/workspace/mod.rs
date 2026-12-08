@@ -225,6 +225,12 @@ struct Pane {
 }
 
 impl Pane {
+    fn terminal_view(&self) -> Option<Entity<crate::features::terminal::TerminalView>> {
+        (self.item.kind == PaneKind::Terminal)
+            .then(|| self.item.view.clone().downcast().ok())
+            .flatten()
+    }
+
     /// Re-read the title and activity; whether any changed.
     fn sync_chrome(&mut self, cx: &App) -> bool {
         let title = (self.item.title)(cx);
@@ -1035,9 +1041,10 @@ impl Workspace {
         let Some(sidebar) = self.sidebar.clone() else {
             return;
         };
-        let unavailable = self
-            .focused_remote(cx)
-            .map(|machine| crate::features::remote::conversation_only(&machine));
+        let unavailable = self.focused_remote(cx).map(|machine| {
+            crate::shared::language::text(cx, "workspace.sidebar.remote_files_unavailable")
+                .replace("{}", &machine)
+        });
         sidebar.update(cx, |tree, cx| tree.set_unavailable(unavailable, cx));
         let cwd = self.active_cwd(cx);
         if self.sidebar_cwd.as_ref() == Some(&cwd) {

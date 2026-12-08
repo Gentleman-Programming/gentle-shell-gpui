@@ -98,8 +98,13 @@ impl Workspace {
 
     pub(super) fn saved_pane(&self, id: PaneId, cx: &App) -> Option<SavedPane> {
         let pane = self.panes.get(&id)?;
-        // A browser stage lives only in this window, even while tiled.
-        if pane.item.kind == PaneKind::Browser {
+        // A browser stage lives only here; a relay shell is the relay's
+        // to keep. Neither becomes a saved pane (including close/undo).
+        if pane.item.kind == PaneKind::Browser
+            || pane
+                .terminal_view()
+                .is_some_and(|view| view.read(cx).is_remote())
+        {
             return None;
         }
         // Another machine's session is that machine's to keep.
