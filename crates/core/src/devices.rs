@@ -81,6 +81,27 @@ pub fn parse_avd_list(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// `emulator -help-camera-back`: whether the emulator lists the `imagefile`
+/// mode (a PNG shown as the camera), which Android Emulator 36 added. The
+/// help lists one mode per line, the mode first.
+pub fn camera_help_lists_image(text: &str) -> bool {
+    text.lines().any(|line| {
+        line.split_whitespace()
+            .next()
+            .is_some_and(|mode| mode.starts_with("imagefile"))
+    })
+}
+
+/// `emulator -version`: the major version, from its first line
+/// (`Android emulator version 35.6.11.0 (build_id …)`).
+pub fn emulator_major_version(text: &str) -> Option<u32> {
+    let line = text
+        .lines()
+        .find(|line| line.contains("emulator version"))?;
+    let (_, rest) = line.split_once("emulator version")?;
+    rest.trim().split('.').next()?.parse().ok()
+}
+
 /// AVD names use underscores where the emulator model uses spaces
 /// (`Pixel_7` vs `Pixel 7`); compare them that way when deciding whether an
 /// AVD is already listed as running.
@@ -600,6 +621,57 @@ mod tests {
             launch_intent("nohup /opt/sdk/emulator/emulator -avd Pixel_7 &"),
             pixel
         );
+    }
+
+    #[test]
+    fn camera_help_lists_the_image_mode_only_when_the_emulator_has_it() {
+        // Android Emulator 35.6.11 (Windows): no `imagefile`.
+        let old = "
+  Use -camera-back <mode> to control emulation of a camera facing back.
+  Valid values for <mode> are:
+
+     emulated     -> camera will be emulated using software ('fake') camera emulation
+     webcam<N>    -> camera will be emulated using a webcamera connected to the host
+     virtualscene -> If the feature is enabled, camera will render a virtual scene
+     videoplayback -> If the feature is enabled, camera will support playing back a video
+     none         -> camera emulation will be disabled
+";
+        assert!(!camera_help_lists_image(old));
+        let new = old.replace(
+            "     none ",
+            "     imagefile:<path> -> camera will show a still image\n     none ",
+        );
+        assert!(camera_help_lists_image(&new));
+        // Prose that merely mentions the word is not a listed mode.
+        assert!(!camera_help_lists_image("see the imagefile docs"));
+        assert!(!camera_help_lists_image(""));
+    }
+
+    #[test]
+    fn camera_help_reads_the_mode_column_only() {
+        assert!(camera_help_lists_image("  imagefile -> still image\r\n"));
+        assert!(camera_help_lists_image(
+            "emulated -> x\nimagefile:<png> -> y"
+        ));
+        assert!(!camera_help_lists_image(
+            "  none -> imagefile is not supported here"
+        ));
+        assert!(!camera_help_lists_image(
+            "  Valid values for <mode> are:\n     image -> x"
+        ));
+    }
+
+    #[test]
+    fn emulator_major_version_reads_the_version_line() {
+        let out = "INFO    | Android emulator version 35.6.11.0 (build_id 13610412) (CL:N/A)\r\n\
+                   INFO    | Graphics backend: gfxstream\r\n";
+        assert_eq!(emulator_major_version(out), Some(35));
+        assert_eq!(
+            emulator_major_version("Android emulator version 36.1.9.0 (build_id 1)"),
+            Some(36)
+        );
+        assert_eq!(emulator_major_version(""), None);
+        assert_eq!(emulator_major_version("emulator version unknown"), None);
     }
 
     #[test]

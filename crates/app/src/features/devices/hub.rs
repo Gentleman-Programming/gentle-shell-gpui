@@ -109,6 +109,9 @@ fn stop_orphan() {
 pub struct HubProcess {
     child: Child,
     port: u16,
+    /// The SDK's emulator can't show a picture as its camera, so the hub
+    /// boots Android devices without one.
+    camera_off: bool,
 }
 
 impl HubProcess {
@@ -150,6 +153,23 @@ impl HubProcess {
         if let Some(developer) = super::sdk::xcode_developer_dir() {
             command.env("DEVELOPER_DIR", developer);
         }
+        // serve-emu adds `-camera-back/-front imagefile:<png>` to every
+        // emulator boot, and emulators before 36 exit with code 1 on that
+        // mode. It leaves the flags out when it can't write the placeholder
+        // pictures, so an older emulator gets a camera folder that is a
+        // file: creating it fails and the device boots without a camera.
+        // If that file can't be written the hub starts as before: iOS and
+        // newer emulators keep working, older ones still exit.
+        let blocker = dir.join("camera-unsupported");
+        let camera_off = super::sdk::emulator_has_image_camera() == Some(false)
+            && std::fs::write(
+                &blocker,
+                "This Android Emulator has no imagefile camera; see hub.rs.\n",
+            )
+            .is_ok();
+        if camera_off {
+            command.env("SERVE_EMU_CAMERA_DIR", &blocker);
+        }
         let child = command
             .spawn()
             .map_err(|e| format!("The device hub didn't start: {e}"))?;
@@ -157,7 +177,11 @@ impl HubProcess {
         // leaves the next run something to stop.
         let record = json!({"port": port, "pid": child.id()}).to_string();
         let _ = std::fs::write(dir.join("hub.json"), record);
-        let mut hub = Self { child, port };
+        let mut hub = Self {
+            child,
+            port,
+            camera_off,
+        };
         let deadline = Instant::now() + START_TIMEOUT;
         loop {
             if ready(port) {
@@ -182,6 +206,11 @@ impl HubProcess {
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// Android devices boot without the picture camera (an emulator before 36).
+    pub fn camera_off(&self) -> bool {
+        self.camera_off
     }
 }
 
