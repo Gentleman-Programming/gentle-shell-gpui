@@ -8,7 +8,12 @@
 //!
 //! - `{"type":"list"}`: the host answers `sessions`.
 //! - `{"type":"attach","session":"…"}`: the host sends `snapshot`, then an
-//!   `event` for each record the session's backend writes, in order.
+//!   `event` for each record the session's backend writes, in order. To a
+//!   server, one of its machine owner's clients (a program on its own
+//!   machine, a paired device, the owner over the tailnet) may add
+//!   `"secrets":true`: it shows the session's `gentle-secret` requests
+//!   (`secret` below). Anybody else's is ignored: a caller the tailnet
+//!   policy lets in without being the owner never sees one.
 //! - `{"type":"detach","session":"…"}`: the host answers `detached`.
 //! - `{"type":"request","session":"…","id":"…","command":{…}}`: any RPC
 //!   command of an attached session; the host answers `response` with the
@@ -47,6 +52,38 @@
 //! - `{"type":"browse","id":"…","path":"…"}`: list the host's folder `path`
 //!   (`~` or empty is the account's home); the host answers `folder` with
 //!   the device's `id`, so a device can pick where to `open`.
+//! - `{"type":"secret","session":"…","token":"…","id":"…","request":{…}}`,
+//!   to a server, from a program on its own machine only: a `gentle-secret`
+//!   command run under the session's agent asks for a secret. `token` is
+//!   the one the server gave that agent ([`SERVER_SECRET_ENV`]), compared in
+//!   constant time; a wrong one or an unknown session gets `error` and
+//!   nothing is shown. `request` is a JSON object of up to
+//!   [`SECRET_LIMIT`] bytes the server passes on unread. The server answers
+//!   `{"op":"capabilities"}` itself, at once. Any other request it sends as
+//!   `secret` to every attachment of that session that said
+//!   `"secrets":true`, and only to those, and answers the asker
+//!   `secret_answer` under its `id` with the first attachment's answer.
+//!   With no such attachment, or once every one asked left, the request
+//!   waits, with no time limit: the session is listed `waiting` meanwhile,
+//!   and each attachment that says `"secrets":true` while it waits is sent
+//!   it right after its `snapshot` (and may answer it). It ends when
+//!   answered, when the asker's connection closes (each attachment asked
+//!   gets `secret_gone`), or when the agent that asked stops or is
+//!   restarted (the same, and the asker gets the server's own
+//!   `{"error":{"kind":"closed",…}}`). An attachment asked that ends first
+//!   while its client stays connected (it detaches, or the server ends it:
+//!   the agent restarting, stopping or exiting, the session closing) gets
+//!   `secret_gone` too, before any `detached`.
+//! - `{"type":"secret_answer","session":"…","id":"…","answer":{…}}`: an
+//!   attachment's answer to `secret` `id` (the JSON `gentle-secret` prints,
+//!   at most [`SECRET_LIMIT`] bytes), with `"by":"…"`, who answers, from a
+//!   program on the server's machine ([`BY_THIS_COMPUTER`] the app,
+//!   [`BY_PHONE`] the phone's web client). The first one wins: it goes to
+//!   the asker alone, the session's other attachments taking secrets get
+//!   `secret_answered`, those asked then `secret_gone`, and any later answer
+//!   is dropped. One from a client that isn't the owner's is refused
+//!   (`error`). Answers are never logged, saved, sent as an `event` or
+//!   echoed in an `error`.
 //! - To a server, from a client on its own machine only, its pairing host
 //!   (paired devices, a phone's way in): `{"type":"host"}` asks how it
 //!   stands and `{"type":"host","enabled":true,"address":"0.0.0.0","port":47470}`
@@ -107,6 +144,21 @@
 //!   finds which tab a `gentle-secret` command runs under by it. Each
 //!   attach gets the current agent's, so after a `restart` the new one's.
 //! - `{"type":"event","session":"…","record":{…}}`
+//! - `{"type":"secret","session":"…","id":"…","request":{…}}`: a
+//!   `gentle-secret` request of the session's agent, to the attachments that
+//!   take secrets, on their connection directly (never through the
+//!   session's events); `id` is the server's own. Answered `secret_answer`.
+//! - `{"type":"secret_answer","session":"…","id":"…","answer":{…}}`: to
+//!   the program that asked, under its own `id`.
+//! - `{"type":"secret_answered","session":"…","id":"…","by":"…"}`:
+//!   another client answered secret `id`, to the session's other
+//!   attachments taking secrets, before its `secret_gone`; never the
+//!   answer. `by` ([`answer_label`]) is what a program on the server's
+//!   machine named itself, or [`BY_THIS_COMPUTER`] when it named nothing;
+//!   a paired device's name as it paired; the owner's tailnet machine as
+//!   Tailscale names it, whatever those say.
+//! - `{"type":"secret_gone","session":"…","id":"…"}`: secret `id` needs no
+//!   answer any more (another attachment answered, or its asker went).
 //! - `{"type":"response","session":"…","id":"…","record":{…}}`: the
 //!   backend's response record, its `id` the device's.
 //! - `{"type":"resolved","session":"…","id":"…"}`: a question was answered,
@@ -122,6 +174,12 @@
 //!   connection (it could not read its device list to check this device
 //!   is still paired); it closes the connection, and nothing the device sent
 //!   is handled. Connecting again may succeed.
+//!
+//! Every agent a server starts gets two variables: [`SERVER_ENDPOINT_ENV`],
+//! the server's local endpoint (its socket, or on Windows its
+//! `server.port`), and [`SERVER_SECRET_ENV`], `<session>:<token>`, a
+//! 256-bit token in hex made anew each time the agent starts (a restart
+//! too). `gentle-secret` presents them in `secret`.
 
 use crate::UiAnswer;
 use crate::desktop_rpc::{MAX_REQUEST_BYTES, PROMPT_COMMAND};
@@ -162,6 +220,18 @@ pub const LAUNCH_ENV: [&str; 4] = [
     "GENTLE_CANVAS_FILE",
     "GENTLE_SHELL_GPUI_INSTANCE",
 ];
+
+/// The variable naming the local endpoint of the server that started an
+/// agent ([`SERVER_SECRET_ENV`]).
+pub const SERVER_ENDPOINT_ENV: &str = "GENTLE_SHELL_SERVER_ENDPOINT";
+
+/// The variable an agent a server started gets, `<session>:<token>`: what
+/// its `gentle-secret` presents in `secret` ([`server_secret`]).
+pub const SERVER_SECRET_ENV: &str = "GENTLE_SHELL_SERVER_SECRET";
+
+/// The most bytes a `secret`'s request or a `secret_answer`'s answer may
+/// take, as JSON.
+pub const SECRET_LIMIT: usize = 1024 * 1024;
 
 /// The generative UI's event prompt (`gentle_core::genui::EVENT_COMMAND`,
 /// which this crate can't depend on: the app's tests check the two match).
@@ -697,6 +767,106 @@ impl DeviceMessage {
     }
 }
 
+/// `GENTLE_SHELL_SERVER_SECRET`'s value read back: the session and the
+/// token; `None` when it isn't `<session>:<token>`, both non-empty.
+pub fn server_secret(value: &str) -> Option<(&str, &str)> {
+    let (session, token) = value.split_once(':')?;
+    (!session.is_empty() && !token.is_empty()).then_some((session, token))
+}
+
+/// `secret`, from a `gentle-secret` command to its server.
+pub fn secret_ask(session: &str, token: &str, id: &str, request: &Value) -> Value {
+    json!({"type": "secret", "session": session, "token": token, "id": id, "request": request})
+}
+
+/// `secret`, from a server to an attachment that takes secrets.
+pub fn secret(session: &str, id: &str, request: &Value) -> Value {
+    json!({"type": "secret", "session": session, "id": id, "request": request})
+}
+
+/// `secret_answer`: `answer` to secret `id`.
+pub fn secret_answer(session: &str, id: &str, answer: &Value) -> Value {
+    json!({"type": "secret_answer", "session": session, "id": id, "answer": answer})
+}
+
+/// `secret_answer` from a client on the server's machine that names
+/// itself: `by` is what the session's other clients are told answered.
+pub fn secret_answer_by(session: &str, id: &str, answer: &Value, by: &str) -> Value {
+    let mut message = secret_answer(session, id, answer);
+    message["by"] = json!(by);
+    message
+}
+
+/// What the app on the server's machine names itself in `secret_answer`,
+/// and what a server says of a client there that names nothing.
+pub const BY_THIS_COMPUTER: &str = "this computer";
+
+/// What the phone's web client names itself in `secret_answer`.
+pub const BY_PHONE: &str = "Phone";
+
+/// The most characters of who answered a secret ([`answer_label`]).
+pub const ANSWER_LABEL_LIMIT: usize = 40;
+
+/// `secret_answered`: secret `id` was answered, by the client `by` names
+/// ([`answer_label`]); never the answer.
+pub fn secret_answered(session: &str, id: &str, by: &str) -> Value {
+    json!({"type": "secret_answered", "session": session, "id": id, "by": by})
+}
+
+/// Who answered a secret, as shown: `name` without control, bidi or
+/// invisible characters, its spaces collapsed and trimmed, at most
+/// [`ANSWER_LABEL_LIMIT`] characters. Empty when nothing is left.
+pub fn answer_label(name: &str) -> String {
+    let plain: String = name
+        .chars()
+        .filter(|c| c.is_whitespace() || !hidden(*c))
+        .collect();
+    let joined = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cut: String = joined.chars().take(ANSWER_LABEL_LIMIT).collect();
+    cut.trim_end().to_string()
+}
+
+/// A character that shows as nothing, or as something else: controls,
+/// bidi marks, embeddings and isolates, zero-width and other invisible
+/// characters (as `gentle_core::secret` spells them out).
+fn hidden(c: char) -> bool {
+    let code = c as u32;
+    c.is_control()
+        || matches!(code, 0x061c | 0x200e | 0x200f)
+        || (0x202a..=0x202e).contains(&code)
+        || (0x2066..=0x2069).contains(&code)
+        || (0x200b..=0x200d).contains(&code)
+        || matches!(
+            code,
+            0x00ad
+                | 0x034f
+                | 0x115f
+                | 0x1160
+                | 0x17b4
+                | 0x17b5
+                | 0x180e
+                | 0x2060
+                | 0x3164
+                | 0xfeff
+                | 0xffa0
+        )
+        || (0x2061..=0x2064).contains(&code)
+        || (0xfff9..=0xfffb).contains(&code)
+        || (0xe0000..=0xe007f).contains(&code)
+}
+
+/// `secret_answer` a server makes itself, when nobody can answer: the
+/// `{"error":{"kind","message"}}` `gentle-secret` prints.
+pub fn secret_failed(session: &str, id: &str, kind: &str, message: &str) -> Value {
+    let answer = json!({"error": {"kind": kind, "message": message}});
+    secret_answer(session, id, &answer)
+}
+
+/// `secret_gone`: secret `id` needs no answer any more.
+pub fn secret_gone(session: &str, id: &str) -> Value {
+    json!({"type": "secret_gone", "session": session, "id": id})
+}
+
 /// `message[field]` as an id: a string of 1 to [`ID_LIMIT`] bytes.
 fn id(message: &Value, field: &str) -> Result<String, String> {
     match message[field].as_str() {
@@ -958,7 +1128,8 @@ pub enum Activity {
     Working,
     /// Nothing is running and nothing is asked.
     Idle,
-    /// A question (confirm, select, input) waits for someone.
+    /// A question (confirm, select, input) or a `gentle-secret` request
+    /// waits for someone.
     Waiting,
     /// The agent stopped on its own, with a failure.
     Error,
@@ -1463,6 +1634,12 @@ pub fn attach(session: &str) -> Value {
     json!({"type": "attach", "session": session})
 }
 
+/// `attach` from a client on the server's machine that shows the session's
+/// `gentle-secret` requests.
+pub fn attach_taking_secrets(session: &str) -> Value {
+    json!({"type": "attach", "session": session, "secrets": true})
+}
+
 /// `detach`, from a device.
 pub fn detach(session: &str) -> Value {
     json!({"type": "detach", "session": session})
@@ -1853,6 +2030,21 @@ mod tests {
             DeviceMessage::parse(&answer),
             Ok(DeviceMessage::Answer { answer: UiAnswer::Value(value), .. }) if value == "yes"
         ));
+    }
+
+    /// T10b B2: who answered, as shown: no control, bidi or invisible
+    /// characters, spaces collapsed and trimmed, at most
+    /// [`ANSWER_LABEL_LIMIT`] characters.
+    #[test]
+    fn an_answer_label_is_short_and_plain() {
+        assert_eq!(answer_label("Phone"), "Phone");
+        assert_eq!(answer_label("  Pixel\t 8\n"), "Pixel 8");
+        assert_eq!(answer_label("evil\u{202e}txt.exe"), "eviltxt.exe");
+        assert_eq!(answer_label("a\u{1b}[31mb\u{200b}c\u{2066}d"), "a[31mbcd");
+        assert_eq!(answer_label("\u{7}\u{feff} "), "");
+        let long = "ñ".repeat(100);
+        assert_eq!(answer_label(&long).chars().count(), ANSWER_LABEL_LIMIT);
+        assert_eq!(answer_label(&long), "ñ".repeat(ANSWER_LABEL_LIMIT));
     }
 
     #[test]

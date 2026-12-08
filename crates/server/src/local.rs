@@ -8,19 +8,17 @@
 //!   account can read), and a client's first line must carry that token,
 //!   `{"type":"local","token":"…"}`, or it is dropped: another account on
 //!   the machine can reach the port but can't read the token.
+//!
+//! Clients join it with `pi_rpc::remote::local::connect_endpoint`, which
+//! the app's commands use too.
 
 use std::io::Write as _;
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
-use pi_rpc::remote::Stream;
+pub use pi_rpc::remote::local::{LocalStream, relay_stream};
 
 use crate::paths::Paths;
-
-#[cfg(unix)]
-pub type LocalStream = std::os::unix::net::UnixStream;
-#[cfg(not(unix))]
-pub type LocalStream = std::net::TcpStream;
 
 /// The listening endpoint; dropping it removes its socket or port file.
 pub struct Listener {
@@ -94,30 +92,7 @@ impl Drop for Listener {
 /// Join the server at `paths`' endpoint. On Windows the token line is
 /// already sent: what follows is the relay.
 pub fn connect(paths: &Paths) -> std::io::Result<LocalStream> {
-    #[cfg(unix)]
-    {
-        LocalStream::connect(&paths.endpoint)
-    }
-    #[cfg(not(unix))]
-    {
-        let (port, token) = read_endpoint(&paths.endpoint)?;
-        let mut stream = LocalStream::connect(("127.0.0.1", port))?;
-        let line = serde_json::json!({"type": "local", "token": token});
-        stream.write_all(format!("{line}\n").as_bytes())?;
-        Ok(stream)
-    }
-}
-
-/// The relay's stream over a local connection.
-pub fn relay_stream(stream: LocalStream) -> Stream {
-    #[cfg(unix)]
-    {
-        Stream::Unix(stream)
-    }
-    #[cfg(not(unix))]
-    {
-        Stream::Tcp(stream)
-    }
+    pi_rpc::remote::local::connect_endpoint(&paths.endpoint)
 }
 
 /// Whether `message`, a local client's first, carries `token`.
@@ -128,20 +103,6 @@ pub fn presents(message: &serde_json::Value, token: &str) -> bool {
         && message["token"]
             .as_str()
             .is_some_and(|given| given.as_bytes().ct_eq(token.as_bytes()).into())
-}
-
-/// The port and token in a Windows `server.port`.
-#[cfg_attr(unix, allow(dead_code))]
-fn read_endpoint(file: &Path) -> std::io::Result<(u16, String)> {
-    let text = std::fs::read_to_string(file)?;
-    let record: serde_json::Value = serde_json::from_str(&text)?;
-    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, "a damaged server.port");
-    let port = record["port"]
-        .as_u64()
-        .and_then(|port| u16::try_from(port).ok())
-        .ok_or_else(invalid)?;
-    let token = record["token"].as_str().ok_or_else(invalid)?.to_string();
-    Ok((port, token))
 }
 
 /// 32 random bytes, in hex.
@@ -187,14 +148,16 @@ mod tests {
     }
 
     #[test]
-    fn the_port_file_round_trips_and_a_damaged_one_is_refused() {
+    fn the_port_file_is_written_whole() {
         let dir = std::env::temp_dir().join(format!("gss-local-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("server.port");
         write_atomically(&file, br#"{"port":4242,"token":"ab"}"#).unwrap();
-        assert_eq!(read_endpoint(&file).unwrap(), (4242, "ab".to_string()));
-        write_atomically(&file, br#"{"port":70000,"token":"ab"}"#).unwrap();
-        assert!(read_endpoint(&file).is_err());
+        write_atomically(&file, br#"{"port":4243,"token":"cd"}"#).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            r#"{"port":4243,"token":"cd"}"#
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

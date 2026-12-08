@@ -1579,6 +1579,53 @@ mod remote_session {
         );
     }
 
+    /// T10a A2/A6: a tab that takes secrets says so in every attach: the
+    /// first, again after the host detached it, and a resync's; one that
+    /// doesn't never does.
+    #[test]
+    fn a_tab_taking_secrets_says_so_in_every_attach() {
+        let temp = TempDir::new("session-secrets");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let client = Arc::new(client);
+        let (tab, _rx) = RemoteSession::new("s");
+        tab.take_secrets();
+        tab.attach(client.clone());
+        assert_eq!(next(&served), relay::attach_taking_secrets("s"));
+        snapshot(&tab);
+        tab.deliver(&relay::detached("s", "the session's agent restarted"));
+        assert_eq!(next(&served), relay::attach_taking_secrets("s"));
+
+        let (other, _rx) = RemoteSession::new("t");
+        other.attach(client);
+        assert_eq!(next(&served), relay::attach("t"));
+    }
+
+    /// T10b B2: the host saying who answered one of the session's secrets
+    /// reaches the tab as its own event, the name made plain
+    /// (`relay::answer_label`); before the snapshot it is nobody's news.
+    #[test]
+    fn who_answered_a_secret_reaches_the_tab_as_a_plain_name() {
+        let temp = TempDir::new("session-answered");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::attach("s"));
+        tab.deliver(&relay::secret_answered("s", "secret-1", "early"));
+        assert!(rx.try_recv().is_err(), "nothing before the snapshot");
+        snapshot(&tab);
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
+        tab.deliver(&relay::secret_answered(
+            "s",
+            "secret-2",
+            "Pixel\u{202e}\n 8",
+        ));
+        let Ok(Incoming::Event(event)) = rx.try_recv() else {
+            panic!("who answered never reached the tab");
+        };
+        assert_eq!(event, json!({"type": SECRET_ANSWERED, "by": "Pixel 8"}));
+        assert!(rx.try_recv().is_err());
+    }
+
     /// T8 R3/R4: the agent's pid is the one the latest snapshot names. It
     /// is forgotten as the tab attaches again (its agent restarted) until
     /// the next snapshot names the new agent's, and a snapshot that names
