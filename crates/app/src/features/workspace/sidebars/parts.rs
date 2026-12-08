@@ -431,9 +431,7 @@ impl Workspace {
                         !self.renaming_workspace(index, WorkspaceMenuSource::SidebarRow),
                         |d| {
                             d.on_click(cx.listener(move |this, _, window, cx| {
-                                if this.current != index {
-                                    this.switch_workspace(index, window, cx);
-                                }
+                                this.select_workspace(index, window, cx)
                             }))
                         },
                     )

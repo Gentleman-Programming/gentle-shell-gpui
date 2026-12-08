@@ -2,6 +2,8 @@
 //! headless window, its Desktop channel fed the records Gentle Shell would
 //! send, driven by simulated clicks.
 
+mod conversation_only;
+
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -1078,7 +1080,7 @@ fn segment_cache_evicts_dirty_suffix_and_clears_on_reset(cx: &mut TestAppContext
             json!({"type": "message_start", "message": {"role": "assistant", "content": [{"type": "text", "text": last}]}}),
             json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": last}]}}),
         ];
-        view.handle_batch(events.into_iter().map(Incoming::Event).collect(), window, cx);
+        view.handle_batch(events.into_iter().map(Incoming::Event), window, cx);
     });
     cx.run_until_parked();
     let prefix = view.read_with(cx, |view, _| {
@@ -1662,11 +1664,7 @@ fn assistant_answer_shows_whole_once_the_message_ends(cx: &mut TestAppContext) {
         ),
     ] {
         view.update_in(cx, |view, window, cx| {
-            view.handle_batch(
-                events.into_iter().map(Incoming::Event).collect(),
-                window,
-                cx,
-            );
+            view.handle_batch(events.into_iter().map(Incoming::Event), window, cx);
         });
         view.read_with(cx, |view, _| {
             assert!(matches!(
@@ -4333,6 +4331,151 @@ fn double_escape_stops_the_running_turn(cx: &mut TestAppContext) {
     assert_eq!(stopping(cx), None);
 }
 
+/// [`running_tab_with_escape`] on a [`FAKE_BACKEND`] whose `clear_queue`
+/// returns `queue` (Pi's `{steering, followUp}`), stopped with Esc twice: the
+/// backend has read and answered everything that stop sent, the answers' own
+/// follow-ups included.
+#[cfg(unix)]
+fn double_escape_with_queue(
+    cx: &mut TestAppContext,
+    queue: Value,
+    abort_fails: bool,
+) -> (Entity<SessionView>, &mut VisualTestContext, Backend) {
+    stopped_with_queue(cx, queue, abort_fails, false)
+}
+
+/// [`double_escape_with_queue`], or stopped with ⌘. when `stop_key`.
+#[cfg(unix)]
+fn stopped_with_queue(
+    cx: &mut TestAppContext,
+    queue: Value,
+    abort_fails: bool,
+    stop_key: bool,
+) -> (Entity<SessionView>, &mut VisualTestContext, Backend) {
+    let (view, cx) = running_tab_with_escape(cx);
+    let backend = Backend::start(&view, cx);
+    std::fs::write(backend.dir.join("queue.json"), queue.to_string()).unwrap();
+    if abort_fails {
+        std::fs::write(backend.dir.join("abort-fails"), "").unwrap();
+    }
+    if stop_key {
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| view.on_stop(&super::Stop, window, cx));
+        });
+    } else {
+        press_escape(cx);
+        press_escape(cx);
+    }
+    backend.settle(&view, cx, |read| read.iter().any(|kind| kind == "abort"));
+    // A second marker: what the abort's answer sent is read by now too.
+    backend.settle(&view, cx, |_| true);
+    (view, cx, backend)
+}
+
+/// Every command the backend read, in order, but the test's markers.
+#[cfg(unix)]
+fn read_commands(backend: &Backend) -> Vec<Value> {
+    std::fs::read_to_string(&backend.log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|command| command["type"] != "marker")
+        .collect()
+}
+
+/// Esc twice with messages queued does what Gentle Shell's Esc does with
+/// them: it takes them out of the queue, stops the turn and, once stopped,
+/// sends them (steering first, then follow-ups, a blank line apart) as a new
+/// prompt of the user's, not as a steer. The draft stays.
+#[cfg(unix)]
+#[gpui::test]
+fn double_escape_sends_the_queued_messages_after_stopping(cx: &mut TestAppContext) {
+    let queue = json!({"steering": ["change course"], "followUp": ["then sum up"]});
+    let (view, cx, backend) = double_escape_with_queue(cx, queue, false);
+    let commands = read_commands(&backend);
+    backend.stop(&view, cx);
+
+    let kinds: Vec<&str> = commands
+        .iter()
+        .filter_map(|command| command["type"].as_str())
+        .filter(|kind| matches!(*kind, "clear_queue" | "abort" | "prompt"))
+        .collect();
+    assert_eq!(kinds, ["clear_queue", "abort", "prompt"]);
+    let prompt = commands.iter().find(|c| c["type"] == "prompt").unwrap();
+    assert_eq!(prompt["message"], "change course\n\nthen sum up");
+    assert!(prompt.get("streamingBehavior").is_none(), "not a steer");
+    assert!(
+        view.read_with(cx, |view, _| view
+            .live
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.text == "change course\n\nthen sum up")),
+        "it shows as the user's message"
+    );
+    assert_eq!(composer_text(&view, cx), "draft");
+}
+
+/// With nothing queued, Esc twice only stops: no prompt follows.
+#[cfg(unix)]
+#[gpui::test]
+fn double_escape_with_nothing_queued_only_stops(cx: &mut TestAppContext) {
+    let queue = json!({"steering": [], "followUp": []});
+    let (view, cx, backend) = double_escape_with_queue(cx, queue, false);
+    let commands = read_commands(&backend);
+    backend.stop(&view, cx);
+
+    let kinds: Vec<&str> = commands
+        .iter()
+        .filter_map(|command| command["type"].as_str())
+        .filter(|kind| matches!(*kind, "clear_queue" | "abort" | "prompt"))
+        .collect();
+    assert_eq!(kinds, ["clear_queue", "abort"]);
+    assert!(view.read_with(cx, |view, _| view.live.pending.is_none()));
+    assert_eq!(composer_text(&view, cx), "draft");
+}
+
+/// When the abort fails the queued messages are not lost and not sent: they
+/// go back to the composer, ahead of the draft, as Pi's own Esc puts them.
+#[cfg(unix)]
+#[gpui::test]
+fn queued_messages_go_back_to_the_composer_when_the_abort_fails(cx: &mut TestAppContext) {
+    let queue = json!({"steering": ["change course"], "followUp": ["then sum up"]});
+    let (view, cx, backend) = double_escape_with_queue(cx, queue, true);
+    let commands = read_commands(&backend);
+    backend.stop(&view, cx);
+
+    assert!(
+        !commands.iter().any(|c| c["type"] == "prompt"),
+        "nothing sent"
+    );
+    assert_eq!(
+        composer_text(&view, cx),
+        "change course\n\nthen sum up\n\ndraft"
+    );
+}
+
+/// ⌘. (like the Stop button) stops without sending what was queued: the
+/// messages wait in the composer, ahead of the draft, for the user to send.
+#[cfg(unix)]
+#[gpui::test]
+fn the_stop_key_puts_the_queued_messages_back_in_the_composer(cx: &mut TestAppContext) {
+    let queue = json!({"steering": ["change course"], "followUp": ["then sum up"]});
+    let (view, cx, backend) = stopped_with_queue(cx, queue, false, true);
+    let commands = read_commands(&backend);
+    backend.stop(&view, cx);
+
+    let kinds: Vec<&str> = commands
+        .iter()
+        .filter_map(|command| command["type"].as_str())
+        .filter(|kind| matches!(*kind, "clear_queue" | "abort" | "prompt"))
+        .collect();
+    assert_eq!(kinds, ["clear_queue", "abort"], "nothing sent");
+    assert_eq!(
+        composer_text(&view, cx),
+        "change course\n\nthen sum up\n\ndraft"
+    );
+}
+
 /// Counts the tab's requests to close its pane; they count while the
 /// subscription lives.
 fn close_requests(
@@ -5503,13 +5646,21 @@ fn a_long_paste_keeps_its_chip(cx: &mut TestAppContext) {
 
 /// A stand-in for `gentle-shell --mode rpc`: it appends every command it
 /// reads to the file named by its first argument and answers each with
-/// success; `get_messages` returns a conversation of one user message.
+/// success; `get_messages` returns a conversation of one user message,
+/// `clear_queue` the contents of `queue.json` beside that file (if any), and
+/// `abort` fails while an `abort-fails` file is there.
 #[cfg(unix)]
 const FAKE_BACKEND: &str = r#"while IFS= read -r line; do
   printf '%s\n' "$line" >> "$1"
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   case "$line" in
     *'"type":"get_messages"'*) data='{"messages":[{"role":"user","content":"hello"}]}' ;;
+    *'"type":"clear_queue"'*) data=$(cat "${1%/*}/queue.json" 2>/dev/null) || data='{}' ;;
+    *'"type":"abort"'*) if [ -e "${1%/*}/abort-fails" ]; then
+        printf '{"type":"response","id":"%s","success":false,"error":"abort failed"}\n' "$id"
+        continue
+      fi
+      data='{}' ;;
     *) data='{}' ;;
   esac
   printf '{"type":"response","id":"%s","success":true,"data":%s}\n' "$id" "$data"
@@ -5528,12 +5679,18 @@ impl Backend {
     fn start(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> Self {
         // The answers come from the process's reader thread.
         cx.executor().allow_parking();
+        // Tests run in parallel and the clock can read the same for two of
+        // them: the count keeps each backend's folder its own.
+        static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("gs-fake-backend-{}-{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "gs-fake-backend-{}-{nanos}-{n}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join("commands.jsonl");
         let spec = pi_rpc::LaunchSpec {
@@ -5551,7 +5708,8 @@ impl Backend {
         };
         let (process, incoming) = pi_rpc::PiProcess::spawn(&spec).expect("spawn the fake backend");
         view.update(cx, |view, _| {
-            view.backend.status = super::state::BackendStatus::Ready(process);
+            view.backend.status =
+                super::state::BackendStatus::Ready(super::state::Link::Local(process));
         });
         Self { dir, log, incoming }
     }
@@ -5608,8 +5766,8 @@ impl Backend {
                 super::state::BackendStatus::Exited(None),
             )
         });
-        if let super::state::BackendStatus::Ready(process) = status {
-            process.shutdown(std::time::Duration::ZERO);
+        if let super::state::BackendStatus::Ready(link) = status {
+            link.shutdown(std::time::Duration::ZERO);
         }
         while let Ok(incoming) = self.incoming.recv_blocking() {
             if matches!(incoming, pi_rpc::Incoming::Exited(_)) {
@@ -6348,11 +6506,7 @@ fn a_path_the_agent_just_wrote_shows_in_its_answer(cx: &mut TestAppContext) {
     let (view, cx) = tab_in(cx, dir.clone());
     let send = |view: &Entity<SessionView>, cx: &mut VisualTestContext, events: Vec<Value>| {
         view.update_in(cx, |view, window, cx| {
-            view.handle_batch(
-                events.into_iter().map(Incoming::Event).collect(),
-                window,
-                cx,
-            );
+            view.handle_batch(events.into_iter().map(Incoming::Event), window, cx);
         });
         cx.run_until_parked();
     };
@@ -6667,8 +6821,7 @@ fn a_path_keeps_its_menu_over_an_answer_selection(cx: &mut TestAppContext) {
                 json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": text}]}}),
             ]
             .into_iter()
-            .map(pi_rpc::Incoming::Event)
-            .collect(),
+            .map(pi_rpc::Incoming::Event),
             window,
             cx,
         );
@@ -7389,4 +7542,154 @@ fn the_last_expiry_focuses_the_composer_only_without_a_secret(cx: &mut TestAppCo
         answers.try_recv().unwrap(),
         gentle_core::secret::answered("canary", false)
     );
+}
+
+/// A snapshot onto a tab that already shows its conversation (a remote tab
+/// brought up to date after it fell behind, or after a reconnect) continues
+/// that view: the scroll, the cards and code opened, and the composer's
+/// draft stay, and the tab keeps running.
+#[gpui::test]
+fn a_snapshot_of_the_conversation_shown_keeps_the_view(cx: &mut TestAppContext) {
+    use gpui_kit::{ListOffset, px};
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    let messages = |pairs: usize| -> Vec<Value> {
+        (0..pairs)
+            .flat_map(|n| {
+                [
+                    json!({"role": "user", "content": format!("question {n}")}),
+                    json!({"role": "assistant", "stopReason": "stop", "content": [
+                        {"type": "text", "text": format!("answer {n}\n\n{}", "line\n\n".repeat(8))}
+                    ]}),
+                ]
+            })
+            .collect()
+    };
+    let snapshot = |view: &Entity<SessionView>, cx: &mut VisualTestContext, pairs: usize| {
+        // A turn runs while the snapshot is taken: its events may have
+        // been the ones the tab missed.
+        let event = json!({"type": pi_rpc::remote::SNAPSHOT, "messages": messages(pairs),
+            "state": {"sessionName": "s", "isStreaming": pairs > 30}});
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch([Incoming::Event(event)], window, cx);
+        });
+        cx.run_until_parked();
+    };
+    snapshot(&view, cx, 30);
+    assert!(!view.read_with(cx, |view, _| view.transcript.running));
+    view.update(cx, |view, _| {
+        view.expanded.insert(3);
+        view.expanded_code.insert((1, 0, 0));
+    });
+    type_text(&view, cx, "draft");
+    let state = view.read_with(cx, |view, _| view.list.state());
+
+    // Scrolled up: the same place, not the top.
+    state.scroll_to(ListOffset {
+        item_ix: 20,
+        offset_in_item: px(0.),
+    });
+    cx.run_until_parked();
+    let top = state.logical_scroll_top();
+    assert_eq!(top.item_ix, 20);
+    snapshot(&view, cx, 31);
+    assert_eq!(state.logical_scroll_top(), top);
+
+    // At the bottom: still at the bottom, with the new answer.
+    view.read_with(cx, |view, _| view.list.scroll_to_end());
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |view, _| view.list.at_bottom()));
+    snapshot(&view, cx, 32);
+    view.read_with(cx, |view, _| {
+        assert!(view.list.at_bottom());
+        assert_eq!(view.transcript.items.len(), 64);
+        assert!(view.expanded.contains(&3));
+        assert!(view.expanded_code.contains(&(1, 0, 0)));
+        assert!(view.transcript.running);
+        assert!(!view.reconnecting);
+        assert!(!matches!(
+            view.backend.status,
+            super::state::BackendStatus::Exited(_)
+        ));
+    });
+    assert_eq!(composer_text(&view, cx), "draft");
+}
+
+/// A snapshot that doesn't continue the conversation shown (the host
+/// compacted it, or its tab went to another session) starts the view over:
+/// cards and code opened by index would name other items.
+#[gpui::test]
+fn a_snapshot_of_another_conversation_resets_the_view(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    let pair = |n: usize| {
+        [
+            json!({"role": "user", "content": format!("question {n}")}),
+            json!({"role": "assistant", "stopReason": "stop", "content": [
+                {"type": "text", "text": format!("answer {n}")}
+            ]}),
+        ]
+    };
+    let shown: Vec<Value> = (0..10).flat_map(pair).collect();
+    let snapshot = |cx: &mut VisualTestContext, session: &str, messages: &[Value]| {
+        let event = json!({"type": pi_rpc::remote::SNAPSHOT, "messages": messages,
+            "state": {"sessionId": session}});
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch([Incoming::Event(event)], window, cx);
+        });
+        cx.run_until_parked();
+    };
+    let open = |cx: &mut VisualTestContext| {
+        view.update(cx, |view, _| {
+            view.expanded.insert(3);
+            view.expanded_code.insert((1, 0, 0));
+        });
+    };
+    let kept = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            view.expanded.contains(&3) && view.expanded_code.contains(&(1, 0, 0))
+        })
+    };
+    snapshot(cx, "a", &shown);
+    open(cx);
+
+    // The same conversation, one answer further: the view stays.
+    let further: Vec<Value> = (0..11).flat_map(pair).collect();
+    snapshot(cx, "a", &further);
+    assert!(kept(cx));
+
+    // Compacted: its summary replaces the leading messages.
+    let compacted: Vec<Value> = std::iter::once(json!({"role": "user", "content": "summary"}))
+        .chain((5..12).flat_map(pair))
+        .collect();
+    snapshot(cx, "a", &compacted);
+    assert!(!kept(cx));
+    view.read_with(cx, |view, _| assert_eq!(view.transcript.items.len(), 15));
+
+    // Another session, even one that starts with the same messages.
+    open(cx);
+    let forked: Vec<Value> = compacted.iter().cloned().chain(pair(12)).collect();
+    snapshot(cx, "b", &forked);
+    assert!(!kept(cx));
+
+    // A session attached while still empty, whose conversation then grew
+    // by events: its next snapshot continues it.
+    snapshot(cx, "c", &[]);
+    view.update(cx, |view, _| view.apply_messages(&shown));
+    open(cx);
+    snapshot(cx, "c", &further);
+    assert!(kept(cx));
+
+    // Taken mid-turn, the last message was still being written: the next
+    // snapshot brings it finished and still continues the view.
+    let mut partial: Vec<Value> = (0..11).flat_map(pair).collect();
+    partial.push(pair(11)[0].clone());
+    partial.push(json!({"role": "assistant", "content": [{"type": "text", "text": "answ"}]}));
+    snapshot(cx, "d", &partial);
+    open(cx);
+    let finished: Vec<Value> = (0..12).flat_map(pair).collect();
+    snapshot(cx, "d", &finished);
+    assert!(kept(cx));
 }

@@ -13,7 +13,7 @@ use gentle_core::browser::Profile;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{PUMP_EVERY, PUMP_IDLE, Sandbox, native, page_background};
+use super::{Sandbox, native, page_background, pump_interval};
 use crate::shared::ui;
 
 thread_local! {
@@ -31,11 +31,9 @@ fn shared_pump(cx: &App) -> Rc<Task<()>> {
         }
         let task = Rc::new(cx.spawn(async move |cx| {
             loop {
-                let every = if cx.update(|cx| cx.active_window().is_some()) {
-                    PUMP_EVERY
-                } else {
-                    PUMP_IDLE
-                };
+                let app_active = cx.update(|cx| cx.active_window().is_some());
+                // Only asked while no window is active: it costs a round trip.
+                let every = pump_interval(app_active, !app_active && native::page_focused());
                 cx.background_executor().timer(every).await;
                 crate::shared::diagnostics::tick();
                 native::pump();

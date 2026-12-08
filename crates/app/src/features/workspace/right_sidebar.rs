@@ -324,7 +324,7 @@ impl Workspace {
                 .filter(&keep)
         };
         tab.focused()
-            .and_then(&session)
+            .and_then(session)
             .or_else(|| tab.leaves().into_iter().find_map(session))
     }
 

@@ -10,6 +10,7 @@ Gentle Shell GPUI is a desktop app in Rust ([GPUI](https://www.gpui.rs) + gpui-k
 | Build or change a screen, a component or an animation | [`design-system.md`](design-system.md) |
 | Change a pane, toolbar, sidebar, tabs, breakpoints or responsive layout | [`design-system.md#responsive-layout`](design-system.md#responsive-layout) |
 | Talk to Gentle Shell, read or write its configuration, or add an outside service | [`integrations.md`](integrations.md) |
+| Run agents on another machine (a headless `gentle-shell-server`, Tailscale, a pairing link), or pair devices with this machine's server | [`remote.md`](remote.md) |
 | Build, test without touching your real app, open a PR or publish a release | [`development.md`](development.md) |
 | Review a pull request, add a dependency, or change CI | [`security.md`](security.md) |
 | Know why something was decided | [`adr/`](adr/) |
@@ -27,7 +28,8 @@ crates/
 │       ├── platform/               # single instance, per-OS icons
 │       └── shared/                 # ui.rs (design system), themes, banner, assets, …
 ├── core/      # gentle-core: pure logic, no GPUI or IO; rule and parser tests live here
-└── pi-rpc/    # Gentle Shell launcher, homes, JSONL client, provider sign-in
+├── pi-rpc/    # Gentle Shell launcher, homes, JSONL client, provider sign-in, remote relay and connections
+└── server/    # gentle-shell-server: headless agent sessions reached over SSH, Tailscale or paired devices (docs: remote.md)
 ```
 
 ## Current decisions

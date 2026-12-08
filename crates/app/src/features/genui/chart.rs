@@ -9,7 +9,9 @@ use std::cell::Cell;
 use std::f32::consts::{PI, TAU};
 use std::rc::Rc;
 
-use gentle_core::genui::chart::{Axes, Chart, ChartType, Geometry, Shape, mid_angle, short_number};
+use gentle_core::genui::chart::{
+    Axes, Chart, ChartType, Geometry, Shape, mid_angle, series_order, short_number,
+};
 use gentle_core::genui::layout::{Point as PlotPoint, Rect};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, h_flex, v_flex};
@@ -18,7 +20,7 @@ use gpui_kit::*;
 
 use super::motion::Tween;
 use super::panel::{Body, PanelView};
-use crate::shared::{language, ui};
+use crate::shared::{language, themes, ui};
 
 /// Room around the plot (px at 100 %) for tick labels and titles.
 const LEFT: f32 = 44.;
@@ -28,18 +30,31 @@ const RIGHT: f32 = 14.;
 /// How close (px) the pointer must be to a point to pick it.
 const REACH: f32 = 12.;
 
-fn series_color(i: usize) -> Hsla {
-    let palette = [
-        ui::info(),
-        ui::accent(),
-        ui::success(),
-        ui::warning(),
-        ui::champagne(),
-        ui::petal(),
-        ui::danger(),
-        ui::muted(),
+/// The theme's colors in the order series take them (`series_order`): the
+/// accent first, then always the hue farthest from those already used, so
+/// two roles of the same hue (Gentle's blue accent and info) never sit next
+/// to each other, in any theme.
+fn series_palette(p: &ui::Palette) -> Vec<Hsla> {
+    let roles = [
+        p.accent,
+        p.info,
+        p.success,
+        p.warning,
+        p.danger,
+        p.purple,
+        p.teal,
+        p.champagne,
+        p.muted,
     ];
-    palette[i % palette.len()]
+    let hues: Vec<(f32, f32)> = roles.iter().map(|c| (c.h, c.s)).collect();
+    series_order(&hues).into_iter().map(|i| roles[i]).collect()
+}
+
+fn series_color(i: usize) -> Hsla {
+    themes::palette(|p| {
+        let palette = series_palette(p);
+        palette[i % palette.len()]
+    })
 }
 
 pub(super) struct ChartState {
@@ -677,5 +692,39 @@ impl PanelView {
                 )
             })
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::series_palette;
+    use crate::shared::{themes, ui};
+
+    /// The first four series differ by at least 30° of hue in every theme
+    /// the app ships (#590: Gentle drew series 1 and 2 in the same blue).
+    #[test]
+    fn neighboring_series_differ_in_hue_in_every_shipped_theme() {
+        let glass = || themes::Glass {
+            transparency: 0.,
+            blur: 0.,
+            opacity: 0.,
+        };
+        let shipped = themes::load_catalog(Vec::new(), Vec::new())
+            .into_iter()
+            .chain(themes::example_themes());
+        for theme in shipped {
+            let colors = series_palette(&ui::Palette::new(&theme, glass()));
+            for (a, b) in [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)] {
+                let d = (colors[a].h - colors[b].h).rem_euclid(1.);
+                let gap = d.min(1. - d) * 360.;
+                assert!(
+                    gap >= 30.,
+                    "{}: series {} and {} are {gap:.0}° apart",
+                    theme.name,
+                    a + 1,
+                    b + 1
+                );
+            }
+        }
     }
 }

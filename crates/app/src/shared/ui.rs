@@ -355,14 +355,26 @@ pub fn backdrop() -> Hsla {
     themes::palette(|p| p.backdrop)
 }
 
-/// The monospace family the app uses when the user hasn't chosen one.
-const DEFAULT_MONO: &str = if cfg!(target_os = "macos") {
-    "Menlo"
+/// The monospace families the app uses when the user hasn't chosen one: the
+/// first installed, else the first (Linux distributions ship different ones,
+/// and a missing family makes the text system fall back to a proportional
+/// font).
+const DEFAULT_MONO_CANDIDATES: &[&str] = if cfg!(target_os = "macos") {
+    &["Menlo"]
 } else if cfg!(target_os = "windows") {
-    "Consolas"
+    &["Consolas"]
 } else {
-    "DejaVu Sans Mono"
+    &[
+        "DejaVu Sans Mono",
+        "Noto Sans Mono",
+        "Adwaita Mono",
+        "Liberation Mono",
+    ]
 };
+
+/// The default monospace family, resolved once by `apply_theme` against the
+/// installed fonts.
+static DEFAULT_MONO: OnceLock<SharedString> = OnceLock::new();
 
 /// The kit's default interface and monospace families.
 static KIT_FAMILIES: OnceLock<(SharedString, SharedString)> = OnceLock::new();
@@ -418,8 +430,24 @@ fn chosen_or_default(slot: &RwLock<Option<SharedString>>) -> SharedString {
         .unwrap_or_else(default_mono)
 }
 
+/// The monospace family used when none is chosen (see `DEFAULT_MONO_CANDIDATES`).
 pub(crate) fn default_mono() -> SharedString {
-    SharedString::new_static(DEFAULT_MONO)
+    DEFAULT_MONO
+        .get()
+        .cloned()
+        .unwrap_or_else(|| SharedString::new_static(DEFAULT_MONO_CANDIDATES[0]))
+}
+
+/// The first installed default candidate; a single candidate needs no font
+/// list (macOS and Windows always ship theirs).
+fn resolve_default_mono(cx: &App) -> SharedString {
+    match DEFAULT_MONO_CANDIDATES {
+        [only] => SharedString::new_static(only),
+        candidates => {
+            let names = cx.text_system().all_font_names();
+            SharedString::from(gentle_core::fonts::first_installed(candidates, &names).to_string())
+        }
+    }
 }
 
 /// The kit's interface family before any app font override.
@@ -456,6 +484,7 @@ pub fn apply_theme(cx: &mut App) {
     let p = themes::palette(|p| *p);
     let scale = f32::from(cx.global::<themes::Themes>().interface_size) / 100.;
     let fonts = cx.global::<themes::Themes>().fonts.clone();
+    DEFAULT_MONO.get_or_init(|| resolve_default_mono(cx));
     store_font(&CODE_FONT, fonts.code.clone());
     store_font(&TERMINAL_FONT, fonts.terminal_family().cloned());
     use themes::FontSlot;
@@ -1115,9 +1144,10 @@ enum PopoverKey {
 /// makes one each time it draws): the content's root takes focus once the
 /// popover opens, so arrows and Enter land there instead of the pane
 /// behind. A list keeps a highlighted row that starts on `start` every time
-/// the popover opens. Esc stays gpui-kit's (`PopoverContent`'s Cancel,
-/// deeper than any pane's Esc): it closes the popover only, and focus goes
-/// back where it was.
+/// the popover opens, and that the pointer moves too ([`Self::hover`]), so
+/// one row is highlighted at a time. Esc stays gpui-kit's
+/// (`PopoverContent`'s Cancel, deeper than any pane's Esc): it closes the
+/// popover only, and focus goes back where it was.
 pub struct PopoverKeys {
     state: gpui_kit::Entity<PopoverKeysState>,
     focus: gpui_kit::FocusHandle,
@@ -1163,6 +1193,23 @@ impl PopoverKeys {
     /// The highlighted row.
     pub fn cursor(&self, cx: &App) -> usize {
         self.state.read(cx).cursor
+    }
+
+    /// For row `i`'s `on_hover` (the row needs an id): the pointer entering
+    /// it moves the highlight there, so the rows draw the highlight alone and
+    /// no hover style of their own. Leaving keeps it, and ↑/↓ go on from it.
+    pub fn hover(&self, i: usize) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
+        let state = self.state.clone();
+        move |hovered, _, cx| {
+            if *hovered {
+                state.update(cx, |state, cx| {
+                    if state.cursor != i {
+                        state.cursor = i;
+                        cx.notify();
+                    }
+                });
+            }
+        }
     }
 
     /// For a list that scrolls: `track_scroll` it with this, and the
@@ -2104,6 +2151,15 @@ pub fn progress_ring(fraction: f32, color: Hsla, hovered: bool, size: Rems) -> i
 mod tests {
     use super::*;
 
+    #[test]
+    fn chosen_fonts_win_over_the_default_mono() {
+        let chosen = RwLock::new(Some(SharedString::from("Fira Code")));
+        assert_eq!(chosen_or_default(&chosen), "Fira Code");
+        let unset = RwLock::new(None);
+        assert_eq!(chosen_or_default(&unset), default_mono());
+        assert!(DEFAULT_MONO_CANDIDATES.contains(&default_mono().as_ref()));
+    }
+
     /// A hand-made popover's keys, in a window: a list starting on row 1, a
     /// slider, and an Esc the host binds as the agent tab binds Abort.
     mod popover_keys {
@@ -2114,8 +2170,8 @@ mod tests {
         use gpui_kit::component::popover::Popover;
         use gpui_kit::{
             Context, InteractiveElement as _, IntoElement, KeyBinding, Modifiers,
-            ParentElement as _, Render, Styled as _, TestAppContext, VisualTestContext, Window,
-            actions, div, px,
+            ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
+            TestAppContext, VisualTestContext, Window, actions, div, px,
         };
 
         use super::super::PopoverKeys;
@@ -2146,8 +2202,11 @@ mod tests {
                         let picked = picked.clone();
                         keys.list(
                             div().children((0..3).map(|i| {
-                                let row =
-                                    div().h(px(20.)).debug_selector(move || format!("row-{i}"));
+                                let row = div()
+                                    .id(("row", i))
+                                    .h(px(20.))
+                                    .debug_selector(move || format!("row-{i}"))
+                                    .on_hover(keys.hover(i));
                                 if i == cursor {
                                     row.child(
                                         div().size_full().debug_selector(|| "highlight".into()),
@@ -2213,6 +2272,16 @@ mod tests {
             cx.run_until_parked();
         }
 
+        /// The pointer moves over `selector`, no button down.
+        fn hover(cx: &mut VisualTestContext, selector: &'static str) {
+            let at = cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("nothing drawn as {selector}"))
+                .center();
+            cx.simulate_mouse_move(at, None, Modifiers::none());
+            cx.run_until_parked();
+        }
+
         /// The row the highlight sits on, or `None` while the list is closed.
         fn highlighted(cx: &mut VisualTestContext) -> Option<usize> {
             let at = cx.debug_bounds("highlight")?.center();
@@ -2248,6 +2317,24 @@ mod tests {
             click(cx, "list-trigger");
             assert_eq!(highlighted(cx), Some(1));
             assert_eq!(host.read_with(cx, |host, _| host.aborted), 0);
+        }
+
+        #[gpui::test]
+        fn the_pointer_moves_the_one_highlight_and_the_keys_go_on_from_it(cx: &mut TestAppContext) {
+            let (host, cx) = open(cx);
+            click(cx, "list-trigger");
+            assert_eq!(highlighted(cx), Some(1));
+            hover(cx, "row-2");
+            assert_eq!(highlighted(cx), Some(2), "the pointer took the highlight");
+            keys(cx, "down");
+            assert_eq!(highlighted(cx), Some(0), "↓ goes on from the hovered row");
+            hover(cx, "row-1");
+            assert_eq!(highlighted(cx), Some(1), "the pointer takes it back");
+            keys(cx, "enter");
+            assert_eq!(
+                host.read_with(cx, |host, _| host.picked.borrow().clone()),
+                [1]
+            );
         }
 
         #[gpui::test]

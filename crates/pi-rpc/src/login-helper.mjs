@@ -1,5 +1,5 @@
 // Provider sign-in for GUI hosts. JSONL over stdio; never prints secrets.
-// Usage: PI_CODING_AGENT_DIR=<home> node login-helper.mjs <pi-coding-agent package dir>
+// Usage: PI_CODING_AGENT_DIR=<home> node login-helper.mjs <pi-coding-agent package dir> [<gentle-pi package dir>]
 // In:  {"type":"list"} | {"type":"login","provider","authType":"oauth"|"api_key"} | {"type":"logout","provider"}
 //      {"type":"response","id","value"} | {"type":"cancel_prompt","id"} | {"type":"cancel"}
 // Out: {"type":"providers",providers} | {"type":"prompt",id,prompt} | {"type":"prompt_dismissed",id}
@@ -13,6 +13,11 @@ const { ModelRuntime, SettingsManager, getAgentDir } = await import(pathToFileUR
 const out = (record) => process.stdout.write(`${JSON.stringify(record)}\n`);
 const agentDir = getAgentDir();
 const runtime = await ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: join(agentDir, "models.json") });
+// Bounded, so a module that never finishes loading cannot keep `ready` from the
+// app: giving up on it costs nothing beyond the providers it carries.
+const PROVIDERS_TIMEOUT_MS = 3_000;
+// Optional, and before `ready` so the first `list` already shows them.
+await registerNativeProviders(runtime, process.argv[3]);
 const settings = SettingsManager.create(process.cwd(), agentDir);
 const pending = new Map();
 let abort = new AbortController();
@@ -36,6 +41,43 @@ function providers() {
 		})
 		.filter((p) => p.oauth || p.apiKey)
 		.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+// The providers gentle-pi registers itself (`runtime/provider-configs.mjs`,
+// NaN) are published for hosts that build their own runtime without loading
+// extensions (gentle-shell #3534): each one goes to
+// `registerNativeProvider(provider)`, as the extension loader does for
+// `pi.registerProvider(provider)`. Best effort, and bounded: a Shell without
+// that file (release v5.1.0), a root that moved, a runtime without the method,
+// a provider it refuses or a module that never finishes loading leave the list
+// and the sign-in for every provider exactly as before, and nothing about the
+// failure is printed (stdout is the JSONL protocol).
+async function registerNativeProviders(runtime, root) {
+	if (!root || typeof runtime.registerNativeProvider !== "function") return;
+	let timer;
+	try {
+		const step = (async () => {
+			const { getProviderConfigs } = await import(pathToFileURL(join(root, "runtime", "provider-configs.mjs")).href);
+			for (const provider of getProviderConfigs()) {
+				try {
+					runtime.registerNativeProvider(provider);
+				} catch {
+					// One provider the runtime refuses must not cost the others.
+				}
+			}
+		})();
+		// Without the bound, a module stuck in a top-level await would keep `ready`
+		// from the app, costing every provider its sign-in, not just this one's.
+		const bound = new Promise((resolve) => {
+			timer = setTimeout(resolve, PROVIDERS_TIMEOUT_MS);
+		});
+		// `race` handles `step`'s rejection whether it wins or is left behind.
+		await Promise.race([step, bound]);
+	} catch {
+		// Never print the error or the file's content: it may hold credentials.
+	} finally {
+		clearTimeout(timer);
+	}
 }
 
 async function login(provider, authType) {

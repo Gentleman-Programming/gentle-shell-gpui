@@ -197,6 +197,7 @@ mod tests {
                 path: None,
                 session: None,
                 title: None,
+                served: None,
             }
         }
     }

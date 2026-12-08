@@ -44,7 +44,6 @@ pub enum CheckId {
 pub enum Need {
     Required,
     Recommended,
-    Optional,
 }
 
 /// The text says what was found, or why not.
@@ -678,7 +677,7 @@ fn meta(id: CheckId) -> (&'static str, &'static str, Need) {
         CheckId::Engram => (
             "setup.check.engram.title",
             "setup.check.engram.summary",
-            Need::Optional,
+            Need::Recommended,
         ),
     }
 }
@@ -891,7 +890,7 @@ mod tests {
         assert_eq!(meta(Node).2, Need::Required);
         assert_eq!(meta(Provider).2, Need::Required);
         assert_eq!(meta(Git).2, Need::Recommended);
-        assert_eq!(meta(Engram).2, Need::Optional);
+        assert_eq!(meta(Engram).2, Need::Recommended);
     }
 
     #[test]

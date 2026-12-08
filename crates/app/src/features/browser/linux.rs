@@ -6,10 +6,14 @@
 //! is kept on X11 too; Wayland has no child windows, so a window left on
 //! Wayland keeps the canvas in the browser Gentle Shell opened.
 
+use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::c_ulong;
 
 use gentle_core::browser::Profile;
 use std::sync::LazyLock;
+
+use x11rb::protocol::xproto::{ConnectionExt as _, Window as XWindow};
+use x11rb::rust_connection::RustConnection;
 
 use gpui_kit::{Bounds, Pixels, Window};
 use raw_window_handle::{
@@ -27,6 +31,82 @@ pub(super) fn pump() {
             gtk::main_iteration_do(false);
         }
     }
+}
+
+thread_local! {
+    /// The app windows web views were built in, by X id (see [`page_focused`]).
+    static HOSTS: RefCell<Vec<XWindow>> = const { RefCell::new(Vec::new()) };
+    /// A connection of its own to ask X where the keyboard is, opened on first
+    /// use (nothing if X can't be reached).
+    static X: OnceCell<Option<RustConnection>> = const { OnceCell::new() };
+    /// The window that last had the keyboard and whether it was the app's: the
+    /// keyboard rarely moves between pump ticks.
+    static LAST_FOCUS: Cell<Option<(XWindow, bool)>> = const { Cell::new(None) };
+}
+
+/// How deep under an app window the keyboard is looked for: a web view's own
+/// X window is a child of the app's, and WebKit's sit under it.
+const FOCUS_DEPTH: usize = 8;
+
+/// The keyboard is inside one of the app's windows, a page included. GPUI
+/// counts its window as inactive once the keyboard leaves it, and a page
+/// takes it into its own X window (a child of the app's), so this asks X:
+/// the focus window, or one of its ancestors, is a window a web view was
+/// built in. Only called on the main thread, while no GPUI window is active.
+pub(super) fn page_focused() -> bool {
+    X.with(|x| {
+        let Some(conn) = x.get_or_init(|| x11rb::connect(None).ok().map(|(conn, _)| conn)) else {
+            return false;
+        };
+        let Some(focus) = conn
+            .get_input_focus()
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| reply.focus)
+        else {
+            return false;
+        };
+        if let Some((last, inside)) = LAST_FOCUS.get()
+            && last == focus
+        {
+            return inside;
+        }
+        let inside = HOSTS.with_borrow(|hosts| inside_hosts(conn, hosts, focus));
+        LAST_FOCUS.set(Some((focus, inside)));
+        inside
+    })
+}
+
+/// `window` is one of `hosts` or under one, at most [`FOCUS_DEPTH`] deep.
+/// `None` (0) and `PointerRoot` (1) are no window.
+fn inside_hosts(conn: &RustConnection, hosts: &[XWindow], mut window: XWindow) -> bool {
+    if window <= 1 {
+        return false;
+    }
+    for _ in 0..FOCUS_DEPTH {
+        if hosts.contains(&window) {
+            return true;
+        }
+        match conn
+            .query_tree(window)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+        {
+            Some(tree) if tree.parent != x11rb::NONE => window = tree.parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Note `window` as one web views are built in, for [`page_focused`].
+fn remember_host(window: XWindow) {
+    HOSTS.with_borrow_mut(|hosts| {
+        if !hosts.contains(&window) {
+            hosts.push(window);
+            LAST_FOCUS.set(None);
+        }
+    });
 }
 
 /// GTK, initialized on first use (always from the main thread). Only on X11,
@@ -49,17 +129,22 @@ impl HasWindowHandle for Host {
 
 pub(super) fn host(window: &Window) -> Result<Host, String> {
     // GPUI's own `Window::window_handle` shadows the trait's.
-    match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
-        Ok(RawWindowHandle::Xcb(handle)) => Ok(Host(handle.window.get() as c_ulong)),
-        Ok(RawWindowHandle::Xlib(handle)) => Ok(Host(handle.window)),
-        _ => Err(format!(
-            "The in-app browser needs X11, and this window is on Wayland \
+    let id = match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
+        Ok(RawWindowHandle::Xcb(handle)) => handle.window.get() as c_ulong,
+        Ok(RawWindowHandle::Xlib(handle)) => handle.window,
+        _ => {
+            return Err(format!(
+                "The in-app browser needs X11, and this window is on Wayland \
              ({0} is set, it runs under WSLg, or the session has no \
              XWayland; {0}=0 keeps it on XWayland); the canvas opens in your \
              browser.",
-            gentle_core::display_server::NATIVE_WAYLAND_ENV
-        )),
-    }
+                gentle_core::display_server::NATIVE_WAYLAND_ENV
+            ));
+        }
+    };
+    // X ids are 29 bits, whatever the handle's integer.
+    remember_host(id as XWindow);
+    Ok(Host(id))
 }
 
 struct FlushDisplay(gtk::gdk::Display);

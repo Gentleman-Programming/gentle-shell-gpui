@@ -38,6 +38,7 @@ mod notifications;
 mod packages;
 mod pages;
 mod reading_desk;
+mod remote;
 mod runs_on;
 mod services;
 mod shell_config;
@@ -108,6 +109,8 @@ pub struct SettingsView {
     _job: Task<()>,
     /// The Appearance sliders: transparency, blur, opacity.
     glass: theme::GlassSliders,
+    /// The custom background's sliders and its last pick's note.
+    custom_background: theme::BackgroundControls,
     /// Panel borders' custom color picker.
     panel_border_color: theme::PanelBorderColor,
     /// Pending background-helper policy command and its feedback.
@@ -158,6 +161,8 @@ pub struct SettingsView {
     sign_ins: sign_ins::SignIns,
     /// Where agents run: this computer, a WSL distro or a command.
     runs_on: runs_on::RunsOn,
+    /// Remote access: the fields typed into and why one was refused.
+    remote: remote::RemoteUi,
     /// The anonymous-usage-telemetry consent (`get_telemetry`,
     /// `set_telemetry`), which gentle-ai owns.
     telemetry: telemetry::TelemetryUi,
@@ -299,6 +304,7 @@ impl SettingsView {
             load: loading::SnapshotLoad::default(),
             _job: Task::ready(()),
             glass: theme::GlassSliders::new(cx),
+            custom_background: theme::BackgroundControls::new(cx),
             panel_border_color: theme::PanelBorderColor::new(window, cx),
             background: background::BackgroundUiState::default(),
             shell_update: upgrade::ShellUpdateUiState::default(),
@@ -327,6 +333,7 @@ impl SettingsView {
             shell_status: shell_status::ShellStatusRead::default(),
             sign_ins: sign_ins::SignIns::default(),
             runs_on: runs_on::RunsOn::new(window, cx),
+            remote: remote::RemoteUi::new(window, cx),
             telemetry: telemetry::TelemetryUi::default(),
         };
         #[cfg(test)]

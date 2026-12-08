@@ -305,7 +305,10 @@ impl SessionView {
                 self.list.remeasure_items(changed);
             }
             self.request_images(from, dirty.reset, cx);
-            self.genui.set_root(&self.cwd, cx);
+            // A remote transcript's paths do not belong to this workspace.
+            if !self.is_remote() {
+                self.genui.set_root(&self.cwd, cx);
+            }
             self.genui
                 .sync(&self.transcript.items, from, dirty.reset, cx);
             let session = self.session_file();
@@ -318,6 +321,7 @@ impl SessionView {
             hero: self.hero_shown(),
             backend: match self.backend.status {
                 BackendStatus::Starting => 0,
+                BackendStatus::Ready(_) if self.reconnecting => 5,
                 BackendStatus::Ready(_) => 1,
                 BackendStatus::Failed(_) => 2,
                 BackendStatus::FolderMissing => 4,
@@ -460,6 +464,13 @@ impl SessionView {
             }
             entry.1.clone()
         };
+        // A remote answer names the host's paths, never this computer's.
+        let local_paths = |view: TextView| {
+            view.plugin(paths::AnswerPaths {
+                lookup: self.paths.clone(),
+                view: cx.entity().downgrade(),
+            })
+        };
         let mut column = v_flex().gap_2();
         match plan {
             gentle_core::markdown::MarkdownPlan::Segmented(segments)
@@ -508,10 +519,7 @@ impl SessionView {
                     .image_source(move |uri| {
                         diagrams.image(uri).unwrap_or_else(|| uri.clone().into())
                     })
-                    .plugin(paths::AnswerPaths {
-                        lookup: self.paths.clone(),
-                        view: cx.entity().downgrade(),
-                    });
+                    .when(!self.is_remote(), local_paths);
                     column = if code {
                         if let Some(block) = block {
                             column.child(
@@ -670,10 +678,7 @@ impl SessionView {
                         .image_source(move |uri| {
                             diagrams.image(uri).unwrap_or_else(|| uri.clone().into())
                         })
-                        .plugin(paths::AnswerPaths {
-                            lookup: self.paths.clone(),
-                            view: cx.entity().downgrade(),
-                        }),
+                        .when(!self.is_remote(), local_paths),
                 );
             }
         }
@@ -1090,11 +1095,20 @@ impl SessionView {
             language::text(cx, "session.view.try_again")
         };
         let (title, body): (String, String) = match &self.backend.status {
-            BackendStatus::Starting => {
-                let label = if self.backend.after_setup {
-                    language::text(cx, "session.view.starting_setup")
-                } else {
-                    language::text(cx, "session.view.starting")
+            BackendStatus::Starting | BackendStatus::Ready(_) => {
+                let label = match (&self.remote, &self.backend.status) {
+                    (Some(at), BackendStatus::Ready(_)) if self.reconnecting => {
+                        language::text(cx, "session.view.reconnecting")
+                            .replace("{}", &at.machine_name)
+                    }
+                    (None, BackendStatus::Ready(_)) if self.reconnecting => {
+                        language::text(cx, "session.view.reconnecting_server")
+                    }
+                    (_, BackendStatus::Ready(_)) => return None,
+                    _ if self.backend.after_setup => {
+                        language::text(cx, "session.view.starting_setup")
+                    }
+                    _ => language::text(cx, "session.view.starting"),
                 };
                 return Some(
                     h_flex()
@@ -1112,7 +1126,6 @@ impl SessionView {
                         .into_any_element(),
                 );
             }
-            BackendStatus::Ready(_) => return None,
             BackendStatus::FolderMissing => return Some(self.render_folder_missing(cx)),
             BackendStatus::Failed(error) => (
                 language::text(cx, "session.view.could_not_start"),

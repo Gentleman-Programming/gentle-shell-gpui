@@ -876,6 +876,35 @@ mod tests {
     }
 
     #[test]
+    fn nan_empty_period_window_maps_to_a_ready_card() {
+        let usage = usage_with(serde_json::json!({
+            "provider": "nan",
+            "status": "ok",
+            "limits": [{
+                "name": "glm5.3-flash",
+                "limitReached": false,
+                "windows": [
+                    {"label": "", "usedPercent": 25.0, "windowSeconds": 86400, "resetAt": 1789200000000u64, "used": 250.0, "budget": 1000.0},
+                    {"label": "4h", "usedPercent": 10.0, "windowSeconds": 14400, "resetAt": null},
+                ],
+            }],
+        }));
+        let cards = rpc_cards(&usage.providers, &[], NOW);
+        assert_eq!(cards.len(), 1);
+        let CardState::Ready(core) = &cards[0].state else {
+            panic!("expected a ready card");
+        };
+        assert_eq!(core.limits.len(), 1);
+        assert_eq!(core.limits[0].windows.len(), 2);
+        assert_eq!(core.limits[0].windows[0].label, "");
+        assert_eq!(
+            gentle_core::usage::subscription::window_display_label(&core.limits[0].windows[0]),
+            "period"
+        );
+        assert_eq!(core.limits[0].windows[1].label, "4h");
+    }
+
+    #[test]
     fn refresh_dispositions_are_preserved_on_the_card() {
         let bare = rpc_provider_card(&provider(UsageStatus::Ok, serde_json::json!([])), NOW);
         assert_eq!(bare.refresh, None);

@@ -32,6 +32,10 @@ pub(super) const NEEDS_PUMP: bool = false;
 
 pub(super) fn pump() {}
 
+pub(super) fn page_focused() -> bool {
+    false
+}
+
 pub(super) struct NativeView {
     /// Dropped before the popup it lives in is destroyed.
     webview: Option<wry::WebView>,

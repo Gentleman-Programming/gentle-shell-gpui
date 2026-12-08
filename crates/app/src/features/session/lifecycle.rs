@@ -3,7 +3,7 @@
 //! the conversation state a fresh start or switch resets.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::App;
 use gpui_kit::component::WindowExt as _;
@@ -15,10 +15,11 @@ use pi_rpc::desktop_rpc::DesktopMethod;
 
 use super::SessionView;
 use super::state::desktop::permission::Report;
-use super::state::{BackendStatus, Preload, Preloaded, Provisional};
+use super::state::{BackendStatus, Link, Preload, Preloaded, Provisional};
 use super::view;
 use super::{ReadFailure, ReadOutcome, ReadRequest, ReadSupport};
 use crate::shared::language;
+use gentle_core::remote_machines::{ServerTrouble, local_agent_error};
 use gentle_core::transcript::{NoticeLevel, Transcript};
 
 /// How often a tab waiting for setup looks whether it is done.
@@ -162,6 +163,10 @@ impl SessionView {
             self.backend.status,
             BackendStatus::Exited(_) | BackendStatus::Failed(_)
         ) {
+            // A session this machine's server still runs is followed again,
+            // on a fresh snapshot: restarting its agent would end its jobs
+            // and helpers.
+            self.attach_served = crate::features::remote::serves(self.served.as_deref(), cx);
             self.restart_backend(window, cx);
         }
     }
@@ -246,8 +251,8 @@ impl SessionView {
             self.permission
                 .set_permission_mode(self.desktop.session(), wire_mode, Some(true));
         match mode_action(applied.report.as_ref()) {
-            ModeAction::Legacy => self.legacy_choose_mode(mode, window, cx),
-            ModeAction::Request | ModeAction::Report => self.apply_permission(applied, cx),
+            ModeAction::Legacy if !self.is_remote() => self.legacy_choose_mode(mode, window, cx),
+            _ => self.apply_permission(applied, cx),
         }
     }
 
@@ -339,15 +344,15 @@ impl SessionView {
     /// Ask the backend to stop, without waiting for it; whether one was
     /// running. The app quits with this, before any tab is released.
     pub fn shutdown_backend(&self) -> bool {
-        let BackendStatus::Ready(process) = &self.backend.status else {
+        let BackendStatus::Ready(link) = &self.backend.status else {
             return false;
         };
-        process.shutdown(Duration::from_secs(3));
+        link.shutdown(Duration::from_secs(3));
         true
     }
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if crate::features::onboarding::setup_running(cx) {
+        if self.remote.is_none() && crate::features::onboarding::setup_running(cx) {
             self.start_after_setup(window, cx);
             return;
         }
@@ -389,6 +394,10 @@ impl SessionView {
         self.usage.reset_context();
         self.fork_pending = false;
         self.set_model_default(None, cx);
+        if self.remote.is_some() {
+            self.follow_remote(window, cx);
+            return;
+        }
         // A folder that's gone starts nothing: spawning there would blame
         // the launcher. The tab says so and keeps the conversation it would
         // resume for when the folder is back, never resuming it elsewhere.
@@ -435,69 +444,59 @@ impl SessionView {
         // The backend chosen when the tab first started: a restart resumes
         // its conversation there, wherever new tabs go now.
         let runs_on = self.runs_on.clone();
+        let served = self.served.clone();
+        let attach = std::mem::take(&mut self.attach_served);
+        let title = cwd
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| cwd.display().to_string());
+        let folder = cwd.to_string_lossy().into_owned();
         self._io = cx.spawn_in(window, async move |this, cx| {
-            let spawned = cx
+            let (runs_on, cwd) = match runs_on {
+                Some(runs_on) => (runs_on, cwd),
+                None => {
+                    cx.background_executor()
+                        .spawn(async move { (crate::features::backend::for_tab(&cwd), cwd) })
+                        .await
+                }
+            };
+            // This computer's agents run in its server, so they outlive the
+            // app, and never in the app: a tab whose server is down says
+            // why, and its Try again asks the server again. A WSL distro or
+            // a container runs its agent from the app, as before.
+            let here = matches!(runs_on, gentle_core::backend::Backend::Local);
+            if here && let Err(why) = this_machine_up(&this, cx).await {
+                let _ = this.update(cx, |this, cx| {
+                    this.backend.status = BackendStatus::Failed(why);
+                    cx.notify();
+                });
+                return;
+            }
+            let built = cx
                 .background_executor()
                 .spawn(async move {
-                    let runs_on =
-                        runs_on.unwrap_or_else(|| crate::features::backend::for_tab(&cwd));
                     // The canvas this agent works on: its extension's tools.
                     let files: Vec<(String, &std::path::Path)> = canvas
                         .as_deref()
                         .map(|file| (crate::features::canvas::AGENT_ENV.to_string(), file))
                         .into_iter()
                         .collect();
-                    let mut spec =
-                        crate::features::backend::launch_spec(&runs_on, &cwd, &env, &files)?;
+                    let spec = crate::features::backend::launch_spec(&runs_on, &cwd, &env, &files)?;
                     let resolved = std::time::Instant::now();
-                    if let Some(path) = &resume {
-                        // A conversation listed from this computer's view of the
-                        // backend's home reads there as the backend's path.
+                    // A conversation listed from this computer's view of the
+                    // backend's home reads there as the backend's path.
+                    let resume = resume.map(|path| {
                         let path = path.to_string_lossy();
-                        spec.args.push("--session".into());
-                        spec.args
-                            .push(runs_on.path(&path).unwrap_or_else(|| path.into_owned()));
-                    }
-                    let (process, rx) = PiProcess::spawn(&spec)?;
-                    let steps = (resolved, std::time::Instant::now());
-                    anyhow::Ok((process, rx, spec, runs_on, steps))
+                        runs_on.path(&path).unwrap_or_else(|| path.into_owned())
+                    });
+                    // What this machine's server adds to its own launch for
+                    // the tab.
+                    let launch = here.then(|| served_launch(&env, &files));
+                    anyhow::Ok((spec, runs_on, resume, resolved, launch))
                 })
                 .await;
-            let (rx, probe) = match spawned {
-                Ok((process, rx, spec, runs_on, (resolved, spawned_at))) => {
-                    // The version is only shown: asked while the backend
-                    // boots, not before (`--version` is a cold Node start).
-                    let probe = {
-                        let runs_on = runs_on.clone();
-                        cx.background_executor().spawn(async move {
-                            crate::features::backend::shell_version(&runs_on, &spec)
-                        })
-                    };
-                    let ok = this.update(cx, |this, cx| {
-                        this.backend.status = BackendStatus::Ready(process);
-                        this.backend.startup.spawned(resolved, spawned_at);
-                        this.runs_on = Some(runs_on);
-                        this.genui_mode = genui_mode;
-                        this.sync_genui_mode(cx);
-                        if let Some(path) = launched {
-                            this.session_file = Some(path);
-                        }
-                        this.refresh_state(cx);
-                        // Kept until the switch lands, so the window saves this
-                        // path rather than the blank session it replaces.
-                        if let Some(path) = this.backend.pending_session.clone() {
-                            this.open_session(path, cx);
-                        }
-                        if let Some(prompt) = this.backend.pending_prompt.take() {
-                            this.run_text(prompt, cx);
-                        }
-                        cx.notify();
-                    });
-                    if ok.is_err() {
-                        return;
-                    }
-                    (rx, probe)
-                }
+            let (mut spec, runs_on, resume, resolved, launch) = match built {
+                Ok(built) => built,
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
                         this.backend.status = BackendStatus::Failed(format!("{error:#}"));
@@ -506,6 +505,111 @@ impl SessionView {
                     return;
                 }
             };
+            let started = match launch {
+                Some(launch) => {
+                    let asked = this.update(cx, |_, cx| {
+                        crate::features::remote::start_here(
+                            served.as_deref(),
+                            attach,
+                            &folder,
+                            &launch,
+                            resume.as_deref(),
+                            cx,
+                        )
+                    });
+                    let started = match asked {
+                        Err(_) => return,
+                        Ok(Err(why)) => Err(local_agent_error(ServerTrouble::Down(&why))),
+                        Ok(Ok(answer)) => match answer.recv().await {
+                            Ok(started) => started
+                                .map_err(|why| local_agent_error(ServerTrouble::Refused(&why))),
+                            Err(_) => Err(local_agent_error(ServerTrouble::Down(
+                                "its connection closed",
+                            ))),
+                        },
+                    };
+                    let id = match started {
+                        Ok(id) => id,
+                        Err(why) => {
+                            let _ = this.update(cx, |this, cx| {
+                                this.backend.status = BackendStatus::Failed(why);
+                                cx.notify();
+                            });
+                            return;
+                        }
+                    };
+                    let followed = this.update(cx, |this, cx| {
+                        this.served = Some(id.clone());
+                        crate::features::remote::follow(
+                            &crate::features::remote::SessionRef {
+                                machine: gentle_core::remote_machines::THIS_MACHINE.into(),
+                                machine_name: "This machine".into(),
+                                session: id,
+                                title,
+                            },
+                            cx,
+                        )
+                    });
+                    match followed {
+                        Err(_) => return,
+                        Ok(followed) => followed
+                            .map(|(session, rx)| (Link::Remote(session), rx))
+                            .map_err(anyhow::Error::msg),
+                    }
+                }
+                None => {
+                    if let Some(path) = &resume {
+                        spec.args.push("--session".into());
+                        spec.args.push(path.clone());
+                    }
+                    let spec = spec.clone();
+                    cx.background_executor()
+                        .spawn(async move { PiProcess::spawn(&spec) })
+                        .await
+                        .map(|(process, rx)| (Link::Local(process), rx))
+                }
+            };
+            let (link, rx) = match started {
+                Ok(started) => started,
+                Err(error) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.backend.status = BackendStatus::Failed(format!("{error:#}"));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let spawned_at = std::time::Instant::now();
+            // The version is only shown: asked while the backend boots, not
+            // before (`--version` is a cold Node start).
+            let probe = {
+                let runs_on = runs_on.clone();
+                cx.background_executor()
+                    .spawn(async move { crate::features::backend::shell_version(&runs_on, &spec) })
+            };
+            let ok = this.update(cx, |this, cx| {
+                this.backend.status = BackendStatus::Ready(link);
+                this.backend.startup.spawned(resolved, spawned_at);
+                this.runs_on = Some(runs_on);
+                this.genui_mode = genui_mode;
+                this.sync_genui_mode(cx);
+                if let Some(path) = launched {
+                    this.session_file = Some(path);
+                }
+                this.refresh_state(cx);
+                // Kept until the switch lands, so the window saves this
+                // path rather than the blank session it replaces.
+                if let Some(path) = this.backend.pending_session.clone() {
+                    this.open_session(path, cx);
+                }
+                if let Some(prompt) = this.backend.pending_prompt.take() {
+                    this.run_text(prompt, cx);
+                }
+                cx.notify();
+            });
+            if ok.is_err() {
+                return;
+            }
             // Owned by this task: a tab closed or restarted first never
             // gets the old backend's version.
             let version = {
@@ -518,27 +622,29 @@ impl SessionView {
                     });
                 }
             };
-            let events = async {
-                while let Ok(first) = rx.recv().await {
-                    // One update (and one frame) for what is already queued,
-                    // up to `UPDATE_EVENTS`.
-                    let batch = drain_queued(first, &rx, UPDATE_EVENTS);
-                    let full = batch.len() == UPDATE_EVENTS;
-                    if this
-                        .update_in(cx, |this, window, cx| this.handle_batch(batch, window, cx))
-                        .is_err()
-                    {
-                        break;
-                    }
-                    if full {
-                        // A burst: let the loop handle input and draw before
-                        // the rest (`recv` would return at once without it).
-                        smol::future::yield_now().await;
-                    }
-                }
-            };
-            smol::future::zip(version, events).await;
+            smol::future::zip(version, apply_incoming(&this, &rx, cx)).await;
         });
+        self.sync_chrome(cx);
+        cx.notify();
+    }
+
+    /// Follow the other machine's session instead of starting a backend:
+    /// its snapshot comes once its machine is connected.
+    fn follow_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(at) = self.remote.clone() else {
+            return;
+        };
+        self.reconnecting = false;
+        self._io = Task::ready(());
+        match crate::features::remote::follow(&at, cx) {
+            Ok((session, rx)) => {
+                self.backend.status = BackendStatus::Ready(Link::Remote(session));
+                self._io = cx.spawn_in(window, async move |this, cx| {
+                    apply_incoming(&this, &rx, cx).await;
+                });
+            }
+            Err(error) => self.backend.status = BackendStatus::Failed(error),
+        }
         self.sync_chrome(cx);
         cx.notify();
     }
@@ -658,7 +764,7 @@ impl SessionView {
 
     /// Switch to `path` as soon as the backend is ready.
     pub fn resume_when_ready(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if self.process().is_some() {
+        if self.link().is_some() {
             self.open_session(path, cx);
         } else {
             self.backend.pending_session = Some(path);
@@ -684,22 +790,133 @@ impl SessionView {
     }
 }
 
-/// The most `Incoming` items one update applies. A burst beyond it goes on in
-/// later updates, in order, after the event loop has drawn; the backend's
-/// channel itself stays unbounded.
-const UPDATE_EVENTS: usize = 128;
-
-/// `first` plus what is already queued behind it, in arrival order, up to
-/// `cap` items in all; the rest stays queued.
-fn drain_queued<T>(first: T, rx: &async_channel::Receiver<T>, cap: usize) -> Vec<T> {
-    let mut batch = Vec::with_capacity(rx.len().saturating_add(1).min(cap));
-    batch.push(first);
-    while batch.len() < cap
-        && let Ok(next) = rx.try_recv()
-    {
-        batch.push(next);
+impl SessionView {
+    /// Run `spec` as this tab's backend, its records applied as `start`
+    /// applies a resolved one's: for tests with a stand-in backend.
+    #[cfg(all(test, unix))]
+    pub(crate) fn start_stand_in(
+        &mut self,
+        spec: &pi_rpc::LaunchSpec,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (process, rx) = PiProcess::spawn(spec).expect("the stand-in backend starts");
+        // Never the real one when it is first drawn.
+        self.backend.started = true;
+        self.backend.status = BackendStatus::Ready(Link::Local(process));
+        self._io = cx.spawn_in(window, async move |this, cx| {
+            apply_incoming(&this, &rx, cx).await;
+        });
     }
-    batch
+}
+
+/// Wait while this machine's server is still being reached (the app just
+/// started; the bridge starts the server when none runs), within
+/// [`THIS_MACHINE_WAIT`]: up, or what the tab says instead.
+async fn this_machine_up(
+    this: &WeakEntity<SessionView>,
+    cx: &mut AsyncWindowContext,
+) -> Result<(), String> {
+    use crate::features::remote::MachineState;
+    let deadline = std::time::Instant::now() + THIS_MACHINE_WAIT;
+    loop {
+        let state = this
+            .update(cx, |_, cx| crate::features::remote::this_machine(cx))
+            .ok()
+            .flatten();
+        let why = match state {
+            Some(MachineState::Connected) => return Ok(()),
+            Some(MachineState::Connecting) if std::time::Instant::now() < deadline => {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                continue;
+            }
+            Some(MachineState::Connecting) => ServerTrouble::NoAnswer {
+                secs: THIS_MACHINE_WAIT.as_secs(),
+            },
+            Some(MachineState::Unreachable(why) | MachineState::Refused(why)) => {
+                return Err(local_agent_error(ServerTrouble::Down(&why)));
+            }
+            None => ServerTrouble::Down("this machine's server isn't connected"),
+        };
+        return Err(local_agent_error(why));
+    }
+}
+
+/// How long a tab waits for this machine's server before it says the
+/// server didn't answer.
+const THIS_MACHINE_WAIT: Duration = Duration::from_secs(15);
+
+/// What this machine's server adds to its own launch for a local tab: the
+/// tab's variables (`env`, and its canvas in `files`), the app's instance
+/// record (as `features::backend::launch_spec` gives a local agent), and the
+/// app's toolchain, instructions and extensions.
+fn served_launch(
+    env: &[(String, String)],
+    files: &[(String, &std::path::Path)],
+) -> pi_rpc::remote::relay::Launch {
+    let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+    let mut variables = env.to_vec();
+    variables.extend(files.iter().map(|(key, file)| (key.clone(), text(file))));
+    if let Some(record) = crate::platform::instance::record_path() {
+        variables.push((crate::platform::instance::AGENT_ENV.into(), text(&record)));
+    }
+    let options = pi_rpc::LaunchOptions::current();
+    pi_rpc::remote::relay::Launch {
+        env: variables,
+        system_prompt: options.system_prompt.as_deref().map(text),
+        extensions: options.extensions.iter().map(|file| text(file)).collect(),
+        path: options.extra_path.iter().map(|dir| text(dir)).collect(),
+    }
+}
+
+/// Apply what the backend sends to the tab `this`, in order, until it stops
+/// or the tab is gone.
+async fn apply_incoming(
+    this: &WeakEntity<SessionView>,
+    rx: &async_channel::Receiver<pi_rpc::Incoming>,
+    cx: &mut AsyncWindowContext,
+) {
+    while let Ok(first) = rx.recv().await {
+        // One update (and one frame) for what is already queued, as much
+        // as `UPDATE_BUDGET` allows.
+        let deadline = Instant::now() + UPDATE_BUDGET;
+        if this
+            .update_in(cx, |this, window, cx| {
+                this.handle_batch(queued_until(first, rx, deadline), window, cx)
+            })
+            .is_err()
+        {
+            break;
+        }
+        if !rx.is_empty() {
+            // A burst: let the loop handle input and draw before the rest
+            // (`recv` would return at once without it).
+            smol::future::yield_now().await;
+        }
+    }
+}
+
+/// How long one update goes on applying queued `Incoming` items. A burst
+/// beyond it goes on in later updates, in order, after the event loop has
+/// drawn; nothing is dropped.
+const UPDATE_BUDGET: Duration = Duration::from_millis(4);
+
+/// `first` plus what is queued behind it, in arrival order, until
+/// `deadline`: each item is taken as the one before it was applied, so the
+/// budget counts applying them. Whatever is not taken stays queued.
+fn queued_until<T>(
+    first: T,
+    rx: &async_channel::Receiver<T>,
+    deadline: Instant,
+) -> impl Iterator<Item = T> + '_ {
+    std::iter::once(first).chain(std::iter::from_fn(move || {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        rx.try_recv().ok()
+    }))
 }
 
 /// What one picker selection should do, from the permission slice's answer to
@@ -738,7 +955,9 @@ fn mode_switch(cx: &App, mode: gentle_core::gentle_state::PermissionMode) -> Str
 mod tests {
     use pi_rpc::desktop_rpc::{AuthStatus, DesktopErrorInfo, DesktopRpcError, ReloadCredentials};
 
-    use super::{ModeAction, drain_queued, mode_action};
+    use std::time::{Duration, Instant};
+
+    use super::{ModeAction, mode_action, queued_until};
     use super::{ReadFailure, ReadOutcome, Report, Settled, credentials_settled};
 
     fn reloaded(reloaded: bool, aborted: bool) -> ReadOutcome {
@@ -777,36 +996,50 @@ mod tests {
     }
 
     #[test]
-    fn batches_drain_what_is_queued_in_order_up_to_the_cap() {
+    fn an_update_takes_what_is_queued_in_order_while_its_budget_lasts() {
+        let taken = |first, rx: &async_channel::Receiver<i32>, deadline| {
+            queued_until(first, rx, deadline).collect::<Vec<_>>()
+        };
+        let later = Instant::now() + Duration::from_secs(60);
         let (tx, rx) = async_channel::unbounded();
         for n in 1..=4 {
             tx.try_send(n).unwrap();
         }
-        let first = rx.try_recv().unwrap();
-        assert_eq!(drain_queued(first, &rx, 8), vec![1, 2, 3, 4]);
+        assert_eq!(taken(rx.try_recv().unwrap(), &rx, later), vec![1, 2, 3, 4]);
         assert!(rx.is_empty());
 
-        // Later messages start the next batch.
-        tx.try_send(5).unwrap();
-        assert_eq!(drain_queued(rx.try_recv().unwrap(), &rx, 8), vec![5]);
-
-        // A burst past the cap leaves the rest queued, in order, for the
-        // next update: nothing is dropped or reordered.
-        for n in 6..=12 {
+        // A burst well past the old 128-item update: all of it, in order.
+        for n in 0..1000 {
             tx.try_send(n).unwrap();
         }
-        assert_eq!(drain_queued(rx.try_recv().unwrap(), &rx, 3), vec![6, 7, 8]);
         assert_eq!(
-            drain_queued(rx.try_recv().unwrap(), &rx, 3),
-            vec![9, 10, 11]
+            taken(rx.try_recv().unwrap(), &rx, later),
+            (0..1000).collect::<Vec<_>>()
         );
-        assert_eq!(drain_queued(rx.try_recv().unwrap(), &rx, 3), vec![12]);
+
+        // Budget spent: only the item that woke the update; the rest stays
+        // queued, in order, for the next one. Nothing is dropped.
+        for n in 5..=7 {
+            tx.try_send(n).unwrap();
+        }
+        assert_eq!(taken(rx.try_recv().unwrap(), &rx, Instant::now()), vec![5]);
+        assert_eq!(taken(rx.try_recv().unwrap(), &rx, later), vec![6, 7]);
+
+        // An update that stops partway (a restart) leaves the rest queued.
+        for n in 8..=11 {
+            tx.try_send(n).unwrap();
+        }
+        let mut update = queued_until(rx.try_recv().unwrap(), &rx, later);
+        assert_eq!((update.next(), update.next()), (Some(8), Some(9)));
+        drop(update);
+        assert_eq!(rx.len(), 2);
+        assert_eq!(taken(rx.try_recv().unwrap(), &rx, later), vec![10, 11]);
 
         // A closed channel still yields what was queued before closing.
         tx.try_send(13).unwrap();
         tx.try_send(14).unwrap();
         drop(tx);
-        assert_eq!(drain_queued(rx.try_recv().unwrap(), &rx, 8), vec![13, 14]);
+        assert_eq!(taken(rx.try_recv().unwrap(), &rx, later), vec![13, 14]);
     }
 
     #[test]
@@ -1038,7 +1271,7 @@ mod tests {
         assert!(answered, "the first backend's --version never answered");
         let first_pid = view.read_with(cx, |view, _| {
             assert_eq!(view.backend.version, None);
-            let BackendStatus::Ready(process) = &view.backend.status else {
+            let BackendStatus::Ready(super::Link::Local(process)) = &view.backend.status else {
                 panic!("the first backend is not running");
             };
             process.pid()
@@ -1099,7 +1332,7 @@ mod tests {
         let (view, cx) = tab_on(&program, cx);
         view.update_in(cx, |view, window, cx| view.start(window, cx));
         let pid = |view: &super::SessionView| match &view.backend.status {
-            BackendStatus::Ready(process) => Some(process.pid()),
+            BackendStatus::Ready(super::Link::Local(process)) => Some(process.pid()),
             _ => None,
         };
         let known = within(|| {
@@ -1202,10 +1435,21 @@ mod tests {
             view.read_with(cx, |view, _| view.backend.is_ready())
         });
         assert!(started, "the tab never started once setup was done");
+        // Ready means spawned; the launcher notes its start on its own time.
+        let starts = || log(&dir).iter().filter(|line| *line == "rpc").count();
+        assert!(within(|| starts() >= 1), "the backend never started");
+        let pid = |view: &super::SessionView| match &view.backend.status {
+            BackendStatus::Ready(super::Link::Local(process)) => Some(process.pid()),
+            _ => None,
+        };
+        let first = view
+            .read_with(cx, |view, _| pid(view))
+            .expect("no backend process");
         cx.executor().advance_clock(super::SETUP_POLL * 3);
         cx.run_until_parked();
-        let starts = log(&dir).iter().filter(|line| *line == "rpc").count();
-        assert_eq!(starts, 1, "one backend, started once");
+        // A second start would replace the process, logged or not yet.
+        view.read_with(cx, |view, _| assert_eq!(pid(view), Some(first)));
+        assert_eq!(starts(), 1, "one backend, started once");
 
         stop(&view, cx);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1349,6 +1593,323 @@ mod tests {
         });
         assert!(started, "Try again did not start the backend");
         view.read_with(cx, |view, _| assert!(view.backend.is_ready()));
+        stop(&view, cx);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A local tab's agent runs only in this machine's server: with the
+    /// server down, the tab fails saying why and starts no agent in the
+    /// app. Its Try again asks the server again.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_local_tab_without_this_machine_s_server_fails_and_starts_no_agent(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::BackendStatus;
+        use crate::features::remote::{MachineState, set_this_machine};
+        use gentle_core::remote_machines::{ServerTrouble, local_agent_error, server_missing};
+
+        let dir = temp_dir("unserved");
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&dir.join("gentle-shell"), cx);
+        let missing = format!("{}.", server_missing(true));
+        cx.update(|_, cx| {
+            crate::features::remote::load(None, None, false, cx);
+            set_this_machine(MachineState::Refused(missing.clone()), cx);
+        });
+        let failed_with = |expected: String, cx: &mut gpui::VisualTestContext| {
+            let failed = within(|| {
+                cx.run_until_parked();
+                view.read_with(cx, |view, _| {
+                    matches!(&view.backend.status, BackendStatus::Failed(error) if *error == expected)
+                })
+            });
+            let status = view.read_with(cx, |view, _| match &view.backend.status {
+                BackendStatus::Failed(error) => format!("failed: {error}"),
+                BackendStatus::Ready(_) => "an agent started".into(),
+                _ => "not failed".into(),
+            });
+            assert!(failed, "the tab did not fail with {expected:?}: {status}");
+            view.read_with(cx, |view, _| assert!(view.process().is_none()));
+        };
+
+        view.update_in(cx, |view, window, cx| {
+            view.runs_on = Some(gentle_core::backend::Backend::Local);
+            view.start(window, cx);
+        });
+        failed_with(local_agent_error(ServerTrouble::Down(&missing)), cx);
+
+        let down = "could not start /opt/gentle-shell-server: Permission denied (os error 13).";
+        cx.update(|_, cx| set_this_machine(MachineState::Unreachable(down.into()), cx));
+        view.update_in(cx, |view, window, cx| view.restart_stopped(window, cx));
+        failed_with(local_agent_error(ServerTrouble::Down(down)), cx);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Restart on a stopped local tab follows its session again while this
+    /// machine's server still runs it (a fresh snapshot); restarting its
+    /// agent would end its jobs and helpers. A session whose agent failed
+    /// restarts, and one the server no longer lists opens anew, as before.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn restart_follows_again_a_session_this_machine_s_server_still_runs(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::BackendStatus;
+        use pi_rpc::remote::relay::{Activity, SessionInfo};
+        use std::io::BufRead as _;
+
+        // The tab resolves a launcher before it asks the server.
+        if crate::features::workspace::isolated_with_shell(
+            "features::session::lifecycle::tests::restart_follows_again_a_session_this_machine_s_server_still_runs",
+            false,
+        ) {
+            return;
+        }
+        let dir = temp_dir("served");
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&dir.join("gentle-shell"), cx);
+        cx.update(|_, cx| crate::features::remote::load(None, None, false, cx));
+        let sessions = vec![
+            SessionInfo::named("running", "running"),
+            SessionInfo {
+                activity: Some(Activity::Error),
+                error: Some("the agent exited with code 1".into()),
+                ..SessionInfo::named("failed", "failed")
+            },
+        ];
+        // What the server gets when the stopped tab of `served` restarts.
+        let mut restart = |served: &str| {
+            let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            let connection = pi_rpc::remote::Connection::plain(
+                pi_rpc::remote::Stream::Unix(ours),
+                "this machine".into(),
+            )
+            .unwrap();
+            let (sent, received) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                for line in std::io::BufReader::new(theirs).lines() {
+                    let Ok(line) = line else { break };
+                    let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
+                        continue;
+                    };
+                    // The tab's own requests to the agent don't count.
+                    let kind = message["type"].as_str().unwrap_or_default();
+                    if ["attach", "restart", "open"].contains(&kind) {
+                        let session = message["session"].as_str().unwrap_or_default();
+                        let _ = sent.send(format!("{kind} {session}").trim_end().to_string());
+                    }
+                }
+            });
+            cx.update(|_, cx| {
+                crate::features::remote::serve_this_machine(connection, sessions.clone(), cx)
+            });
+            view.update_in(cx, |view, window, cx| {
+                view.runs_on = Some(gentle_core::backend::Backend::Local);
+                view.served = Some(served.into());
+                view.backend.status = BackendStatus::Exited(None);
+                view.restart_stopped(window, cx);
+            });
+            let mut asked = Vec::new();
+            within(|| {
+                cx.run_until_parked();
+                asked.extend(received.try_iter());
+                asked
+                    .iter()
+                    .any(|sent: &String| sent.starts_with("attach") || sent == "open")
+            });
+            asked
+        };
+
+        assert_eq!(restart("running"), ["attach running"]);
+        assert_eq!(restart("failed"), ["restart failed", "attach failed"]);
+        assert_eq!(restart("gone"), ["open"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A reopened tab (⇧⌘T) follows again the session its server keeps
+    /// running hidden after the tab closed, which no list shows; once the
+    /// server stopped it, the tab opens its conversation anew.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_reopened_tab_follows_again_the_closed_session_its_server_keeps(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use pi_rpc::remote::relay::SessionInfo;
+        use std::io::BufRead as _;
+
+        // The tab resolves a launcher before it asks the server.
+        if crate::features::workspace::isolated_with_shell(
+            "features::session::lifecycle::tests::a_reopened_tab_follows_again_the_closed_session_its_server_keeps",
+            false,
+        ) {
+            return;
+        }
+        let dir = temp_dir("reopened");
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&dir.join("gentle-shell"), cx);
+        cx.update(|_, cx| crate::features::remote::load(None, None, false, cx));
+        // What the server gets when the reopened tab of `served` starts.
+        let mut reopen = |served: &str, sessions: Vec<SessionInfo>| {
+            let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            let connection = pi_rpc::remote::Connection::plain(
+                pi_rpc::remote::Stream::Unix(ours),
+                "this machine".into(),
+            )
+            .unwrap();
+            let (sent, received) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                for line in std::io::BufReader::new(theirs).lines() {
+                    let Ok(line) = line else { break };
+                    let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
+                        continue;
+                    };
+                    let kind = message["type"].as_str().unwrap_or_default();
+                    if ["attach", "restart", "open"].contains(&kind) {
+                        let session = message["session"].as_str().unwrap_or_default();
+                        let _ = sent.send(format!("{kind} {session}").trim_end().to_string());
+                    }
+                }
+            });
+            cx.update(|_, cx| {
+                crate::features::remote::serve_this_machine(connection, sessions, cx)
+            });
+            // Hidden from every list a person sees.
+            let shown = cx.update(|_, cx| {
+                crate::features::remote::get(cx).unwrap().machines()[0]
+                    .sessions
+                    .len()
+            });
+            assert_eq!(shown, 0);
+            view.update_in(cx, |view, window, cx| {
+                view.runs_on = Some(gentle_core::backend::Backend::Local);
+                view.follow_served(Some(served.into()));
+                view.start(window, cx);
+            });
+            let mut asked = Vec::new();
+            within(|| {
+                cx.run_until_parked();
+                asked.extend(received.try_iter());
+                asked
+                    .iter()
+                    .any(|sent: &String| sent.starts_with("attach") || sent == "open")
+            });
+            asked
+        };
+
+        let closed = SessionInfo {
+            closed: true,
+            ..SessionInfo::named("closed", "closed")
+        };
+        assert_eq!(reopen("closed", vec![closed]), ["attach closed"]);
+        assert_eq!(reopen("closed", Vec::new()), ["open"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A WSL distro or a command backend still runs its agent from the
+    /// app, whatever this machine's server does.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_command_backend_runs_its_agent_from_the_app_with_the_server_down(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::features::remote::{MachineState, set_this_machine};
+
+        let dir = temp_dir("command-unserved");
+        let program = args_launcher(&dir);
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&program, cx);
+        cx.update(|_, cx| {
+            crate::features::remote::load(None, None, false, cx);
+            set_this_machine(MachineState::Unreachable("down.".into()), cx);
+        });
+        view.update_in(cx, |view, window, cx| view.start(window, cx));
+        let started = within(|| {
+            cx.run_until_parked();
+            log(&dir).iter().any(|line| line.starts_with("rpc "))
+        });
+        assert!(started, "the command backend did not start");
+        view.read_with(cx, |view, _| assert!(view.process().is_some()));
+        stop(&view, cx);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A stand-in backend that answers every command with success.
+    #[cfg(unix)]
+    fn echo_backend(dir: &std::path::Path) -> pi_rpc::LaunchSpec {
+        let script = r#"while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  printf '{"type":"response","id":"%s","command":"x","success":true,"data":{}}\n' "$id"
+done"#;
+        pi_rpc::LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            cwd: dir.to_path_buf(),
+            env: Vec::new(),
+            launcher: "/bin/sh".into(),
+            bundled: None,
+        }
+    }
+
+    /// A local tab's request is answered through its backend, and an answer
+    /// that comes after another backend replaced that one is dropped: it
+    /// belongs to a conversation the tab no longer shows.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn an_answer_applies_only_while_its_backend_is_the_tabs(cx: &mut gpui::TestAppContext) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let dir = temp_dir("answers");
+        let spec = echo_backend(&dir);
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut view = super::SessionView::new(dir.clone(), None, window, cx, false);
+            view.start_stand_in(&spec, window, cx);
+            view
+        });
+        let applied: Rc<RefCell<Vec<&str>>> = Rc::default();
+        let ask = |name: &'static str, view: &mut super::SessionView, cx: &mut gpui::Context<_>| {
+            let applied = applied.clone();
+            view.request(
+                serde_json::json!({"type": "echo"}),
+                cx,
+                move |_, result, _| {
+                    assert!(result.is_ok(), "{result:?}");
+                    applied.borrow_mut().push(name);
+                },
+            );
+        };
+        let settle = |cx: &mut gpui::VisualTestContext, done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "never answered");
+                cx.run_until_parked();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+
+        view.update(cx, |view, cx| ask("first", view, cx));
+        settle(cx, &|| applied.borrow().len() == 1);
+
+        // The first backend stays alive, so its answer does come.
+        let first = view.read_with(cx, |view, _| view.process()).unwrap();
+        view.update_in(cx, |view, window, cx| {
+            ask("replaced", view, cx);
+            view.start_stand_in(&spec, window, cx);
+        });
+        // Its pipe keeps order: once this is answered, so was the request.
+        smol::block_on(first.request(serde_json::json!({"type": "marker"}))).unwrap();
+        cx.run_until_parked();
+        view.update(cx, |view, cx| ask("second", view, cx));
+        settle(cx, &|| applied.borrow().len() == 2);
+        assert_eq!(*applied.borrow(), ["first", "second"]);
+
+        first.shutdown(std::time::Duration::ZERO);
         stop(&view, cx);
         std::fs::remove_dir_all(&dir).unwrap();
     }

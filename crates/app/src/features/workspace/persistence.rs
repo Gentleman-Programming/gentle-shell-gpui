@@ -10,22 +10,49 @@ impl Workspace {
             .unwrap_or_else(|| self.root())
     }
 
+    /// The machine the focused pane's agent runs on, when it follows
+    /// another machine's session.
+    pub(super) fn focused_remote(&self, cx: &App) -> Option<String> {
+        let pane = self.panes.get(&self.focused_pane()?)?;
+        Some(
+            pane.session
+                .as_ref()?
+                .read(cx)
+                .remote_machine()?
+                .to_string(),
+        )
+    }
+
     /// The agent the screens act on: the focused pane's, else the first agent
     /// in the tab, else any in the workspace.
     pub(super) fn active_session(&self) -> Option<Entity<SessionView>> {
+        let session = |id: &PaneId| self.panes.get(id).and_then(|p| p.session.clone());
+        self.tab()?;
+        self.shown_session().or_else(|| {
+            // Unbuilt tabs have no panes, so they are skipped.
+            self.space()?
+                .tabs
+                .iter()
+                .flat_map(|t| t.leaves())
+                .find_map(|id| session(&id))
+        })
+    }
+
+    /// The shown tab's agent: its focused pane's, else its first.
+    fn shown_session(&self) -> Option<Entity<SessionView>> {
         let session = |id: &PaneId| self.panes.get(id).and_then(|p| p.session.clone());
         let tab = self.tab()?;
         tab.focused()
             .and_then(|id| session(&id))
             .or_else(|| tab.leaves().iter().find_map(session))
-            .or_else(|| {
-                // Unbuilt tabs have no panes, so they are skipped.
-                self.space()?
-                    .tabs
-                    .iter()
-                    .flat_map(|t| t.leaves())
-                    .find_map(|id| session(&id))
-            })
+    }
+
+    /// What the theme's scene reads of the shown tab's conversation
+    /// (`g.app`); the defaults when the tab has no agent.
+    pub fn scene_app(&self, cx: &App) -> crate::shared::backdrop::AppState {
+        self.shown_session()
+            .map(|session| session.read(cx).scene_app())
+            .unwrap_or_default()
     }
 
     /// Build the current workspace's first unbuilt tab holding an agent when
@@ -75,6 +102,14 @@ impl Workspace {
         if pane.item.kind == PaneKind::Browser {
             return None;
         }
+        // Another machine's session is that machine's to keep.
+        if pane
+            .session
+            .as_ref()
+            .is_some_and(|s| s.read(cx).is_remote())
+        {
+            return None;
+        }
         Some(SavedPane {
             kind: pane.item.kind,
             cwd: self.pane_cwd(pane, cx),
@@ -89,6 +124,10 @@ impl Workspace {
                 .session
                 .as_ref()
                 .and_then(|session| session.read(cx).named_title()),
+            served: pane
+                .session
+                .as_ref()
+                .and_then(|session| session.read(cx).served().map(str::to_string)),
         })
     }
 
@@ -231,6 +270,7 @@ mod tests {
             path: None,
             session: None,
             title: None,
+            served: None,
         }
     }
 

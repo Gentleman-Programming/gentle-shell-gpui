@@ -25,6 +25,7 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::tty;
 use alacritty_terminal::vte::ansi::CursorShape;
+use gentle_core::box_drawing::{self, Corner, Piece};
 use gentle_core::double_interrupt::{self, DoubleInterrupt, Outcome};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -130,7 +131,7 @@ pub struct TerminalView {
     geometry: Rc<RefCell<Geometry>>,
     /// The cell measured for a font size and family; measured again when the
     /// interface size or the terminal font changes.
-    cell: Option<(Pixels, SharedString, Size<Pixels>)>,
+    cell: Option<(Pixels, SharedString, CellMetrics)>,
     selecting: bool,
     scroll_accum: f32,
     /// Dead-key / IME composition in progress.
@@ -299,10 +300,10 @@ impl TerminalView {
             listener.clone(),
         )));
         let font_size = font_size(window);
-        let cell = Self::measure_cell(font_size, window);
+        let metrics = Self::measure_cell(font_size, window);
         let geometry = Geometry {
             origin: Point::default(),
-            cell,
+            cell: metrics.size,
             dims,
         };
         let (pty, shell_idle, error) = match spawn_pty(
@@ -351,7 +352,7 @@ impl TerminalView {
             osc_title: None,
             exited: false,
             geometry: Rc::new(RefCell::new(geometry)),
-            cell: Some((font_size, ui::terminal_mono(), cell)),
+            cell: Some((font_size, ui::terminal_mono(), metrics)),
             selecting: false,
             scroll_accum: 0.,
             marked: None,
@@ -392,17 +393,22 @@ impl TerminalView {
         }
     }
 
-    fn measure_cell(font_size: Pixels, window: &mut Window) -> Size<Pixels> {
+    fn measure_cell(font_size: Pixels, window: &mut Window) -> CellMetrics {
         let text_system = window.text_system();
         let font_id = text_system.resolve_font(&mono_font());
-        let width = text_system
-            .advance(font_id, font_size, 'm')
-            .map(|s| s.width)
-            .unwrap_or(font_size * 0.6);
-        size(width, px((f32::from(font_size) * LINE_HEIGHT).round()))
+        let advance = |c: char| text_system.advance(font_id, font_size, c).ok();
+        let width = advance('m').map(|s| s.width).unwrap_or(font_size * 0.6);
+        let probes: Vec<Pixels> = MONOSPACE_PROBES
+            .iter()
+            .filter_map(|&c| advance(c).map(|s| s.width))
+            .collect();
+        CellMetrics {
+            size: size(width, px((f32::from(font_size) * LINE_HEIGHT).round())),
+            monospace: same_advance(width, &probes),
+        }
     }
 
-    fn cell_size(&mut self, window: &mut Window) -> Size<Pixels> {
+    fn cell_size(&mut self, window: &mut Window) -> CellMetrics {
         let font_size = font_size(window);
         let family = ui::terminal_mono();
         match &self.cell {
@@ -711,7 +717,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let line_height = f32::from(self.cell_size(window).height).max(1.);
+        let line_height = f32::from(self.cell_size(window).size.height).max(1.);
         self.scroll_accum += f32::from(event.delta.pixel_delta(px(line_height)).y);
         let lines = (self.scroll_accum / line_height).trunc() as i32;
         if lines == 0 {
@@ -831,6 +837,28 @@ impl EntityInputHandler for TerminalView {
 
 // ── Painting ───────────────────────────────────────────────────────────────
 
+/// The terminal cell and whether the font fills it evenly. A font that isn't
+/// monospace (a proportional fallback, or the user's choice) still gets every
+/// glyph on its cell, painted one by one.
+#[derive(Clone, Copy)]
+struct CellMetrics {
+    size: Size<Pixels>,
+    monospace: bool,
+}
+
+/// Narrow, wide and punctuation glyphs whose advances differ in any
+/// proportional font.
+const MONOSPACE_PROBES: [char; 3] = ['i', 'W', '.'];
+
+/// Whether every probed advance matches the cell width (within rounding).
+fn same_advance(width: Pixels, probes: &[Pixels]) -> bool {
+    let width = f32::from(width);
+    let tolerance = (width * 0.01).max(0.01);
+    probes
+        .iter()
+        .all(|probe| (f32::from(*probe) - width).abs() <= tolerance)
+}
+
 /// A horizontal run of text painted from one origin.
 struct Batch {
     row: usize,
@@ -853,9 +881,23 @@ struct CursorPaint {
 struct Frame {
     backgrounds: Vec<(Bounds<Pixels>, Hsla)>,
     batches: Vec<Batch>,
+    /// Box-drawing glyphs the terminal draws itself (row, col, glyph, color),
+    /// so their lines join across rows at any line spacing.
+    boxes: Vec<(usize, usize, char, Hsla)>,
     cursor: Option<CursorPaint>,
     origin: Point<Pixels>,
     cell: Size<Pixels>,
+}
+
+impl Frame {
+    /// Where a batch is painted: always on its cell of the grid.
+    fn batch_origin(&self, batch: &Batch) -> Point<Pixels> {
+        self.origin
+            + gpui_kit::point(
+                self.cell.width * batch.col as f32,
+                self.cell.height * batch.row as f32,
+            )
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -946,9 +988,10 @@ impl Batch {
 fn build_frame(
     term: &Term<Listener>,
     origin: Point<Pixels>,
-    cell: Size<Pixels>,
+    metrics: CellMetrics,
     focused: bool,
 ) -> Frame {
+    let cell = metrics.size;
     let content = term.renderable_content();
     let offset = content.display_offset as i32;
     let overrides = content.colors;
@@ -966,6 +1009,7 @@ fn build_frame(
     let mut frame = Frame {
         backgrounds: Vec::new(),
         batches: Vec::new(),
+        boxes: Vec::new(),
         cursor: None,
         origin,
         cell,
@@ -1056,6 +1100,14 @@ fn build_frame(
             }
             continue;
         }
+        if width == 1
+            && !decorated
+            && cell_ref.zerowidth().is_none()
+            && box_drawing::is_box_drawing(c)
+        {
+            frame.boxes.push((row, col, c, fg));
+            continue;
+        }
         let mut text = String::new();
         text.push(if c == '\0' { ' ' } else { c });
         if let Some(zerowidth) = cell_ref.zerowidth() {
@@ -1076,8 +1128,10 @@ fn build_frame(
             strike: flags.contains(Flags::STRIKEOUT),
         };
         // Non-ASCII glyphs (wide chars, box drawing, fallback fonts) get their
-        // own origin so they never push the rest of the row off the grid.
-        let joins = contiguous && ascii && batch.as_ref().is_some_and(|b| b.ascii);
+        // own origin so they never push the rest of the row off the grid; with
+        // a font that isn't monospace, every glyph does.
+        let joins =
+            metrics.monospace && contiguous && ascii && batch.as_ref().is_some_and(|b| b.ascii);
         if !joins {
             if let Some(done) = batch.take() {
                 frame.batches.push(done);
@@ -1116,14 +1170,11 @@ fn paint_frame(frame: Frame, font_size: Pixels, window: &mut Window, cx: &mut Ap
     }
     let text_system = window.text_system().clone();
     for batch in &frame.batches {
-        let origin = frame.origin
-            + gpui_kit::point(
-                frame.cell.width * batch.col as f32,
-                frame.cell.height * batch.row as f32,
-            );
+        let origin = frame.batch_origin(batch);
         let line = text_system.shape_line(batch.text.clone().into(), font_size, &batch.runs, None);
         let _ = line.paint(origin, frame.cell.height, TextAlign::Left, None, window, cx);
     }
+    paint_boxes(&frame, font_size, window);
     if let Some(cursor) = frame.cursor {
         let b = cursor.bounds;
         match (cursor.focused, cursor.shape) {
@@ -1148,10 +1199,66 @@ fn paint_frame(frame: Frame, font_size: Pixels, window: &mut Window, cx: &mut Ap
     }
 }
 
+/// Paints the box-drawing glyphs as quads that fill their cells, 1 px thick
+/// at 100 % (heavy ones twice that).
+fn paint_boxes(frame: &Frame, font_size: Pixels, window: &mut Window) {
+    let light = (f32::from(font_size) / FONT_SIZE).round().max(1.);
+    let (width, height) = (f32::from(frame.cell.width), f32::from(frame.cell.height));
+    for &(row, col, c, color) in &frame.boxes {
+        let origin = frame.origin
+            + gpui_kit::point(
+                frame.cell.width * col as f32,
+                frame.cell.height * row as f32,
+            );
+        let bounds = |r: box_drawing::Rect| {
+            Bounds::new(
+                origin + gpui_kit::point(px(r.x), px(r.y)),
+                size(px(r.w), px(r.h)),
+            )
+        };
+        box_drawing::pieces(c, width, height, light, |piece| match piece {
+            Piece::Fill(rect) => window.paint_quad(fill(bounds(rect), color)),
+            Piece::Arc {
+                rect,
+                corner,
+                thickness,
+                radius,
+            } => {
+                let (t, r, zero) = (px(thickness), px(radius), px(0.));
+                let (radii, edges) = match corner {
+                    Corner::TopLeft => ((r, zero, zero, zero), (t, zero, zero, t)),
+                    Corner::TopRight => ((zero, r, zero, zero), (t, t, zero, zero)),
+                    Corner::BottomRight => ((zero, zero, r, zero), (zero, t, t, zero)),
+                    Corner::BottomLeft => ((zero, zero, zero, r), (zero, zero, t, t)),
+                };
+                window.paint_quad(quad(
+                    bounds(rect),
+                    Corners {
+                        top_left: radii.0,
+                        top_right: radii.1,
+                        bottom_right: radii.2,
+                        bottom_left: radii.3,
+                    },
+                    transparent_black(),
+                    Edges {
+                        top: edges.0,
+                        right: edges.1,
+                        bottom: edges.2,
+                        left: edges.3,
+                    },
+                    color,
+                    BorderStyle::default(),
+                ));
+            }
+        });
+    }
+}
+
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::shared::diagnostics::render("TerminalView");
-        let cell = self.cell_size(window);
+        let metrics = self.cell_size(window);
+        let cell = metrics.size;
         let font_size = font_size(window);
         let focused = self.focus_handle.is_focused(window);
         self.term.lock().is_focused = focused;
@@ -1177,7 +1284,7 @@ impl Render for TerminalView {
                         let _ = pty.send(Msg::Resize(geometry.window_size()));
                     }
                 }
-                build_frame(&term, bounds.origin, cell, focused)
+                build_frame(&term, bounds.origin, metrics, focused)
             },
             move |bounds, frame, window, cx| {
                 window.handle_input(&focus_handle, ElementInputHandler::new(bounds, entity), cx);
@@ -1254,7 +1361,7 @@ impl Render for TerminalView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Geometry, Listener, TermDims, build_frame};
+    use super::{CellMetrics, Geometry, Listener, TermDims, build_frame, same_advance};
     use alacritty_terminal::index::Side;
     use alacritty_terminal::term::{Config, Term};
     use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
@@ -1275,10 +1382,17 @@ mod tests {
         term
     }
 
+    fn cell(monospace: bool) -> CellMetrics {
+        CellMetrics {
+            size: size(px(8.), px(16.)),
+            monospace,
+        }
+    }
+
     #[test]
     fn frame_batches_keep_glyphs_on_the_grid() {
         let term = term_with("\x1b[4mab\x1b[0m  cd 日x\r\n\x1b[41m  \x1b[0m".as_bytes());
-        let frame = build_frame(&term, point(px(0.), px(0.)), size(px(8.), px(16.)), true);
+        let frame = build_frame(&term, point(px(0.), px(0.)), cell(true), true);
         let batches: Vec<_> = frame
             .batches
             .iter()
@@ -1296,6 +1410,70 @@ mod tests {
         // Cursor sits after the background on row 1.
         let cursor = frame.cursor.expect("cursor");
         assert_eq!(cursor.bounds.origin, point(px(16.), px(16.)));
+    }
+
+    #[test]
+    fn proportional_font_paints_each_glyph_on_its_cell() {
+        let term = term_with("\x1b[4mab\x1b[0m  cd 日x\r\n\x1b[41m  \x1b[0m".as_bytes());
+        let frame = build_frame(&term, point(px(0.), px(0.)), cell(false), true);
+        let batches: Vec<_> = frame
+            .batches
+            .iter()
+            .map(|b| (b.row, b.col, b.text.as_str(), frame.batch_origin(b).x))
+            .collect();
+        assert_eq!(
+            batches,
+            vec![
+                (0, 0, "a", px(0.)),
+                (0, 1, "b", px(8.)),
+                (0, 4, "c", px(32.)),
+                (0, 5, "d", px(40.)),
+                (0, 7, "日", px(56.)),
+                (0, 9, "x", px(72.)),
+            ]
+        );
+        // The gaps between glyphs aren't painted as text, so never underlined.
+        assert!(
+            frame.batches[..2]
+                .iter()
+                .all(|b| b.runs.len() == 1 && b.runs[0].len == 1 && b.runs[0].underline.is_some())
+        );
+        // Backgrounds and the cursor stay on the grid as with a monospace font.
+        assert_eq!(frame.backgrounds.len(), 1);
+        let cursor = frame.cursor.expect("cursor");
+        assert_eq!(cursor.bounds.origin, point(px(16.), px(16.)));
+    }
+
+    #[test]
+    fn box_drawing_is_painted_by_the_terminal_and_text_stays_on_the_grid() {
+        let term = term_with("╭─╮\r\n│a│\r\n\x1b[4m─\x1b[0m═".as_bytes());
+        let frame = build_frame(&term, point(px(0.), px(0.)), cell(true), true);
+        let boxes: Vec<_> = frame.boxes.iter().map(|b| (b.0, b.1, b.2)).collect();
+        assert_eq!(
+            boxes,
+            vec![
+                (0, 0, '╭'),
+                (0, 1, '─'),
+                (0, 2, '╮'),
+                (1, 0, '│'),
+                (1, 2, '│'),
+            ]
+        );
+        // An underlined line and a double line keep the font.
+        let batches: Vec<_> = frame
+            .batches
+            .iter()
+            .map(|b| (b.row, b.col, b.text.as_str()))
+            .collect();
+        assert_eq!(batches, vec![(1, 1, "a"), (2, 0, "─"), (2, 1, "═")]);
+    }
+
+    #[test]
+    fn monospace_needs_every_probe_to_match_the_cell() {
+        assert!(same_advance(px(8.4), &[px(8.4), px(8.4), px(8.4)]));
+        assert!(same_advance(px(8.4), &[px(8.401), px(8.399), px(8.4)]));
+        assert!(!same_advance(px(9.), &[px(3.), px(11.), px(3.5)]));
+        assert!(!same_advance(px(8.4), &[px(8.4), px(9.), px(8.4)]));
     }
 
     #[test]
