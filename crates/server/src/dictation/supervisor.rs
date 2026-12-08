@@ -75,8 +75,10 @@
 //!   only while preferred languages are set, and a run with preferred
 //!   languages carries it, so a worker started before they were set, or
 //!   before it arrived, loads it at that run, once (see the worker for
-//!   that cost). The status says what the loaded model can do with
-//!   languages (`capabilities`; identification fails for the worker's life
+//!   that cost). Until it is here, whole, runs and workers aren't handed
+//!   its path and detect as with none preferred. The status says what
+//!   the loaded model can do with languages (`capabilities`;
+//!   identification fails for the worker's life
 //!   when it couldn't load it, saying why in `langid.error`, and the next
 //!   worker tries again) and lists the identification model (`langid`). It
 //!   is deleted like a model, by its id: refused while a worker was given
@@ -1254,7 +1256,7 @@ impl Dictation {
     /// loading; its download, queued or under way, is stopped first, and
     /// meanwhile it can neither be loaded nor downloaded again.
     #[cfg(test)]
-    pub fn delete(&self, id: &str) -> Result<(), String> {
+    pub fn delete(self: &Arc<Self>, id: &str) -> Result<(), String> {
         let deletion = self.begin_delete(id)?;
         self.finish_delete(deletion)
     }
@@ -1324,8 +1326,10 @@ impl Dictation {
     /// The second half of [`Self::delete`]: stop the model's download,
     /// remove its file, and unmark it. A file that couldn't be removed
     /// puts back the preferred languages the delete cleared (unless others
-    /// were chosen meanwhile), and the error says why.
-    pub fn finish_delete(&self, deletion: Deletion) -> Result<(), String> {
+    /// were chosen meanwhile), and the error says why. Unmarked, the
+    /// identification model is fetched again if preferred languages ask
+    /// for it (set again during the delete, or put back).
+    pub fn finish_delete(self: &Arc<Self>, deletion: Deletion) -> Result<(), String> {
         let deleted = self.delete_file(deletion.model).map_err(|why| {
             match self.put_back_preferred(&deletion.preferred) {
                 Ok(()) => why,
@@ -1333,18 +1337,21 @@ impl Dictation {
             }
         });
         self.unmark_deleting(deletion.model);
+        self.want_langid();
         self.announce();
         deleted
     }
 
     /// A delete [`Self::begin_delete`] marked that won't go on (its thread
-    /// couldn't start): the model is unmarked, its file left alone, and the
-    /// preferred languages it cleared put back.
-    pub fn abandon_delete(&self, deletion: Deletion) {
+    /// couldn't start): the model is unmarked, its file left alone, the
+    /// preferred languages it cleared put back, and the identification
+    /// model fetched if they ask for it and it isn't here.
+    pub fn abandon_delete(self: &Arc<Self>, deletion: Deletion) {
         if let Err(lost) = self.put_back_preferred(&deletion.preferred) {
             eprintln!("dictation: the preferred languages were not put back: {lost}");
         }
         self.unmark_deleting(deletion.model);
+        self.want_langid();
         self.announce();
     }
 
@@ -1518,7 +1525,7 @@ impl Dictation {
             path: fetch::model_path(&self.state, model),
             native: fetch::native_dir(&self.state, bundle),
             // Loaded with the model only while it would be used.
-            langid: (uses_langid(settings) && !langid_being_deleted(inner))
+            langid: (uses_langid(settings) && self.langid_handed(inner))
                 .then(|| fetch::model_path(&self.state, &catalog::LANGID)),
             device: if on_cpu_instead {
                 Device::Cpu(None)
@@ -1527,6 +1534,14 @@ impl Dictation {
             },
             on_cpu_instead,
         })
+    }
+
+    /// Whether a run or a worker starting now may be handed the language
+    /// identification model: it is here, whole, and not being deleted.
+    /// Else it detects as with none preferred, and isn't marked as given
+    /// it (a missing file would fail identification for its life).
+    fn langid_handed(&self, inner: &Inner) -> bool {
+        !langid_being_deleted(inner) && fetch::is_installed(&self.state, &catalog::LANGID)
     }
 
     /// Mark the engine loading and load it on a thread of its own.
@@ -1784,10 +1799,10 @@ impl Dictation {
                     // Only detection chooses among the preferred, and only
                     // for a model a hint changes; with them goes the model
                     // that chooses, for a worker started without it. While
-                    // that model is being deleted, the run detects as with
-                    // none preferred.
+                    // that model isn't here or is being deleted, the run
+                    // detects as with none preferred.
                     let preferred = match language {
-                        None if hinted && !langid_being_deleted(&inner) => {
+                        None if hinted && self.langid_handed(&inner) => {
                             inner.settings.preferred_languages.clone()
                         }
                         _ => Vec::new(),

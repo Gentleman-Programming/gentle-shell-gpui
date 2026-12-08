@@ -94,8 +94,10 @@ fn install(state: &Path, id: &str) {
 /// `$RUN_DELAY` seconds; the runs of start number `$CRASH_ON` end it
 /// instead. Starts listed in `$LANGID_FAIL_ON` say in `loaded` that the
 /// identification model failed to load, and runs (`<start>-<run>`) in
-/// `$RUN_LANGID_FAIL_ON` say so in their reply. Started with
-/// `--list-devices`, it lists the CPU and ends.
+/// `$RUN_LANGID_FAIL_ON` say so in their reply. An identification model
+/// it is given (`--langid` at start, or with a run) that isn't there fails
+/// the same way, and such a run says ` identifying a missing file`
+/// instead. Started with `--list-devices`, it lists the CPU and ends.
 ///
 /// With `$DIR` it signals there: `pid-<start>` (its process id) and
 /// `args-<start>` (its arguments) as it starts, `overlap` if a worker
@@ -136,7 +138,11 @@ fi
 listed "${LOAD_GATE:-}" "$SPAWN" && gate "load-$SPAWN"
 sleep "${LOAD_DELAY:-0}"
 broken=',"langidError":"the language identification model is broken"'
+missing=',"langidError":"no language identification model there"'
 news=''; listed "${LANGID_FAIL_ON:-}" "$SPAWN" && news=$broken
+given=''; previous=''
+for arg in "$@"; do [ "$previous" = --langid ] && given=$arg; previous=$arg; done
+[ -n "$given" ] && [ ! -e "$given" ] && news=$missing
 printf '%s\n' "$devices" '{"type":"loaded","backend":"cpu","device":"Test CPU","ms":5,"warmupMs":2'"${LANGUAGES:+,\"languages\":$LANGUAGES}$news"'}'
 run=0
 while IFS= read -r header; do
@@ -146,7 +152,12 @@ while IFS= read -r header; do
   language=$(printf '%s' "$header" | sed -n 's/.*"language":"\([^"]*\)".*/\1/p')
   style=$(printf '%s' "$header" | sed -n 's/.*"style":"\([^"]*\)".*/\1/p')
   preferred=$(printf '%s' "$header" | sed -n 's/.*"preferred":\[\([^]]*\)\].*/\1/p' | tr -d '"')
-  identifying=''; case "$header" in *'"langid":"'*) identifying=' identifying' ;; esac
+  identifying=''; lost=''
+  carried=$(printf '%s' "$header" | sed -n 's/.*"langid":"\([^"]*\)".*/\1/p')
+  if [ -n "$carried" ]; then
+    if [ -e "$carried" ]; then identifying=' identifying'
+    else identifying=' identifying a missing file'; lost=$missing; fi
+  fi
   dd bs=1 count=$((samples * 4)) of=/dev/null 2>/dev/null
   [ "$SPAWN" = "${CRASH_ON:-}" ] && exit 3
   [ -n "${DIR:-}" ] && : > "$DIR/running-$SPAWN-$run"
@@ -164,7 +175,7 @@ while IFS= read -r header; do
   elif listed "${BACKEND_ON:-}" "$SPAWN-$run"; then
     printf '{"type":"error","id":%s,"message":"vulkan: device lost","backend":true}\n' "$id"
   else
-    news=''; listed "${RUN_LANGID_FAIL_ON:-}" "$SPAWN-$run" && news=$broken
+    news=$lost; listed "${RUN_LANGID_FAIL_ON:-}" "$SPAWN-$run" && news=$broken
     printf '{"type":"text","id":%s,"text":"%s %s %s%s%s","ms":1%s%s}\n' "$id" "$samples" "${language:-auto}" "${style:-verbatim}" "${preferred:+ preferring $preferred}" "$identifying" "${language:+,\"language\":\"$language\"}" "$news"
   fi
 done
@@ -1719,12 +1730,13 @@ fn a_loaded_models_language_abilities_follow_its_codes_its_catalog_entry_and_the
 #[cfg(unix)]
 #[test]
 fn only_detection_hands_the_worker_the_preferred_languages() {
-    let (_scratch, dictation, _signals, _spawned) = staged(
+    let (scratch, dictation, _signals, _spawned) = staged(
         "preferred",
         json!({"preferredLanguages": ["es", "en-US"]}),
         &[],
         |_| {},
     );
+    place_langid(&scratch.0);
     let detected = dictation.transcribe(&[0.1; 4], None).unwrap();
     assert_eq!(
         detected.text,
@@ -1811,6 +1823,7 @@ fn preferred_languages_hand_the_worker_the_identification_model() {
         &[("LANGUAGES", r#"["en","es"]"#)],
         |_| {},
     );
+    place_langid(&scratch.0);
     // Started with none preferred: no identification model.
     assert_eq!(text(&dictation, 2, None), "2 auto verbatim");
     let args = std::fs::read_to_string(signals.join("args-1")).unwrap();
@@ -2049,6 +2062,7 @@ fn the_language_id_model_is_not_deleted_while_a_worker_holds_it() {
         &[("LANGUAGES", r#"["en","es"]"#)],
         |_| {},
     );
+    place_langid(&scratch.0);
     dictation.preload().unwrap();
     wait_for(&dictation, |status| status.state == EngineState::Loaded);
     let args = std::fs::read_to_string(signals.join("args-1")).unwrap();
@@ -2134,16 +2148,19 @@ fn the_language_id_model_is_not_deleted_during_the_first_run_that_carries_it() {
 
 /// T9t follow-up: while the identification model is being deleted,
 /// preferred languages set again hand neither a run nor a worker started
-/// meanwhile its file (they detect the language as with none preferred);
-/// once the delete ended, runs carry it as usual.
+/// meanwhile its file (they detect the language as with none preferred).
+/// Once the delete ended it is fetched again (review of 9d000b9d,
+/// R3-001/R4-001), and until it is back no run nor worker is handed its
+/// missing path (R3-002); then runs carry it as usual.
 #[cfg(unix)]
 #[test]
 fn nothing_is_handed_the_language_id_model_while_it_is_being_deleted() {
+    let (fetched, fetch) = fetches();
     let (scratch, dictation, signals, _spawned) = staged(
         "langid-while-deleting",
         json!({}),
         &[("LANGUAGES", r#"["en","es"]"#)],
-        |_| {},
+        |parts| parts.fetch = fetch,
     );
     let langid = place_langid(&scratch.0);
     assert_eq!(text(&dictation, 2, None), "2 auto verbatim");
@@ -2159,16 +2176,92 @@ fn nothing_is_handed_the_language_id_model_while_it_is_being_deleted() {
     assert_eq!(text(&dictation, 2, None), "2 auto verbatim");
     let args = std::fs::read_to_string(signals.join("args-2")).unwrap();
     assert!(!args.contains("--langid"), "{args}");
+    downloads_done(&dictation);
+    assert!(!asked_for_langid(&fetched), "{fetched:?}");
     dictation.finish_delete(deletion).unwrap();
     assert!(!langid.exists());
     assert_eq!(
         dictation.status().settings.preferred_languages,
         ["es".to_string()]
     );
+    eventually("the identification model is fetched again", || {
+        asked_for_langid(&fetched)
+    });
+    downloads_done(&dictation);
+    // Not back (this fetch brings nothing): plain detection, on the worker
+    // loaded and on a new one.
+    assert_eq!(text(&dictation, 2, None), "2 auto verbatim");
+    dictation.unload();
+    assert_eq!(text(&dictation, 2, None), "2 auto verbatim");
+    let args = std::fs::read_to_string(signals.join("args-3")).unwrap();
+    assert!(!args.contains("--langid"), "{args}");
+    // Back: carried as usual.
+    place_langid(&scratch.0);
     assert_eq!(
         text(&dictation, 2, None),
         "2 auto verbatim preferring es identifying"
     );
+}
+
+/// Downloads that only record what they were asked for (the targets'
+/// names), bringing nothing.
+fn fetches() -> (Arc<Mutex<Vec<String>>>, Fetch) {
+    let fetched = Arc::new(Mutex::new(Vec::new()));
+    let seen = fetched.clone();
+    let fetch: Fetch = Box::new(move |_, target, _, _| {
+        seen.lock().unwrap().push(target.name().to_string());
+        Ok(())
+    });
+    (fetched, fetch)
+}
+
+/// Whether [`fetches`] was asked for the identification model.
+fn asked_for_langid(fetched: &Mutex<Vec<String>>) -> bool {
+    fetched
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|name| name == catalog::LANGID.id)
+}
+
+/// Review of 9d000b9d: a delete that won't go on puts back the preferred
+/// languages it cleared, kept and told, unmarks the model, and fetches it
+/// when it isn't here.
+#[test]
+fn an_abandoned_language_id_delete_puts_everything_back() {
+    let (fetched, fetch) = fetches();
+    let (scratch, dictation) = setup(
+        "langid-abandoned",
+        json!({"preferredLanguages": ["es", "en"]}),
+        no_worker(fetch),
+    );
+    let told = told_states(&dictation);
+    let deletion = dictation.begin_delete(catalog::LANGID.id).unwrap();
+    assert!(dictation.status().settings.preferred_languages.is_empty());
+    assert_eq!(
+        dictation.begin_delete(catalog::LANGID.id).err(),
+        Some(format!("{} is being deleted", catalog::LANGID.label))
+    );
+    downloads_done(&dictation);
+    assert!(!asked_for_langid(&fetched), "{fetched:?}");
+    dictation.abandon_delete(deletion);
+    let preferred = ["es".to_string(), "en".to_string()];
+    assert_eq!(dictation.status().settings.preferred_languages, preferred);
+    assert_eq!(
+        super::super::load(&scratch.0).unwrap().preferred_languages,
+        preferred
+    );
+    assert!(dictation.lock().deleting.is_empty());
+    assert_eq!(
+        told.lock()
+            .unwrap()
+            .last()
+            .map(|status| status.settings.preferred_languages.clone()),
+        Some(preferred.to_vec())
+    );
+    eventually("the identification model is fetched", || {
+        asked_for_langid(&fetched)
+    });
 }
 
 /// T9t.1: a run an unload left going still holds the identification model
