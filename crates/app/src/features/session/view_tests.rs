@@ -7607,14 +7607,22 @@ fn the_default_bubble_keeps_today_s_geometry(cx: &mut TestAppContext) {
     let stop = cx.debug_bounds("composer-dictation-stop").unwrap();
     let cancel = cx.debug_bounds("composer-dictation-cancel").unwrap();
     let hint = cx.debug_bounds("composer-dictation-hint").unwrap();
-    // Measured before the look could change.
-    assert_eq!(bubble.size, gpui_kit::size(px(471.), px(38.)));
-    assert_eq!(stop.size, gpui_kit::size(px(69.), px(28.)));
+    // Measured before the look could change. What no text decides holds
+    // everywhere: the height, Cancel's icon and the gaps.
+    assert_eq!(bubble.size.height, px(38.));
+    assert_eq!(stop.size.height, px(28.));
     assert_eq!(cancel.size, gpui_kit::size(px(22.), px(22.)));
     assert_eq!(bubble.right() - stop.right(), px(7.));
     assert_eq!(stop.top() - bubble.top(), px(5.));
     assert_eq!(stop.left() - cancel.right(), px(4.));
-    assert_eq!(hint.left() - bubble.left(), px(101.));
+    // The widths follow text (“Stop”, the clock, the hint naming the keys,
+    // which macOS writes as symbols), so they are pinned where they were
+    // measured.
+    if cfg!(not(target_os = "macos")) {
+        assert_eq!(bubble.size.width, px(471.));
+        assert_eq!(stop.size.width, px(69.));
+        assert_eq!(hint.left() - bubble.left(), px(101.));
+    }
     // Today's wave: nine 3 px bars 2 px apart, 20 px tall.
     let wave = cx
         .debug_bounds("composer-dictation-wave")
