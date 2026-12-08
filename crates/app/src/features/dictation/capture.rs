@@ -182,7 +182,7 @@ impl Mic {
 
     /// What fails this microphone's stream as a device error would, for
     /// tests of a take whose microphone fails while it records.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn failer(&self) -> impl Fn(MicError) + use<> {
         let heard = self.heard.clone();
         move |error| lock(&heard).fail(error)
