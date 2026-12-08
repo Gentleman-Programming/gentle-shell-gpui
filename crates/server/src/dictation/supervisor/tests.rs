@@ -213,6 +213,7 @@ fn no_worker(fetch: Fetch) -> Parts {
 }
 
 /// The engine downloaded: its folder with the file an unpacked one has.
+#[cfg(unix)]
 fn install_engine(state: &Path) {
     let dir = fetch::native_dir(state, NATIVE.unwrap());
     std::fs::create_dir_all(&dir).unwrap();
