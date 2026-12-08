@@ -1060,6 +1060,26 @@ impl Workspace {
             self.open_tab(PaneKind::File, path, None, None, window, cx);
             return;
         }
+        if let Some(pane) = self
+            .tab()
+            .and_then(|tab| tab.built_tree())
+            .and_then(|tree| {
+                tree.leaves().into_iter().find(|id| {
+                    self.panes.get(id).is_some_and(|pane| {
+                        pane.item.kind == PaneKind::File
+                            && pane.path.as_ref() == Some(&path)
+                            && pane
+                                .item
+                                .unsaved
+                                .as_ref()
+                                .is_some_and(|unsaved| unsaved(cx))
+                    })
+                })
+            })
+        {
+            self.focus_pane(pane, window, cx);
+            return;
+        }
         if let Some(pane) = self.new_pane(PaneKind::File, path, None, None, window, cx) {
             self.place_preview(pane, window, cx);
         }

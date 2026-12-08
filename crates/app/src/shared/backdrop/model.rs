@@ -6,20 +6,35 @@
 //!   "scene": "moonlit" | "my-scene.js",   // a built-in scene, or a file beside the theme
 //!   "sceneCode": "SCENES.mine = {…}",     // the scene inline (what shared files carry)
 //!   "image": "art.gif" | "data:image/png;base64,…",
+//!   "video": "loop.mp4" | "data:video/mp4;base64,…",
+//!   "videoSpeed": 1,                      // 0.25 to 2
+//!   "loop": true,                         // false holds the last frame
+//!   "fit": "cover" | "contain" | "center" | "tile",
+//!   "position": [0.5, 0.5],               // where the picture anchors, 0 to 1 each
+//!   "parallax": 0.02,                     // how far it drifts with the pointer, 0 to 0.08
 //!   "sky": ["#1a2a5e", "#0d1530"],         // a vertical gradient under everything
 //!   "speed": 1, "cell": 22, "dim": 0.3, "veil": 0.5
 //! }
 //! ```
 //!
+//! A video draws instead of the image, which stays as its poster: it shows
+//! until the first frame and when the video can't play. A `data:` video is
+//! written once to `<app data dir>/backgrounds/` and played from there.
+//! `fit` and `position` place the image and the video alike; `camera` and
+//! `effects` move the image only, and only with `cover`.
+//!
 //! Themes made for claude-desktop-themes (`"wallpaper": "<id>"` with
 //! `<id>.js` beside it, `wall-sky` in `vars`) read the same way.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use base64::Engine as _;
 use gpui_kit::{Image, ImageFormat};
 use serde_json::{Map, Value, json};
+
+pub use gentle_core::backdrop_layout::Fit;
+use gentle_core::backdrop_layout::MAX_PARALLAX;
 
 /// The extension of a shared theme: one JSON file with its scene and image inside.
 pub const SHARE_EXTENSION: &str = "gentletheme";
@@ -28,6 +43,8 @@ pub const SHARE_EXTENSION: &str = "gentletheme";
 const MAX_SCENE: u64 = 1 << 20;
 /// Larger images are refused.
 const MAX_IMAGE: u64 = 25 << 20;
+/// Larger videos are refused.
+pub const MAX_VIDEO: u64 = 64 << 20;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Backdrop {
@@ -50,17 +67,66 @@ pub struct Backdrop {
     /// How much the middle of the window, where the conversation is, is
     /// calmed toward the background (the sides stay lively), 0 to 1.
     pub veil: f32,
+    /// A video drawn instead of the image (`video`); the image is its poster.
+    pub video: Option<VideoSource>,
+    /// How the image and the video fill the window.
+    pub fit: Fit,
+    /// Where they anchor (or what part stays when cropped), 0 to 1 each.
+    pub position: (f32, f32),
+    /// The share of the window they drift with the pointer, 0 (still) to
+    /// [`MAX_PARALLAX`].
+    pub parallax: f32,
 }
 
 impl Backdrop {
-    /// Whether it animates: a scene, or a picture that a camera or effects
-    /// move (those run on an empty scene's clock).
-    pub fn moves(&self) -> bool {
-        self.scene.is_some()
-            || (self.image.is_some()
-                && self.image_size.is_some()
-                && (self.camera.is_some() || !self.effects.is_empty()))
+    /// A backdrop with nothing to draw yet, and the numbers a theme file
+    /// that doesn't set them reads as.
+    pub fn empty() -> Self {
+        Self {
+            scene: None,
+            image: None,
+            image_size: None,
+            camera: None,
+            effects: Vec::new(),
+            sky: Vec::new(),
+            speed: 1.,
+            cell: 22.,
+            dim: 0.,
+            veil: 0.5,
+            video: None,
+            fit: Fit::Cover,
+            position: (0.5, 0.5),
+            parallax: 0.,
+        }
     }
+
+    /// Whether it animates: a scene, a video, or a picture that a camera or
+    /// effects move (those run on an empty scene's clock).
+    pub fn moves(&self) -> bool {
+        self.scene.is_some() || self.video.is_some() || self.picture_moves()
+    }
+
+    /// Whether a camera or effects move the picture itself.
+    pub fn picture_moves(&self) -> bool {
+        self.image.is_some()
+            && self.image_size.is_some()
+            && (self.camera.is_some() || !self.effects.is_empty())
+    }
+}
+
+/// A video file to play behind the panes, and how.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoSource {
+    pub path: PathBuf,
+    /// Playback rate, 0.25 to 2.
+    pub speed: f32,
+    /// Start again at the end; otherwise hold the last frame.
+    pub looping: bool,
+}
+
+impl VideoSource {
+    /// The slowest and fastest a video plays.
+    pub const SPEEDS: (f32, f32) = (0.25, 2.);
 }
 
 /// An effect on a region of the picture itself, the way Wallpaper Engine's
@@ -288,6 +354,101 @@ fn file_image(path: &Path) -> Option<Image> {
     Some(Image::from_bytes(format, read_limited(path, MAX_IMAGE)?))
 }
 
+/// An image's size in pixels, read from its header.
+fn image_size(image: &Image) -> Option<(f32, f32)> {
+    imagesize::blob_size(&image.bytes)
+        .ok()
+        .map(|size| (size.width as f32, size.height as f32))
+}
+
+/// A picture read from disk, with its size when it could be read.
+pub(super) type Picture = (Arc<Image>, Option<(f32, f32)>);
+
+/// The picture at `path` (anywhere on disk: the person chose it) and its
+/// size, when it is an image the app reads and not too big.
+pub(super) fn picture_at(path: &Path) -> Option<Picture> {
+    let image = file_image(path)?;
+    let size = image_size(&image);
+    Some((Arc::new(image), size))
+}
+
+/// The video formats a theme may carry: extension and MIME type.
+const VIDEO_TYPES: [(&str, &str); 4] = [
+    ("mp4", "video/mp4"),
+    ("mov", "video/quicktime"),
+    ("m4v", "video/x-m4v"),
+    ("webm", "video/webm"),
+];
+
+/// Where videos that themes carry inline are written to be played:
+/// `<app data dir>/backgrounds/` (`shared::data_dir`).
+pub fn backgrounds_dir() -> Option<PathBuf> {
+    crate::shared::data_dir::app().map(|dir| dir.join("backgrounds"))
+}
+
+/// A video file beside the theme, when it is one and not too big.
+fn file_video(dir: Option<&Path>, name: &str) -> Option<PathBuf> {
+    let path = beside(dir, name)?;
+    (crate::platform::video::is_video(&path) && std::fs::metadata(&path).ok()?.len() <= MAX_VIDEO)
+        .then_some(path)
+}
+
+/// `data:<video mime>;base64,<data>` written to a file in `into`, named by
+/// a hash of the data so the same video is written once; its path. `None`
+/// for another type, broken data or more than [`MAX_VIDEO`].
+fn data_video(uri: &str, into: &Path) -> Option<PathBuf> {
+    use sha2::{Digest as _, Sha256};
+    let (meta, data) = uri.strip_prefix("data:")?.split_once(',')?;
+    let mime = meta.strip_suffix(";base64")?;
+    let (extension, _) = VIDEO_TYPES
+        .iter()
+        .find(|(_, m)| m.eq_ignore_ascii_case(mime))?;
+    let data = data.trim();
+    // Base64 is 4 characters per 3 bytes: refuse before decoding.
+    if data.len() as u64 / 4 * 3 > MAX_VIDEO + 3 {
+        return None;
+    }
+    let hash: String = Sha256::digest(data.as_bytes())[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let path = into.join(format!("{hash}.{extension}"));
+    if path.is_file() {
+        return Some(path);
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .ok()
+        .filter(|bytes| bytes.len() as u64 <= MAX_VIDEO)?;
+    std::fs::create_dir_all(into).ok()?;
+    // Through a temporary file, so a half-written video is never played.
+    let temp = into.join(format!("{hash}.{}.tmp", std::process::id()));
+    let written = std::fs::write(&temp, bytes).and_then(|()| std::fs::rename(&temp, &path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+        return None;
+    }
+    Some(path)
+}
+
+/// The video file at `path` as a `data:` URI, or why it can't be one.
+fn video_uri(path: &Path) -> Result<String, String> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let extension = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let (_, mime) = VIDEO_TYPES
+        .iter()
+        .find(|(e, _)| *e == extension)
+        .ok_or_else(|| format!("{name} isn't a video themes can carry"))?;
+    let bytes = read_limited(path, MAX_VIDEO)
+        .ok_or_else(|| format!("the video {name} is missing or bigger than 64 MB"))?;
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Ok(format!("data:{mime};base64,{data}"))
+}
+
 /// A scene by name: a `.js` file beside the theme, else a built-in one.
 fn named_scene(name: &str, dir: Option<&Path>) -> Option<SceneCode> {
     let file = if name.ends_with(".js") {
@@ -312,10 +473,20 @@ fn named_scene(name: &str, dir: Option<&Path>) -> Option<SceneCode> {
 
 /// The backdrop of a theme file's JSON, or `None` when it has none.
 /// `resolve` reads a color as the theme does (hex or a var name); `dir` is
-/// the theme file's folder, where its scene and image files are.
+/// the theme file's folder, where its scene, image and video files are.
 pub fn parse(
     theme: &Value,
     dir: Option<&Path>,
+    resolve: impl Fn(&Value) -> Option<u32>,
+) -> Option<Backdrop> {
+    parse_with(theme, dir, backgrounds_dir().as_deref(), resolve)
+}
+
+/// [`parse`], writing an inline video to `videos`.
+fn parse_with(
+    theme: &Value,
+    dir: Option<&Path>,
+    videos: Option<&Path>,
     resolve: impl Fn(&Value) -> Option<u32>,
 ) -> Option<Backdrop> {
     let empty = Value::Object(Map::new());
@@ -348,17 +519,36 @@ pub fn parse(
             .map(hex_colors)
             .unwrap_or_default(),
     };
-    if scene.is_none() && image.is_none() && sky.is_empty() {
+    let video = text("video").and_then(|video| {
+        let path = if video.starts_with("data:") {
+            data_video(video, videos?)?
+        } else {
+            file_video(dir, video)?
+        };
+        let (slowest, fastest) = VideoSource::SPEEDS;
+        Some(VideoSource {
+            path,
+            speed: background
+                .get("videoSpeed")
+                .and_then(Value::as_f64)
+                .map_or(1., |n| (n as f32).clamp(slowest, fastest)),
+            looping: background
+                .get("loop")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+        })
+    });
+    if scene.is_none() && image.is_none() && video.is_none() && sky.is_empty() {
         return None;
     }
     let number = |key: &str| field(key).and_then(Value::as_f64).map(|n| n as f32);
-    let image_size = image
-        .as_ref()
-        .and_then(|image| imagesize::blob_size(&image.bytes).ok())
-        .map(|size| (size.width as f32, size.height as f32));
+    let fit = text("fit").and_then(Fit::from_id).unwrap_or_default();
+    let image_size = image.as_ref().and_then(image_size);
+    // The camera and effects work on a picture that covers the window.
+    let movable = image_size.filter(|_| fit == Fit::Cover);
     let camera = background
         .get("camera")
-        .filter(|_| image_size.is_some())
+        .filter(|_| movable.is_some())
         .and_then(Value::as_object)
         .map(|camera| {
             let get = |key: &str| camera.get(key).and_then(Value::as_f64).map(|n| n as f32);
@@ -378,7 +568,7 @@ pub fn parse(
         });
     let effects = background
         .get("effects")
-        .filter(|_| image_size.is_some())
+        .filter(|_| movable.is_some())
         .and_then(Value::as_array)
         .map(|list| list.iter().filter_map(effect).take(MAX_EFFECTS).collect())
         .unwrap_or_default();
@@ -393,11 +583,29 @@ pub fn parse(
         cell: number("cell").unwrap_or(22.).clamp(10., 40.),
         dim: number("dim").unwrap_or(0.).clamp(0., 0.9),
         veil: number("veil").unwrap_or(0.5).clamp(0., 1.),
+        video,
+        fit,
+        position: position(background.get("position")),
+        parallax: background
+            .get("parallax")
+            .and_then(Value::as_f64)
+            .map_or(0., |n| (n as f32).clamp(0., MAX_PARALLAX)),
     })
 }
 
+/// `[x, y]`, each 0 to 1 (the middle when missing).
+pub(super) fn position(value: Option<&Value>) -> (f32, f32) {
+    let at = |i: usize| {
+        value
+            .and_then(|v| v.get(i))
+            .and_then(Value::as_f64)
+            .map_or(0.5, |n| (n as f32).clamp(0., 1.))
+    };
+    (at(0), at(1))
+}
+
 /// The theme file `text` (in `dir`) as one self-contained file to share:
-/// its scene and image are put inside, and a claude-desktop-themes
+/// its scene, image and video are put inside, and a claude-desktop-themes
 /// `wallpaper` becomes a `background`.
 pub fn bundle(text: &str, dir: &Path) -> Result<String, String> {
     let mut theme: Value =
@@ -444,6 +652,13 @@ pub fn bundle(text: &str, dir: &Path) -> Result<String, String> {
             "image".into(),
             Value::String(format!("data:{};base64,{data}", image.format.mime_type())),
         );
+    }
+    if let Some(Value::String(name)) = background.get("video").cloned()
+        && !name.starts_with("data:")
+    {
+        let path = beside(Some(dir), &name)
+            .ok_or_else(|| format!("the video {name} isn't beside the theme"))?;
+        background.insert("video".into(), Value::String(video_uri(&path)?));
     }
     if !background.is_empty() {
         object.insert("background".into(), Value::Object(background));
@@ -496,10 +711,14 @@ mod tests {
             .and_then(|h| u32::from_str_radix(h, 16).ok())
     }
 
+    /// A fresh folder per call: tests run in parallel, and two calls in the
+    /// same nanosecond must not share (and delete) one folder.
     fn temp() -> std::path::PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "gsg-backdrop-{}-{}",
+            "gsg-backdrop-{}-{}-{}",
             std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -591,6 +810,128 @@ mod tests {
         assert_eq!(file_stem("  Sakura Dusk!! v2 "), "sakura-dusk-v2");
         assert_eq!(file_stem("Ñandú"), "ñandú");
         assert_eq!(file_stem("///"), "theme");
+    }
+
+    #[test]
+    fn reads_a_video_and_how_it_fills_the_window() {
+        let dir = temp();
+        std::fs::write(dir.join("loop.mp4"), b"not really a video").unwrap();
+        let png = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=")
+            .unwrap();
+        std::fs::write(dir.join("art.png"), &png).unwrap();
+        let theme = json!({"background": {
+            "video": "loop.mp4", "image": "art.png", "videoSpeed": 9, "loop": false,
+            "fit": "Contain", "position": [-1, 0.25], "parallax": 1,
+            "camera": {}, "effects": [{"type": "flow", "region": [[0, 0], [1, 0], [1, 1]]}]
+        }});
+        let backdrop = parse(&theme, Some(&dir), resolve).unwrap();
+        let video = backdrop.video.clone().unwrap();
+        assert_eq!(video.path, dir.join("loop.mp4"));
+        assert_eq!((video.speed, video.looping), (2., false), "clamped");
+        assert_eq!(backdrop.fit, Fit::Contain);
+        assert_eq!(backdrop.position, (0., 0.25));
+        assert_eq!(backdrop.parallax, MAX_PARALLAX);
+        // The image stays as the poster; camera and effects need `cover`.
+        assert!(backdrop.image.is_some());
+        assert_eq!((backdrop.camera, backdrop.effects.len()), (None, 0));
+        let mut covering = theme.clone();
+        covering["background"]["fit"] = json!("cover");
+        let covering = parse(&covering, Some(&dir), resolve).unwrap();
+        assert!(covering.camera.is_some() && covering.effects.len() == 1);
+        assert!(backdrop.moves(), "a video moves");
+
+        // Only a video beside the theme, of a video type.
+        std::fs::write(dir.join("notes.txt"), b"x").unwrap();
+        for name in ["notes.txt", "../loop.mp4", "gone.mp4"] {
+            let theme = json!({"background": {"video": name}});
+            assert_eq!(parse(&theme, Some(&dir), resolve), None, "{name}");
+        }
+        // Defaults: cover, centered, still, normal speed, looping.
+        let plain = parse(
+            &json!({"background": {"video": "loop.mp4"}}),
+            Some(&dir),
+            resolve,
+        )
+        .unwrap();
+        assert_eq!(
+            (plain.fit, plain.position, plain.parallax),
+            (Fit::Cover, (0.5, 0.5), 0.)
+        );
+        assert_eq!(plain.video.map(|v| (v.speed, v.looping)), Some((1., true)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_inline_video_is_written_once_and_refused_when_too_big() {
+        let videos = temp();
+        let uri = format!(
+            "data:video/webm;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(b"webm bytes")
+        );
+        let path = data_video(&uri, &videos).unwrap();
+        assert_eq!(path.extension().unwrap(), "webm");
+        assert_eq!(std::fs::read(&path).unwrap(), b"webm bytes");
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(
+            data_video(&uri, &videos).unwrap(),
+            path,
+            "same data, same file"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            modified,
+            "not written again"
+        );
+        assert_eq!(
+            std::fs::read_dir(&videos).unwrap().count(),
+            1,
+            "no leftovers"
+        );
+
+        assert_eq!(data_video("data:image/png;base64,AAAA", &videos), None);
+        assert_eq!(data_video("data:video/mp4;base64,%%%", &videos), None);
+        let huge = format!(
+            "data:video/mp4;base64,{}",
+            "A".repeat((MAX_VIDEO / 3 * 4 + 8) as usize)
+        );
+        assert_eq!(data_video(&huge, &videos), None);
+        std::fs::remove_dir_all(videos).unwrap();
+    }
+
+    #[test]
+    fn a_shared_file_carries_its_video_and_plays_it_back() {
+        let dir = temp();
+        let bytes = b"\x00\x00\x00\x18ftypmp42 a tiny movie".to_vec();
+        std::fs::write(dir.join("loop.mov"), &bytes).unwrap();
+        let text = r#"{"name": "Film", "background": {"video": "loop.mov", "fit": "tile"}}"#;
+        let shared = bundle(text, &dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let value: Value = serde_json::from_str(&shared).unwrap();
+        let uri = value
+            .pointer("/background/video")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert!(uri.starts_with("data:video/quicktime;base64,"), "{uri}");
+        let videos = temp();
+        let backdrop = parse_with(&value, None, Some(&videos), resolve).unwrap();
+        let video = backdrop.video.unwrap();
+        assert_eq!(video.path.parent(), Some(videos.as_path()));
+        assert_eq!(video.path.extension().unwrap(), "mov");
+        assert_eq!(std::fs::read(&video.path).unwrap(), bytes);
+        assert_eq!(backdrop.fit, Fit::Tile);
+        std::fs::remove_dir_all(videos).unwrap();
+
+        // A video that isn't beside the theme can't be shared.
+        let dir = temp();
+        let missing = bundle(
+            r#"{"name": "x", "background": {"video": "gone.mp4"}}"#,
+            &dir,
+        );
+        assert!(missing.is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

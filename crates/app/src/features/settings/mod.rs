@@ -109,6 +109,8 @@ pub struct SettingsView {
     _job: Task<()>,
     /// The Appearance sliders: transparency, blur, opacity.
     glass: theme::GlassSliders,
+    /// The custom background's sliders and its last pick's note.
+    custom_background: theme::BackgroundControls,
     /// Panel borders' custom color picker.
     panel_border_color: theme::PanelBorderColor,
     /// Pending background-helper policy command and its feedback.
@@ -302,6 +304,7 @@ impl SettingsView {
             load: loading::SnapshotLoad::default(),
             _job: Task::ready(()),
             glass: theme::GlassSliders::new(cx),
+            custom_background: theme::BackgroundControls::new(cx),
             panel_border_color: theme::PanelBorderColor::new(window, cx),
             background: background::BackgroundUiState::default(),
             shell_update: upgrade::ShellUpdateUiState::default(),

@@ -168,8 +168,12 @@ impl Global for Remote {}
 /// one beside its own program (the installers put it there), else one on
 /// the PATH. With it, what its environment needs: an isolated app
 /// (`GENTLE_SHELL_GPUI_DATA_DIR`) gets a server of its own, in its folder.
-/// Without it, how to get it: a development build (the app's folder is
-/// Cargo's, which keeps its `.cargo-lock` there) builds it.
+/// Without it, an installed app downloads it beside itself from its own
+/// release, once per run (`app_update::repair_server`): an update by
+/// 0.1.31's updater brought only the app. Else how to get it: a
+/// development build (the app's folder is Cargo's, which keeps its
+/// `.cargo-lock` there) builds it. Blocking: it runs on the thread that
+/// reaches this machine.
 pub(crate) fn this_machine_server() -> anyhow::Result<(PathBuf, Vec<(String, std::ffi::OsString)>)>
 {
     let name = if cfg!(windows) {
@@ -184,14 +188,16 @@ pub(crate) fn this_machine_server() -> anyhow::Result<(PathBuf, Vec<(String, std
         .as_deref()
         .map(|dir| dir.join(name))
         .filter(|program| program.is_file());
-    let program = beside
-        .or_else(|| pi_rpc::find_program("gentle-shell-server"))
-        .ok_or_else(|| {
-            let cargo_build = folder
-                .as_deref()
-                .is_some_and(|dir| dir.join(".cargo-lock").is_file());
-            anyhow::anyhow!(gentle_core::remote_machines::server_missing(cargo_build))
-        })?;
+    let program = match beside.or_else(|| pi_rpc::find_program("gentle-shell-server")) {
+        Some(program) => program,
+        None if folder
+            .as_deref()
+            .is_some_and(|dir| dir.join(".cargo-lock").is_file()) =>
+        {
+            anyhow::bail!(gentle_core::remote_machines::server_missing(true))
+        }
+        None => crate::features::app_update::repair_server().map_err(anyhow::Error::msg)?,
+    };
     let mut env = Vec::new();
     if data_dir::overridden()
         && let Some(dir) = data_dir::app()

@@ -378,7 +378,7 @@ fn preset_card(
                         .text_color(ui::fg())
                         .child(preset.label()),
                 )
-                .when(preset == LayoutPreset::Minimal, |d| {
+                .when(preset == LayoutPreset::Expanded, |d| {
                     d.child(ui::chip(default_chip, ui::muted()))
                 })
                 .when(selected, |d| {
