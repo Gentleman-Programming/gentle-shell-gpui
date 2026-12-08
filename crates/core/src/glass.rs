@@ -99,9 +99,44 @@ pub fn window_backdrop(opaque: bool, windows: bool, desktop_blur: bool) -> Windo
     }
 }
 
+/// Whether the desktop blur switch is offered: Windows (acrylic), macOS
+/// and a Linux window on native Wayland can blur what lies behind the
+/// window; on X11 (XWayland included) the system never blurs, so the
+/// switch would do nothing.
+pub fn desktop_blur_offered(linux: bool, wayland: bool) -> bool {
+    !linux || wayland
+}
+
+/// Whether any of the desktop shows through the window: not with a solid
+/// (or OLED) theme, nor with no transparency. When it doesn't, the desktop
+/// blur switch has nothing to blur.
+pub fn desktop_shows_through(solid: bool, transparency: f32) -> bool {
+    !solid && transparency > 0.
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_desktop_blur_switch_is_offered_where_the_system_can_blur() {
+        assert!(desktop_blur_offered(false, false), "Windows and macOS");
+        assert!(desktop_blur_offered(true, true), "Linux on native Wayland");
+        assert!(
+            !desktop_blur_offered(true, false),
+            "Linux on X11 or XWayland never blurs"
+        );
+    }
+
+    #[test]
+    fn the_desktop_shows_through_only_some_transparent_glass() {
+        assert!(desktop_shows_through(false, 0.6));
+        assert!(desktop_shows_through(false, 0.01));
+        assert!(!desktop_shows_through(false, 0.), "no transparency");
+        assert!(!desktop_shows_through(false, -1.));
+        assert!(!desktop_shows_through(false, f32::NAN));
+        assert!(!desktop_shows_through(true, 0.6), "a solid or OLED theme");
+    }
 
     #[test]
     fn turning_desktop_blur_off_shows_the_desktop_sharp() {

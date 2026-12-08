@@ -16,7 +16,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -313,6 +313,22 @@ impl SettingsView {
             _ => language::text(cx, "settings.appearance.theme.blur_hint"),
         };
         let scene_stopped = language::text(cx, "settings.appearance.theme.scene_stopped");
+        // The desktop blur only where the system blurs, and only usable
+        // while some of the desktop shows through the window.
+        let desktop_blur_offered = gentle_core::glass::desktop_blur_offered(
+            cfg!(target_os = "linux"),
+            crate::platform::display::window()
+                == gentle_core::display_server::DisplayServer::Wayland,
+        );
+        let desktop_shows = gentle_core::glass::desktop_shows_through(
+            active.solid || active.oled,
+            glass.transparency,
+        );
+        let desktop_blur_note = if desktop_shows {
+            language::text(cx, "settings.appearance.theme.desktop_blur_hint")
+        } else {
+            language::text(cx, "settings.appearance.theme.desktop_blur_nothing_shows")
+        };
         section(
             IconName::Droplets,
             language::text(cx, "settings.appearance.theme.window_interface"),
@@ -324,6 +340,21 @@ impl SettingsView {
             language::text(cx, "settings.appearance.theme.transparency_hint"),
             true,
         ))
+        .when(desktop_blur_offered, |d| {
+            d.child(setting(
+                language::text(cx, "settings.appearance.theme.desktop_blur"),
+                Some(desktop_blur_note.into()),
+                switch(
+                    "desktop-blur",
+                    themes::desktop_blur(),
+                    cx.listener(|_, on: &bool, _, cx| {
+                        themes::set_desktop_blur(*on, cx);
+                        cx.notify();
+                    }),
+                )
+                .disabled(!desktop_shows),
+            ))
+        })
         .child(glass_row(
             language::text(cx, "settings.appearance.theme.blur"),
             &self.glass.blur,
@@ -337,18 +368,6 @@ impl SettingsView {
             glass.opacity,
             language::text(cx, "settings.appearance.theme.opacity_hint"),
             true,
-        ))
-        .child(setting(
-            language::text(cx, "settings.appearance.theme.desktop_blur"),
-            Some(language::text(cx, "settings.appearance.theme.desktop_blur_hint").into()),
-            switch(
-                "desktop-blur",
-                themes::desktop_blur(),
-                cx.listener(|_, on: &bool, _, cx| {
-                    themes::set_desktop_blur(*on, cx);
-                    cx.notify();
-                }),
-            ),
         ))
         // Only a theme with decorations has something to hide.
         .when(active.background.is_some(), |d| {
