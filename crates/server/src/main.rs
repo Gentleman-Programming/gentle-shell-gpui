@@ -106,6 +106,9 @@ fn main() -> ExitCode {
             print!("{USAGE}");
             Ok(())
         }
+        // Not in the help: the server starts it for dictation
+        // (`dictation/worker.rs`), and its stdout carries the protocol.
+        "dictation-worker" => dictation::worker::run_worker(&arguments()),
         other => run(other),
     };
     match result {

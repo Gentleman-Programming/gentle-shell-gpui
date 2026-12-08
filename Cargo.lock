@@ -2460,6 +2460,7 @@ dependencies = [
  "dunce",
  "flate2",
  "httparse",
+ "libloading",
  "pi-rpc",
  "ring",
  "serde_json",

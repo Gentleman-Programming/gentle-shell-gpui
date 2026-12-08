@@ -5,6 +5,8 @@
 
 pub mod catalog;
 pub mod fetch;
+mod ffi;
+pub mod worker;
 
 use std::path::Path;
 
