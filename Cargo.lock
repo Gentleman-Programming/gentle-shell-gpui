@@ -2458,11 +2458,14 @@ dependencies = [
  "async-channel",
  "base64 0.22.1",
  "dunce",
+ "flate2",
  "httparse",
  "pi-rpc",
  "ring",
  "serde_json",
+ "sha2 0.11.1",
  "subtle",
+ "tar",
  "ureq",
 ]
 

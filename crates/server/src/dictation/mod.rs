@@ -3,6 +3,9 @@
 //! `<state>/dictation.json`, changed only by this machine's own clients
 //! (`dictation` in `pi_rpc::remote::relay`), because the model runs here.
 
+pub mod catalog;
+pub mod fetch;
+
 use std::path::Path;
 
 use anyhow::Result;

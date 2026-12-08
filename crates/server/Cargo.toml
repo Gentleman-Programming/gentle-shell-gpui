@@ -29,4 +29,7 @@ httparse = "1.10"
 # service, with the platform's certificates. Both already in Cargo.lock
 # through pi-rpc and the app.
 base64 = "0.22"
+flate2 = "1"
+sha2 = "0.11"
+tar = "0.4"
 ureq = { version = "3", features = ["platform-verifier"] }
