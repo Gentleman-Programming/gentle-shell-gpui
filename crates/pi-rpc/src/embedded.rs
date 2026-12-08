@@ -97,9 +97,11 @@ impl EmbeddedInstall {
     /// its gentle-pi config folder (else `~/.pi/gentle-ai`) and no
     /// self-update; npm's global prefix (else its Node's folder, inside
     /// `shell/`) and cache (else `~/.npm`); Gentle Tower's sessions folder
-    /// (else `~/.gentle-shell/tower/sessions`); the Engram it ships, when it
-    /// ships one, for gentle-ai (which would install one) and gentle-engram.
-    /// Memory itself stays the user's Engram (its data folder and server).
+    /// (else `~/.gentle-shell/tower/sessions`); when it ships an Engram, the
+    /// Engram it runs ([`Self::engram_for_launch`]: the shipped one, or the
+    /// user's when newer) for gentle-ai (which would install one) and
+    /// gentle-engram. Memory itself stays the user's Engram (its data
+    /// folder and server).
     /// `PATH` = its Node's folder, then `path` (the app's PATH), then the
     /// global prefix's commands, last so a tool installed with
     /// `npm install -g` from a session runs without shadowing one the user
@@ -120,6 +122,11 @@ impl EmbeddedInstall {
     }
 
     pub(crate) fn env(&self, path: &OsStr) -> Vec<(String, OsString)> {
+        self.env_with(path, self.engram_for_launch(path).as_deref())
+    }
+
+    /// [`Self::env`] naming `engram` as the Engram to run.
+    fn env_with(&self, path: &OsStr, engram: Option<&Path>) -> Vec<(String, OsString)> {
         let homes = self.homes();
         let own = self.node.parent().map(Path::to_path_buf);
         let path = crate::launch::merge_dirs(
@@ -128,8 +135,9 @@ impl EmbeddedInstall {
                 .chain([self.npm_global_bin()]),
         )
         .unwrap_or_else(|| path.to_os_string());
-        let engram = self.engram().into_iter().flat_map(|engram| {
-            ["GENTLE_AI_ENGRAM_BIN", "ENGRAM_BIN"].map(|key| (key, engram.clone().into_os_string()))
+        let engram = engram.into_iter().flat_map(|engram| {
+            ["GENTLE_AI_ENGRAM_BIN", "ENGRAM_BIN"]
+                .map(|key| (key, engram.as_os_str().to_os_string()))
         });
         [
             ("GENTLE_SHELL_HOME", homes.agent.clone().into_os_string()),
@@ -161,6 +169,193 @@ impl EmbeddedInstall {
         .chain(engram)
         .map(|(key, value)| (key.to_string(), value))
         .collect()
+    }
+}
+
+// ── The Engram it runs (S15) ───────────────────────────────────────────────
+
+/// The Engram the embedded Shell runs: the one it ships, or the user's own
+/// when that one is strictly newer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbeddedEngram {
+    pub path: PathBuf,
+    /// `X.Y.Z` (no `v`); `None` when unknown.
+    pub version: Option<String>,
+    /// The one in `shell/engram/`.
+    pub shipped: bool,
+}
+
+/// The Engram the embedded Shell runs, resolved now (the user's Engram
+/// found on the app's search PATH, asked its version once per binary
+/// build), or `None` without an embedded Shell that ships one. It may run
+/// `engram version` (up to [`PROBE_TIMEOUT`]): call it off the UI thread.
+/// The tab starts after it use its answer ([`USER_VERSIONS`]).
+pub fn embedded_engram() -> Option<EmbeddedEngram> {
+    crate::launch::chosen_embedded_install()?.resolve_engram()
+}
+
+/// How long `engram version` may take.
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// `engram version` per user binary, while its stamp is unchanged.
+static USER_VERSIONS: crate::file_cache::FileCache<Option<String>> =
+    crate::file_cache::FileCache::new(8);
+/// Set while a background `engram version` runs, so a burst of tab starts
+/// starts one.
+static PROBING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the user's Engram (version `user`) runs instead of the shipped
+/// one (`shipped`): only when both are known and it is strictly newer
+/// (numerically; `1.2` = `1.2.0`, a prerelease counts as its release).
+fn user_engram_wins(shipped: Option<&str>, user: Option<&str>) -> bool {
+    match (shipped.and_then(engram_core), user.and_then(engram_core)) {
+        (Some(mut shipped), Some(mut user)) => {
+            let len = shipped.len().max(user.len());
+            shipped.resize(len, 0);
+            user.resize(len, 0);
+            user > shipped
+        }
+        _ => false,
+    }
+}
+
+fn engram_core(version: &str) -> Option<Vec<u64>> {
+    version_core(version.strip_prefix('v').unwrap_or(version))
+}
+
+/// The version in `engram version`'s output: its first line's last word,
+/// without a `v`, when it is a version.
+fn engram_version_word(text: &str) -> Option<String> {
+    let word = text.lines().next()?.split_whitespace().last()?;
+    let version = word.strip_prefix('v').unwrap_or(word);
+    engram_core(version).map(|_| version.to_string())
+}
+
+/// The shipped Engram's version, as `build.sh` recorded it in
+/// [`MARKER`]: read, never run.
+fn shipped_engram_version(root: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(root.join(MARKER)).ok()?;
+    let payload: serde_json::Value = serde_json::from_str(&text).ok()?;
+    payload["engram"].as_str().map(str::to_string)
+}
+
+/// The shipped Engram at `shipped` (version `shipped_version`), unless
+/// `user` (the user's, `None` when not found; the shipped binary itself is
+/// not one) answers `version_of` with a strictly newer version.
+fn choose_engram(
+    shipped: &Path,
+    shipped_version: Option<String>,
+    user: Option<PathBuf>,
+    version_of: impl FnOnce(&Path) -> Option<String>,
+) -> EmbeddedEngram {
+    let same = |path: &Path| {
+        let real = |path: &Path| dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        real(path) == real(shipped)
+    };
+    if let Some(user) = user.filter(|user| !same(user)) {
+        let version = version_of(&user);
+        if user_engram_wins(shipped_version.as_deref(), version.as_deref()) {
+            return EmbeddedEngram {
+                path: user,
+                version,
+                shipped: false,
+            };
+        }
+    }
+    EmbeddedEngram {
+        path: shipped.to_path_buf(),
+        version: shipped_version,
+        shipped: true,
+    }
+}
+
+/// `probe(path)`, cached while `path`'s stamp (modification time and size)
+/// is unchanged: an update that replaces the binary asks again. A binary
+/// that can't be stat'ed is not run.
+fn user_engram_version(path: &Path, probe: impl FnOnce(&Path) -> Option<String>) -> Option<String> {
+    // Stat before running, so a change mid-run only costs another run later.
+    let stamp = crate::file_cache::Stamp::of(path)?;
+    USER_VERSIONS.get_or_insert_with(path, stamp, || probe(path))
+}
+
+/// `<path> version`, given `timeout` to answer.
+fn probe_engram_version(path: &Path, timeout: std::time::Duration) -> Option<String> {
+    let mut command = crate::command(path);
+    command
+        .arg("version")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let (_, stdout) = crate::launch::output_within(&mut command, timeout)?;
+    engram_version_word(&stdout)
+}
+
+/// `Some(version)` when `user_engram_version` already knows `path` at its
+/// current stamp; `None` when it would have to run it.
+fn cached_user_engram_version(path: &Path) -> Option<Option<String>> {
+    let stamp = crate::file_cache::Stamp::of(path)?;
+    USER_VERSIONS.get(path, stamp)
+}
+
+/// `engram` on `path` (a PATH value).
+fn engram_on(path: &OsStr) -> Option<PathBuf> {
+    which::which_in("engram", Some(path), std::env::temp_dir()).ok()
+}
+
+/// Asks `user` its version on a thread of its own, for the tab starts
+/// after this one; skipped while another runs.
+fn probe_in_background(user: PathBuf) {
+    use std::sync::atomic::Ordering;
+    if PROBING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("embedded-engram".into())
+        .spawn(move || {
+            user_engram_version(&user, |user| probe_engram_version(user, PROBE_TIMEOUT));
+            PROBING.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        PROBING.store(false, Ordering::Release);
+    }
+}
+
+impl EmbeddedInstall {
+    /// [`choose_engram`] for its shipped Engram and the user's `engram`
+    /// found as the app finds programs, asked its version when not known.
+    fn resolve_engram(&self) -> Option<EmbeddedEngram> {
+        let shipped = self.engram()?;
+        Some(choose_engram(
+            &shipped,
+            shipped_engram_version(&self.root),
+            crate::launch::find_program("engram"),
+            |user| user_engram_version(user, |user| probe_engram_version(user, PROBE_TIMEOUT)),
+        ))
+    }
+
+    /// The Engram a tab start whose child gets `path` as its PATH names:
+    /// [`choose_engram`] with the user's `engram` on that PATH (the app's
+    /// toolchain folders first, in the app and in `gentle-shell-server`),
+    /// never waiting for `engram version`. Finding it only stats the PATH's
+    /// folders, and its version comes from [`USER_VERSIONS`]; a binary not
+    /// asked yet (new, or replaced since) counts as unknown, so the shipped
+    /// one runs, and is asked in the background for the tab starts after.
+    fn engram_for_launch(&self, path: &OsStr) -> Option<PathBuf> {
+        let shipped = self.engram()?;
+        let mut unasked = None;
+        let chosen = choose_engram(
+            &shipped,
+            shipped_engram_version(&self.root),
+            engram_on(path),
+            |user| {
+                cached_user_engram_version(user).unwrap_or_else(|| {
+                    unasked = Some(user.to_path_buf());
+                    None
+                })
+            },
+        );
+        if let Some(user) = unasked {
+            probe_in_background(user);
+        }
+        Some(chosen.path)
     }
 }
 
@@ -1003,6 +1198,255 @@ mod tests {
         let found = install_at(&exe, home, false, false).unwrap();
         assert_eq!(found.engram(), None);
         assert_eq!(env_of(&found.env(OsStr::new("")), "ENGRAM_BIN"), None);
+    }
+
+    /// S15: the user's Engram runs only when strictly newer than the
+    /// shipped one; equal, older, unknown or no user Engram keeps the
+    /// shipped one, and so does a shipped one of unknown version.
+    #[test]
+    fn the_users_engram_wins_only_when_newer() {
+        let wins = |shipped: Option<&str>, user: Option<&str>| user_engram_wins(shipped, user);
+        assert!(wins(Some("3.7.2"), Some("3.8.0")), "newer");
+        assert!(wins(Some("3.7.2"), Some("v3.7.10")), "numeric, with a v");
+        assert!(wins(Some("3.7"), Some("3.7.1")), "padded");
+        assert!(!wins(Some("3.7.2"), Some("3.7.2")), "equal");
+        assert!(!wins(Some("3.7.2"), Some("v3.7.2")), "equal, with a v");
+        assert!(!wins(Some("3.7.2"), Some("3.7.2.0")), "equal, longer");
+        assert!(!wins(Some("3.7.2"), Some("3.7.1")), "older");
+        assert!(!wins(Some("3.7.2"), None), "none");
+        assert!(!wins(Some("3.7.2"), Some("dev")), "unknown");
+        assert!(!wins(Some("3.7.2"), Some("")), "empty");
+        // A prerelease of the shipped version is not newer.
+        assert!(!wins(Some("3.8.0"), Some("3.8.0-rc.1")));
+        assert!(!wins(None, Some("9.0.0")), "shipped unknown");
+        assert!(!wins(Some("x"), Some("9.0.0")), "shipped unreadable");
+    }
+
+    /// `engram version` / `engram --version` print `engram 3.7.2`, maybe
+    /// `v3.7.2`, maybe an update notice after it.
+    #[test]
+    fn the_engram_version_is_its_first_lines_last_word() {
+        assert_eq!(
+            engram_version_word("engram 3.7.2\n").as_deref(),
+            Some("3.7.2")
+        );
+        assert_eq!(
+            engram_version_word("engram v3.8.0\nUpdate available: 3.8.0 -> 3.9.0").as_deref(),
+            Some("3.8.0")
+        );
+        assert_eq!(engram_version_word("engram dev"), None);
+        assert_eq!(engram_version_word(""), None);
+    }
+
+    /// S12, S15: the shipped Engram's version is read from `payload.json`,
+    /// never by running it.
+    #[test]
+    fn the_shipped_version_comes_from_the_payload() {
+        let dir = scratch("shipped-version");
+        let root = dir.0.join("shell");
+        payload(&root, false);
+        assert_eq!(shipped_engram_version(&root), None, "empty marker");
+        std::fs::write(
+            root.join("payload.json"),
+            r#"{"node":"22.1.0","gentle-pi":"1.0.0","pi":"0.9.0","engram":"3.7.2"}"#,
+        )
+        .unwrap();
+        assert_eq!(shipped_engram_version(&root).as_deref(), Some("3.7.2"));
+        std::fs::write(root.join("payload.json"), r#"{"engram":3}"#).unwrap();
+        assert_eq!(shipped_engram_version(&root), None, "not a string");
+        std::fs::write(root.join("payload.json"), r#"{"node":"22"}"#).unwrap();
+        assert_eq!(shipped_engram_version(&root), None, "no engram");
+    }
+
+    /// S15: the choice between the shipped Engram and the user's; the
+    /// shipped binary itself found on the PATH is not the user's, and is
+    /// never run for its version.
+    #[test]
+    fn the_engram_to_run_is_the_newer_one() {
+        let shipped = PathBuf::from("/app/shell/engram/engram");
+        let user = PathBuf::from("/home/me/go/bin/engram");
+        let version = |v: &'static str| move |_: &Path| Some(v.to_string());
+        let shipped_one = EmbeddedEngram {
+            path: shipped.clone(),
+            version: Some("3.7.2".into()),
+            shipped: true,
+        };
+        assert_eq!(
+            choose_engram(
+                &shipped,
+                Some("3.7.2".into()),
+                Some(user.clone()),
+                version("3.8.0")
+            ),
+            EmbeddedEngram {
+                path: user.clone(),
+                version: Some("3.8.0".into()),
+                shipped: false,
+            }
+        );
+        for older_or_equal in ["3.7.2", "3.6.0", "dev"] {
+            assert_eq!(
+                choose_engram(
+                    &shipped,
+                    Some("3.7.2".into()),
+                    Some(user.clone()),
+                    version(older_or_equal)
+                ),
+                shipped_one,
+                "{older_or_equal}"
+            );
+        }
+        assert_eq!(
+            choose_engram(&shipped, Some("3.7.2".into()), Some(user.clone()), |_| None),
+            shipped_one,
+            "no answer"
+        );
+        assert_eq!(
+            choose_engram(&shipped, Some("3.7.2".into()), None, |_| panic!("no user")),
+            shipped_one
+        );
+        assert_eq!(
+            choose_engram(
+                &shipped,
+                Some("3.7.2".into()),
+                Some(shipped.clone()),
+                |_| { panic!("the shipped one is not probed") }
+            ),
+            shipped_one
+        );
+    }
+
+    /// S15: `engram version` runs once per binary while it is unchanged,
+    /// and again once it changes (an update replaced it).
+    #[test]
+    fn the_users_engram_version_is_cached_per_stamp() {
+        let dir = scratch("engram-cache");
+        let bin = dir.0.join("engram");
+        std::fs::write(&bin, "one").unwrap();
+        let runs = std::cell::Cell::new(0);
+        let probe = |answer: &'static str| {
+            let runs = &runs;
+            move |_: &Path| {
+                runs.set(runs.get() + 1);
+                Some(answer.to_string())
+            }
+        };
+        assert_eq!(
+            user_engram_version(&bin, probe("3.8.0")).as_deref(),
+            Some("3.8.0")
+        );
+        assert_eq!(
+            user_engram_version(&bin, probe("9.9.9")).as_deref(),
+            Some("3.8.0")
+        );
+        assert_eq!(runs.get(), 1);
+        std::fs::write(&bin, "a newer build").unwrap();
+        assert_eq!(
+            user_engram_version(&bin, probe("3.9.0")).as_deref(),
+            Some("3.9.0")
+        );
+        assert_eq!(runs.get(), 2);
+        // A binary that can't be stat'ed is not run.
+        assert_eq!(
+            user_engram_version(&dir.0.join("gone"), probe("1.0.0")),
+            None
+        );
+        assert_eq!(runs.get(), 2);
+    }
+
+    /// A real `engram version`: its answer, or nothing past the timeout.
+    #[cfg(unix)]
+    #[test]
+    fn the_users_engram_is_asked_its_version() {
+        let dir = scratch("engram-probe");
+        let script = |name: &str, body: &str| script(&dir.0, name, body);
+        let good = script(
+            "engram",
+            "[ \"$1\" = version ] && echo 'engram v3.9.1' && echo 'Update available'",
+        );
+        let slow = script("slow", "exec sleep 5");
+        let short = std::time::Duration::from_secs(1);
+        assert_eq!(probe_engram_version(&good, short).as_deref(), Some("3.9.1"));
+        let started = std::time::Instant::now();
+        assert_eq!(probe_engram_version(&slow, short), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(4));
+    }
+
+    /// An executable shell script `dir/name` running `body`.
+    #[cfg(unix)]
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let path = dir.join(name);
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// S15: a tab start never waits for `engram version`. The user's
+    /// Engram on the child's PATH not asked yet runs as unknown (the
+    /// shipped one runs) and is asked in the background; once its answer
+    /// is known, a newer one runs. Replaced by an older build, it is asked
+    /// again and the shipped one runs.
+    #[cfg(unix)]
+    #[test]
+    fn a_tab_start_never_waits_for_the_users_engram() {
+        let dir = scratch("engram-launch");
+        let exe = dir.0.join("gentle-shell-gpui");
+        let root = dir.0.join("shell");
+        payload(&root, false);
+        std::fs::write(root.join("payload.json"), r#"{"engram":"3.7.2"}"#).unwrap();
+        let shipped = root.join("engram").join("engram");
+        touch(&shipped);
+        let found = install_at(&exe, home, false, false).unwrap();
+        let bin = dir.0.join("bin");
+        let user = script(&bin, "engram", "echo 'engram 3.9.0'");
+        let path = bin.as_os_str();
+        let runs = || env_of(&found.env(path), "ENGRAM_BIN");
+        let asked = || {
+            for _ in 0..500 {
+                if cached_user_engram_version(&user).is_some() {
+                    return;
+                }
+                let _ = runs();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            panic!("never asked");
+        };
+        assert_eq!(runs(), Some(shipped.clone()), "not asked yet");
+        asked();
+        assert_eq!(runs(), Some(user.clone()), "newer");
+        script(&bin, "engram", "echo 'engram 3.6.0 (older)'");
+        assert_eq!(runs(), Some(shipped.clone()), "replaced: not asked yet");
+        asked();
+        assert_eq!(runs(), Some(shipped), "older");
+    }
+
+    /// S15, S3a: the chosen Engram (here the user's) is the one both
+    /// variables name; memory stays shared (no data folder or port).
+    #[test]
+    fn the_chosen_engram_is_the_one_it_runs() {
+        let dir = scratch("engram-chosen");
+        let exe = dir.0.join("gentle-shell-gpui");
+        let root = dir.0.join("shell");
+        payload(&root, false);
+        touch(&root.join("engram").join("engram"));
+        let found = install_at(&exe, home, false, false).unwrap();
+        let user = PathBuf::from("/home/me/go/bin/engram");
+        let env = found.env_with(OsStr::new(""), Some(&user));
+        assert_eq!(env_of(&env, "GENTLE_AI_ENGRAM_BIN"), Some(user.clone()));
+        assert_eq!(env_of(&env, "ENGRAM_BIN"), Some(user));
+        for key in [
+            "ENGRAM_DATA_DIR",
+            "ENGRAM_URL",
+            "ENGRAM_PORT",
+            "ENGRAM_SERVER_MODE",
+        ] {
+            assert_eq!(env_of(&env, key), None, "{key}");
+        }
+        let env = found.env_with(OsStr::new(""), None);
+        assert_eq!(env_of(&env, "ENGRAM_BIN"), None);
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
