@@ -460,7 +460,7 @@ pub(crate) fn hear_in_tests(samples: Vec<f32>, cx: &mut App) {
 
 /// [`start`] with a microphone that heard `samples` (16 kHz mono): no
 /// device, for tests of the views that own takes.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn start_heard(view: EntityId, taker: Taker, samples: Vec<f32>, cx: &mut App) -> bool {
     start_with(view, taker, || Mic::heard(samples), cx)
 }
