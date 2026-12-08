@@ -34,7 +34,7 @@ use std::collections::HashMap;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
@@ -330,7 +330,9 @@ struct Server {
     hub: Mutex<Option<Arc<Hub>>>,
     /// Phone access.
     web: Mutex<Web>,
-    /// Dictation, for this machine's clients.
+    /// Dictation, for this machine's clients. Its lock comes before
+    /// `state`'s (a waiting transcription checks its client under it): never
+    /// call it while holding `state`.
     dictation: Arc<Dictation>,
 }
 
@@ -955,6 +957,9 @@ impl Server {
             .unwrap()
             .clients
             .retain(|client| client.number != number);
+        // Its transcriptions still waiting leave at once (with the state
+        // lock released: dictation's comes first).
+        self.dictation.client_left();
     }
 
     /// Listen for paired devices as `setting` says (saved), or as the saved
@@ -1564,16 +1569,23 @@ impl Server {
                 dictation.unload();
                 Ok(None)
             }
+            // Marked as being deleted before this returns, so what the
+            // client asks next (a download, the status) sees it; the file
+            // goes on a thread of its own.
             DictationRequest::Delete(model) => {
+                let model = dictation.begin_delete(&model)?;
                 let server = self.clone();
-                std::thread::Builder::new()
+                let spawned = std::thread::Builder::new()
                     .name("dictation-delete".into())
                     .spawn(move || {
-                        if let Err(reason) = server.dictation.delete(&model) {
+                        if let Err(reason) = server.dictation.finish_delete(model) {
                             server.send_to(number, &wire::error(&echo, &reason));
                         }
-                    })
-                    .map_err(|error| format!("could not delete the model: {error}"))?;
+                    });
+                if let Err(error) = spawned {
+                    dictation.abandon_delete(model);
+                    return Err(format!("could not delete the model: {error}"));
+                }
                 Ok(None)
             }
             DictationRequest::Cancel => {
@@ -1598,7 +1610,17 @@ impl Server {
                 std::thread::Builder::new()
                     .name("dictation-run".into())
                     .spawn(move || {
-                        let gone = || server.state.lock().unwrap().client(number).is_none();
+                        // Called under dictation's lock, which comes before
+                        // the state's: this never calls dictation while it
+                        // holds the state, and a poisoned state still says.
+                        let gone = || {
+                            server
+                                .state
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .client(number)
+                                .is_none()
+                        };
                         let ran = server
                             .dictation
                             .transcribe_for(&pcm, language.as_deref(), &gone);
@@ -2099,13 +2121,23 @@ impl Server {
             return;
         };
         let attachment = client.attached.remove(at);
-        match end {
+        let left = match end {
             End::Stopped => {
                 let detached = wire::detached(&attachment.session, "the session's agent stopped");
                 let _ = client.connection.send(&detached);
+                false
             }
-            End::Behind => state.clients.retain(|client| client.number != number),
-            End::Detached => {}
+            End::Behind => {
+                state.clients.retain(|client| client.number != number);
+                true
+            }
+            End::Detached => false,
+        };
+        drop(state);
+        // Its transcriptions still waiting leave at once (with the state
+        // lock released: dictation's comes first).
+        if left {
+            self.dictation.client_left();
         }
     }
 }

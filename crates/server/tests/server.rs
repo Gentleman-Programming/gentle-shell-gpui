@@ -2859,7 +2859,8 @@ fn dictation_answers_this_machines_clients_and_keeps_what_they_set() {
         assert_eq!(error["id"], "t1");
     }
     // Each refusal carries the id its request had, and none without one;
-    // a delete's is told from its own thread.
+    // a delete's is told at once (only why its file couldn't go comes from
+    // its own thread).
     for (message, reason) in [
         (
             relay::dictation_action("preload"),

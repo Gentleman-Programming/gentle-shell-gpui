@@ -10,7 +10,9 @@ use serde_json::json;
 #[cfg(unix)]
 use std::sync::atomic::AtomicUsize;
 
-/// A fresh state folder, removed on drop.
+/// A fresh state folder, removed on drop, with every stand-in that signals
+/// in it killed first: a test that fails while one waits at a gate leaves
+/// none behind (holding the test's output open).
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -32,8 +34,34 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        kill_stand_ins(&self.0.join("signals"));
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// Kill each stand-in listed (`pid-<start>`) in `signals` that is still
+/// this test process's child (so a process id reused since is left alone).
+#[cfg(unix)]
+fn kill_stand_ins(signals: &Path) {
+    if !signals.is_dir() {
+        return;
+    }
+    let _ = Command::new("sh")
+        .arg("-c")
+        .arg(
+            r#"for file in "$1"/pid-*; do
+  [ -f "$file" ] || continue
+  pid=$(cat "$file")
+  parent=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+  [ "$parent" = "$2" ] && kill -9 "$pid" 2>/dev/null
+done
+exit 0"#,
+        )
+        .arg("sh")
+        .arg(signals)
+        .arg(std::process::id().to_string())
+        .status();
 }
 
 const BASE: &str = "whisper-base-q5_k_m";
@@ -68,7 +96,8 @@ fn install(state: &Path, id: &str) {
 /// started before it is still alive then, and `running-<start>-<run>` once
 /// it has a run's audio. Starts listed in `$LOAD_GATE` wait for
 /// `load-<start>` before `loaded`, and those in `$RUN_GATE` for
-/// `run-<start>-<run>` before answering a run. Runs listed (as
+/// `run-<start>-<run>` before answering a run (a stand-in whose `$DIR` is
+/// gone ends instead of waiting for ever). Runs listed (as
 /// `<start>-<run>`) in `$FAIL_ON` get an error reply, and in `$BACKEND_ON`
 /// one the GPU's backend failed.
 #[cfg(unix)]
@@ -76,7 +105,7 @@ const WORKER: &str = r#"
 devices='{"type":"devices","devices":[{"id":"cpu:0","name":"CPU","description":"Test CPU","kind":"cpu","type":"cpu","memoryTotal":0}]}'
 case " $* " in *" --list-devices "*) printf '%s\n' "$devices"; exit 0 ;; esac
 listed() { case " $1 " in *" $2 "*) return 0 ;; esac; return 1; }
-gate() { while [ ! -e "$DIR/$1" ]; do sleep 0.01; done; }
+gate() { while [ ! -e "$DIR/$1" ]; do [ -d "$DIR" ] || exit 4; sleep 0.01; done; }
 if [ -n "${DIR:-}" ]; then
   for other in "$DIR"/pid-*; do
     [ -f "$other" ] && kill -0 "$(cat "$other")" 2>/dev/null && : > "$DIR/overlap"
@@ -757,6 +786,144 @@ fn shutdown_kills_a_worker_mid_run() {
     let error = joined(run).unwrap_err();
     assert!(error.contains("ended"), "{error}");
     eventually("the worker is gone", || !exists(worker));
+}
+
+/// T2t.1 (VP3): a run left running by an unload is the run's own worker
+/// no longer in the engine; the server stopping kills it all the same.
+#[cfg(unix)]
+#[test]
+fn shutdown_kills_a_run_left_running_by_an_unload() {
+    let (_scratch, dictation, signals, _spawned) =
+        staged("shutunload", json!({}), &[("RUN_GATE", "1")], |_| {});
+    let run = transcribing(&dictation, 1);
+    signalled(&signals, "running-1-1");
+    let worker = pid(&signals, 1);
+    dictation.unload();
+    assert!(exists(worker), "killed mid-run by the unload");
+    dictation.shutdown();
+    let error = joined(run).unwrap_err();
+    assert!(error.contains("ended"), "{error}");
+    eventually("the worker is gone", || !exists(worker));
+}
+
+/// T2t.1/T2t.4 (VP4): a transcription waiting for a load whose client left
+/// is told so as soon as the server says a client left, and frees its
+/// place, while the load still goes on.
+#[cfg(unix)]
+#[test]
+fn a_waiter_whose_client_left_during_a_load_frees_its_place() {
+    let (_scratch, dictation, signals, _spawned) =
+        staged("leftload", json!({}), &[("LOAD_GATE", "1")], |_| {});
+    let left = Arc::new(AtomicBool::new(false));
+    let run = {
+        let (dictation, left) = (dictation.clone(), left.clone());
+        std::thread::spawn(move || {
+            dictation
+                .transcribe_for(&[0.1], None, &|| left.load(Ordering::SeqCst))
+                .map(|text| text.text)
+        })
+    };
+    pid(&signals, 1);
+    eventually("the transcription waits", || waiting(&dictation) == 1);
+    left.store(true, Ordering::SeqCst);
+    dictation.client_left();
+    assert_eq!(joined(run), Err(GONE.into()));
+    assert_eq!(waiting(&dictation), 0);
+    assert_eq!(dictation.status().state, EngineState::Loading);
+    open(&signals, "load-1");
+    wait_for(&dictation, |status| status.state == EngineState::Loaded);
+}
+
+/// T2t.5: a check of the client that panics counts as the client gone: the
+/// transcription is told, and its place is freed.
+#[cfg(unix)]
+#[test]
+fn a_gone_check_that_panics_frees_its_place() {
+    let (_scratch, dictation, signals, _spawned) =
+        staged("gonepanic", json!({}), &[("LOAD_GATE", "1")], |_| {});
+    dictation.preload().unwrap();
+    pid(&signals, 1);
+    let run = {
+        let dictation = dictation.clone();
+        std::thread::spawn(move || {
+            dictation
+                .transcribe_for(&[0.1], None, &|| panic!("the host state is poisoned"))
+                .map(|text| text.text)
+        })
+    };
+    assert_eq!(joined(run), Err(GONE.into()));
+    assert_eq!(waiting(&dictation), 0);
+    open(&signals, "load-1");
+    assert_eq!(text(&dictation, 1, None), "1 auto verbatim");
+}
+
+/// T2t.2 (VP5): the run the GPU lost reloads on the CPU even with four
+/// others waiting (never told dictation is busy), and runs first there.
+#[cfg(unix)]
+#[test]
+fn a_cpu_fallback_skips_the_waiting_cap_and_keeps_its_place() {
+    let (_scratch, dictation, signals, spawned) = staged(
+        "fallbackbusy",
+        json!({}),
+        &[("RUN_GATE", "1 2"), ("BACKEND_ON", "1-1")],
+        |_| {},
+    );
+    let first = transcribing(&dictation, 3);
+    signalled(&signals, "running-1-1");
+    let others: Vec<_> = (0..MAX_WAITING)
+        .map(|_| transcribing(&dictation, 1))
+        .collect();
+    eventually("four wait", || waiting(&dictation) == MAX_WAITING);
+    open(&signals, "run-1-1");
+    signalled(&signals, "running-2-1");
+    // The four others still wait: the one running is the first.
+    assert_eq!(waiting(&dictation), MAX_WAITING);
+    open(&signals, "run-2-1");
+    assert_eq!(joined(first), Ok("3 auto verbatim".into()));
+    for run in 2..=MAX_WAITING + 1 {
+        open(&signals, &format!("run-2-{run}"));
+    }
+    for other in others {
+        assert_eq!(joined(other), Ok("1 auto verbatim".into()));
+    }
+    assert_eq!(spawned.load(Ordering::SeqCst), 2);
+}
+
+/// T2t.6: a model is marked as being deleted before its file goes, so a
+/// download asked for right after is refused at once.
+#[cfg(unix)]
+#[test]
+fn a_model_marked_for_deletion_refuses_a_download_at_once() {
+    let (_scratch, dictation, _signals, _spawned) =
+        staged("delmark", json!({"model": SMALL}), &[], |_| {});
+    let model = dictation.begin_delete(BASE).unwrap();
+    assert_eq!(
+        dictation.download(BASE, |_| {}),
+        Err("Whisper base (Q5_K_M) is being deleted".to_string())
+    );
+    assert_eq!(
+        dictation.begin_delete(BASE).err().as_deref(),
+        Some("Whisper base (Q5_K_M) is being deleted")
+    );
+    dictation.finish_delete(model).unwrap();
+    assert!(dictation.status().installed.is_empty());
+    downloads_done(&dictation);
+}
+
+/// T2t.7: devices asked for while the model loads start no worker of their
+/// own (the loading worker lists them), so two workers never run at once.
+#[cfg(unix)]
+#[test]
+fn listing_devices_while_loading_starts_no_worker() {
+    let (_scratch, dictation, signals, spawned) =
+        staged("listload", json!({}), &[("LOAD_GATE", "1")], |_| {});
+    dictation.preload().unwrap();
+    pid(&signals, 1);
+    assert_eq!(dictation.list_devices(), Ok(()));
+    assert_eq!(spawned.load(Ordering::SeqCst), 1);
+    open(&signals, "load-1");
+    let status = wait_for(&dictation, |status| status.state == EngineState::Loaded);
+    assert_eq!(status.devices.len(), 1);
 }
 
 /// T2s.8: one transcription runs and four wait; a sixth is told dictation

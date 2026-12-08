@@ -895,22 +895,34 @@ pub fn this_program() -> Result<Command> {
 }
 
 /// The devices of the engine in `native`, from a worker started with
-/// `program` (no model loaded), waiting at most `timeout`.
+/// `program` (no model loaded), waiting at most `timeout`; `reaped` runs
+/// once that worker is gone (see [`WorkerProcess::stop_and`]), or at once
+/// when it couldn't start.
 pub fn list_devices(
     mut program: Command,
     native: &Path,
     timeout: Duration,
+    reaped: impl FnOnce() + Send + 'static,
 ) -> Result<Vec<EngineDevice>> {
     program.args(list_devices_args(native));
-    let mut worker = WorkerProcess::launch(program)?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        match worker.next_reply(deadline, "list the devices")? {
-            Reply::Devices(devices) => return Ok(devices),
-            Reply::Error { message, .. } => bail!(message),
-            _ => {}
+    let mut worker = match WorkerProcess::launch(program) {
+        Ok(worker) => worker,
+        Err(error) => {
+            reaped();
+            return Err(error);
         }
-    }
+    };
+    let deadline = Instant::now() + timeout;
+    let listed = loop {
+        match worker.next_reply(deadline, "list the devices") {
+            Ok(Reply::Devices(devices)) => break Ok(devices),
+            Ok(Reply::Error { message, .. }) => break Err(anyhow!(message)),
+            Ok(_) => {}
+            Err(error) => break Err(error),
+        }
+    };
+    worker.stop_and(reaped);
+    listed
 }
 
 /// A running worker with its model loaded, for the server. Dropping it
@@ -1178,31 +1190,58 @@ impl WorkerProcess {
     /// One that hasn't ended [`REAP_WAIT`] after the kill (stuck in a
     /// driver) is left to a thread that waits for it.
     pub fn stop(&mut self) -> String {
+        self.stop_and(|| {})
+    }
+
+    /// [`Self::stop`], then `reaped` once the worker is gone (at once when
+    /// it ends in time or was stopped before; from the thread that waits
+    /// for one stuck in a driver otherwise).
+    pub fn stop_and(&mut self, reaped: impl FnOnce() + Send + 'static) -> String {
         self.stdin = None;
         let Some(mut child) = self.child().take() else {
+            reaped();
             return "stopped before".into();
         };
         let _ = child.kill();
         let until = Instant::now() + REAP_WAIT;
         loop {
             match child.try_wait() {
-                Ok(Some(status)) => return status.to_string(),
+                Ok(Some(status)) => {
+                    reaped();
+                    return status.to_string();
+                }
                 Ok(None) if Instant::now() < until => {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 Ok(None) => {
                     let pid = child.id();
+                    // Shared with the thread: whichever side ends up
+                    // holding it tells `reaped`, exactly once.
+                    let after = Arc::new(Mutex::new(Some(reaped)));
+                    let theirs = after.clone();
                     let reaper = std::thread::Builder::new()
                         .name("dictation-reaper".into())
                         .spawn(move || {
                             let _ = child.wait();
+                            let told = theirs.lock().unwrap_or_else(PoisonError::into_inner).take();
+                            if let Some(reaped) = told {
+                                reaped();
+                            }
                         });
                     if let Err(error) = reaper {
+                        // Nobody can wait for it: let the next worker start.
                         eprintln!("dictation worker: could not wait for process {pid}: {error}");
+                        let told = after.lock().unwrap_or_else(PoisonError::into_inner).take();
+                        if let Some(reaped) = told {
+                            reaped();
+                        }
                     }
                     return "still ending after it was killed".into();
                 }
-                Err(error) => return error.to_string(),
+                Err(error) => {
+                    reaped();
+                    return error.to_string();
+                }
             }
         }
     }
@@ -2331,6 +2370,7 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
             ),
             Path::new("/n"),
             Duration::from_secs(10),
+            || {},
         )
         .unwrap();
         assert_eq!(devices.len(), 1);
@@ -2340,6 +2380,7 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
             script(r#"printf '%s\n' '{"type":"error","id":null,"message":"no Vulkan"}'; exit 1"#),
             Path::new("/n"),
             Duration::from_secs(10),
+            || {},
         )
         .unwrap_err();
         assert_eq!(format!("{error:#}"), "no Vulkan");
@@ -2347,6 +2388,7 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
             script("exec sleep 30"),
             Path::new("/n"),
             Duration::from_millis(200),
+            || {},
         )
         .unwrap_err();
         assert_eq!(
@@ -2394,6 +2436,26 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
             .unwrap_err();
         assert!(format!("{error:#}").contains("ended"), "{error:#}");
         assert!(worker.stopped());
+    }
+
+    /// T2t.3: what follows a stop runs once the worker is reaped, once,
+    /// and for a worker stopped before too.
+    #[cfg(unix)]
+    #[test]
+    fn what_follows_a_stop_runs_once_the_worker_is_reaped() {
+        let mut worker = WorkerProcess::start(
+            script(&format!("printf '%s\\n' '{LOADED}'; exec sleep 30")),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let pid = pid(&worker);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reaped = sender.clone();
+        worker.stop_and(move || reaped.send(exists(pid)).unwrap());
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(10)), Ok(false));
+        worker.stop_and(move || sender.send(true).unwrap());
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(10)), Ok(true));
+        assert!(receiver.try_recv().is_err(), "told twice");
     }
 
     #[cfg(unix)]

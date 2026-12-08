@@ -13,12 +13,21 @@
 //!   and one that wasn't is named.
 //! - **One at a time.** A transcription takes the worker for itself: the
 //!   next one waits, [`MAX_WAITING`] at most (more are told dictation is
-//!   busy), and one whose client has gone is dropped when its turn comes.
+//!   busy), and one whose client has gone is dropped as soon as the server
+//!   says a client left ([`Dictation::client_left`]) or when its turn
+//!   comes; a check of the client that panics counts as the client gone.
 //!   Each gets 30 s plus three times the audio's length; a worker that
 //!   doesn't answer in time is killed, and the next transcription starts a
 //!   new one. A run the worker answered with an error leaves it in use.
-//! - **One worker.** A new worker starts only once the last one is gone,
-//!   so two models never fill memory at once.
+//! - **One worker.** A new worker starts only once the last one is gone
+//!   (killed and reaped, even one stuck in a driver that a thread of its
+//!   own waits for), so two models never fill memory at once. Listing the
+//!   devices starts a worker only when none is alive: while a model loads
+//!   or is loaded, its worker's list stands.
+//! - **Locks.** The supervisor's lock comes before the server's: a
+//!   client's `gone` check (which reads the server's clients) runs under
+//!   it, so the server never calls dictation while it holds its own state
+//!   lock, and the listener is told with no lock of the supervisor held.
 //! - **Unloading.** The worker is killed (so every byte the model held is
 //!   freed) once it has been idle as long as `unloadAfter` says (checked
 //!   every [`CHECK_EVERY`], never while loading or transcribing), when a
@@ -31,8 +40,10 @@
 //!   waiting starts a new worker.
 //! - **The CPU instead of a lost GPU.** A run the GPU's backend fails (a
 //!   device lost after the warm-up) loads the model again on the CPU, once,
-//!   and runs it there; `loaded.fallback` says why. It runs there until a
-//!   setting it was loaded with changes or a client unloads it.
+//!   and runs it there; `loaded.fallback` says why. That run keeps its
+//!   place: it is never told dictation is busy, and it runs before anyone
+//!   who waited meanwhile. The model runs there until a setting it was
+//!   loaded with changes or a client unloads it.
 //! - **Downloads** run one at a time on a thread of their own; asking for a
 //!   target already queued or under way joins it. Deleting a model is
 //!   refused while it is loaded or loading; its download, queued or under
@@ -40,13 +51,15 @@
 //!   was deleted, and while it is being deleted it can neither be loaded
 //!   nor downloaded again.
 //! - **Stopping.** [`Dictation::shutdown`] kills the worker, even one
-//!   transcribing, tells whoever waits, and nothing loads after it.
+//!   transcribing (an unload or a change left running too), tells whoever
+//!   waits, and nothing loads after it.
 //!
 //! Every change of state is told to [`Dictation::listen`]'s listener: the
 //! server sends it to this machine's clients.
 
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -76,6 +89,9 @@ const BUSY: &str = "dictation is busy, try again";
 
 /// What a transcription whose client left is told (nobody hears it).
 const GONE: &str = "the client that asked is gone";
+
+/// What listing the devices is told while a worker is still ending.
+const STILL_ENDING: &str = "another dictation worker is still ending; try again";
 
 /// How long a worker has to load its model and warm it up: a first GPU run
 /// on a cold driver cache has taken 47 s in a debug build.
@@ -246,6 +262,17 @@ impl Alive {
         }
     }
 
+    /// Count one if no worker is alive, without waiting; `false`, counting
+    /// none, while one is or once the server stops.
+    fn try_claim(&self, stopping: &AtomicBool) -> bool {
+        let mut count = self.count.lock().unwrap_or_else(PoisonError::into_inner);
+        if stopping.load(Ordering::SeqCst) || *count != 0 {
+            return false;
+        }
+        *count = 1;
+        true
+    }
+
     fn release(&self) {
         let mut count = self.count.lock().unwrap_or_else(PoisonError::into_inner);
         *count = count.saturating_sub(1);
@@ -259,8 +286,9 @@ impl Alive {
     }
 }
 
-/// A worker counted in [`Alive`] while it lives: dropping it kills and
-/// reaps it, then lets the next one start.
+/// A worker counted in [`Alive`] while it lives: dropping it kills it, and
+/// lets the next one start once it is reaped (one stuck in a driver keeps
+/// its place until the thread that waits for it sees it end).
 struct Counted {
     process: WorkerProcess,
     alive: Arc<Alive>,
@@ -281,8 +309,8 @@ impl DerefMut for Counted {
 
 impl Drop for Counted {
     fn drop(&mut self) {
-        self.process.stop();
-        self.alive.release();
+        let alive = self.alive.clone();
+        self.process.stop_and(move || alive.release());
     }
 }
 
@@ -299,8 +327,6 @@ enum Engine {
         /// `None` while a transcription has it.
         worker: Option<Box<Counted>>,
         loaded: Loaded,
-        /// Its worker's, for the server stopping mid-run.
-        killer: Killer,
     },
     Failed(String),
 }
@@ -323,6 +349,18 @@ struct Inner {
     /// Why the model runs on the CPU instead of the GPU asked for, after
     /// the GPU failed a run.
     cpu_fallback: Option<String>,
+    /// The worker of the transcription under way, for the server stopping
+    /// mid-run: set when a transcription takes the worker, cleared (under
+    /// this lock) when its run returns, whatever the engine became
+    /// meanwhile (an unload or a change leaves the run going). There is one
+    /// at most: a worker is taken only from a ready engine, and a new
+    /// worker starts only once the last one is gone (its [`Counted`] is
+    /// dropped after the run cleared this).
+    running: Option<Killer>,
+    /// A transcription the GPU lost is loading the model again on the CPU:
+    /// it takes the worker before anyone who waited meanwhile. Cleared when
+    /// its wait for the worker ends, however it ends.
+    retrying: bool,
 }
 
 /// The downloads: the one under way, those waiting, and who waits for
@@ -413,6 +451,8 @@ impl Dictation {
                 waiting: 0,
                 deleting: Vec::new(),
                 cpu_fallback: None,
+                running: None,
+                retrying: false,
             }),
             changed: Condvar::new(),
             queue: Mutex::default(),
@@ -566,7 +606,7 @@ impl Dictation {
                 generation,
                 language,
                 style,
-            } = self.acquire(language, gone)?;
+            } = self.acquire(language, gone, fell_back)?;
             let ran = worker.transcribe(
                 pcm,
                 language.as_deref(),
@@ -580,6 +620,7 @@ impl Dictation {
                 .map(|failed| failed.0.clone());
             let (stale, told, again) = {
                 let mut inner = self.lock();
+                inner.running = None;
                 inner.last_use = Instant::now();
                 let ours = inner.generation == generation
                     && matches!(inner.engine, Engine::Ready { worker: None, .. });
@@ -593,6 +634,9 @@ impl Dictation {
                     inner.cpu_fallback = Some(reason);
                     inner.generation += 1;
                     inner.engine = Engine::Unloaded;
+                    // This run goes first on the CPU: whoever waits leaves
+                    // the worker to it.
+                    inner.retrying = true;
                     (Some(worker), true, true)
                 } else if worker.stopped() {
                     let reason = match &ran {
@@ -632,11 +676,16 @@ impl Dictation {
     }
 
     /// List the devices again with a worker of their own (the engine
-    /// downloaded first if missing); a loaded worker's list stands.
+    /// downloaded first if missing), counted as the one worker alive; a
+    /// loaded or loading worker's list stands (the status has it once the
+    /// model loads). With another worker still ending, it says so.
     pub fn list_devices(self: &Arc<Self>) -> Result<(), String> {
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(STOPPING.into());
+        }
         {
             let inner = self.lock();
-            if let Engine::Ready { .. } = inner.engine {
+            if engine_lists(&inner.engine) {
                 return Ok(());
             }
             if inner.settings.engine == EngineKind::GentleVoice {
@@ -645,13 +694,31 @@ impl Dictation {
         }
         let bundle = native_bundle(self.parts.native)?;
         self.ensure(Target::Native)?;
-        let program = (self.parts.program)().map_err(|error| format!("{error:#}"))?;
-        let devices = worker::list_devices(
-            program,
-            &fetch::native_dir(&self.state, bundle),
-            self.parts.load_timeout,
-        )
-        .map_err(|error| format!("{error:#}"))?;
+        if !self.alive.try_claim(&self.stopping) {
+            if self.stopping.load(Ordering::SeqCst) {
+                return Err(STOPPING.into());
+            }
+            // A load may have started meanwhile: its worker lists them.
+            return if engine_lists(&self.lock().engine) {
+                Ok(())
+            } else {
+                Err(STILL_ENDING.into())
+            };
+        }
+        let alive = self.alive.clone();
+        let listed = match (self.parts.program)() {
+            Ok(program) => worker::list_devices(
+                program,
+                &fetch::native_dir(&self.state, bundle),
+                self.parts.load_timeout,
+                move || alive.release(),
+            ),
+            Err(error) => {
+                alive.release();
+                Err(error)
+            }
+        };
+        let devices = listed.map_err(|error| format!("{error:#}"))?;
         self.lock().devices = devices;
         self.announce();
         Ok(())
@@ -694,7 +761,24 @@ impl Dictation {
     /// Delete the downloaded model `id`: refused while it is loaded or
     /// loading; its download, queued or under way, is stopped first, and
     /// meanwhile it can neither be loaded nor downloaded again.
+    #[cfg(test)]
     pub fn delete(&self, id: &str) -> Result<(), String> {
+        let model = self.begin_delete(id)?;
+        self.finish_delete(model)
+    }
+
+    /// A client left: whoever waits for the worker checks at once whether
+    /// it was theirs. The server calls it with no lock of its own held.
+    pub fn client_left(&self) {
+        let _inner = self.lock();
+        self.changed.notify_all();
+    }
+
+    /// The first half of [`Self::delete`], at once: refused while the model
+    /// is loaded or loading, or being deleted already; else it is marked as
+    /// being deleted (neither loaded nor downloaded from then on) until
+    /// [`Self::finish_delete`] (which may run on another thread) ends.
+    pub fn begin_delete(&self, id: &str) -> Result<&'static Model, String> {
         let model = catalog::model(id).ok_or_else(|| format!("{id} is not a dictation model"))?;
         {
             let mut inner = self.lock();
@@ -712,12 +796,28 @@ impl Dictation {
             }
             inner.deleting.push(model.id);
         }
+        Ok(model)
+    }
+
+    /// The second half of [`Self::delete`]: stop the model's download,
+    /// remove its file, and unmark it.
+    pub fn finish_delete(&self, model: &'static Model) -> Result<(), String> {
         let deleted = self.delete_file(model);
+        self.unmark_deleting(model);
+        self.announce();
+        deleted
+    }
+
+    /// A delete [`Self::begin_delete`] marked that won't go on (its thread
+    /// couldn't start): the model is unmarked, its file left alone.
+    pub fn abandon_delete(&self, model: &'static Model) {
+        self.unmark_deleting(model);
+    }
+
+    fn unmark_deleting(&self, model: &'static Model) {
         self.lock()
             .deleting
             .retain(|deleting| *deleting != model.id);
-        self.announce();
-        deleted
     }
 
     /// Stop `model`'s download and remove its file.
@@ -798,11 +898,14 @@ impl Dictation {
 
     /// Unload: the engine is unloaded at once, a worker still loading is
     /// killed, and a load or transcription under way finds a new generation
-    /// when it ends and drops its worker; with `kill_running`, a worker
-    /// transcribing is killed too. An idle worker comes back, to be dropped
-    /// (killed) out of the lock.
+    /// when it ends and drops its worker; with `kill_running`, the worker
+    /// transcribing is killed too, even one an earlier unload left running.
+    /// An idle worker comes back, to be dropped (killed) out of the lock.
     fn reset(&self, inner: &mut Inner, kill_running: bool) -> Option<Box<Counted>> {
         inner.generation += 1;
+        if kill_running && let Some(running) = &inner.running {
+            running.kill();
+        }
         let worker = match std::mem::replace(&mut inner.engine, Engine::Unloaded) {
             Engine::Loading {
                 killer: Some(killer),
@@ -815,17 +918,10 @@ impl Dictation {
                 worker: Some(worker),
                 ..
             } => Some(worker),
-            Engine::Ready {
-                worker: None,
-                killer,
-                ..
-            } => {
-                if kill_running {
-                    killer.kill();
-                }
-                None
-            }
-            Engine::Loading { killer: None, .. } | Engine::Unloaded | Engine::Failed(_) => None,
+            Engine::Ready { worker: None, .. }
+            | Engine::Loading { killer: None, .. }
+            | Engine::Unloaded
+            | Engine::Failed(_) => None,
         };
         self.changed.notify_all();
         worker
@@ -929,7 +1025,6 @@ impl Dictation {
                         inner.last_use = Instant::now();
                         inner.engine = Engine::Ready {
                             model: plan.model.id,
-                            killer: worker.killer(),
                             worker: Some(Box::new(worker)),
                             loaded,
                         };
@@ -996,19 +1091,26 @@ impl Dictation {
     /// it runs in: waiting for a load or another transcription (with at
     /// most [`MAX_WAITING`] others), and starting a load when the model
     /// isn't loaded. A load waited for that fails is the answer; a failure
-    /// found before is retried.
+    /// found before is retried. The `retry` of a run the GPU lost is never
+    /// told dictation is busy, and takes the worker first.
     fn acquire(
         self: &Arc<Self>,
         language: Option<&str>,
         gone: &dyn Fn() -> bool,
+        retry: bool,
     ) -> Result<Taken, String> {
         let mut inner = self.lock();
-        if inner.waiting >= MAX_WAITING {
+        if !retry && inner.waiting >= MAX_WAITING {
             return Err(BUSY.into());
         }
         inner.waiting += 1;
-        let (mut inner, taken) = self.wait_for_worker(inner, language, gone);
+        let (mut inner, taken) = self.wait_for_worker(inner, language, gone, retry);
         inner.waiting -= 1;
+        if retry {
+            // Taken, or failed: whoever waits may take the worker again.
+            inner.retrying = false;
+            self.changed.notify_all();
+        }
         taken
     }
 
@@ -1017,6 +1119,7 @@ impl Dictation {
         mut inner: MutexGuard<'a, Inner>,
         language: Option<&str>,
         gone: &dyn Fn() -> bool,
+        retry: bool,
     ) -> (MutexGuard<'a, Inner>, Result<Taken, String>) {
         enum Next {
             Take,
@@ -1029,7 +1132,10 @@ impl Dictation {
             if self.stopping.load(Ordering::SeqCst) {
                 return (inner, Err(STOPPING.into()));
             }
-            if gone() {
+            // Under this lock: `gone` takes the server's (see the module's
+            // Locks). One that panics counts as gone, so this place is
+            // always freed.
+            if std::panic::catch_unwind(AssertUnwindSafe(gone)).unwrap_or(true) {
                 return (inner, Err(GONE.into()));
             }
             // A worker that died while idle is let go (it is dead: dropping
@@ -1047,11 +1153,13 @@ impl Dictation {
                 inner.engine = Engine::Unloaded;
             }
             let generation = inner.generation;
+            // The run the GPU lost goes first.
+            let held = inner.retrying && !retry;
             let next = match &inner.engine {
                 Engine::Ready {
                     worker: Some(_), ..
-                } => Next::Take,
-                Engine::Ready { worker: None, .. } => Next::Wait,
+                } if !held => Next::Take,
+                Engine::Ready { .. } => Next::Wait,
                 Engine::Loading { .. } => {
                     waited = Some(generation);
                     Next::Wait
@@ -1065,6 +1173,7 @@ impl Dictation {
                         unreachable!("the engine was ready");
                     };
                     let worker = worker.take().expect("the worker was there");
+                    inner.running = Some(worker.killer());
                     inner.last_use = Instant::now();
                     let language = language
                         .map(String::from)
@@ -1276,6 +1385,12 @@ impl Dictation {
             FetchError::Failed(why) => format!("could not download {}: {why}", target.label()),
         })
     }
+}
+
+/// Whether `engine`'s worker lists the devices (it is loaded or loading),
+/// so listing them needs no worker of its own.
+fn engine_lists(engine: &Engine) -> bool {
+    matches!(engine, Engine::Loading { .. } | Engine::Ready { .. })
 }
 
 /// Whether the model runs on a GPU, so a failure of the GPU's backend can
