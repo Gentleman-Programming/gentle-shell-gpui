@@ -64,6 +64,15 @@
 //!   way, is stopped first, so a download never brings back a model that
 //!   was deleted, and while it is being deleted it can neither be loaded
 //!   nor downloaded again.
+//! - **Preferred languages.** A transcription detecting its language
+//!   (no `language` asked for nor set) hands the worker the settings'
+//!   `preferredLanguages` when a hint changes what its model writes, which
+//!   it chooses among with the language identification model
+//!   ([`catalog::LANGID`]) once that is here: a load
+//!   with preferred languages set fetches it in the background, after the
+//!   engine, when it is missing, and a worker started before it arrived
+//!   uses it from its next run. The status says what the loaded model can
+//!   do with languages (`capabilities`).
 //! - **Stopping.** [`Dictation::shutdown`] kills the worker, even one
 //!   transcribing (an unload or a change left running too) or listing the
 //!   devices, tells whoever waits, and nothing loads after it.
@@ -83,8 +92,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use pi_rpc::remote::dictation::{
     CatalogEntry, Device, DeviceStatus, DictationSettings, DictationStatus, DictationText,
-    DownloadStatus, Engine as EngineKind, EngineState, LoadedStatus, MAX_AUDIO_SAMPLES,
-    SAMPLE_RATE, Style, UnloadAfter,
+    DownloadStatus, Engine as EngineKind, EngineState, LanguageAbilities, LoadedStatus,
+    MAX_AUDIO_SAMPLES, SAMPLE_RATE, Style, UnloadAfter,
 };
 use serde_json::Value;
 
@@ -250,7 +259,9 @@ fn native_bundle(bundle: Option<&'static NativeBundle>) -> Result<&'static Nativ
     })
 }
 
-/// The models offered, as `dictation_catalog` lists them.
+/// The models offered, as `dictation_catalog` lists them. Every model that
+/// takes a language hint can prefer languages: the identification model
+/// runs beside any of them.
 pub fn catalog() -> Vec<CatalogEntry> {
     catalog::MODELS
         .iter()
@@ -265,8 +276,22 @@ pub fn catalog() -> Vec<CatalogEntry> {
                 .map(|code| code.to_string())
                 .collect(),
             license: model.license.into(),
+            language_hint: model.language_hint,
+            language_id: model.language_hint,
         })
         .collect()
+}
+
+/// What the model `id`, loaded advertising `languages` as the codes a hint
+/// may name, can do with languages; identification needs its model here
+/// (`langid`).
+fn abilities(id: &str, languages: &[String], langid: bool) -> LanguageAbilities {
+    let language_hint =
+        !languages.is_empty() && catalog::model(id).is_some_and(|model| model.language_hint);
+    LanguageAbilities {
+        language_hint,
+        language_id: language_hint && langid,
+    }
 }
 
 /// How many workers are alive (none or one): a load waits for the last
@@ -553,6 +578,9 @@ struct Plan {
     model: &'static Model,
     path: PathBuf,
     native: PathBuf,
+    /// Where the language identification model is kept (or will be), for
+    /// a model a hint changes.
+    langid: Option<PathBuf>,
     device: Device,
     /// It goes on the CPU because the GPU failed a run.
     on_cpu_instead: bool,
@@ -563,6 +591,8 @@ struct Taken {
     worker: Box<Counted>,
     generation: u64,
     language: Option<String>,
+    /// What to choose among when `language` is `None`.
+    preferred: Vec<String>,
     style: Style,
 }
 
@@ -654,6 +684,7 @@ impl Dictation {
             .iter()
             .map(|model| model.id.to_string())
             .collect();
+        let langid = fetch::is_installed(&self.state, &catalog::LANGID);
         let inner = self.lock();
         let stuck = self.alive.stuck();
         let (mut state, loaded) = match &inner.engine {
@@ -674,6 +705,12 @@ impl Dictation {
         {
             state = EngineState::Failed(stuck_reason(pid));
         }
+        let capabilities = match &inner.engine {
+            Engine::Ready { model, loaded, .. } => {
+                Some(abilities(model, &loaded.languages, langid))
+            }
+            _ => None,
+        };
         DictationStatus {
             settings: inner.settings.clone(),
             state,
@@ -692,14 +729,16 @@ impl Dictation {
                     memory_total: device.memory_total,
                 })
                 .collect(),
+            capabilities,
         }
     }
 
     /// Apply a client's `change` to the settings kept, under the lock, and
     /// keep the result. An invalid change, or settings kept that can't be
     /// read, keeps nothing and says why. A change of what the model was
-    /// loaded with (engine, model, device) unloads it.
-    pub fn change(&self, change: &Value) -> Result<(), String> {
+    /// loaded with (engine, model, device) unloads it. Settings that prefer
+    /// languages fetch the language identification model when missing.
+    pub fn change(self: &Arc<Self>, change: &Value) -> Result<(), String> {
         let unloaded = {
             let mut inner = self.lock();
             let current = super::load(&self.state)?;
@@ -715,8 +754,32 @@ impl Dictation {
             })
         };
         drop(unloaded);
+        self.want_langid();
         self.announce();
         Ok(())
+    }
+
+    /// Fetch the language identification model in the background when the
+    /// settings prefer languages and it isn't here (or queued) yet; why it
+    /// failed is logged, and the status keeps saying it can't be used.
+    fn want_langid(self: &Arc<Self>) {
+        let wanted = {
+            let inner = self.lock();
+            inner.settings.engine == EngineKind::TranscribeCpp
+                && !inner.settings.preferred_languages.is_empty()
+        };
+        let target = Target::Model(&catalog::LANGID);
+        if !wanted || self.present(target) {
+            return;
+        }
+        self.fetch(
+            target,
+            Box::new(|ended| {
+                if let Err(reason) = ended {
+                    eprintln!("dictation: no language identification: {reason}");
+                }
+            }),
+        );
     }
 
     /// Start loading the model in the background, unless it is loaded or
@@ -783,11 +846,13 @@ impl Dictation {
                 mut worker,
                 generation,
                 language,
+                preferred,
                 style,
             } = self.acquire(language, gone, fell_back, by)?;
             let ran = worker.transcribe(
                 pcm,
                 language.as_deref(),
+                &preferred,
                 style,
                 self.parts.run_base + audio * 3,
             );
@@ -849,6 +914,7 @@ impl Dictation {
                 text: transcript.text,
                 ms: transcript.ms,
                 audio_ms: u64::try_from(audio.as_millis()).unwrap_or(u64::MAX),
+                language: transcript.language,
             });
         }
     }
@@ -1280,6 +1346,9 @@ impl Dictation {
             model,
             path: fetch::model_path(&self.state, model),
             native: fetch::native_dir(&self.state, bundle),
+            langid: model
+                .language_hint
+                .then(|| fetch::model_path(&self.state, &catalog::LANGID)),
             device: if on_cpu_instead {
                 Device::Cpu(None)
             } else {
@@ -1318,9 +1387,12 @@ impl Dictation {
     /// its worker.
     fn load(self: Arc<Self>, generation: u64, plan: Plan) {
         self.announce();
-        let started = self
-            .ensure(Target::Native)
-            .and_then(|()| self.start_worker(generation, &plan));
+        let started = self.ensure(Target::Native).and_then(|()| {
+            // Queued after the engine, and not waited for: the worker uses
+            // it once it is here.
+            self.want_langid();
+            self.start_worker(generation, &plan)
+        });
         let (stale, relist) = {
             let mut inner = self.lock();
             let stale = if inner.generation != generation {
@@ -1394,7 +1466,13 @@ impl Dictation {
             return Err(OVERTAKEN.into());
         }
         let launched = (self.parts.program)().and_then(|program| {
-            WorkerProcess::launch_model(program, &plan.native, &plan.path, &plan.device)
+            WorkerProcess::launch_model(
+                program,
+                &plan.native,
+                &plan.path,
+                &plan.device,
+                plan.langid.as_deref(),
+            )
         });
         let process = match launched {
             Ok(process) => process,
@@ -1513,15 +1591,22 @@ impl Dictation {
             };
             match next {
                 Next::Take => {
-                    let Engine::Ready { worker, .. } = &mut inner.engine else {
+                    let Engine::Ready { worker, model, .. } = &mut inner.engine else {
                         unreachable!("the engine was ready");
                     };
                     let worker = worker.take().expect("the worker was there");
+                    let hinted = catalog::model(model).is_some_and(|model| model.language_hint);
                     inner.running = Some(worker.killer());
                     inner.last_use = Instant::now();
                     let language = language
                         .map(String::from)
                         .or_else(|| inner.settings.language.clone());
+                    // Only detection chooses among the preferred, and only
+                    // for a model a hint changes.
+                    let preferred = match language {
+                        None if hinted => inner.settings.preferred_languages.clone(),
+                        _ => Vec::new(),
+                    };
                     let style = inner.settings.style;
                     return (
                         inner,
@@ -1529,6 +1614,7 @@ impl Dictation {
                             worker,
                             generation,
                             language,
+                            preferred,
                             style,
                         }),
                     );

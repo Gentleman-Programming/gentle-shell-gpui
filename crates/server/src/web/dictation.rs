@@ -6,7 +6,10 @@
 //!   phone starts recording); `{ok:true}` at once.
 //! - `POST /api/transcribe` `{audio, language?}`: `audio` is 16 kHz mono
 //!   PCM16 little-endian in base64, at most five minutes; `language` a code
-//!   such as `es` (else the setting's). Answered `{text, ms, audioMs}`.
+//!   such as `es` (else the setting's; with neither, one of the settings'
+//!   preferred languages may be chosen). Answered
+//!   `{text, ms, audioMs, language}`, `language` being the one the model
+//!   was told, else the one it detected, else null.
 //!
 //! Its limits: a body up to [`LIMIT`] (five minutes of audio as base64),
 //! refused by its `Content-Length` before any of it is read (one larger
@@ -145,7 +148,12 @@ impl Voice {
         );
         drop((pcm, turn));
         let answer = match ran {
-            Ok(text) => Ok(json!({"text": text.text, "ms": text.ms, "audioMs": text.audio_ms})),
+            Ok(text) => Ok(json!({
+                "text": text.text,
+                "ms": text.ms,
+                "audioMs": text.audio_ms,
+                "language": text.language,
+            })),
             Err(why) => Err(refused(why)),
         };
         (answer, watch)

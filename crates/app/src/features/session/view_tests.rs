@@ -7062,6 +7062,7 @@ fn dictated_text_lands_in_the_draft_and_is_never_sent(cx: &mut TestAppContext) {
                 text: " fix the login bug ".into(),
                 ms: 38,
                 audio_ms: 100,
+                language: None,
             }),
             cx,
         ));
@@ -7249,6 +7250,7 @@ fn enter_while_transcribing_does_not_send(cx: &mut TestAppContext) {
                 text: "fix it".into(),
                 ms: 20,
                 audio_ms: 100,
+                language: None,
             }),
             cx,
         ));
@@ -7302,6 +7304,7 @@ fn an_empty_transcription_says_so_in_the_composer(cx: &mut TestAppContext) {
                 text: "  ".into(),
                 ms: 20,
                 audio_ms: 100,
+                language: None,
             }),
             cx,
         ));

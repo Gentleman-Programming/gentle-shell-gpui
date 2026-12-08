@@ -129,6 +129,9 @@ pub struct Model {
     pub languages: &'static [&'static str],
     /// The license the model card declares.
     pub license: &'static str,
+    /// A language hint changes what it writes (transcribe.cpp's model
+    /// docs): with one, detection can prefer the preferred languages.
+    pub language_hint: bool,
 }
 
 impl Model {
@@ -187,6 +190,7 @@ pub const MODELS: &[Model] = &[
             "en", "fr", "de", "it", "es", "pt", "el", "nl", "pl", "zh", "ja", "ko", "vi", "ar",
         ],
         license: "apache-2.0",
+        language_hint: true,
     },
     Model {
         id: "parakeet-tdt-0.6b-v3-q4_k_m",
@@ -202,6 +206,8 @@ pub const MODELS: &[Model] = &[
             "lt", "mt", "pl", "pt", "ro", "ru", "sk", "sl", "es", "sv", "uk",
         ],
         license: "cc-by-4.0",
+        // Takes a hint but writes the same without it (docs/models/parakeet.md).
+        language_hint: false,
     },
     Model {
         id: "whisper-large-v3-turbo-q4_k_m",
@@ -214,6 +220,7 @@ pub const MODELS: &[Model] = &[
         wer_centi: 204,
         languages: WHISPER_V3,
         license: "mit",
+        language_hint: true,
     },
     Model {
         id: "qwen3-asr-0.6b-q4_k_m",
@@ -230,6 +237,7 @@ pub const MODELS: &[Model] = &[
             "hu", "mk",
         ],
         license: "apache-2.0",
+        language_hint: true,
     },
     Model {
         id: "whisper-small-q5_k_m",
@@ -242,6 +250,7 @@ pub const MODELS: &[Model] = &[
         wer_centi: 337,
         languages: WHISPER,
         license: "apache-2.0",
+        language_hint: true,
     },
     Model {
         id: "whisper-base-q5_k_m",
@@ -254,8 +263,29 @@ pub const MODELS: &[Model] = &[
         wer_centi: 519,
         languages: WHISPER,
         license: "apache-2.0",
+        language_hint: true,
     },
 ];
+
+/// The language identification model (VoxLingua107 ECAPA-TDNN, 107
+/// languages; transcribe.cpp's LANGID role, include/transcribe/langid.h):
+/// the models offered don't identify languages themselves, so detection
+/// that prefers some runs this one first. Not offered as a dictation model;
+/// fetched when preferred languages are set. Its word error rate doesn't
+/// apply (86.30 % top-1 accuracy on FLEURS, per its model card).
+pub const LANGID: Model = Model {
+    id: "lang-id-voxlingua107-ecapa-q8_0",
+    label: "VoxLingua107 ECAPA language ID (Q8_0)",
+    repo: "lang-id-voxlingua107-ecapa-gguf",
+    revision: "e59f0f3847e77723b7d58447ef9456fa0c7e9436",
+    file: "lang-id-voxlingua107-ecapa-Q8_0.gguf",
+    sha256: "063e6cb0af3d53085fc7d68356dfde5ecee2ffa7bc79855f7e4ff930081bfe3a",
+    bytes: 26_693_632,
+    wer_centi: 0,
+    languages: &[],
+    license: "apache-2.0",
+    language_hint: false,
+};
 
 /// The catalog model named `id`.
 pub fn model(id: &str) -> Option<&'static Model> {
@@ -343,6 +373,42 @@ mod tests {
             assert_eq!(bundle.root, format!("transcribe-native-{}", bundle.lane));
             assert!(!bundle.lane.contains("cuda"));
         }
+    }
+
+    /// Parakeet v3 takes a hint but writes the same without it
+    /// (docs/models/parakeet.md of v0.6.0); the others follow it.
+    #[test]
+    fn only_models_a_hint_changes_say_they_take_one() {
+        let takes: Vec<_> = MODELS
+            .iter()
+            .map(|model| (model.id, model.language_hint))
+            .collect();
+        assert_eq!(
+            takes,
+            [
+                ("cohere-transcribe-2.0-nano-q8_0", true),
+                ("parakeet-tdt-0.6b-v3-q4_k_m", false),
+                ("whisper-large-v3-turbo-q4_k_m", true),
+                ("qwen3-asr-0.6b-q4_k_m", true),
+                ("whisper-small-q5_k_m", true),
+                ("whisper-base-q5_k_m", true),
+            ]
+        );
+    }
+
+    /// The language identification model is pinned like the others, kept
+    /// apart from the models offered, and no setting can choose it.
+    #[test]
+    fn the_language_id_model_is_pinned_and_not_offered() {
+        assert!(is_sha256(LANGID.sha256));
+        assert_eq!(LANGID.revision.len(), 40);
+        assert_eq!(
+            LANGID.url(),
+            "https://huggingface.co/handy-computer/lang-id-voxlingua107-ecapa-gguf/resolve/e59f0f3847e77723b7d58447ef9456fa0c7e9436/lang-id-voxlingua107-ecapa-Q8_0.gguf"
+        );
+        assert_eq!(LANGID.bytes, 26_693_632);
+        assert_eq!(super::model(LANGID.id), None);
+        assert!(MODELS.iter().all(|model| model.file != LANGID.file));
     }
 
     #[test]

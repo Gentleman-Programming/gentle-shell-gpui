@@ -9,14 +9,17 @@
 //!
 //! ```text
 //! server → worker  {"type":"run","id":1,"samples":N,"language":"es"|null,
-//!                    "style":"clean"}                   (style absent: verbatim)
+//!                    "style":"clean",                   (style absent: verbatim)
+//!                    "preferred":["es","en"]}           (absent: none)
 //!                  then N little-endian f32 (16 kHz mono, -1.0 to 1.0)
 //!                  {"type":"devices"}
 //! worker → server  {"type":"devices","devices":[{"id","name","description",
 //!                    "kind","type","memoryTotal"}]}     first, then on request
 //!                  {"type":"loaded","backend":"Vulkan1","device":"…","ms":812,
 //!                    "warmupMs":95}                      (+ "fallback":"cpu","reason":"…")
+//!                    (+ "languages":["en",…]: the codes a hint may name)
 //!                  {"type":"text","id":1,"text":"…","ms":140}
+//!                    (+ "language":"en": the one it was told, else detected)
 //!                  {"type":"error","id":1,"message":"…"}        that run failed
 //!                    (+ "backend":true: the GPU's backend failed it, the CPU may not)
 //!                  {"type":"rejected","id":4|null,"message":"…"} a request it can't act on
@@ -39,6 +42,17 @@
 //! The style is applied where the model supports it (transcribe.cpp's
 //! `TRANSCRIBE_FEATURE_TRANSCRIPT_STYLE`); elsewhere the model's own is
 //! kept.
+//!
+//! A run with no `language` and some `preferred` codes may have one chosen
+//! for it ([`choose_preferred`]): with `--langid <file>` (the language
+//! identification model, loaded when it is there, at start or at the first
+//! run that needs it) and audio at least as long as that model needs, the
+//! worker identifies the language among the preferred codes the model takes
+//! as a hint, and tells the model the most likely one, unless the speech
+//! seems to be in none of them ([`MIN_PREFERRED_MASS`]). Otherwise, and when
+//! anything in that fails (which is only logged), the model detects the
+//! language as with no preference. The `text` reply says the language the
+//! model was told, else the one it reports it detected.
 //!
 //! `dictation-worker --list-devices --native <dir>` loads no model: it
 //! tells the devices and ends.
@@ -76,7 +90,16 @@ const WARMUP_SAMPLES: usize = 16_000;
 const REAP_WAIT: Duration = Duration::from_secs(2);
 
 const USAGE: &str = "usage: gentle-shell-server dictation-worker --native <dir> --model <file> \
-                     [--device <json>] [--threads <n>]";
+                     [--device <json>] [--threads <n>] [--langid <file>]";
+
+/// The least share of the probability the preferred languages must hold
+/// together for language identification's choice among them to be used:
+/// below it the speech is probably in another language, which the model
+/// then detects itself. Low on purpose: identification is restricted to the
+/// preferred codes, and synthetic or noisy speech spreads its probability
+/// thin (an English test clip gave English 0.30 of the whole, against 0.005
+/// for Spanish and French together).
+pub const MIN_PREFERRED_MASS: f32 = 0.05;
 
 const LIST_USAGE: &str =
     "usage: gentle-shell-server dictation-worker --list-devices --native <dir>";
@@ -161,6 +184,8 @@ pub enum Request {
         samples: usize,
         language: Option<String>,
         style: Style,
+        /// What to choose among when `language` is `None`, in order.
+        preferred: Vec<String>,
     },
     Devices,
 }
@@ -173,6 +198,7 @@ pub enum Next {
         id: u64,
         language: Option<String>,
         style: Style,
+        preferred: Vec<String>,
         pcm: Vec<f32>,
     },
     Devices,
@@ -195,11 +221,15 @@ pub enum Reply {
         warmup_ms: u64,
         /// Why it runs on the CPU instead of the GPU asked for.
         fallback: Option<String>,
+        /// The codes a language hint may name; empty: it takes none.
+        languages: Vec<String>,
     },
     Text {
         id: u64,
         text: String,
         ms: u64,
+        /// The language the model was told, else the one it detected.
+        language: Option<String>,
     },
     /// A run that failed (`id`), or the worker's own failure (`None`),
     /// after which it ends.
@@ -233,11 +263,15 @@ pub fn encode_request(request: &Request) -> String {
             samples,
             language,
             style,
+            preferred,
         } => {
             let mut run =
                 json!({"type": "run", "id": id, "samples": samples, "language": language});
             if *style != Style::Verbatim {
                 run["style"] = json!(style.as_str());
+            }
+            if !preferred.is_empty() {
+                run["preferred"] = json!(preferred);
             }
             run
         }
@@ -247,12 +281,19 @@ pub fn encode_request(request: &Request) -> String {
 }
 
 /// A run: its header line, then `pcm` as little-endian f32.
-pub fn encode_run(id: u64, language: Option<&str>, style: Style, pcm: &[f32]) -> Vec<u8> {
+pub fn encode_run(
+    id: u64,
+    language: Option<&str>,
+    preferred: &[String],
+    style: Style,
+    pcm: &[f32],
+) -> Vec<u8> {
     let header = encode_request(&Request::Run {
         id,
         samples: pcm.len(),
         language: language.map(String::from),
         style,
+        preferred: preferred.to_vec(),
     });
     let mut bytes = Vec::with_capacity(header.len() + pcm.len() * 4);
     bytes.extend_from_slice(header.as_bytes());
@@ -291,11 +332,21 @@ pub fn decode_request(line: &str) -> Result<Request, String> {
                 Some("clean") => Style::Clean,
                 _ => return Err("style must be verbatim or clean".into()),
             };
+            let preferred = match value.get("preferred") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(codes)) => codes
+                    .iter()
+                    .map(|code| code.as_str().map(String::from))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or("preferred must be a list of language codes")?,
+                Some(_) => return Err("preferred must be a list of language codes".into()),
+            };
             Ok(Request::Run {
                 id,
                 samples,
                 language: language.map(String::from),
                 style,
+                preferred,
             })
         }
         Some(other) => Err(format!("unknown request type {other:?}")),
@@ -350,6 +401,7 @@ pub fn read_request(input: &mut impl BufRead) -> io::Result<Next> {
             samples,
             language,
             style,
+            preferred,
         }) => {
             // Grown as it arrives: a header alone doesn't get the most
             // audio a run may carry set aside.
@@ -372,6 +424,7 @@ pub fn read_request(input: &mut impl BufRead) -> io::Result<Next> {
                 id,
                 language,
                 style,
+                preferred,
                 pcm,
             })
         }
@@ -392,6 +445,7 @@ pub fn encode_reply(reply: &Reply) -> String {
             ms,
             warmup_ms,
             fallback,
+            languages,
         } => {
             let mut value = json!({
                 "type": "loaded", "backend": backend, "device": device, "ms": ms,
@@ -401,9 +455,23 @@ pub fn encode_reply(reply: &Reply) -> String {
                 value["fallback"] = json!("cpu");
                 value["reason"] = json!(reason);
             }
+            if !languages.is_empty() {
+                value["languages"] = json!(languages);
+            }
             value
         }
-        Reply::Text { id, text, ms } => json!({"type": "text", "id": id, "text": text, "ms": ms}),
+        Reply::Text {
+            id,
+            text,
+            ms,
+            language,
+        } => {
+            let mut value = json!({"type": "text", "id": id, "text": text, "ms": ms});
+            if let Some(language) = language {
+                value["language"] = json!(language);
+            }
+            value
+        }
         Reply::Error {
             id,
             message,
@@ -448,16 +516,34 @@ pub fn decode_reply(line: &str) -> Result<Reply, String> {
                 }
                 Some(_) => return Err("a loaded reply can only fall back to cpu".into()),
             };
+            let languages = match value.get("languages") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(codes) => codes
+                    .as_array()
+                    .and_then(|codes| {
+                        codes
+                            .iter()
+                            .map(|code| code.as_str().map(String::from))
+                            .collect::<Option<Vec<_>>>()
+                    })
+                    .ok_or("a loaded reply's languages must be a list of codes")?,
+            };
             Ok(Reply::Loaded {
                 backend,
                 device,
                 ms,
                 warmup_ms,
                 fallback,
+                languages,
             })
         }
         Some("text") => match (number("id"), text("text"), number("ms")) {
-            (Some(id), Some(text), Some(ms)) => Ok(Reply::Text { id, text, ms }),
+            (Some(id), Some(text), Some(ms)) => Ok(Reply::Text {
+                id,
+                text,
+                ms,
+                language: text_or_none(&value, "language"),
+            }),
             _ => Err("a text reply needs id, text and ms".into()),
         },
         Some("error") => Ok(Reply::Error {
@@ -486,6 +572,15 @@ pub fn decode_reply(line: &str) -> Result<Reply, String> {
         Some(other) => Err(format!("unknown reply type {other:?}")),
         None => Err("unknown reply type".into()),
     }
+}
+
+/// `value[key]` when it is text that isn't empty.
+fn text_or_none(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(String::from)
 }
 
 fn json_object(line: &str) -> Option<Value> {
@@ -524,6 +619,85 @@ pub fn choose_device<'a>(
     }
 }
 
+/// The primary subtag of a language code (`en` of `en-US`).
+fn primary(code: &str) -> &str {
+    code.split('-').next().unwrap_or(code)
+}
+
+/// Whether a model advertising `languages` takes `code` as a hint: listed,
+/// or its primary subtag is (transcribe.cpp takes a region form of an
+/// advertised code).
+fn takes(languages: &[String], code: &str) -> bool {
+    languages.iter().any(|listed| {
+        listed.eq_ignore_ascii_case(code) || listed.eq_ignore_ascii_case(primary(code))
+    })
+}
+
+/// A preferred code language identification may choose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice {
+    /// As the settings have it: what the model is told when chosen.
+    pub code: String,
+    /// What the identification model knows it by: the code, else its
+    /// primary subtag (it has no region forms).
+    pub asked: String,
+    /// Its label in the identification model.
+    pub index: i32,
+}
+
+/// What language identification chooses among for a run: each `preferred`
+/// code, in order, that the model takes as a hint (`languages`) and the
+/// identification model has a label for (`label`, tried with the code and
+/// then its primary subtag); a code whose label an earlier one has is left
+/// out. Empty: nothing to choose among.
+pub fn langid_choices(
+    preferred: &[String],
+    languages: &[String],
+    label: impl Fn(&str) -> Option<i32>,
+) -> Vec<Choice> {
+    let mut choices: Vec<Choice> = Vec::new();
+    for code in preferred {
+        if !takes(languages, code) {
+            continue;
+        }
+        let Some((asked, index)) = [code.as_str(), primary(code)]
+            .into_iter()
+            .find_map(|asked| label(asked).map(|index| (asked, index)))
+        else {
+            continue;
+        };
+        if choices.iter().all(|seen| seen.index != index) {
+            choices.push(Choice {
+                code: code.clone(),
+                asked: asked.to_string(),
+                index,
+            });
+        }
+    }
+    choices
+}
+
+/// The preferred code to tell the model, from what language identification
+/// found among `choices` (ranked labels, most likely first, and the share
+/// of the whole probability they hold together): the most likely one's
+/// code, unless that share is below [`MIN_PREFERRED_MASS`] (the speech is
+/// probably in another language) or nothing was ranked.
+pub fn choose_preferred(choices: &[Choice], found: &ffi::Identified) -> Option<String> {
+    // NaN, which compares as nothing, is no share at all.
+    let enough = found
+        .allowed_mass
+        .partial_cmp(&MIN_PREFERRED_MASS)
+        .is_some_and(|order| order.is_ge());
+    if !enough {
+        return None;
+    }
+    let best = found.ranked.first()?;
+    choices
+        .iter()
+        .find(|choice| choice.index == *best)
+        .map(|choice| choice.code.clone())
+}
+
 /// What the worker is started with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WorkerArgs {
@@ -534,19 +708,22 @@ struct WorkerArgs {
     device: Device,
     /// CPU threads; 0 lets the engine choose.
     threads: u16,
+    /// The language identification model, used once it is there.
+    langid: Option<PathBuf>,
 }
 
 impl WorkerArgs {
     /// The arguments after `dictation-worker`.
     fn parse(args: &[String]) -> Result<Self, String> {
         let (mut native, mut model) = (None, None);
-        let (mut device, mut threads) = (Device::Auto, 0);
+        let (mut device, mut threads, mut langid) = (Device::Auto, 0, None);
         let mut args = args.iter();
         while let Some(flag) = args.next() {
             let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
             match flag.as_str() {
                 "--native" => native = Some(PathBuf::from(value)),
                 "--model" => model = Some(PathBuf::from(value)),
+                "--langid" => langid = Some(PathBuf::from(value)),
                 "--device" => device = parse_device(value)?,
                 "--threads" => {
                     threads = value
@@ -561,12 +738,13 @@ impl WorkerArgs {
             model: model.ok_or(USAGE)?,
             device,
             threads,
+            langid,
         })
     }
 
     /// The command line that starts a worker with these, after the program.
     fn to_args(&self) -> Vec<OsString> {
-        vec![
+        let mut args: Vec<OsString> = vec![
             "dictation-worker".into(),
             "--native".into(),
             self.native.clone().into(),
@@ -576,7 +754,11 @@ impl WorkerArgs {
             device_json(&self.device).into(),
             "--threads".into(),
             self.threads.to_string().into(),
-        ]
+        ];
+        if let Some(langid) = &self.langid {
+            args.extend(["--langid".into(), langid.clone().into()]);
+        }
+        args
     }
 }
 
@@ -704,20 +886,123 @@ fn serve(args: &WorkerArgs, input: &mut impl BufRead, output: &mut impl Write) -
         |gpu| engine.load(&args.model, gpu, args.threads),
         |session| session.run(&silence, None, Style::Verbatim).map(drop),
     )?;
+    let languages = session.languages().unwrap_or_else(|error| {
+        eprintln!("dictation worker: {error:#}; no language hints");
+        Vec::new()
+    });
+    // Where the model runs, the identification model runs too.
+    let langid_gpu = gpu.filter(|_| ready.fallback.is_none());
+    let mut langid = Identifier::new(args.langid.clone());
+    let started = Instant::now();
+    if !languages.is_empty() {
+        langid.get(engine, langid_gpu, args.threads);
+    }
     send(
         output,
         &Reply::Loaded {
             backend: session.backend(),
             device: session.device(),
-            ms: ready.ms,
+            ms: ready.ms + millis(started),
             warmup_ms: ready.warmup_ms,
             fallback: ready.fallback,
+            languages: languages.clone(),
         },
     )?;
-    answer(input, output, &devices, |pcm, language, style| {
-        session.run(pcm, language, style)
-    })?;
+    answer(
+        input,
+        output,
+        &devices,
+        |pcm, language, style, preferred| {
+            let hint = match language {
+                Some(language) => Some(language.to_string()),
+                // A model that advertises no codes takes no hint.
+                None if preferred.is_empty() || languages.is_empty() => None,
+                None => langid
+                    .get(engine, langid_gpu, args.threads)
+                    .and_then(|langid| pick_preferred(langid, pcm, preferred, &languages)),
+            };
+            let text = session.run(pcm, hint.as_deref(), style)?;
+            let language = hint.or_else(|| session.detected_language());
+            Ok((text, language))
+        },
+    )?;
     Ok(())
+}
+
+/// The language identification model of a worker, loaded once its file is
+/// there (at start, else at the first run that needs it); one that failed
+/// to load isn't tried again.
+enum Identifier {
+    /// Its file, when it isn't loaded yet.
+    Waiting(Option<PathBuf>),
+    Ready(ffi::LangId),
+    Failed,
+}
+
+impl Identifier {
+    fn new(file: Option<PathBuf>) -> Self {
+        Self::Waiting(file)
+    }
+
+    /// The model, loading it (on the GPU at `gpu`, or the CPU) and warming
+    /// it up if its file is there now.
+    fn get(
+        &mut self,
+        engine: &'static ffi::Engine,
+        gpu: Option<i32>,
+        threads: u16,
+    ) -> Option<&mut ffi::LangId> {
+        if let Self::Waiting(file) = self {
+            let file = file.as_ref().filter(|file| file.is_file())?;
+            *self = match engine.load_langid(file, gpu, threads) {
+                Ok(mut langid) => {
+                    // A first run on a GPU pays for its setup.
+                    let silence = vec![0.0; WARMUP_SAMPLES];
+                    if let Err(error) = langid.run(&silence, &[]) {
+                        eprintln!(
+                            "dictation worker: language identification's warm-up failed: {error:#}"
+                        );
+                    }
+                    Self::Ready(langid)
+                }
+                Err(failed) => {
+                    eprintln!(
+                        "dictation worker: no language identification: {:#}",
+                        failed.error
+                    );
+                    Self::Failed
+                }
+            };
+        }
+        match self {
+            Self::Ready(langid) => Some(langid),
+            Self::Waiting(_) | Self::Failed => None,
+        }
+    }
+}
+
+/// The preferred code `langid` chooses for `pcm` among those the model
+/// takes (`languages`), by [`langid_choices`] and [`choose_preferred`];
+/// `None` (logged when it failed) leaves the language to the model.
+fn pick_preferred(
+    langid: &mut ffi::LangId,
+    pcm: &[f32],
+    preferred: &[String],
+    languages: &[String],
+) -> Option<String> {
+    let choices = langid_choices(preferred, languages, |code| langid.label(code));
+    let shortest = usize::try_from(langid.min_audio_ms).unwrap_or_default() * 16;
+    if choices.is_empty() || pcm.len() < shortest {
+        return None;
+    }
+    let allowed: Vec<&str> = choices.iter().map(|choice| choice.asked.as_str()).collect();
+    match langid.run(pcm, &allowed) {
+        Ok(found) => choose_preferred(&choices, &found),
+        Err(error) => {
+            eprintln!("dictation worker: {error:#}; the model detects the language");
+            None
+        }
+    }
 }
 
 /// How a model got ready.
@@ -785,13 +1070,17 @@ fn get_ready<S>(
     Ok((session, ready))
 }
 
+/// What a run gave: its text and its language, when known.
+type Ran = Result<(String, Option<String>), ffi::Failure>;
+
 /// Answer each request on `input` until it ends, transcribing runs with
-/// `transcribe`; a run its backend failed says so.
+/// `transcribe` (given the audio, language, style and preferred codes); a
+/// run its backend failed says so.
 fn answer(
     input: &mut impl BufRead,
     output: &mut impl Write,
     devices: &[EngineDevice],
-    mut transcribe: impl FnMut(&[f32], Option<&str>, Style) -> Result<String, ffi::Failure>,
+    mut transcribe: impl FnMut(&[f32], Option<&str>, Style, &[String]) -> Ran,
 ) -> io::Result<()> {
     loop {
         let reply = match read_request(input)? {
@@ -802,14 +1091,16 @@ fn answer(
                 id,
                 language,
                 style,
+                preferred,
                 pcm,
             } => {
                 let started = Instant::now();
-                match transcribe(&pcm, language.as_deref(), style) {
-                    Ok(text) => Reply::Text {
+                match transcribe(&pcm, language.as_deref(), style, &preferred) {
+                    Ok((text, language)) => Reply::Text {
                         id,
                         text,
                         ms: millis(started),
+                        language,
                     },
                     Err(failed) => Reply::Error {
                         id: Some(id),
@@ -845,13 +1136,16 @@ pub struct Loaded {
     pub warmup_ms: u64,
     /// Why it runs on the CPU instead of the GPU asked for.
     pub fallback: Option<String>,
+    /// The codes a language hint may name; empty: it takes none.
+    pub languages: Vec<String>,
 }
 
-/// One run's text and how long it took.
+/// One run's text, how long it took and its language, when known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Transcript {
     pub text: String,
     pub ms: u64,
+    pub language: Option<String>,
 }
 
 /// A run the GPU's backend failed (its error said `"backend":true`): the
@@ -988,14 +1282,16 @@ pub struct WorkerProcess {
 
 impl WorkerProcess {
     /// Start a worker as `program` (see [`this_program`]) for the bundle in
-    /// `native` and the model at `model` on `device`; [`Self::wait_loaded`]
-    /// waits for the model to load (and [`Self::killer`] can stop it
-    /// meanwhile).
+    /// `native` and the model at `model` on `device`, with the language
+    /// identification model at `langid` once it is there;
+    /// [`Self::wait_loaded`] waits for the model to load (and
+    /// [`Self::killer`] can stop it meanwhile).
     pub fn launch_model(
         mut program: Command,
         native: &Path,
         model: &Path,
         device: &Device,
+        langid: Option<&Path>,
     ) -> Result<Self> {
         let args = WorkerArgs {
             native: native.to_path_buf(),
@@ -1005,6 +1301,7 @@ impl WorkerProcess {
                 Device::Cpu(Some(threads)) => *threads,
                 _ => 0,
             },
+            langid: langid.map(Path::to_path_buf),
         };
         program.args(args.to_args());
         Self::launch(program)
@@ -1031,6 +1328,7 @@ impl WorkerProcess {
                     ms,
                     warmup_ms,
                     fallback,
+                    languages,
                 } => {
                     worker.loaded = Loaded {
                         backend,
@@ -1038,6 +1336,7 @@ impl WorkerProcess {
                         ms,
                         warmup_ms,
                         fallback,
+                        languages,
                     };
                     return Ok(());
                 }
@@ -1143,14 +1442,16 @@ impl WorkerProcess {
         &self.loaded
     }
 
-    /// The text spoken in `pcm` (16 kHz mono), in `language` or the one the
-    /// model detects, in `style` where the model supports it, waiting at
-    /// most `timeout` for the audio to be taken and answered. A worker that
+    /// The text spoken in `pcm` (16 kHz mono), in `language` or (detecting
+    /// it) one of `preferred` the worker chooses, else the one the model
+    /// detects, in `style` where the model supports it, waiting at most
+    /// `timeout` for the audio to be taken and answered. A worker that
     /// doesn't make it in time is killed; it can't be used again.
     pub fn transcribe(
         &mut self,
         pcm: &[f32],
         language: Option<&str>,
+        preferred: &[String],
         style: Style,
         timeout: Duration,
     ) -> Result<Transcript> {
@@ -1168,7 +1469,7 @@ impl WorkerProcess {
         let deadline = Instant::now() + timeout;
         // Written from its own thread, so a worker that stops reading can't
         // hold this past the deadline; killing it ends the write.
-        let run = encode_run(id, language, style, pcm);
+        let run = encode_run(id, language, preferred, style, pcm);
         let (wrote, written) = mpsc::channel();
         let writer = std::thread::Builder::new()
             .name("dictation-audio".into())
@@ -1186,7 +1487,8 @@ impl WorkerProcess {
                     id: answered,
                     text,
                     ms,
-                } if answered == id => break Ok(Transcript { text, ms }),
+                    language,
+                } if answered == id => break Ok(Transcript { text, ms, language }),
                 Reply::Error {
                     id: Some(answered),
                     message,
@@ -1420,7 +1722,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_run_is_a_header_line_followed_by_little_endian_f32() {
-        let bytes = encode_run(7, Some("es"), Style::Verbatim, &[0.5, -1.0]);
+        let bytes = encode_run(7, Some("es"), &[], Style::Verbatim, &[0.5, -1.0]);
         let newline = bytes.iter().position(|&b| b == b'\n').unwrap();
         let header = std::str::from_utf8(&bytes[..=newline]).unwrap();
         assert_eq!(
@@ -1439,6 +1741,7 @@ pub(super) mod tests {
                 id: 7,
                 language: Some("es".into()),
                 style: Style::Verbatim,
+                preferred: Vec::new(),
                 pcm: vec![0.5, -1.0],
             }
         );
@@ -1449,7 +1752,7 @@ pub(super) mod tests {
     /// header, and a header without one reads as verbatim.
     #[test]
     fn a_run_carries_its_style() {
-        let bytes = encode_run(2, None, Style::Clean, &[0.25]);
+        let bytes = encode_run(2, None, &[], Style::Clean, &[0.25]);
         let newline = bytes.iter().position(|&b| b == b'\n').unwrap();
         let header = std::str::from_utf8(&bytes[..=newline]).unwrap();
         assert_eq!(
@@ -1462,10 +1765,11 @@ pub(super) mod tests {
                 id: 2,
                 language: None,
                 style: Style::Clean,
+                preferred: Vec::new(),
                 pcm: vec![0.25],
             }
         );
-        let verbatim = encode_run(3, None, Style::Verbatim, &[0.5]);
+        let verbatim = encode_run(3, None, &[], Style::Verbatim, &[0.5]);
         assert!(!String::from_utf8_lossy(&verbatim).contains("style"));
         assert_eq!(
             decode_request(r#"{"type":"run","id":1,"samples":5,"style":"verbatim"}"#),
@@ -1474,6 +1778,7 @@ pub(super) mod tests {
                 samples: 5,
                 language: None,
                 style: Style::Verbatim,
+                preferred: Vec::new(),
             })
         );
         assert_eq!(
@@ -1484,9 +1789,9 @@ pub(super) mod tests {
 
     #[test]
     fn runs_and_device_requests_follow_each_other_on_one_stream() {
-        let mut stream = encode_run(1, None, Style::Verbatim, &[0.25]);
+        let mut stream = encode_run(1, None, &[], Style::Verbatim, &[0.25]);
         stream.extend_from_slice(encode_request(&Request::Devices).as_bytes());
-        stream.extend_from_slice(&encode_run(2, None, Style::Verbatim, &[0.0, 0.0, 1.0]));
+        stream.extend_from_slice(&encode_run(2, None, &[], Style::Verbatim, &[0.0, 0.0, 1.0]));
         let mut input = io::Cursor::new(stream);
         assert_eq!(
             read_request(&mut input).unwrap(),
@@ -1494,6 +1799,7 @@ pub(super) mod tests {
                 id: 1,
                 language: None,
                 style: Style::Verbatim,
+                preferred: Vec::new(),
                 pcm: vec![0.25],
             }
         );
@@ -1504,6 +1810,7 @@ pub(super) mod tests {
                 id: 2,
                 language: None,
                 style: Style::Verbatim,
+                preferred: Vec::new(),
                 pcm: vec![0.0, 0.0, 1.0],
             }
         );
@@ -1517,6 +1824,7 @@ pub(super) mod tests {
             samples: 16_000,
             language: None,
             style: Style::Verbatim,
+            preferred: Vec::new(),
         };
         let line = encode_request(&run);
         assert_eq!(
@@ -1540,6 +1848,7 @@ pub(super) mod tests {
                 samples: 5,
                 language: None,
                 style: Style::Verbatim,
+                preferred: Vec::new(),
             })
         );
     }
@@ -1603,7 +1912,7 @@ pub(super) mod tests {
 
     #[test]
     fn audio_cut_short_or_too_long_ends_the_stream() {
-        let mut short = encode_run(1, None, Style::Verbatim, &[0.1, 0.2]);
+        let mut short = encode_run(1, None, &[], Style::Verbatim, &[0.1, 0.2]);
         short.truncate(short.len() - 3);
         let error = read_request(&mut io::Cursor::new(short)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
@@ -1633,6 +1942,7 @@ pub(super) mod tests {
                     ms: 812,
                     warmup_ms: 95,
                     fallback: None,
+                    languages: Vec::new(),
                 },
                 json!({"type": "loaded", "backend": "vulkan", "device": "AMD Radeon RX 7800 XT", "ms": 812, "warmupMs": 95}),
             ),
@@ -1643,6 +1953,7 @@ pub(super) mod tests {
                     ms: 300,
                     warmup_ms: 120,
                     fallback: Some("could not load the model: backend failure".into()),
+                    languages: Vec::new(),
                 },
                 json!({
                     "type": "loaded", "backend": "CPU", "device": "Ryzen", "ms": 300,
@@ -1669,6 +1980,7 @@ pub(super) mod tests {
                     id: 9,
                     text: "hola\nmundo".into(),
                     ms: 140,
+                    language: None,
                 },
                 json!({"type": "text", "id": 9, "text": "hola\nmundo", "ms": 140}),
             ),
@@ -1839,6 +2151,7 @@ pub(super) mod tests {
                 model: "/state/dictation/models/whisper base.gguf".into(),
                 device,
                 threads: 6,
+                langid: None,
             };
             let line: Vec<String> = args
                 .to_args()
@@ -1893,20 +2206,20 @@ pub(super) mod tests {
     #[test]
     fn the_worker_answers_each_request_in_turn() {
         let devices = vec![device("cpu", 0, DeviceType::Cpu, 1 << 30)];
-        let mut stream = encode_run(1, Some("es"), Style::Verbatim, &[0.5, 0.5]);
+        let mut stream = encode_run(1, Some("es"), &[], Style::Verbatim, &[0.5, 0.5]);
         stream.extend_from_slice(b"nonsense\n");
         stream.extend_from_slice(encode_request(&Request::Devices).as_bytes());
-        stream.extend_from_slice(&encode_run(2, None, Style::Verbatim, &[0.0]));
+        stream.extend_from_slice(&encode_run(2, None, &[], Style::Verbatim, &[0.0]));
         let mut output = Vec::new();
         let mut heard = Vec::new();
         answer(
             &mut io::Cursor::new(stream),
             &mut output,
             &devices,
-            |pcm, language, _style| {
+            |pcm, language, _style, _preferred| {
                 heard.push((pcm.to_vec(), language.map(String::from)));
                 match language {
-                    Some(language) => Ok(format!("{} samples in {language}", pcm.len())),
+                    Some(language) => Ok((format!("{} samples in {language}", pcm.len()), None)),
                     None => Err(ffi::Failure {
                         backend: false,
                         error: anyhow!("the model stopped"),
@@ -1950,17 +2263,22 @@ pub(super) mod tests {
     /// can load the model on the CPU; any other failed run doesn't.
     #[test]
     fn a_run_the_gpu_backend_failed_is_answered_as_such() {
-        let mut stream = encode_run(1, None, Style::Verbatim, &[0.5]);
-        stream.extend_from_slice(&encode_run(2, None, Style::Verbatim, &[0.5]));
+        let mut stream = encode_run(1, None, &[], Style::Verbatim, &[0.5]);
+        stream.extend_from_slice(&encode_run(2, None, &[], Style::Verbatim, &[0.5]));
         let mut output = Vec::new();
         let mut runs = 0;
-        answer(&mut io::Cursor::new(stream), &mut output, &[], |_, _, _| {
-            runs += 1;
-            Err(ffi::Failure {
-                backend: runs == 1,
-                error: anyhow!("vulkan: device lost"),
-            })
-        })
+        answer(
+            &mut io::Cursor::new(stream),
+            &mut output,
+            &[],
+            |_, _, _, _| {
+                runs += 1;
+                Err(ffi::Failure {
+                    backend: runs == 1,
+                    error: anyhow!("vulkan: device lost"),
+                })
+            },
+        )
         .unwrap();
         let lines: Vec<Value> = String::from_utf8(output)
             .unwrap()
@@ -1978,13 +2296,13 @@ pub(super) mod tests {
 
     #[test]
     fn a_broken_stream_stops_the_worker() {
-        let mut stream = encode_run(1, None, Style::Verbatim, &[0.5, 0.5]);
+        let mut stream = encode_run(1, None, &[], Style::Verbatim, &[0.5, 0.5]);
         stream.truncate(stream.len() - 1);
         let error = answer(
             &mut io::Cursor::new(stream),
             &mut Vec::new(),
             &[],
-            |_, _, _| Ok::<_, ffi::Failure>(String::new()),
+            |_, _, _, _| Ok::<_, ffi::Failure>((String::new(), None)),
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
@@ -2019,6 +2337,7 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
                 ms: 5,
                 warmup_ms: 2,
                 fallback: None,
+                languages: Vec::new(),
             }
         );
         assert_eq!(worker.devices().len(), 1);
@@ -2028,6 +2347,7 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
                 .transcribe(
                     &[0.1, 0.2],
                     Some("es"),
+                    &[],
                     Style::Verbatim,
                     Duration::from_secs(10)
                 )
@@ -2035,11 +2355,12 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
             Transcript {
                 text: "hola".into(),
                 ms: 3,
+                language: None,
             }
         );
         // The script is done: the next run finds it gone.
         let error = worker
-            .transcribe(&[0.1], None, Style::Verbatim, Duration::from_secs(10))
+            .transcribe(&[0.1], None, &[], Style::Verbatim, Duration::from_secs(10))
             .unwrap_err();
         assert!(
             format!("{error:#}").contains("the dictation worker")
@@ -2089,6 +2410,7 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
             id,
             text: "hola".into(),
             ms: 1,
+            language: None,
         };
         let mut stdout = b"\xff\xfe not text\n{\"type\":\"text\"\n\n".to_vec();
         stdout.extend_from_slice(encode_reply(&text(1)).as_bytes());
@@ -2120,6 +2442,7 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
             id,
             text: "hola".into(),
             ms: 1,
+            language: None,
         };
         let mut stdout = b"ggml_vulkan: found 1 device".to_vec();
         stdout.extend_from_slice(encode_reply(&text(1)).as_bytes());
@@ -2315,7 +2638,7 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
                 &mut io::Cursor::new(stream),
                 &mut output,
                 &[],
-                |_, _, _| -> Result<String, ffi::Failure> { panic!("nothing to transcribe") },
+                |_, _, _, _| -> Ran { panic!("nothing to transcribe") },
             )
             .unwrap_err();
             assert_eq!(error.to_string(), message, "{header}");
@@ -2386,7 +2709,7 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
         let started = Instant::now();
         std::thread::spawn(move || {
             let result = worker
-                .transcribe(&pcm, None, Style::Verbatim, timeout)
+                .transcribe(&pcm, None, &[], Style::Verbatim, timeout)
                 .map_err(|error| format!("{error:#}"));
             let _ = sender.send((result, worker));
         });
@@ -2420,7 +2743,7 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
         assert!(!exists(pid), "the worker {pid} is still there");
         let started = Instant::now();
         let error = worker
-            .transcribe(&[0.1], None, Style::Verbatim, Duration::from_secs(10))
+            .transcribe(&[0.1], None, &[], Style::Verbatim, Duration::from_secs(10))
             .unwrap_err();
         assert_eq!(format!("{error:#}"), "the dictation worker has stopped");
         assert!(started.elapsed() < Duration::from_secs(1));
@@ -2526,7 +2849,7 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
         .unwrap();
         assert!(!worker.stopped());
         let error = worker
-            .transcribe(&[0.1], None, Style::Verbatim, Duration::from_secs(10))
+            .transcribe(&[0.1], None, &[], Style::Verbatim, Duration::from_secs(10))
             .unwrap_err();
         assert!(format!("{error:#}").contains("ended"), "{error:#}");
         assert!(worker.stopped());
@@ -2840,7 +3163,7 @@ exec cat >/dev/null"#
         )
         .unwrap();
         let error = worker
-            .transcribe(&[0.1], None, Style::Verbatim, Duration::from_secs(10))
+            .transcribe(&[0.1], None, &[], Style::Verbatim, Duration::from_secs(10))
             .unwrap_err();
         assert_eq!(
             error
@@ -2850,7 +3173,7 @@ exec cat >/dev/null"#
         );
         assert_eq!(format!("{error:#}"), "vulkan: device lost");
         let error = worker
-            .transcribe(&[0.1], None, Style::Verbatim, Duration::from_secs(10))
+            .transcribe(&[0.1], None, &[], Style::Verbatim, Duration::from_secs(10))
             .unwrap_err();
         assert!(error.downcast_ref::<BackendFailure>().is_none());
         assert_eq!(format!("{error:#}"), "the model refused it");
@@ -2879,7 +3202,13 @@ exec cat >/dev/null"#
         assert_eq!(worker.loaded().device, "Test CPU");
         assert_eq!(
             worker
-                .transcribe(&[0.1, 0.2], None, Style::Verbatim, Duration::from_secs(10))
+                .transcribe(
+                    &[0.1, 0.2],
+                    None,
+                    &[],
+                    Style::Verbatim,
+                    Duration::from_secs(10)
+                )
                 .unwrap()
                 .text,
             "hola"
@@ -2904,11 +3233,407 @@ exec cat >/dev/null"#
         .unwrap();
         assert_eq!(
             worker
-                .transcribe(&[0.1, 0.2], None, Style::Verbatim, Duration::from_secs(10))
+                .transcribe(
+                    &[0.1, 0.2],
+                    None,
+                    &[],
+                    Style::Verbatim,
+                    Duration::from_secs(10)
+                )
                 .unwrap()
                 .text,
             "hola"
         );
+    }
+
+    fn codes(codes: &[&str]) -> Vec<String> {
+        codes.iter().map(|code| code.to_string()).collect()
+    }
+
+    /// A run carries its preferred codes, left out of the header when it
+    /// has none (as a header from before them reads).
+    #[test]
+    fn a_run_carries_its_preferred_languages_when_it_has_some() {
+        let bytes = encode_run(5, None, &codes(&["es", "en-US"]), Style::Verbatim, &[0.5]);
+        let newline = bytes.iter().position(|&b| b == b'\n').unwrap();
+        let header = std::str::from_utf8(&bytes[..=newline]).unwrap();
+        assert_eq!(
+            json_line(header),
+            json!({"type": "run", "id": 5, "samples": 1, "language": null,
+                "preferred": ["es", "en-US"]})
+        );
+        assert_eq!(
+            read_request(&mut io::Cursor::new(bytes)).unwrap(),
+            Next::Run {
+                id: 5,
+                language: None,
+                style: Style::Verbatim,
+                preferred: codes(&["es", "en-US"]),
+                pcm: vec![0.5],
+            }
+        );
+        let none = encode_run(6, None, &[], Style::Verbatim, &[0.5]);
+        assert!(!String::from_utf8_lossy(&none).contains("preferred"));
+        for line in [
+            r#"{"type":"run","id":1,"samples":2}"#,
+            r#"{"type":"run","id":1,"samples":2,"preferred":null}"#,
+        ] {
+            assert_eq!(
+                decode_request(line),
+                Ok(Request::Run {
+                    id: 1,
+                    samples: 2,
+                    language: None,
+                    style: Style::Verbatim,
+                    preferred: Vec::new(),
+                }),
+                "{line}"
+            );
+        }
+        for line in [
+            r#"{"type":"run","id":1,"samples":2,"preferred":"es"}"#,
+            r#"{"type":"run","id":1,"samples":2,"preferred":["es",3]}"#,
+        ] {
+            assert_eq!(
+                decode_request(line),
+                Err("preferred must be a list of language codes".to_string()),
+                "{line}"
+            );
+        }
+    }
+
+    /// A text reply says its language when known, and a loaded one the
+    /// codes a hint may name; either is left out when there is none, and a
+    /// reply from before them reads as none.
+    #[test]
+    fn replies_say_the_language_and_the_codes_a_hint_may_name() {
+        let said = Reply::Text {
+            id: 2,
+            text: "hello".into(),
+            ms: 9,
+            language: Some("en".into()),
+        };
+        let line = encode_reply(&said);
+        assert_eq!(
+            json_line(&line),
+            json!({"type": "text", "id": 2, "text": "hello", "ms": 9, "language": "en"})
+        );
+        assert_eq!(decode_reply(&line), Ok(said));
+        let loaded = Reply::Loaded {
+            backend: "CPU".into(),
+            device: "Ryzen".into(),
+            ms: 30,
+            warmup_ms: 10,
+            fallback: None,
+            languages: codes(&["en", "es"]),
+        };
+        let line = encode_reply(&loaded);
+        assert_eq!(
+            json_line(&line),
+            json!({"type": "loaded", "backend": "CPU", "device": "Ryzen", "ms": 30,
+                "warmupMs": 10, "languages": ["en", "es"]})
+        );
+        assert_eq!(decode_reply(&line), Ok(loaded));
+        assert_eq!(
+            decode_reply(r#"{"type":"text","id":2,"text":"x","ms":1,"language":""}"#),
+            Ok(Reply::Text {
+                id: 2,
+                text: "x".into(),
+                ms: 1,
+                language: None,
+            })
+        );
+        assert_eq!(
+            decode_reply(
+                r#"{"type":"loaded","backend":"b","device":"d","ms":1,"warmupMs":1,"languages":"en"}"#
+            ),
+            Err("a loaded reply's languages must be a list of codes".to_string())
+        );
+    }
+
+    /// Each run is handed its preferred codes, and its reply says the
+    /// language the run gave.
+    #[test]
+    fn the_worker_hands_each_run_its_preferred_codes_and_says_its_language() {
+        let mut stream = encode_run(1, None, &codes(&["es", "en"]), Style::Verbatim, &[0.5]);
+        stream.extend_from_slice(&encode_run(2, Some("fr"), &[], Style::Verbatim, &[0.5]));
+        let mut output = Vec::new();
+        let mut heard = Vec::new();
+        answer(
+            &mut io::Cursor::new(stream),
+            &mut output,
+            &[],
+            |_, language, _, preferred| {
+                heard.push((language.map(String::from), preferred.to_vec()));
+                let chosen = language.map_or_else(|| preferred[1].clone(), String::from);
+                Ok(("hello".into(), Some(chosen)))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            heard,
+            vec![
+                (None, codes(&["es", "en"])),
+                (Some("fr".into()), Vec::new())
+            ]
+        );
+        let lines: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines[0]["language"], "en");
+        assert_eq!(lines[1]["language"], "fr");
+    }
+
+    /// What identification chooses among: preferred codes the model takes
+    /// (listed, or by their primary subtag), with a label of the
+    /// identification model (by the code, else its primary subtag), in
+    /// order, one per label.
+    #[test]
+    fn identification_chooses_among_the_preferred_codes_the_model_takes() {
+        let labels = |code: &str| match code {
+            "en" => Some(20),
+            "es" => Some(21),
+            "he" | "iw" => Some(40),
+            "pt" => Some(60),
+            _ => None,
+        };
+        let choice = |code: &str, asked: &str, index| Choice {
+            code: code.into(),
+            asked: asked.into(),
+            index,
+        };
+        let whisper = codes(&["en", "es", "he", "pt", "yue"]);
+        assert_eq!(
+            langid_choices(
+                &codes(&["es", "en-US", "yue", "fr", "en", "iw", "pt-BR"]),
+                &whisper,
+                labels
+            ),
+            vec![
+                choice("es", "es", 21),
+                choice("en-US", "en", 20),
+                choice("pt-BR", "pt", 60),
+            ]
+        );
+        // `iw` isn't a code the model takes (it lists `he`); `he` is.
+        assert_eq!(
+            langid_choices(&codes(&["he"]), &whisper, labels),
+            vec![choice("he", "he", 40)]
+        );
+        // A model that advertises no codes takes no hint: nothing to choose.
+        assert!(langid_choices(&codes(&["es", "en"]), &[], labels).is_empty());
+        assert!(langid_choices(&[], &whisper, labels).is_empty());
+    }
+
+    /// The most likely preferred code is told to the model, unless the
+    /// preferred codes together hold less than [`MIN_PREFERRED_MASS`] of
+    /// the probability (the speech is in another language) or nothing was
+    /// ranked.
+    #[test]
+    fn the_most_likely_preferred_code_is_chosen_unless_the_speech_is_in_none() {
+        let choices = vec![
+            Choice {
+                code: "es".into(),
+                asked: "es".into(),
+                index: 21,
+            },
+            Choice {
+                code: "en-US".into(),
+                asked: "en".into(),
+                index: 20,
+            },
+        ];
+        let found = |allowed_mass, ranked: &[i32]| ffi::Identified {
+            allowed_mass,
+            ranked: ranked.to_vec(),
+        };
+        assert_eq!(
+            choose_preferred(&choices, &found(0.30, &[20, 21])),
+            Some("en-US".to_string())
+        );
+        assert_eq!(
+            choose_preferred(&choices, &found(MIN_PREFERRED_MASS, &[21, 20])),
+            Some("es".to_string())
+        );
+        assert_eq!(choose_preferred(&choices, &found(0.0045, &[21, 20])), None);
+        assert_eq!(choose_preferred(&choices, &found(f32::NAN, &[21])), None);
+        assert_eq!(choose_preferred(&choices, &found(1.0, &[])), None);
+        assert_eq!(choose_preferred(&choices, &found(1.0, &[99])), None);
+        assert_eq!(MIN_PREFERRED_MASS, 0.05);
+    }
+
+    #[test]
+    fn the_identification_model_is_passed_to_the_worker() {
+        let args = WorkerArgs {
+            native: "/n".into(),
+            model: "/m.gguf".into(),
+            device: Device::Auto,
+            threads: 0,
+            langid: Some("/state/dictation/models/lang-id.gguf".into()),
+        };
+        let line: Vec<String> = args
+            .to_args()
+            .into_iter()
+            .map(|arg| arg.into_string().unwrap())
+            .collect();
+        assert_eq!(
+            line[line.len() - 2..],
+            ["--langid", "/state/dictation/models/lang-id.gguf"]
+        );
+        assert_eq!(WorkerArgs::parse(&line[1..]), Ok(args));
+        // Without one, nothing is passed.
+        let plain = WorkerArgs {
+            langid: None,
+            ..WorkerArgs::parse(&line[1..]).unwrap()
+        };
+        assert!(!plain.to_args().iter().any(|arg| arg == "--langid"));
+    }
+
+    /// The client sends a run's preferred codes and reads the language it
+    /// was given back.
+    #[cfg(unix)]
+    #[test]
+    fn the_client_sends_the_preferred_codes_and_reads_the_language() {
+        let mut worker = WorkerProcess::start(
+            script(
+                r#"printf '%s\n' '{"type":"loaded","backend":"cpu","device":"Test CPU","ms":5,"warmupMs":2,"languages":["en","es"]}'
+IFS= read -r header
+head -c 4 >/dev/null
+case "$header" in *'"preferred":["es","en"]'*) said=en ;; *) said=none ;; esac
+printf '{"type":"text","id":1,"text":"hello","ms":3,"language":"%s"}\n' "$said""#,
+            ),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(worker.loaded().languages, codes(&["en", "es"]));
+        assert_eq!(
+            worker
+                .transcribe(
+                    &[0.1],
+                    None,
+                    &codes(&["es", "en"]),
+                    Style::Verbatim,
+                    Duration::from_secs(10)
+                )
+                .unwrap(),
+            Transcript {
+                text: "hello".into(),
+                ms: 3,
+                language: Some("en".into()),
+            }
+        );
+    }
+
+    /// Language identification with the real engine: an English clip,
+    /// detecting with Spanish and English preferred, is told English, which
+    /// identification chose; with Spanish and French preferred the speech is
+    /// in neither, so the model detects it (English) itself. Needs
+    /// `GSS_TRANSCRIBE_NATIVE`, `GSS_TRANSCRIBE_MODEL` (a multilingual
+    /// model), `GSS_TRANSCRIBE_LANGID` (lang-id-voxlingua107-ecapa-Q8_0.gguf)
+    /// and `GSS_TRANSCRIBE_AUDIO` (16 kHz mono 16-bit English speech).
+    #[test]
+    #[ignore = "needs GSS_TRANSCRIBE_NATIVE, _MODEL, _LANGID and _AUDIO"]
+    fn the_real_engine_prefers_among_the_preferred_languages() {
+        let vars = ["NATIVE", "MODEL", "LANGID", "AUDIO"]
+            .map(|name| std::env::var_os(format!("GSS_TRANSCRIBE_{name}")));
+        let [Some(native), Some(model), Some(langid), Some(audio)] = vars else {
+            eprintln!("skipped: GSS_TRANSCRIBE_NATIVE, _MODEL, _LANGID and _AUDIO are not all set");
+            return;
+        };
+        let pcm = wav(Path::new(&audio));
+        let device = std::env::var("GSS_TRANSCRIBE_DEVICE")
+            .map(|device| parse_device(&device).unwrap())
+            .unwrap_or_default();
+        // Identification alone: it chooses English among Spanish and
+        // English, and nothing among Spanish and French.
+        let engine = ffi::Engine::open(Path::new(&native)).unwrap();
+        let mut identifier = engine
+            .load_langid(Path::new(&langid), None, 0)
+            .map_err(|failed| failed.error)
+            .unwrap();
+        assert_eq!(identifier.min_audio_ms, 500);
+        let whisper = codes(&["en", "es", "fr"]);
+        assert_eq!(
+            pick_preferred(&mut identifier, &pcm, &codes(&["es", "en"]), &whisper),
+            Some("en".to_string())
+        );
+        assert_eq!(
+            pick_preferred(&mut identifier, &pcm, &codes(&["es", "fr"]), &whisper),
+            None
+        );
+        // A region form is identified by its language, and told as it is.
+        assert_eq!(
+            pick_preferred(&mut identifier, &pcm, &codes(&["es-MX", "en-US"]), &whisper),
+            Some("en-US".to_string())
+        );
+        // Too short to identify: left to the model.
+        assert_eq!(
+            pick_preferred(
+                &mut identifier,
+                &pcm[..4_000],
+                &codes(&["es", "en"]),
+                &whisper
+            ),
+            None
+        );
+        drop(identifier);
+        // Through the worker loop.
+        let args = WorkerArgs {
+            native: native.into(),
+            model: model.into(),
+            device,
+            threads: 0,
+            langid: Some(langid.into()),
+        };
+        let mut input = encode_run(1, None, &codes(&["es", "en"]), Style::Verbatim, &pcm);
+        input.extend_from_slice(&encode_run(
+            2,
+            None,
+            &codes(&["es", "fr"]),
+            Style::Verbatim,
+            &pcm,
+        ));
+        input.extend_from_slice(&encode_run(3, Some("en"), &[], Style::Verbatim, &pcm));
+        let mut output = Vec::new();
+        serve(&args, &mut io::Cursor::new(input), &mut output).unwrap();
+        let replies: Vec<Reply> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| decode_reply(line).unwrap())
+            .collect();
+        for reply in &replies {
+            eprintln!("{reply:?}");
+        }
+        let [
+            Reply::Devices(_),
+            Reply::Loaded { languages, .. },
+            Reply::Text {
+                id: 1,
+                text,
+                language: chosen,
+                ..
+            },
+            Reply::Text {
+                id: 2,
+                language: detected,
+                ..
+            },
+            Reply::Text {
+                id: 3,
+                language: told,
+                ..
+            },
+        ] = replies.as_slice()
+        else {
+            panic!("unexpected replies: {replies:?}");
+        };
+        assert!(languages.iter().any(|code| code == "en"), "{languages:?}");
+        assert!(!text.is_empty());
+        assert_eq!(chosen.as_deref(), Some("en"), "chosen among es, en");
+        assert_eq!(detected.as_deref(), Some("en"), "detected by the model");
+        assert_eq!(told.as_deref(), Some("en"), "told");
     }
 
     /// 16 kHz mono 16-bit PCM from a WAV file.
@@ -2962,8 +3687,9 @@ exec cat >/dev/null"#
             model: model.into(),
             device,
             threads: 0,
+            langid: None,
         };
-        let mut input = encode_run(1, None, Style::Verbatim, &pcm);
+        let mut input = encode_run(1, None, &[], Style::Verbatim, &pcm);
         input.extend_from_slice(encode_request(&Request::Devices).as_bytes());
         let mut output = Vec::new();
         serve(&args, &mut io::Cursor::new(input), &mut output).unwrap();

@@ -88,10 +88,14 @@
 //!   or downloaded again), `cancel` stops the downloads, `devices` lists
 //!   the devices again: each answered `dictation` ([`DictationStatus`]: the
 //!   full settings, whether the model is loaded and where, the models
-//!   downloaded, the download under way and the devices); `change`,
-//!   `unload` and `delete` only by the `dictation` every local client gets.
+//!   downloaded, the download under way, the devices, and `capabilities`,
+//!   what the loaded model can do with languages,
+//!   `{"languageHint":…,"languageId":…}`, null while none is loaded);
+//!   `change`, `unload` and `delete` only by the `dictation` every local
+//!   client gets. Settings with `preferredLanguages` set also fetch the
+//!   language identification model, when missing.
 //!   `catalog` is answered `{"type":"dictation_catalog","models":[…]}`
-//!   ([`CatalogEntry`]). A client on another machine is refused before its
+//!   ([`CatalogEntry`], each with `languageHint` and `languageId`). A client on another machine is refused before its
 //!   message is read. Every `error` a `dictation` message gets, sent at
 //!   once or later (a download that failed, the engine's included; a list
 //!   of devices that couldn't be made; a delete refused), carries that
@@ -100,8 +104,10 @@
 //!   (16 kHz mono PCM16 little-endian, at most five minutes, refused by its
 //!   length before it is decoded; `id` and `language` optional, the
 //!   language else the setting's) is answered
-//!   `{"type":"dictation_text","id":"…","text":"…","ms":…,"audioMs":…}`
-//!   ([`DictationText`]) or an `error` with its `id`; at most four wait
+//!   `{"type":"dictation_text","id":"…","text":"…","ms":…,"audioMs":…,"language":…}`
+//!   ([`DictationText`]; `language` is the one the model was told, fixed
+//!   or chosen among `preferredLanguages` while detecting, else the one it
+//!   says it detected, else null) or an `error` with its `id`; at most four wait
 //!   for one under way (more are told `dictation is busy, try again`), and
 //!   one whose client left is dropped. Five minutes is about
 //!   12.8 MB of base64, well within a relay line, so no larger limit is
@@ -1839,9 +1845,11 @@ mod tests {
             text: "hola".into(),
             ms: 80,
             audio_ms: 1_000,
+            language: Some("es".into()),
         };
         let reply = dictation_text(&text);
         assert_eq!(reply["type"], "dictation_text");
+        assert_eq!(reply["language"], "es");
         assert_eq!(parse_dictation_text(&reply), Some(text));
         assert_eq!(parse_dictation_text(&json!({"type": "dictation"})), None);
 
@@ -1852,6 +1860,8 @@ mod tests {
             wer_centi: 519,
             languages: vec!["en".into()],
             license: "apache-2.0".into(),
+            language_hint: true,
+            language_id: true,
         };
         let reply = dictation_catalog(std::slice::from_ref(&entry));
         assert_eq!(reply["type"], "dictation_catalog");

@@ -1272,6 +1272,8 @@ mod tests {
                 .map(String::from)
                 .to_vec(),
             license: "cc-by-4.0".into(),
+            language_hint: false,
+            language_id: false,
         }
     }
 
@@ -1298,6 +1300,7 @@ mod tests {
                 ..DictationSettings::default()
             },
             state: EngineState::Loaded,
+            capabilities: None,
             installed: vec!["whisper-base".into()],
             download: Some(DownloadStatus {
                 target: "parakeet".into(),
