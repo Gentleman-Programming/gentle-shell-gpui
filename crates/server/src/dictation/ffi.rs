@@ -918,16 +918,18 @@ impl Drop for Session {
 type Lookup<'a> = &'a dyn Fn(&[u8]) -> Result<*mut c_void>;
 
 impl Api {
-    /// The functions of `library`, opened from `path`.
+    /// The functions of `library`, opened from `path`. A missing one is
+    /// named once: the loader's own words (which name it again, or only
+    /// say it wasn't found) are left out.
     fn resolve(library: &Library, path: &Path) -> Result<Self> {
         let lookup = |name: &[u8]| {
             // SAFETY: only the symbol's address is read; it is cast to the
             // header's type of `name` by `function`.
             unsafe { library.get::<*mut c_void>(name) }
                 .map(|address| *address)
-                .with_context(|| {
+                .map_err(|_| {
                     let name = String::from_utf8_lossy(&name[..name.len() - 1]);
-                    format!("{} has no function {name}", path.display())
+                    anyhow!("{} has no function {name}", path.display())
                 })
         };
         Self::find(&lookup)
@@ -1323,8 +1325,9 @@ mod tests {
         assert_eq!(devices, vec![device(0), device(3)]);
     }
 
-    /// A library without one of the functions is told by its path: its
-    /// version isn't known yet.
+    /// A library without one of the functions is told by its path (its
+    /// version isn't known yet), naming the function once: the loader's
+    /// own words, which name it again, are left out (T9t.4).
     #[cfg(unix)]
     #[test]
     fn a_missing_function_names_the_library_file() {
@@ -1333,9 +1336,8 @@ mod tests {
         let Err(error) = Api::resolve(&this, path) else {
             panic!("this test program has transcribe.cpp's functions");
         };
-        // The loader's own words follow, in the error's chain.
         assert_eq!(
-            error.to_string(),
+            format!("{error:#}"),
             "/bundle/libtranscribe.so has no function transcribe_version"
         );
     }
@@ -1403,6 +1405,58 @@ mod tests {
             dir: "/bundle".into(),
         };
         engine.check().map(|()| engine)
+    }
+
+    /// A library whose `transcribe_capabilities` grew.
+    extern "C" fn capabilities_grew(which: c_int) -> usize {
+        if which == ABI_CAPABILITIES {
+            ours(which) + 8
+        } else {
+            ours(which)
+        }
+    }
+
+    /// T9t.5 (verify mxf1ani9): a `transcribe_capabilities` of another size
+    /// leaves language hints out; identification stays.
+    #[test]
+    fn a_capabilities_struct_of_another_size_leaves_language_hints_out() {
+        let engine = checked(api(|_| false, capabilities_grew).unwrap()).unwrap();
+        let why = engine.api.languages.as_ref().err().unwrap();
+        assert!(why.contains("struct transcribe_capabilities is"), "{why}");
+        assert_eq!(engine.langid_unavailable(), None);
+    }
+
+    /// The functions of a library that has them all, the one named `skip`
+    /// found at NULL.
+    fn null_at(skip: &'static str) -> impl Fn(&[u8]) -> Result<*mut c_void> {
+        move |name: &[u8]| {
+            let name = std::str::from_utf8(&name[..name.len() - 1]).unwrap();
+            Ok(match name {
+                _ if name == skip => std::ptr::null_mut(),
+                "transcribe_version" => version as *mut c_void,
+                "transcribe_abi_struct_size" => sizes_as_ours as *mut c_void,
+                _ => never as *mut c_void,
+            })
+        }
+    }
+
+    /// T9t.5 (verify mxf1ani9): a language function found at NULL leaves
+    /// its part out; a needed one at NULL refuses the library.
+    #[test]
+    fn a_null_language_function_leaves_its_part_out_and_a_null_needed_one_refuses() {
+        let engine = checked(Api::find(&null_at("transcribe_langid_run")).unwrap()).unwrap();
+        assert_eq!(
+            engine.langid_unavailable(),
+            Some("the library's function transcribe_langid_run is NULL")
+        );
+        assert!(engine.api.languages.is_ok());
+        let Err(error) = Api::find(&null_at("transcribe_run")) else {
+            panic!("transcribe_run at NULL is refused");
+        };
+        assert_eq!(
+            error.to_string(),
+            "the library's function transcribe_run is NULL"
+        );
     }
 
     /// T9s.1 (R3-001): a library without language identification, or

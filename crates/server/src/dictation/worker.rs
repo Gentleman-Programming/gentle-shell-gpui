@@ -61,8 +61,8 @@
 //! How loading the identification model went is said once: in `loaded`
 //! when it loaded at start (`langidMs`, its load and warm-up, apart from
 //! `ms`), else in the `text` of the run that loaded it, the run's `ms`
-//! including it (a one-time cost: about a third of a second warm, a few
-//! seconds on a cold GPU driver cache, well within a run's time). One that
+//! including it (a one-time cost: about 40 ms warm, a few seconds on a
+//! cold GPU driver cache, well within a run's time). One that
 //! failed to load, or an engine that can't identify languages
 //! ([`ffi::Engine::langid_unavailable`], said in `loaded` whatever the
 //! arguments), is told with `langidError`; the worker doesn't try it again

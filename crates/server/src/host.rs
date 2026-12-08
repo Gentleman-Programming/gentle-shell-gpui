@@ -1573,17 +1573,19 @@ impl Server {
             // client asks next (a download, the status) sees it; the file
             // goes on a thread of its own.
             DictationRequest::Delete(model) => {
-                let model = dictation.begin_delete(&model)?;
+                let deletion = dictation.begin_delete(&model)?;
+                // For giving up, should the thread not start.
+                let kept = deletion.clone();
                 let server = self.clone();
                 let spawned = std::thread::Builder::new()
                     .name("dictation-delete".into())
                     .spawn(move || {
-                        if let Err(reason) = server.dictation.finish_delete(model) {
+                        if let Err(reason) = server.dictation.finish_delete(deletion) {
                             server.send_to(number, &wire::error(&echo, &reason));
                         }
                     });
                 if let Err(error) = spawned {
-                    dictation.abandon_delete(model);
+                    dictation.abandon_delete(kept);
                     return Err(format!("could not delete the model: {error}"));
                 }
                 Ok(None)

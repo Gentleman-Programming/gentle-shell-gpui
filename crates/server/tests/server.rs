@@ -3428,3 +3428,290 @@ fn the_real_engine_transcribes_through_the_relay() {
     local.send(&relay::dictation_action("unload")).unwrap();
     while dictation_of(&local).state != EngineState::Unloaded {}
 }
+
+/// T9t.2 (L51 R4-002, verify mxf1ani9) through the relay: a delete of the
+/// language identification model whose file can't be removed answers why,
+/// to who asked, and the preferred languages it cleared come back, kept
+/// and told.
+#[cfg(unix)]
+#[test]
+fn a_failed_delete_of_the_language_id_model_keeps_the_preferred_languages() {
+    use std::os::unix::fs::PermissionsExt as _;
+    const LANGID: &str = "lang-id-voxlingua107-ecapa-q8_0";
+    let scratch = Scratch::new("langid-keep");
+    let models = scratch.0.join("state/dictation/models");
+    std::fs::create_dir_all(&models).unwrap();
+    let file = models.join(format!("{LANGID}.gguf"));
+    std::fs::File::create(&file)
+        .unwrap()
+        .set_len(26_693_632)
+        .unwrap();
+    let writable = |yes: bool| {
+        let mode = if yes { 0o755 } else { 0o555 };
+        std::fs::set_permissions(&models, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    writable(false);
+    // Whoever may write anyway (root) can't make the removal fail.
+    if std::fs::File::create(models.join("probe")).is_ok() {
+        writable(true);
+        eprintln!("skipped: this user writes into a read-only folder");
+        return;
+    }
+    let local = scratch.client();
+    local
+        .send(&relay::set_dictation(
+            json!({"preferredLanguages": ["es", "en"]}),
+        ))
+        .unwrap();
+    assert_eq!(
+        dictation_of(&local).settings.preferred_languages,
+        ["es", "en"]
+    );
+    local.send(&relay::dictation_delete(LANGID)).unwrap();
+    let error = next(&local, "error");
+    writable(true);
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.starts_with(&format!("could not delete {}: ", file.display())),
+        "{error}"
+    );
+    assert!(file.exists());
+    local.send(&relay::dictation()).unwrap();
+    assert_eq!(
+        dictation_of(&local).settings.preferred_languages,
+        ["es", "en"]
+    );
+    let kept: Value = serde_json::from_str(
+        &std::fs::read_to_string(scratch.0.join("state/dictation.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(kept["preferredLanguages"], json!(["es", "en"]));
+}
+
+/// The verifier's real-engine probes of T9s (verify mxf1ani9), kept as
+/// ignored tests. They need an extracted transcribe.cpp 0.6.0 bundle
+/// (`GSS_TRANSCRIBE_NATIVE`), whisper-base-Q5_K_M.gguf
+/// (`GSS_TRANSCRIBE_MODEL`), lang-id-voxlingua107-ecapa-Q8_0.gguf
+/// (`GSS_TRANSCRIBE_LANGID`) and a 16 kHz mono 16-bit WAV of English
+/// speech (`GSS_TRANSCRIBE_AUDIO`). Every wait on a connection fails the
+/// test when it times out, so none leaves a reader behind that would take
+/// a later message.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod t9s_probes {
+    use super::*;
+    use pi_rpc::remote::dictation::{DictationStatus, DictationText, EngineState};
+
+    const LANGID: &str = "lang-id-voxlingua107-ecapa-q8_0";
+    const WHISPER: &str = "whisper-base-q5_k_m";
+
+    fn env(name: &str) -> PathBuf {
+        let name = format!("GSS_TRANSCRIBE_{name}");
+        PathBuf::from(std::env::var_os(&name).unwrap_or_else(|| panic!("{name} is not set")))
+    }
+
+    /// The engine and whisper base where the server keeps them; the
+    /// models folder.
+    fn setup(scratch: &Scratch) -> PathBuf {
+        let dictation = scratch.0.join("state/dictation");
+        std::fs::create_dir_all(dictation.join("models")).unwrap();
+        std::os::unix::fs::symlink(
+            env("NATIVE"),
+            dictation.join("native-0.6.0-linux-x86_64-cpu-vulkan"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            env("MODEL"),
+            dictation.join(format!("models/{WHISPER}.gguf")),
+        )
+        .unwrap();
+        dictation.join("models")
+    }
+
+    fn langid_file(models: &Path) -> PathBuf {
+        models.join(format!("{LANGID}.gguf"))
+    }
+
+    /// The first status that `holds`; a failed engine fails the test.
+    fn wait(c: &Connection, holds: impl Fn(&DictationStatus) -> bool) -> DictationStatus {
+        loop {
+            let m = plain::first_message(c, Duration::from_secs(300)).expect("no status");
+            if let Some(status) = relay::parse_dictation_status(&m) {
+                if let EngineState::Failed(why) = &status.state {
+                    panic!("failed: {why}");
+                }
+                if holds(&status) {
+                    return status;
+                }
+            }
+        }
+    }
+
+    fn loaded(c: &Connection) -> DictationStatus {
+        c.send(&relay::dictation_action("preload")).unwrap();
+        wait(c, |s| s.state == EngineState::Loaded)
+    }
+
+    fn unload(c: &Connection) {
+        c.send(&relay::dictation_action("unload")).unwrap();
+        wait(c, |s| s.state == EngineState::Unloaded);
+    }
+
+    /// (pid, arguments) of this scratch's dictation workers that load a
+    /// model.
+    fn workers(scratch: &Scratch) -> Vec<(u32, Vec<String>)> {
+        let mark = scratch.0.to_string_lossy().to_string();
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            let Ok(raw) = std::fs::read(entry.path().join("cmdline")) else {
+                continue;
+            };
+            let args: Vec<String> = raw
+                .split(|&b| b == 0)
+                .filter(|a| !a.is_empty())
+                .map(|a| String::from_utf8_lossy(a).to_string())
+                .collect();
+            if args.iter().any(|a| a == "dictation-worker")
+                && args.iter().any(|a| a == "--model")
+                && args.iter().any(|a| a.contains(&mark))
+            {
+                found.push((pid, args));
+            }
+        }
+        found
+    }
+
+    fn transcribe(c: &Connection, id: &str) -> Result<DictationText, Value> {
+        let samples = wav_samples(&env("AUDIO"));
+        c.send(&relay::dictation_transcribe(Some(id), &samples, None))
+            .unwrap();
+        loop {
+            let m = plain::first_message(c, Duration::from_secs(120)).expect("no text");
+            if m["type"] == "error" && m["id"] == id {
+                return Err(m);
+            }
+            if let Some(t) = relay::parse_dictation_text(&m) {
+                return Ok(t);
+            }
+        }
+    }
+
+    fn log(scratch: &Scratch) -> String {
+        std::fs::read_to_string(scratch.0.join("state/server.log")).unwrap_or_default()
+    }
+
+    /// T9s.2/.5/.8: no `--langid` with none preferred; preferred set while
+    /// a worker runs loads it at the next run, once; a delete is refused
+    /// while a worker was given it; cleared, the next worker isn't given
+    /// it, and the delete is accepted.
+    #[test]
+    #[ignore = "needs GSS_TRANSCRIBE_NATIVE, _MODEL, _LANGID and _AUDIO"]
+    fn the_langid_model_is_given_only_while_languages_are_preferred() {
+        let scratch = Scratch::new("t9s-a");
+        let models = setup(&scratch);
+        std::os::unix::fs::symlink(env("LANGID"), langid_file(&models)).unwrap();
+        let c = scratch.client();
+        c.send(&relay::set_dictation(json!({"model": WHISPER})))
+            .unwrap();
+        assert_eq!(dictation_of(&c).installed, vec![WHISPER.to_string()]);
+        loaded(&c);
+        let w = workers(&scratch);
+        assert_eq!(w.len(), 1);
+        assert!(
+            !w[0].1.iter().any(|a| a == "--langid"),
+            "--langid passed with none preferred"
+        );
+        let pid = w[0].0;
+        c.send(&relay::set_dictation(
+            json!({"preferredLanguages": ["es", "en"]}),
+        ))
+        .unwrap();
+        assert_eq!(dictation_of(&c).state, EngineState::Loaded);
+        let first = transcribe(&c, "one").unwrap();
+        transcribe(&c, "two").unwrap();
+        assert_eq!(
+            workers(&scratch).iter().map(|w| w.0).collect::<Vec<_>>(),
+            vec![pid]
+        );
+        assert_eq!(first.language.as_deref(), Some("en"));
+        assert_eq!(
+            log(&scratch)
+                .matches("language identification loaded in")
+                .count(),
+            1
+        );
+        // Given by a run: refused.
+        c.send(&relay::dictation_delete(LANGID)).unwrap();
+        assert_eq!(
+            next(&c, "error")["message"],
+            "the language identification model is in use; unload the model first"
+        );
+        c.send(&relay::dictation()).unwrap();
+        assert_eq!(dictation_of(&c).settings.preferred_languages, ["es", "en"]);
+        assert!(langid_file(&models).exists());
+        unload(&c);
+        loaded(&c);
+        assert!(workers(&scratch)[0].1.iter().any(|a| a == "--langid"));
+        c.send(&relay::set_dictation(json!({"preferredLanguages": []})))
+            .unwrap();
+        assert_eq!(dictation_of(&c).state, EngineState::Loaded);
+        unload(&c);
+        loaded(&c);
+        assert!(!workers(&scratch)[0].1.iter().any(|a| a == "--langid"));
+        transcribe(&c, "three").unwrap();
+        // Not given to this worker: deleted.
+        c.send(&relay::dictation_delete(LANGID)).unwrap();
+        wait(&c, |s| s.langid.as_ref().is_some_and(|l| !l.installed));
+        assert!(std::fs::symlink_metadata(langid_file(&models)).is_err());
+        // Deleting it again when it isn't there is no error: the status
+        // comes, as after any delete.
+        c.send(&relay::dictation_delete(LANGID)).unwrap();
+        assert!(!dictation_of(&c).langid.unwrap().installed);
+        unload(&c);
+    }
+
+    /// T9s.4: a damaged identification model is told (`languageId` false,
+    /// `langid.error`), transcription goes on, and the next worker tries
+    /// again.
+    #[test]
+    #[ignore = "needs GSS_TRANSCRIBE_NATIVE, _MODEL, _LANGID and _AUDIO"]
+    fn a_damaged_langid_model_is_told_and_the_next_worker_tries_again() {
+        let scratch = Scratch::new("t9s-b");
+        let models = setup(&scratch);
+        let file = langid_file(&models);
+        std::fs::File::create(&file)
+            .unwrap()
+            .set_len(26_693_632)
+            .unwrap();
+        let c = scratch.client();
+        c.send(&relay::set_dictation(
+            json!({"model": WHISPER, "preferredLanguages": ["es", "en"]}),
+        ))
+        .unwrap();
+        dictation_of(&c);
+        let s = loaded(&c);
+        assert!(!s.capabilities.unwrap().language_id);
+        let langid = s.langid.unwrap();
+        assert!(langid.error.is_some() && langid.installed);
+        transcribe(&c, "c1").unwrap();
+        // Given (if failed): refused.
+        c.send(&relay::dictation_delete(LANGID)).unwrap();
+        assert_eq!(
+            next(&c, "error")["message"],
+            "the language identification model is in use; unload the model first"
+        );
+        unload(&c);
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(env("LANGID"), &file).unwrap();
+        let s = loaded(&c);
+        assert!(s.capabilities.unwrap().language_id);
+        assert_eq!(s.langid.unwrap().error, None);
+        assert_eq!(
+            transcribe(&c, "c2").unwrap().language.as_deref(),
+            Some("en")
+        );
+        unload(&c);
+    }
+}

@@ -2070,6 +2070,187 @@ fn the_language_id_model_is_not_deleted_while_a_worker_holds_it() {
     assert!(dictation.status().settings.preferred_languages.is_empty());
 }
 
+/// The identification model placed where it is kept.
+fn place_langid(state: &Path) -> PathBuf {
+    let langid = fetch::model_path(state, &catalog::LANGID);
+    std::fs::create_dir_all(langid.parent().unwrap()).unwrap();
+    std::fs::File::create(&langid)
+        .unwrap()
+        .set_len(catalog::LANGID.bytes)
+        .unwrap();
+    langid
+}
+
+/// T9t.1 (L51 R1-001, verify mxf1ani9): a worker started without the
+/// identification model holds it from the moment a run carrying it takes
+/// the worker: deleting it during that first run is refused, and the file
+/// and the preferred languages stay.
+#[cfg(unix)]
+#[test]
+fn the_language_id_model_is_not_deleted_during_the_first_run_that_carries_it() {
+    let (scratch, dictation, signals, _spawned) = staged(
+        "delete-langid-mid-run",
+        json!({}),
+        &[("LANGUAGES", r#"["en","es"]"#), ("RUN_GATE", "1")],
+        |_| {},
+    );
+    dictation.preload().unwrap();
+    wait_for(&dictation, |status| status.state == EngineState::Loaded);
+    let args = std::fs::read_to_string(signals.join("args-1")).unwrap();
+    assert!(!args.contains("--langid"), "{args}");
+    let langid = place_langid(&scratch.0);
+    dictation
+        .change(&json!({"preferredLanguages": ["es"]}))
+        .unwrap();
+    let run = transcribing(&dictation, 2);
+    signalled(&signals, "running-1-1");
+    assert_eq!(
+        dictation.begin_delete(catalog::LANGID.id).err().as_deref(),
+        Some(LANGID_IN_USE)
+    );
+    assert!(langid.exists());
+    assert_eq!(
+        dictation.status().settings.preferred_languages,
+        ["es".to_string()]
+    );
+    assert_eq!(
+        super::super::load(&scratch.0).unwrap().preferred_languages,
+        ["es".to_string()]
+    );
+    open(&signals, "run-1-1");
+    assert_eq!(
+        joined(run).unwrap(),
+        "2 auto verbatim preferring es identifying"
+    );
+    // Still held once that run is over, until the model is unloaded.
+    assert_eq!(
+        dictation.begin_delete(catalog::LANGID.id).err().as_deref(),
+        Some(LANGID_IN_USE)
+    );
+    dictation.unload();
+    dictation.delete(catalog::LANGID.id).unwrap();
+    assert!(!langid.exists());
+}
+
+/// T9t follow-up: while the identification model is being deleted,
+/// preferred languages set again hand neither a run nor a worker started
+/// meanwhile its file (they detect the language as with none preferred);
+/// once the delete ended, runs carry it as usual.
+#[cfg(unix)]
+#[test]
+fn nothing_is_handed_the_language_id_model_while_it_is_being_deleted() {
+    let (scratch, dictation, signals, _spawned) = staged(
+        "langid-while-deleting",
+        json!({}),
+        &[("LANGUAGES", r#"["en","es"]"#)],
+        |_| {},
+    );
+    let langid = place_langid(&scratch.0);
+    assert_eq!(text(&dictation, 2, None), "2 auto verbatim");
+    // Its file goes on a thread of its own: held between the halves.
+    let deletion = dictation.begin_delete(catalog::LANGID.id).unwrap();
+    dictation
+        .change(&json!({"preferredLanguages": ["es"]}))
+        .unwrap();
+    // A run on the worker loaded before.
+    assert_eq!(text(&dictation, 2, None), "2 auto verbatim");
+    // A worker started meanwhile.
+    dictation.unload();
+    assert_eq!(text(&dictation, 2, None), "2 auto verbatim");
+    let args = std::fs::read_to_string(signals.join("args-2")).unwrap();
+    assert!(!args.contains("--langid"), "{args}");
+    dictation.finish_delete(deletion).unwrap();
+    assert!(!langid.exists());
+    assert_eq!(
+        dictation.status().settings.preferred_languages,
+        ["es".to_string()]
+    );
+    assert_eq!(
+        text(&dictation, 2, None),
+        "2 auto verbatim preferring es identifying"
+    );
+}
+
+/// T9t.1: a run an unload left going still holds the identification model
+/// its worker was given: deleting it is refused until that run ends.
+#[cfg(unix)]
+#[test]
+fn the_language_id_model_is_not_deleted_during_a_run_an_unload_left_going() {
+    let (scratch, dictation, signals, _spawned) = staged(
+        "delete-langid-unloaded-run",
+        json!({"preferredLanguages": ["es"]}),
+        &[("LANGUAGES", r#"["en","es"]"#), ("RUN_GATE", "1")],
+        |_| {},
+    );
+    let langid = place_langid(&scratch.0);
+    let run = transcribing(&dictation, 2);
+    signalled(&signals, "running-1-1");
+    dictation.unload();
+    assert_eq!(dictation.status().state, EngineState::Unloaded);
+    assert_eq!(
+        dictation.begin_delete(catalog::LANGID.id).err().as_deref(),
+        Some(LANGID_IN_USE)
+    );
+    assert!(langid.exists());
+    open(&signals, "run-1-1");
+    joined(run).unwrap();
+    dictation.delete(catalog::LANGID.id).unwrap();
+    assert!(!langid.exists());
+}
+
+/// T9t.2 (L51 R4-002, verify mxf1ani9): a delete of the identification
+/// model whose file can't be removed answers why and leaves the preferred
+/// languages as they were, kept and told.
+#[cfg(unix)]
+#[test]
+fn a_failed_delete_of_the_language_id_model_keeps_the_preferred_languages() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (scratch, dictation) = setup(
+        "delete-langid-fails",
+        json!({"preferredLanguages": ["es", "en"]}),
+        no_worker(no_fetch()),
+    );
+    let langid = place_langid(&scratch.0);
+    let models = langid.parent().unwrap().to_path_buf();
+    let writable = |yes: bool| {
+        let mode = if yes { 0o755 } else { 0o555 };
+        std::fs::set_permissions(&models, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    writable(false);
+    // Whoever may write anyway (root) can't make the removal fail.
+    if std::fs::File::create(models.join("probe")).is_ok() {
+        writable(true);
+        eprintln!("skipped: this user writes into a read-only folder");
+        return;
+    }
+    let told = told_states(&dictation);
+    let deleted = dictation.delete(catalog::LANGID.id);
+    writable(true);
+    let why = deleted.unwrap_err();
+    assert!(
+        why.starts_with(&format!("could not delete {}: ", langid.display())),
+        "{why}"
+    );
+    assert!(langid.exists());
+    let preferred = ["es".to_string(), "en".to_string()];
+    assert_eq!(dictation.status().settings.preferred_languages, preferred);
+    assert_eq!(
+        super::super::load(&scratch.0).unwrap().preferred_languages,
+        preferred
+    );
+    assert_eq!(
+        told.lock()
+            .unwrap()
+            .last()
+            .map(|status| status.settings.preferred_languages.clone()),
+        Some(preferred.to_vec())
+    );
+    // It is no longer being deleted: a delete that can remove it does.
+    dictation.delete(catalog::LANGID.id).unwrap();
+    assert!(!langid.exists());
+    assert!(dictation.status().settings.preferred_languages.is_empty());
+}
+
 /// An invalid preferred list is refused with why, and keeps the file.
 #[test]
 fn an_invalid_preferred_list_keeps_the_settings_file() {
