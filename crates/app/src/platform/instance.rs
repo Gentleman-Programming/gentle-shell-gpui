@@ -19,7 +19,7 @@ use std::ffi::OsString;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -97,6 +97,16 @@ impl Drop for OpenSecretDialog {
     }
 }
 
+/// Numbers `gentle-secret` requests, whichever way they come (this
+/// listener, or a server, this machine's or another's:
+/// `Incoming::ServedSecret`), so two never share an id.
+static NEXT_SECRET_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The id of a new `gentle-secret` request.
+pub fn next_secret_id() -> u64 {
+    NEXT_SECRET_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Tests that open secret dialogs or read [`SECRET_DIALOGS_OPEN`] hold it,
 /// so a dialog open in one doesn't show in another's count.
 #[cfg(test)]
@@ -122,8 +132,19 @@ pub enum Incoming {
         request: gentle_core::secret::Request,
         reply: mpsc::Sender<serde_json::Value>,
     },
-    /// The command behind secret request `id` ended before an answer: close
-    /// its dialog, nothing is returned.
+    /// A `gentle-secret` request a server routed here by the asking agent's
+    /// token: the tab following its `session` of `machine` (the key the app
+    /// knows it by, `remote_machines::THIS_MACHINE` for this machine's own
+    /// server) shows it.
+    ServedSecret {
+        id: u64,
+        machine: String,
+        session: String,
+        request: gentle_core::secret::Request,
+        reply: mpsc::Sender<serde_json::Value>,
+    },
+    /// The command behind secret request `id` ended before an answer, or
+    /// another app answered it: close its dialog, nothing is returned.
     SecretGone {
         id: u64,
     },
@@ -538,7 +559,6 @@ fn listen(path: &Path) -> std::io::Result<async_channel::Receiver<Incoming>> {
     std::thread::Builder::new()
         .name("single-instance".into())
         .spawn(move || {
-            let mut secrets = 0u64;
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
@@ -559,8 +579,7 @@ fn listen(path: &Path) -> std::io::Result<async_channel::Receiver<Incoming>> {
                 }
                 if let Some(ask) = message.secret {
                     // Waits for the user: answered on a thread of its own.
-                    secrets += 1;
-                    let id = secrets;
+                    let id = next_secret_id();
                     let tx = tx.clone();
                     let _ = std::thread::Builder::new()
                         .name("secret-op".into())
@@ -850,6 +869,30 @@ mod tests {
     }
 
     #[test]
+    fn secret_ids_never_repeat_whichever_way_a_request_came() {
+        // A request of this machine's server takes its id from the same
+        // counter the instance listener numbers its own requests with.
+        let path = secret_test_path("ids");
+        let requests = listen(&path).unwrap();
+        let asked = std::thread::spawn({
+            let path = path.clone();
+            move || super::secret_at(&path, &serde_json::json!({"op": "capabilities"}))
+        });
+        let served = super::next_secret_id();
+        let id = match requests.recv_blocking().unwrap() {
+            Incoming::Secret { id, reply, .. } => {
+                let _ = reply.send(gentle_core::secret::capabilities());
+                id
+            }
+            _ => panic!("expected a secret request"),
+        };
+        let _ = asked.join();
+        assert_ne!(id, served);
+        assert!(super::next_secret_id() > id.max(served));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn a_secret_command_that_ends_closes_its_dialog() {
         use std::io::Write as _;
         let path = secret_test_path("gone");
@@ -1074,6 +1117,7 @@ mod tests {
             Incoming::Browser { .. }
             | Incoming::Workspace { .. }
             | Incoming::Secret { .. }
+            | Incoming::ServedSecret { .. }
             | Incoming::SecretGone { .. } => {
                 panic!("an open request arrives as Open")
             }

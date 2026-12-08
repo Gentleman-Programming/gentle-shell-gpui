@@ -51,6 +51,39 @@ impl Workspace {
         self.show_secret(id, pane, session, request, reply, window, cx)
     }
 
+    /// Answer or show a `gentle-secret` request a server routed here by the
+    /// asking agent's token: the tab following `served`, a session of
+    /// `machine` (this machine's server, or another machine's), shows it.
+    /// True when a dialog opened.
+    #[allow(clippy::too_many_arguments)]
+    pub fn served_secret_request(
+        &mut self,
+        id: u64,
+        machine: &str,
+        served: &str,
+        request: Request,
+        reply: Sender<Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let found = self
+            .agents(cx)
+            .into_iter()
+            .find(|(_, session)| session.read(cx).follows(machine, served));
+        let Some((pane, session)) = found else {
+            let _ = reply.send(error(
+                "no_session",
+                "gentle-secret only works under an agent of this Gentle Shell app",
+            ));
+            return false;
+        };
+        if !request.opens_dialog() {
+            let _ = reply.send(capabilities());
+            return false;
+        }
+        self.show_secret(id, pane, session, request, reply, window, cx)
+    }
+
     /// Show request `id` over `session` (shown in `pane`), with nothing of
     /// the window in front of it. A dialog the user couldn't see is never
     /// left waiting: it answers `closed` instead.
@@ -449,6 +482,136 @@ mod tests {
             assert!(agent.1.read(cx).has_secret_dialog());
             agent.1.update(cx, |s, cx| s.cancel_secret(window, cx));
         });
+    }
+
+    /// T10a A6: a request this machine's server routes by the asking
+    /// agent's token opens #517's dialog in the tab following that session
+    /// (no process tree read), answers through the reply it came with, and
+    /// a session no tab follows here answers `no_session`, nothing opened.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_request_routed_by_its_server_opens_in_the_tab_of_its_session(cx: &mut TestAppContext) {
+        let _count = crate::platform::instance::SECRET_COUNT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = Root::new("routed");
+        let saved = root.saved();
+        let space = Space::new("A".into(), root.0.clone());
+        let (window, ws) = workspace_window(cx, vec![space], 0);
+        let (plain, served, _server, _socket) = in_workspace(cx, window, &ws, |ws, window, cx| {
+            let plain = agent_tab(ws, &saved, window, cx);
+            let (served, server, socket) = served_tab(ws, &saved, window, cx);
+            (plain, served, server, socket)
+        });
+        cx.run_until_parked();
+        in_workspace(cx, window, &ws, |ws, window, cx| {
+            let routed = |ws: &mut Workspace,
+                          id: u64,
+                          session: &str,
+                          json: &str,
+                          window: &mut gpui_kit::Window,
+                          cx: &mut gpui_kit::Context<Workspace>| {
+                let (reply, answers) = std::sync::mpsc::channel();
+                let request = Request::parse(json).unwrap();
+                let machine = gentle_core::remote_machines::THIS_MACHINE;
+                let opened =
+                    ws.served_secret_request(id, machine, session, request, reply, window, cx);
+                (opened, answers)
+            };
+            let (opened, answers) = routed(ws, 1, "elsewhere", ASK, window, cx);
+            assert!(!opened);
+            assert_eq!(answers.try_recv().unwrap()["error"]["kind"], "no_session");
+            // The same session id on another machine isn't this tab's.
+            let (reply, answers) = std::sync::mpsc::channel();
+            let request = Request::parse(ASK).unwrap();
+            let opened =
+                ws.served_secret_request(4, "SHA256:studio", "s", request, reply, window, cx);
+            assert!(!opened);
+            assert_eq!(answers.try_recv().unwrap()["error"]["kind"], "no_session");
+
+            let (opened, answers) = routed(ws, 2, "s", CAPABILITIES, window, cx);
+            assert!(!opened);
+            assert_eq!(
+                answers.try_recv().unwrap(),
+                gentle_core::secret::capabilities()
+            );
+
+            let (opened, answers) = routed(ws, 3, "s", ASK, window, cx);
+            assert!(opened);
+            assert!(served.1.read(cx).has_secret_dialog());
+            assert!(!plain.1.read(cx).has_secret_dialog());
+            assert_eq!(answers.try_recv(), Err(TryRecvError::Empty));
+            served.1.update(cx, |s, cx| s.cancel_secret(window, cx));
+            assert_eq!(answers.try_recv().unwrap(), cancelled());
+        });
+    }
+
+    /// T10d D1: another machine's request opens #517's dialog in the tab
+    /// following that machine's session, with the same guards (one dialog
+    /// per conversation: `busy`), never in this machine's tab of a session
+    /// with the same id, nor for a third machine; this machine's request
+    /// still opens in its own tab.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn another_machines_secret_opens_in_the_tab_following_its_session(cx: &mut TestAppContext) {
+        use gentle_core::remote_machines::THIS_MACHINE;
+        use gpui_kit::AppContext as _;
+
+        let _count = crate::platform::instance::SECRET_COUNT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = Root::new("machine");
+        let saved = root.saved();
+        let space = Space::new("A".into(), root.0.clone());
+        let (window, ws) = workspace_window(cx, vec![space], 0);
+        let (here, there, _server, _socket) = in_workspace(cx, window, &ws, |ws, window, cx| {
+            let (here, server, socket) = served_tab(ws, &saved, window, cx);
+            let at = crate::features::remote::SessionRef {
+                machine: "SHA256:studio".into(),
+                machine_name: "studio".into(),
+                session: "s".into(),
+                title: "agent".into(),
+            };
+            let cwd = root.0.clone();
+            let session = cx.new(|cx| SessionView::new_remote(cwd.clone(), at, window, cx));
+            let pane = ws.agent_pane(session.clone(), cwd, None, window, cx);
+            ws.push_pane_tab(pane, window, cx);
+            (here, (pane, session), server, socket)
+        });
+        cx.run_until_parked();
+        let (theirs, ours) = in_workspace(cx, window, &ws, |ws, window, cx| {
+            let mut routed = |id: u64, machine: &str, json: &str| {
+                let (reply, answers) = std::sync::mpsc::channel();
+                let request = Request::parse(json).unwrap();
+                let opened = ws.served_secret_request(id, machine, "s", request, reply, window, cx);
+                (opened, answers)
+            };
+            let (opened, answers) = routed(1, "SHA256:laptop", ASK);
+            assert!(!opened);
+            assert_eq!(answers.try_recv().unwrap()["error"]["kind"], "no_session");
+
+            let (opened, theirs) = routed(2, "SHA256:studio", ASK);
+            assert!(opened);
+            assert_eq!(theirs.try_recv(), Err(TryRecvError::Empty));
+            let (opened, busy) = routed(3, "SHA256:studio", CONFIRM);
+            assert!(!opened);
+            assert_eq!(busy.try_recv().unwrap()["error"]["kind"], "busy");
+
+            let (opened, ours) = routed(4, THIS_MACHINE, ASK);
+            assert!(opened);
+            assert_eq!(ours.try_recv(), Err(TryRecvError::Empty));
+            (theirs, ours)
+        });
+        in_workspace(cx, window, &ws, |_, window, cx| {
+            assert!(there.1.read(cx).has_secret_dialog());
+            assert!(here.1.read(cx).has_secret_dialog());
+            there.1.update(cx, |s, cx| s.cancel_secret(window, cx));
+            assert!(!there.1.read(cx).has_secret_dialog());
+            assert!(here.1.read(cx).has_secret_dialog(), "only that machine's");
+            here.1.update(cx, |s, cx| s.cancel_secret(window, cx));
+        });
+        assert_eq!(theirs.try_recv().unwrap(), cancelled());
+        assert_eq!(ours.try_recv().unwrap(), cancelled());
     }
 
     /// T8 R3: once the served tab's agent restarted (the server detaches the

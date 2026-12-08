@@ -7727,6 +7727,68 @@ fn only_a_tab_this_machines_server_serves_names_its_agents_pid(cx: &mut TestAppC
     assert_eq!(view.read_with(cx, |view, _| view.backend_pid()), Some(4242));
 }
 
+/// T10a A6: a tab whose agent runs in this machine's server follows that
+/// session here; one following another machine's session never does, even
+/// marked as served, and neither does a tab with its own agent.
+#[cfg(unix)]
+#[gpui::test]
+fn only_a_tab_of_this_machines_server_follows_a_session_here(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    assert_eq!(
+        view.read_with(cx, |view, _| view.served_here().map(str::to_string)),
+        None
+    );
+    view.update(cx, |view, _| view.follow_served(Some("s".into())));
+    assert_eq!(
+        view.read_with(cx, |view, _| view.served_here().map(str::to_string)),
+        Some("s".into())
+    );
+    view.update(cx, |view, _| {
+        view.remote = Some(crate::features::remote::SessionRef {
+            machine: "SHA256:another-machine".into(),
+            machine_name: "laptop".into(),
+            session: "s".into(),
+            title: "s".into(),
+        });
+    });
+    assert_eq!(
+        view.read_with(cx, |view, _| view.served_here().map(str::to_string)),
+        None
+    );
+}
+
+/// T10d D1: which tab a server's `gentle-secret` request is for: the tab
+/// following that machine's session. This machine's tabs follow its own
+/// server's sessions; a tab following another machine's session, only that
+/// machine's session, whatever id this machine's server gives its own.
+#[cfg(unix)]
+#[gpui::test]
+fn a_tab_takes_only_its_own_machines_session_secrets(cx: &mut TestAppContext) {
+    use gentle_core::remote_machines::THIS_MACHINE;
+
+    let (view, cx) = tab(cx);
+    let follows = |view: &Entity<SessionView>, cx: &mut VisualTestContext, at: (&str, &str)| {
+        view.read_with(cx, |view, _| view.follows(at.0, at.1))
+    };
+    assert!(!follows(&view, cx, (THIS_MACHINE, "s")), "its own agent");
+    view.update(cx, |view, _| view.follow_served(Some("s".into())));
+    assert!(follows(&view, cx, (THIS_MACHINE, "s")));
+    assert!(!follows(&view, cx, (THIS_MACHINE, "t")));
+    assert!(!follows(&view, cx, ("SHA256:studio", "s")));
+    view.update(cx, |view, _| {
+        view.remote = Some(crate::features::remote::SessionRef {
+            machine: "SHA256:studio".into(),
+            machine_name: "studio".into(),
+            session: "s".into(),
+            title: "s".into(),
+        });
+    });
+    assert!(follows(&view, cx, ("SHA256:studio", "s")));
+    assert!(!follows(&view, cx, (THIS_MACHINE, "s")), "marked served");
+    assert!(!follows(&view, cx, ("SHA256:laptop", "s")));
+    assert!(!follows(&view, cx, ("SHA256:studio", "t")));
+}
+
 /// T11 R8: a tab following another machine's session never names a pid,
 /// even marked as served by this machine's server: the remote check alone
 /// keeps that machine's agent from matching a local command's ancestors.

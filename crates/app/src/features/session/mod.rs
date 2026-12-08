@@ -665,6 +665,28 @@ impl SessionView {
         self.served.as_deref()
     }
 
+    /// The session of this machine's own server this tab's agent runs in:
+    /// none for a tab following another machine's session, even marked
+    /// served, nor for one running its own agent.
+    pub fn served_here(&self) -> Option<&str> {
+        self.served.as_deref().filter(|_| self.remote.is_none())
+    }
+
+    /// Whether this tab follows `session` of the server on `machine` (its
+    /// key; `remote_machines::THIS_MACHINE` for this machine's own): a
+    /// session of this machine's server its agent runs in, or another
+    /// machine's session it follows. Where that server's `gentle-secret`
+    /// requests for the session show.
+    pub fn follows(&self, machine: &str, session: &str) -> bool {
+        match &self.remote {
+            Some(at) => at.machine == machine && at.session == session,
+            None => {
+                machine == gentle_core::remote_machines::THIS_MACHINE
+                    && self.served_here() == Some(session)
+            }
+        }
+    }
+
     /// The server session this tab's agent runs in, as its machine's key
     /// and the session's id: this machine's, or another machine's server.
     /// A paired machine's tab isn't one: closing it only detaches.

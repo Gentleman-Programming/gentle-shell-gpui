@@ -36,6 +36,7 @@ use serde_json::Value;
 use crate::shared::{data_dir, qr::Qr, themes};
 
 mod machines;
+mod secrets;
 #[cfg(test)]
 mod tests;
 
@@ -47,6 +48,7 @@ pub use machines::{
 };
 #[cfg(all(test, unix))]
 pub(crate) use machines::{serve_machine, serve_this_machine, set_this_machine};
+pub(crate) use secrets::route_to as route_secrets;
 
 /// One of a machine's sessions, as a tab follows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,6 +162,9 @@ pub struct Remote {
     devices_error: Option<String>,
     /// The machines this computer reaches.
     machines: machines::Machines,
+    /// `gentle-secret` requests the servers (this machine's, another
+    /// machine's) route here.
+    secrets: secrets::Secrets,
 }
 
 impl Global for Remote {}
@@ -244,6 +249,7 @@ pub(crate) fn load(store: Option<PathBuf>, dir: Option<PathBuf>, this_machine: b
         devices: Vec::new(),
         devices_error: None,
         machines,
+        secrets: secrets::Secrets::default(),
     });
 }
 

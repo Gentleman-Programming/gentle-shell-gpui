@@ -16,6 +16,7 @@ use crate::shared::themes;
 
 mod machines;
 mod remote_tabs;
+mod secrets;
 
 /// A fresh folder for one test's settings and host files, removed after.
 struct Scratch(PathBuf);

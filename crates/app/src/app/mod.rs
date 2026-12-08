@@ -138,6 +138,24 @@ pub fn run(
         app_update::init(cx);
         crate::features::hydration::init(cx);
         crate::features::remote::init(cx);
+        // One loop for every request from outside the window: later
+        // launches and commands over the instance record, and the
+        // `gentle-secret` requests this machine's server routes here.
+        let requests = {
+            let (incoming, merged) = async_channel::unbounded::<instance::Incoming>();
+            crate::features::remote::route_secrets(incoming.clone(), cx);
+            let launched = requests;
+            cx.background_executor()
+                .spawn(async move {
+                    while let Ok(item) = launched.recv().await {
+                        if incoming.send(item).await.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            merged
+        };
         crate::shared::kisses::init(cx);
         crate::shared::panel_borders::init(cx);
         crate::features::genui::mode::init(cx);
@@ -291,6 +309,44 @@ pub fn run(
                         let answered = handle.update(cx, |_, window, cx| {
                             let shown = workspace.update(cx, |w, cx| {
                                 w.secret_request(id, &ancestors, request, reply.clone(), window, cx)
+                            });
+                            if matches!(shown, Ok(true)) {
+                                window.activate_window();
+                            }
+                            shown
+                        });
+                        match answered {
+                            Ok(Ok(true)) => cx.update(|cx| cx.activate(true)),
+                            Ok(Ok(false)) => {}
+                            _ => {
+                                let _ = reply.send(gentle_core::secret::error(
+                                    "closed",
+                                    "the window is closed",
+                                ));
+                            }
+                        }
+                        continue;
+                    }
+                    // Routed by its server: the tab following its session
+                    // shows it, no process tree to read.
+                    instance::Incoming::ServedSecret {
+                        id,
+                        machine,
+                        session,
+                        request,
+                        reply,
+                    } => {
+                        let answered = handle.update(cx, |_, window, cx| {
+                            let shown = workspace.update(cx, |w, cx| {
+                                w.served_secret_request(
+                                    id,
+                                    &machine,
+                                    &session,
+                                    request,
+                                    reply.clone(),
+                                    window,
+                                    cx,
+                                )
                             });
                             if matches!(shown, Ok(true)) {
                                 window.activate_window();
