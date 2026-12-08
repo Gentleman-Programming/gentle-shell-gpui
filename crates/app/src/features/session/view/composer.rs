@@ -1023,15 +1023,19 @@ impl SessionView {
     /// its text; else why its last take ended without text, if it did.
     fn render_dictation_bubble(&self, narrow: bool, cx: &mut Context<Self>) -> Option<Div> {
         const ID: &str = "composer-dictation";
+        // The wave's floating slot, which only its own bubble's cover lets
+        // show.
+        const WAVE: &str = "dictation-wave";
         let view = cx.entity_id();
         let card = match self.dictation_take(cx) {
             Some(shown) => {
                 let wave = match &shown {
                     TakeShown::Recording { levels, .. } => {
                         let levels = levels.clone();
+                        let still = cx.reduce_motion();
                         self.live_slots
-                            .floating("dictation-wave", move || {
-                                bubble::wave(&levels).into_any_element()
+                            .floating(WAVE, move || {
+                                bubble::wave(&levels, still).into_any_element()
                             })
                             .into_any_element()
                     }
@@ -1070,8 +1074,9 @@ impl SessionView {
                 .bottom_full()
                 .mb_2()
                 .justify_center()
-                // The conversation's live indicators don't show through it.
-                .child(card.max_w_full().child(self.live_slots.cover())),
+                // The conversation's live indicators don't show through it;
+                // its own wave does, and every other cover hides that too.
+                .child(card.max_w_full().child(self.live_slots.island(WAVE))),
         )
     }
 

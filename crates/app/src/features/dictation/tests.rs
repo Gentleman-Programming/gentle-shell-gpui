@@ -322,26 +322,9 @@ fn the_user_s_own_cancel_echo_is_not_shown_as_an_error(cx: &mut TestAppContext) 
 #[cfg(unix)]
 #[gpui::test]
 fn the_page_s_requests_reach_the_server_with_dictation_ids(cx: &mut TestAppContext) {
-    use std::io::BufRead as _;
     use std::time::Duration;
 
-    cx.update(|cx| remote::load(None, None, false, cx));
-    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-    let connection = pi_rpc::remote::Connection::plain(
-        pi_rpc::remote::Stream::Unix(ours),
-        "this machine".into(),
-    )
-    .unwrap();
-    let (sent, received) = std::sync::mpsc::channel::<Value>();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(theirs).lines() {
-            let Ok(line) = line else { break };
-            if let Ok(message) = serde_json::from_str(&line) {
-                let _ = sent.send(message);
-            }
-        }
-    });
-    cx.update(|cx| remote::serve_this_machine(connection, Vec::new(), cx));
+    let received = cx.update(super::fake_server);
     let next = || {
         received
             .recv_timeout(Duration::from_secs(10))
@@ -457,31 +440,25 @@ fn a_request_while_the_server_is_away_says_it_was_not_sent(cx: &mut TestAppConte
 /// comes out of the returned function, one message at a time.
 #[cfg(unix)]
 fn serve(cx: &mut TestAppContext) -> impl Fn() -> Value + use<> {
-    use std::io::BufRead as _;
-    use std::time::Duration;
-
-    cx.update(|cx| remote::load(None, None, false, cx));
-    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-    let connection = pi_rpc::remote::Connection::plain(
-        pi_rpc::remote::Stream::Unix(ours),
-        "this machine".into(),
-    )
-    .unwrap();
-    let (sent, received) = std::sync::mpsc::channel::<Value>();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(theirs).lines() {
-            let Ok(line) = line else { break };
-            if let Ok(message) = serde_json::from_str(&line) {
-                let _ = sent.send(message);
-            }
-        }
-    });
-    cx.update(|cx| remote::serve_this_machine(connection, Vec::new(), cx));
+    let received = cx.update(super::fake_server);
     move || {
         received
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(std::time::Duration::from_secs(10))
             .expect("a message to the server")
     }
+}
+
+/// A composer's taker whose text goes nowhere.
+#[cfg(unix)]
+fn composer() -> super::Taker {
+    super::Taker::Composer(Box::new(|_, _| {}))
+}
+
+/// Stop the take that records, and let what it sends go.
+#[cfg(unix)]
+fn stop(cx: &mut TestAppContext) {
+    cx.update(super::stop);
+    cx.run_until_parked();
 }
 
 /// A view to own takes: any entity's id.
@@ -513,11 +490,10 @@ fn problem(view: gpui_kit::EntityId, cx: &mut TestAppContext) -> Option<super::T
 fn start(
     view: gpui_kit::EntityId,
     taker: super::Taker,
-    deliver: Option<super::Deliver>,
     samples: Vec<f32>,
     cx: &mut TestAppContext,
 ) -> bool {
-    cx.update(|cx| super::start_with(view, taker, deliver, || super::Mic::heard(samples), cx))
+    cx.update(|cx| super::start_with(view, taker, || super::Mic::heard(samples), cx))
 }
 
 /// S7: starting asks the server to load the model at once (Handy-style);
@@ -533,14 +509,13 @@ fn a_take_preloads_sends_what_it_heard_and_hands_its_text_to_its_owner(cx: &mut 
     let samples: Vec<f32> = (0..1_600).map(|i| (i as f32 / 1_600.) - 0.5).collect();
     assert!(start(
         view,
-        super::Taker::Composer,
-        Some(deliver),
+        super::Taker::Composer(deliver),
         samples.clone(),
         cx
     ));
     assert_eq!(
         next(),
-        json!({"type": "dictation", "action": "preload", "id": "dictation:mic:preload"})
+        json!({"type": "dictation", "action": "preload", "id": "dictation:mic:preload:1"})
     );
     assert_eq!(shown(view, cx), Some("recording"));
     // Another view's mic waits: one take for the whole app.
@@ -548,11 +523,11 @@ fn a_take_preloads_sends_what_it_heard_and_hands_its_text_to_its_owner(cx: &mut 
     cx.update(|cx| {
         assert!(get(cx).unwrap().busy_elsewhere(other));
         assert!(!get(cx).unwrap().busy_elsewhere(view));
-        super::press(other, super::Taker::Composer, None, cx);
+        super::press(other, composer(), cx);
     });
     assert_eq!(shown(other, cx), None);
 
-    cx.update(super::stop);
+    stop(cx);
     let sent = next();
     assert_eq!(sent["type"], "dictation");
     assert_eq!(sent["action"], "transcribe");
@@ -591,8 +566,7 @@ fn a_cancelled_take_sends_nothing_and_drops_its_late_text(cx: &mut TestAppContex
     let (deliver, got) = inbox();
     assert!(start(
         view,
-        super::Taker::Composer,
-        Some(deliver),
+        super::Taker::Composer(deliver),
         vec![0.1; 800],
         cx
     ));
@@ -601,21 +575,20 @@ fn a_cancelled_take_sends_nothing_and_drops_its_late_text(cx: &mut TestAppContex
     assert!(!cx.update(|cx| super::cancel_take(a_view_in(cx), cx)));
     assert!(cx.update(|cx| super::cancel_take(view, cx)));
     assert_eq!(shown(view, cx), None);
-    cx.update(super::stop);
+    stop(cx);
 
     let (deliver, late) = inbox();
     assert!(start(
         view,
-        super::Taker::Composer,
-        Some(deliver),
+        super::Taker::Composer(deliver),
         vec![0.1; 800],
         cx
     ));
     // Nothing was sent for the cancelled take: the next message is this
     // take's preload.
-    assert_eq!(next()["id"], "dictation:mic:preload");
-    cx.update(super::stop);
-    assert_eq!(next()["id"], "dictation:mic:1");
+    assert_eq!(next()["id"], "dictation:mic:preload:2");
+    stop(cx);
+    assert_eq!(next()["id"], "dictation:mic:2");
     assert!(cx.update(|cx| super::cancel_take(view, cx)));
     let text = |id: &str| {
         wire::dictation_text(&pi_rpc::remote::dictation::DictationText {
@@ -626,26 +599,25 @@ fn a_cancelled_take_sends_nothing_and_drops_its_late_text(cx: &mut TestAppContex
         })
     };
     // Still dictation's (not Remote access's), but not inserted.
-    assert!(hear(text("dictation:mic:1"), cx));
+    assert!(hear(text("dictation:mic:2"), cx));
     cx.run_until_parked();
     assert!(got.borrow().is_empty() && late.borrow().is_empty());
 
     let (deliver, third) = inbox();
     assert!(start(
         view,
-        super::Taker::Composer,
-        Some(deliver),
+        super::Taker::Composer(deliver),
         vec![0.1; 800],
         cx
     ));
     let _preload = next();
-    cx.update(super::stop);
-    assert_eq!(next()["id"], "dictation:mic:2");
-    assert!(hear(text("dictation:mic:1"), cx));
+    stop(cx);
+    assert_eq!(next()["id"], "dictation:mic:3");
+    assert!(hear(text("dictation:mic:2"), cx));
     cx.run_until_parked();
     assert!(third.borrow().is_empty(), "an older take's text");
     assert_eq!(shown(view, cx), Some("transcribing"));
-    assert!(hear(text("dictation:mic:2"), cx));
+    assert!(hear(text("dictation:mic:3"), cx));
     cx.run_until_parked();
     assert_eq!(*third.borrow(), ["too late"]);
 }
@@ -661,17 +633,11 @@ fn a_view_in(cx: &mut gpui_kit::App) -> gpui_kit::EntityId {
 fn a_take_s_refusal_is_its_owner_s_problem(cx: &mut TestAppContext) {
     let next = serve(cx);
     let view = a_view(cx);
-    assert!(start(
-        view,
-        super::Taker::Composer,
-        None,
-        vec![0.2; 800],
-        cx
-    ));
+    assert!(start(view, composer(), vec![0.2; 800], cx));
     let _preload = next();
     // The load fails while recording: the take ends, the mic closes.
     assert!(hear(
-        json!({"type": "error", "id": "dictation:mic:preload", "message": "no model is chosen"}),
+        json!({"type": "error", "id": "dictation:mic:preload:1", "message": "no model is chosen"}),
         cx
     ));
     assert_eq!(shown(view, cx), None);
@@ -682,19 +648,13 @@ fn a_take_s_refusal_is_its_owner_s_problem(cx: &mut TestAppContext) {
     assert_eq!(dictation_error(cx), None);
     assert_eq!(devices_error(cx), None);
     // The next take clears it; its transcription refused shows the same way.
-    assert!(start(
-        view,
-        super::Taker::Composer,
-        None,
-        vec![0.2; 800],
-        cx
-    ));
+    assert!(start(view, composer(), vec![0.2; 800], cx));
     assert_eq!(problem(view, cx), None);
     let _preload = next();
-    cx.update(super::stop);
-    assert_eq!(next()["id"], "dictation:mic:1");
+    stop(cx);
+    assert_eq!(next()["id"], "dictation:mic:2");
     assert!(hear(
-        json!({"type": "error", "id": "dictation:mic:1", "message": "dictation is busy, try again"}),
+        json!({"type": "error", "id": "dictation:mic:2", "message": "dictation is busy, try again"}),
         cx
     ));
     assert_eq!(
@@ -718,32 +678,20 @@ fn a_take_s_refusal_is_its_owner_s_problem(cx: &mut TestAppContext) {
 fn a_take_needs_the_server_and_something_heard(cx: &mut TestAppContext) {
     cx.update(|cx| remote::load(None, None, false, cx));
     let view = a_view(cx);
-    assert!(!start(
-        view,
-        super::Taker::Composer,
-        None,
-        vec![0.2; 800],
-        cx
-    ));
+    assert!(!start(view, composer(), vec![0.2; 800], cx));
     assert_eq!(shown(view, cx), None);
     assert_eq!(problem(view, cx), Some(super::TakeProblem::NotSent));
 
     let next = serve(cx);
-    assert!(start(view, super::Taker::Composer, None, Vec::new(), cx));
+    assert!(start(view, composer(), Vec::new(), cx));
     let _preload = next();
-    cx.update(super::stop);
+    stop(cx);
     assert_eq!(shown(view, cx), None);
     assert_eq!(problem(view, cx), Some(super::TakeProblem::NothingHeard));
 
-    assert!(start(
-        view,
-        super::Taker::Composer,
-        None,
-        vec![0.2; 800],
-        cx
-    ));
+    assert!(start(view, composer(), vec![0.2; 800], cx));
     let _preload = next();
-    cx.update(super::stop);
+    stop(cx);
     assert_eq!(next()["action"], "transcribe");
     cx.update(remote::this_machine_lost);
     assert_eq!(shown(view, cx), None);
@@ -757,9 +705,9 @@ fn a_take_needs_the_server_and_something_heard(cx: &mut TestAppContext) {
 fn the_test_keeps_its_text_and_latency(cx: &mut TestAppContext) {
     let next = serve(cx);
     let page = a_view(cx);
-    assert!(start(page, super::Taker::Test, None, vec![0.2; 16_000], cx));
-    assert_eq!(next()["id"], "dictation:mic:preload");
-    cx.update(super::stop);
+    assert!(start(page, super::Taker::Test, vec![0.2; 16_000], cx));
+    assert_eq!(next()["id"], "dictation:mic:preload:1");
+    stop(cx);
     assert_eq!(next()["id"], "dictation:mic:1");
     let text = pi_rpc::remote::dictation::DictationText {
         id: Some("dictation:mic:1".into()),
@@ -771,6 +719,226 @@ fn the_test_keeps_its_text_and_latency(cx: &mut TestAppContext) {
     cx.update(|cx| assert_eq!(get(cx).unwrap().tested(), Some(&text)));
     assert_eq!(shown(page, cx), None);
     // A new Test starts without the last one's result.
-    assert!(start(page, super::Taker::Test, None, vec![0.2; 800], cx));
+    assert!(start(page, super::Taker::Test, vec![0.2; 800], cx));
     cx.update(|cx| assert_eq!(get(cx).unwrap().tested(), None));
+}
+
+/// The error the server echoes for the request whose id is `id`.
+#[cfg(unix)]
+fn refusal(id: &Value, message: &str) -> Value {
+    json!({"type": "error", "id": id, "message": message})
+}
+
+/// The text the server sends for the transcription whose id is `id`.
+#[cfg(unix)]
+fn text_for(id: &Value, text: &str) -> Value {
+    wire::dictation_text(&pi_rpc::remote::dictation::DictationText {
+        id: id.as_str().map(str::to_string),
+        text: text.into(),
+        ms: 12,
+        audio_ms: 50,
+    })
+}
+
+/// A1: each take's load has its own id, so the refusal of a cancelled
+/// take's load that comes late leaves the next take recording; the next
+/// take's own refusal still ends it.
+#[cfg(unix)]
+#[gpui::test]
+fn a_stale_preload_refusal_leaves_the_next_take_alone(cx: &mut TestAppContext) {
+    let next = serve(cx);
+    let view = a_view(cx);
+    assert!(start(view, composer(), vec![0.2; 800], cx));
+    let first = next()["id"].clone();
+    assert!(cx.update(|cx| super::cancel_take(view, cx)));
+    assert!(start(view, composer(), vec![0.2; 800], cx));
+    let second = next()["id"].clone();
+
+    assert!(hear(refusal(&first, "no model is chosen"), cx));
+    assert_eq!(shown(view, cx), Some("recording"));
+    assert_eq!(problem(view, cx), None);
+    assert_eq!(first, "dictation:mic:preload:1");
+    assert_eq!(second, "dictation:mic:preload:2");
+
+    assert!(hear(refusal(&second, "no model is chosen"), cx));
+    assert_eq!(shown(view, cx), None);
+    assert_eq!(
+        problem(view, cx),
+        Some(super::TakeProblem::Refused("no model is chosen".into()))
+    );
+}
+
+/// A1: once a take is transcribing, a refusal of the load it asked for
+/// doesn't end it: its transcription answers for itself, and its text
+/// still lands.
+#[cfg(unix)]
+#[gpui::test]
+fn a_preload_refusal_while_transcribing_keeps_the_text(cx: &mut TestAppContext) {
+    let next = serve(cx);
+    let view = a_view(cx);
+    let (deliver, got) = inbox();
+    assert!(start(
+        view,
+        super::Taker::Composer(deliver),
+        vec![0.2; 800],
+        cx
+    ));
+    let preload = next()["id"].clone();
+    stop(cx);
+    let transcribe = next()["id"].clone();
+    assert_eq!(transcribe, "dictation:mic:1");
+
+    assert!(hear(refusal(&preload, "the model is still loading"), cx));
+    assert_eq!(shown(view, cx), Some("transcribing"));
+    assert!(hear(text_for(&transcribe, "fix the login bug"), cx));
+    cx.run_until_parked();
+    assert_eq!(*got.borrow(), ["fix the login bug"]);
+    assert_eq!(problem(view, cx), None);
+}
+
+/// The take's audio is encoded off the UI thread before it is sent: a take
+/// cancelled meanwhile sends nothing.
+#[cfg(unix)]
+#[gpui::test]
+fn a_take_cancelled_while_its_audio_is_encoded_sends_nothing(cx: &mut TestAppContext) {
+    use std::time::Duration;
+
+    let received = cx.update(super::fake_server);
+    let view = a_view(cx);
+    assert!(start(view, composer(), vec![0.2; 16_000], cx));
+    assert_eq!(
+        received.recv_timeout(Duration::from_secs(10)).unwrap()["action"],
+        "preload"
+    );
+    cx.update(super::stop);
+    assert_eq!(shown(view, cx), Some("transcribing"));
+    assert!(cx.update(|cx| super::cancel_take(view, cx)));
+    cx.run_until_parked();
+    assert!(
+        received.recv_timeout(Duration::from_millis(300)).is_err(),
+        "a take cancelled before its audio left sends nothing"
+    );
+    assert_eq!(shown(view, cx), None);
+}
+
+/// The take's look at the microphone: one that fails while it records ends
+/// the take with that failure as its problem, and nothing is transcribed.
+#[cfg(unix)]
+#[gpui::test]
+fn a_microphone_that_fails_mid_take_ends_it_with_its_problem(cx: &mut TestAppContext) {
+    use std::time::Duration;
+
+    let received = cx.update(super::fake_server);
+    let view = a_view(cx);
+    for (error, expected) in [
+        (super::MicError::Denied, super::TakeProblem::Denied),
+        (super::MicError::NoDevice, super::TakeProblem::NoMicrophone),
+        (
+            super::MicError::Failed("the device was unplugged".into()),
+            super::TakeProblem::MicFailed("the device was unplugged".into()),
+        ),
+    ] {
+        let mic = super::Mic::heard(vec![0.2; 1_600]);
+        let fail = mic.failer();
+        assert!(cx.update(|cx| super::start_with(view, composer(), move || mic, cx)));
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(10)).unwrap()["action"],
+            "preload"
+        );
+        cx.executor().advance_clock(super::POLL);
+        cx.run_until_parked();
+        assert_eq!(shown(view, cx), Some("recording"), "still live");
+        fail(error);
+        cx.executor().advance_clock(super::POLL);
+        cx.run_until_parked();
+        assert_eq!(shown(view, cx), None);
+        assert_eq!(problem(view, cx), Some(expected));
+    }
+    assert!(
+        received.recv_timeout(Duration::from_millis(300)).is_err(),
+        "a failed microphone's take is not transcribed"
+    );
+}
+
+/// A take that reaches five minutes, the most one transcription takes,
+/// stops by itself and sends all of it.
+#[cfg(unix)]
+#[gpui::test]
+fn a_take_at_the_five_minute_limit_stops_and_sends_by_itself(cx: &mut TestAppContext) {
+    use pi_rpc::remote::dictation::{MAX_AUDIO_SAMPLES, decode_pcm16};
+    use std::time::Duration;
+
+    let received = cx.update(super::fake_server);
+    let view = a_view(cx);
+    assert!(start(view, composer(), vec![0.1; MAX_AUDIO_SAMPLES], cx));
+    assert_eq!(
+        received.recv_timeout(Duration::from_secs(10)).unwrap()["action"],
+        "preload"
+    );
+    assert_eq!(shown(view, cx), Some("recording"));
+    cx.executor().advance_clock(super::POLL);
+    cx.run_until_parked();
+    let sent = received.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(sent["action"], "transcribe");
+    assert_eq!(sent["id"], "dictation:mic:1");
+    let audio = decode_pcm16(sent["audio"].as_str().unwrap()).unwrap();
+    assert_eq!(audio.len(), MAX_AUDIO_SAMPLES);
+    assert_eq!(shown(view, cx), Some("transcribing"));
+}
+
+/// Reduced motion: the wave rests in one shape whatever the microphone
+/// hears, so the redraw of the clock each second doesn't step its bars.
+#[test]
+fn the_wave_holds_still_with_reduced_motion() {
+    use super::bubble::{BARS, wave_heights};
+
+    let quiet = super::Mic::heard(vec![0.; 3_200]).levels();
+    let loud = super::Mic::heard(vec![0.5; 3_200]).levels();
+    assert_ne!(
+        wave_heights(&quiet, false),
+        wave_heights(&loud, false),
+        "the wave follows the voice"
+    );
+    let still = wave_heights(&quiet, true);
+    assert_eq!(still.len(), BARS);
+    assert_eq!(still, wave_heights(&loud, true), "held still");
+}
+
+/// An empty transcription is a composer's problem; the Test still shows
+/// it on its row ("nothing was recognized" there), with its latency.
+#[cfg(unix)]
+#[gpui::test]
+fn an_empty_test_transcription_stays_on_the_test_s_row(cx: &mut TestAppContext) {
+    let next = serve(cx);
+    let page = a_view(cx);
+    assert!(start(page, super::Taker::Test, vec![0.2; 1_600], cx));
+    let _preload = next();
+    stop(cx);
+    let transcribe = next()["id"].clone();
+    assert!(hear(text_for(&transcribe, " "), cx));
+    cx.update(|cx| {
+        let tested = get(cx).unwrap().tested().cloned().expect("the Test's row");
+        assert_eq!(tested.text, " ");
+    });
+    assert_eq!(problem(page, cx), None);
+    // A composer's empty text is its problem instead, nothing delivered.
+    let view = a_view(cx);
+    let (deliver, got) = inbox();
+    assert!(start(
+        view,
+        super::Taker::Composer(deliver),
+        vec![0.2; 1_600],
+        cx
+    ));
+    let _preload = next();
+    stop(cx);
+    let transcribe = next()["id"].clone();
+    assert!(hear(text_for(&transcribe, ""), cx));
+    cx.run_until_parked();
+    assert!(got.borrow().is_empty());
+    assert_eq!(
+        problem(view, cx),
+        Some(super::TakeProblem::NothingRecognized)
+    );
+    assert_eq!(shown(view, cx), None);
 }

@@ -1,7 +1,7 @@
 //! The composer's microphone: a take of `features::dictation` owned by this
 //! tab. The mic button (or Enter, once recording) stops and transcribes,
-//! Esc cancels, and the text lands in the draft at the cursor, never sent
-//! on its own.
+//! Enter while the text is on its way does nothing, Esc cancels, and the
+//! text lands in the draft at the cursor, never sent on its own.
 
 use gentle_core::attachments::needs_lead;
 use gpui_kit::*;
@@ -20,20 +20,24 @@ impl SessionView {
     pub(super) fn press_mic(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.entity_id();
         let deliver = self.dictation_inbox(cx);
-        dictation::press(view, Taker::Composer, Some(deliver), cx);
+        dictation::press(view, Taker::Composer(deliver), cx);
         self.focus_composer(window, cx);
         cx.notify();
     }
 
-    /// Enter while this tab records: stop and transcribe instead of
-    /// sending (whether it did).
+    /// Enter (or Send) while this tab has a take: stop and transcribe while
+    /// it records, nothing while its text is on its way; never send the
+    /// draft meanwhile. Whether it took the key.
     pub(super) fn dictation_enter(&mut self, cx: &mut Context<Self>) -> bool {
-        let recording = matches!(self.dictation_take(cx), Some(TakeShown::Recording { .. }));
-        if recording {
-            dictation::stop(cx);
-            cx.notify();
+        match self.dictation_take(cx) {
+            Some(TakeShown::Recording { .. }) => {
+                dictation::stop(cx);
+                cx.notify();
+                true
+            }
+            Some(TakeShown::Transcribing) => true,
+            None => false,
         }
-        recording
     }
 
     /// Esc while this tab records or awaits its text: drop the take,

@@ -15,10 +15,12 @@
 //! Test): one at a time for the whole app, owned by the view that started
 //! it. Starting asks the server to load the model at once (Handy-style, so
 //! it is ready when the audio is), stopping sends what the microphone heard
-//! (`mic:<n>` ids), and the text goes to the owner: into its composer's
-//! draft, never sent on its own, or onto the Test's row.
+//! (encoded off the UI thread), and the text goes to the owner: into its
+//! composer's draft, never sent on its own, or onto the Test's row. Each
+//! take has a number: its load is `mic:preload:<n>` and its transcription
+//! `mic:<n>`, so an answer for an earlier take never ends a later one.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use gentle_core::dictation::{MicPress, Take, Takes, mic_press, to_pcm16};
@@ -50,28 +52,28 @@ const DOWNLOAD: &str = "download:";
 /// What a take's transcription's action is, before its number.
 const MIC: &str = "mic:";
 
-/// The action of the load a take asks for as it starts.
-const MIC_PRELOAD: &str = "mic:preload";
+/// What the action of the load a take asks for as it starts is, before
+/// the take's number.
+const MIC_PRELOAD: &str = "mic:preload:";
 
 /// How often a take under way looks at the microphone: whether it went
 /// live, failed or reached the limit, and whether its clock moved on.
 const POLL: Duration = Duration::from_millis(50);
 
-/// Who started a take: the text goes into a composer, or onto the Test.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Taker {
-    Composer,
-    Test,
-}
-
 /// Puts a take's text where its owner wants it (a composer's draft).
 pub type Deliver = Box<dyn FnOnce(String, &mut App)>;
+
+/// Who started a take, and where its text goes: into a composer's draft
+/// (through its [`Deliver`]), or onto the Test's row.
+pub enum Taker {
+    Composer(Deliver),
+    Test,
+}
 
 /// The view a take belongs to and where its text goes.
 struct Owner {
     view: EntityId,
     taker: Taker,
-    deliver: Option<Deliver>,
 }
 
 /// The microphone while it records.
@@ -98,6 +100,9 @@ pub enum TakeProblem {
     Refused(String),
     /// It was stopped before the microphone heard anything.
     NothingHeard,
+    /// It was transcribed, but no words were recognized (a muted or
+    /// refused microphone records silence).
+    NothingRecognized,
 }
 
 /// A take as its owner draws it.
@@ -142,9 +147,9 @@ pub struct Dictation {
     owner: Option<Owner>,
     /// The microphone, while it records.
     recording: Option<Recording>,
-    /// How a view's last take ended without text, until its next take or
-    /// until it is dismissed.
-    take_problem: Option<(EntityId, TakeProblem)>,
+    /// How each view's last take ended without text, until its next take,
+    /// until it is dismissed, or until the view drops its take.
+    take_problem: HashMap<EntityId, TakeProblem>,
     /// The last Test's text, how long the model took and the audio's
     /// length.
     tested: Option<DictationText>,
@@ -249,10 +254,7 @@ impl Dictation {
 
     /// How `view`'s last take ended without text.
     pub fn take_problem(&self, view: EntityId) -> Option<&TakeProblem> {
-        self.take_problem
-            .as_ref()
-            .filter(|(owner, _)| *owner == view)
-            .map(|(_, problem)| problem)
+        self.take_problem.get(&view)
     }
 
     /// The last Test's text and latency.
@@ -265,7 +267,7 @@ impl Dictation {
         self.takes.cancel();
         self.recording = None;
         if let Some(owner) = self.owner.take() {
-            self.take_problem = Some((owner.view, problem));
+            self.take_problem.insert(owner.view, problem);
         }
     }
 
@@ -274,13 +276,14 @@ impl Dictation {
     /// ends. A download this page cancelled says so without showing it.
     fn take_error(&mut self, action: &str, reason: &str) {
         if let Some(take) = action.strip_prefix(MIC) {
-            // A take's: its own load or transcription failed. One for an
-            // earlier take, cancelled since, is dropped.
-            let current = match take.parse::<u64>() {
-                Ok(id) => self.takes.heard(id),
-                Err(_) => take == "preload" && self.takes.now() != Take::Idle,
+            // A take's: its own load (only while it records: once it is
+            // transcribing, its transcription answers) or its transcription
+            // failed. One for an earlier take, cancelled since, is dropped.
+            let ends = match action.strip_prefix(MIC_PRELOAD) {
+                Some(id) => id.parse().is_ok_and(|id| self.takes.load_refused(id)),
+                None => take.parse().is_ok_and(|id| self.takes.heard(id)),
             };
-            if current {
+            if ends {
                 self.take_failed(TakeProblem::Refused(reason.to_string()));
             }
             return;
@@ -371,52 +374,39 @@ pub fn find_devices(cx: &mut App) {
 /// Start a take for `view`: the server is asked to load the model now and
 /// the microphone opens. Whether it started: not while another take runs,
 /// nor while the server isn't connected (that shows as `view`'s problem).
-pub fn start(view: EntityId, taker: Taker, deliver: Option<Deliver>, cx: &mut App) -> bool {
-    start_with(view, taker, deliver, Mic::open, cx)
+pub fn start(view: EntityId, taker: Taker, cx: &mut App) -> bool {
+    start_with(view, taker, Mic::open, cx)
 }
 
 /// [`start`] with a microphone that heard `samples` (16 kHz mono): no
 /// device, for tests of the views that own takes.
 #[cfg(test)]
-pub(crate) fn start_heard(
-    view: EntityId,
-    taker: Taker,
-    deliver: Option<Deliver>,
-    samples: Vec<f32>,
-    cx: &mut App,
-) -> bool {
-    start_with(view, taker, deliver, || Mic::heard(samples), cx)
+pub(crate) fn start_heard(view: EntityId, taker: Taker, samples: Vec<f32>, cx: &mut App) -> bool {
+    start_with(view, taker, || Mic::heard(samples), cx)
 }
 
 /// [`start`] with the microphone `open` gives.
-fn start_with(
-    view: EntityId,
-    taker: Taker,
-    deliver: Option<Deliver>,
-    open: impl FnOnce() -> Mic,
-    cx: &mut App,
-) -> bool {
-    if cx.default_global::<Dictation>().takes.now() != Take::Idle {
+fn start_with(view: EntityId, taker: Taker, open: impl FnOnce() -> Mic, cx: &mut App) -> bool {
+    let Some(take) = cx.default_global::<Dictation>().takes.start() else {
         return false;
-    }
-    let preload = stamp(wire::dictation_action("preload"), MIC_PRELOAD);
+    };
+    let preload = stamp(
+        wire::dictation_action("preload"),
+        &format!("{MIC_PRELOAD}{take}"),
+    );
     let sent = remote::tell_this_machine(&preload, cx).is_ok();
     let dictation = cx.global_mut::<Dictation>();
     if !sent {
-        dictation.take_problem = Some((view, TakeProblem::NotSent));
+        dictation.takes.cancel();
+        dictation.take_problem.insert(view, TakeProblem::NotSent);
         cx.refresh_windows();
         return false;
     }
-    dictation.takes.start();
-    dictation.take_problem = None;
-    if taker == Taker::Test {
+    dictation.take_problem.remove(&view);
+    if matches!(taker, Taker::Test) {
         dictation.tested = None;
     }
-    dictation.owner = Some(Owner {
-        view,
-        taker,
-        deliver,
-    });
+    dictation.owner = Some(Owner { view, taker });
     let poll = cx.spawn(async move |cx| {
         loop {
             cx.background_executor().timer(POLL).await;
@@ -482,9 +472,10 @@ fn redraw(view: Option<EntityId>, cx: &mut App) {
     }
 }
 
-/// Stop the take that records and send what the microphone heard; its
-/// text comes later ([`heard`]). Nothing heard, or the server not
-/// connected, ends it with that problem.
+/// Stop the take that records and send what the microphone heard, once it
+/// is encoded off the UI thread (a take cancelled meanwhile sends
+/// nothing); its text comes later ([`heard`]). Nothing heard, or the
+/// server not connected, ends it with that problem.
 pub fn stop(cx: &mut App) {
     if !cx.has_global::<Dictation>() {
         return;
@@ -503,24 +494,45 @@ pub fn stop(cx: &mut App) {
     let Some(id) = dictation.takes.stop() else {
         return;
     };
-    let message = stamp(
-        wire::dictation_transcribe(None, &to_pcm16(&samples), None),
-        &format!("{MIC}{id}"),
-    );
-    if remote::tell_this_machine(&message, cx).is_err() {
-        cx.global_mut::<Dictation>()
-            .take_failed(TakeProblem::NotSent);
+    let encode = cx.background_executor().spawn(async move {
+        stamp(
+            wire::dictation_transcribe(None, &to_pcm16(&samples), None),
+            &format!("{MIC}{id}"),
+        )
+    });
+    cx.spawn(async move |cx| {
+        let message = encode.await;
+        cx.update(|cx| send_take(id, &message, cx));
+    })
+    .detach();
+    redraw(view, cx);
+}
+
+/// Send take `id`'s encoded audio, unless the take ended meanwhile
+/// (cancelled, refused, or its server gone); the server not connected
+/// ends it with that problem.
+fn send_take(id: u64, message: &Value, cx: &mut App) {
+    let awaited = cx
+        .try_global::<Dictation>()
+        .is_some_and(|dictation| dictation.takes.now() == Take::Transcribing(id));
+    if !awaited || remote::tell_this_machine(message, cx).is_ok() {
+        return;
     }
+    let dictation = cx.global_mut::<Dictation>();
+    let view = dictation.owner.as_ref().map(|owner| owner.view);
+    dictation.take_failed(TakeProblem::NotSent);
     redraw(view, cx);
 }
 
 /// Drop `view`'s take, recording or awaited: nothing more is sent, and a
-/// text that comes for it is not taken. Whether it had one.
+/// text that comes for it is not taken; why its last take ended goes too.
+/// Whether it had one.
 pub fn cancel_take(view: EntityId, cx: &mut App) -> bool {
     if !cx.has_global::<Dictation>() {
         return false;
     }
     let dictation = cx.global_mut::<Dictation>();
+    dictation.take_problem.remove(&view);
     if dictation
         .owner
         .as_ref()
@@ -537,14 +549,14 @@ pub fn cancel_take(view: EntityId, cx: &mut App) -> bool {
 
 /// What a press of `view`'s microphone does: start a take, stop it, or
 /// nothing while its text is on its way or another view records.
-pub fn press(view: EntityId, taker: Taker, deliver: Option<Deliver>, cx: &mut App) {
+pub fn press(view: EntityId, taker: Taker, cx: &mut App) {
     let dictation = cx.default_global::<Dictation>();
     if dictation.busy_elsewhere(view) {
         return;
     }
     match mic_press(dictation.takes.now()) {
         MicPress::Start => {
-            start(view, taker, deliver, cx);
+            start(view, taker, cx);
         }
         MicPress::Stop => stop(cx),
         MicPress::Wait => {}
@@ -558,7 +570,7 @@ pub fn dismiss_problem(view: EntityId, cx: &mut App) {
         .and_then(|dictation| dictation.take_problem(view))
         .is_some()
     {
-        cx.global_mut::<Dictation>().take_problem = None;
+        cx.global_mut::<Dictation>().take_problem.remove(&view);
         cx.notify(view);
     }
 }
@@ -576,11 +588,13 @@ pub fn problem_text(problem: &TakeProblem, cx: &App) -> String {
             language::text(cx, "dictation.take.refused").replace("{}", reason)
         }
         TakeProblem::NothingHeard => language::text(cx, "dictation.take.nothing_heard"),
+        TakeProblem::NothingRecognized => language::text(cx, "dictation.take.nothing_recognized"),
     }
 }
 
 /// A take's text came: the take is over, and the text goes to its owner
 /// (into a composer's draft once this update is done, or onto the Test).
+/// A composer's text with no words says so instead, as the take's problem.
 /// A text for a take cancelled since is dropped.
 fn take_text(text: DictationText, cx: &mut App) {
     let Some(id) = text.id.as_deref().and_then(|id| {
@@ -598,14 +612,47 @@ fn take_text(text: DictationText, cx: &mut App) {
     let Some(owner) = dictation.owner.take() else {
         return;
     };
-    match (owner.taker, owner.deliver) {
-        (Taker::Test, _) | (_, None) => dictation.tested = Some(text),
-        (Taker::Composer, Some(deliver)) => {
+    let view = owner.view;
+    match owner.taker {
+        Taker::Test => dictation.tested = Some(text),
+        Taker::Composer(_) if text.text.trim().is_empty() => {
+            dictation
+                .take_problem
+                .insert(view, TakeProblem::NothingRecognized);
+        }
+        Taker::Composer(deliver) => {
             let words = text.text;
             cx.defer(move |cx| deliver(words, cx));
         }
     }
-    cx.notify(owner.view);
+    cx.notify(view);
+}
+
+/// This machine's server, faked for tests: a socket the app is connected
+/// to as this machine's, whose every message (each a JSON line) arrives on
+/// the returned channel.
+#[cfg(all(test, unix))]
+pub(crate) fn fake_server(cx: &mut App) -> std::sync::mpsc::Receiver<Value> {
+    use std::io::BufRead as _;
+
+    remote::load(None, None, false, cx);
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
+    let connection = pi_rpc::remote::Connection::plain(
+        pi_rpc::remote::Stream::Unix(ours),
+        "this machine".into(),
+    )
+    .expect("a connection over the socket pair");
+    let (sent, received) = std::sync::mpsc::channel::<Value>();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(theirs).lines() {
+            let Ok(line) = line else { break };
+            if let Ok(message) = serde_json::from_str(&line) {
+                let _ = sent.send(message);
+            }
+        }
+    });
+    remote::serve_this_machine(connection, Vec::new(), cx);
+    received
 }
 
 /// This machine's server connected: ask how dictation stands and what it

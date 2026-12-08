@@ -50,7 +50,8 @@ impl SessionView {
     /// thread), then the backend.
     pub(super) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // While this tab's microphone records, Enter stops it and
-        // transcribes: the text lands in the draft, nothing is sent.
+        // transcribes; while its text is on its way, Enter waits. The text
+        // lands in the draft, nothing is sent.
         if self.dictation_enter(cx) {
             return;
         }

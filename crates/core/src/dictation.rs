@@ -410,11 +410,13 @@ pub enum Take {
     Transcribing(u64),
 }
 
-/// A take's steps, numbering each transcription so a reply that comes
-/// after its take was cancelled (or replaced) is told apart and dropped.
+/// A take's steps, numbering each take as it starts (its load and its
+/// transcription carry that number), so an answer that comes after its
+/// take was cancelled (or replaced) is told apart and dropped.
 #[derive(Clone, Debug, Default)]
 pub struct Takes {
     take: Take,
+    /// The number of the last take started.
     last: u64,
 }
 
@@ -423,24 +425,36 @@ impl Takes {
         self.take
     }
 
-    /// Turn the microphone on; only from idle (whether it did).
-    pub fn start(&mut self) -> bool {
-        let idle = self.take == Take::Idle;
-        if idle {
-            self.take = Take::Recording;
+    /// Turn the microphone on, only from idle: the new take's number, or
+    /// `None` when one is under way.
+    pub fn start(&mut self) -> Option<u64> {
+        if self.take != Take::Idle {
+            return None;
         }
-        idle
+        self.last += 1;
+        self.take = Take::Recording;
+        Some(self.last)
     }
 
-    /// Stop recording and wait for its text: the new transcription's
-    /// number, or `None` when nothing was recording.
+    /// Stop recording and wait for its text: the take's number, which its
+    /// transcription carries, or `None` when nothing was recording.
     pub fn stop(&mut self) -> Option<u64> {
         if self.take != Take::Recording {
             return None;
         }
-        self.last += 1;
         self.take = Take::Transcribing(self.last);
         Some(self.last)
+    }
+
+    /// The load take `id` asked for as it started was refused: whether that
+    /// ends the take. Only its own take, and only while it records: one
+    /// that is transcribing waits for its transcription's own answer.
+    pub fn load_refused(&mut self, id: u64) -> bool {
+        let ends = self.take == Take::Recording && self.last == id;
+        if ends {
+            self.take = Take::Idle;
+        }
+        ends
     }
 
     /// Drop the take, recording or awaited: whether there was one. A text
@@ -644,13 +658,14 @@ mod tests {
         // Nothing to stop or hear while idle.
         assert_eq!(takes.stop(), None);
         assert!(!takes.heard(1));
-        assert!(takes.start());
-        assert!(!takes.start(), "already recording");
+        assert_eq!(takes.start(), Some(1));
+        assert_eq!(takes.start(), None, "already recording");
         assert_eq!(mic_press(takes.now()), MicPress::Stop);
         let first = takes.stop().unwrap();
         assert_eq!(takes.now(), Take::Transcribing(first));
+        assert_eq!(first, 1, "the take's own number");
         assert_eq!(mic_press(takes.now()), MicPress::Wait);
-        assert!(!takes.start(), "its text is on its way");
+        assert_eq!(takes.start(), None, "its text is on its way");
         assert_eq!(takes.stop(), None);
         // Another transcription's reply is not this one's.
         assert!(!takes.heard(first + 1));
@@ -680,6 +695,29 @@ mod tests {
         assert!(!takes.heard(first));
         assert_eq!(takes.now(), Take::Transcribing(second));
         assert!(takes.heard(second));
+    }
+
+    #[test]
+    fn a_refused_load_ends_only_its_own_take_while_it_records() {
+        let mut takes = Takes::default();
+        assert!(!takes.load_refused(1), "nothing under way");
+        let first = takes.start().unwrap();
+        takes.cancel();
+        let second = takes.start().unwrap();
+        assert_ne!(first, second);
+        // A cancelled take's refusal leaves the next take recording.
+        assert!(!takes.load_refused(first));
+        assert_eq!(takes.now(), Take::Recording);
+        // Transcribing, the take waits for its transcription's answer.
+        assert_eq!(takes.stop(), Some(second));
+        assert!(!takes.load_refused(second));
+        assert_eq!(takes.now(), Take::Transcribing(second));
+        assert!(takes.heard(second));
+        // Its own refusal while it records ends it.
+        let third = takes.start().unwrap();
+        assert!(takes.load_refused(third));
+        assert_eq!(takes.now(), Take::Idle);
+        assert_eq!(takes.stop(), None);
     }
 
     #[test]

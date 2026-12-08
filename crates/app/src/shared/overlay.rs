@@ -31,9 +31,18 @@ struct Slot {
     clip: Bounds<Pixels>,
     build: Build,
     /// It belongs to something floating over the owner (see
-    /// [`LiveSlots::floating`]): covers don't hide it, and it is drawn
-    /// after the others.
+    /// [`LiveSlots::floating`]): its own island's cover doesn't hide it
+    /// (every other cover does), and it is drawn after the others.
     floats: bool,
+}
+
+/// Something floating over the owner's content.
+struct Cover {
+    owner: EntityId,
+    bounds: Bounds<Pixels>,
+    /// The key of the floating indicator inside it ([`LiveSlots::island`]),
+    /// which it doesn't hide.
+    holds: Option<ElementId>,
 }
 
 #[derive(Default)]
@@ -42,7 +51,29 @@ struct Registry {
     slots: HashMap<(EntityId, ElementId), Slot>,
     /// What floats over the owner's content (an island): indicators under
     /// it aren't drawn, as their placeholders are covered.
-    covers: Vec<(EntityId, Bounds<Pixels>)>,
+    covers: Vec<Cover>,
+}
+
+impl Registry {
+    /// The indicators to draw: none a cover hides (a floating one shows
+    /// over its own island only), and what floats last, over the rest.
+    fn drawn(&self) -> Vec<(&(EntityId, ElementId), &Slot)> {
+        let mut shown: Vec<_> = self
+            .slots
+            .iter()
+            .filter(|((owner, key), slot)| {
+                let own_island = |cover: &Cover| {
+                    slot.floats && cover.owner == *owner && cover.holds.as_ref() == Some(key)
+                };
+                !self
+                    .covers
+                    .iter()
+                    .any(|cover| cover.bounds.intersects(&slot.bounds) && !own_island(cover))
+            })
+            .collect();
+        shown.sort_by_key(|(_, slot)| slot.floats);
+        shown
+    }
 }
 
 /// The indicators placed this frame. Each view clears its own as it
@@ -56,7 +87,7 @@ impl LiveSlots {
     pub(crate) fn clear(&self, owner: EntityId) {
         let mut registry = self.0.borrow_mut();
         registry.slots.retain(|(view, _), _| *view != owner);
-        registry.covers.retain(|(view, _)| *view != owner);
+        registry.covers.retain(|cover| cover.owner != owner);
     }
 
     /// A placeholder for the indicator `build` makes, keyed by `key` among
@@ -74,9 +105,10 @@ impl LiveSlots {
     }
 
     /// [`Self::slot`] for an indicator inside something that floats over
-    /// the owner's content and puts in a [`Self::cover`] (a bubble over the
-    /// conversation): the cover hides the indicators under it but not this
-    /// one, which is drawn over them.
+    /// the owner's content and puts in its [`Self::island`] cover (a bubble
+    /// over the conversation): that cover hides the indicators under it but
+    /// not this one, which is drawn over them. Every other cover (the drop
+    /// veil, another island) hides it like any indicator.
     pub(crate) fn floating(
         &self,
         key: impl Into<ElementId>,
@@ -108,14 +140,40 @@ impl LiveSlots {
         )
     }
 
+    /// The keys of the indicators the layer would draw now, in its order.
+    #[cfg(test)]
+    pub(crate) fn drawn_keys(&self) -> Vec<ElementId> {
+        let registry = self.0.borrow();
+        registry
+            .drawn()
+            .into_iter()
+            .map(|((_, key), _)| key.clone())
+            .collect()
+    }
+
     /// Put in something that floats over the view's content (an island,
     /// absolute): indicators it covers aren't drawn.
     pub(crate) fn cover(&self) -> impl IntoElement {
+        self.cover_holding(None)
+    }
+
+    /// [`Self::cover`] for an island that holds the floating indicator
+    /// `key` ([`Self::floating`]): every indicator it covers but that one
+    /// isn't drawn.
+    pub(crate) fn island(&self, key: impl Into<ElementId>) -> impl IntoElement {
+        self.cover_holding(Some(key.into()))
+    }
+
+    fn cover_holding(&self, holds: Option<ElementId>) -> impl IntoElement {
         let slots = self.clone();
         canvas(
             move |bounds, window, _| {
                 let owner = window.current_view();
-                slots.0.borrow_mut().covers.push((owner, bounds));
+                slots.0.borrow_mut().covers.push(Cover {
+                    owner,
+                    bounds,
+                    holds,
+                });
             },
             |_, _, _, _| {},
         )
@@ -193,21 +251,10 @@ impl Element for Indicators {
     ) -> Self::PrepaintState {
         let shown: Vec<_> = {
             let registry = (self.0).0.borrow();
-            let mut shown: Vec<_> = registry
-                .slots
-                .values()
-                .filter(|slot| {
-                    let covered =
-                        |(_, cover): &(EntityId, Bounds<Pixels>)| cover.intersects(&slot.bounds);
-                    slot.floats || !registry.covers.iter().any(covered)
-                })
-                .map(|slot| (slot.floats, slot.bounds, slot.clip, slot.build.clone()))
-                .collect();
-            // What floats is drawn last, over the rest.
-            shown.sort_by_key(|(floats, ..)| *floats);
-            shown
+            registry
+                .drawn()
                 .into_iter()
-                .map(|(_, bounds, clip, build)| (bounds, clip, build))
+                .map(|(_, slot)| (slot.bounds, slot.clip, slot.build.clone()))
                 .collect()
         };
         shown
@@ -238,5 +285,90 @@ impl Element for Indicators {
                 element.paint(window, cx)
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use gpui_kit::{Bounds, ElementId, EntityId, IntoElement as _, Pixels, div, point, px, size};
+
+    use super::{Cover, Registry, Slot};
+
+    fn bounds(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+    }
+
+    fn slot(at: Bounds<Pixels>, floats: bool) -> Slot {
+        Slot {
+            bounds: at,
+            clip: at,
+            build: Rc::new(|| div().into_any_element()),
+            floats,
+        }
+    }
+
+    fn drawn(registry: &Registry) -> Vec<ElementId> {
+        registry
+            .drawn()
+            .into_iter()
+            .map(|((_, key), _)| key.clone())
+            .collect()
+    }
+
+    /// A floating indicator shows over its own island's cover, drawn after
+    /// the rest, while that cover hides what lies under it; any other cover
+    /// (another island, the drop veil, another view's island holding a key
+    /// of the same name) hides the floating one too.
+    #[test]
+    fn a_floating_indicator_hides_under_every_cover_but_its_own_island() {
+        let owner = EntityId::from(1_u64);
+        let other = EntityId::from(2_u64);
+        let wave: ElementId = "wave".into();
+        let pulse: ElementId = "pulse".into();
+        let bubble = bounds(100., 400., 200., 40.);
+        let mut registry = Registry::default();
+        registry.slots.insert(
+            (owner, wave.clone()),
+            slot(bounds(110., 410., 30., 20.), true),
+        );
+        registry.slots.insert(
+            (owner, pulse.clone()),
+            slot(bounds(150., 405., 10., 10.), false),
+        );
+        registry.covers.push(Cover {
+            owner,
+            bounds: bubble,
+            holds: Some(wave.clone()),
+        });
+        assert_eq!(
+            drawn(&registry),
+            std::slice::from_ref(&wave),
+            "the island hides the pulse"
+        );
+
+        // The same key held by another view's island is not its own.
+        registry.covers[0].owner = other;
+        assert!(drawn(&registry).is_empty());
+        registry.covers[0].owner = owner;
+
+        // Another island over it (the task list), or the veil.
+        for cover in [bounds(120., 380., 300., 200.), bounds(0., 0., 800., 600.)] {
+            registry.covers.push(Cover {
+                owner,
+                bounds: cover,
+                holds: None,
+            });
+            assert!(drawn(&registry).is_empty(), "covered by {cover:?}");
+            registry.covers.pop();
+        }
+        // A cover beside it hides nothing of it.
+        registry.covers.push(Cover {
+            owner,
+            bounds: bounds(0., 0., 80., 80.),
+            holds: None,
+        });
+        assert_eq!(drawn(&registry), [wave]);
     }
 }

@@ -464,6 +464,11 @@ impl SettingsView {
         self.compact_categories_open = false;
         self.keymap.cancel_capture();
         if self.page != page {
+            // A Test still recording on Dictation ends as the page goes,
+            // so the microphone never records out of sight.
+            if self.page == SettingsPage::Dictation {
+                crate::features::dictation::cancel_take(cx.entity_id(), cx);
+            }
             self.page = page;
             self.body_scroll.scroll_to_item(0);
         }

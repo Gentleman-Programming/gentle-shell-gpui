@@ -15,8 +15,9 @@ use pi_rpc::remote::dictation::{MAX_AUDIO_SAMPLES, SAMPLE_RATE};
 /// The level is measured over windows this long: 40 ms at 16 kHz.
 const LEVEL_WINDOW: usize = SAMPLE_RATE * 40 / 1000;
 
-/// How many levels are kept for the wave (about two thirds of a second).
-const LEVELS_KEPT: usize = 16;
+/// How many levels are kept: as many as the voice wave shows, its middle
+/// bar the newest and each step out one older (`wave_bars`).
+const LEVELS_KEPT: usize = super::bubble::BARS / 2 + 1;
 
 /// Why the microphone isn't recording.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -177,6 +178,14 @@ impl Mic {
             heard: Arc::new(Mutex::new(heard)),
             _stop: None,
         }
+    }
+
+    /// What fails this microphone's stream as a device error would, for
+    /// tests of a take whose microphone fails while it records.
+    #[cfg(test)]
+    pub fn failer(&self) -> impl Fn(MicError) + use<> {
+        let heard = self.heard.clone();
+        move |error| lock(&heard).fail(error)
     }
 
     pub fn state(&self) -> MicState {

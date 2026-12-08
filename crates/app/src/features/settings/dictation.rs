@@ -66,7 +66,8 @@ impl DictationUi {
             cx.observe_global_in::<Dictation>(window, |this, window, cx| {
                 this.show_dictation_language(window, cx);
             }),
-            // A Test still recording when the page goes stops with it.
+            // A Test still recording when the view goes stops with it (a
+            // change of page stops it too: `navigate_to`).
             {
                 let page = cx.entity_id();
                 cx.on_release(move |_, cx| {
@@ -605,7 +606,9 @@ impl SettingsView {
         let control = match shown {
             Some(shown) => {
                 let wave = match &shown {
-                    TakeShown::Recording { levels, .. } => bubble::wave(levels).into_any_element(),
+                    TakeShown::Recording { levels, .. } => {
+                        bubble::wave(levels, cx.reduce_motion()).into_any_element()
+                    }
                     TakeShown::Transcribing => div().into_any_element(),
                 };
                 h_flex().child(bubble::bubble(
@@ -628,7 +631,7 @@ impl SettingsView {
                     .icon(Icon::new(IconName::Mic))
                     .label(language::text(cx, "settings.dictation.test.start"))
                     .disabled(!connected || elsewhere)
-                    .on_click(move |_, _, cx| dictation::press(page, Taker::Test, None, cx)),
+                    .on_click(move |_, _, cx| dictation::press(page, Taker::Test, cx)),
             ),
         };
         let result = tested.map(|tested| {
@@ -668,7 +671,7 @@ impl SettingsView {
         .when(elsewhere, |section| {
             section.child(note(
                 Tone::Info,
-                language::text(cx, "session.composer.mic_elsewhere"),
+                language::text(cx, "settings.dictation.test.elsewhere"),
             ))
         })
         .children(problem.map(|problem| note(Tone::Danger, problem)))
@@ -1173,5 +1176,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A2: a Test still recording when the page changes ends with it, so the
+    /// microphone never keeps recording out of sight.
+    #[gpui::test]
+    fn leaving_the_page_ends_a_test_take(cx: &mut TestAppContext) {
+        use crate::features::dictation::{self, Taker};
+        use crate::features::workspace::{isolated_with_shell, settings_capture_window};
+        if isolated_with_shell(
+            "features::settings::dictation::tests::leaving_the_page_ends_a_test_take",
+            false,
+        ) {
+            return;
+        }
+        let (settings, mut cx) = settings_capture_window(cx);
+        let _server = cx.update(|_, cx| dictation::fake_server(cx));
+        let page = settings.entity_id();
+        cx.update(|window, cx| {
+            settings.update(cx, |this, cx| this.navigate_to(SettingsPage::Dictation, cx));
+            assert!(dictation::start_heard(
+                page,
+                Taker::Test,
+                vec![0.2; 1_600],
+                cx
+            ));
+            let _ = window.draw(cx);
+        });
+        cx.update(|_, cx| assert!(dictation::get(cx).unwrap().take_of(page).is_some()));
+        cx.update(|window, cx| {
+            settings.update(cx, |this, cx| {
+                this.navigate_to(SettingsPage::GeneralShell, cx)
+            });
+            let _ = window.draw(cx);
+        });
+        cx.update(|_, cx| {
+            assert!(
+                dictation::get(cx).unwrap().take_of(page).is_none(),
+                "no Test recording once the page is left"
+            )
+        });
     }
 }

@@ -16,15 +16,23 @@ use crate::shared::{language, ui};
 /// How many bars the voice wave has (odd: the newest level in the middle).
 pub const BARS: usize = 9;
 
-/// The voice wave's bar heights for the microphone's levels now.
-pub fn wave_heights(levels: &Levels) -> Vec<f32> {
+/// The level every bar of the resting wave stands at (reduced motion).
+const STILL_LEVEL: f32 = 0.4;
+
+/// The voice wave's bar heights for the microphone's levels now; `still`
+/// (reduced motion), a resting shape that doesn't follow them, so a redraw
+/// (the clock's, each second) never steps the bars.
+pub fn wave_heights(levels: &Levels, still: bool) -> Vec<f32> {
+    if still {
+        return wave_bars(&[STILL_LEVEL; BARS / 2 + 1], BARS);
+    }
     wave_bars(&levels.levels(), BARS)
 }
 
-/// The voice wave for the microphone's levels now, in the brand's live
-/// color.
-pub fn wave(levels: &Levels) -> Div {
-    ui::voice_wave(&wave_heights(levels), ui::petal())
+/// The voice wave for the microphone's levels now (held still with
+/// reduced motion), in the brand's live color.
+pub fn wave(levels: &Levels, still: bool) -> Div {
+    ui::voice_wave(&wave_heights(levels, still), ui::petal())
 }
 
 /// The bubble for `shown`: `wave` (the caller draws it: on its live layer,

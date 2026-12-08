@@ -7042,14 +7042,14 @@ fn dictated_text_lands_in_the_draft_and_is_never_sent(cx: &mut TestAppContext) {
         let deliver = view.dictation_inbox(cx);
         assert!(dictation::start_heard(
             cx.entity_id(),
-            dictation::Taker::Composer,
-            Some(deliver),
+            dictation::Taker::Composer(deliver),
             vec![0.1; 1_600],
             cx,
         ));
     });
     assert_eq!(next()["action"], "preload");
     press_enter(&view, cx);
+    cx.run_until_parked();
     let transcribe = next();
     assert_eq!(transcribe["action"], "transcribe");
     assert_eq!(transcribe["id"], "dictation:mic:1");
@@ -7074,8 +7074,7 @@ fn dictated_text_lands_in_the_draft_and_is_never_sent(cx: &mut TestAppContext) {
         let deliver = view.dictation_inbox(cx);
         assert!(dictation::start_heard(
             cx.entity_id(),
-            dictation::Taker::Composer,
-            Some(deliver),
+            dictation::Taker::Composer(deliver),
             vec![0.1; 1_600],
             cx,
         ));
@@ -7102,28 +7101,7 @@ fn dictated_text_lands_in_the_draft_and_is_never_sent(cx: &mut TestAppContext) {
 /// it arrives on the returned channel.
 #[cfg(unix)]
 fn this_machine(cx: &mut VisualTestContext) -> std::sync::mpsc::Receiver<Value> {
-    use std::io::BufRead as _;
-
-    use crate::features::remote;
-
-    cx.update(|_, cx| remote::load(None, None, false, cx));
-    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-    let connection = pi_rpc::remote::Connection::plain(
-        pi_rpc::remote::Stream::Unix(ours),
-        "this machine".into(),
-    )
-    .unwrap();
-    let (sent, received) = std::sync::mpsc::channel::<Value>();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(theirs).lines() {
-            let Ok(line) = line else { break };
-            if let Ok(message) = serde_json::from_str(&line) {
-                let _ = sent.send(message);
-            }
-        }
-    });
-    cx.update(|_, cx| remote::serve_this_machine(connection, Vec::new(), cx));
-    received
+    cx.update(|_, cx| crate::features::dictation::fake_server(cx))
 }
 
 /// S11: while the composer's microphone records, its bubble floats above
@@ -7144,8 +7122,7 @@ fn the_dictation_bubble_floats_above_the_composer_inside_narrow_and_wide_panes(
         let deliver = view.dictation_inbox(cx);
         assert!(dictation::start_heard(
             cx.entity_id(),
-            dictation::Taker::Composer,
-            Some(deliver),
+            dictation::Taker::Composer(deliver),
             vec![0.3; 3_200],
             cx,
         ));
@@ -7214,5 +7191,189 @@ fn the_dictation_bubble_floats_above_the_composer_inside_narrow_and_wide_panes(
         .debug_bounds("composer-dictation-problem")
         .expect("why the take ended");
     assert!(problem.left() >= px(0.) && problem.right() <= px(1100.));
+    backend.stop(&view, cx);
+}
+
+/// S6 (B1): while this tab's take is transcribing, Enter (and Send, the
+/// same path) does nothing: the draft isn't sent and stays as it is, and
+/// the text that comes lands in that same draft.
+#[cfg(unix)]
+#[gpui::test]
+fn enter_while_transcribing_does_not_send(cx: &mut TestAppContext) {
+    use std::time::Duration;
+
+    use crate::features::{dictation, remote};
+
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    let received = this_machine(cx);
+    let next = || {
+        received
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a message to the server")
+    };
+
+    type_text(&view, cx, "please");
+    view.update_in(cx, |view, window, cx| {
+        view.composer.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.set_cursor_position(Position::new(0, 6), window, cx);
+        });
+        let deliver = view.dictation_inbox(cx);
+        assert!(dictation::start_heard(
+            cx.entity_id(),
+            dictation::Taker::Composer(deliver),
+            vec![0.1; 1_600],
+            cx,
+        ));
+    });
+    assert_eq!(next()["action"], "preload");
+    press_enter(&view, cx);
+    cx.run_until_parked();
+    let transcribe = next();
+    assert_eq!(transcribe["action"], "transcribe");
+
+    press_enter(&view, cx);
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "please", "the draft waits");
+    let read = backend.settle(&view, cx, |_| true);
+    assert!(
+        !read.iter().any(|command| command == "prompt"),
+        "Enter while transcribing sends nothing: {read:?}"
+    );
+
+    cx.update(|_, cx| {
+        assert!(remote::heard_from_this_machine(
+            &pi_rpc::remote::relay::dictation_text(&pi_rpc::remote::dictation::DictationText {
+                id: transcribe["id"].as_str().map(str::to_string),
+                text: "fix it".into(),
+                ms: 20,
+                audio_ms: 100,
+            }),
+            cx,
+        ));
+    });
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "please fix it");
+    let read = backend.settle(&view, cx, |_| true);
+    assert!(
+        !read.iter().any(|command| command == "prompt"),
+        "dictated text is never sent on its own: {read:?}"
+    );
+    backend.stop(&view, cx);
+}
+
+/// A3: a transcription that comes back empty (or only spaces) says so in a
+/// card over the composer, with a hint about the microphone; the draft is
+/// left as it was.
+#[cfg(unix)]
+#[gpui::test]
+fn an_empty_transcription_says_so_in_the_composer(cx: &mut TestAppContext) {
+    use std::time::Duration;
+
+    use crate::features::{dictation, remote};
+
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    let received = this_machine(cx);
+    let next = || {
+        received
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a message to the server")
+    };
+    type_text(&view, cx, "please");
+    view.update(cx, |view, cx| {
+        let deliver = view.dictation_inbox(cx);
+        assert!(dictation::start_heard(
+            cx.entity_id(),
+            dictation::Taker::Composer(deliver),
+            vec![0.1; 1_600],
+            cx,
+        ));
+    });
+    assert_eq!(next()["action"], "preload");
+    view.update(cx, |view, cx| assert!(view.dictation_enter(cx)));
+    cx.run_until_parked();
+    let transcribe = next();
+    cx.update(|_, cx| {
+        assert!(remote::heard_from_this_machine(
+            &pi_rpc::remote::relay::dictation_text(&pi_rpc::remote::dictation::DictationText {
+                id: transcribe["id"].as_str().map(str::to_string),
+                text: "  ".into(),
+                ms: 20,
+                audio_ms: 100,
+            }),
+            cx,
+        ));
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(cx.debug_bounds("composer-dictation-bubble").is_none());
+    assert!(
+        cx.debug_bounds("composer-dictation-problem").is_some(),
+        "an empty transcription says nothing was recognized"
+    );
+    assert_eq!(composer_text(&view, cx), "please");
+    backend.stop(&view, cx);
+}
+
+/// A4: the voice wave floats over its own bubble but not over other covers:
+/// while files are dragged over the tab, the veil hides it too.
+#[cfg(unix)]
+#[gpui::test]
+fn the_drop_veil_hides_the_dictation_wave(cx: &mut TestAppContext) {
+    use crate::features::dictation;
+
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    let received = this_machine(cx);
+    view.update(cx, |view, cx| {
+        let deliver = view.dictation_inbox(cx);
+        assert!(dictation::start_heard(
+            cx.entity_id(),
+            dictation::Taker::Composer(deliver),
+            vec![0.3; 3_200],
+            cx,
+        ));
+    });
+    let _preload = received
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    let wave: gpui_kit::ElementId = "dictation-wave".into();
+    let drawn = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        view.read_with(cx, |view, _| view.live_slots.drawn_keys())
+    };
+    assert!(drawn(cx).contains(&wave), "the wave shows over its bubble");
+    // The slash menu opens in the composer's column, under the bubble: the
+    // two never overlap, and the wave stays.
+    type_text(&view, cx, "/");
+    assert!(drawn(cx).contains(&wave));
+    let menu = cx
+        .debug_bounds("slash-command-0")
+        .expect("the slash menu is open");
+    let bubble = cx.debug_bounds("composer-dictation-bubble").unwrap();
+    assert!(
+        bubble.bottom() <= menu.top(),
+        "the bubble floats above the slash menu: {bubble:?} {menu:?}"
+    );
+    type_text(&view, cx, "");
+
+    let scratch = crate::TestDir::new();
+    let report = scratch.0.join("report.pdf");
+    std::fs::write(&report, b"%PDF-1.7\n").unwrap();
+    let pane = bounds(cx, super::view::DROP_TARGET);
+    cx.simulate_event(FileDropEvent::Entered {
+        position: pane.center(),
+        paths: gpui_kit::ExternalPaths(vec![report.clone()].into()),
+    });
+    assert!(cx.debug_bounds(super::view::DROP_VEIL).is_some());
+    assert!(!drawn(cx).contains(&wave), "the veil hides the wave");
+    cx.simulate_event(FileDropEvent::Exited);
+    assert!(drawn(cx).contains(&wave), "back once the veil goes");
     backend.stop(&view, cx);
 }

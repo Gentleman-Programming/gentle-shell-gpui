@@ -418,7 +418,6 @@ mod tests {
             IconName::Mic,
             IconName::MicOff,
             IconName::Square,
-            IconName::Play,
         ] {
             let path = icon.path();
             let bytes = AppAssets
