@@ -23,10 +23,14 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// is the command's `tag`, `run` and `settle` with a run's start and end,
 /// `crash` by exiting with 3, `pid` with its own process id, `env` with the
 /// server's variables it got (`endpoint`, `secret`), `which` with where
-/// `gentle-secret` is on its PATH (`path`, and the whole `PATH`), `bridge`
-/// by running `<server> stdio` in the background on the FIFOs `<dir>/in`
-/// and `<dir>/out` (a client of the server's endpoint the agent started),
-/// and an Agent UI event with the outcome widget, its `reply` back.
+/// `gentle-secret` is on its PATH (`path`, and the whole `PATH`),
+/// `gentle_secret` by running `gentle-secret --json -` in the background
+/// as an extension would, asking `{"op":"<op>","title":"Secret requested"}`
+/// (what it prints in `secret-<tag>.out`, its stderr in `.err`, its exit
+/// code in `.code` once it ends), `bridge` by running `<server> stdio` in
+/// the background on the FIFOs `<dir>/in` and `<dir>/out` (a client of the
+/// server's endpoint the agent started), and an Agent UI event with the
+/// outcome widget, its `reply` back.
 const STAND_IN: &str = r#"#!/bin/sh
 message=${GENTLE_UI_MODE:-hello}
 prev=
@@ -50,6 +54,14 @@ while IFS= read -r line; do
     *'"type":"pid"'*) data="{\"pid\":$$}" ;;
     *'"type":"env"'*) data="{\"endpoint\":\"$GENTLE_SHELL_SERVER_ENDPOINT\",\"secret\":\"$GENTLE_SHELL_SERVER_SECRET\"}" ;;
     *'"type":"which"'*) data="{\"path\":\"$(command -v gentle-secret)\",\"PATH\":\"$PATH\"}" ;;
+    *'"type":"gentle_secret"'*)
+      op=$(printf '%s' "$line" | sed -n 's/.*"op":"\([^"]*\)".*/\1/p')
+      (
+        printf '{"op":"%s","title":"Secret requested"}' "$op" | gentle-secret --json - >"secret-$tag.out" 2>"secret-$tag.err"
+        echo $? >"secret-$tag.code.tmp"
+        mv "secret-$tag.code.tmp" "secret-$tag.code"
+      ) </dev/null >/dev/null 2>&1 &
+      ;;
     *'"type":"bridge"'*)
       server=$(printf '%s' "$line" | sed -n 's/.*"server":"\([^"]*\)".*/\1/p')
       dir=$(printf '%s' "$line" | sed -n 's/.*"dir":"\([^"]*\)".*/\1/p')
@@ -1742,6 +1754,25 @@ fn a_secret_nobody_shows_waits_reads_waiting_and_is_shown_to_whoever_attaches() 
             .all(|m| !m["type"].as_str().unwrap().starts_with("secret")),
         "{seen:?}"
     );
+}
+
+/// T10f F3: a request waiting for nobody ends when its asker leaves: the
+/// session reads what it did before, and a client attaching later isn't
+/// shown it.
+#[test]
+fn a_secret_waiting_for_nobody_ends_when_its_asker_leaves() {
+    let (scratch, client, session, endpoint, token, request) = ready_to_ask("secret-left");
+    let asking = asker(&endpoint);
+    asking
+        .send(&relay::secret_ask(&session, &token, "1", &request))
+        .unwrap();
+    listed_as(&client, "waiting");
+    drop(asking);
+    listed_as(&client, "idle");
+    let late = scratch.client();
+    attach(&late, &session, true);
+    let seen = until_answered(&late, &session, "p1");
+    assert!(seen.iter().all(|m| m["type"] != "secret"), "{seen:?}");
 }
 
 /// What `client` hears of secret `id` until it is gone: the
@@ -3669,6 +3700,537 @@ fn ready_to_ask(name: &str) -> (Scratch, Connection, String, String, String, Val
     (scratch, client, session, endpoint, token, request)
 }
 
+/// Whether `client` hears request `id` is gone before its attachment ends.
+fn gone_before_detached(client: &Connection, id: &Value) -> bool {
+    let mut gone = false;
+    loop {
+        let m = plain::first_message(client, Duration::from_secs(15)).expect("detached");
+        gone |= m["type"] == "secret_gone" && m["id"] == *id;
+        if m["type"] == "detached" {
+            return gone;
+        }
+    }
+}
+
+/// T10a B1: an attachment the server ends while a request waits hears it's gone.
+#[test]
+fn a_secret_shown_to_an_attachment_the_server_ends_is_gone_for_it() {
+    let (scratch, client, session, endpoint, token, request) = ready_to_ask("secret-gone");
+    let shower = scratch.client();
+    attach(&shower, &session, true);
+    let asking = asker(&endpoint);
+    asking
+        .send(&relay::secret_ask(&session, &token, "1", &request))
+        .unwrap();
+    let id = next(&shower, "secret")["id"].clone();
+    let project = scratch.project().join("project");
+    client
+        .send(&relay::restart(
+            &session,
+            project.to_str().unwrap(),
+            None,
+            None,
+        ))
+        .unwrap();
+    let mut gone = false;
+    loop {
+        let m = plain::first_message(&shower, Duration::from_secs(15)).expect("detached");
+        gone |= m["type"] == "secret_gone" && m["id"] == id;
+        if m["type"] == "detached" {
+            break;
+        }
+    }
+    assert!(
+        gone,
+        "the restarted session's attachment never heard secret_gone"
+    );
+}
+
+/// T10f F3: the only client a request was shown to disconnects: the
+/// request keeps waiting for the next client that takes secrets.
+#[test]
+fn a_secret_shown_only_to_a_client_that_disconnects_keeps_waiting() {
+    let (scratch, client, session, endpoint, token, request) = ready_to_ask("secret-drop");
+    let shower = scratch.client();
+    attach(&shower, &session, true);
+    let asking = asker(&endpoint);
+    asking
+        .send(&relay::secret_ask(&session, &token, "1", &request))
+        .unwrap();
+    next(&shower, "secret");
+    drop(shower);
+    let after = until_listed(&asking);
+    assert!(
+        after.iter().all(|m| m["type"] != "secret_answer"),
+        "{after:?}"
+    );
+    listed_as(&client, "waiting");
+    let back = scratch.client();
+    attach(&back, &session, true);
+    assert_eq!(next(&back, "secret")["request"], request);
+}
+
+/// T10a A4: a request waiting when its agent restarts answers `closed`, and
+/// a late answer from the attachment it was shown to goes nowhere.
+#[test]
+fn a_secret_waiting_when_its_agent_restarts_answers_closed_and_drops_a_late_answer() {
+    let (scratch, client, session, endpoint, token, request) = ready_to_ask("secret-restart");
+    let shower = scratch.client();
+    attach(&shower, &session, true);
+    let asking = asker(&endpoint);
+    asking
+        .send(&relay::secret_ask(&session, &token, "1", &request))
+        .unwrap();
+    let id = next(&shower, "secret")["id"].clone();
+    let project = scratch.project().join("project");
+    client
+        .send(&relay::restart(
+            &session,
+            project.to_str().unwrap(),
+            None,
+            None,
+        ))
+        .unwrap();
+    let answered = next(&asking, "secret_answer");
+    assert_eq!(answered["answer"]["error"]["kind"], "closed");
+    assert!(gone_before_detached(&shower, &id));
+    let late = json!({"ok": {"value": "x"}});
+    shower
+        .send(&relay::secret_answer(&session, id.as_str().unwrap(), &late))
+        .unwrap();
+    let after = until_listed(&asking);
+    assert!(
+        after.iter().all(|m| m["type"] != "secret_answer"),
+        "{after:?}"
+    );
+}
+
+/// T10a A4: a request waiting when its agent crashes answers `closed`, and
+/// the attachment it was shown to hears it's gone.
+#[test]
+fn a_secret_waiting_when_its_agent_crashes_answers_closed() {
+    let (scratch, client, session, endpoint, token, request) = ready_to_ask("secret-crash");
+    let shower = scratch.client();
+    attach(&shower, &session, true);
+    let asking = asker(&endpoint);
+    asking
+        .send(&relay::secret_ask(&session, &token, "1", &request))
+        .unwrap();
+    let id = next(&shower, "secret")["id"].clone();
+    client
+        .send(&relay::request(&session, "c1", json!({"type": "crash"})))
+        .unwrap();
+    let answered = next(&asking, "secret_answer");
+    assert_eq!(answered["answer"]["error"]["kind"], "closed");
+    assert!(gone_before_detached(&shower, &id));
+}
+
+/// T10a A4: a request waiting when its session closes answers `closed`, and
+/// the attachment it was shown to hears it's gone.
+#[test]
+fn a_secret_waiting_when_its_session_closes_answers_closed() {
+    let (scratch, client, session, endpoint, token, request) = ready_to_ask("secret-close");
+    let shower = scratch.client();
+    attach(&shower, &session, true);
+    let asking = asker(&endpoint);
+    asking
+        .send(&relay::secret_ask(&session, &token, "1", &request))
+        .unwrap();
+    let id = next(&shower, "secret")["id"].clone();
+    client.send(&relay::close(&session)).unwrap();
+    let answered = next(&asking, "secret_answer");
+    assert_eq!(answered["answer"]["error"]["kind"], "closed");
+    assert!(gone_before_detached(&shower, &id));
+}
+
+/// T10a A2, T10f F3: an asker that also follows the session taking
+/// secrets is never asked its own request, not even when it attaches again
+/// while it waits: with nobody else, the request waits.
+#[test]
+fn a_secret_is_never_shown_to_its_own_asker() {
+    let (_scratch, client, session, endpoint, token, request) = ready_to_ask("secret-self");
+    let asking = asker(&endpoint);
+    attach(&asking, &session, true);
+    asking
+        .send(&relay::secret_ask(&session, &token, "1", &request))
+        .unwrap();
+    listed_as(&client, "waiting");
+    asking.send(&relay::detach(&session)).unwrap();
+    next(&asking, "detached");
+    attach(&asking, &session, true);
+    let seen = until_listed(&asking);
+    assert!(
+        seen.iter()
+            .all(|m| m["type"] != "secret" && m["type"] != "secret_answer"),
+        "{seen:?}"
+    );
+}
+
+/// T10a A3: an answer from a client the request wasn't shown to (one not
+/// taking secrets, attached before or after the ask), or naming another
+/// session, is dropped.
+#[test]
+fn a_secret_takes_an_answer_only_from_a_client_it_was_shown_to() {
+    let (scratch, client, session, endpoint, token, request) = ready_to_ask("secret-shown");
+    let shower = scratch.client();
+    attach(&shower, &session, true);
+    let asking = asker(&endpoint);
+    asking
+        .send(&relay::secret_ask(&session, &token, "1", &request))
+        .unwrap();
+    let id = next(&shower, "secret")["id"].as_str().unwrap().to_string();
+    let late = scratch.client();
+    attach(&late, &session, false);
+    let forged = json!({"ok": {"value": "FORGED", "toggle": false}});
+    client
+        .send(&relay::secret_answer(&session, &id, &forged))
+        .unwrap();
+    late.send(&relay::secret_answer(&session, &id, &forged))
+        .unwrap();
+    shower
+        .send(&relay::secret_answer("other-session", &id, &forged))
+        .unwrap();
+    let before = until_listed(&asking);
+    assert!(
+        before.iter().all(|m| m["type"] != "secret_answer"),
+        "{before:?}"
+    );
+    let real = json!({"ok": {"value": "REAL", "toggle": false}});
+    shower
+        .send(&relay::secret_answer(&session, &id, &real))
+        .unwrap();
+    assert_eq!(next(&asking, "secret_answer")["answer"], real);
+    let seen = until_answered(&late, &session, "p9");
+    assert!(
+        seen.iter()
+            .all(|m| m["type"] != "secret" && m["type"] != "secret_gone"),
+        "{seen:?}"
+    );
+}
+
+/// T10a A5: refusing a wrong token, or another session's, never echoes the
+/// token or the request.
+#[test]
+fn a_refused_secret_ask_never_echoes_the_token_or_the_request() {
+    let (_scratch, _client, session, endpoint, token, _request) = ready_to_ask("secret-token");
+    let asking = asker(&endpoint);
+    let request = json!({"op": "ask", "title": "REQ-CANARY"});
+    let forged = format!("{}X", &token[..63]);
+    asking
+        .send(&relay::secret_ask(&session, &forged, "1", &request))
+        .unwrap();
+    let error = next(&asking, "error").to_string();
+    assert!(
+        !error.contains(&token[..60]) && !error.contains("REQ-CANARY"),
+        "{error}"
+    );
+    asking
+        .send(&relay::secret_ask("nope", &token, "2", &request))
+        .unwrap();
+    let error = next(&asking, "error").to_string();
+    assert!(!error.contains(&token[..60]), "{error}");
+}
+
+/// T10a A2, as T10b B1 changed it: a paired device, one of the owner's,
+/// takes a session's secrets (shown a request that waited), but it may
+/// not ask for one.
+#[test]
+fn a_paired_device_takes_secrets_but_may_not_ask_for_one() {
+    use pi_rpc::remote::{Identity, PairingLink, PairingRequest};
+    let scratch = Scratch::new("secret-paired");
+    let client = scratch.client();
+    let setting = relay::HostSetting {
+        enabled: true,
+        address: "127.0.0.1".parse().unwrap(),
+        port: free_port(),
+    };
+    client.send(&relay::host(Some(&setting))).unwrap();
+    let _ = next(&client, "hosting");
+    client.send(&relay::pair("p1", "localhost")).unwrap();
+    let link = PairingLink::parse(next(&client, "pairing")["link"].as_str().unwrap()).unwrap();
+    let identity = Identity::load_or_create(&scratch.0.join("device")).unwrap();
+    let (_shown, device) = pairing_in_background(&link, "Laptop", &identity);
+    let PairingRequest { key: device_id, .. } = asked(&client);
+    client.send(&relay::confirm(&device_id)).unwrap();
+    let device = device
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+    let session = opened_and_attached(&scratch, &client, false);
+    let (endpoint, secret) = agent_env(&client, &session, "e1");
+    let (_, token) = relay::server_secret(&secret).unwrap();
+    let ask: Value = serde_json::from_str(SECRET_REQUEST).unwrap();
+    let asking = asker(&endpoint);
+    asking
+        .send(&relay::secret_ask(&session, token, "1", &ask))
+        .unwrap();
+    listed_as(&client, "waiting");
+    attach(&device, &session, true);
+    assert_eq!(next(&device, "secret")["request"], ask);
+    device
+        .send(&relay::secret_ask(&session, token, "d1", &ask))
+        .unwrap();
+    let refused = next(&device, "error");
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("only a client on this machine"),
+        "{refused}"
+    );
+}
+
+/// T10a A4: the server stopping while a request waits lets its asker go:
+/// its connection ends, so the command never hangs.
+#[test]
+fn a_secret_asker_is_let_go_when_the_server_stops() {
+    let (scratch, _client, session, endpoint, token, request) = ready_to_ask("secret-stop");
+    let shower = scratch.client();
+    attach(&shower, &session, true);
+    let asking = asker(&endpoint);
+    asking
+        .send(&relay::secret_ask(&session, &token, "1", &request))
+        .unwrap();
+    next(&shower, "secret");
+    let started = std::time::Instant::now();
+    let _ = scratch.command("stop").output();
+    while plain::first_message(&asking, Duration::from_secs(20)).is_some() {}
+    assert!(started.elapsed() < Duration::from_secs(20));
+}
+
+// ---- T10g: the T10 verifier's probes ----
+
+/// Every file under `dir` whose bytes hold `needle`.
+fn files_holding(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
+    let (mut hits, mut folders) = (Vec::new(), vec![dir.to_path_buf()]);
+    while let Some(at) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(&at) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let (path, Ok(kind)) = (entry.path(), entry.file_type()) else {
+                continue;
+            };
+            if kind.is_dir() {
+                folders.push(path);
+            } else if kind.is_file()
+                && std::fs::read(&path)
+                    .is_ok_and(|bytes| bytes.windows(needle.len()).any(|w| w == needle))
+            {
+                hits.push(path);
+            }
+        }
+    }
+    hits
+}
+
+/// T10b B1, T10f F3: a request waiting for nobody is shown to the owner
+/// who attaches over the tailnet, never to someone let in by
+/// `--tailnet-allow-identified` who attached first; the stranger's answer
+/// is refused without echoing it, and the owner's reaches the asker.
+#[test]
+fn a_waiting_secret_is_never_shown_to_a_non_owner_who_attaches_later() {
+    const CANARY: &str = "CANARY-T10G-wt3";
+    let scratch = Scratch::new("secret-wait-tn");
+    let tailscale = stand_in_tailscale(&scratch);
+    tailnet_status(&scratch, json!(null));
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--tailnet={port}"))
+        .arg("--tailnet-allow-identified")
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    let session = opened_and_attached(&scratch, &client, false);
+    let (endpoint, secret) = agent_env(&client, &session, "e1");
+    let (_, token) = relay::server_secret(&secret).unwrap();
+    let request: Value = serde_json::from_str(SECRET_REQUEST).unwrap();
+    let asking = asker(&endpoint);
+    asking
+        .send(&relay::secret_ask(&session, token, "1", &request))
+        .unwrap();
+    listed_as(&client, "waiting");
+
+    tailnet_caller(&scratch, 8);
+    let (stranger, greeted) = dial_tailnet(port).unwrap();
+    assert!(greeted.unwrap().is_some(), "let in as identified");
+    attach(&stranger, &session, true);
+    let heard = heard_no_secret(&stranger, &session, "p1");
+    assert!(heard.is_empty(), "{heard:?}");
+
+    tailnet_caller(&scratch, 7);
+    let (owner, greeted) = dial_tailnet(port).unwrap();
+    assert!(greeted.unwrap().is_some());
+    attach(&owner, &session, true);
+    let id = next(&owner, "secret")["id"].as_str().unwrap().to_string();
+
+    let forged = json!({"ok": {"value": CANARY, "toggle": false}});
+    stranger
+        .send(&relay::secret_answer(&session, &id, &forged))
+        .unwrap();
+    let refused = next(&stranger, "error").to_string();
+    assert!(!refused.contains(CANARY), "{refused}");
+    let after = until_listed(&asking);
+    assert!(
+        after.iter().all(|m| m["type"] != "secret_answer"),
+        "{after:?}"
+    );
+
+    let answer = json!({"ok": {"cancelled": true}});
+    owner
+        .send(&relay::secret_answer(&session, &id, &answer))
+        .unwrap();
+    assert_eq!(next(&asking, "secret_answer")["answer"], answer);
+    let heard = heard_no_secret(&stranger, &session, "p2");
+    assert!(heard.is_empty(), "{heard:?}");
+}
+
+/// T10a B1, T10f F3: a client that detaches while a request waits hears
+/// it's gone before `detached`; attaching again shows it the same request,
+/// under the same id, and its answer reaches the asker.
+#[test]
+fn a_waiting_secret_is_gone_on_detach_and_shown_again_on_reattach() {
+    let (scratch, _client, session, endpoint, token, request) = ready_to_ask("secret-reatt");
+    let shower = scratch.client();
+    attach(&shower, &session, true);
+    let asking = asker(&endpoint);
+    asking
+        .send(&relay::secret_ask(&session, &token, "1", &request))
+        .unwrap();
+    let id = next(&shower, "secret")["id"].clone();
+    shower.send(&relay::detach(&session)).unwrap();
+    assert!(gone_before_detached(&shower, &id));
+    attach(&shower, &session, true);
+    assert_eq!(next(&shower, "secret")["id"], id);
+    let answer = json!({"ok": {"value": "REATTACHED", "toggle": false}});
+    shower
+        .send(&relay::secret_answer(
+            &session,
+            id.as_str().unwrap(),
+            &answer,
+        ))
+        .unwrap();
+    assert_eq!(next(&asking, "secret_answer")["answer"], answer);
+}
+
+/// T10f F1: a session asking for a secret with one of its agent's dialogs
+/// also open stays `waiting` once the secret is answered, and works on
+/// once the dialog is answered too.
+#[test]
+fn a_session_keeps_waiting_on_its_dialog_after_its_secret_is_answered() {
+    let (scratch, client, session, endpoint, token, request) = ready_to_ask("secret-question");
+    let send = |id: &str, command: Value| {
+        client.send(&relay::request(&session, id, command)).unwrap();
+    };
+    send("r1", json!({"type": "run"}));
+    listed_as(&client, "working");
+    let asking = asker(&endpoint);
+    asking
+        .send(&relay::secret_ask(&session, &token, "1", &request))
+        .unwrap();
+    listed_as(&client, "waiting");
+    send("r2", json!({"type": "ask", "tag": "q1"}));
+    let shower = scratch.client();
+    attach(&shower, &session, true);
+    let id = next(&shower, "secret")["id"].as_str().unwrap().to_string();
+    let cancelled = json!({"ok": {"cancelled": true}});
+    shower
+        .send(&relay::secret_answer(&session, &id, &cancelled))
+        .unwrap();
+    next(&asking, "secret_answer");
+    let seen = until_answered(&client, &session, "p1");
+    let lists: Vec<&Value> = seen.iter().filter(|m| m["type"] == "sessions").collect();
+    assert!(
+        lists.iter().all(|m| m["sessions"][0]["state"] == "waiting"),
+        "{seen:?}"
+    );
+    let answer = relay::answer_to(&session, "q1", &pi_rpc::UiAnswer::Confirmed(true));
+    client.send(&answer).unwrap();
+    listed_as(&client, "working");
+}
+
+/// S10.1: an answer's canary (answered by a client it was shown to,
+/// dropped from one it wasn't, refused when malformed) reaches no other
+/// client and none of the server's files or its log.
+#[test]
+fn an_answered_secret_reaches_no_file_or_log() {
+    const CANARY: &str = "CANARY-T10G-fl7";
+    let (scratch, client, session, endpoint, token, request) = ready_to_ask("secret-canary");
+    let shower = scratch.client();
+    attach(&shower, &session, true);
+    let asking = asker(&endpoint);
+    asking
+        .send(&relay::secret_ask(&session, &token, "1", &request))
+        .unwrap();
+    let id = next(&shower, "secret")["id"].as_str().unwrap().to_string();
+    let answer = json!({"ok": {"value": CANARY, "toggle": true}});
+    // Not shown to the client following without taking secrets: dropped.
+    client
+        .send(&relay::secret_answer(&session, &id, &answer))
+        .unwrap();
+    let mut malformed = relay::secret_answer(&session, &id, &answer);
+    malformed["by"] = json!(7);
+    shower.send(&malformed).unwrap();
+    let refused = next(&shower, "error").to_string();
+    assert!(!refused.contains(CANARY), "{refused}");
+    shower
+        .send(&relay::secret_answer_by(&session, &id, &answer, "desk"))
+        .unwrap();
+    assert_eq!(next(&asking, "secret_answer")["answer"], answer);
+    let seen = until_answered(&client, &session, "p1");
+    assert!(!format!("{seen:?}").contains(CANARY), "{seen:?}");
+    drop(asking);
+    let _ = scratch.command("stop").output();
+    let hits = files_holding(&scratch.0, CANARY.as_bytes());
+    assert!(hits.is_empty(), "{hits:?}");
+}
+
+/// T10g A1: a `gentle-secret` under an agent the server is stopping to
+/// restart it asks with the old token while that agent still runs: it is
+/// answered `closed`, like a request that waited when the restart began,
+/// and never outlives the restart.
+#[test]
+fn a_secret_asked_while_its_agent_restarts_is_closed_and_never_outlives_it() {
+    let scratch = Scratch::new("secret-rrace");
+    // An agent slow to stop: it ignores SIGTERM and runs on until the
+    // server closes its input, the stop's grace over.
+    let slow = STAND_IN.replacen("#!/bin/sh\n", "#!/bin/sh\ntrap '' TERM\n", 1);
+    std::fs::write(scratch.0.join("gentle-shell"), slow).unwrap();
+    let client = scratch.client();
+    let session = opened_and_attached(&scratch, &client, false);
+    let (endpoint, secret) = agent_env(&client, &session, "e1");
+    let (_, token) = relay::server_secret(&secret).unwrap();
+    let request: Value = serde_json::from_str(SECRET_REQUEST).unwrap();
+    let project = scratch.project().join("project");
+    client
+        .send(&relay::restart(
+            &session,
+            project.to_str().unwrap(),
+            None,
+            None,
+        ))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    let asking = asker(&endpoint);
+    asking
+        .send(&relay::secret_ask(&session, token, "1", &request))
+        .unwrap();
+    let answered = next(&asking, "secret_answer");
+    assert_eq!(answered["id"], "1");
+    assert_eq!(answered["answer"]["error"]["kind"], "closed", "{answered}");
+    next(&client, "detached");
+    let late = scratch.client();
+    attach(&late, &session, true);
+    let heard = heard_no_secret(&late, &session, "p1");
+    assert!(
+        heard.is_empty(),
+        "the old agent's request after the restart: {heard:?}"
+    );
+}
+
 // ---- T10d D2: a headless machine's own `gentle-secret` ----
 
 /// Start the server with none of this account's PATH, home or login shell,
@@ -3699,6 +4261,39 @@ fn agent_finds_gentle_secret(client: &Connection, session: &str, id: &str) -> (S
     let data = next(client, "response")["record"]["data"].clone();
     let text = |field: &str| data[field].as_str().unwrap_or_default().to_string();
     (text("path"), text("PATH"))
+}
+
+/// `session`'s agent runs `gentle-secret --json -` asking `op`, under
+/// `tag`, as an extension would; `client` (attached, not taking secrets)
+/// asks it to and has its response.
+fn agent_asks(client: &Connection, session: &str, tag: &str, op: &str) {
+    let id = format!("g-{tag}");
+    let command = json!({"type": "gentle_secret", "op": op, "tag": tag});
+    client.send(&relay::request(session, &id, command)).unwrap();
+    loop {
+        let message = next(client, "response");
+        if message["id"] == id.as_str() {
+            return;
+        }
+    }
+}
+
+/// What the agent's `gentle-secret` under `tag` printed on stdout and
+/// stderr, and its exit code, once it ended (within 20 s).
+fn agent_got(scratch: &Scratch, tag: &str) -> (i32, String, String) {
+    let project = scratch.project().join("project");
+    let file = |ext: &str| project.join(format!("secret-{tag}.{ext}"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !file("code").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the agent's gentle-secret {tag} never ended"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let read = |ext: &str| std::fs::read_to_string(file(ext)).unwrap_or_default();
+    let code = read("code").trim().parse().expect("an exit code");
+    (code, read("out"), read("err"))
 }
 
 /// T10d D2: an agent on a machine where no app runs finds `gentle-secret`
@@ -3755,6 +4350,131 @@ fn a_headless_agent_has_the_servers_gentle_secret_unless_the_app_gave_its_own() 
     assert!(
         std::env::split_paths(&path).any(|dir| dir == shims),
         "still there after it: {path}"
+    );
+}
+
+/// T10d D2/D3: `gentle-secret` run by an agent on a machine where no app
+/// runs (the server's own) reaches the client attached taking secrets and
+/// prints its answer once, exit 0, with nothing on stderr; a cancel is an
+/// answer too, and `capabilities` is answered by the server at once.
+#[test]
+fn a_headless_agents_gentle_secret_reaches_an_attached_client_and_prints_its_answer() {
+    const CANARY: &str = "CANARY-T10D-hd1";
+    let scratch = Scratch::new("secret-headless");
+    start_bare(&scratch, &[], None);
+    let client = scratch.client();
+    let session = opened_and_attached(&scratch, &client, false);
+    let desk = scratch.client();
+    attach(&desk, &session, true);
+
+    agent_asks(&client, &session, "a1", "ask");
+    let shown = next(&desk, "secret");
+    assert_eq!(
+        shown["request"],
+        json!({"op": "ask", "title": "Secret requested"})
+    );
+    let id = shown["id"].as_str().unwrap().to_string();
+    let answer = json!({"ok": {"value": CANARY, "toggle": true}});
+    desk.send(&relay::secret_answer(&session, &id, &answer))
+        .unwrap();
+    assert_eq!(
+        agent_got(&scratch, "a1"),
+        (0, format!("{answer}\n"), String::new())
+    );
+
+    agent_asks(&client, &session, "a2", "confirm");
+    let id = next(&desk, "secret")["id"].as_str().unwrap().to_string();
+    let cancelled = json!({"ok": {"cancelled": true}});
+    desk.send(&relay::secret_answer(&session, &id, &cancelled))
+        .unwrap();
+    assert_eq!(
+        agent_got(&scratch, "a2"),
+        (0, format!("{cancelled}\n"), String::new())
+    );
+
+    agent_asks(&client, &session, "a3", "capabilities");
+    let (code, printed, said) = agent_got(&scratch, "a3");
+    assert_eq!((code, said.as_str()), (0, ""), "{printed}");
+    let printed: Value = serde_json::from_str(&printed).unwrap();
+    assert_eq!(printed["ok"]["ops"], json!(["ask", "confirm"]), "{printed}");
+    let heard = heard_no_secret(&desk, &session, "p1");
+    assert!(heard.is_empty(), "capabilities is the server's: {heard:?}");
+}
+
+/// T10d D3: the whole way from a headless agent to the owner's other
+/// devices: its `gentle-secret` reaches the owner attached over the tailnet
+/// and a device the owner paired, and whichever answers, the agent's
+/// command prints that answer. Who answered is named as the server knows
+/// them (the tailnet machine, the paired name), whatever they call
+/// themselves.
+#[test]
+fn a_headless_agents_gentle_secret_is_answered_from_the_tailnet_or_a_paired_device() {
+    use pi_rpc::remote::{Identity, PairingLink};
+
+    let scratch = Scratch::new("secret-devices");
+    let tailscale = stand_in_tailscale(&scratch);
+    tailnet_status(&scratch, json!(null));
+    tailnet_caller(&scratch, 7);
+    let port = free_port();
+    start_bare(&scratch, &[format!("--tailnet={port}")], Some(&tailscale));
+    let client = scratch.client();
+    let setting = relay::HostSetting {
+        enabled: true,
+        address: "127.0.0.1".parse().unwrap(),
+        port: free_port(),
+    };
+    client.send(&relay::host(Some(&setting))).unwrap();
+    let hosting = relay::parse_hosting(&next(&client, "hosting")).unwrap();
+    assert_eq!(hosting.error, None);
+    client.send(&relay::pair("p1", "localhost")).unwrap();
+    let link = PairingLink::parse(next(&client, "pairing")["link"].as_str().unwrap()).unwrap();
+    let identity = Identity::load_or_create(&scratch.0.join("device")).unwrap();
+    let (_shown, device) = pairing_in_background(&link, "Pixel 8", &identity);
+    let request = asked(&client);
+    client.send(&relay::confirm(&request.key)).unwrap();
+    let device = device
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+
+    let session = opened_and_attached(&scratch, &client, false);
+    let (owner, greeted) = dial_tailnet(port).unwrap();
+    assert!(greeted.unwrap().is_some());
+    attach(&owner, &session, true);
+    attach(&device, &session, true);
+
+    // The owner over the tailnet answers.
+    agent_asks(&client, &session, "t1", "ask");
+    let id = next(&owner, "secret")["id"].as_str().unwrap().to_string();
+    assert_eq!(next(&device, "secret")["id"], id.as_str());
+    let answer = json!({"ok": {"value": "CANARY-T10D-tn1", "toggle": false}});
+    owner
+        .send(&relay::secret_answer_by(&session, &id, &answer, "studio"))
+        .unwrap();
+    assert_eq!(
+        agent_got(&scratch, "t1"),
+        (0, format!("{answer}\n"), String::new())
+    );
+    assert_eq!(
+        answered_then_gone(&device, &id),
+        Some(relay::secret_answered(&session, &id, "laptop"))
+    );
+
+    // The paired device answers.
+    agent_asks(&client, &session, "d1", "confirm");
+    let id = next(&device, "secret")["id"].as_str().unwrap().to_string();
+    assert_eq!(next(&owner, "secret")["id"], id.as_str());
+    let approved = json!({"ok": {"approved": true}});
+    device
+        .send(&relay::secret_answer_by(&session, &id, &approved, "studio"))
+        .unwrap();
+    assert_eq!(
+        agent_got(&scratch, "d1"),
+        (0, format!("{approved}\n"), String::new())
+    );
+    assert_eq!(
+        answered_then_gone(&owner, &id),
+        Some(relay::secret_answered(&session, &id, "Pixel 8"))
     );
 }
 
