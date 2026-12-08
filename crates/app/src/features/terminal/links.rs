@@ -306,4 +306,16 @@ mod tests {
         assert_eq!(at(&term, 0, 1), None);
         assert_eq!(at(&term, 0, 2), None);
     }
+
+    #[test]
+    fn gesture_requires_modifier_and_no_motion() {
+        use super::super::LinkGesture;
+        use gpui_kit::{point, px};
+        let origin = point(px(1.), px(2.));
+        let mut gesture = LinkGesture::new(origin);
+        assert!(gesture.release(origin, true));
+        assert!(!gesture.release(origin, false));
+        gesture.moved(point(px(2.), px(2.)));
+        assert!(!gesture.release(origin, true));
+    }
 }

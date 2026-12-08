@@ -3,8 +3,6 @@
 
 mod colors;
 mod keys;
-// Wired to modifier-click by the follow-up change for #630.
-#[allow(dead_code)]
 mod links;
 
 pub(crate) use keys::{CONTEXT as KEY_CONTEXT, SendKeystroke, shortcut_catalog};
@@ -90,6 +88,26 @@ impl Dimensions for TermDims {
 
 /// Where the grid was last painted; shared with the paint closure so mouse
 /// events can map pixels to cells.
+struct LinkGesture {
+    origin: Point<Pixels>,
+    moved: bool,
+}
+
+impl LinkGesture {
+    fn new(origin: Point<Pixels>) -> Self {
+        Self {
+            origin,
+            moved: false,
+        }
+    }
+    fn moved(&mut self, position: Point<Pixels>) {
+        self.moved |= self.origin != position;
+    }
+    fn release(&self, position: Point<Pixels>, modifier: bool) -> bool {
+        modifier && !self.moved && self.origin == position
+    }
+}
+
 struct Geometry {
     origin: Point<Pixels>,
     cell: Size<Pixels>,
@@ -104,6 +122,13 @@ impl Geometry {
             cell_width: f32::from(self.cell.width) as u16,
             cell_height: f32::from(self.cell.height) as u16,
         }
+    }
+
+    fn contains(&self, position: Point<Pixels>) -> bool {
+        position.x >= self.origin.x
+            && position.y >= self.origin.y
+            && position.x < self.origin.x + self.cell.width * self.dims.columns as f32
+            && position.y < self.origin.y + self.cell.height * self.dims.lines as f32
     }
 
     /// Viewport cell under `position`, clamped to the grid, and the cell half.
@@ -136,6 +161,7 @@ pub struct TerminalView {
     /// interface size or the terminal font changes.
     cell: Option<(Pixels, SharedString, CellMetrics)>,
     selecting: bool,
+    link_press: Option<(LinkGesture, GridPoint, Side, String)>,
     scroll_accum: f32,
     /// Dead-key / IME composition in progress.
     marked: Option<String>,
@@ -357,6 +383,7 @@ impl TerminalView {
             geometry: Rc::new(RefCell::new(geometry)),
             cell: Some((font_size, ui::terminal_mono(), metrics)),
             selecting: false,
+            link_press: None,
             scroll_accum: 0.,
             marked: None,
             shell_idle,
@@ -676,6 +703,26 @@ impl TerminalView {
     ) {
         window.focus(&self.focus_handle, cx);
         let (point, side) = self.grid_point(event.position);
+        let modifier = if cfg!(target_os = "macos") {
+            event.modifiers.platform
+        } else {
+            event.modifiers.control
+        };
+        self.link_press = if modifier
+            && !event.modifiers.shift
+            && !event.modifiers.alt
+            && event.click_count == 1
+            && self.geometry.borrow().contains(event.position)
+        {
+            links::link_at(&self.term.lock(), point)
+                .map(|url| (LinkGesture::new(event.position), point, side, url))
+        } else {
+            None
+        };
+        if self.link_press.is_some() {
+            self.selecting = false;
+            return;
+        }
         let mut term = self.term.lock();
         match term.selection.as_mut() {
             Some(selection) if event.modifiers.shift => selection.update(point, side),
@@ -694,6 +741,14 @@ impl TerminalView {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some((gesture, point, side, _)) = self.link_press.as_mut() {
+            gesture.moved(event.position);
+            if gesture.moved && event.pressed_button == Some(MouseButton::Left) && !self.selecting {
+                self.term.lock().selection =
+                    Some(Selection::new(SelectionType::Simple, *point, *side));
+                self.selecting = true;
+            }
+        }
         if !self.selecting || event.pressed_button != Some(MouseButton::Left) {
             return;
         }
@@ -704,7 +759,26 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some((gesture, point, _, url)) = self.link_press.take() {
+            let modifier = if cfg!(target_os = "macos") {
+                event.modifiers.platform
+            } else {
+                event.modifiers.control
+            };
+            if gesture.release(
+                event.position,
+                modifier && !event.modifiers.shift && !event.modifiers.alt,
+            ) && self.geometry.borrow().contains(event.position)
+                && self.grid_point(event.position).0 == point
+                && links::link_at(&self.term.lock(), point).as_deref() == Some(url.as_str())
+            {
+                cx.open_url(&url);
+            }
+            if !self.selecting {
+                return;
+            }
+        }
         self.selecting = false;
         let mut term = self.term.lock();
         if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
@@ -714,12 +788,23 @@ impl TerminalView {
         cx.notify();
     }
 
+    fn on_mouse_up_out(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.link_press = None;
+        self.on_mouse_up(event, window, cx);
+    }
+
     fn on_scroll_event(
         &mut self,
         event: &ScrollEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.link_press = None;
         let line_height = f32::from(self.cell_size(window).size.height).max(1.);
         self.scroll_accum += f32::from(event.delta.pixel_delta(px(line_height)).y);
         let lines = (self.scroll_accum / line_height).trunc() as i32;
@@ -1317,7 +1402,7 @@ impl Render for TerminalView {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up_out))
             .on_scroll(cx.listener(Self::on_scroll_event))
             .child(grid)
             .when_some(self.error.clone(), |this, error| {

@@ -121,7 +121,7 @@ The explorer starts at the focused pane's folder and lists one folder at a time,
 
 ### Terminal panes — Your login shell, in a real PTY
 
-Your login shell in a real PTY (alacritty_terminal) with the Gentleman colors; ⌘⇧T opens a terminal tab.
+Your login shell in a real PTY (alacritty_terminal) with the Gentleman colors; ⌘⇧T opens a terminal tab. ⌘-click a link in terminal output (Ctrl-click on Windows and Linux) to open its HTTP(S) destination; OSC 8 links use their destination. In plain text, only a URL standing alone between spaces opens: one followed by punctuation (`.`, `,`, `)`…), wrapped in quotes or brackets, or carrying a `user@` part stays inert rather than guessing. Dragging selects text instead.
 
 ⌘C copies the terminal's selection and ⌘V pastes (bracketed when the program asks for it). On Windows and Linux that is Ctrl+Shift+C / Ctrl+Shift+V, or Ctrl+Insert / Shift+Insert, and on Windows a plain Ctrl+V pastes too; on Linux Ctrl+V stays the shell's. Ctrl+C is never Copy in a terminal, even with text selected elsewhere in the window: it always reaches the shell.
 
