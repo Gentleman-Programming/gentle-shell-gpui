@@ -42,6 +42,7 @@ use rio_vt::crosswords::{Crosswords, CrosswordsSize, Mode};
 use rio_vt::event::sync::FairMutex;
 use rio_vt::event::{EventListener, Msg, RioEvent, TerminalDamage, WindowId, WindowSize};
 use rio_vt::performer::Machine;
+use rio_vt::performer::handler::Processor;
 use rio_vt::selection::{Selection, SelectionType};
 use rio_vt::teletypewriter;
 
@@ -53,6 +54,10 @@ use crate::shared::ui;
 /// Lines of scrollback the pane keeps: alacritty's default, which the pane
 /// always had.
 const SCROLLBACK_LINES: usize = 10_000;
+
+/// The pane's default cursor shape: a thin line, as the user asked for over
+/// the engine's (and alacritty's) block. A program can still ask for another.
+const DEFAULT_CURSOR: CursorShape = CursorShape::Beam;
 
 /// Font size and padding in px at 100 %; they follow the interface size.
 const FONT_SIZE: f32 = 13.;
@@ -701,7 +706,7 @@ impl TerminalView {
         };
         let term = Arc::new(FairMutex::new(Crosswords::new(
             geometry.size(),
-            CursorShape::Block,
+            DEFAULT_CURSOR,
             listener.clone(),
             WindowId::from(0),
             0,
@@ -2349,7 +2354,7 @@ fn paint_frame(
             (true, CursorShape::Block) | (_, CursorShape::Hidden) => {}
             (true, CursorShape::Beam) => {
                 window.paint_quad(fill(
-                    Bounds::new(b.origin, size(px(2.), b.size.height)),
+                    Bounds::new(b.origin, size(px(1.), b.size.height)),
                     cursor_color,
                 ));
             }
@@ -2714,10 +2719,10 @@ impl Render for TerminalView {
 #[cfg(test)]
 mod tests {
     use super::{
-        BACKSLASH, CellMetrics, ClipboardPaste, DecodedImage, Geometry, ImageLayer, ImagePaint,
-        ImageStore, Listener, PastedImage, SCROLLBACK_LINES, TokenSpan, bgra_pixels, build_frame,
-        clipboard_paste, hovered_token, picture_size, preview_bounds, render_image, same_advance,
-        save_images, token_spans, windows_argv,
+        BACKSLASH, CellMetrics, ClipboardPaste, DEFAULT_CURSOR, DecodedImage, Geometry, ImageLayer,
+        ImagePaint, ImageStore, Listener, PastedImage, SCROLLBACK_LINES, TokenSpan, bgra_pixels,
+        build_frame, clipboard_paste, hovered_token, picture_size, preview_bounds, render_image,
+        same_advance, save_images, token_spans, windows_argv,
     };
     use gpui_kit::{Bounds, ClipboardEntry, ClipboardItem, point, px, size};
     use rio_vt::ansi::CursorShape;
@@ -2896,8 +2901,8 @@ mod tests {
         use std::sync::Arc;
         use std::time::{Duration, Instant};
 
-        use rio_vt::event::WindowSize;
         use rio_vt::event::Msg;
+        use rio_vt::event::WindowSize;
         use rio_vt::event::sync::FairMutex;
 
         let dir = std::env::temp_dir().join(format!("gentle-pty-cwd-{}", std::process::id()));
@@ -2960,8 +2965,11 @@ mod tests {
             // Cells of 8 x 16 pixels, as `cell(true)` measures them: an
             // image the shell prints needs the cell's pixels to be placed.
             CrosswordsSize::new_with_dimensions(20, 4, 160, 64, 8, 16),
-            CursorShape::Block,
-            Listener { events: tx, relay: false },
+            DEFAULT_CURSOR,
+            Listener {
+                events: tx,
+                relay: false,
+            },
             WindowId::from(0),
             0,
             SCROLLBACK_LINES,
@@ -2985,7 +2993,6 @@ mod tests {
 
     #[test]
     fn relay_terminal_blocks_both_clipboard_events_but_keeps_emulator_replies() {
-
         for relay in [true, false] {
             let (events, rx) = async_channel::unbounded();
             let mut term = Crosswords::new(
@@ -3643,6 +3650,19 @@ mod tests {
         assert_eq!(term.display_offset(), 0);
         term.scroll_display(Scroll::Delta(-2));
         assert_eq!(term.display_offset(), 0);
+    }
+
+    /// The pane's cursor is a thin line by default, as the user asked; a
+    /// program's own choice still applies.
+    #[test]
+    fn the_default_cursor_is_a_thin_line() {
+        assert_eq!(term_with(b"").cursor().content, CursorShape::Beam);
+        assert_eq!(
+            term_with(&[char::from(27) as u8, b'[', b'2', b' ', b'q'])
+                .cursor()
+                .content,
+            CursorShape::Block
+        );
     }
 
     #[test]

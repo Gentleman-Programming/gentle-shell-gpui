@@ -121,7 +121,7 @@ The explorer starts at the focused pane's folder and lists one folder at a time,
 
 ### Terminal panes — Your login shell, in a real PTY
 
-Your login shell in a real PTY (rio-vt) with the Gentleman colors; ⌘⇧T opens a terminal tab. Images a program prints (Kitty graphics, sixel, iTerm2) are shown in the pane, and image tools (chafa, timg, yazi, viu, `kitten icat`, img2sixel) send them: the pane answers their queries as a graphics terminal.
+Your login shell in a real PTY (rio-vt) with the Gentleman colors; ⌘⇧T opens a terminal tab. The cursor is a thin line by default; a program that asks for a block or an underline gets it. Images a program prints (Kitty graphics, sixel, iTerm2) are shown in the pane, and image tools (chafa, timg, yazi, viu, `kitten icat`, img2sixel) send them: the pane answers their queries as a graphics terminal.
 
 ⌘C copies the terminal's selection and ⌘V pastes (bracketed when the program asks for it). On Windows and Linux that is Ctrl+Shift+C / Ctrl+Shift+V, or Ctrl+Insert / Shift+Insert, and on Windows a plain Ctrl+V pastes too; on Linux Ctrl+V stays the shell's. Ctrl+C is never Copy in a terminal, even with text selected elsewhere in the window: it always reaches the shell. With an image on the clipboard and no text, a paste saves it as a PNG in the temp folder, types its path into the shell (bracketed when the program asks) and shows that path as an `[Image#1]` chip with the picture's thumbnail; rest the pointer on it to see the whole picture.
 
