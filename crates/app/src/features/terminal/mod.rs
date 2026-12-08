@@ -1,5 +1,6 @@
-//! An Alacritty terminal painted cell-accurately with GPUI, driven by a
-//! local PTY or a relay-owned shell.
+//! A real terminal pane: the user's login shell in a PTY (rio-vt's
+//! `teletypewriter` + `Machine` + `Crosswords`) or a relay-owned shell,
+//! painted cell-accurately with GPUI.
 
 mod colors;
 mod keys;
@@ -15,16 +16,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
-use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
-use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Line, Point as GridPoint, Side};
-use alacritty_terminal::selection::{Selection, SelectionType};
-use alacritty_terminal::sync::FairMutex;
-use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
-use alacritty_terminal::tty;
-use alacritty_terminal::vte::ansi::{CursorShape, Processor, StdSyncHandler};
 use gentle_core::box_drawing::{self, Corner, Piece};
 use gentle_core::double_interrupt::{self, DoubleInterrupt, Outcome};
 use gpui_kit::component::ActiveTheme as _;
@@ -32,6 +23,19 @@ use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{WindowExt as _, notification::Notification};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use rio_vt::ansi::CursorShape;
+use rio_vt::corcovado::channel::Sender as MachineSender;
+use rio_vt::crosswords::grid::Scroll;
+use rio_vt::crosswords::pos::{Column, Line, Pos, Side};
+use rio_vt::crosswords::square::Wide;
+use rio_vt::crosswords::style::StyleFlags;
+use rio_vt::crosswords::{Crosswords, CrosswordsSize, Mode};
+use rio_vt::event::sync::FairMutex;
+use rio_vt::event::{EventListener, Msg, RioEvent, TerminalDamage, WindowId, WindowSize};
+use rio_vt::performer::Machine;
+use rio_vt::performer::handler::Processor;
+use rio_vt::selection::{Selection, SelectionType};
+use rio_vt::teletypewriter;
 
 use crate::features::remote::{self, RelayTerminal, TerminalRecord};
 use crate::platform::shell_idle::ShellIdle;
@@ -69,40 +73,22 @@ pub enum TerminalEvent {
 /// Forwards PTY/terminal events from the I/O thread to the view.
 #[derive(Clone)]
 struct Listener {
-    events: async_channel::Sender<TermEvent>,
+    events: async_channel::Sender<RioEvent>,
     relay: bool,
 }
 
 impl EventListener for Listener {
-    fn send_event(&self, event: TermEvent) {
+    fn send_event(&self, event: RioEvent, _: WindowId) {
         // OSC 52 from a relay is untrusted. Human copy and paste bypass
         // these emulator events and still use the host clipboard.
         if !self.relay
             || !matches!(
                 event,
-                TermEvent::ClipboardStore(..) | TermEvent::ClipboardLoad(..)
+                RioEvent::ClipboardStore(..) | RioEvent::ClipboardLoad(..)
             )
         {
             let _ = self.events.try_send(event);
         }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct TermDims {
-    columns: usize,
-    lines: usize,
-}
-
-impl Dimensions for TermDims {
-    fn total_lines(&self) -> usize {
-        self.lines
-    }
-    fn screen_lines(&self) -> usize {
-        self.lines
-    }
-    fn columns(&self) -> usize {
-        self.columns
     }
 }
 
@@ -111,16 +97,39 @@ impl Dimensions for TermDims {
 struct Geometry {
     origin: Point<Pixels>,
     cell: Size<Pixels>,
-    dims: TermDims,
+    columns: usize,
+    lines: usize,
 }
 
 impl Geometry {
+    /// One cell in whole pixels: what the PTY's window size always reported.
+    fn cell_px(&self) -> (u16, u16) {
+        (
+            f32::from(self.cell.width) as u16,
+            f32::from(self.cell.height) as u16,
+        )
+    }
+
+    /// The grid for the engine, which sizes images with the cell's pixels.
+    fn size(&self) -> CrosswordsSize {
+        let (width, height) = self.cell_px();
+        CrosswordsSize::new_with_dimensions(
+            self.columns,
+            self.lines,
+            u32::from(width) * self.columns as u32,
+            u32::from(height) * self.lines as u32,
+            u32::from(width),
+            u32::from(height),
+        )
+    }
+
     fn window_size(&self) -> WindowSize {
+        let (width, height) = self.cell_px();
         WindowSize {
-            num_lines: self.dims.lines as u16,
-            num_cols: self.dims.columns as u16,
-            cell_width: f32::from(self.cell.width) as u16,
-            cell_height: f32::from(self.cell.height) as u16,
+            rows: self.lines as u16,
+            cols: self.columns as u16,
+            width: width * self.columns as u16,
+            height: height * self.lines as u16,
         }
     }
 
@@ -130,8 +139,8 @@ impl Geometry {
         let ch = f32::from(self.cell.height).max(1.);
         let x = f32::from(position.x - self.origin.x).max(0.);
         let y = f32::from(position.y - self.origin.y).max(0.);
-        let col = ((x / cw) as usize).min(self.dims.columns.saturating_sub(1));
-        let row = ((y / ch) as usize).min(self.dims.lines.saturating_sub(1));
+        let col = ((x / cw) as usize).min(self.columns.saturating_sub(1));
+        let row = ((y / ch) as usize).min(self.lines.saturating_sub(1));
         let side = if x - col as f32 * cw > cw / 2. {
             Side::Right
         } else {
@@ -169,8 +178,8 @@ struct RemoteShell {
 }
 
 pub struct TerminalView {
-    term: Arc<FairMutex<Term<Listener>>>,
-    pty: Option<EventLoopSender>,
+    term: Arc<FairMutex<Crosswords<Listener>>>,
+    pty: Option<MachineSender<Msg>>,
     relay: Option<RemoteShell>,
     error: Option<SharedString>,
     focus_handle: FocusHandle,
@@ -253,20 +262,21 @@ fn login_shell() -> (String, Vec<String>) {
 /// where this machine can't see them.
 fn spawn_pty(
     cwd: &Path,
-    term: Arc<FairMutex<Term<Listener>>>,
+    term: Arc<FairMutex<Crosswords<Listener>>>,
     listener: Listener,
     size: WindowSize,
     backend: Option<Vec<String>>,
     local_shell: LocalShell,
-) -> anyhow::Result<(EventLoopSender, Option<ShellIdle>, Option<u32>)> {
+) -> anyhow::Result<(MachineSender<Msg>, Option<ShellIdle>, Option<u32>)> {
     // Where the project's agents run, the backend's login shell in the
     // project folder; there the folder is the backend's, so the PTY starts
     // from the user's home here.
-    let (shell, working_directory, local) = match backend {
+    let (program, args, working_directory, local) = match backend {
         Some(argv) => (
-            tty::Shell::new(argv[0].clone(), argv[1..].to_vec()),
+            argv[0].clone(),
+            argv[1..].to_vec(),
             dirs::home_dir().unwrap_or_else(std::env::temp_dir),
-            None,
+            false,
         ),
         None => {
             let (program, args) = local_shell();
@@ -275,11 +285,7 @@ fn spawn_pty(
             } else {
                 dirs::home_dir().unwrap_or_else(|| cwd.to_path_buf())
             };
-            (
-                tty::Shell::new(program.clone(), args),
-                working_directory,
-                Some(program),
-            )
+            (program, args, working_directory, true)
         }
     };
     let mut env = HashMap::from([
@@ -287,9 +293,7 @@ fn spawn_pty(
         ("COLORTERM".to_string(), "truecolor".to_string()),
         ("TERM_PROGRAM".to_string(), "GentleShell".to_string()),
     ]);
-    if local.is_some()
-        && let Some(bin) = crate::platform::shims::terminal_bin()
-    {
+    if local && let Some(bin) = crate::platform::shims::terminal_bin() {
         let inherited = std::env::var_os("PATH");
         let entries = inherited.iter().flat_map(std::env::split_paths);
         if let Ok(path) = std::env::join_paths(entries.chain([bin]))
@@ -298,31 +302,94 @@ fn spawn_pty(
             env.insert("PATH".into(), path);
         }
     }
-    // Windows has extra fields (`escape_args`): the update fills them.
-    #[allow(clippy::needless_update)]
-    #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut options = tty::Options {
-        shell: Some(shell),
-        working_directory: Some(working_directory),
-        drain_on_exit: true,
-        env,
-        ..Default::default()
-    };
-    // A backend's argv carries paths with spaces: quote each argument.
+    // A backend's argv carries paths with spaces: quote each argument, as
+    // the PTY's command line is one string on Windows.
     #[cfg(windows)]
-    {
-        options.escape_args = true;
-    }
-    let pty = tty::new(&options, size, 0)?;
+    let args = windows_argv(&args);
+    let working_directory = Some(working_directory.display().to_string());
+    let env = Some(env.into_iter().collect());
+    // The Windows PTY takes no pixel size.
     #[cfg(unix)]
-    let shell = local.as_ref().map(|_| pty.child().id());
+    let mut pty = teletypewriter::create_pty_with_spawn(
+        Some(&program),
+        args,
+        &working_directory,
+        env,
+        size.cols,
+        size.rows,
+        size.width,
+        size.height,
+    )?;
+    #[cfg(windows)]
+    let mut pty = teletypewriter::create_pty(
+        Some(&program),
+        args,
+        &working_directory,
+        env,
+        size.cols,
+        size.rows,
+    )?;
+    // The process the PTY keeps for a shell of this computer, whose
+    // folder is read ([`TerminalView::shell_cwd`]); `None` for a
+    // backend's shell, and on Windows.
+    #[cfg(unix)]
+    let shell = if local {
+        u32::try_from(*pty.child.pid).ok()
+    } else {
+        None
+    };
     #[cfg(not(unix))]
     let shell = None;
-    let shell_idle = local.and_then(|program| ShellIdle::new(&pty, &program));
-    let event_loop = EventLoop::new(term, listener, pty, true, false)?;
-    let sender = event_loop.channel();
-    event_loop.spawn();
+    let shell_idle = if local {
+        ShellIdle::new(&mut pty, &program)
+    } else {
+        None
+    };
+    let machine = Machine::new(term, pty, listener, WindowId::from(0), 0)
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+    let sender = machine.channel();
+    machine.spawn();
     Ok((sender, shell_idle, shell))
+}
+
+/// The two characters a Windows command line treats specially.
+#[cfg(any(windows, test))]
+const BACKSLASH: char = '\u{5c}';
+#[cfg(any(windows, test))]
+const TAB: char = '\u{9}';
+
+/// Each argument quoted the way the C runtime reads a Windows command line
+/// (after the Rust standard library's own argument escaping).
+#[cfg(any(windows, test))]
+fn windows_argv(args: &[String]) -> Vec<String> {
+    args.iter()
+        .map(|arg| {
+            let quote = arg.is_empty() || arg.contains([' ', TAB]);
+            let mut quoted = String::with_capacity(arg.len() + 2);
+            if quote {
+                quoted.push('"');
+            }
+            let mut backslashes = 0;
+            for c in arg.chars() {
+                if c == BACKSLASH {
+                    backslashes += 1;
+                } else {
+                    if c == '"' {
+                        // n backslashes before a quote make 2n + 1 of them.
+                        quoted.extend(std::iter::repeat_n(BACKSLASH, backslashes + 1));
+                    }
+                    backslashes = 0;
+                }
+                quoted.push(c);
+            }
+            if quote {
+                // n trailing backslashes make 2n of them, before the quote.
+                quoted.extend(std::iter::repeat_n(BACKSLASH, backslashes));
+                quoted.push('"');
+            }
+            quoted
+        })
+        .collect()
 }
 
 fn mono_font() -> Font {
@@ -381,27 +448,31 @@ impl TerminalView {
     }
 
     fn build(launch: Launch, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (tx, rx) = async_channel::unbounded::<TermEvent>();
+        let (tx, rx) = async_channel::unbounded::<RioEvent>();
         let listener = Listener {
             events: tx,
             relay: matches!(launch, Launch::Relay(_)),
         };
-        let dims = TermDims {
-            columns: INITIAL_GRID.1.into(),
-            lines: INITIAL_GRID.0.into(),
-        };
-        let term = Arc::new(FairMutex::new(Term::new(
-            TermConfig::default(),
-            &dims,
-            listener.clone(),
-        )));
         let font_size = font_size(window);
         let metrics = Self::measure_cell(font_size, window);
         let geometry = Geometry {
             origin: Point::default(),
             cell: metrics.size,
-            dims,
+            columns: 80,
+            lines: 24,
         };
+        let term = Arc::new(FairMutex::new(Crosswords::new(
+            geometry.size(),
+            CursorShape::Block,
+            listener.clone(),
+            WindowId::from(0),
+            0,
+            // No scrollback: the pane never had one.
+            0,
+        )));
+        // One cell per code point, as the pane always laid text out; the
+        // engine clusters graphemes until told otherwise.
+        term.lock().set_grapheme_clustering(false);
         let (cwd, relay, pty, shell_idle, error, shell) = match launch {
             Launch::Pty(cwd, backend, local_shell) => match spawn_pty(
                 &cwd,
@@ -480,9 +551,16 @@ impl TerminalView {
     fn read_relay(incoming: async_channel::Receiver<serde_json::Value>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             // Escape sequences (including UTF-8) can span output records.
-            let mut parser: Processor<StdSyncHandler> = Processor::new();
+            let mut parser = Processor::default();
             loop {
-                let received = if let Some(deadline) = parser.sync_timeout().sync_timeout() {
+                // A synchronized update (mode 2026) holds the frame until
+                // the terminal's deadline: wait for it, or for the next
+                // record, whichever comes first.
+                let deadline = this
+                    .update(cx, |this, _| this.term.lock().sync_update_deadline())
+                    .ok()
+                    .flatten();
+                let received = if let Some(deadline) = deadline {
                     let timer = cx
                         .background_executor()
                         .timer(deadline.saturating_duration_since(Instant::now()));
@@ -504,14 +582,14 @@ impl TerminalView {
                     let was_closing = connection.closing();
                     let record = match received {
                         None => {
-                            parser.stop_sync(&mut *this.term.lock());
+                            this.term.lock().end_sync_update();
                             cx.notify();
                             return true;
                         }
                         Some(Ok(message)) => connection.record(&message),
                         Some(Err(_)) => {
                             // EOF only detaches. Keep the screen readable.
-                            parser.stop_sync(&mut *this.term.lock());
+                            this.term.lock().end_sync_update();
                             relay.connection = None;
                             if was_closing {
                                 remote::refresh_terminals(&relay.machine, cx);
@@ -528,7 +606,7 @@ impl TerminalView {
                         Ok(Some(TerminalRecord::Ended)) => {
                             relay.connection = None;
                             remote::terminal_ended(&relay.machine, &relay.id, cx);
-                            this.on_term_event(TermEvent::Exit, cx);
+                            this.shell_exited(cx);
                             cx.notify();
                             return false;
                         }
@@ -616,7 +694,7 @@ impl TerminalView {
                                 window: &mut Window,
                                 cx: &mut Context<Self>| {
                 window.push_notification(Notification::warning(format!("{title}: {error}")), cx);
-                this.on_term_event(TermEvent::Exit, cx);
+                this.shell_exited(cx);
             };
             match remote::close_detached_terminal(&relay.machine, &relay.id, cx) {
                 Ok(close) => {
@@ -629,7 +707,7 @@ impl TerminalView {
                                 relay.ending_detached = false;
                             }
                             match result {
-                                Ok(()) => this.on_term_event(TermEvent::Exit, cx),
+                                Ok(()) => this.shell_exited(cx),
                                 Err(error) => abandon(this, error, window, cx),
                             }
                             cx.notify();
@@ -804,8 +882,8 @@ impl TerminalView {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(100))
                     .await;
-                let point = term.lock().grid().cursor.point;
-                let moved = point.line.0 > 0 || point.column.0 > 0;
+                let point = term.lock().cursor().pos;
+                let moved = point.row.0 > 0 || point.col.0 > 0;
                 steady = if moved && last == Some(point) {
                     steady + 1
                 } else {
@@ -835,43 +913,51 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn on_term_event(&mut self, event: TermEvent, cx: &mut Context<Self>) {
+    fn on_term_event(&mut self, event: RioEvent, cx: &mut Context<Self>) {
         match event {
-            TermEvent::Title(title) => {
-                self.osc_title = Some(title);
+            // A full reset (RIS) comes through as an empty title.
+            RioEvent::Title(_, title) => {
+                self.osc_title = (!title.is_empty()).then_some(title);
                 cx.emit(TerminalEvent::TitleChanged);
             }
-            TermEvent::ResetTitle => {
+            RioEvent::ResetTitle => {
                 self.osc_title = None;
                 cx.emit(TerminalEvent::TitleChanged);
             }
-            TermEvent::ClipboardStore(_, text) => {
+            RioEvent::ClipboardStore(_, text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text))
             }
-            TermEvent::ClipboardLoad(_, format) => {
+            RioEvent::ClipboardLoad(_, _, format) => {
                 let text = cx
                     .read_from_clipboard()
                     .and_then(|item| item.text())
                     .unwrap_or_default();
                 self.write(format(&text).into_bytes());
             }
-            TermEvent::ColorRequest(index, format) => {
+            RioEvent::ColorRequest(_, index, format) => {
                 let rgb = colors::for_index(index, self.term.lock().colors());
                 self.write(format(rgb).into_bytes());
             }
-            TermEvent::PtyWrite(text) => self.write(text.into_bytes()),
-            TermEvent::TextAreaSizeRequest(format) => {
+            RioEvent::PtyWrite(_, text) => self.write(text.into_bytes()),
+            RioEvent::TextAreaSizeRequest(_, format) => {
                 let size = self.geometry.borrow().window_size();
                 self.write(format(size).into_bytes());
             }
-            TermEvent::ChildExit(_) | TermEvent::Exit => {
-                if !self.exited {
-                    self.exited = true;
-                    cx.emit(TerminalEvent::Exited);
-                }
-            }
-            TermEvent::Wakeup => self.tell_shell_wrote(cx),
-            TermEvent::Bell | TermEvent::MouseCursorDirty | TermEvent::CursorBlinkingChange => {}
+            RioEvent::ChildExited(..) | RioEvent::CloseTerminal(_) => self.shell_exited(cx),
+            // New content (`TerminalDamaged`, which redraws the pane) tells
+            // this computer's shell wrote; the window-level events a pane
+            // doesn't use.
+            RioEvent::TerminalDamaged(_) => self.tell_shell_wrote(cx),
+            _ => {}
+        }
+    }
+
+    /// The shell ended (its process exited; the other machine closed it
+    /// or lost it): told once.
+    fn shell_exited(&mut self, cx: &mut Context<Self>) {
+        if !self.exited {
+            self.exited = true;
+            cx.emit(TerminalEvent::Exited);
         }
     }
 
@@ -901,7 +987,7 @@ impl TerminalView {
         else {
             return;
         };
-        let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+        let bracketed = self.term.lock().mode().contains(Mode::BRACKETED_PASTE);
         let bytes = if bracketed {
             // Strip ESC so pasted text cannot end the bracket early.
             let body = text.replace('\x1b', "");
@@ -940,7 +1026,7 @@ impl TerminalView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let app_cursor = self.term.lock().mode().contains(TermMode::APP_CURSOR);
+        let app_cursor = self.term.lock().mode().contains(Mode::APP_CURSOR);
         if let Some(bytes) = keys::key_to_bytes(&action.0, app_cursor) {
             self.shell_key(&bytes, cx);
         }
@@ -969,7 +1055,7 @@ impl TerminalView {
         {
             return;
         }
-        let app_cursor = self.term.lock().mode().contains(TermMode::APP_CURSOR);
+        let app_cursor = self.term.lock().mode().contains(Mode::APP_CURSOR);
         if let Some(bytes) = keys::key_to_bytes(ks, app_cursor) {
             // The interrupt always reaches the shell, the closing press too.
             let outcome = if interrupt {
@@ -1012,10 +1098,10 @@ impl TerminalView {
         outcome
     }
 
-    fn grid_point(&self, position: Point<Pixels>) -> (GridPoint, Side) {
+    fn grid_point(&self, position: Point<Pixels>) -> (Pos, Side) {
         let (row, col, side) = self.geometry.borrow().cell_at(position);
-        let offset = self.term.lock().grid().display_offset() as i32;
-        (GridPoint::new(Line(row as i32 - offset), Column(col)), side)
+        let offset = self.term.lock().display_offset() as i32;
+        (Pos::new(Line(row as i32 - offset), Column(col)), side)
     }
 
     fn on_mouse_down(
@@ -1077,14 +1163,14 @@ impl TerminalView {
             return;
         }
         self.scroll_accum -= lines as f32 * line_height;
-        let mode = *self.term.lock().mode();
-        if mode.intersects(TermMode::MOUSE_MODE) && mode.contains(TermMode::SGR_MOUSE) {
+        let mode = self.term.lock().mode();
+        if mode.intersects(Mode::MOUSE_MODE) && mode.contains(Mode::SGR_MOUSE) {
             let (row, col, _) = self.geometry.borrow().cell_at(event.position);
             let button = if lines > 0 { 64 } else { 65 };
             let report = format!("\x1b[<{button};{};{}M", col + 1, row + 1);
             self.write(report.repeat(lines.unsigned_abs() as usize).into_bytes());
-        } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
-            let app_cursor = mode.contains(TermMode::APP_CURSOR);
+        } else if mode.contains(Mode::ALT_SCREEN | Mode::ALTERNATE_SCROLL) {
+            let app_cursor = mode.contains(Mode::APP_CURSOR);
             let arrow = match (lines > 0, app_cursor) {
                 (true, true) => "\x1bOA",
                 (true, false) => "\x1b[A",
@@ -1102,11 +1188,11 @@ impl TerminalView {
     fn cursor_bounds(&self) -> Bounds<Pixels> {
         let geometry = self.geometry.borrow();
         let term = self.term.lock();
-        let point = term.grid().cursor.point;
-        let row = point.line.0 + term.grid().display_offset() as i32;
+        let point = term.cursor().pos;
+        let row = point.row.0 + term.display_offset() as i32;
         let origin = geometry.origin
             + gpui_kit::point(
-                geometry.cell.width * point.column.0 as f32,
+                geometry.cell.width * point.col.0 as f32,
                 geometry.cell.height * row.max(0) as f32,
             );
         Bounds::new(origin, geometry.cell)
@@ -1339,19 +1425,31 @@ impl Batch {
 }
 
 fn build_frame(
-    term: &Term<Listener>,
+    term: &mut Crosswords<Listener>,
     origin: Point<Pixels>,
     metrics: CellMetrics,
     focused: bool,
 ) -> Frame {
     let cell = metrics.size;
-    let content = term.renderable_content();
-    let offset = content.display_offset as i32;
-    let overrides = content.colors;
-    let selection = content.selection;
-    let cursor = content.cursor;
-    let cursor_visible = cursor.shape != CursorShape::Hidden;
-    let solid_cursor = focused && cursor_visible && cursor.shape == CursorShape::Block;
+    // The whole grid, every time: the frame is rebuilt on each repaint.
+    let overrides = *term.colors();
+    let mut rows = Vec::new();
+    let mut row_styles = Vec::new();
+    let mut extras = Default::default();
+    term.snapshot_visible(
+        &TerminalDamage::Full,
+        &mut rows,
+        &mut row_styles,
+        &mut extras,
+    );
+    // The PTY thread holds its next wake-up back until the renderer has
+    // taken the damage; this snapshot is that.
+    term.damage_event_in_flight = false;
+    let offset = term.display_offset() as i32;
+    let selection = term.selection.as_ref().and_then(|s| s.to_range(term));
+    let cursor = term.cursor();
+    let cursor_visible = cursor.content != CursorShape::Hidden;
+    let solid_cursor = focused && cursor_visible && cursor.content == CursorShape::Block;
     let selection_bg = {
         let mut c = ui::petal();
         c.a = 0.32;
@@ -1383,116 +1481,115 @@ fn build_frame(
         }
     };
 
-    for indexed in content.display_iter {
-        let point = indexed.point;
-        let cell_ref = indexed.cell;
-        let flags = cell_ref.flags;
-        if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
-            continue;
-        }
-        let row = (point.line.0 + offset).max(0) as usize;
-        let col = point.column.0;
-        let width = if flags.contains(Flags::WIDE_CHAR) {
-            2
-        } else {
-            1
-        };
+    for (row, cells) in rows.iter().enumerate() {
+        let styles = &row_styles[row];
+        for (col, square) in cells.inner.iter().enumerate() {
+            let width = match square.wide() {
+                // The second cell of a wide character, and its line wrap.
+                Wide::Spacer | Wide::LeadingSpacer => continue,
+                Wide::Wide => 2,
+                Wide::Narrow => 1,
+            };
+            let point = Pos::new(Line(row as i32 - offset), Column(col));
+            let style = styles[col];
+            let flags = style.flags;
 
-        let mut fg = colors::hsla(colors::foreground(
-            cell_ref.fg,
-            overrides,
-            flags.contains(Flags::DIM),
-        ));
-        let mut bg = colors::background(cell_ref.bg, overrides).map(colors::hsla);
-        if flags.contains(Flags::INVERSE) {
-            let new_bg = fg;
-            fg = bg.unwrap_or(cursor_text);
-            bg = Some(new_bg);
-        }
-        if selection.is_some_and(|s| s.contains(point)) {
-            bg = Some(selection_bg);
-        }
-        let is_cursor = cursor_visible && point == cursor.point;
-        if is_cursor {
-            let row_px = cell_origin(row, col);
-            frame.cursor = Some(CursorPaint {
-                bounds: Bounds::new(row_px, size(cell.width * width as f32, cell.height)),
-                shape: cursor.shape,
-                focused,
-            });
-            if solid_cursor {
-                fg = cursor_text;
+            let mut fg = colors::hsla(colors::foreground(
+                style.fg,
+                &overrides,
+                flags.contains(StyleFlags::DIM),
+            ));
+            let mut bg = colors::background(style.bg, &overrides).map(colors::hsla);
+            if flags.contains(StyleFlags::INVERSE) {
+                let new_bg = fg;
+                fg = bg.unwrap_or(cursor_text);
+                bg = Some(new_bg);
             }
-        }
-        if flags.contains(Flags::HIDDEN) {
-            fg.a = 0.;
-        }
+            if selection.is_some_and(|s| s.contains(point)) {
+                bg = Some(selection_bg);
+            }
+            let is_cursor = cursor_visible && point == cursor.pos;
+            if is_cursor {
+                let row_px = cell_origin(row, col);
+                frame.cursor = Some(CursorPaint {
+                    bounds: Bounds::new(row_px, size(cell.width * width as f32, cell.height)),
+                    shape: cursor.content,
+                    focused,
+                });
+                if solid_cursor {
+                    fg = cursor_text;
+                }
+            }
+            if flags.contains(StyleFlags::HIDDEN) {
+                fg.a = 0.;
+            }
 
-        // Backgrounds, merged per row.
-        match (&mut bg_run, bg) {
-            (Some((r, _, end, color)), Some(c)) if *r == row && *end == col && *color == c => {
-                *end = col + width
+            // Backgrounds, merged per row.
+            match (&mut bg_run, bg) {
+                (Some((r, _, end, color)), Some(c)) if *r == row && *end == col && *color == c => {
+                    *end = col + width
+                }
+                (_, Some(c)) => {
+                    flush_bg(&mut frame, bg_run.take());
+                    bg_run = Some((row, col, col + width, c));
+                }
+                (_, None) => flush_bg(&mut frame, bg_run.take()),
             }
-            (_, Some(c)) => {
-                flush_bg(&mut frame, bg_run.take());
-                bg_run = Some((row, col, col + width, c));
-            }
-            (_, None) => flush_bg(&mut frame, bg_run.take()),
-        }
 
-        // Text.
-        let decorated = flags.intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT);
-        let c = cell_ref.c;
-        let blank = (c == ' ' || c == '\0' || c == '\t') && !decorated;
-        let contiguous = batch
-            .as_ref()
-            .is_some_and(|b| b.row == row && b.next_col + b.pending_spaces == col);
-        if blank {
-            if let Some(b) = batch.as_mut().filter(|_| contiguous) {
-                b.pending_spaces += width;
+            // Text.
+            let decorated = flags.intersects(StyleFlags::ALL_UNDERLINES | StyleFlags::STRIKEOUT);
+            let c = square.c();
+            let blank = (c == ' ' || c == '\0' || c == '\t') && !decorated;
+            let contiguous = batch
+                .as_ref()
+                .is_some_and(|b| b.row == row && b.next_col + b.pending_spaces == col);
+            if blank {
+                if let Some(b) = batch.as_mut().filter(|_| contiguous) {
+                    b.pending_spaces += width;
+                }
+                continue;
             }
-            continue;
-        }
-        if width == 1
-            && !decorated
-            && cell_ref.zerowidth().is_none()
-            && box_drawing::is_box_drawing(c)
-        {
-            frame.boxes.push((row, col, c, fg));
-            continue;
-        }
-        let mut text = String::new();
-        text.push(if c == '\0' { ' ' } else { c });
-        if let Some(zerowidth) = cell_ref.zerowidth() {
-            text.extend(zerowidth.iter());
-        }
-        let ascii = text.is_ascii() && width == 1;
-        let style = RunStyle {
-            color: fg,
-            bold: flags.contains(Flags::BOLD),
-            italic: flags.contains(Flags::ITALIC),
-            underline: flags.intersects(
-                Flags::UNDERLINE
-                    | Flags::DOUBLE_UNDERLINE
-                    | Flags::DOTTED_UNDERLINE
-                    | Flags::DASHED_UNDERLINE,
-            ),
-            undercurl: flags.contains(Flags::UNDERCURL),
-            strike: flags.contains(Flags::STRIKEOUT),
-        };
-        // Non-ASCII glyphs (wide chars, box drawing, fallback fonts) get their
-        // own origin so they never push the rest of the row off the grid; with
-        // a font that isn't monospace, every glyph does.
-        let joins =
-            metrics.monospace && contiguous && ascii && batch.as_ref().is_some_and(|b| b.ascii);
-        if !joins {
-            if let Some(done) = batch.take() {
-                frame.batches.push(done);
+            if width == 1
+                && !decorated
+                && square.extras_id_checked().is_none()
+                && box_drawing::is_box_drawing(c)
+            {
+                frame.boxes.push((row, col, c, fg));
+                continue;
             }
-            batch = Some(Batch::new(row, col, ascii));
-        }
-        if let Some(b) = batch.as_mut() {
-            b.push(&text, &style, width);
+            let mut text = String::new();
+            text.push(if c == '\0' { ' ' } else { c });
+            if let Some(extra) = square.extras_id_checked().and_then(|id| extras.get(&id)) {
+                text.extend(extra.zerowidth.iter());
+            }
+            let ascii = text.is_ascii() && width == 1;
+            let style = RunStyle {
+                color: fg,
+                bold: flags.contains(StyleFlags::BOLD),
+                italic: flags.contains(StyleFlags::ITALIC),
+                underline: flags.intersects(
+                    StyleFlags::UNDERLINE
+                        | StyleFlags::DOUBLE_UNDERLINE
+                        | StyleFlags::DOTTED_UNDERLINE
+                        | StyleFlags::DASHED_UNDERLINE,
+                ),
+                undercurl: flags.contains(StyleFlags::UNDERCURL),
+                strike: flags.contains(StyleFlags::STRIKEOUT),
+            };
+            // Non-ASCII glyphs (wide chars, box drawing, fallback fonts) get their
+            // own origin so they never push the rest of the row off the grid; with
+            // a font that isn't monospace, every glyph does.
+            let joins =
+                metrics.monospace && contiguous && ascii && batch.as_ref().is_some_and(|b| b.ascii);
+            if !joins {
+                if let Some(done) = batch.take() {
+                    frame.batches.push(done);
+                }
+                batch = Some(Batch::new(row, col, ascii));
+            }
+            if let Some(b) = batch.as_mut() {
+                b.push(&text, &style, width);
+            }
         }
     }
     flush_bg(&mut frame, bg_run.take());
@@ -1614,7 +1711,6 @@ impl Render for TerminalView {
         let cell = metrics.size;
         let font_size = font_size(window);
         let focused = self.focus_handle.is_focused(window);
-        self.term.lock().is_focused = focused;
         let term = self.term.clone();
         let pty = self.pty.clone();
         let relay = self
@@ -1641,20 +1737,21 @@ impl Render for TerminalView {
                 let mut geometry = geometry.borrow_mut();
                 geometry.origin = bounds.origin;
                 geometry.cell = cell;
-                let resized = geometry.dims.columns != columns || geometry.dims.lines != lines;
+                let resized = geometry.columns != columns || geometry.lines != lines;
                 let mut term = term.lock();
                 if resized {
-                    geometry.dims = TermDims { columns, lines };
-                    term.resize(geometry.dims);
+                    geometry.columns = columns;
+                    geometry.lines = lines;
+                    term.resize(geometry.size());
                     if let Some(pty) = &pty {
                         let _ = pty.send(Msg::Resize(geometry.window_size()));
                     }
                 }
                 if let Some(connection) = relay_resize.as_ref().and_then(std::rc::Weak::upgrade) {
                     let size = geometry.window_size();
-                    let _ = connection.resize(size.num_lines, size.num_cols);
+                    let _ = connection.resize(size.rows, size.cols);
                 }
-                build_frame(&term, bounds.origin, metrics, focused)
+                build_frame(&mut term, bounds.origin, metrics, focused)
             },
             move |bounds, frame, window, cx| {
                 window.handle_input(&focus_handle, ElementInputHandler::new(bounds, entity), cx);
@@ -1759,11 +1856,15 @@ impl Render for TerminalView {
 
 #[cfg(test)]
 mod tests {
-    use super::{CellMetrics, Geometry, Listener, TermDims, build_frame, same_advance};
-    use alacritty_terminal::index::Side;
-    use alacritty_terminal::term::{Config, Term};
-    use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+    use super::{
+        BACKSLASH, CellMetrics, Geometry, Listener, build_frame, same_advance, windows_argv,
+    };
     use gpui_kit::{point, px, size};
+    use rio_vt::ansi::CursorShape;
+    use rio_vt::crosswords::pos::Side;
+    use rio_vt::crosswords::{Crosswords, CrosswordsSize};
+    use rio_vt::event::{RioEvent, WindowId};
+    use rio_vt::performer::handler::Processor;
 
     /// A window showing the terminal `build` makes, and the number of
     /// [`super::TerminalEvent::ShellWrote`] it told so far.
@@ -1796,12 +1897,12 @@ mod tests {
         (view, cx, told, subscription)
     }
 
-    /// The PTY says it read output, as for each batch the shell writes.
+    /// The pane's content changed, as it does for each batch the shell writes.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn wake(view: &gpui_kit::Entity<super::TerminalView>, cx: &mut gpui_kit::VisualTestContext) {
         cx.update(|_, cx| {
             view.update(cx, |view, cx| {
-                view.on_term_event(alacritty_terminal::event::Event::Wakeup, cx)
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
             })
         });
         cx.run_until_parked();
@@ -1932,18 +2033,18 @@ mod tests {
         use std::sync::Arc;
         use std::time::{Duration, Instant};
 
-        use alacritty_terminal::event::WindowSize;
-        use alacritty_terminal::event_loop::Msg;
-        use alacritty_terminal::sync::FairMutex;
+        use rio_vt::event::WindowSize;
+        use rio_vt::event::Msg;
+        use rio_vt::event::sync::FairMutex;
 
         let dir = std::env::temp_dir().join(format!("gentle-pty-cwd-{}", std::process::id()));
         let moved = dir.join("moved");
         std::fs::create_dir_all(&moved).unwrap();
         let size = WindowSize {
-            num_lines: 4,
-            num_cols: 20,
-            cell_width: 8,
-            cell_height: 16,
+            rows: 4,
+            cols: 20,
+            width: 160,
+            height: 64,
         };
         let spawn = |backend: Option<Vec<String>>| {
             let (events, _rx) = async_channel::unbounded();
@@ -1951,11 +2052,14 @@ mod tests {
                 events,
                 relay: false,
             };
-            let dims = TermDims {
-                columns: 20,
-                lines: 4,
-            };
-            let term = Term::new(Config::default(), &dims, listener.clone());
+            let term = Crosswords::new(
+                CrosswordsSize::new(20, 4),
+                CursorShape::Block,
+                listener.clone(),
+                WindowId::from(0),
+                0,
+                0,
+            );
             let shell = || ("/bin/sh".to_string(), Vec::new());
             let term = Arc::new(FairMutex::new(term));
             super::spawn_pty(&dir, term, listener, size, backend, shell).unwrap()
@@ -1981,42 +2085,35 @@ mod tests {
         assert_eq!(none, None);
     }
 
-    fn term_with(bytes: &[u8]) -> Term<Listener> {
+    fn term_with(bytes: &[u8]) -> Crosswords<Listener> {
         let (tx, _rx) = async_channel::unbounded();
-        let mut term = Term::new(
-            Config::default(),
-            &TermDims {
-                columns: 20,
-                lines: 4,
-            },
-            Listener {
-                events: tx,
-                relay: false,
-            },
+        let mut term = Crosswords::new(
+            CrosswordsSize::new(20, 4),
+            CursorShape::Block,
+            Listener { events: tx, relay: false },
+            WindowId::from(0),
+            0,
+            0,
         );
-        let mut parser: Processor<StdSyncHandler> = Processor::new();
-        parser.advance(&mut term, bytes);
+        term.set_grapheme_clustering(false);
+        Processor::default().advance(&mut term, bytes);
         term
     }
 
     #[test]
     fn relay_terminal_blocks_both_clipboard_events_but_keeps_emulator_replies() {
-        use alacritty_terminal::event::Event;
-        use alacritty_terminal::term::Osc52;
 
         for relay in [true, false] {
             let (events, rx) = async_channel::unbounded();
-            // Exercise both clipboard events even if the default config allows only one.
-            let config = Config {
-                osc52: Osc52::CopyPaste,
-                ..Default::default()
-            };
-            let dims = TermDims {
-                columns: 20,
-                lines: 4,
-            };
-            let mut term = Term::new(config, &dims, Listener { events, relay });
-            let mut parser: Processor<StdSyncHandler> = Processor::new();
+            let mut term = Crosswords::new(
+                CrosswordsSize::new(20, 4),
+                CursorShape::Block,
+                Listener { events, relay },
+                WindowId::from(0),
+                0,
+                0,
+            );
+            let mut parser = Processor::default();
             for record in [
                 b"x\x1b]5".as_slice(),
                 b"2;c;SGk=\x07\x1b]52;c;?",
@@ -2030,9 +2127,9 @@ mod tests {
             let mut replies = Vec::new();
             while let Ok(event) = rx.try_recv() {
                 match event {
-                    Event::ClipboardStore(_, text) => stored.push(text),
-                    Event::ClipboardLoad(..) => loaded += 1,
-                    Event::PtyWrite(text) => replies.push(text),
+                    RioEvent::ClipboardStore(_, text) => stored.push(text),
+                    RioEvent::ClipboardLoad(..) => loaded += 1,
+                    RioEvent::PtyWrite(_, text) => replies.push(text),
                     _ => {}
                 }
             }
@@ -2056,8 +2153,8 @@ mod tests {
 
     #[test]
     fn frame_batches_keep_glyphs_on_the_grid() {
-        let term = term_with("\x1b[4mab\x1b[0m  cd 日x\r\n\x1b[41m  \x1b[0m".as_bytes());
-        let frame = build_frame(&term, point(px(0.), px(0.)), cell(true), true);
+        let mut term = term_with("\x1b[4mab\x1b[0m  cd 日x\r\n\x1b[41m  \x1b[0m".as_bytes());
+        let frame = build_frame(&mut term, point(px(0.), px(0.)), cell(true), true);
         let batches: Vec<_> = frame
             .batches
             .iter()
@@ -2079,8 +2176,8 @@ mod tests {
 
     #[test]
     fn proportional_font_paints_each_glyph_on_its_cell() {
-        let term = term_with("\x1b[4mab\x1b[0m  cd 日x\r\n\x1b[41m  \x1b[0m".as_bytes());
-        let frame = build_frame(&term, point(px(0.), px(0.)), cell(false), true);
+        let mut term = term_with("\x1b[4mab\x1b[0m  cd 日x\r\n\x1b[41m  \x1b[0m".as_bytes());
+        let frame = build_frame(&mut term, point(px(0.), px(0.)), cell(false), true);
         let batches: Vec<_> = frame
             .batches
             .iter()
@@ -2111,8 +2208,8 @@ mod tests {
 
     #[test]
     fn box_drawing_is_painted_by_the_terminal_and_text_stays_on_the_grid() {
-        let term = term_with("╭─╮\r\n│a│\r\n\x1b[4m─\x1b[0m═".as_bytes());
-        let frame = build_frame(&term, point(px(0.), px(0.)), cell(true), true);
+        let mut term = term_with("╭─╮\r\n│a│\r\n\x1b[4m─\x1b[0m═".as_bytes());
+        let frame = build_frame(&mut term, point(px(0.), px(0.)), cell(true), true);
         let boxes: Vec<_> = frame.boxes.iter().map(|b| (b.0, b.1, b.2)).collect();
         assert_eq!(
             boxes,
@@ -2142,14 +2239,41 @@ mod tests {
     }
 
     #[test]
+    fn windows_argv_quotes_like_the_c_runtime() {
+        // <q> is a quote and <bs> a backslash.
+        let (q, bs) = ('"', BACKSLASH);
+        let inputs = [
+            "wsl.exe".to_string(),
+            "cd ~/my dir".to_string(),
+            format!("a{q}b"),
+            format!("C:{bs}dir with space{bs}"),
+            String::new(),
+        ];
+        let show = |args: &[String]| -> Vec<String> {
+            windows_argv(args)
+                .into_iter()
+                .map(|arg| arg.replace(bs, "<bs>").replace(q, "<q>"))
+                .collect()
+        };
+        assert_eq!(
+            show(&inputs),
+            [
+                "wsl.exe".to_string(),
+                "<q>cd ~/my dir<q>".to_string(),
+                "a<bs><q>b".to_string(),
+                "<q>C:<bs>dir with space<bs><bs><q>".to_string(),
+                "<q><q>".to_string(),
+            ]
+        );
+    }
+
+    #[test]
     fn mouse_positions_map_to_clamped_cells() {
         let geometry = Geometry {
             origin: point(px(10.), px(10.)),
             cell: size(px(8.), px(17.)),
-            dims: TermDims {
-                columns: 80,
-                lines: 24,
-            },
+            columns: 80,
+            lines: 24,
         };
         assert!(matches!(
             geometry.cell_at(point(px(10.), px(10.))),

@@ -121,7 +121,7 @@ The explorer starts at the focused pane's folder and lists one folder at a time,
 
 ### Terminal panes — Your login shell, in a real PTY
 
-Your login shell in a real PTY (alacritty_terminal) with the Gentleman colors; ⌘⇧T opens a terminal tab.
+Your login shell in a real PTY (rio-vt) with the Gentleman colors; ⌘⇧T opens a terminal tab.
 
 ⌘C copies the terminal's selection and ⌘V pastes (bracketed when the program asks for it). On Windows and Linux that is Ctrl+Shift+C / Ctrl+Shift+V, or Ctrl+Insert / Shift+Insert, and on Windows a plain Ctrl+V pastes too; on Linux Ctrl+V stays the shell's. Ctrl+C is never Copy in a terminal, even with text selected elsewhere in the window: it always reaches the shell.
 
