@@ -5,8 +5,10 @@
 use std::io::{Read, Write};
 
 use gentle_core::secret::{Request, answer_line, error, wipe, wipe_answer, wipe_bytes};
+use pi_rpc::remote::relay::{SERVER_ENDPOINT_ENV, SERVER_SECRET_ENV};
 use serde_json::Value;
 
+use super::server;
 use crate::platform::instance;
 
 const USAGE: &str = "usage: gentle-secret --json '<request>' (or --json - to read it from stdin)";
@@ -27,13 +29,23 @@ fn parse_args(args: &[String]) -> Result<Source, String> {
 }
 
 /// `gentle-shell-gpui --secret --json <request>`: the exit code (1 for an
-/// error; a cancelled or rejected dialog is an answer, 0).
+/// error; a cancelled or rejected dialog is an answer, 0). Under an agent a
+/// `gentle-shell-server` started, its server takes the request; else the
+/// app the agent belongs to.
 pub fn run(args: Vec<String>) -> i32 {
+    let chosen = server::server(
+        std::env::var_os(SERVER_SECRET_ENV),
+        std::env::var_os(SERVER_ENDPOINT_ENV),
+    );
     run_with(
         &args,
         std::io::stdin().lock(),
         &mut std::io::stdout().lock(),
-        instance::secret,
+        |request| match &chosen {
+            None => instance::secret(request),
+            Some(Ok(at)) => server::ask(at, request),
+            Some(Err(refused)) => Err(refused.clone()),
+        },
     )
 }
 
