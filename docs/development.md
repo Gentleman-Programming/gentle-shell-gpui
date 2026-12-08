@@ -10,7 +10,7 @@ How to build, run, test and release Gentle Shell GPUI, and how to work on the pr
 | Components | `clippy` (CI installs it explicitly) and `rustfmt`. |
 | Gentle Shell | Needed for agent tabs: `npm install -g gentle-pi --allow-scripts=gentle-pi` and `gentle-shell setup`, or the standalone install in `~/.gentle-shell/bin/gentle-shell`. Without it the app still opens and shows the setup screen. |
 | Node.js | On the PATH (or the one the app installs in `<data dir>/gentle-shell-gpui/toolchain`). |
-| Linux | GPUI and WebKitGTK libraries, the same ones CI installs (`.github/workflows/ci.yml`). |
+| Linux | GPUI, WebKitGTK and ALSA (the dictation microphone, through cpal) libraries, the same ones CI installs (`.github/workflows/ci.yml`). |
 | macOS (packaging) | `codesign`, `ditto`, `hdiutil`, `plutil` (ship with the system/Xcode CLT). Regenerating icons: `python3`, `swift`, `iconutil`. |
 | Windows (installer) | Inno Setup 6 (`ISCC.exe`). |
 
@@ -19,8 +19,10 @@ Linux packages (Debian/Ubuntu), copied from CI:
 ```bash
 sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
   libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev \
-  libwebkit2gtk-4.1-dev libgtk-3-dev
+  libwebkit2gtk-4.1-dev libgtk-3-dev libasound2-dev
 ```
+
+`libasound2-dev` is ALSA's, for the composer's microphone (cpal); on Fedora it is `alsa-lib-devel`. Without it the app doesn't build (`alsa-sys` fails to find `alsa.pc`).
 
 ## Workspace
 

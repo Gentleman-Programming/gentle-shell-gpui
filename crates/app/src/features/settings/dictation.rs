@@ -4,9 +4,11 @@
 //! downloads for all, as the server cancels them together); the device
 //! (Automatic, each GPU the engine found, or the CPU with a thread cap);
 //! how long the model stays loaded and how it stands now (Load now,
-//! Unload); the spoken language; and the text style. Everything here is
-//! this machine's server's (`features::dictation`): the page shows what it
-//! last said and asks it to change, and every answer redraws it.
+//! Unload); the spoken language; the text style; and a Test that records
+//! from the microphone, transcribes through the composer's own path and
+//! shows the text with how long it took. Everything here is this machine's
+//! server's (`features::dictation`): the page shows what it last said and
+//! asks it to change, and every answer redraws it.
 
 use gentle_core::dictation::{
     self as rules, ModelState, Phase, StateLabel, engine_actions, model_actions,
@@ -27,7 +29,7 @@ use super::SettingsView;
 use super::layout::{
     Tone, actions, control, field, note, row_line, section_described, setting, stacked,
 };
-use crate::features::dictation::{self, Dictation};
+use crate::features::dictation::{self, Dictation, TakeShown, Taker, bubble};
 use crate::shared::button::ActionButton;
 use crate::shared::{language, ui};
 
@@ -64,6 +66,13 @@ impl DictationUi {
             cx.observe_global_in::<Dictation>(window, |this, window, cx| {
                 this.show_dictation_language(window, cx);
             }),
+            // A Test still recording when the page goes stops with it.
+            {
+                let page = cx.entity_id();
+                cx.on_release(move |_, cx| {
+                    dictation::cancel_take(page, cx);
+                })
+            },
         ];
         Self {
             language,
@@ -579,6 +588,94 @@ impl SettingsView {
     }
 }
 
+impl SettingsView {
+    /// The Test: record from the microphone, transcribe through the same
+    /// path as the composer's, and show the text with how long the model
+    /// took for how much audio.
+    pub(super) fn dictation_test_section(&self, cx: &mut Context<Self>) -> Div {
+        let page = cx.entity_id();
+        let connected = status(cx).is_some();
+        let state = dictation::get(cx);
+        let shown = state.and_then(|d| d.take_of(page));
+        let elsewhere = state.is_some_and(|d| d.busy_elsewhere(page));
+        let problem = state
+            .and_then(|d| d.take_problem(page))
+            .map(|problem| dictation::problem_text(problem, cx));
+        let tested = state.and_then(|d| d.tested().cloned());
+        let control = match shown {
+            Some(shown) => {
+                let wave = match &shown {
+                    TakeShown::Recording { levels, .. } => bubble::wave(levels).into_any_element(),
+                    TakeShown::Transcribing => div().into_any_element(),
+                };
+                h_flex().child(bubble::bubble(
+                    "dictation-test",
+                    &shown,
+                    wave,
+                    false,
+                    |_, _, cx| dictation::stop(cx),
+                    move |_, _, cx| {
+                        dictation::cancel_take(page, cx);
+                    },
+                    cx,
+                ))
+            }
+            None => actions().child(
+                ActionButton::new("dictation-test-start")
+                    .debug_selector(|| "dictation-test-start".into())
+                    .primary()
+                    .small()
+                    .icon(Icon::new(IconName::Mic))
+                    .label(language::text(cx, "settings.dictation.test.start"))
+                    .disabled(!connected || elsewhere)
+                    .on_click(move |_, _, cx| dictation::press(page, Taker::Test, None, cx)),
+            ),
+        };
+        let result = tested.map(|tested| {
+            let text = if tested.text.trim().is_empty() {
+                language::text(cx, "settings.dictation.test.empty")
+            } else {
+                tested.text.trim().to_string()
+            };
+            v_flex()
+                .gap_1p5()
+                .pt_2()
+                .child(
+                    div()
+                        .debug_selector(|| "dictation-test-text".into())
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .bg(ui::well())
+                        .text_sm()
+                        .text_color(ui::fg())
+                        .child(text),
+                )
+                .child(
+                    div().text_xs().text_color(ui::muted()).child(
+                        language::text(cx, "settings.dictation.test.latency")
+                            .replace("{ms}", &tested.ms.to_string())
+                            .replace("{audio}", &rules::seconds(tested.audio_ms)),
+                    ),
+                )
+        });
+        section_described(
+            IconName::Mic,
+            language::text(cx, "settings.dictation.test.section"),
+            language::text(cx, "settings.dictation.test.description"),
+        )
+        .child(control)
+        .when(elsewhere, |section| {
+            section.child(note(
+                Tone::Info,
+                language::text(cx, "session.composer.mic_elsewhere"),
+            ))
+        })
+        .children(problem.map(|problem| note(Tone::Danger, problem)))
+        .children(result)
+    }
+}
+
 /// One choice of a list (engine, device): its title and what it means,
 /// marked while chosen; dimmed and inert while it can't be chosen.
 fn choice(
@@ -980,10 +1077,10 @@ mod tests {
         }
     }
 
-    /// Load now, Unload, each model's action and the threads stepper stay
-    /// inside the window, narrow or wide, at 80, 100 and 150 % interface
-    /// size, with a long model name, a download under way and a CPU
-    /// fallback on screen.
+    /// Load now, Unload, each model's action, the threads stepper and the
+    /// recording Test stay inside the window, narrow or wide, at 80, 100
+    /// and 150 % interface size, with a long model name, a download under
+    /// way and a CPU fallback on screen.
     #[gpui::test]
     fn the_page_keeps_its_actions_inside_narrow_and_wide_windows(cx: &mut TestAppContext) {
         use crate::features::workspace::{isolated_with_shell, settings_capture_window};
@@ -1050,6 +1147,7 @@ mod tests {
             "dictation-cancel-downloads",
             "dictation-model-download-2",
             "dictation-threads-more",
+            "dictation-test-start",
         ];
         for (width, height) in [(720., 480.), (1280., 820.)] {
             for scale in [0.8, 1., 1.5] {

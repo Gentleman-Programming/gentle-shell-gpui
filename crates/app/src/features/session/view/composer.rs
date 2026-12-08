@@ -21,6 +21,7 @@ use super::activity::{ChipPopoverOptions, chip_popover};
 use super::dialogs::checkbox_box;
 use super::session_details::{DetailsText, context_metrics, render_session_details};
 use super::{COMPOSER_MAX, FileStrip, NARROW, TINY, file_tile, image_tile, number_badge};
+use crate::features::dictation::{self, TakeShown, bubble};
 use crate::features::session::attachments::{self, PastedText};
 use crate::features::session::submit::{IMAGE_TOKEN_ID, SKILL_TOKEN_ID};
 use crate::features::session::{CONTEXT, SessionView, Stop};
@@ -656,6 +657,7 @@ impl SessionView {
             .tooltip(language::text(cx, "session.composer.attach_tooltip"))
             .disabled(!ready)
             .on_click(cx.listener(|this, _, window, cx| this.pick_attachments(window, cx)));
+        let mic = self.render_mic(ready, cx);
         // The model, effort and plan chips every style keeps together.
         let controls = h_flex()
             .min_w_0()
@@ -763,6 +765,7 @@ impl SessionView {
                             .child(
                                 row()
                                     .child(attach)
+                                    .child(mic)
                                     .child(controls)
                                     .child(spacer())
                                     .children(ring)
@@ -794,6 +797,7 @@ impl SessionView {
                                 .bg(ui::border()),
                         )
                         .child(attach)
+                        .child(mic)
                         .child(spacer())
                         .children(ring)
                         .children(usage)
@@ -835,7 +839,7 @@ impl SessionView {
                                 .child("❀"),
                         )
                         .child(segment(div()).min_w_0().flex_shrink(1.).child(controls))
-                        .child(segment(div()).px_1().child(attach))
+                        .child(segment(div()).px_1().gap_0p5().child(attach).child(mic))
                         .child(spacer())
                         .children(ring)
                         .children(usage.map(|usage| {
@@ -907,6 +911,7 @@ impl SessionView {
                                 .children(attachments.map(|a| div().pt_2().child(a)))
                                 .child(text),
                         )
+                        .child(on_text_line(mic))
                         .child(on_text_line(action)),
                 )
                 .child(
@@ -939,6 +944,7 @@ impl SessionView {
                         row()
                             .px_0p5()
                             .child(attach)
+                            .child(mic)
                             .child(spacer())
                             .children(ring)
                             .children(usage)
@@ -949,6 +955,7 @@ impl SessionView {
         };
 
         let main = v_flex()
+            .relative()
             .w_full()
             .min_w_0()
             .when(!self.extension.dialogs.is_empty(), |d| d.min_h_0())
@@ -976,8 +983,96 @@ impl SessionView {
                     )
                     .child(composer),
             )
-            .children(self.render_kisses());
+            .children(self.render_kisses())
+            .children(self.render_dictation_bubble(narrow, cx));
         (main.into_any_element(), strip)
+    }
+
+    /// The microphone beside attach: a take of dictation for this tab
+    /// (`features::dictation`). Lit while it records; working while its text
+    /// is on its way; disabled while another tab records or the agent isn't
+    /// ready for a draft.
+    fn render_mic(&self, ready: bool, cx: &mut Context<Self>) -> Button {
+        let take = self.dictation_take(cx);
+        let elsewhere = dictation::get(cx).is_some_and(|d| d.busy_elsewhere(cx.entity_id()));
+        let recording = matches!(take, Some(TakeShown::Recording { .. }));
+        let transcribing = matches!(take, Some(TakeShown::Transcribing));
+        let tip = if elsewhere {
+            "session.composer.mic_elsewhere"
+        } else if recording {
+            "session.composer.mic_stop"
+        } else if transcribing {
+            "dictation.bubble.transcribing"
+        } else {
+            "session.composer.mic"
+        };
+        Button::new("mic")
+            .debug_selector(|| "composer-mic".into())
+            .ghost()
+            .xsmall()
+            .text_color(if recording { ui::petal() } else { ui::muted() })
+            .icon(Icon::new(IconName::Mic))
+            .tooltip(language::text(cx, tip))
+            .loading(transcribing)
+            .disabled(!ready || elsewhere || transcribing)
+            .on_click(cx.listener(|this, _, window, cx| this.press_mic(window, cx)))
+    }
+
+    /// The voice bubble floating over the conversation, above the composer,
+    /// while this tab's take records (its wave on the live layer) or awaits
+    /// its text; else why its last take ended without text, if it did.
+    fn render_dictation_bubble(&self, narrow: bool, cx: &mut Context<Self>) -> Option<Div> {
+        const ID: &str = "composer-dictation";
+        let view = cx.entity_id();
+        let card = match self.dictation_take(cx) {
+            Some(shown) => {
+                let wave = match &shown {
+                    TakeShown::Recording { levels, .. } => {
+                        let levels = levels.clone();
+                        self.live_slots
+                            .floating("dictation-wave", move || {
+                                bubble::wave(&levels).into_any_element()
+                            })
+                            .into_any_element()
+                    }
+                    TakeShown::Transcribing => div().into_any_element(),
+                };
+                bubble::bubble(
+                    ID,
+                    &shown,
+                    wave,
+                    narrow,
+                    cx.listener(|_, _, _, cx| {
+                        dictation::stop(cx);
+                        cx.notify();
+                    }),
+                    cx.listener(|this, _, _, cx| {
+                        this.dictation_escape(cx);
+                    }),
+                    cx,
+                )
+            }
+            None => {
+                let problem = dictation::get(cx)?.take_problem(view)?.clone();
+                bubble::problem(
+                    ID,
+                    dictation::problem_text(&problem, cx),
+                    move |_, _, cx| dictation::dismiss_problem(view, cx),
+                    cx,
+                )
+            }
+        };
+        Some(
+            h_flex()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_full()
+                .mb_2()
+                .justify_center()
+                // The conversation's live indicators don't show through it.
+                .child(card.max_w_full().child(self.live_slots.cover())),
+        )
     }
 
     /// Spine's keys: Stop as a framed button that names its key, send as a

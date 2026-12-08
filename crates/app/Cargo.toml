@@ -53,6 +53,11 @@ qrcode = { version = "0.14", default-features = false }
 # the app and every process under it. The version another dependency
 # already locks; only process data, read on one thread.
 sysinfo = { version = "0.31", default-features = false, features = ["system"] }
+# Dictation: the composer's microphone (the default input device, at its
+# own rate and format; resampled to 16 kHz mono in `gentle-core`). ALSA on
+# Linux (building needs libasound2-dev / alsa-lib-devel), Core Audio on
+# macOS, WASAPI on Windows; no optional backends.
+cpal = "0.18"
 
 # UI tests drive real views in headless windows (GPUI's `TestAppContext`):
 # the generative UI diagram's and panels' pointer and keyboard. Only GPUI's

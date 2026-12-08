@@ -49,6 +49,11 @@ impl SessionView {
     /// user's own attachments are judged first, then the disk (off the UI
     /// thread), then the backend.
     pub(super) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // While this tab's microphone records, Enter stops it and
+        // transcribes: the text lands in the draft, nothing is sent.
+        if self.dictation_enter(cx) {
+            return;
+        }
         if self.fork_pending {
             let waiting = language::text(cx, "session.submit.fork_pending");
             self.note(waiting, cx);

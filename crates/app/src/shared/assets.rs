@@ -184,7 +184,9 @@ gpui_kit::assets::icon_assets!(
         Languages,
         Speech,
         HardDriveDownload,
-        CirclePower
+        CirclePower,
+        // The microphone's take ended without text (`dictation::bubble`).
+        MicOff
     ]
 );
 
@@ -412,6 +414,11 @@ mod tests {
             IconName::Minus,
             IconName::Plus,
             IconName::X,
+            // The composer's microphone, its bubble and the Test.
+            IconName::Mic,
+            IconName::MicOff,
+            IconName::Square,
+            IconName::Play,
         ] {
             let path = icon.path();
             let bytes = AppAssets

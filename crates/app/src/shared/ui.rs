@@ -1673,6 +1673,34 @@ pub fn pulse(element: Div) -> Div {
     element.opacity(breath).child(frames_every(SLOW_FRAME))
 }
 
+/// A voice wave: one rounded bar per height (each 0 to 1 of the wave's
+/// 20 px box, at 100 %), side by side and centred on a line, in `color`.
+/// The heights come from a live level (`gentle_core::dictation::wave_bars`
+/// over the microphone's), read again on each draw: on screen it keeps its
+/// view redrawing at the live indicators' pace, so the bars follow the
+/// voice; held still with reduced motion, and when built [`still`].
+#[track_caller]
+pub fn voice_wave(heights: &[f32], color: Hsla) -> Div {
+    let bars = heights.iter().map(|height| {
+        div()
+            .flex_none()
+            .w(rems(3. / 16.))
+            .h(gpui_kit::relative(height.clamp(0., 1.)))
+            .rounded_full()
+            .bg(color)
+    });
+    div()
+        .flex_none()
+        .child(
+            h_flex()
+                .h(rems(20. / 16.))
+                .gap(rems(2. / 16.))
+                .items_center()
+                .children(bars),
+        )
+        .child(frames_every(SLOW_FRAME))
+}
+
 /// A loading spinner (the Loader icon turning), for rows that stay on screen
 /// while work runs.
 #[track_caller]

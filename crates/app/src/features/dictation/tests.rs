@@ -1,4 +1,4 @@
-use gpui_kit::TestAppContext;
+use gpui_kit::{AppContext as _, TestAppContext};
 use pi_rpc::remote::dictation::{
     CatalogEntry, DeviceStatus, DictationSettings, DictationStatus, DownloadStatus, ENGINE_TARGET,
     EngineState,
@@ -451,4 +451,326 @@ fn a_request_while_the_server_is_away_says_it_was_not_sent(cx: &mut TestAppConte
         assert!(!dictation.not_sent());
         assert_eq!(dictation.error(), Some("no model is chosen"));
     });
+}
+
+/// This machine's server, as a socket the test reads: what the app sends it
+/// comes out of the returned function, one message at a time.
+#[cfg(unix)]
+fn serve(cx: &mut TestAppContext) -> impl Fn() -> Value + use<> {
+    use std::io::BufRead as _;
+    use std::time::Duration;
+
+    cx.update(|cx| remote::load(None, None, false, cx));
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let connection = pi_rpc::remote::Connection::plain(
+        pi_rpc::remote::Stream::Unix(ours),
+        "this machine".into(),
+    )
+    .unwrap();
+    let (sent, received) = std::sync::mpsc::channel::<Value>();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(theirs).lines() {
+            let Ok(line) = line else { break };
+            if let Ok(message) = serde_json::from_str(&line) {
+                let _ = sent.send(message);
+            }
+        }
+    });
+    cx.update(|cx| remote::serve_this_machine(connection, Vec::new(), cx));
+    move || {
+        received
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a message to the server")
+    }
+}
+
+/// A view to own takes: any entity's id.
+fn a_view(cx: &mut TestAppContext) -> gpui_kit::EntityId {
+    cx.update(|cx| cx.new(|_| ()).entity_id())
+}
+
+/// Where a composer's text would go, and what went there.
+fn inbox() -> (super::Deliver, std::rc::Rc<std::cell::RefCell<Vec<String>>>) {
+    let got = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let into = got.clone();
+    (Box::new(move |text, _| into.borrow_mut().push(text)), got)
+}
+
+fn shown(view: gpui_kit::EntityId, cx: &mut TestAppContext) -> Option<&'static str> {
+    cx.update(|cx| {
+        get(cx)?.take_of(view).map(|shown| match shown {
+            super::TakeShown::Recording { .. } => "recording",
+            super::TakeShown::Transcribing => "transcribing",
+        })
+    })
+}
+
+fn problem(view: gpui_kit::EntityId, cx: &mut TestAppContext) -> Option<super::TakeProblem> {
+    cx.update(|cx| get(cx)?.take_problem(view).cloned())
+}
+
+/// Start `view`'s take with a microphone that heard `samples`.
+fn start(
+    view: gpui_kit::EntityId,
+    taker: super::Taker,
+    deliver: Option<super::Deliver>,
+    samples: Vec<f32>,
+    cx: &mut TestAppContext,
+) -> bool {
+    cx.update(|cx| super::start_with(view, taker, deliver, || super::Mic::heard(samples), cx))
+}
+
+/// S7: starting asks the server to load the model at once (Handy-style);
+/// stopping sends what the microphone heard as 16 kHz PCM16 with the take's
+/// own id; the reply's text goes to the composer that owns the take, and
+/// the take is over.
+#[cfg(unix)]
+#[gpui::test]
+fn a_take_preloads_sends_what_it_heard_and_hands_its_text_to_its_owner(cx: &mut TestAppContext) {
+    let next = serve(cx);
+    let view = a_view(cx);
+    let (deliver, got) = inbox();
+    let samples: Vec<f32> = (0..1_600).map(|i| (i as f32 / 1_600.) - 0.5).collect();
+    assert!(start(
+        view,
+        super::Taker::Composer,
+        Some(deliver),
+        samples.clone(),
+        cx
+    ));
+    assert_eq!(
+        next(),
+        json!({"type": "dictation", "action": "preload", "id": "dictation:mic:preload"})
+    );
+    assert_eq!(shown(view, cx), Some("recording"));
+    // Another view's mic waits: one take for the whole app.
+    let other = a_view(cx);
+    cx.update(|cx| {
+        assert!(get(cx).unwrap().busy_elsewhere(other));
+        assert!(!get(cx).unwrap().busy_elsewhere(view));
+        super::press(other, super::Taker::Composer, None, cx);
+    });
+    assert_eq!(shown(other, cx), None);
+
+    cx.update(super::stop);
+    let sent = next();
+    assert_eq!(sent["type"], "dictation");
+    assert_eq!(sent["action"], "transcribe");
+    assert_eq!(sent["id"], "dictation:mic:1");
+    assert_eq!(
+        sent["audio"],
+        pi_rpc::remote::dictation::encode_pcm16(&gentle_core::dictation::to_pcm16(&samples))
+    );
+    assert_eq!(shown(view, cx), Some("transcribing"));
+
+    assert!(hear(
+        wire::dictation_text(&pi_rpc::remote::dictation::DictationText {
+            id: Some("dictation:mic:1".into()),
+            text: "fix the login bug".into(),
+            ms: 38,
+            audio_ms: 100,
+        }),
+        cx
+    ));
+    cx.run_until_parked();
+    assert_eq!(*got.borrow(), ["fix the login bug"]);
+    assert_eq!(shown(view, cx), None);
+    assert_eq!(problem(view, cx), None);
+    // A composer's take leaves the Test's result alone.
+    cx.update(|cx| assert_eq!(get(cx).unwrap().tested(), None));
+}
+
+/// Esc (cancel) while recording sends nothing; while transcribing, the
+/// text that comes later is dropped, never inserted, and the next take
+/// waits for its own.
+#[cfg(unix)]
+#[gpui::test]
+fn a_cancelled_take_sends_nothing_and_drops_its_late_text(cx: &mut TestAppContext) {
+    let next = serve(cx);
+    let view = a_view(cx);
+    let (deliver, got) = inbox();
+    assert!(start(
+        view,
+        super::Taker::Composer,
+        Some(deliver),
+        vec![0.1; 800],
+        cx
+    ));
+    let _preload = next();
+    // Only the owner cancels its take.
+    assert!(!cx.update(|cx| super::cancel_take(a_view_in(cx), cx)));
+    assert!(cx.update(|cx| super::cancel_take(view, cx)));
+    assert_eq!(shown(view, cx), None);
+    cx.update(super::stop);
+
+    let (deliver, late) = inbox();
+    assert!(start(
+        view,
+        super::Taker::Composer,
+        Some(deliver),
+        vec![0.1; 800],
+        cx
+    ));
+    // Nothing was sent for the cancelled take: the next message is this
+    // take's preload.
+    assert_eq!(next()["id"], "dictation:mic:preload");
+    cx.update(super::stop);
+    assert_eq!(next()["id"], "dictation:mic:1");
+    assert!(cx.update(|cx| super::cancel_take(view, cx)));
+    let text = |id: &str| {
+        wire::dictation_text(&pi_rpc::remote::dictation::DictationText {
+            id: Some(id.into()),
+            text: "too late".into(),
+            ms: 1,
+            audio_ms: 50,
+        })
+    };
+    // Still dictation's (not Remote access's), but not inserted.
+    assert!(hear(text("dictation:mic:1"), cx));
+    cx.run_until_parked();
+    assert!(got.borrow().is_empty() && late.borrow().is_empty());
+
+    let (deliver, third) = inbox();
+    assert!(start(
+        view,
+        super::Taker::Composer,
+        Some(deliver),
+        vec![0.1; 800],
+        cx
+    ));
+    let _preload = next();
+    cx.update(super::stop);
+    assert_eq!(next()["id"], "dictation:mic:2");
+    assert!(hear(text("dictation:mic:1"), cx));
+    cx.run_until_parked();
+    assert!(third.borrow().is_empty(), "an older take's text");
+    assert_eq!(shown(view, cx), Some("transcribing"));
+    assert!(hear(text("dictation:mic:2"), cx));
+    cx.run_until_parked();
+    assert_eq!(*third.borrow(), ["too late"]);
+}
+
+fn a_view_in(cx: &mut gpui_kit::App) -> gpui_kit::EntityId {
+    cx.new(|_| ()).entity_id()
+}
+
+/// A take's refusals are its owner's to show (the load it asked for, or
+/// its transcription), never the page's error nor Remote access's.
+#[cfg(unix)]
+#[gpui::test]
+fn a_take_s_refusal_is_its_owner_s_problem(cx: &mut TestAppContext) {
+    let next = serve(cx);
+    let view = a_view(cx);
+    assert!(start(
+        view,
+        super::Taker::Composer,
+        None,
+        vec![0.2; 800],
+        cx
+    ));
+    let _preload = next();
+    // The load fails while recording: the take ends, the mic closes.
+    assert!(hear(
+        json!({"type": "error", "id": "dictation:mic:preload", "message": "no model is chosen"}),
+        cx
+    ));
+    assert_eq!(shown(view, cx), None);
+    assert_eq!(
+        problem(view, cx),
+        Some(super::TakeProblem::Refused("no model is chosen".into()))
+    );
+    assert_eq!(dictation_error(cx), None);
+    assert_eq!(devices_error(cx), None);
+    // The next take clears it; its transcription refused shows the same way.
+    assert!(start(
+        view,
+        super::Taker::Composer,
+        None,
+        vec![0.2; 800],
+        cx
+    ));
+    assert_eq!(problem(view, cx), None);
+    let _preload = next();
+    cx.update(super::stop);
+    assert_eq!(next()["id"], "dictation:mic:1");
+    assert!(hear(
+        json!({"type": "error", "id": "dictation:mic:1", "message": "dictation is busy, try again"}),
+        cx
+    ));
+    assert_eq!(
+        problem(view, cx),
+        Some(super::TakeProblem::Refused(
+            "dictation is busy, try again".into()
+        ))
+    );
+    // Another view doesn't see it; dismissing it clears it.
+    let other = a_view(cx);
+    assert_eq!(problem(other, cx), None);
+    cx.update(|cx| super::dismiss_problem(view, cx));
+    assert_eq!(problem(view, cx), None);
+}
+
+/// Without this machine's server nothing records (the problem says so);
+/// stopping before anything was heard sends nothing; the server going
+/// while the text is awaited ends the take.
+#[cfg(unix)]
+#[gpui::test]
+fn a_take_needs_the_server_and_something_heard(cx: &mut TestAppContext) {
+    cx.update(|cx| remote::load(None, None, false, cx));
+    let view = a_view(cx);
+    assert!(!start(
+        view,
+        super::Taker::Composer,
+        None,
+        vec![0.2; 800],
+        cx
+    ));
+    assert_eq!(shown(view, cx), None);
+    assert_eq!(problem(view, cx), Some(super::TakeProblem::NotSent));
+
+    let next = serve(cx);
+    assert!(start(view, super::Taker::Composer, None, Vec::new(), cx));
+    let _preload = next();
+    cx.update(super::stop);
+    assert_eq!(shown(view, cx), None);
+    assert_eq!(problem(view, cx), Some(super::TakeProblem::NothingHeard));
+
+    assert!(start(
+        view,
+        super::Taker::Composer,
+        None,
+        vec![0.2; 800],
+        cx
+    ));
+    let _preload = next();
+    cx.update(super::stop);
+    assert_eq!(next()["action"], "transcribe");
+    cx.update(remote::this_machine_lost);
+    assert_eq!(shown(view, cx), None);
+    assert_eq!(problem(view, cx), Some(super::TakeProblem::NotSent));
+}
+
+/// S9: the page's Test goes the same way and keeps the text with how long
+/// the model took and the audio's length.
+#[cfg(unix)]
+#[gpui::test]
+fn the_test_keeps_its_text_and_latency(cx: &mut TestAppContext) {
+    let next = serve(cx);
+    let page = a_view(cx);
+    assert!(start(page, super::Taker::Test, None, vec![0.2; 16_000], cx));
+    assert_eq!(next()["id"], "dictation:mic:preload");
+    cx.update(super::stop);
+    assert_eq!(next()["id"], "dictation:mic:1");
+    let text = pi_rpc::remote::dictation::DictationText {
+        id: Some("dictation:mic:1".into()),
+        text: "hello world".into(),
+        ms: 38,
+        audio_ms: 1_000,
+    };
+    assert!(hear(wire::dictation_text(&text), cx));
+    cx.update(|cx| assert_eq!(get(cx).unwrap().tested(), Some(&text)));
+    assert_eq!(shown(page, cx), None);
+    // A new Test starts without the last one's result.
+    assert!(start(page, super::Taker::Test, None, vec![0.2; 800], cx));
+    cx.update(|cx| assert_eq!(get(cx).unwrap().tested(), None));
 }

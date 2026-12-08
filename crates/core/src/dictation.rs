@@ -4,6 +4,15 @@
 //! each state allows. The settings and the state themselves are the
 //! server's (`pi_rpc::remote::dictation`); the app mirrors the state here as
 //! [`Phase`] so these rules stay free of the protocol.
+//!
+//! Then the microphone's (the composer's mic and the page's Test): what it
+//! hears turned into what the server takes ([`downmix`], [`Resampler`],
+//! [`to_pcm16`]), how loud it is ([`LevelMeter`], [`loudness`]) and the
+//! voice wave that shows it ([`wave_bars`]), the recording's clock
+//! ([`clock`]), and a take's steps ([`Takes`]: recording, transcribing,
+//! back to idle; [`mic_press`]).
+
+use std::collections::VecDeque;
 
 use crate::attachments::human_size;
 
@@ -202,9 +211,476 @@ pub fn cancel_downloads(downloading: bool, waiting: bool, connected: bool) -> bo
     connected && (downloading || waiting)
 }
 
+/// Interleaved frames of `channels` channels averaged into one, added to
+/// `out`: what the microphone hears, in mono. A partial frame at the end
+/// is dropped; one channel is copied as it is.
+pub fn downmix(interleaved: &[f32], channels: usize, out: &mut Vec<f32>) {
+    let channels = channels.max(1);
+    out.extend(
+        interleaved
+            .chunks_exact(channels)
+            .map(|frame| frame.iter().sum::<f32>() / channels as f32),
+    );
+}
+
+/// Mono audio from one sample rate to another as it arrives, a block at a
+/// time, the blocks' boundaries never showing in what comes out. Each
+/// output sample is the average of the input it spans (a box filter, so
+/// 48 kHz speech folds into 16 kHz without its highs aliasing back much);
+/// from a lower rate each input sample is held for the outputs it spans.
+#[derive(Clone, Debug)]
+pub struct Resampler {
+    /// Input samples per output sample.
+    step: f64,
+    /// How much input the output sample being made has taken so far.
+    filled: f64,
+    /// The input it took, weighted by how much of each.
+    sum: f64,
+}
+
+impl Resampler {
+    /// From `from` Hz to `to` Hz (a zero rate counts as 1 Hz).
+    pub fn new(from: u32, to: u32) -> Self {
+        Self {
+            step: f64::from(from.max(1)) / f64::from(to.max(1)),
+            filled: 0.,
+            sum: 0.,
+        }
+    }
+
+    /// Take `mono` and add the output samples it completes to `out`.
+    pub fn push(&mut self, mono: &[f32], out: &mut Vec<f32>) {
+        /// Less input than this left over is rounding, not signal.
+        const EPSILON: f64 = 1e-9;
+        for &sample in mono {
+            let mut left = 1.0_f64;
+            while left > EPSILON {
+                let take = left.min(self.step - self.filled);
+                self.sum += f64::from(sample) * take;
+                self.filled += take;
+                left -= take;
+                if self.filled >= self.step - EPSILON {
+                    out.push((self.sum / self.step) as f32);
+                    self.sum = 0.;
+                    self.filled = 0.;
+                }
+            }
+        }
+    }
+}
+
+/// Samples from -1.0 to 1.0 as 16-bit, clipped: what a transcription
+/// carries.
+pub fn to_pcm16(samples: &[f32]) -> Vec<i16> {
+    samples
+        .iter()
+        .map(|sample| {
+            let sample = if sample.is_finite() { *sample } else { 0. };
+            (sample.clamp(-1., 1.) * f32::from(i16::MAX)).round() as i16
+        })
+        .collect()
+}
+
+/// At or below this the wave lies flat: a quiet room.
+const QUIET_DB: f32 = -50.;
+/// At or above this the wave stands full: speaking up close.
+const LOUD_DB: f32 = -10.;
+
+/// How loud a window whose RMS is `rms` (full scale 1.0) looks, from 0
+/// (at or below -50 dBFS) to 1 (at or above -10 dBFS), even steps of
+/// decibels between.
+pub fn loudness(rms: f32) -> f32 {
+    if rms.is_nan() || rms <= 0. {
+        return 0.;
+    }
+    if rms.is_infinite() {
+        return 1.;
+    }
+    ((20. * rms.log10() - QUIET_DB) / (LOUD_DB - QUIET_DB)).clamp(0., 1.)
+}
+
+/// How fast the level rises toward a louder window, and falls toward a
+/// quieter one (the share of the gap it closes per window).
+const ATTACK: f32 = 0.7;
+const RELEASE: f32 = 0.2;
+
+/// The microphone's level, a window of samples at a time: the RMS of each
+/// window as [`loudness`], smoothed (quick to rise, slower to fall, so
+/// the wave doesn't flicker), the last few kept, oldest first.
+#[derive(Clone, Debug)]
+pub struct LevelMeter {
+    /// Samples per window.
+    window: usize,
+    /// Levels kept.
+    keep: usize,
+    sum_squares: f64,
+    count: usize,
+    level: f32,
+    levels: VecDeque<f32>,
+}
+
+impl LevelMeter {
+    /// Windows of `window` samples (at least one), the last `keep` levels
+    /// kept.
+    pub fn new(window: usize, keep: usize) -> Self {
+        Self {
+            window: window.max(1),
+            keep,
+            sum_squares: 0.,
+            count: 0,
+            level: 0.,
+            levels: VecDeque::with_capacity(keep),
+        }
+    }
+
+    /// Take `samples`; every window they complete adds a level.
+    pub fn push(&mut self, samples: &[f32]) {
+        for &sample in samples {
+            let sample = if sample.is_finite() { sample } else { 0. };
+            self.sum_squares += f64::from(sample) * f64::from(sample);
+            self.count += 1;
+            if self.count < self.window {
+                continue;
+            }
+            let rms = (self.sum_squares / self.window as f64).sqrt() as f32;
+            let target = loudness(rms);
+            let rate = if target > self.level { ATTACK } else { RELEASE };
+            self.level += (target - self.level) * rate;
+            self.levels.push_back(self.level);
+            while self.levels.len() > self.keep {
+                self.levels.pop_front();
+            }
+            self.sum_squares = 0.;
+            self.count = 0;
+        }
+    }
+
+    /// The levels kept, oldest first, each from 0 to 1.
+    pub fn levels(&self) -> Vec<f32> {
+        self.levels.iter().copied().collect()
+    }
+}
+
+/// The lowest a voice wave's bar goes: silence still shows the wave.
+pub const BAR_FLOOR: f32 = 0.12;
+
+/// The voice wave's bar heights, `bars` of them from [`BAR_FLOOR`] to 1,
+/// mirrored round the middle one (give an odd count): the middle bar is
+/// the newest level and each step out one window older, tapered toward
+/// the ends, so the wave spreads from the centre as the voice goes on.
+/// Windows not heard yet are silence.
+pub fn wave_bars(levels: &[f32], bars: usize) -> Vec<f32> {
+    let half = bars / 2;
+    (0..bars)
+        .map(|bar| {
+            let away = bar.abs_diff(half);
+            let level = levels
+                .len()
+                .checked_sub(1 + away)
+                .map_or(0., |ix| levels[ix])
+                .clamp(0., 1.);
+            let reach = away as f32 / half.max(1) as f32;
+            let taper = 1. - 0.45 * reach * reach;
+            BAR_FLOOR + (1. - BAR_FLOOR) * level * taper
+        })
+        .collect()
+}
+
+/// How long a recording has run, as its clock shows it: "0:07", "4:59",
+/// "12:00" (whole seconds, rounded down).
+pub fn clock(ms: u64) -> String {
+    let seconds = ms / 1000;
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+/// A length of audio or time in seconds with one decimal: "4.1 s".
+pub fn seconds(ms: u64) -> String {
+    format!("{}.{} s", ms / 1000, (ms % 1000) / 100)
+}
+
+/// Where a take of the microphone is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Take {
+    /// Nothing recorded or waited for.
+    #[default]
+    Idle,
+    /// The microphone is on.
+    Recording,
+    /// What it heard was sent; the text with this number is awaited.
+    Transcribing(u64),
+}
+
+/// A take's steps, numbering each transcription so a reply that comes
+/// after its take was cancelled (or replaced) is told apart and dropped.
+#[derive(Clone, Debug, Default)]
+pub struct Takes {
+    take: Take,
+    last: u64,
+}
+
+impl Takes {
+    pub fn now(&self) -> Take {
+        self.take
+    }
+
+    /// Turn the microphone on; only from idle (whether it did).
+    pub fn start(&mut self) -> bool {
+        let idle = self.take == Take::Idle;
+        if idle {
+            self.take = Take::Recording;
+        }
+        idle
+    }
+
+    /// Stop recording and wait for its text: the new transcription's
+    /// number, or `None` when nothing was recording.
+    pub fn stop(&mut self) -> Option<u64> {
+        if self.take != Take::Recording {
+            return None;
+        }
+        self.last += 1;
+        self.take = Take::Transcribing(self.last);
+        Some(self.last)
+    }
+
+    /// Drop the take, recording or awaited: whether there was one. A text
+    /// that comes for it later is not taken ([`Self::heard`]).
+    pub fn cancel(&mut self) -> bool {
+        let had = self.take != Take::Idle;
+        self.take = Take::Idle;
+        had
+    }
+
+    /// The answer to transcription `id` came (its text or its refusal):
+    /// whether it is the one awaited; then the take is over.
+    pub fn heard(&mut self, id: u64) -> bool {
+        let awaited = self.take == Take::Transcribing(id);
+        if awaited {
+            self.take = Take::Idle;
+        }
+        awaited
+    }
+}
+
+/// What pressing the microphone (or Enter, for Stop) does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MicPress {
+    /// Turn it on.
+    Start,
+    /// Stop and transcribe what it heard.
+    Stop,
+    /// Nothing: the text is on its way.
+    Wait,
+}
+
+/// What a press does while the take is at `take`.
+pub fn mic_press(take: Take) -> MicPress {
+    match take {
+        Take::Idle => MicPress::Start,
+        Take::Recording => MicPress::Stop,
+        Take::Transcribing(_) => MicPress::Wait,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stereo_and_wider_frames_average_into_one_channel() {
+        let mut out = Vec::new();
+        downmix(&[1., 0., 0.5, 0.5, -1., 1., 0.25], 2, &mut out);
+        // The odd sample at the end is half a frame: dropped.
+        assert_eq!(out, [0.5, 0.5, 0.]);
+        let mut out = vec![9.];
+        downmix(&[0.3, 0.3, 0.3, 0.6, 0., 0.], 3, &mut out);
+        // Added after what `out` held.
+        assert_eq!(out.len(), 3);
+        assert!((out[1] - 0.3).abs() < 1e-6 && (out[2] - 0.2).abs() < 1e-6);
+        let mut out = Vec::new();
+        downmix(&[0.1, -0.2], 1, &mut out);
+        assert_eq!(out, [0.1, -0.2]);
+        // No channels counts as one.
+        let mut out = Vec::new();
+        downmix(&[0.4], 0, &mut out);
+        assert_eq!(out, [0.4]);
+    }
+
+    #[test]
+    fn from_48_khz_each_output_averages_the_three_inputs_it_spans() {
+        let mut resampler = Resampler::new(48_000, 16_000);
+        let mut out = Vec::new();
+        resampler.push(&[1., 1., 1., 0., 0., 0., 3., 0., 0.], &mut out);
+        assert_eq!(out, [1., 0., 1.]);
+        // Fed in odd blocks it gives the same as fed whole.
+        let input: Vec<f32> = (0..999).map(|i| ((i * 7) % 13) as f32 / 13.).collect();
+        let mut whole = Vec::new();
+        Resampler::new(48_000, 16_000).push(&input, &mut whole);
+        let mut blocks = Vec::new();
+        let mut resampler = Resampler::new(48_000, 16_000);
+        for block in input.chunks(37) {
+            resampler.push(block, &mut blocks);
+        }
+        assert_eq!(whole.len(), 333);
+        assert_eq!(whole, blocks);
+    }
+
+    #[test]
+    fn odd_rates_keep_the_length_and_a_steady_level() {
+        // One second at 44.1 kHz is one second at 16 kHz.
+        let mut out = Vec::new();
+        let mut resampler = Resampler::new(44_100, 16_000);
+        for _ in 0..10 {
+            resampler.push(&[0.5; 4_410], &mut out);
+        }
+        assert!((15_999..=16_000).contains(&out.len()), "{}", out.len());
+        assert!(out.iter().all(|s| (s - 0.5).abs() < 1e-5));
+        // From 8 kHz each input is held for the two outputs it spans.
+        let mut out = Vec::new();
+        Resampler::new(8_000, 16_000).push(&[0.5, -0.5], &mut out);
+        assert_eq!(out, [0.5, 0.5, -0.5, -0.5]);
+        // The same rate is the same audio.
+        let mut out = Vec::new();
+        Resampler::new(16_000, 16_000).push(&[0.1, 0.2, 0.3], &mut out);
+        assert_eq!(out, [0.1, 0.2, 0.3]);
+    }
+
+    #[test]
+    fn pcm16_clips_and_rounds() {
+        assert_eq!(
+            to_pcm16(&[0., 1., -1., 2., -2., 0.5, f32::NAN]),
+            [0, 32_767, -32_767, 32_767, -32_767, 16_384, 0]
+        );
+    }
+
+    #[test]
+    fn loudness_maps_minus_50_to_minus_10_dbfs_onto_the_wave() {
+        assert_eq!(loudness(0.), 0.);
+        assert_eq!(loudness(-0.5), 0.);
+        assert_eq!(loudness(f32::NAN), 0.);
+        // -60 dBFS: below the quiet floor.
+        assert_eq!(loudness(0.001), 0.);
+        // -40 dBFS: a quarter of the way.
+        assert!((loudness(0.01) - 0.25).abs() < 1e-4);
+        // -20 dBFS: three quarters.
+        assert!((loudness(0.1) - 0.75).abs() < 1e-4);
+        assert_eq!(loudness(1.), 1.);
+        assert_eq!(loudness(4.), 1.);
+    }
+
+    #[test]
+    fn the_meter_gives_one_smoothed_level_per_window_and_keeps_the_last() {
+        // Windows of 4 samples, 3 levels kept.
+        let mut meter = LevelMeter::new(4, 3);
+        meter.push(&[0.; 3]);
+        assert!(meter.levels().is_empty(), "no window complete yet");
+        // Completing the window with a loud sample... is still the RMS of
+        // the whole window.
+        meter.push(&[1.]);
+        let first = meter.levels();
+        assert_eq!(first.len(), 1);
+        // RMS 0.5 is about -6 dBFS: full, reached at the attack's share.
+        assert!((first[0] - ATTACK).abs() < 1e-4, "{first:?}");
+        // Loud windows rise quickly toward full.
+        meter.push(&[0.5; 4]);
+        let rising = meter.levels();
+        assert!(rising[1] > rising[0] && rising[1] <= 1.);
+        // Silence falls slowly, never at once.
+        meter.push(&[0.; 4]);
+        let falling = meter.levels();
+        assert_eq!(falling.len(), 3);
+        assert!(falling[2] < falling[1] && falling[2] > 0.5, "{falling:?}");
+        // Only the last three are kept, oldest first.
+        meter.push(&[0.; 8]);
+        let kept = meter.levels();
+        assert_eq!(kept.len(), 3);
+        assert!(kept[0] > kept[1] && kept[1] > kept[2]);
+    }
+
+    #[test]
+    fn the_wave_mirrors_the_newest_level_from_its_middle_bar() {
+        // Silence, or nothing heard yet: every bar at the floor.
+        assert_eq!(wave_bars(&[], 5), [BAR_FLOOR; 5]);
+        assert_eq!(wave_bars(&[0.; 9], 5), [BAR_FLOOR; 5]);
+        // The middle bar is the newest level, full height at full level.
+        let bars = wave_bars(&[0., 0., 1.], 7);
+        assert_eq!(bars.len(), 7);
+        assert_eq!(bars[3], 1.);
+        // Each side is the same, older windows further out.
+        for i in 0..3 {
+            assert_eq!(bars[i], bars[6 - i]);
+        }
+        assert_eq!(bars[2], BAR_FLOOR, "the window before was silent");
+        let bars = wave_bars(&[1., 1., 1., 1.], 7);
+        // Full everywhere, tapered toward the ends but above the floor.
+        assert!(bars[3] > bars[2] && bars[2] > bars[1] && bars[1] > bars[0]);
+        assert!(bars[0] > BAR_FLOOR);
+        // Levels out of range stay within the floor and full.
+        let bars = wave_bars(&[5., -3.], 3);
+        let outer = BAR_FLOOR + (1. - BAR_FLOOR) * (1. - 0.45);
+        assert_eq!(bars, [outer, BAR_FLOOR, outer]);
+        // One bar is the newest level.
+        assert_eq!(wave_bars(&[0.5, 1.], 1), [1.]);
+    }
+
+    #[test]
+    fn the_clock_counts_whole_minutes_and_seconds() {
+        assert_eq!(clock(0), "0:00");
+        assert_eq!(clock(7_999), "0:07");
+        assert_eq!(clock(299_999), "4:59");
+        assert_eq!(clock(300_000), "5:00");
+        assert_eq!(clock(720_000), "12:00");
+        assert_eq!(seconds(4_060), "4.0 s");
+        assert_eq!(seconds(4_160), "4.1 s");
+        assert_eq!(seconds(38), "0.0 s");
+        assert_eq!(seconds(61_900), "61.9 s");
+    }
+
+    #[test]
+    fn a_take_records_then_awaits_its_own_text_once() {
+        let mut takes = Takes::default();
+        assert_eq!(takes.now(), Take::Idle);
+        assert_eq!(mic_press(takes.now()), MicPress::Start);
+        // Nothing to stop or hear while idle.
+        assert_eq!(takes.stop(), None);
+        assert!(!takes.heard(1));
+        assert!(takes.start());
+        assert!(!takes.start(), "already recording");
+        assert_eq!(mic_press(takes.now()), MicPress::Stop);
+        let first = takes.stop().unwrap();
+        assert_eq!(takes.now(), Take::Transcribing(first));
+        assert_eq!(mic_press(takes.now()), MicPress::Wait);
+        assert!(!takes.start(), "its text is on its way");
+        assert_eq!(takes.stop(), None);
+        // Another transcription's reply is not this one's.
+        assert!(!takes.heard(first + 1));
+        assert!(takes.heard(first));
+        assert_eq!(takes.now(), Take::Idle);
+        // Heard once only.
+        assert!(!takes.heard(first));
+    }
+
+    #[test]
+    fn a_cancelled_take_drops_its_late_text_and_numbers_the_next_anew() {
+        let mut takes = Takes::default();
+        assert!(!takes.cancel(), "nothing to cancel");
+        // Cancel while recording: nothing is sent.
+        takes.start();
+        assert!(takes.cancel());
+        assert_eq!(takes.now(), Take::Idle);
+        // Cancel while transcribing: its text, when it comes, is dropped.
+        takes.start();
+        let first = takes.stop().unwrap();
+        assert!(takes.cancel());
+        assert!(!takes.heard(first));
+        // The next take waits for its own number, not the cancelled one's.
+        takes.start();
+        let second = takes.stop().unwrap();
+        assert_ne!(first, second);
+        assert!(!takes.heard(first));
+        assert_eq!(takes.now(), Take::Transcribing(second));
+        assert!(takes.heard(second));
+    }
 
     #[test]
     fn the_state_sentence_follows_the_phase_and_names_a_cpu_fallback() {

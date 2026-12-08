@@ -30,6 +30,10 @@ struct Slot {
     /// edge, say): the indicator is clipped to it too.
     clip: Bounds<Pixels>,
     build: Build,
+    /// It belongs to something floating over the owner (see
+    /// [`LiveSlots::floating`]): covers don't hide it, and it is drawn
+    /// after the others.
+    floats: bool,
 }
 
 #[derive(Default)]
@@ -66,7 +70,22 @@ impl LiveSlots {
         key: impl Into<ElementId>,
         build: impl Fn() -> AnyElement + 'static,
     ) -> Div {
-        let key = key.into();
+        self.place(key.into(), build, false)
+    }
+
+    /// [`Self::slot`] for an indicator inside something that floats over
+    /// the owner's content and puts in a [`Self::cover`] (a bubble over the
+    /// conversation): the cover hides the indicators under it but not this
+    /// one, which is drawn over them.
+    pub(crate) fn floating(
+        &self,
+        key: impl Into<ElementId>,
+        build: impl Fn() -> AnyElement + 'static,
+    ) -> Div {
+        self.place(key.into(), build, true)
+    }
+
+    fn place(&self, key: ElementId, build: impl Fn() -> AnyElement + 'static, floats: bool) -> Div {
         let build: Build = Rc::new(build);
         let held = ui::still(|| build());
         let slots = self.clone();
@@ -77,6 +96,7 @@ impl LiveSlots {
                         bounds,
                         clip: window.content_mask().bounds,
                         build,
+                        floats,
                     };
                     let owner = window.current_view();
                     slots.0.borrow_mut().slots.insert((owner, key), slot);
@@ -173,15 +193,21 @@ impl Element for Indicators {
     ) -> Self::PrepaintState {
         let shown: Vec<_> = {
             let registry = (self.0).0.borrow();
-            registry
+            let mut shown: Vec<_> = registry
                 .slots
                 .values()
                 .filter(|slot| {
                     let covered =
                         |(_, cover): &(EntityId, Bounds<Pixels>)| cover.intersects(&slot.bounds);
-                    !registry.covers.iter().any(covered)
+                    slot.floats || !registry.covers.iter().any(covered)
                 })
-                .map(|slot| (slot.bounds, slot.clip, slot.build.clone()))
+                .map(|slot| (slot.floats, slot.bounds, slot.clip, slot.build.clone()))
+                .collect();
+            // What floats is drawn last, over the rest.
+            shown.sort_by_key(|(floats, ..)| *floats);
+            shown
+                .into_iter()
+                .map(|(_, bounds, clip, build)| (bounds, clip, build))
                 .collect()
         };
         shown

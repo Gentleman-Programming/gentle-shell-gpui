@@ -25,6 +25,7 @@ mod events;
 mod fork;
 pub mod input_style;
 mod lifecycle;
+mod mic;
 
 // A UI test can keep a real session view without launching an RPC process.
 #[cfg(test)]
@@ -402,6 +403,12 @@ impl SessionView {
             for attachment in this.attachments.drain(..) {
                 attachment.image.remove_asset(cx);
             }
+        })
+        .detach();
+        // A take of this tab's microphone ends with the tab.
+        let tab = cx.entity_id();
+        cx.on_release(move |_, cx| {
+            crate::features::dictation::cancel_take(tab, cx);
         })
         .detach();
         let weak = cx.entity().downgrade();
@@ -1112,7 +1119,8 @@ impl SessionView {
         }
     }
 
-    /// Esc: close what's open (the session information card, the effort
+    /// Esc: drop this tab's microphone take, recording or awaiting its
+    /// text; else close what's open (the session information card, the effort
     /// picker, the Agents panel, then a dialog, then an
     /// expanded generative UI surface that doesn't have the keyboard; the
     /// `/` menu and the model picker close earlier, from the composer), and
@@ -1126,7 +1134,10 @@ impl SessionView {
     fn abort(&mut self, _: &Abort, window: &mut Window, cx: &mut Context<Self>) {
         let now = std::time::Instant::now();
         let held = std::mem::replace(&mut self.live.escape_down, true);
-        let closed = if self.usage.context_details_open {
+        // A take of this tab's microphone goes first: Esc drops it.
+        let closed = if !held && self.dictation_escape(cx) {
+            true
+        } else if self.usage.context_details_open {
             self.usage.context_details_open = false;
             self.usage.session_details_expanded = false;
             self.focus_composer(window, cx);

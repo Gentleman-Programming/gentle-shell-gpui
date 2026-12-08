@@ -10,18 +10,35 @@
 //! download that failed) included. So dictation takes only the errors
 //! whose id starts with it; every other error, with another id or none, is
 //! Remote access's.
+//!
+//! The microphone's takes live here too (the composer's mic and the page's
+//! Test): one at a time for the whole app, owned by the view that started
+//! it. Starting asks the server to load the model at once (Handy-style, so
+//! it is ready when the audio is), stopping sends what the microphone heard
+//! (`mic:<n>` ids), and the text goes to the owner: into its composer's
+//! draft, never sent on its own, or onto the Test's row.
 
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
-use gpui_kit::{App, Global};
-use pi_rpc::remote::dictation::{CatalogEntry, DeviceStatus, DictationStatus, EngineState};
+use gentle_core::dictation::{MicPress, Take, Takes, mic_press, to_pcm16};
+use gpui_kit::{App, EntityId, Global, Task};
+use pi_rpc::remote::dictation::{
+    CatalogEntry, DeviceStatus, DictationStatus, DictationText, EngineState,
+};
 use pi_rpc::remote::relay as wire;
 use serde_json::{Value, json};
 
 use crate::features::remote;
+use crate::shared::language;
 
+pub mod bubble;
+mod capture;
 #[cfg(test)]
 mod tests;
+
+pub use capture::Levels;
+use capture::{Mic, MicError, MicState};
 
 /// What every dictation request's id starts with.
 pub const ID_PREFIX: &str = "dictation:";
@@ -29,6 +46,68 @@ pub const ID_PREFIX: &str = "dictation:";
 /// What a download request's action is, before its model's id: one id per
 /// model, so its error says which model failed.
 const DOWNLOAD: &str = "download:";
+
+/// What a take's transcription's action is, before its number.
+const MIC: &str = "mic:";
+
+/// The action of the load a take asks for as it starts.
+const MIC_PRELOAD: &str = "mic:preload";
+
+/// How often a take under way looks at the microphone: whether it went
+/// live, failed or reached the limit, and whether its clock moved on.
+const POLL: Duration = Duration::from_millis(50);
+
+/// Who started a take: the text goes into a composer, or onto the Test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Taker {
+    Composer,
+    Test,
+}
+
+/// Puts a take's text where its owner wants it (a composer's draft).
+pub type Deliver = Box<dyn FnOnce(String, &mut App)>;
+
+/// The view a take belongs to and where its text goes.
+struct Owner {
+    view: EntityId,
+    taker: Taker,
+    deliver: Option<Deliver>,
+}
+
+/// The microphone while it records.
+struct Recording {
+    mic: Mic,
+    started: Instant,
+    /// The whole seconds its owner last drew the clock at.
+    second: u64,
+    _poll: Task<()>,
+}
+
+/// Why a take ended without text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TakeProblem {
+    /// The system has no microphone.
+    NoMicrophone,
+    /// The system refused the microphone.
+    Denied,
+    /// The microphone failed, and said why.
+    MicFailed(String),
+    /// This machine's server isn't connected (or went).
+    NotSent,
+    /// The server refused it, or couldn't do it, and said why.
+    Refused(String),
+    /// It was stopped before the microphone heard anything.
+    NothingHeard,
+}
+
+/// A take as its owner draws it.
+#[derive(Clone)]
+pub enum TakeShown {
+    /// The microphone is on (or opening): for how long, and its levels.
+    Recording { elapsed_ms: u64, levels: Levels },
+    /// What it heard was sent; the text is on its way.
+    Transcribing,
+}
 
 /// What last went wrong with a request of this page.
 enum Problem {
@@ -57,6 +136,18 @@ pub struct Dictation {
     /// when it was asked. It ends with the request's error, or a status
     /// that lists other devices or has no download under way.
     devices_asked: Option<Vec<DeviceStatus>>,
+    /// The microphone's take: one for the whole app.
+    takes: Takes,
+    /// Whose take it is, while there is one.
+    owner: Option<Owner>,
+    /// The microphone, while it records.
+    recording: Option<Recording>,
+    /// How a view's last take ended without text, until its next take or
+    /// until it is dismissed.
+    take_problem: Option<(EntityId, TakeProblem)>,
+    /// The last Test's text, how long the model took and the audio's
+    /// length.
+    tested: Option<DictationText>,
 }
 
 impl Global for Dictation {}
@@ -133,10 +224,67 @@ impl Dictation {
         self.status = Some(status);
     }
 
+    /// The take `view` owns, as it draws it.
+    pub fn take_of(&self, view: EntityId) -> Option<TakeShown> {
+        if self.owner.as_ref()?.view != view {
+            return None;
+        }
+        match self.takes.now() {
+            Take::Idle => None,
+            Take::Recording => {
+                let recording = self.recording.as_ref()?;
+                Some(TakeShown::Recording {
+                    elapsed_ms: recording.started.elapsed().as_millis() as u64,
+                    levels: recording.mic.levels(),
+                })
+            }
+            Take::Transcribing(_) => Some(TakeShown::Transcribing),
+        }
+    }
+
+    /// Whether another view's take holds the microphone.
+    pub fn busy_elsewhere(&self, view: EntityId) -> bool {
+        self.takes.now() != Take::Idle && self.owner.as_ref().is_some_and(|o| o.view != view)
+    }
+
+    /// How `view`'s last take ended without text.
+    pub fn take_problem(&self, view: EntityId) -> Option<&TakeProblem> {
+        self.take_problem
+            .as_ref()
+            .filter(|(owner, _)| *owner == view)
+            .map(|(_, problem)| problem)
+    }
+
+    /// The last Test's text and latency.
+    pub fn tested(&self) -> Option<&DictationText> {
+        self.tested.as_ref()
+    }
+
+    /// The take ended without text: its owner shows why.
+    fn take_failed(&mut self, problem: TakeProblem) {
+        self.takes.cancel();
+        self.recording = None;
+        if let Some(owner) = self.owner.take() {
+            self.take_problem = Some((owner.view, problem));
+        }
+    }
+
     /// Take the server's refusal of the request whose action (its id after
     /// [`ID_PREFIX`]) is `action`: whatever that request was waited for
     /// ends. A download this page cancelled says so without showing it.
     fn take_error(&mut self, action: &str, reason: &str) {
+        if let Some(take) = action.strip_prefix(MIC) {
+            // A take's: its own load or transcription failed. One for an
+            // earlier take, cancelled since, is dropped.
+            let current = match take.parse::<u64>() {
+                Ok(id) => self.takes.heard(id),
+                Err(_) => take == "preload" && self.takes.now() != Take::Idle,
+            };
+            if current {
+                self.take_failed(TakeProblem::Refused(reason.to_string()));
+            }
+            return;
+        }
         if action == "devices" {
             self.devices_asked = None;
         }
@@ -220,6 +368,246 @@ pub fn find_devices(cx: &mut App) {
     }
 }
 
+/// Start a take for `view`: the server is asked to load the model now and
+/// the microphone opens. Whether it started: not while another take runs,
+/// nor while the server isn't connected (that shows as `view`'s problem).
+pub fn start(view: EntityId, taker: Taker, deliver: Option<Deliver>, cx: &mut App) -> bool {
+    start_with(view, taker, deliver, Mic::open, cx)
+}
+
+/// [`start`] with a microphone that heard `samples` (16 kHz mono): no
+/// device, for tests of the views that own takes.
+#[cfg(test)]
+pub(crate) fn start_heard(
+    view: EntityId,
+    taker: Taker,
+    deliver: Option<Deliver>,
+    samples: Vec<f32>,
+    cx: &mut App,
+) -> bool {
+    start_with(view, taker, deliver, || Mic::heard(samples), cx)
+}
+
+/// [`start`] with the microphone `open` gives.
+fn start_with(
+    view: EntityId,
+    taker: Taker,
+    deliver: Option<Deliver>,
+    open: impl FnOnce() -> Mic,
+    cx: &mut App,
+) -> bool {
+    if cx.default_global::<Dictation>().takes.now() != Take::Idle {
+        return false;
+    }
+    let preload = stamp(wire::dictation_action("preload"), MIC_PRELOAD);
+    let sent = remote::tell_this_machine(&preload, cx).is_ok();
+    let dictation = cx.global_mut::<Dictation>();
+    if !sent {
+        dictation.take_problem = Some((view, TakeProblem::NotSent));
+        cx.refresh_windows();
+        return false;
+    }
+    dictation.takes.start();
+    dictation.take_problem = None;
+    if taker == Taker::Test {
+        dictation.tested = None;
+    }
+    dictation.owner = Some(Owner {
+        view,
+        taker,
+        deliver,
+    });
+    let poll = cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(POLL).await;
+            if !cx.update(poll) {
+                break;
+            }
+        }
+    });
+    let mic = open();
+    cx.global_mut::<Dictation>().recording = Some(Recording {
+        mic,
+        started: Instant::now(),
+        second: 0,
+        _poll: poll,
+    });
+    cx.notify(view);
+    true
+}
+
+/// Look at the take under way: a failed microphone ends it, one at the
+/// limit stops it, and its owner redraws when the clock's second moves on.
+/// Whether to look again.
+fn poll(cx: &mut App) -> bool {
+    let Some((state, full, second, drawn, view)) = cx.try_global::<Dictation>().and_then(|d| {
+        let recording = d.recording.as_ref()?;
+        Some((
+            recording.mic.state(),
+            recording.mic.full(),
+            recording.started.elapsed().as_secs(),
+            recording.second,
+            d.owner.as_ref().map(|owner| owner.view),
+        ))
+    }) else {
+        return false;
+    };
+    if let MicState::Failed(error) = state {
+        let problem = match error {
+            MicError::NoDevice => TakeProblem::NoMicrophone,
+            MicError::Denied => TakeProblem::Denied,
+            MicError::Failed(reason) => TakeProblem::MicFailed(reason),
+        };
+        cx.global_mut::<Dictation>().take_failed(problem);
+        redraw(view, cx);
+        return false;
+    }
+    if full {
+        stop(cx);
+        return false;
+    }
+    if second != drawn {
+        if let Some(recording) = cx.global_mut::<Dictation>().recording.as_mut() {
+            recording.second = second;
+        }
+        redraw(view, cx);
+    }
+    true
+}
+
+fn redraw(view: Option<EntityId>, cx: &mut App) {
+    match view {
+        Some(view) => cx.notify(view),
+        None => cx.refresh_windows(),
+    }
+}
+
+/// Stop the take that records and send what the microphone heard; its
+/// text comes later ([`heard`]). Nothing heard, or the server not
+/// connected, ends it with that problem.
+pub fn stop(cx: &mut App) {
+    if !cx.has_global::<Dictation>() {
+        return;
+    }
+    let dictation = cx.global_mut::<Dictation>();
+    let Some(recording) = dictation.recording.take() else {
+        return;
+    };
+    let view = dictation.owner.as_ref().map(|owner| owner.view);
+    let samples = recording.mic.finish();
+    if samples.is_empty() {
+        dictation.take_failed(TakeProblem::NothingHeard);
+        redraw(view, cx);
+        return;
+    }
+    let Some(id) = dictation.takes.stop() else {
+        return;
+    };
+    let message = stamp(
+        wire::dictation_transcribe(None, &to_pcm16(&samples), None),
+        &format!("{MIC}{id}"),
+    );
+    if remote::tell_this_machine(&message, cx).is_err() {
+        cx.global_mut::<Dictation>()
+            .take_failed(TakeProblem::NotSent);
+    }
+    redraw(view, cx);
+}
+
+/// Drop `view`'s take, recording or awaited: nothing more is sent, and a
+/// text that comes for it is not taken. Whether it had one.
+pub fn cancel_take(view: EntityId, cx: &mut App) -> bool {
+    if !cx.has_global::<Dictation>() {
+        return false;
+    }
+    let dictation = cx.global_mut::<Dictation>();
+    if dictation
+        .owner
+        .as_ref()
+        .is_none_or(|owner| owner.view != view)
+    {
+        return false;
+    }
+    dictation.owner = None;
+    dictation.recording = None;
+    let had = dictation.takes.cancel();
+    cx.notify(view);
+    had
+}
+
+/// What a press of `view`'s microphone does: start a take, stop it, or
+/// nothing while its text is on its way or another view records.
+pub fn press(view: EntityId, taker: Taker, deliver: Option<Deliver>, cx: &mut App) {
+    let dictation = cx.default_global::<Dictation>();
+    if dictation.busy_elsewhere(view) {
+        return;
+    }
+    match mic_press(dictation.takes.now()) {
+        MicPress::Start => {
+            start(view, taker, deliver, cx);
+        }
+        MicPress::Stop => stop(cx),
+        MicPress::Wait => {}
+    }
+}
+
+/// Forget why `view`'s last take ended without text.
+pub fn dismiss_problem(view: EntityId, cx: &mut App) {
+    if cx
+        .try_global::<Dictation>()
+        .and_then(|dictation| dictation.take_problem(view))
+        .is_some()
+    {
+        cx.global_mut::<Dictation>().take_problem = None;
+        cx.notify(view);
+    }
+}
+
+/// The sentence that says why a take ended without text.
+pub fn problem_text(problem: &TakeProblem, cx: &App) -> String {
+    match problem {
+        TakeProblem::NoMicrophone => language::text(cx, "dictation.take.no_microphone"),
+        TakeProblem::Denied => language::text(cx, "dictation.take.denied"),
+        TakeProblem::MicFailed(reason) => {
+            language::text(cx, "dictation.take.mic_failed").replace("{}", reason)
+        }
+        TakeProblem::NotSent => language::text(cx, "dictation.take.not_sent"),
+        TakeProblem::Refused(reason) => {
+            language::text(cx, "dictation.take.refused").replace("{}", reason)
+        }
+        TakeProblem::NothingHeard => language::text(cx, "dictation.take.nothing_heard"),
+    }
+}
+
+/// A take's text came: the take is over, and the text goes to its owner
+/// (into a composer's draft once this update is done, or onto the Test).
+/// A text for a take cancelled since is dropped.
+fn take_text(text: DictationText, cx: &mut App) {
+    let Some(id) = text.id.as_deref().and_then(|id| {
+        id.strip_prefix(ID_PREFIX)?
+            .strip_prefix(MIC)?
+            .parse::<u64>()
+            .ok()
+    }) else {
+        return;
+    };
+    let dictation = cx.default_global::<Dictation>();
+    if !dictation.takes.heard(id) {
+        return;
+    }
+    let Some(owner) = dictation.owner.take() else {
+        return;
+    };
+    match (owner.taker, owner.deliver) {
+        (Taker::Test, _) | (_, None) => dictation.tested = Some(text),
+        (Taker::Composer, Some(deliver)) => {
+            let words = text.text;
+            cx.defer(move |cx| deliver(words, cx));
+        }
+    }
+    cx.notify(owner.view);
+}
+
 /// This machine's server connected: ask how dictation stands and what it
 /// offers, so the page shows it at once.
 pub(crate) fn connected(connection: &pi_rpc::remote::Connection) {
@@ -244,11 +632,18 @@ pub(crate) fn lost(cx: &mut App) {
     dictation.requested.clear();
     dictation.cancelled.clear();
     dictation.devices_asked = None;
+    // A text awaited from the server that went won't come. A take still
+    // recording goes on: stopping it says the server isn't there.
+    if matches!(dictation.takes.now(), Take::Transcribing(_)) {
+        let view = dictation.owner.as_ref().map(|owner| owner.view);
+        dictation.take_failed(TakeProblem::NotSent);
+        redraw(view, cx);
+    }
 }
 
 /// Take `message` from this machine's server when it is about dictation (a
-/// `dictation` status, the catalog, or an `error` whose id starts with
-/// [`ID_PREFIX`]); whether it was.
+/// `dictation` status, the catalog, a take's `dictation_text`, or an
+/// `error` whose id starts with [`ID_PREFIX`]); whether it was.
 pub(crate) fn heard(message: &Value, cx: &mut App) -> bool {
     let action = message["id"]
         .as_str()
@@ -265,6 +660,13 @@ pub(crate) fn heard(message: &Value, cx: &mut App) -> bool {
                 return false;
             };
             cx.default_global::<Dictation>().catalog = models;
+        }
+        Some("dictation_text") => {
+            let Some(text) = wire::parse_dictation_text(message).filter(|_| action.is_some())
+            else {
+                return false;
+            };
+            take_text(text, cx);
         }
         Some("error") => {
             let Some(action) = action else {
