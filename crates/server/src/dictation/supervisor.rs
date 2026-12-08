@@ -30,9 +30,9 @@
 //!   saying so instead of waiting for ever; the CPU's reload after a lost
 //!   GPU too. Listing the devices starts a worker only when none is alive:
 //!   while a model loads or is loaded, its worker's list stands, and a
-//!   load that fails meanwhile is followed by a listing of its own, which
-//!   never downloads the engine; why it fails is told to who asked, and in
-//!   the status.
+//!   load that fails meanwhile is followed by a listing of its own, on a
+//!   thread of its own, which never downloads the engine; why it fails is
+//!   told to who asked (and logged), never changing how the engine stands.
 //!   While another worker holds the place, listing says which (a run left
 //!   going, another listing, a worker ending, or one stuck).
 //! - **Locks.** The supervisor's lock comes before the server's: a
@@ -573,8 +573,11 @@ pub struct Dictation {
     stopping: AtomicBool,
     /// How many times the idle watcher has looked.
     idle_checks: AtomicU64,
+    /// Once set, the next listing waits here, after its place was freed
+    /// and before it clears what it kept, until the test sends (or drops
+    /// the sender).
     #[cfg(test)]
-    listing_pause: AtomicU64,
+    listing_pause: Mutex<Option<mpsc::Receiver<()>>>,
 }
 
 impl Dictation {
@@ -612,7 +615,7 @@ impl Dictation {
             stopping: AtomicBool::new(false),
             idle_checks: AtomicU64::new(0),
             #[cfg(test)]
-            listing_pause: AtomicU64::new(0),
+            listing_pause: Mutex::new(None),
         });
         let reaped = Arc::downgrade(&dictation);
         let _ = dictation.alive.unstuck.set(Box::new(move |pid| {
@@ -852,7 +855,7 @@ impl Dictation {
     /// loaded or loading worker's list stands (the status has it once the
     /// model loads). A load that fails is followed by a listing of its own,
     /// which never downloads the engine: why that one fails is told to
-    /// `asked` (and said in the status). While another worker holds the
+    /// `asked` alone (and logged). While another worker holds the
     /// place (a run an unload left going, another listing, a worker being
     /// killed or stuck), it says which.
     pub fn list_devices_for(
@@ -922,9 +925,16 @@ impl Dictation {
         };
         // Its place is free from here: a later listing may have started.
         #[cfg(test)]
-        std::thread::sleep(Duration::from_millis(
-            self.listing_pause.swap(0, Ordering::SeqCst),
-        ));
+        {
+            let paused = self
+                .listing_pause
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(paused) = paused {
+                let _ = paused.recv();
+            }
+        }
         let listed = {
             let mut inner = self.lock();
             let still_ours = inner
@@ -958,7 +968,8 @@ impl Dictation {
 
     /// The devices asked for by `asked` while a load ran, which didn't end
     /// loaded: listed by a worker of their own, never downloading the
-    /// engine; why that failed is told to each, and said in the status.
+    /// engine; why that failed is told to each (and logged), and how the
+    /// engine stands is left as it is.
     fn relist(self: &Arc<Self>, asked: Vec<Asked>) {
         let mut asked: Option<Asked> = Some(Box::new(move |reason: String| {
             for told in asked {
@@ -969,30 +980,31 @@ impl Dictation {
             return;
         };
         eprintln!("dictation: could not list the devices: {reason}");
-        // The status first, so who is told can read it there.
-        let told = {
-            let mut inner = self.lock();
-            // The status says so already while the last worker is stuck,
-            // and a load that started meanwhile says how it stands.
-            let about_stuck = self
-                .alive
-                .stuck()
-                .is_some_and(|pid| reason == stuck_reason(pid));
-            let failed = match &inner.engine {
-                _ if about_stuck || self.stopping.load(Ordering::SeqCst) => None,
-                Engine::Unloaded => Some(format!("could not list the devices: {reason}")),
-                Engine::Failed(before) => {
-                    Some(format!("{before}; could not list the devices: {reason}"))
-                }
-                Engine::Loading { .. } | Engine::Ready { .. } => None,
-            };
-            failed.map(|failed| inner.engine = Engine::Failed(failed))
-        };
-        if told.is_some() {
-            self.announce();
-        }
         if let Some(asked) = asked.take() {
             asked(reason);
+        }
+    }
+
+    /// [`Self::relist`] on a thread of its own, so the load that ended
+    /// holds nothing meanwhile; if none can start, each is told why.
+    fn relist_apart(self: &Arc<Self>, asked: Vec<Asked>) {
+        let asked = Arc::new(Mutex::new(Some(asked)));
+        let (dictation, taken) = (self.clone(), asked.clone());
+        let spawned = std::thread::Builder::new()
+            .name("dictation-relist".into())
+            .spawn(move || {
+                let asked = taken.lock().unwrap_or_else(PoisonError::into_inner).take();
+                if let Some(asked) = asked {
+                    dictation.relist(asked);
+                }
+            });
+        if let Err(error) = spawned {
+            let reason = format!("could not list the devices: {error}");
+            eprintln!("dictation: {reason}");
+            let asked = asked.lock().unwrap_or_else(PoisonError::into_inner).take();
+            for told in asked.into_iter().flatten() {
+                told(reason.clone());
+            }
         }
     }
 
@@ -1356,9 +1368,8 @@ impl Dictation {
         // Gone first, so the listing finds its place free.
         drop(stale);
         self.announce();
-        // On this thread, whose load is over: nothing else waits for it.
         if !relist.is_empty() {
-            self.relist(relist);
+            self.relist_apart(relist);
         }
     }
 

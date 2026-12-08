@@ -890,6 +890,17 @@ impl Killer {
     pub fn same(&self, other: &Killer) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
+
+    /// The process id of the worker it kills, until that worker is
+    /// stopped.
+    #[cfg(test)]
+    pub fn pid(&self) -> Option<u32> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(Child::id)
+    }
 }
 
 /// This program, to start a worker as: the server re-executed.

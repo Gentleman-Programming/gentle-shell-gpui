@@ -1933,15 +1933,17 @@ fn a_failing_test_leaves_no_stand_in() {
     eventually("the stand-in is gone", || finished(stand_in));
 }
 
-/// T2v.1 (R3-002, verify probe): a listing that ends after a later listing
-/// started (paused, once its place was freed, before it cleared what it
-/// kept) leaves the later one's killer, so shutdown still kills it.
+/// T2v.1 (R3-002, verify probe), T2w.2: a listing that ends after a later
+/// listing started (paused, once its place was freed, before it cleared
+/// what it kept, until the later one's killer is the one kept) leaves the
+/// later one's killer, so shutdown still kills it.
 #[cfg(unix)]
 #[test]
 fn a_listing_that_ends_keeps_a_later_listings_killer() {
     let (_scratch, dictation, signals, spawned) =
         staged("listkeep", json!({}), &[("LIST_GATE", "2")], |_| {});
-    dictation.listing_pause.store(1500, Ordering::SeqCst);
+    let (resume, paused) = mpsc::channel();
+    *dictation.listing_pause.lock().unwrap() = Some(paused);
     let first = {
         let dictation = dictation.clone();
         std::thread::spawn(move || dictation.list_devices())
@@ -1954,12 +1956,16 @@ fn a_listing_that_ends_keeps_a_later_listings_killer() {
         std::thread::spawn(move || dictation.list_devices())
     };
     let later = pid(&signals, 2);
+    let kept = || dictation.lock().listing.as_ref().and_then(Killer::pid);
     eventually("the later listing's killer is kept", || {
-        dictation.lock().listing.is_some()
+        kept() == Some(later)
     });
+    assert!(!first.is_finished(), "the first listing didn't wait");
+    resume.send(()).unwrap();
     assert_eq!(joined(first), Ok(()));
-    assert!(
-        dictation.lock().listing.is_some(),
+    assert_eq!(
+        kept(),
+        Some(later),
         "the first listing cleared the later one's killer"
     );
     dictation.shutdown();
@@ -2073,9 +2079,10 @@ fn a_load_waits_briefly_for_a_stuck_worker_that_ends() {
     assert_eq!(workers_alive(&dictation), 0);
 }
 
-/// T2v.4 (R3-001/R4-003): devices asked for while a load downloads the
-/// engine, when that download fails, download nothing again: who asked is
-/// told why they can't be listed, and so is the status.
+/// T2v.4 (R3-001/R4-003), T2w.1: devices asked for while a load downloads
+/// the engine, when that download fails, download nothing again: who asked
+/// is told why they can't be listed, and the status keeps the download's
+/// failure alone.
 #[test]
 fn devices_asked_for_during_a_load_whose_engine_download_fails_download_nothing() {
     let natives = Arc::new(AtomicU64::new(0));
@@ -2118,19 +2125,18 @@ fn devices_asked_for_during_a_load_whose_engine_download_fails_download_nothing(
     );
     assert_eq!(
         dictation.status().state,
-        EngineState::Failed(format!(
-            "could not download the transcribe.cpp engine: no route to github.com; \
-             could not list the devices: {NO_ENGINE}"
-        ))
+        EngineState::Failed(
+            "could not download the transcribe.cpp engine: no route to github.com".into()
+        )
     );
 }
 
-/// T2v.4 (R3-001/R4-003): devices asked for while the model loads, when
-/// that load fails and the listing after it fails too, tell who asked why,
-/// and the status.
+/// T2v.4 (R3-001/R4-003), T2w.1: devices asked for while the model loads,
+/// when that load fails and the listing after it fails too, tell who asked
+/// why; the status keeps the load's failure alone.
 #[cfg(unix)]
 #[test]
-fn a_listing_after_a_failed_load_that_fails_is_told_to_who_asked_and_in_the_status() {
+fn a_listing_after_a_failed_load_that_fails_is_told_to_who_asked_alone() {
     let (scratch, dictation, signals, spawned) = staged(
         "relistfail",
         json!({}),
@@ -2149,13 +2155,67 @@ fn a_listing_after_a_failed_load_that_fails_is_told_to_who_asked_and_in_the_stat
     );
     crash(loading);
     assert_eq!(told.recv_timeout(WAIT), Ok("no Vulkan".to_string()));
-    let status = wait_for(&dictation, |status| {
+    let status = dictation.status();
+    assert!(
         matches!(&status.state, EngineState::Failed(reason)
-            if reason.ends_with("; could not list the devices: no Vulkan"))
-    });
+            if !reason.contains("no Vulkan") && !reason.contains("could not list")),
+        "{status:?}"
+    );
     assert!(status.devices.is_empty());
     assert_eq!(spawned.load(Ordering::SeqCst), 2);
     eventually("the listing worker's place is freed", || {
         workers_alive(&dictation) == 0
     });
+}
+
+/// T2w.1 (R4-001/R3-relist-turns-unloaded-into-failed): devices asked for
+/// while the model loads, when the user unloads it and the listing after
+/// that load is told to try again (another worker took the place the
+/// killed one freed), leave the engine unloaded: only who asked is told.
+#[cfg(unix)]
+#[test]
+fn a_relist_told_to_try_again_after_an_unload_leaves_the_engine_unloaded() {
+    let (scratch, dictation, signals, spawned) =
+        staged("relistagain", json!({}), &[("LOAD_GATE", "1")], |_| {});
+    install_engine(&scratch.0);
+    // Told before the listing after the load starts (the load's end is
+    // told on its thread first): the place is taken as soon as it is free.
+    let taken = Arc::new(AtomicBool::new(false));
+    let states = Arc::new(Mutex::new(Vec::new()));
+    {
+        let (alive, taken, states) = (dictation.alive.clone(), taken.clone(), states.clone());
+        dictation.listen(move |status| {
+            states.lock().unwrap().push(status.state.clone());
+            if status.state == EngineState::Unloaded
+                && !taken.load(Ordering::SeqCst)
+                && alive.try_claim(&AtomicBool::new(false)).is_ok()
+            {
+                taken.store(true, Ordering::SeqCst);
+            }
+        });
+    }
+    dictation.preload().unwrap();
+    let loading = pid(&signals, 1);
+    let (sender, told) = mpsc::channel();
+    assert_eq!(
+        dictation.list_devices_for(move |why| {
+            let _ = sender.send(why);
+        }),
+        Ok(())
+    );
+    dictation.unload();
+    assert_eq!(told.recv_timeout(WAIT), Ok(STILL_ENDING.to_string()));
+    assert!(taken.load(Ordering::SeqCst));
+    assert_eq!(dictation.status().state, EngineState::Unloaded);
+    let states = states.lock().unwrap().clone();
+    assert!(
+        !states
+            .iter()
+            .any(|state| matches!(state, EngineState::Failed(_))),
+        "{states:?}"
+    );
+    assert_eq!(spawned.load(Ordering::SeqCst), 1);
+    eventually("the killed worker is gone", || !exists(loading));
+    dictation.alive.release();
+    assert_eq!(workers_alive(&dictation), 0);
 }

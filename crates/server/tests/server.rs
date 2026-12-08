@@ -3013,20 +3013,6 @@ fn dictation_refuses_a_client_from_another_machine() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn a_client_that_leaves_frees_the_places_its_transcriptions_held() {
-    /// Opens the FIFO it holds for writing, without waiting, when dropped:
-    /// a worker blocked opening it to read goes on; with none, nothing.
-    struct Unblock(std::path::PathBuf);
-    impl Drop for Unblock {
-        fn drop(&mut self) {
-            use std::os::unix::fs::OpenOptionsExt;
-            // Linux's O_NONBLOCK: opening a FIFO nobody reads fails at once.
-            const O_NONBLOCK: i32 = 0o4000;
-            let _ = std::fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(O_NONBLOCK)
-                .open(&self.0);
-        }
-    }
     const BUSY: &str = "dictation is busy, try again";
     let scratch = Scratch::new("dictleft");
     let dictation = scratch.0.join("state/dictation");
@@ -3102,6 +3088,102 @@ fn a_client_that_leaves_frees_the_places_its_transcriptions_held() {
             "the leaving client's transcriptions still hold the queue"
         );
     }
+}
+
+/// Opens the FIFO it holds for writing, without waiting, when dropped: a
+/// worker blocked opening it to read goes on; with none, nothing.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+struct Unblock(std::path::PathBuf);
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl Drop for Unblock {
+    fn drop(&mut self) {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Linux's O_NONBLOCK: opening a FIFO nobody reads fails at once.
+        const O_NONBLOCK: i32 = 0o4000;
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(O_NONBLOCK)
+            .open(&self.0);
+    }
+}
+
+/// T2w.4 (R3-deferred-devices-error-host-untested): devices a client asks
+/// for while the model loads are listed once that load fails, and why that
+/// listing failed reaches that client, with its request's id, through the
+/// host; the status keeps the load's failure alone (T2w.1). The engine
+/// library is a FIFO the loading worker blocks opening; once the devices
+/// were put off, a file that is no library takes its name and the FIFO is
+/// opened for writing, so the load fails, and so does the listing after
+/// it.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn devices_asked_for_during_a_load_that_fails_tell_why_with_the_request_id() {
+    use pi_rpc::remote::dictation::EngineState;
+    let scratch = Scratch::new("dictrelist");
+    let dictation = scratch.0.join("state/dictation");
+    let native = dictation.join("native-0.6.0-linux-x86_64-cpu-vulkan");
+    std::fs::create_dir_all(&native).unwrap();
+    std::fs::create_dir_all(dictation.join("models")).unwrap();
+    std::fs::write(native.join("contract.json"), "{}").unwrap();
+    let library = native.join("libtranscribe.so");
+    let fifo = native.join("blocked.fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&library)
+            .status()
+            .unwrap()
+            .success()
+    );
+    // Dropped before `scratch`, which stops the server: whichever name the
+    // FIFO has, a worker blocked on it goes on.
+    let _unblock = (Unblock(library.clone()), Unblock(fifo.clone()));
+    std::fs::File::create(dictation.join("models/whisper-base-q5_k_m.gguf"))
+        .unwrap()
+        .set_len(63_786_048)
+        .unwrap();
+    let local = scratch.client();
+    local
+        .send(&relay::set_dictation(
+            json!({"model": "whisper-base-q5_k_m"}),
+        ))
+        .unwrap();
+    assert_eq!(dictation_of(&local).state, EngineState::Unloaded);
+    local.send(&relay::dictation_action("preload")).unwrap();
+    // The reply and the load's own word, in either order.
+    for _ in 0..2 {
+        assert_eq!(dictation_of(&local).state, EngineState::Loading);
+    }
+    let mut devices = relay::dictation_action("devices");
+    devices["id"] = json!("dictation:devices");
+    local.send(&devices).unwrap();
+    // Put off: the reply is how it stands, still loading.
+    assert_eq!(dictation_of(&local).state, EngineState::Loading);
+    std::fs::rename(&library, &fifo).unwrap();
+    std::fs::write(&library, "not a library").unwrap();
+    drop(Unblock(fifo.clone()));
+    // The load's failure is told first; then why the listing failed.
+    let mut failed = None;
+    let error = loop {
+        let message =
+            plain::first_message(&local, Duration::from_secs(10)).expect("no message came");
+        if let Some(status) = relay::parse_dictation_status(&message) {
+            if matches!(status.state, EngineState::Failed(_)) && failed.is_none() {
+                failed = Some(status.state);
+            }
+        } else if message["type"] == "error" {
+            break message;
+        }
+    };
+    assert_eq!(error["id"], "dictation:devices", "{error}");
+    assert!(!error["message"].as_str().unwrap().is_empty(), "{error}");
+    let Some(EngineState::Failed(load)) = failed else {
+        panic!("the load's failure wasn't told first: {failed:?}");
+    };
+    local.send(&relay::dictation()).unwrap();
+    let status = dictation_of(&local);
+    assert_eq!(status.state, EngineState::Failed(load));
+    assert!(status.devices.is_empty());
 }
 
 /// 16 kHz mono 16-bit PCM from a WAV file.
