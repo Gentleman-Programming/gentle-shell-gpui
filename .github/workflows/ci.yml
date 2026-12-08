@@ -83,6 +83,10 @@ jobs:
     needs: test
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    # One prune at a time: two runs listing the same caches would race on delete.
+    concurrency:
+      group: prune-caches
+      cancel-in-progress: false
     permissions:
       actions: write
     env:
@@ -91,7 +95,8 @@ jobs:
     steps:
       - name: Delete superseded Rust caches on main
         run: |
-          gh cache list --ref refs/heads/main --limit 100 --json id,key,createdAt --jq '
+          set -euo pipefail
+          gh cache list --ref refs/heads/main --limit 100 --sort created_at --order desc --json id,key,createdAt --jq '
             [.[] | select(.["key"] | startswith("v0-rust-"))]
             | group_by(.["key"] | split("-") | .[:-2] | join("-"))
             | .[] | sort_by(.createdAt) | .[:-1][] | "\(.id) \(.["key"])"' |
