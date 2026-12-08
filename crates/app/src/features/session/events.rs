@@ -126,9 +126,17 @@ impl SessionView {
             Some(pi_rpc::remote::RECONNECTING) => self.reconnecting = true,
             // Another client answered one of its `gentle-secret` requests:
             // said here, so an answer nobody expected doesn't go unnoticed.
+            // `by` is the server's label for who answered (a device's or a
+            // machine's own name, or the server's "this computer"), shown as
+            // it came: a name, never translated. With none, the app's own
+            // words say so.
             Some(pi_rpc::remote::SECRET_ANSWERED) => {
-                let by = event["by"].as_str().unwrap_or_default();
-                let said = language::text(cx, "secret.answered_from").replace("{}", by);
+                let said = match event["by"].as_str().map(str::trim) {
+                    Some(by) if !by.is_empty() => {
+                        language::text(cx, "secret.answered_from").replace("{}", by)
+                    }
+                    _ => language::text(cx, "secret.answered_elsewhere"),
+                };
                 self.note(said, cx);
             }
             Some("session_info_changed") => {

@@ -1009,6 +1009,7 @@
   "secret.private_tip": "What you type goes only to the command that asked for it; that command decides what to do with it.",
   "secret.waiting": "Waiting for a secret…",
   "secret.answered_from": "Secret answered from {}",
+  "secret.answered_elsewhere": "Secret answered from another device",
   "session.history.blocked": "Send or remove the pasted text and images before recalling a prompt.",
   "session.history.empty": "No matching prompts.",
   "session.history.section": "Prompt history · this agent",

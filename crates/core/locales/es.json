@@ -1009,6 +1009,7 @@
   "secret.private_tip": "Lo que escribas va solo al comando que lo pidió; ese comando decide qué hacer con ello.",
   "secret.waiting": "Esperando un secreto…",
   "secret.answered_from": "Secreto respondido desde {}",
+  "secret.answered_elsewhere": "Secreto respondido desde otro dispositivo",
   "session.history.blocked": "Envía o quita el texto pegado y las imágenes antes de recuperar un prompt.",
   "session.history.empty": "Ningún prompt coincide.",
   "session.history.section": "Historial de prompts · este agente",
