@@ -243,8 +243,9 @@ test('a take that comes to nothing says so', () => {
 
 test('a failure that may pass keeps the audio for Retry, which sends it again', () => {
   assert.equal(passing(refusal(503)), true);
+  assert.equal(passing(refusal(504)), true);
   assert.equal(passing(offline()), true);
-  for (const status of [400, 408, 413, 502, 504]) assert.equal(passing(refusal(status)), false, `${status}`);
+  for (const status of [400, 408, 413, 502]) assert.equal(passing(refusal(status)), false, `${status}`);
   for (const error of [refusal(503, 'a dictation from the phone is under way; try again once it ends'), offline()]) {
     let [flow, effects] = through(start, open(), stop(), encode('AUDIO'), (f) => failed(f, 1, error));
     assert.deepEqual(flow, { take: { n: 1, phase: 'held', audio: 'AUDIO' }, takes: 1, problem: error.message });

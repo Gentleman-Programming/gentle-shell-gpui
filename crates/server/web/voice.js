@@ -192,9 +192,11 @@ export function transcribed(flow, n, text) {
 
 // Whether a failure to transcribe may pass if tried again: the host busy
 // (503: another phone's dictation, dictation busy or stopping, too many
-// large requests) or the network failing on the way. Its audio is kept.
+// large requests), its turn not coming in time (504: the load or run it
+// waited for goes on, so a later try is answered), or the network failing
+// on the way. Its audio is kept.
 export function passing(error) {
-  return error?.status === 503 || Boolean(error?.network);
+  return error?.status === 503 || error?.status === 504 || Boolean(error?.network);
 }
 
 // Take `n`'s transcription failed with `error`: held for Retry when that
