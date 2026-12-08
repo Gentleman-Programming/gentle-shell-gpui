@@ -7,6 +7,7 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
+import { release } from "node:os";
 
 // The app's executable, filled in when the app writes this file.
 const APP = __GENTLE_APP__;
@@ -19,10 +20,30 @@ const OPS = [
 
 type Json = Record<string, unknown>;
 
+const isWsl = process.platform === "linux" &&
+	Boolean(process.env.WSL_DISTRO_NAME || process.env.WSL_INTEROP || /microsoft/i.test(release()));
+
+function pathForAgent(path: string, signal?: AbortSignal): string | Promise<string> {
+	if (!isWsl || !/^(?:[a-z]:[\\/]|\\\\)/i.test(path)) return path;
+	signal?.throwIfAborted();
+	return new Promise((resolve, reject) => {
+		execFile("wslpath", ["-u", path], { signal }, (error, stdout) => {
+			if (error) return reject(error);
+			const converted = stdout.replace(/\r?\n$/, "");
+			if (!converted.startsWith("/") || /[\0\r\n]/.test(converted)) {
+				return reject(new Error("wslpath did not return an absolute Linux path"));
+			}
+			resolve(converted);
+		});
+	});
+}
+
 /** Runs one operation in the app; its `{ok}` or `{error}` answer. */
-function run(op: Json, signal?: AbortSignal): Promise<Json> {
+async function run(op: Json, signal?: AbortSignal): Promise<Json> {
+	const path = pathForAgent(APP, signal);
+	const app = typeof path === "string" ? path : await path;
 	const { promise, resolve, reject } = Promise.withResolvers<Json>();
-	execFile(APP, ["--browser", "--json", JSON.stringify(op)], { signal, maxBuffer: 32 << 20 }, (error, stdout, stderr) => {
+	execFile(app, ["--browser", "--json", JSON.stringify(op)], { signal, maxBuffer: 32 << 20 }, (error, stdout, stderr) => {
 		const text = stdout.trim();
 		if (text) {
 			try {
@@ -78,8 +99,10 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 			if (answer.error) throw new Error(JSON.stringify(answer.error));
 			const ok = (answer.ok ?? {}) as Json;
 			if (p.op === "screenshot" && typeof ok.path === "string") {
-				const data = (await fs.readFile(ok.path)).toString("base64");
-				await fs.rm(ok.path, { force: true });
+				const path = pathForAgent(ok.path, signal);
+				const screenshot = typeof path === "string" ? path : await path;
+				const data = (await fs.readFile(screenshot)).toString("base64");
+				await fs.rm(screenshot, { force: true });
 				return {
 					content: [
 						{ type: "text", text: `Screenshot of ${p.tab} (${ok.width}×${ok.height})` },
