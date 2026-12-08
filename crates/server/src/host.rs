@@ -1896,6 +1896,9 @@ impl Server {
             },
         };
         let client = state.client(number).ok_or(NOT_ATTACHED)?;
+        // Only a program on this machine can tell which of its processes
+        // the agent is (the app finds a `gentle-secret` command's tab).
+        let pid = (client.via == Via::Local).then(|| process.pid());
         if client.attached.iter().any(|a| a.session == session) {
             return Err("this client is already attached to that session".into());
         }
@@ -1917,6 +1920,7 @@ impl Server {
             pending: pending.clone(),
             gate: gate.clone(),
             process: Arc::downgrade(&process),
+            pid,
         };
         client.attached.push(Attachment {
             session: session.clone(),
@@ -2016,6 +2020,9 @@ struct Forwarder {
     pending: Pending,
     gate: Gate,
     process: Weak<PiProcess>,
+    /// The agent's process id, told in the snapshot to a client on this
+    /// machine only.
+    pid: Option<u32>,
 }
 
 impl Forwarder {
@@ -2062,6 +2069,7 @@ impl Forwarder {
                         conversation.clone(),
                         record["data"].clone(),
                         questions,
+                        self.pid,
                     );
                     self.send(&snapshot)?;
                     for record in held {

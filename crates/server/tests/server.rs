@@ -21,8 +21,8 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// `--session <file>`), `get_state` naming its conversation file
 /// `conversation.jsonl` in its folder, `ask` with a confirm dialog whose id
 /// is the command's `tag`, `run` and `settle` with a run's start and end,
-/// `crash` by exiting with 3, and an Agent UI event with the outcome
-/// widget, its `reply` back.
+/// `crash` by exiting with 3, `pid` with its own process id, and an Agent
+/// UI event with the outcome widget, its `reply` back.
 const STAND_IN: &str = r#"#!/bin/sh
 message=${GENTLE_UI_MODE:-hello}
 prev=
@@ -43,6 +43,7 @@ while IFS= read -r line; do
     *'"type":"ask"'*) printf '{"type":"extension_ui_request","id":"%s","method":"confirm","title":"Go?","message":"Sure?"}\n' "$tag" ;;
     *'"type":"run"'*) printf '{"type":"agent_start"}\n' ;;
     *'"type":"settle"'*) printf '{"type":"agent_settled","aborted":false}\n' ;;
+    *'"type":"pid"'*) data="{\"pid\":$$}" ;;
     *gentle:desktop*)
       request=$(printf '%s' "$line" | sed -n 's/.*\\"requestId\\":\\"\([^\\]*\)\\".*/\1/p')
       printf '{"type":"extension_ui_request","id":"d","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"requestId\\":\\"%s\\",\\"ok\\":true,\\"data\\":{\\"jobs\\":[]}}"]}\n' "$request" ;;
@@ -1259,6 +1260,70 @@ fn a_local_client_chooses_how_an_agent_starts_and_restarts_it_under_the_same_id(
     assert!(saved.contains("GENTLE_UI_MODE"), "{saved}");
 }
 
+/// The pid of `session`'s agent, as the stand-in says it, asked by `client`
+/// (attached to it) with request `id`.
+fn agent_pid(client: &Connection, session: &str, id: &str) -> Value {
+    client
+        .send(&relay::request(session, id, json!({"type": "pid"})))
+        .unwrap();
+    let pid = next(client, "response")["record"]["data"]["pid"].clone();
+    assert!(pid.as_u64().is_some_and(|pid| pid > 0), "{pid}");
+    pid
+}
+
+/// T8 R1/R3/R5: a client on this machine (the app, whose `gentle-secret`
+/// looks for the tab whose agent a command runs under) is told the pid of
+/// the session's agent in each snapshot, the new agent's after a restart;
+/// a client over the tailnet, even the machine's owner, never is.
+#[test]
+fn only_this_machines_clients_learn_the_agent_pid_and_a_restart_gives_the_new_one() {
+    let scratch = Scratch::new("pid");
+    let tailscale = stand_in_tailscale(&scratch);
+    tailnet_status(&scratch, json!(null));
+    tailnet_caller(&scratch, 7);
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--tailnet={port}"))
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let local = scratch.client();
+    local
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&local, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    local.send(&relay::attach(&session)).unwrap();
+    let first = next(&local, "snapshot")["pid"].clone();
+    assert_eq!(first, agent_pid(&local, &session, "p1"));
+
+    local
+        .send(&relay::restart(
+            &session,
+            project.to_str().unwrap(),
+            None,
+            None,
+        ))
+        .unwrap();
+    next(&local, "detached");
+    local.send(&relay::attach(&session)).unwrap();
+    let second = next(&local, "snapshot")["pid"].clone();
+    assert_eq!(second, agent_pid(&local, &session, "p2"));
+    assert_ne!(second, first, "the restarted agent is another process");
+
+    let (owner, greeted) = dial_tailnet(port).unwrap();
+    assert!(greeted.unwrap().is_some());
+    owner.send(&relay::attach(&session)).unwrap();
+    let snapshot = next(&owner, "snapshot");
+    assert_eq!(snapshot["messages"][0]["content"], "hello");
+    assert_eq!(snapshot.get("pid"), None, "{snapshot}");
+}
+
 #[test]
 fn an_agent_ui_outcome_reaches_only_the_client_whose_event_it_answers() {
     let scratch = Scratch::new("uievent");
@@ -2020,6 +2085,9 @@ fn phone_access_streams_machines_and_sessions_and_drives_them() {
     assert_eq!(snapshot["messages"][0]["content"], "hello");
     assert_eq!(snapshot["questions"], json!([]));
     assert_eq!(snapshot["state"]["isStreaming"], false);
+    // T8 R5: the hub reaches this machine's sessions as a local client, but
+    // the phone never learns an agent's pid.
+    assert_eq!(snapshot.get("pid"), None, "{snapshot}");
 
     let command = |command: Value| {
         let body = json!({"machine": "this", "session": session, "command": command});

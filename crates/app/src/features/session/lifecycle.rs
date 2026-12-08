@@ -808,6 +808,34 @@ impl SessionView {
             apply_incoming(&this, &rx, cx).await;
         });
     }
+
+    /// Follow the server session `id` as this tab's backend, its records
+    /// applied as `start` applies a followed one's: for tests that play the
+    /// server through the returned session (`deliver`) over a socket pair,
+    /// whose other end is returned to keep it open.
+    #[cfg(all(test, unix))]
+    pub(crate) fn follow_stand_in(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (
+        std::sync::Arc<pi_rpc::remote::RemoteSession>,
+        std::os::unix::net::UnixStream,
+    ) {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let connection =
+            pi_rpc::remote::Connection::plain(pi_rpc::remote::Stream::Unix(ours), "server".into())
+                .unwrap();
+        let (session, rx) = pi_rpc::remote::RemoteSession::new(id);
+        session.attach(std::sync::Arc::new(connection));
+        self.backend.started = true;
+        self.backend.status = BackendStatus::Ready(Link::Remote(session.clone()));
+        self._io = cx.spawn_in(window, async move |this, cx| {
+            apply_incoming(&this, &rx, cx).await;
+        });
+        (session, theirs)
+    }
 }
 
 /// Wait while this machine's server is still being reached (the app just

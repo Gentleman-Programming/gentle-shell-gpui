@@ -7693,3 +7693,36 @@ fn a_snapshot_of_another_conversation_resets_the_view(cx: &mut TestAppContext) {
     snapshot(cx, "d", &finished);
     assert!(kept(cx));
 }
+
+/// T8 R2: only this machine's own server says which local process runs a
+/// tab's agent. A tab following another machine's session (over SSH its
+/// server also takes the app for a local client) never names that pid, so
+/// it can't match a local command's ancestors; the same tab served by this
+/// machine's server does.
+#[cfg(unix)]
+#[gpui::test]
+fn only_a_tab_this_machines_server_serves_names_its_agents_pid(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let snapshot = pi_rpc::remote::relay::snapshot("s", json!([]), json!({}), vec![], Some(4242));
+    let (server, _socket) = view.update_in(cx, |view, window, cx| {
+        view.remote = Some(crate::features::remote::SessionRef {
+            machine: "SHA256:another-machine".into(),
+            machine_name: "laptop".into(),
+            session: "s".into(),
+            title: "s".into(),
+        });
+        view.follow_stand_in("s", window, cx)
+    });
+    server.deliver(&snapshot);
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |view, _| view.backend_pid()), None);
+
+    let (server, _socket) = view.update_in(cx, |view, window, cx| {
+        view.remote = None;
+        view.follow_served(Some("s".into()));
+        view.follow_stand_in("s", window, cx)
+    });
+    server.deliver(&snapshot);
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |view, _| view.backend_pid()), Some(4242));
+}

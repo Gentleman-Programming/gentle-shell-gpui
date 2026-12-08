@@ -838,9 +838,17 @@ impl SessionView {
     }
 
     /// The agent process's id, while it runs: a `gentle-secret` command
-    /// under it belongs to this conversation.
+    /// under it belongs to this conversation. A tab whose agent runs in
+    /// this machine's server has the id the server told it; another
+    /// machine's agent has none here, whatever its server says.
     pub fn backend_pid(&self) -> Option<u32> {
-        self.process().map(|process| process.pid())
+        match self.link()? {
+            state::Link::Local(process) => Some(process.pid()),
+            state::Link::Remote(session) if self.served.is_some() && self.remote.is_none() => {
+                session.pid()
+            }
+            state::Link::Remote(_) => None,
+        }
     }
 
     /// A `gentle-secret` dialog is open here.

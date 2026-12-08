@@ -166,6 +166,8 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc::{Receiver, TryRecvError};
+    #[cfg(unix)]
+    use std::time::Duration;
 
     use gentle_core::secret::{Request, cancelled, confirmed};
     use gpui_kit::{Entity, EntityId, TestAppContext, WeakEntity};
@@ -361,6 +363,184 @@ mod tests {
             assert_eq!(answers.try_recv().unwrap()["error"]["kind"], "closed");
             assert!(!unseen.read(cx).has_secret_dialog());
             assert!(ws.overlay.is_some(), "nothing stepped aside for it");
+        });
+    }
+
+    #[cfg(unix)]
+    const CAPABILITIES: &str = r#"{"op":"capabilities"}"#;
+
+    /// What `secret_request` answers request `id` (`json`) from a command
+    /// whose process and ancestors are `ancestors`, and whether a dialog
+    /// opened; `None` when it waits on the dialog.
+    #[cfg(unix)]
+    fn requested(
+        ws: &mut Workspace,
+        id: u64,
+        ancestors: &[u32],
+        json: &str,
+        window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::Context<Workspace>,
+    ) -> (Option<Value>, bool) {
+        let (reply, answers) = std::sync::mpsc::channel();
+        let request = Request::parse(json).unwrap();
+        let opened = ws.secret_request(id, ancestors, request, reply, window, cx);
+        (answers.try_recv().ok(), opened)
+    }
+
+    /// The server's snapshot of session `id`, naming its agent's `pid` as
+    /// the server tells this machine's clients (`None`: an older server).
+    #[cfg(unix)]
+    fn snapshot(id: &str, pid: Option<u32>) -> Value {
+        pi_rpc::remote::relay::snapshot(
+            id,
+            serde_json::json!([]),
+            serde_json::json!({}),
+            vec![],
+            pid,
+        )
+    }
+
+    /// An agent tab whose agent runs in this machine's server (`Link::Remote`
+    /// to session "s"), as local tabs do; the returned session plays the
+    /// server, the socket keeps its connection open.
+    #[cfg(unix)]
+    fn served_tab(
+        ws: &mut Workspace,
+        saved: &SavedPane,
+        window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::Context<Workspace>,
+    ) -> (
+        (PaneId, Entity<SessionView>),
+        std::sync::Arc<pi_rpc::remote::RemoteSession>,
+        std::os::unix::net::UnixStream,
+    ) {
+        let agent = agent_tab(ws, saved, window, cx);
+        let (server, socket) = agent.1.update(cx, |s, cx| {
+            s.follow_served(Some("s".into()));
+            s.follow_stand_in("s", window, cx)
+        });
+        (agent, server, socket)
+    }
+
+    /// T8 R1: a `gentle-secret` run under the agent of a tab served by this
+    /// machine's server (its process isn't the app's child, but the server
+    /// says its pid) opens the dialog in that tab, not `no_session`.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_command_under_a_served_tabs_agent_opens_its_dialog_there(cx: &mut TestAppContext) {
+        let _count = crate::platform::instance::SECRET_COUNT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = Root::new("served");
+        let saved = root.saved();
+        let space = Space::new("A".into(), root.0.clone());
+        let (window, ws) = workspace_window(cx, vec![space], 0);
+        let (agent, _server, _socket) = in_workspace(cx, window, &ws, |ws, window, cx| {
+            let (agent, server, socket) = served_tab(ws, &saved, window, cx);
+            server.deliver(&snapshot("s", Some(4242)));
+            (agent, server, socket)
+        });
+        cx.run_until_parked();
+        in_workspace(cx, window, &ws, |ws, window, cx| {
+            // The command, under a shell under the agent.
+            let (answer, opened) = requested(ws, 1, &[7001, 7000, 4242, 1], ASK, window, cx);
+            assert_eq!(answer, None, "it waits on the dialog");
+            assert!(opened);
+            assert!(agent.1.read(cx).has_secret_dialog());
+            agent.1.update(cx, |s, cx| s.cancel_secret(window, cx));
+        });
+    }
+
+    /// T8 R3: once the served tab's agent restarted (the server detaches the
+    /// tab, which attaches again for the new agent's snapshot), commands
+    /// under the new agent find the tab and the old agent's pid finds none.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn after_its_agent_restarts_only_the_new_agents_commands_find_the_tab(cx: &mut TestAppContext) {
+        let root = Root::new("restart");
+        let saved = root.saved();
+        let space = Space::new("A".into(), root.0.clone());
+        let (window, ws) = workspace_window(cx, vec![space], 0);
+        let (_agent, server, _socket) = in_workspace(cx, window, &ws, |ws, window, cx| {
+            served_tab(ws, &saved, window, cx)
+        });
+        server.deliver(&snapshot("s", Some(4242)));
+        server.deliver(&pi_rpc::remote::relay::detached(
+            "s",
+            "the session's agent restarted",
+        ));
+        cx.run_until_parked();
+        in_workspace(cx, window, &ws, |ws, window, cx| {
+            let (answer, _) = requested(ws, 1, &[7000, 4242], CAPABILITIES, window, cx);
+            assert_eq!(answer.unwrap()["error"]["kind"], "no_session");
+        });
+        server.deliver(&snapshot("s", Some(4343)));
+        cx.run_until_parked();
+        in_workspace(cx, window, &ws, |ws, window, cx| {
+            let (answer, _) = requested(ws, 2, &[7000, 4343], CAPABILITIES, window, cx);
+            assert_eq!(answer, Some(gentle_core::secret::capabilities()));
+            let (answer, _) = requested(ws, 3, &[7000, 4242], CAPABILITIES, window, cx);
+            assert_eq!(answer.unwrap()["error"]["kind"], "no_session");
+        });
+    }
+
+    /// T8 R4: a served tab whose server is older than the agent's pid in its
+    /// snapshot answers as before: `no_session`, nothing opened.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_served_tab_of_an_older_server_still_answers_no_session(cx: &mut TestAppContext) {
+        let root = Root::new("older");
+        let saved = root.saved();
+        let space = Space::new("A".into(), root.0.clone());
+        let (window, ws) = workspace_window(cx, vec![space], 0);
+        let (agent, server, _socket) = in_workspace(cx, window, &ws, |ws, window, cx| {
+            served_tab(ws, &saved, window, cx)
+        });
+        server.deliver(&snapshot("s", None));
+        cx.run_until_parked();
+        in_workspace(cx, window, &ws, |ws, window, cx| {
+            for (id, json) in [(1, CAPABILITIES), (2, ASK)] {
+                let (answer, opened) = requested(ws, id, &[7000, 4242, 1], json, window, cx);
+                assert_eq!(answer.unwrap()["error"]["kind"], "no_session", "{json}");
+                assert!(!opened);
+            }
+            assert!(!agent.1.read(cx).has_secret_dialog());
+        });
+    }
+
+    /// T8 R6: a tab running its own agent (`Link::Local`, a WSL or command
+    /// backend) still finds the commands under its process.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_tab_running_its_own_agent_still_finds_its_commands(cx: &mut TestAppContext) {
+        let root = Root::new("own");
+        let saved = root.saved();
+        let space = Space::new("A".into(), root.0.clone());
+        let (window, ws) = workspace_window(cx, vec![space], 0);
+        let spec = pi_rpc::LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "cat >/dev/null".into()],
+            cwd: root.0.clone(),
+            env: Vec::new(),
+            launcher: "/bin/sh".into(),
+            bundled: None,
+        };
+        let agent = in_workspace(cx, window, &ws, |ws, window, cx| {
+            let agent = agent_tab(ws, &saved, window, cx);
+            agent
+                .1
+                .update(cx, |s, cx| s.start_stand_in(&spec, window, cx));
+            agent
+        });
+        in_workspace(cx, window, &ws, |ws, window, cx| {
+            let pid = agent.1.read(cx).process().unwrap().pid();
+            let (answer, _) = requested(ws, 1, &[7000, pid], CAPABILITIES, window, cx);
+            assert_eq!(answer, Some(gentle_core::secret::capabilities()));
+            let (answer, _) = requested(ws, 2, &[7000, pid + 1], CAPABILITIES, window, cx);
+            assert_eq!(answer.unwrap()["error"]["kind"], "no_session");
+            agent
+                .1
+                .update(cx, |s, _| s.process().unwrap().shutdown(Duration::ZERO));
         });
     }
 
