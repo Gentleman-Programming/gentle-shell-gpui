@@ -5,7 +5,9 @@
 
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use pi_rpc::remote::dictation::{MAX_AUDIO_BASE64, encode_pcm16};
@@ -118,6 +120,7 @@ fn spoken(samples: usize) -> String {
 
 /// What the stand-in answers for `samples` of silence in no language
 /// chosen: its text, and how long that audio is.
+#[cfg(unix)]
 fn heard(samples: usize) -> (u16, Value) {
     (
         200,
@@ -127,6 +130,7 @@ fn heard(samples: usize) -> (u16, Value) {
 }
 
 /// Every file under `state` but the stand-in's signals, sorted.
+#[cfg(unix)]
 fn files(state: &Path) -> Vec<PathBuf> {
     fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap().flatten() {

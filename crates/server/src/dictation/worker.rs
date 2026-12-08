@@ -1339,7 +1339,7 @@ impl Killer {
 
     /// The process id of the worker it kills, until that worker is
     /// stopped.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn pid(&self) -> Option<u32> {
         self.0
             .lock()
@@ -1723,7 +1723,7 @@ impl WorkerProcess {
     }
 
     /// [`Self::stop`], then `reaped` once the worker is gone.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn stop_and(&mut self, reaped: impl FnOnce() + Send + 'static) -> String {
         self.stop_then(reaped, |_| {})
     }
