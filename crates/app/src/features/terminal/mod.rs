@@ -3,6 +3,9 @@
 
 mod colors;
 mod keys;
+// Wired to modifier-click by the follow-up change for #630.
+#[allow(dead_code)]
+mod links;
 
 pub(crate) use keys::{CONTEXT as KEY_CONTEXT, SendKeystroke, shortcut_catalog};
 
