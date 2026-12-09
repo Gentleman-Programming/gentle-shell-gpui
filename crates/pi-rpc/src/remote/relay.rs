@@ -101,8 +101,10 @@
 //!     declining, not an answer ([`declines`]): while others still show
 //!     the request, it gets `secret_gone` and they keep it. The last one
 //!     showing it declining has it sent again to the others still there
-//!     (above); with none, that declining answer ends it, so the asker gets
-//!     it and the command isn't left waiting for a dialog nobody shows.
+//!     (above); with none, it goes on waiting if the clients showing it had
+//!     left (they may come back), and otherwise that declining answer ends
+//!     it, so the asker gets it and the command isn't left waiting for a
+//!     dialog nobody shows.
 //!     Nobody is told it was answered. A `bad_request` is about the request
 //!     itself, the same for every client: it wins.
 //!   - One from a client that isn't the owner's is refused (`error`).

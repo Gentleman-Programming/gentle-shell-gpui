@@ -4520,12 +4520,13 @@ fn the_last_client_declining_a_secret_ends_it_with_that_answer() {
 }
 
 /// A tab declines a request (`busy`) while another client (a phone) still
-/// shows it; when the phone leaves, nobody shows it any more, so it is
-/// offered again to the tab, still attached. Still busy, the tab declines
-/// again, and being the last its answer ends the request; free by then, its
-/// answer reaches the asker.
+/// shows it; when the phone leaves (its screen goes off), nobody shows it
+/// any more, so it is offered again to the tab, still attached. Free by
+/// then, the tab's answer reaches the asker; still busy, it declines again,
+/// and the request goes on waiting for the phone that left, which is shown
+/// it again when it comes back and answers it.
 #[test]
-fn a_secret_nobody_shows_any_more_is_offered_again_to_a_client_that_declined_it() {
+fn a_secret_nobody_shows_any_more_is_offered_again_and_waits_for_the_one_that_left() {
     let (scratch, _client, session, endpoint, token, request) = ready_to_ask("secret-again");
     let tab = scratch.client();
     attach(&tab, &session, true);
@@ -4533,7 +4534,8 @@ fn a_secret_nobody_shows_any_more_is_offered_again_to_a_client_that_declined_it(
     let asking = asker(&endpoint);
     let busy = json!({"error": {"kind": "busy", "message": "a dialog is already open"}});
     let free = json!({"ok": {"value": "FROM-THE-TAB", "toggle": false}});
-    for (ask, answer) in [("1", &busy), ("2", &free)] {
+    let from_phone = json!({"ok": {"value": "FROM-THE-PHONE", "toggle": false}});
+    for (ask, again, answer) in [("1", &free, &free), ("2", &busy, &from_phone)] {
         attach(&phone, &session, true);
         asking
             .send(&relay::secret_ask(&session, &token, ask, &request))
@@ -4546,10 +4548,26 @@ fn a_secret_nobody_shows_any_more_is_offered_again_to_a_client_that_declined_it(
 
         phone.send(&relay::detach(&session)).unwrap();
         next(&phone, "detached");
-        let again = next(&tab, "secret");
-        assert_eq!((&again["id"], &again["request"]), (&json!(id), &request));
-        tab.send(&relay::secret_answer(&session, &id, answer))
+        let offered = next(&tab, "secret");
+        assert_eq!(
+            (&offered["id"], &offered["request"]),
+            (&json!(id), &request)
+        );
+        tab.send(&relay::secret_answer(&session, &id, again))
             .unwrap();
+        if again == &busy {
+            assert_eq!(next(&tab, "secret_gone")["id"], id.as_str());
+            let waiting = until_listed(&asking);
+            assert!(
+                waiting.iter().all(|m| m["type"] != "secret_answer"),
+                "a request the phone left ended: {waiting:?}"
+            );
+            attach(&phone, &session, true);
+            assert_eq!(next(&phone, "secret")["id"], id.as_str());
+            phone
+                .send(&relay::secret_answer(&session, &id, answer))
+                .unwrap();
+        }
         let answered = next(&asking, "secret_answer");
         assert_eq!(
             (&answered["id"], &answered["answer"]),

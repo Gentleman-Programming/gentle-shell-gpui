@@ -342,7 +342,7 @@ How a session's `gentle-secret` requests reach the owner and come back. This is 
 - The first answer (`secret_answer`) goes to the asking command alone; any later one is dropped.
 - A client's `{"error"}` answer (it is busy with another dialog, has no tab for the session, its dialog went) is that client declining, not the answer:
   - while others still show the request, it hears `secret_gone` and they keep it;
-  - when it was the last one showing it, the request is offered again to the other clients still attached taking secrets (see Waiting); with none, that declining answer ends it, so the command gets it instead of waiting for a dialog nobody shows. Nobody hears it was answered.
+  - when it was the last one showing it, the request is offered again to the other clients still attached taking secrets (see Waiting); with none, it goes on waiting if the clients asked had left (a phone whose screen went off may come back), and otherwise that declining answer ends it, so the command gets it instead of waiting for a dialog nobody shows. Nobody hears it was answered.
 - Only `bad_request`, which is about the request itself, ends it as an answer whoever sends it.
 - The session's other clients taking secrets hear who answered (`secret_answered`), never what, and then, those asked, `secret_gone`. `"by"` is:
   - the name a client on the server's machine gives itself: "this computer" for the app (or when it names nothing), "Phone" for the phone;
@@ -353,8 +353,8 @@ How a session's `gentle-secret` requests reach the owner and come back. This is 
 
 **Waiting**
 
-- Once nobody shows it any more (the clients asked left, or the last one declined), it is offered again, once, to every client still attached taking secrets, one that declined it earlier included (never the asking command). One that declines again, being the last, ends it with its answer.
-- With nobody to show it, or once the clients asked left and nobody is left to offer it again to, the request waits for the next client that attaches taking secrets (sent right after that client's snapshot; its answer counts), and the session reads `waiting`.
+- Once nobody shows it any more (the clients asked left, or the last one declined), it is offered again, once, to every client still attached taking secrets, one that declined it earlier included (never the asking command). One that declines again, being the last, ends it with its answer, unless the clients asked had left: then it goes on waiting for them.
+- With nobody to show it, or once the clients asked left and nobody is left to offer it again to (or those offered it decline), the request waits for the next client that attaches taking secrets (sent right after that client's snapshot; its answer counts), and the session reads `waiting`.
 - No time limit: it waits as long as the command does (its keepalive holds the connection).
 - It ends when answered; when the command leaves (each client asked hears `secret_gone`, and its dialog closes); or when the agent that asked stops or restarts (answered `closed`, as is at once a request asked while that agent is being stopped).
 - The server ending an attachment asked (the agent restarting or exiting, the session closing) sends that client `secret_gone` before `detached`.

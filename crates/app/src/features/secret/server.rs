@@ -6,7 +6,8 @@
 //! client that can't show it (`{"error"}`, say `busy`) declines: the others
 //! still showing it keep it, and when the last one declines the server
 //! offers it again to the session's other clients still there taking
-//! secrets, or, with none, sends that client's error back as the answer.
+//! secrets, or, with none, sends that client's error back as the answer
+//! (unless the clients that showed it had left: then it goes on waiting).
 //! With none showing it right now, the request waits for one (the session
 //! reads `waiting`, so the phone is notified), and so does this command: it
 //! has no "nobody to ask" shortcut and no time limit of its own besides
@@ -113,8 +114,8 @@ impl Route {
 /// kind when it refuses the request (`no_session` when it names none),
 /// `closed` when it closes before answering or ends the request itself
 /// (the agent that asked stopped or restarted first), the last client's
-/// own error when every client shown it declined (`busy` from a tab already
-/// showing a dialog), `timeout` when `capabilities` takes too long.
+/// own error when every client shown it declined and none had left (`busy`
+/// from a lone tab already showing a dialog), `timeout` when `capabilities` takes too long.
 pub fn ask(at: &Server, request: &Value) -> Result<Value, Value> {
     let mut stream = connect_endpoint(&at.endpoint).map_err(|e| {
         error(

@@ -436,8 +436,9 @@ fn a_dialog_closing_after_its_request_left_sends_nothing(cx: &mut TestAppContext
 }
 
 /// A request the window can't take (its queue full) is answered `closed`
-/// without touching a dialog already shown under the same id: that
-/// dialog's answer still goes back.
+/// without touching a dialog already shown under the same id: the app still
+/// sends that dialog's answer back. (The server may already have taken the
+/// `closed` as this client declining; this shows the app's side only.)
 #[gpui_kit::test]
 fn a_request_the_window_cant_take_leaves_the_dialog_shown_under_its_id(cx: &mut TestAppContext) {
     let scratch = Scratch::new("secrets-full");

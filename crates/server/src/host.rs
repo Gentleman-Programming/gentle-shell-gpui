@@ -55,9 +55,11 @@
 //! - Once nobody shows it any more (the clients showing it left, or the
 //!   last one declined), it is offered again, once, to each client still
 //!   attached taking secrets, one that declined it earlier included; one
-//!   declining again, the last, ends it.
+//!   declining again, the last, ends it, unless the clients showing it had
+//!   left (a phone whose screen went off): then it goes on waiting for
+//!   them.
 //! - With none attached, or once those shown it left and nobody is left to
-//!   offer it again to, the request waits: the session reads `waiting` (so
+//!   offer it again to (or all those decline it), the request waits: the session reads `waiting` (so
 //!   the phone's notifications say it needs you) and each attachment that
 //!   takes secrets is shown it after its snapshot, until it is answered,
 //!   its asker leaves or the agent that asked stops. At most
@@ -477,6 +479,11 @@ struct Asked {
     /// The clients it was offered again to, or that declined it last, since
     /// it was last shown to a client attaching ([`Asked::offer_again`]).
     offered_again: Vec<u64>,
+    /// The clients showing it left (a phone whose screen went off), so it
+    /// waits for one to come back rather than end when the clients it is
+    /// offered again to decline it; cleared when it is shown to a client
+    /// attaching, which answers for itself.
+    shower_left: bool,
 }
 
 impl Asked {
@@ -774,6 +781,7 @@ impl State {
             let asker = self.clients.iter().find(|c| c.number == asked.asker);
             if live && asker.is_some() {
                 if was_shown && asked.shown.is_empty() {
+                    asked.shower_left = true;
                     asked.offer_again(&self.clients);
                 }
                 return true;
@@ -1832,6 +1840,7 @@ impl Server {
             asker_id: id.to_string(),
             shown,
             offered_again: Vec::new(),
+            shower_left: false,
         });
         state.touched(session);
         Ok(None)
@@ -1867,6 +1876,7 @@ impl Server {
                 let _ = client.connection.send(&message);
                 asked.shown.push(number);
                 asked.offered_again.clear();
+                asked.shower_left = false;
             }
         }
     }
@@ -1879,8 +1889,9 @@ impl Server {
     /// declining: while others still show the request, it is told it's gone
     /// and they keep it. When it was the last one showing it, the request
     /// is offered again to the clients still attached taking secrets
-    /// ([`Asked::offer_again`]); with none left to offer it to, that
-    /// declining answer ends it. Any other answer from the owner's clients
+    /// ([`Asked::offer_again`]); with none left to offer it to, it waits
+    /// for the clients showing it that left to come back, if they left
+    /// ([`Asked::shower_left`]), and that declining answer ends it otherwise. Any other answer from the owner's clients
     /// is dropped, unanswered; one from anybody else is refused.
     fn answer_secret(
         &self,
@@ -1915,16 +1926,18 @@ impl Server {
             asked.shown.retain(|shown| *shown != number);
             // Others still show it: this client only steps aside. The last
             // one declining offers it again to the others still there (one
-            // that declined while another showed it may be free now); with
-            // nobody to offer it to (a lone tab already showing a dialog
-            // says `busy`), its answer ends it, or it would wait unseen.
+            // that declined while another showed it may be free now). With
+            // nobody to offer it to, it waits for the clients showing it that
+            // left to come back, if they left; otherwise (a lone tab already
+            // showing a dialog says `busy`) this answer ends it, or it would
+            // wait unseen.
             if asked.shown.is_empty() {
                 if !asked.offered_again.contains(&number) {
                     asked.offered_again.push(number);
                 }
                 asked.offer_again(clients);
             }
-            if !asked.shown.is_empty() {
+            if !asked.shown.is_empty() || asked.shower_left {
                 let gone = wire::secret_gone(session, id);
                 if let Some(client) = state.client(number) {
                     let _ = client.connection.send(&gone);
