@@ -38,7 +38,9 @@
 //!   directly on their connections (never through the forwarders, which
 //!   every attachment shares), and the first answer to the asker alone. A
 //!   client's `{"error"}` answer is it declining ([`wire::declines`]): the
-//!   others still may answer.
+//!   others still showing it keep it; the last one declining has it
+//!   offered again (below) or, with nobody to offer it to, ends it with
+//!   that answer.
 //! - Only the owner's clients take secrets or answer them
 //!   ([`Via::owner`]): this machine's programs, paired devices and the
 //!   owner over the tailnet; someone else the tailnet policy lets in never
@@ -50,11 +52,15 @@
 //!   agent's tree first (reparented, double-forked, `setsid`) passes, and
 //!   where the kernel doesn't name the peer (Windows, Linux architectures
 //!   [`local::peer`] doesn't know) no client is told apart.
-//! - With none attached, or once every one asked left or declined, the
-//!   request waits: the session reads `waiting` (so the phone's
-//!   notifications say it needs you) and each attachment that takes
-//!   secrets is shown it after its snapshot, until it is answered, its
-//!   asker leaves or the agent that asked stops. At most
+//! - Once nobody shows it any more (the clients showing it left, or the
+//!   last one declined), it is offered again, once, to each client still
+//!   attached taking secrets, one that declined it earlier included; one
+//!   declining again, the last, ends it.
+//! - With none attached, or once those shown it left and nobody is left to
+//!   offer it again to, the request waits: the session reads `waiting` (so
+//!   the phone's notifications say it needs you) and each attachment that
+//!   takes secrets is shown it after its snapshot, until it is answered,
+//!   its asker leaves or the agent that asked stops. At most
 //!   [`wire::SECRET_PENDING_LIMIT`] wait per session.
 //! - An attachment asked that ends before an answer hears the request is
 //!   gone. Once answered, the session's other clients taking secrets hear
@@ -468,6 +474,35 @@ struct Asked {
     asker_id: String,
     /// The clients it was shown to that may still answer.
     shown: Vec<u64>,
+    /// The clients it was offered again to, or that declined it last, since
+    /// it was last shown to a client attaching ([`Asked::offer_again`]).
+    offered_again: Vec<u64>,
+}
+
+impl Asked {
+    /// Nobody shows it any more: offer it again to each client still
+    /// attached to its session taking secrets, never its asker nor one in
+    /// `offered_again`. A client that declined it while another showed it
+    /// gets another chance; one that declines again, the last, ends it
+    /// ([`Server::answer_secret`]), so two busy clients can't hand it back
+    /// and forth.
+    fn offer_again(&mut self, clients: &[Client]) {
+        let message = wire::secret(&self.session, &self.id, &self.request);
+        for client in clients {
+            let attached = client
+                .attached
+                .iter()
+                .any(|a| a.secrets && a.session == self.session);
+            if attached
+                && client.number != self.asker
+                && !self.offered_again.contains(&client.number)
+            {
+                let _ = client.connection.send(&message);
+                self.offered_again.push(client.number);
+                self.shown.push(client.number);
+            }
+        }
+    }
 }
 
 struct Session {
@@ -709,13 +744,16 @@ impl State {
     /// its own) is told it's gone for it, so its dialog closes; one whose
     /// asker left, or whose agent stopped or was replaced, ends, each
     /// client it was shown to is told and an asker still there is answered
-    /// `closed`. One shown to nobody any more waits for the next attachment
-    /// that takes secrets. Its session's activity follows. Called after
-    /// clients, attachments or agents go.
+    /// `closed`. One the last clients showing it left is offered again to
+    /// those still attached taking secrets ([`Asked::offer_again`]); with
+    /// none, it waits for the next attachment that takes secrets. Its
+    /// session's activity follows. Called after clients, attachments or
+    /// agents go.
     fn settle_secrets(&mut self) {
         let mut asked = std::mem::take(&mut self.asked);
         let mut ended = Vec::new();
         asked.retain_mut(|asked| {
+            let was_shown = !asked.shown.is_empty();
             asked.shown.retain(|number| {
                 let Some(client) = self.clients.iter().find(|c| c.number == *number) else {
                     return false;
@@ -735,6 +773,9 @@ impl State {
             });
             let asker = self.clients.iter().find(|c| c.number == asked.asker);
             if live && asker.is_some() {
+                if was_shown && asked.shown.is_empty() {
+                    asked.offer_again(&self.clients);
+                }
                 return true;
             }
             let gone = wire::secret_gone(&asked.session, &asked.id);
@@ -1790,6 +1831,7 @@ impl Server {
             asker: number,
             asker_id: id.to_string(),
             shown,
+            offered_again: Vec::new(),
         });
         state.touched(session);
         Ok(None)
@@ -1797,8 +1839,9 @@ impl Server {
 
     /// Attachment `serial` of client `number` sent its snapshot: one that
     /// takes secrets shows them from now on, and is shown each request of
-    /// its session that waits (never one its own client asked); one whose
-    /// offer was refused is told why.
+    /// its session that waits (never one its own client asked), and anybody
+    /// may be offered such a request again from then on
+    /// ([`Asked::offer_again`]); one whose offer was refused is told why.
     fn secrets_ready(&self, number: u64, serial: u64) {
         let mut state = self.state.lock().unwrap();
         let State { clients, asked, .. } = &mut *state;
@@ -1823,6 +1866,7 @@ impl Server {
                 let message = wire::secret(session, &asked.id, &asked.request);
                 let _ = client.connection.send(&message);
                 asked.shown.push(number);
+                asked.offered_again.clear();
             }
         }
     }
@@ -1832,10 +1876,12 @@ impl Server {
     /// alone; the session's other clients taking secrets are told who
     /// answered ([`answered_by`]), and those it was shown to that
     /// it's gone. An `{"error"}` answer ([`wire::declines`]) is that client
-    /// declining: it is told it's gone and the request waits on for the
-    /// others (and, shown to nobody, for the next attachment that takes
-    /// secrets). Any other answer from the owner's clients is dropped,
-    /// unanswered; one from anybody else is refused.
+    /// declining: while others still show the request, it is told it's gone
+    /// and they keep it. When it was the last one showing it, the request
+    /// is offered again to the clients still attached taking secrets
+    /// ([`Asked::offer_again`]); with none left to offer it to, that
+    /// declining answer ends it. Any other answer from the owner's clients
+    /// is dropped, unanswered; one from anybody else is refused.
     fn answer_secret(
         &self,
         number: u64,
@@ -1864,11 +1910,21 @@ impl Server {
         };
         let refused = answer.get("error").is_some();
         if wire::declines(answer) {
-            state.asked[at].shown.retain(|shown| *shown != number);
+            let State { clients, asked, .. } = &mut *state;
+            let asked = &mut asked[at];
+            asked.shown.retain(|shown| *shown != number);
             // Others still show it: this client only steps aside. The last
-            // one declining (a lone tab already showing a dialog says
-            // `busy`) ends it with that answer, or it would wait unseen.
-            if !state.asked[at].shown.is_empty() {
+            // one declining offers it again to the others still there (one
+            // that declined while another showed it may be free now); with
+            // nobody to offer it to (a lone tab already showing a dialog
+            // says `busy`), its answer ends it, or it would wait unseen.
+            if asked.shown.is_empty() {
+                if !asked.offered_again.contains(&number) {
+                    asked.offered_again.push(number);
+                }
+                asked.offer_again(clients);
+            }
+            if !asked.shown.is_empty() {
                 let gone = wire::secret_gone(session, id);
                 if let Some(client) = state.client(number) {
                     let _ = client.connection.send(&gone);

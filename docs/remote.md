@@ -340,7 +340,10 @@ How a session's `gentle-secret` requests reach the owner and come back. This is 
 **Answering**
 
 - The first answer (`secret_answer`) goes to the asking command alone; any later one is dropped.
-- A client's `{"error"}` answer (it is busy with another dialog, has no tab for the session, its dialog went) is that client declining, not the answer: it hears `secret_gone`, and the request waits on for the others. Only `bad_request`, which is about the request itself, ends it as an answer.
+- A client's `{"error"}` answer (it is busy with another dialog, has no tab for the session, its dialog went) is that client declining, not the answer:
+  - while others still show the request, it hears `secret_gone` and they keep it;
+  - when it was the last one showing it, the request is offered again to the other clients still attached taking secrets (see Waiting); with none, that declining answer ends it, so the command gets it instead of waiting for a dialog nobody shows. Nobody hears it was answered.
+- Only `bad_request`, which is about the request itself, ends it as an answer whoever sends it.
 - The session's other clients taking secrets hear who answered (`secret_answered`), never what, and then, those asked, `secret_gone`. `"by"` is:
   - the name a client on the server's machine gives itself: "this computer" for the app (or when it names nothing), "Phone" for the phone;
   - a paired device's name as it paired;
@@ -350,7 +353,8 @@ How a session's `gentle-secret` requests reach the owner and come back. This is 
 
 **Waiting**
 
-- With nobody to show it, or once everyone asked left or declined, the request waits for the next client that attaches taking secrets (sent right after that client's snapshot; its answer counts), and the session reads `waiting`.
+- Once nobody shows it any more (the clients asked left, or the last one declined), it is offered again, once, to every client still attached taking secrets, one that declined it earlier included (never the asking command). One that declines again, being the last, ends it with its answer.
+- With nobody to show it, or once the clients asked left and nobody is left to offer it again to, the request waits for the next client that attaches taking secrets (sent right after that client's snapshot; its answer counts), and the session reads `waiting`.
 - No time limit: it waits as long as the command does (its keepalive holds the connection).
 - It ends when answered; when the command leaves (each client asked hears `secret_gone`, and its dialog closes); or when the agent that asked stops or restarts (answered `closed`, as is at once a request asked while that agent is being stopped).
 - The server ending an attachment asked (the agent restarting or exiting, the session closing) sends that client `secret_gone` before `detached`.
@@ -375,6 +379,7 @@ How a session's `gentle-secret` requests reach the owner and come back. This is 
 
 - A process that left the agent's process tree before connecting: reparented when its parent exited (a backgrounded subshell), a double fork, `setsid` under a service manager.
 - A same-user process reaching the owner's other ways in: the tailnet listener as the owner, or the phone page with its secret prefix, which it can read from the owner's files.
+- On a host whose `/proc` is mounted with `hidepid`, a program of the owner's started through `sudo`, `doas` or `pkexec` (another account's process in its line of parents, which the walk can't read past): it counts as the owner's.
 - Where the kernel doesn't name the process that connected: Windows (its local endpoint is a loopback port) and Linux architectures the server doesn't know the number of `SO_PEERCRED` for (it knows x86, x86-64, ARM, AArch64, RISC-V 64, LoongArch64 and s390x). There every local client counts as the owner's.
 
 ### What a machine's connection goes through

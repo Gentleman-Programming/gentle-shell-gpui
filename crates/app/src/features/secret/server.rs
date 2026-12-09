@@ -2,10 +2,14 @@
 //! started: the request goes to that server, presenting the token it gave
 //! the agent (`GENTLE_SHELL_SERVER_SECRET`, `<session>:<token>`), at the
 //! endpoint it named (`GENTLE_SHELL_SERVER_ENDPOINT`). The server hands it
-//! to the apps showing that session and sends back the first answer; with
-//! none showing it right now, the request waits for one (the session reads
-//! `waiting`, so the phone is notified), and so does this command: it has
-//! no "nobody to ask" shortcut and no time limit of its own besides
+//! to the apps showing that session and sends back the first answer. A
+//! client that can't show it (`{"error"}`, say `busy`) declines: the others
+//! still showing it keep it, and when the last one declines the server
+//! offers it again to the session's other clients still there taking
+//! secrets, or, with none, sends that client's error back as the answer.
+//! With none showing it right now, the request waits for one (the session
+//! reads `waiting`, so the phone is notified), and so does this command: it
+//! has no "nobody to ask" shortcut and no time limit of its own besides
 //! `capabilities`, which the server answers at once. The answer line is
 //! read into a buffer of ours, wiped once parsed.
 
@@ -108,8 +112,9 @@ impl Route {
 /// this command couldn't keep its connection alive), the server's own
 /// kind when it refuses the request (`no_session` when it names none),
 /// `closed` when it closes before answering or ends the request itself
-/// (the agent that asked stopped or restarted first), `timeout` when
-/// `capabilities` takes too long.
+/// (the agent that asked stopped or restarted first), the last client's
+/// own error when every client shown it declined (`busy` from a tab already
+/// showing a dialog), `timeout` when `capabilities` takes too long.
 pub fn ask(at: &Server, request: &Value) -> Result<Value, Value> {
     let mut stream = connect_endpoint(&at.endpoint).map_err(|e| {
         error(
@@ -166,8 +171,9 @@ fn wait(stream: &mut LocalStream, line: &mut Vec<u8>) -> Result<Value, Value> {
             continue;
         }
         match message["type"].as_str() {
-            // The server's own `{"error"}` answer (the request ended
-            // unanswered) is an error, never the user's answer.
+            // An `{"error"}` answer is an error, never the user's answer:
+            // the server's own (the request ended unanswered) or the last
+            // client's that declined it (a tab busy with another dialog).
             Some("secret_answer") if message["answer"].get("error").is_some() => {
                 return Err(message["answer"].take());
             }
@@ -349,7 +355,7 @@ mod tests {
         assert_eq!(asked, wire::secret_ask("s1", "t0k", "1", &request()));
     }
 
-    /// A4: every way the server can't deliver an answer is a JSON error:
+    /// Every way the server can't deliver an answer is a JSON error:
     /// its own answer (the agent that asked stopped first), it refuses the
     /// token, it closes, or none runs at the endpoint.
     #[test]
@@ -359,7 +365,7 @@ mod tests {
         let server = serve(&folder.endpoint(), move |stream| {
             writeln!(stream, "{failed}").unwrap();
         });
-        // C10 R2-002: an error, never passed off as the user's answer.
+        // An error, never passed off as the user's answer.
         let answer = ask(&at(&folder), &request()).unwrap_err();
         assert_eq!(answer, error("closed", "the agent stopped"));
         server.join().unwrap();
@@ -380,7 +386,7 @@ mod tests {
         );
         server.join().unwrap();
 
-        // C10 R2-001/R4-002: the server's own kind, when it names one.
+        // The server's own kind, when it names one.
         let folder = Folder::new("kind");
         let server = serve(&folder.endpoint(), |stream| {
             let refused = json!({"type": "error", "session": "s1", "id": "1",
@@ -402,8 +408,7 @@ mod tests {
         assert_eq!(unreached["error"]["kind"], "no_app");
     }
 
-    /// C10 R4-001: a keepalive that can't start is an error that says so,
-    /// which `ask` returns before the request is sent.
+    /// A keepalive that can't start is an error that says so.
     #[test]
     fn a_keepalive_that_cant_start_is_a_clear_error() {
         let refused = keep_alive(Err(std::io::Error::other("no copy"))).unwrap_err();
@@ -421,7 +426,7 @@ mod tests {
 mod choice {
     use super::{Route, Server};
 
-    /// A7: without the server's variable a command takes the app's own way
+    /// Without the server's variable a command takes the app's own way
     /// (instance IPC); with it, the server's, and a variable that isn't
     /// `<session>:<token>` with an endpoint is an error, never the app's
     /// way.

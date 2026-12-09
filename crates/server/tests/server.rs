@@ -1296,7 +1296,7 @@ fn agent_pid(client: &Connection, session: &str, id: &str) -> Value {
     pid
 }
 
-/// T8 R1/R3/R5: a client on this machine (the app, whose `gentle-secret`
+/// A client on this machine (the app, whose `gentle-secret`
 /// looks for the tab whose agent a command runs under) is told the pid of
 /// the session's agent in each snapshot, the new agent's after a restart;
 /// a client over the tailnet, even the machine's owner, never is.
@@ -2031,7 +2031,7 @@ fn a_program_an_agent_started_never_takes_or_answers_a_secret() {
 /// A `bad_request` (the request itself is wrong, by the rules every client
 /// checks) is the answer.
 #[test]
-fn a_clients_error_answer_declines_and_the_request_waits_for_another() {
+fn a_clients_error_answer_declines_while_others_show_it_and_the_last_ones_ends_it() {
     let (scratch, client, session, endpoint, token, request) = ready_to_ask("secret-decline");
     let busy = scratch.client();
     attach(&busy, &session, true);
@@ -2075,7 +2075,9 @@ fn a_clients_error_answer_declines_and_the_request_waits_for_another() {
     );
 
     // The only client showing it declines: that answer ends it, or the
-    // command would wait for a dialog nobody will show.
+    // command would wait for a dialog nobody will show. Both clients leave
+    // first and a fresh one attaches, so no other client is still there
+    // to offer the request again to.
     busy.send(&relay::detach(&session)).unwrap();
     next(&busy, "detached");
     other.send(&relay::detach(&session)).unwrap();
@@ -3045,7 +3047,7 @@ fn phone_access_streams_machines_and_sessions_and_drives_them() {
     assert_eq!(snapshot["messages"][0]["content"], "hello");
     assert_eq!(snapshot["questions"], json!([]));
     assert_eq!(snapshot["state"]["isStreaming"], false);
-    // T8 R5: the hub reaches this machine's sessions as a local client, but
+    // The hub reaches this machine's sessions as a local client, but
     // the phone never learns an agent's pid.
     assert_eq!(snapshot.get("pid"), None, "{snapshot}");
 
@@ -4489,15 +4491,13 @@ fn a_secret_is_never_shown_to_its_own_asker() {
     );
 }
 
-/// An answer from a client the request wasn't shown to (one not
-/// taking secrets, attached before or after the ask), or naming another
-/// session, is dropped.
 /// The only client shown a request can't take it (a tab already showing a
 /// dialog says `busy`): its answer ends the request, so the command isn't
-/// left waiting for a dialog nobody will show.
+/// left waiting for a dialog nobody will show, and nobody hears it was
+/// answered.
 #[test]
 fn the_last_client_declining_a_secret_ends_it_with_that_answer() {
-    let (scratch, _client, session, endpoint, token, request) = ready_to_ask("secret-busy");
+    let (scratch, client, session, endpoint, token, request) = ready_to_ask("secret-busy");
     let shower = scratch.client();
     attach(&shower, &session, true);
     let asking = asker(&endpoint);
@@ -4510,8 +4510,57 @@ fn the_last_client_declining_a_secret_ends_it_with_that_answer() {
         .send(&relay::secret_answer(&session, &id, &busy))
         .unwrap();
     assert_eq!(next(&asking, "secret_answer")["answer"], busy);
+    for (follower, ping) in [(&shower, "p1"), (&client, "p2")] {
+        let heard = heard_no_secret(follower, &session, ping);
+        assert!(
+            heard.iter().all(|m| m["type"] != "secret_answered"),
+            "a declined request was announced as answered: {heard:?}"
+        );
+    }
 }
 
+/// A tab declines a request (`busy`) while another client (a phone) still
+/// shows it; when the phone leaves, nobody shows it any more, so it is
+/// offered again to the tab, still attached. Still busy, the tab declines
+/// again, and being the last its answer ends the request; free by then, its
+/// answer reaches the asker.
+#[test]
+fn a_secret_nobody_shows_any_more_is_offered_again_to_a_client_that_declined_it() {
+    let (scratch, _client, session, endpoint, token, request) = ready_to_ask("secret-again");
+    let tab = scratch.client();
+    attach(&tab, &session, true);
+    let phone = scratch.client();
+    let asking = asker(&endpoint);
+    let busy = json!({"error": {"kind": "busy", "message": "a dialog is already open"}});
+    let free = json!({"ok": {"value": "FROM-THE-TAB", "toggle": false}});
+    for (ask, answer) in [("1", &busy), ("2", &free)] {
+        attach(&phone, &session, true);
+        asking
+            .send(&relay::secret_ask(&session, &token, ask, &request))
+            .unwrap();
+        let id = next(&tab, "secret")["id"].as_str().unwrap().to_string();
+        assert_eq!(next(&phone, "secret")["id"], id.as_str());
+        tab.send(&relay::secret_answer(&session, &id, &busy))
+            .unwrap();
+        assert_eq!(next(&tab, "secret_gone")["id"], id.as_str());
+
+        phone.send(&relay::detach(&session)).unwrap();
+        next(&phone, "detached");
+        let again = next(&tab, "secret");
+        assert_eq!((&again["id"], &again["request"]), (&json!(id), &request));
+        tab.send(&relay::secret_answer(&session, &id, answer))
+            .unwrap();
+        let answered = next(&asking, "secret_answer");
+        assert_eq!(
+            (&answered["id"], &answered["answer"]),
+            (&json!(ask), answer)
+        );
+    }
+}
+
+/// An answer from a client the request wasn't shown to (one not
+/// taking secrets, attached before or after the ask), or naming another
+/// session, is dropped.
 #[test]
 fn a_secret_takes_an_answer_only_from_a_client_it_was_shown_to() {
     let (scratch, client, session, endpoint, token, request) = ready_to_ask("secret-shown");
@@ -4873,7 +4922,9 @@ fn an_answered_secret_reaches_no_file_or_log() {
     let seen = until_answered(&client, &session, "p1");
     assert!(!format!("{seen:?}").contains(CANARY), "{seen:?}");
     drop(asking);
-    let _ = scratch.command("stop").output();
+    // Stopped, so no file it still writes is scanned half-written.
+    let stopped = scratch.command("stop").output().unwrap();
+    assert!(stopped.status.success(), "stop failed: {stopped:?}");
     for needle in [CANARY, DROPPED] {
         let (hits, unread) = files_holding(&scratch.0, needle.as_bytes());
         assert!(hits.is_empty(), "{needle}: {hits:?}");

@@ -69,8 +69,13 @@
 //!   - Anything else goes as `secret` to every attachment of that session
 //!     that said `"secrets":true`, and only to those. The asker gets
 //!     `secret_answer` under its `id` with the first answer (below).
-//!   - With no such attachment, or once every one asked left or declined,
-//!     the request waits, with no time limit: the session is listed
+//!   - Once nobody shows it any more (those shown it left, or the last one
+//!     declined, below), it is sent again, once, to every attachment of
+//!     that session still there that said `"secrets":true`, one that
+//!     declined it earlier included (never the asker).
+//!   - With no such attachment, or once those asked left and nobody is
+//!     left to send it again to, the request waits, with no time limit:
+//!     the session is listed
 //!     `waiting`, and each attachment that says `"secrets":true` while it
 //!     waits is sent it right after its `snapshot` (and may answer it).
 //!   - At most [`SECRET_PENDING_LIMIT`] wait per session: one more is
@@ -93,9 +98,13 @@
 //!     then `secret_gone`, and any later answer is dropped.
 //!   - An `{"error"}` answer of any kind but `bad_request` (the client is
 //!     busy, has no tab for the session, its dialog went) is that client
-//!     declining, not an answer ([`declines`]): it gets `secret_gone` and
-//!     the request goes on waiting for the others. A `bad_request` is
-//!     about the request itself, the same for every client: it wins.
+//!     declining, not an answer ([`declines`]): while others still show
+//!     the request, it gets `secret_gone` and they keep it. The last one
+//!     showing it declining has it sent again to the others still there
+//!     (above); with none, that declining answer ends it, so the asker gets
+//!     it and the command isn't left waiting for a dialog nobody shows.
+//!     Nobody is told it was answered. A `bad_request` is about the request
+//!     itself, the same for every client: it wins.
 //!   - One from a client that isn't the owner's is refused (`error`).
 //!   - Answers are never logged, saved, sent as an `event` or echoed in an
 //!     `error`.
