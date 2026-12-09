@@ -2636,6 +2636,7 @@ mod tests {
                 error: None,
                 retry: None,
             }),
+            dictation: Dictation::new(paths.dir.clone(), supervisor::Parts::real()),
             paths,
         })
     }
