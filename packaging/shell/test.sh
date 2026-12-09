@@ -7,9 +7,11 @@
 # - archive.sh unpack, on tiny tarballs written here: a well-formed one
 #   unpacks; a missing or malformed SHA-256, a digest mismatch, a member
 #   outside shell/ or with `..`, a symlink or hard link leading outside
-#   shell/, a member that is not a file, folder or link, a shell that is not
-#   a folder, no payload.json and an existing shell/ in <out-dir> each fail
-#   with exit 1 and their message, extracting nothing.
+#   shell/ (chains of symlinks through other symlinks included), a member
+#   listed twice or under a symlink, a hard link to an absent, later, folder
+#   or link member, a member that is not a file, folder or link, a shell that
+#   is not a folder, no payload.json and an existing shell/ in <out-dir> each
+#   fail with exit 1 and their message, extracting nothing.
 # - sandbox.sh: `sandboxed` passes exactly its allow-list (none of GITHUB_ENV,
 #   GITHUB_PATH, GITHUB_OUTPUT, GITHUB_STEP_SUMMARY, ACTIONS_*, tokens or npm
 #   and Node settings), and `same_fields` accepts the same fields in any order
@@ -76,8 +78,11 @@ fs.writeFileSync(out, zlib.gzipSync(Buffer.concat(blocks)));' "$(native "$1")" "
 # ---- archive.sh unpack ----
 
 archive="$here/archive.sh"
+# A link to a link, links into folders and up to shell/ itself are fine: no
+# link's path or target goes on through another link.
 good=(d:shell/ f:shell/payload.json d:shell/node/ d:shell/node/bin/ f:shell/node/lib.js
-  l:shell/node/bin/npm=../lib.js l:shell/here=. h:shell/node/copy.js=shell/node/lib.js)
+  l:shell/node/bin/npm=../lib.js l:shell/node/bin/npx=npm l:shell/here=. l:shell/up=node/bin/../..
+  h:shell/node/copy.js=shell/node/lib.js)
 mkdir "$scratch/archives"
 mktar "$scratch/archives/good.tar.gz" "${good[@]}"
 good_sha="$(sha256_of "$scratch/archives/good.tar.gz")"
@@ -174,6 +179,24 @@ refused_archive symlink-backslash "$links" "shell/a -> " 'l:shell/a=..\x'
 refused_archive hardlink-absolute "$links" "shell/b link to" h:shell/b=/etc/passwd
 refused_archive hardlink-outside "$links" "shell/b link to other/file" h:shell/b=other/file
 refused_archive hardlink-dotdot "$links" "shell/b link to" h:shell/b=shell/../x
+# Lexically inside shell/, but up is shell/ on disk, so esc is two levels
+# above it (R3-001).
+refused_archive symlink-chain "$links" "shell/n/esc -> up/../.." \
+  d:shell/n/ l:shell/n/up=.. l:shell/n/esc=up/../..
+# u1 is shell/a/b and u2 shell/a on disk, so u3 is three levels above shell/.
+refused_archive symlink-chain-deep "$links" "shell/a/b/c/u3 -> u2/../../../.." \
+  d:shell/a/ d:shell/a/b/ d:shell/a/b/c/ l:shell/a/b/c/u1=.. l:shell/a/b/c/u2=u1/.. l:shell/a/b/c/u3=u2/../../../..
+refused_archive symlink-through-link "$links" "shell/b -> l/../payload.json" \
+  d:shell/n/ l:shell/l=n l:shell/b=l/../payload.json
+refused_archive member-under-link "$links" "shell/l/x (under the link shell/l)" \
+  d:shell/n/ l:shell/l=n f:shell/l/x
+refused_archive duplicate "$links" "shell/x (listed twice)" f:shell/x l:shell/x=payload.json
+refused_archive hardlink-absent "$links" "shell/b link to shell/missing" h:shell/b=shell/missing
+refused_archive hardlink-folder "$links" "shell/b link to shell/d" d:shell/d/ h:shell/b=shell/d
+refused_archive hardlink-symlink "$links" "shell/b link to shell/l" l:shell/l=payload.json h:shell/b=shell/l
+refused_archive hardlink-later "$links" "shell/b link to shell/c" h:shell/b=shell/c f:shell/c
+refused_archive hardlink-through-link "$links" "shell/b link to shell/n/esc/x" \
+  d:shell/n/ l:shell/n/up=.. l:shell/n/esc=up/../.. h:shell/b=shell/n/esc/x
 refused_archive fifo "$links" "shell/fifo (type p)" p:shell/fifo
 mktar "$scratch/archives/shell-link.tar.gz" l:shell=. f:shell/payload.json
 expect_refused shell-link "$scratch/archives/shell-link.tar.gz" "$(sha256_of "$scratch/archives/shell-link.tar.gz")" \
