@@ -7,6 +7,7 @@ Generated from the git history by `scripts/credits.sh` (bots left out; `.mailmap
 ## Contributors
 
 - Alan Buscaglia (@Alan-TheGentleman)
+- Andresdotdev (@Andresdotdev)
 - Carlos Gómez (@carlosgomez0915)
 - cv-darkend (@cv-darkend)
 - Dylan Ospina (@SrDylanCol)

@@ -625,10 +625,30 @@ impl SettingsView {
     /// Phone access, while this machine is the host: the switch, how it
     /// stands and, while it serves, its loopback address and the exact
     /// `tailscale serve` command that puts it on the owner's tailnet.
+    /// While another machine (or none) is the host, why the switch isn't
+    /// here: only the host serves the phone, and a Windows machine can't be
+    /// the host.
     fn remote_phone_rows(&self, cx: &mut Context<Self>) -> Option<Div> {
         let state = remote::get(cx)?;
         if state.host() != Some(THIS_MACHINE) {
-            return None;
+            let windows = state.machines().iter().any(|machine| {
+                machine.saved.is_this_machine() && machine.host_offer() == HostOffer::Windows
+            });
+            let why = if windows {
+                "settings.remote.web.needs_host_windows"
+            } else {
+                "settings.remote.web.needs_host"
+            };
+            return Some(
+                v_flex().pb_4().child(stacked(
+                    language::text(cx, "settings.remote.web.switch"),
+                    None,
+                    div()
+                        .text_xs()
+                        .text_color(ui::muted())
+                        .child(language::text(cx, why)),
+                )),
+            );
         }
         let web = state.web().cloned();
         let on = web.as_ref().map(|web| web.on);

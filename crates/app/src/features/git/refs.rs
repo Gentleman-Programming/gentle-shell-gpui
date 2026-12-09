@@ -6,13 +6,12 @@ use std::path::{Path, PathBuf};
 use gentle_core::git::refs::{
     FolderContents, HeadInfo, REF_FORMAT, RefKind, RefsSnapshot, Worktree, other_worktrees,
     parse_folder_contents, parse_left_right, parse_refs, parse_stashes, parse_submodules,
-    parse_worktrees, worktree_path,
+    parse_worktrees, worktree_path, worktree_path_there,
 };
 use gentle_core::git::repo::containing_worktree;
 use gentle_core::git::status::parse_status_v2;
 
-use super::{git, run};
-use crate::features::backend;
+use super::{Folder, git, printed_path, run, there};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StashAction {
@@ -21,7 +20,7 @@ pub enum StashAction {
     Drop,
 }
 
-pub fn stash(toplevel: &Path, action: StashAction, name: &str) -> Result<(), String> {
+pub fn stash(toplevel: &Folder, action: StashAction, name: &str) -> Result<(), String> {
     let verb = match action {
         StashAction::Apply => "apply",
         StashAction::Pop => "pop",
@@ -31,7 +30,7 @@ pub fn stash(toplevel: &Path, action: StashAction, name: &str) -> Result<(), Str
 }
 
 /// Everything the Branches tab lists; `None` outside a repository.
-pub fn refs_snapshot(toplevel: &Path) -> Option<RefsSnapshot> {
+pub fn refs_snapshot(toplevel: &Folder) -> Option<RefsSnapshot> {
     let status = git(
         toplevel,
         &[
@@ -104,12 +103,18 @@ pub fn refs_snapshot(toplevel: &Path) -> Option<RefsSnapshot> {
         .map(|all| {
             let mut trees = other_worktrees(all, toplevel, &common_dir(toplevel));
             for tree in &mut trees {
-                tree.missing = !tree.path.exists();
+                // Another machine's folders aren't this computer's to look
+                // at: there, git's word that one is gone.
+                tree.missing = if toplevel.is_remote() {
+                    tree.prunable
+                } else {
+                    !tree.path.exists()
+                };
             }
             trees
         })
         .unwrap_or_default();
-    let submodules = if toplevel.join(".gitmodules").exists() {
+    let submodules = if toplevel.is_remote() || toplevel.join(".gitmodules").exists() {
         git(toplevel, &["submodule", "status"])
             .map(|raw| parse_submodules(&raw))
             .unwrap_or_default()
@@ -128,19 +133,20 @@ pub fn refs_snapshot(toplevel: &Path) -> Option<RefsSnapshot> {
 }
 
 /// Check out a remote branch as a new local branch tracking it.
-pub fn checkout_remote(toplevel: &Path, remote_branch: &str) -> Result<(), String> {
+pub fn checkout_remote(toplevel: &Folder, remote_branch: &str) -> Result<(), String> {
     run(toplevel, &["switch", "--track", remote_branch]).map(drop)
 }
 
 /// Every worktree of `toplevel`'s repository as `git worktree list` names
-/// them (the main one first), with folders as this machine sees them.
-fn worktrees(toplevel: &Path) -> Option<Vec<Worktree>> {
+/// them (the main one first), with folders as this app reads them
+/// ([`printed_path`]).
+fn worktrees(toplevel: &Folder) -> Option<Vec<Worktree>> {
     let raw = git(toplevel, &["worktree", "list", "--porcelain"])?;
     Some(
         parse_worktrees(&raw)
             .into_iter()
             .map(|mut tree| {
-                tree.path = backend::host_path(toplevel, &tree.path.to_string_lossy());
+                tree.path = printed_path(toplevel, &tree.path.to_string_lossy()).to_path_buf();
                 tree
             })
             .collect(),
@@ -150,12 +156,16 @@ fn worktrees(toplevel: &Path) -> Option<Vec<Worktree>> {
 /// The worktree of `toplevel`'s repository a tab working in `cwd` is in,
 /// when it is another one than `toplevel`'s own; `None` in `toplevel`'s
 /// worktree or outside the repository. Folders compare as given, else once
-/// symlinks resolve (`/tmp` is `/private/tmp` on macOS).
-pub fn other_worktree_at(toplevel: &Path, cwd: &Path) -> Option<PathBuf> {
+/// symlinks resolve (`/tmp` is `/private/tmp` on macOS; on this computer
+/// only).
+pub fn other_worktree_at(toplevel: &Folder, cwd: &Path) -> Option<PathBuf> {
     let trees = worktrees(toplevel)?;
     let ignore_case = cfg!(any(windows, target_os = "macos"));
     let holding = |folder: &Path| {
         containing_worktree(&trees, &folder.to_string_lossy(), ignore_case).or_else(|| {
+            if toplevel.is_remote() {
+                return None;
+            }
             let real = std::fs::canonicalize(folder).ok()?;
             containing_worktree(&trees, &real.to_string_lossy(), ignore_case)
         })
@@ -167,14 +177,20 @@ pub fn other_worktree_at(toplevel: &Path, cwd: &Path) -> Option<PathBuf> {
 /// A linked worktree for `branch`, beside the main one
 /// ([`worktree_path`]); `new` creates the branch there from HEAD. Returns the
 /// new worktree's folder.
-pub fn add_worktree(toplevel: &Path, branch: &str, new: bool) -> Result<PathBuf, String> {
+pub fn add_worktree(toplevel: &Folder, branch: &str, new: bool) -> Result<PathBuf, String> {
     // From a linked worktree too, new ones go beside the main worktree
     // (`git worktree list` names it first).
     let main = worktrees(toplevel)
         .and_then(|trees| trees.into_iter().next())
         .map_or_else(|| toplevel.to_path_buf(), |main| main.path);
-    let path = worktree_path(&main, branch, |p| p.exists());
-    let folder = backend::there(toplevel, &path);
+    // Another machine's folders aren't this computer's to look at: a taken
+    // name there is git's to refuse. Its paths join with `/`.
+    let path = if toplevel.is_remote() {
+        PathBuf::from(worktree_path_there(&main.to_string_lossy(), branch))
+    } else {
+        worktree_path(&main, branch, |p| p.exists())
+    };
+    let folder = there(toplevel, &path);
     let args: Vec<&str> = if new {
         vec!["worktree", "add", "-b", branch, "--", &folder]
     } else {
@@ -186,14 +202,14 @@ pub fn add_worktree(toplevel: &Path, branch: &str, new: bool) -> Result<PathBuf,
 
 /// The repository's git directory shared by all its worktrees
 /// (`<main>/.git`), from any of them.
-fn common_dir(toplevel: &Path) -> PathBuf {
+fn common_dir(toplevel: &Folder) -> PathBuf {
     let printed = git(toplevel, &["rev-parse", "--git-common-dir"]).unwrap_or_default();
     let printed = printed.trim();
     // The main worktree gets it relative to itself (`.git`).
     if Path::new(printed).is_relative() {
         toplevel.join(printed)
     } else {
-        backend::host_path(toplevel, printed)
+        printed_path(toplevel, printed).to_path_buf()
     }
 }
 
@@ -201,13 +217,13 @@ fn common_dir(toplevel: &Path) -> PathBuf {
 /// For a folder already gone, git only forgets that worktree. git refuses
 /// while the folder has modified or untracked files, said in the app's
 /// words ([`FolderContents::refusal`]: the app has no `--force`).
-pub fn remove_worktree(toplevel: &Path, path: &Path) -> Result<(), String> {
+pub fn remove_worktree(toplevel: &Folder, path: &Path) -> Result<(), String> {
     run(
         toplevel,
-        &["worktree", "remove", "--", &backend::there(toplevel, path)],
+        &["worktree", "remove", "--", &there(toplevel, path)],
     )
     .map(drop)
-    .map_err(|error| match folder_contents(path) {
+    .map_err(|error| match folder_contents(&toplevel.at(path)) {
         Some(contents) if contents.blocks_removal() => contents.refusal(),
         _ => error,
     })
@@ -216,7 +232,7 @@ pub fn remove_worktree(toplevel: &Path, path: &Path) -> Result<(), String> {
 /// What the worktree at `path` holds besides its commits: what would stop
 /// its removal and the ignored files that would go with it. `None` when git
 /// can't read it (its folder is gone).
-pub fn folder_contents(path: &Path) -> Option<FolderContents> {
+pub fn folder_contents(path: &Folder) -> Option<FolderContents> {
     git(
         path,
         &[
@@ -232,10 +248,10 @@ pub fn folder_contents(path: &Path) -> Option<FolderContents> {
 
 /// Unlock the worktree at `path`, locked with `git worktree lock`, so it can
 /// be removed or forgotten.
-pub fn unlock_worktree(toplevel: &Path, path: &Path) -> Result<(), String> {
+pub fn unlock_worktree(toplevel: &Folder, path: &Path) -> Result<(), String> {
     run(
         toplevel,
-        &["worktree", "unlock", "--", &backend::there(toplevel, path)],
+        &["worktree", "unlock", "--", &there(toplevel, path)],
     )
     .map(drop)
 }

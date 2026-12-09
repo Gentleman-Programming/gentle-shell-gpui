@@ -75,6 +75,12 @@ webkit2gtk = "2.0"
 # Desktop apps an agent drives (`gentle-screen`): X11 window lists, captures
 # and XTEST input. The version GPUI already locks.
 x11rb = { version = "0.13", features = ["xtest"] }
+# Video theme backgrounds (`platform/video/linux.rs`): GStreamer decodes into
+# an appsink. 0.24 is the newest whose Rust floor (1.83) fits ours; it brings
+# its own glib (WebKitGTK's gtk 0.18 keeps glib 0.18).
+gstreamer = "0.24"
+gstreamer-app = "0.24"
+gstreamer-video = "0.24"
 
 # The in-app browser on Windows: WebView2 in a popup owned by the window (GPUI
 # composites above child windows), rounded by DWM on Windows 11.
@@ -88,13 +94,19 @@ windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Media",
+    # Theme video backgrounds (platform::video): the source reader and its
+    # types; the entry points themselves are loaded at run time.
+    "Win32_Media_MediaFoundation",
     "Win32_Storage_Xps",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
     "Win32_System_Power",
     "Win32_System_Threading",
+    "Win32_System_Variant",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
@@ -121,6 +133,14 @@ block2 = "0.6"
 # `gentle-screen`: the window list and input events (Quartz). The version
 # GPUI already locks; `highsierra` adds pixel scroll events.
 core-graphics = { version = "0.24", features = ["highsierra"] }
+# Video theme backgrounds (`platform/video/macos.rs`): AVFoundation decodes
+# into CoreVideo buffers GPUI draws as they are (the versions GPUI already
+# locks, so `CVPixelBuffer` is its type). The asset writer makes the tests'
+# sample video.
+objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-core-foundation", "objc2-core-media", "objc2-core-video", "AVAsset", "AVAssetTrack", "AVAssetWriter", "AVAssetWriterInput", "AVAsynchronousKeyValueLoading", "AVError", "AVMediaFormat", "AVPlayer", "AVPlayerItem", "AVPlayerItemOutput", "AVPlayerLooper", "AVVideoComposition", "AVVideoSettings"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes", "CFString"] }
+objc2-core-media = { version = "0.3.2", default-features = false, features = ["std", "CMTime"] }
+objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }
 
 # Embeds the exe icon and version info (see build.rs).
 [target.'cfg(windows)'.build-dependencies]
