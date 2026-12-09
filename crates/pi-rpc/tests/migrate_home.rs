@@ -914,24 +914,31 @@ fn a_restored_session_waits_for_the_migration() {
         new.agent.join(SESSION)
     );
 
-    // A migration still running elsewhere: resolving waits for it.
+    // A migration still running elsewhere (its lock held, released well
+    // within the wait): resolving waits for it, then opens the copy. The
+    // lock is held by hand so the wait doesn't depend on how fast this
+    // machine copies files.
     let scratch = Scratch::new("session-order-busy");
     let (old, new) = (scratch.old(), scratch.new_home());
     populate(&old);
-    for i in 0..1500 {
-        write(
-            &old.agent.join(format!("sessions/--many--/{i}.jsonl")),
-            "{}\n",
-        );
-    }
-    let last = old.agent.join("sessions/--many--/1499.jsonl");
+    let home = new.launcher_config.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&home).unwrap();
+    let held = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(home.join(".migration.lock"))
+        .unwrap();
+    held.lock().unwrap();
+    let saved = old.agent.join(SESSION);
     let resolved = std::thread::scope(|scope| {
-        let running = scope.spawn(|| migrate_home(&old, &new).unwrap());
-        let resolved = migrated_session_from(&old, &new, &last);
-        running.join().unwrap();
-        resolved
+        let resolving = scope.spawn(|| migrated_session_from(&old, &new, &saved));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(!resolving.is_finished(), "resolved without waiting");
+        held.unlock().unwrap();
+        resolving.join().unwrap()
     });
-    assert_eq!(resolved, new.agent.join("sessions/--many--/1499.jsonl"));
+    assert_eq!(resolved, new.agent.join(SESSION));
 }
 
 /// The failures of the marker's `failed` whose path ends with `name`.
