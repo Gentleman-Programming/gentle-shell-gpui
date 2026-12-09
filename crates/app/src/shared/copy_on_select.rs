@@ -7,6 +7,7 @@ use gentle_core::copy_on_select::{Press, should_copy};
 use gpui_kit::Entity;
 use gpui_kit::base::TextSelection;
 use gpui_kit::base::input::Copy;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::{
     AnyView, App, ClipboardItem, Context, Global, IntoElement, MouseButton, MouseDownEvent,
     MouseUpEvent, ParentElement as _, Pixels, Point, Render, Styled as _, Window, canvas, div,
@@ -61,7 +62,10 @@ impl Global for Pressed {}
 /// - a press that began on read-only text reads the window-wide
 ///   `TextSelection` (conversation, previews, memory, the diff viewer…);
 /// - otherwise, if an input holds focus (composer, searches, the file editor),
-///   its own Copy action runs; a masked input refuses it, as it does for ⌘C;
+///   its own Copy action runs, but only when the press began inside that
+///   input's bounds (a drag that starts on a scrollbar, a divider or empty
+///   space never re-copies the input's old selection); a masked input refuses
+///   it, as it does for ⌘C;
 /// - terminals copy their own selection and are neither of those.
 pub fn layer() -> impl IntoElement {
     canvas(
@@ -141,6 +145,9 @@ fn copy_focused_input(press: &Press, window: &mut Window, cx: &mut App) {
     let Some(focus) = window.focused(cx) else {
         return;
     };
+    if !pressed_in_focused_input(press, window, cx) {
+        return;
+    }
     let before = cx.read_from_clipboard();
     focus.dispatch_action(&Copy, window, cx);
     let copied = cx.read_from_clipboard();
@@ -154,6 +161,26 @@ fn copy_focused_input(press: &Press, window: &mut Window, cx: &mut App) {
             None => cx.write_to_clipboard(ClipboardItem::new_string(String::new())),
         }
     }
+}
+
+/// Whether the press began inside the focused input's visible bounds. The
+/// bounds come from the input's own state (painted every frame), through the
+/// window's focused-input registry. An input with no bounds (one-time-code
+/// fields) never copies.
+fn pressed_in_focused_input(press: &Press, window: &mut Window, cx: &mut App) -> bool {
+    let Some(state) = window.focused_input(cx) else {
+        return false;
+    };
+    let bounds = if let Some(input) = state.as_input() {
+        input.read(cx).input_bounds()
+    } else if let Some(textarea) = state.as_textarea() {
+        textarea.read(cx).input_bounds()
+    } else if let Some(editor) = state.as_editor() {
+        editor.read(cx).input_bounds()
+    } else {
+        return false;
+    };
+    bounds.contains(&Point::new(press.down.0.into(), press.down.1.into()))
 }
 
 /// Set the choice for a test, without touching the saved settings.
@@ -207,6 +234,15 @@ mod tests {
                         .w(px(200.))
                         .h(px(20.))
                         .child("elsewhere"),
+                )
+                .child(
+                    div()
+                        .id("button")
+                        .debug_selector(|| "button".into())
+                        .w(px(200.))
+                        .h(px(20.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child("a button"),
                 )
                 .child(
                     div()
@@ -321,10 +357,8 @@ mod tests {
         assert_eq!(clipboard(cx), TEXT);
     }
 
-    #[gpui::test]
-    fn double_clicking_a_word_in_an_input_copies_the_word(cx: &mut TestAppContext) {
-        let cx = mount(cx);
-        let at = bounds(cx, "plain").origin + point(px(14.), px(16.));
+    /// Double click at `at`: two presses with their click counts.
+    fn double_click(cx: &mut VisualTestContext, at: Point<Pixels>) {
         for count in [1, 2] {
             cx.simulate_event(MouseDownEvent {
                 position: at,
@@ -340,6 +374,57 @@ mod tests {
                 click_count: count,
             });
         }
+    }
+
+    fn sentinel(cx: &mut VisualTestContext) {
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("sentinel".into())));
+    }
+
+    #[gpui::test]
+    fn double_clicking_a_word_in_an_input_copies_the_word(cx: &mut TestAppContext) {
+        let cx = mount(cx);
+        let at = bounds(cx, "plain").origin + point(px(14.), px(16.));
+        double_click(cx, at);
+        assert_eq!(clipboard(cx), "hello");
+    }
+
+    #[gpui::test]
+    fn a_drag_outside_the_focused_input_does_not_copy_its_old_selection(cx: &mut TestAppContext) {
+        let cx = mount(cx);
+        let at = bounds(cx, "plain").origin + point(px(14.), px(16.));
+        double_click(cx, at);
+        assert_eq!(clipboard(cx), "hello");
+        sentinel(cx);
+        drag_across(cx, "other");
+        assert_eq!(clipboard(cx), "sentinel");
+    }
+
+    #[gpui::test]
+    fn a_drag_on_another_interactive_element_does_not_copy_the_old_selection(
+        cx: &mut TestAppContext,
+    ) {
+        let cx = mount(cx);
+        let at = bounds(cx, "plain").origin + point(px(14.), px(16.));
+        double_click(cx, at);
+        sentinel(cx);
+        drag_across(cx, "button");
+        assert_eq!(clipboard(cx), "sentinel");
+    }
+
+    #[gpui::test]
+    fn a_new_gesture_in_the_input_copies_again_after_an_outside_drag(cx: &mut TestAppContext) {
+        let cx = mount(cx);
+        let at = bounds(cx, "plain").origin + point(px(14.), px(16.));
+        double_click(cx, at);
+        sentinel(cx);
+        drag_across(cx, "other");
+        assert_eq!(clipboard(cx), "sentinel");
+        drag_across(cx, "plain");
+        assert_eq!(clipboard(cx), TEXT);
+        sentinel(cx);
+        drag_across(cx, "button");
+        assert_eq!(clipboard(cx), "sentinel");
+        double_click(cx, at);
         assert_eq!(clipboard(cx), "hello");
     }
 
