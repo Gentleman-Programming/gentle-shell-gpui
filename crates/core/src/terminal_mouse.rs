@@ -34,9 +34,27 @@ pub fn report_press(enabled: bool, shift: bool) -> bool {
     enabled && !shift
 }
 
-/// Only release buttons whose press was reported, while reporting remains enabled.
-pub fn report_release(pressed: Option<u8>, button: u8, enabled: bool) -> bool {
-    enabled && pressed == Some(button)
+/// What a mouse press means for the pane's own state.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PressAction {
+    /// Whether the pane should take focus: a left press always does, and a
+    /// middle or right press only when the program actually receives it, so
+    /// a click on a program that doesn't use the mouse leaves focus where it
+    /// was.
+    pub focus: bool,
+    /// Whether the local selection is cleared: a press the program receives
+    /// belongs to it, and its highlight must not stay on screen.
+    pub clear_selection: bool,
+}
+
+/// Decide [`PressAction`] for a press: a left press always focuses (and
+/// clears the selection only when reported), a reported press always both,
+/// and a middle or right press nothing when the program doesn't receive it.
+pub fn press_action(button: u8, reported: bool) -> PressAction {
+    PressAction {
+        focus: button == 0 || reported,
+        clear_selection: reported,
+    }
 }
 
 /// Decide whether a changed cell is eligible for motion reporting.
@@ -134,13 +152,33 @@ mod tests {
     }
 
     #[test]
+    fn press_action_focus_and_selection_clearing() {
+        // A left press always focuses; only a press the program receives
+        // also clears the local selection.
+        let left = press_action(0, false);
+        assert!(left.focus);
+        assert!(!left.clear_selection);
+        let left_reported = press_action(0, true);
+        assert!(left_reported.focus);
+        assert!(left_reported.clear_selection);
+        // A middle or right press the program doesn't receive does nothing:
+        // no focus steal, no selection clear, as if the terminal weren't
+        // mouse-aware.
+        for button in [1, 2] {
+            let unreported = press_action(button, false);
+            assert!(!unreported.focus);
+            assert!(!unreported.clear_selection);
+            let reported = press_action(button, true);
+            assert!(reported.focus);
+            assert!(reported.clear_selection);
+        }
+    }
+
+    #[test]
     fn selection_and_motion_decisions() {
         assert!(!report_press(false, false));
         assert!(!report_press(true, true));
         assert!(report_press(true, false));
-        assert!(!report_release(Some(0), 1, true));
-        assert!(report_release(Some(0), 0, true));
-        assert!(!report_release(Some(0), 0, false));
         assert!(!report_motion(false, false, false, false, true));
         assert!(!report_motion(true, false, false, false, true));
         assert!(report_motion(true, false, true, false, true));

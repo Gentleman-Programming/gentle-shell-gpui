@@ -713,25 +713,34 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.focus_handle, cx);
         let mode = *self.term.lock().mode();
         if gentle_core::terminal_mouse::report_press(
             mode.intersects(TermMode::MOUSE_MODE),
             event.modifiers.shift,
         ) {
             if let Some(button) = Self::mouse_button(event.button) {
-                if self.report_mouse(mode, event.position, event.modifiers, button, false) {
+                let reported =
+                    self.report_mouse(mode, event.position, event.modifiers, button, false);
+                if reported {
                     self.reported_buttons.press(button);
                     let (row, col, _) = self.geometry.borrow().cell_at(event.position);
                     self.last_mouse_cell = Some((row, col));
                 }
                 cx.stop_propagation();
+                let action = gentle_core::terminal_mouse::press_action(button, reported);
+                if action.clear_selection && self.term.lock().selection.take().is_some() {
+                    cx.notify();
+                }
+                if action.focus {
+                    window.focus(&self.focus_handle, cx);
+                }
             }
             return;
         }
         if event.button != MouseButton::Left {
             return;
         }
+        window.focus(&self.focus_handle, cx);
         let (point, side) = self.grid_point(event.position);
         let mut term = self.term.lock();
         match term.selection.as_mut() {
