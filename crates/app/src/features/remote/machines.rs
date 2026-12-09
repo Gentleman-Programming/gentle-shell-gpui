@@ -418,6 +418,21 @@ impl Machine {
         self.listed = true;
     }
 
+    /// Its session `session`, titled as it lists it (else by its id).
+    fn session_at(&self, session: &str) -> SessionRef {
+        let title = self
+            .sessions
+            .iter()
+            .find(|listed| listed.id == session)
+            .map_or_else(|| session.to_string(), |listed| listed.title.clone());
+        SessionRef {
+            machine: self.saved.fingerprint.clone(),
+            machine_name: self.saved.name.clone(),
+            session: session.to_string(),
+            title,
+        }
+    }
+
     /// The tabs following its sessions, while they do.
     fn followers(&mut self) -> Vec<Arc<RemoteSession>> {
         self.followers
@@ -937,20 +952,25 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
             cx.refresh_windows();
             return;
         }
+        Some("pane_request") => {
+            // Answered on the connection it came on; one without an id
+            // can't be.
+            if let (Some(connection), Some(id)) =
+                (machine.connection.clone(), message["id"].as_str())
+            {
+                pane_request(
+                    fingerprint,
+                    message,
+                    super::PaneAnswer::new(connection, id),
+                    cx,
+                );
+            }
+            return;
+        }
         Some("opened") if machine.opening.is_some() && message["id"] == json!(machine.opening) => {
             machine.opening = None;
             let session = message["session"].as_str().unwrap_or_default();
-            let title = machine
-                .sessions
-                .iter()
-                .find(|listed| listed.id == session)
-                .map_or_else(|| session.to_string(), |listed| listed.title.clone());
-            let at = SessionRef {
-                machine: machine.saved.fingerprint.clone(),
-                machine_name: machine.saved.name.clone(),
-                session: session.to_string(),
-                title,
-            };
+            let at = machine.session_at(session);
             // Where the person asked for it: the window in front.
             if let Some(window) = cx.active_window().or_else(|| cx.windows().first().copied()) {
                 let _ = window.update(cx, |_, window, cx| {
@@ -987,6 +1007,30 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
                 follower.deliver(message);
             }
         }
+    }
+}
+
+/// `message`, the machine whose key is `fingerprint` asking for one of its
+/// agents to split the pane that shows the agent's session: every window
+/// is asked ([`super::SplitPane`]), and the one showing it splits it and
+/// `answer`s. A request that can't be read is answered why.
+fn pane_request(fingerprint: &str, message: &Value, answer: super::PaneAnswer, cx: &mut App) {
+    let split = serde_json::from_value::<pi_rpc::remote::pane::PaneSplit>(message["split"].clone());
+    let (Some(session), Ok(split)) = (message["session"].as_str(), split) else {
+        answer.send(Err("the pane request couldn't be read".into()));
+        return;
+    };
+    let action = super::SplitPane {
+        machine: fingerprint.to_string(),
+        session: session.to_string(),
+        split,
+        answer,
+    };
+    // Not the window in front: the session may show in any of them. With
+    // none showing it, the answer is dropped and says no pane shows it.
+    for window in cx.windows() {
+        let asked = Box::new(action.clone());
+        let _ = window.update(cx, |_, window, cx| window.dispatch_action(asked, cx));
     }
 }
 
@@ -1311,6 +1355,49 @@ pub fn open_session(fingerprint: &str, folder: &str, cx: &mut App) -> Result<(),
     machine.open_error = None;
     cx.refresh_windows();
     Ok(())
+}
+
+/// Start a session in `folder` on the machine whose key is `fingerprint`
+/// for a pane of its own (an agent's split): the receiver gets its id, or
+/// why it didn't start; it closes unanswered when the connection drops.
+/// Why not, when it can't be asked.
+pub fn start_session(
+    fingerprint: &str,
+    folder: &str,
+    cx: &mut App,
+) -> Result<async_channel::Receiver<Result<String, String>>, String> {
+    if !cx.has_global::<Remote>() {
+        return Err(GONE.into());
+    }
+    let machines = &mut cx.global_mut::<Remote>().machines;
+    machines.opens += 1;
+    let id = format!("open-{}", machines.opens);
+    let machine = machines
+        .list
+        .iter_mut()
+        .find(|machine| machine.saved.fingerprint == fingerprint)
+        .ok_or(GONE)?;
+    let connection = machine
+        .connection
+        .as_ref()
+        .ok_or("That machine isn't connected right now.")?;
+    connection
+        .send(&pi_rpc::remote::relay::open(&id, folder))
+        .map_err(|err| format!("{err:#}"))?;
+    let (started, answered) = async_channel::bounded(1);
+    machine.starting.insert(id, started);
+    Ok(answered)
+}
+
+/// The machine whose key is `fingerprint`'s session `session`, as a tab
+/// follows it; `None` once the machine isn't listed.
+pub fn session_ref(fingerprint: &str, session: &str, cx: &App) -> Option<SessionRef> {
+    let machines = &cx.try_global::<Remote>()?.machines;
+    let machine = machines
+        .list
+        .iter()
+        .find(|machine| machine.saved.fingerprint == fingerprint)?;
+    Some(machine.session_at(session))
 }
 
 /// Stop the session `session` on the machine whose key is `fingerprint`:

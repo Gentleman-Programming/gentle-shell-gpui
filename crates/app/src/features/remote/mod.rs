@@ -52,8 +52,8 @@ pub use machines::{
     Machine, State as MachineState, add as add_machine, browse, close as close_session,
     engram_folder, engram_machines, files_folder, follow, is_server, make_host, offers_engram,
     offers_exec, offers_files, open_session, opening as opening_session, remove as remove_machine,
-    rename as rename_machine, serves, session_cwd, session_folder, start_here, terminal_folder,
-    this_machine,
+    rename as rename_machine, serves, session_cwd, session_folder, session_ref, start_here,
+    start_session, terminal_folder, this_machine,
 };
 pub(crate) use machines::{
     close_detached_terminal, follow_shell_folders, login_target, refresh_terminals, shell_focused,
@@ -85,6 +85,82 @@ pub struct SessionRef {
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = remote, no_json)]
 pub struct OpenSession(pub SessionRef);
+
+/// An agent of the machine whose key is `machine` asked its server to split
+/// the pane that shows its session `session` (`gentle-pane split`, the
+/// server's `pane_request`): the workspace showing it splits it as `split`
+/// says and answers on `answer`.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = remote, no_json)]
+pub struct SplitPane {
+    pub machine: String,
+    pub session: String,
+    pub split: pi_rpc::remote::pane::PaneSplit,
+    pub answer: PaneAnswer,
+}
+
+/// Why an agent's pane wasn't split, as its `gentle-pane` prints it: no
+/// pane shows its session, or the request named no folder.
+pub const NO_PANE: &str = "no pane in Gentle Shell Desktop shows this session";
+pub const NO_FOLDER: &str = "the pane request named no folder";
+/// The agent's machine opens no terminals for this computer.
+pub const NO_TERMINALS: &str = "this machine's server doesn't offer terminals";
+
+/// The one `pane_result` a `pane_request` gets, on the connection of the
+/// machine that sent it. Dropped unanswered (nothing showed the session,
+/// the window or the pane went away first), it says [`NO_PANE`].
+#[derive(Clone)]
+pub struct PaneAnswer(std::sync::Arc<std::sync::Mutex<PendingPane>>);
+
+struct PendingPane {
+    connection: std::sync::Arc<pi_rpc::remote::Connection>,
+    id: String,
+    answered: bool,
+}
+
+impl PaneAnswer {
+    pub(crate) fn new(connection: std::sync::Arc<pi_rpc::remote::Connection>, id: &str) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(PendingPane {
+            connection,
+            id: id.to_string(),
+            answered: false,
+        })))
+    }
+
+    /// Answer where the pane opened, or why not; only the first answer
+    /// is sent.
+    pub fn send(&self, outcome: Result<pi_rpc::remote::pane::Direction, String>) {
+        self.0.lock().unwrap().send(&outcome);
+    }
+}
+
+impl PendingPane {
+    fn send(&mut self, outcome: &Result<pi_rpc::remote::pane::Direction, String>) {
+        if !std::mem::replace(&mut self.answered, true) {
+            let _ = self.connection.send(&wire::pane_result(&self.id, outcome));
+        }
+    }
+}
+
+impl Drop for PendingPane {
+    fn drop(&mut self) {
+        self.send(&Err(NO_PANE.into()));
+    }
+}
+
+impl PartialEq for PaneAnswer {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::fmt::Debug for PaneAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PaneAnswer")
+            .field(&self.0.lock().unwrap().id)
+            .finish()
+    }
+}
 
 /// Browse the folders of the machine whose key it is, to start a session in
 /// one (the folder explorer, on that machine).

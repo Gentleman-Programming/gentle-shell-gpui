@@ -620,7 +620,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use crate::features::terminal::{TerminalEvent, TerminalView};
         let existing = self.relay_terminal_pane(&machine, connection.id(), cx);
         if let Some((id, terminal)) = existing
             && !terminal.can_reattach()
@@ -629,6 +628,41 @@ impl Workspace {
             return;
         }
         let replace = existing.map(|(id, _)| id);
+        let id = self.relay_terminal_item(machine, title, connection, replace, window, cx);
+        if replace.is_some() {
+            self.reveal_pane(id, window, cx);
+            return;
+        }
+        // Beside a pane of the shown tab, along the side `tile` picks.
+        let beside = beside.filter(|pane| self.tab().is_some_and(|tab| tab.state.contains(pane)));
+        let axis = beside.and_then(|pane| {
+            match self
+                .pane_sizes(window)
+                .into_iter()
+                .find(|(id, ..)| *id == pane)
+            {
+                Some((_, w, h)) => tile_axis(w, h),
+                None => Some(SplitAxis::Horizontal),
+            }
+        });
+        match beside.zip(axis) {
+            Some((pane, axis)) => self.split_built_pane(pane, id, axis, false, window, cx),
+            None => self.push_pane_tab(id, window, cx),
+        }
+    }
+
+    /// The pane showing another machine's shell over `connection`: pane
+    /// `replace` with it, else a new pane, not placed yet.
+    pub(super) fn relay_terminal_item(
+        &mut self,
+        machine: String,
+        title: SharedString,
+        connection: crate::features::remote::RelayTerminal,
+        replace: Option<PaneId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PaneId {
+        use crate::features::terminal::{TerminalEvent, TerminalView};
         // Attach replays recent output, so start with an empty emulator.
         let terminal =
             cx.new(|cx| TerminalView::new_remote(machine, title, connection, window, cx));
@@ -685,26 +719,7 @@ impl Workspace {
             .unwrap()
             ._subscriptions
             .push(subscription);
-        if replace.is_some() {
-            self.reveal_pane(id, window, cx);
-            return;
-        }
-        // Beside a pane of the shown tab, along the side `tile` picks.
-        let beside = beside.filter(|pane| self.tab().is_some_and(|tab| tab.state.contains(pane)));
-        let axis = beside.and_then(|pane| {
-            match self
-                .pane_sizes(window)
-                .into_iter()
-                .find(|(id, ..)| *id == pane)
-            {
-                Some((_, w, h)) => tile_axis(w, h),
-                None => Some(SplitAxis::Horizontal),
-            }
-        });
-        match beside.zip(axis) {
-            Some((pane, axis)) => self.split_built_pane(pane, id, axis, false, window, cx),
-            None => self.push_pane_tab(id, window, cx),
-        }
+        id
     }
 
     /// A new terminal for the shown tab when it is another machine's: on

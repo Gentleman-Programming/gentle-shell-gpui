@@ -821,6 +821,13 @@ impl TerminalView {
         .detach();
     }
 
+    /// Type `line` at the shell's prompt and press Enter, once the shell is
+    /// ready as [`Self::type_when_ready`] waits for it: a command an agent
+    /// asked to run in the terminal it opened.
+    pub fn run_when_ready(&self, line: &str, cx: &mut Context<Self>) {
+        self.type_when_ready(format!("{line}\r"), cx);
+    }
+
     /// User input: jump back to the live screen, drop the selection, send.
     fn input(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
         if self.exited {
