@@ -2718,7 +2718,7 @@ mod embedded_tests {
             env_of(&spec, "GENTLE_SHELL_CONFIG"),
             Some(install.config_file().as_os_str())
         );
-        // Its Node first, then the app's PATH, then its global npm commands.
+        // The app's PATH first, then its Node, then its global npm commands.
         // (npm puts global commands in the prefix itself on Windows.)
         let path: Vec<PathBuf> = std::env::split_paths(env_of(&spec, "PATH").unwrap()).collect();
         let global = PathBuf::from("/data/gentle-shell-gpui/shell/npm-global");
@@ -2730,8 +2730,8 @@ mod embedded_tests {
         assert_eq!(
             path,
             [
-                PathBuf::from("/app/shell/node/bin"),
                 PathBuf::from("/usr/bin"),
+                PathBuf::from("/app/shell/node/bin"),
                 global_bin
             ]
         );

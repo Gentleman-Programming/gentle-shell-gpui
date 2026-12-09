@@ -7,8 +7,10 @@
 //! app's data folder, never `~/.gentle-shell`.
 //!
 //! HOME (USERPROFILE) stays the user's, so the agent keeps their git and ssh
-//! configuration: every other place its setup, gentle-ai and npm would write
-//! under it is moved to that home through its own variable ([`EmbeddedInstall::env`]).
+//! configuration: every other place its setup and gentle-ai would write
+//! under it is moved to that home through its own variable
+//! ([`EmbeddedInstall::env`]). npm keeps the user's settings: agents' commands
+//! inherit that environment.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -92,21 +94,8 @@ impl EmbeddedInstall {
         self.home.join("config.json")
     }
 
-    /// Its homes for Pi, gentle-pi and the launcher; gentle-ai's own state
-    /// (`state.json`, `telemetry.json`, `backups/`; else `~/.gentle-ai`),
-    /// its gentle-pi config folder (else `~/.pi/gentle-ai`) and no
-    /// self-update; npm's global prefix (else its Node's folder, inside
-    /// `shell/`) and cache (else `~/.npm`); Gentle Tower's sessions folder
-    /// (else `~/.gentle-shell/tower/sessions`); when it ships an Engram, the
-    /// Engram it runs ([`Self::engram_for_launch`]: the shipped one, or the
-    /// user's when newer) for gentle-ai (which would install one) and
-    /// gentle-engram. Memory itself stays the user's Engram (its data
-    /// folder and server).
-    /// `PATH` = its Node's folder, then `path` (the app's PATH), then the
-    /// global prefix's commands, last so a tool installed with
-    /// `npm install -g` from a session runs without shadowing one the user
-    /// already has. The rest of the app's environment is inherited.
-    /// npm's global prefix, in its home rather than inside `shell/`.
+    /// The global npm prefix earlier versions gave it, in its home: tools a
+    /// session installed there with `npm install -g` stay on its PATH.
     fn npm_global(&self) -> PathBuf {
         self.home.join("npm-global")
     }
@@ -121,6 +110,23 @@ impl EmbeddedInstall {
         }
     }
 
+    /// Its homes for Pi, gentle-pi and the launcher; gentle-ai's own state
+    /// (`state.json`, `telemetry.json`, `backups/`; else `~/.gentle-ai`),
+    /// its gentle-pi config folder (else `~/.pi/gentle-ai`) and no
+    /// self-update; Gentle Tower's sessions folder (else
+    /// `~/.gentle-shell/tower/sessions`); when it ships an Engram, the
+    /// Engram it runs ([`Self::engram_for_launch`]: the shipped one, or the
+    /// user's when newer) for gentle-ai (which would install one) and
+    /// gentle-engram. Memory itself stays the user's Engram (its data
+    /// folder and server).
+    /// `PATH` = `path` (the app's PATH), then its Node's folder (for a
+    /// computer without one), then the old global prefix's commands, last
+    /// so they never shadow one the user already has. The rest of the app's
+    /// environment is inherited.
+    /// No `npm_config_*`: Pi's bash tool passes this environment to every
+    /// command agents run, so `node`, `npm` and their prefix and cache in
+    /// the user's projects stay the user's (S22). Pi's own package installs
+    /// pass `--prefix` themselves.
     pub(crate) fn env(&self, path: &OsStr) -> Vec<(String, OsString)> {
         self.env_with(path, self.engram_for_launch(path).as_deref())
     }
@@ -130,8 +136,8 @@ impl EmbeddedInstall {
         let homes = self.homes();
         let own = self.node.parent().map(Path::to_path_buf);
         let path = crate::launch::merge_dirs(
-            own.into_iter()
-                .chain(std::env::split_paths(path))
+            std::env::split_paths(path)
+                .chain(own)
                 .chain([self.npm_global_bin()]),
         )
         .unwrap_or_else(|| path.to_os_string());
@@ -154,11 +160,6 @@ impl EmbeddedInstall {
             ),
             ("GENTLE_AI_PI_CONFIG_DIR", homes.config.into_os_string()),
             ("GENTLE_AI_NO_SELF_UPDATE", "1".into()),
-            ("npm_config_prefix", self.npm_global().into_os_string()),
-            (
-                "npm_config_cache",
-                self.home.join("npm-cache").into_os_string(),
-            ),
             (
                 "GENTLE_TOWER_HOME",
                 self.home.join("tower").join("sessions").into_os_string(),
@@ -1297,11 +1298,18 @@ mod tests {
             ("GENTLE_SHELL_CONFIG", home.join("config.json")),
             ("GENTLE_AI_HOME", home.join("gentle-ai-state")),
             ("GENTLE_AI_PI_CONFIG_DIR", home.join("gentle-ai")),
-            ("npm_config_prefix", home.join("npm-global")),
-            ("npm_config_cache", home.join("npm-cache")),
             ("GENTLE_TOWER_HOME", home.join("tower").join("sessions")),
         ] {
             assert_eq!(env_of(&env, key), Some(path), "{key}");
+        }
+        // S22: npm's settings would reach every command agents run (Pi's
+        // bash tool passes its environment on): the user's npm keeps the
+        // user's prefix and cache.
+        for (key, _) in &env {
+            assert!(
+                !key.to_ascii_lowercase().starts_with("npm_config_"),
+                "{key}"
+            );
         }
         assert_eq!(
             env_of(&env, "GENTLE_AI_NO_SELF_UPDATE"),
@@ -1320,11 +1328,12 @@ mod tests {
         assert_eq!(env_of(&env, "ENGRAM_BIN"), None);
     }
 
-    /// A tool a session installs with `npm install -g` lands under the
-    /// redirected prefix, so its commands are on `PATH`, after the app's
-    /// own entries so they never shadow the user's tools.
+    /// S22: the user's PATH comes first, so `node` and `npm` in their
+    /// projects are their own; its Node only after it (for a computer
+    /// without one), then the commands an earlier `npm install -g` put in
+    /// its old global prefix, last so they never shadow the user's tools.
     #[test]
-    fn global_npm_commands_are_on_its_path() {
+    fn its_node_comes_after_the_users_path() {
         let dir = scratch("path");
         let exe = dir.0.join("gentle-shell-gpui");
         payload(&dir.0.join("shell"), false);
@@ -1341,8 +1350,8 @@ mod tests {
         assert_eq!(
             dirs,
             vec![
-                found.node().parent().unwrap().to_path_buf(),
                 PathBuf::from("/usr/bin"),
+                found.node().parent().unwrap().to_path_buf(),
                 global_bin
             ]
         );
