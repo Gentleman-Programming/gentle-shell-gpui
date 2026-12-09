@@ -1639,6 +1639,7 @@ mod tests {
                     tab_stamps: HashMap::new(),
                     last_stamp: 0,
                     workspace_order_view: Default::default(),
+                    machine_order_views: HashMap::new(),
                     overlay: None,
                     floating_terminal: None,
                     web_shown: Default::default(),

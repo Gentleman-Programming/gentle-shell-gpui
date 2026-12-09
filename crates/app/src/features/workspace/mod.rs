@@ -710,6 +710,9 @@ pub struct Workspace {
     /// The order the workspaces are drawn in, frozen while the pointer is
     /// over the sidebar ([`workspace_order`]).
     workspace_order_view: gentle_core::workspaces::WorkspaceOrderView,
+    /// The order each other machine's sessions are drawn in, frozen the
+    /// same way, by machine fingerprint ([`workspace_order`]).
+    machine_order_views: HashMap<String, gentle_core::workspaces::WorkspaceOrderView>,
 }
 
 impl EventEmitter<WorkspaceEvent> for Workspace {}
@@ -848,6 +851,7 @@ impl Workspace {
             tab_stamps: HashMap::new(),
             last_stamp: 0,
             workspace_order_view: Default::default(),
+            machine_order_views: HashMap::new(),
             overlay: None,
             floating_terminal: None,
             web_shown: Default::default(),

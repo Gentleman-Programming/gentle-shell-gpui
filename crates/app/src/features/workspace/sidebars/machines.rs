@@ -93,11 +93,17 @@ impl Workspace {
             .filter(|machine| machines::in_machines(&machine.saved))
             .filter_map(|machine| {
                 let named = found(&machine.saved.name);
-                let sessions: Vec<_> = machine
-                    .sessions
-                    .iter()
-                    .filter(|info| named || found(&info.title))
-                    .map(|info| (info.id.clone(), info.title.clone(), machine.status(info)))
+                // The Workspace order setting orders a machine's sessions
+                // too (Last activity: the one that began working newest
+                // first); the search filter keeps their relative order.
+                let sessions: Vec<_> = self
+                    .machine_session_order(machine, cx)
+                    .into_iter()
+                    .filter_map(|at| {
+                        let info = &machine.sessions[at];
+                        (named || found(&info.title))
+                            .then(|| (info.id.clone(), info.title.clone(), machine.status(info)))
+                    })
                     .collect();
                 let fingerprint = machine.saved.fingerprint.as_str();
                 let open = open_terminals
@@ -4672,5 +4678,79 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         back_on_a_local_tab(cx, false);
+    }
+
+    /// A machine's sessions follow the Workspace order setting: Last
+    /// activity draws the session that began working newest first,
+    /// sessions without a `since` after them; Manual and Recently opened
+    /// keep the server's order (a remote session has no opening stamp).
+    /// The rows freeze while the pointer is over the sidebar, and a
+    /// setting change applies at once.
+    #[gpui_kit::test]
+    fn a_machines_sessions_follow_the_workspace_order(cx: &mut TestAppContext) {
+        use crate::features::workspace::workspace_order;
+        use gentle_core::remote_machines::TailnetAddress;
+        use gentle_core::workspaces::WorkspaceOrder;
+        use gpui_kit::VisualTestContext;
+
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-session-order-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let space = Space::new("app".into(), scratch.0.clone());
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        cx.update(|_, cx| {
+            remote::load(Some(store), Some(dir), false, cx);
+            let saved = SavedMachine::over_tailnet(
+                &TailnetAddress::parse("tailscale://127.0.0.1").unwrap(),
+            );
+            let working = |id: &str, since: u64| SessionInfo {
+                since: Some(since),
+                ..SessionInfo::named(id, id)
+            };
+            let (connection, _) = recorded();
+            remote::serve_machine(
+                saved,
+                connection,
+                &pi_rpc::remote::plain::hello(),
+                vec![
+                    SessionInfo::named("idle", "Idle"),
+                    working("newest", 900),
+                    working("older", 50),
+                ],
+                cx,
+            );
+            cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity));
+        });
+        let order = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |ws, cx| {
+                let machine = &remote::get(cx).unwrap().machines()[0];
+                ws.machine_session_order(machine, cx)
+            })
+        };
+        // Last activity: the session working since 900 first, then the one
+        // since 50, then the idle one.
+        assert_eq!(order(&mut cx), vec![1, 2, 0]);
+        // Manual and Recently opened keep the server's order.
+        for manual in [WorkspaceOrder::Manual, WorkspaceOrder::Opened] {
+            cx.update(|_, cx| cx.set_global(workspace_order::Choice(manual)));
+            assert_eq!(order(&mut cx), vec![0, 1, 2]);
+        }
+        // The rows freeze while the pointer is over the sidebar: a change
+        // behind the freeze's back doesn't move them until it leaves...
+        cx.update(|_, cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(true, cx));
+        cx.update(|_, cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Manual)));
+        assert_eq!(order(&mut cx), vec![1, 2, 0], "frozen under the pointer");
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(false, cx));
+        assert_eq!(order(&mut cx), vec![0, 1, 2], "leaving applies it again");
+        // ...and a setting change applies at once, even under the pointer.
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(true, cx));
+        cx.update(|_, cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_changed(cx));
+        assert_eq!(order(&mut cx), vec![1, 2, 0]);
     }
 }

@@ -5,13 +5,21 @@
 //! workspace rows, Next / Previous workspace and workspace N — while the
 //! saved workspace list, drag targets and every workspace-indexed state
 //! keep their own order; a drag while sorted first makes the shown order
-//! the manual one and moves in it. While the pointer is over the sidebar
-//! the drawn order is frozen, so no row moves under a click
+//! the manual one and moves in it. Each other machine's session rows in
+//! the sidebar's Machines follow the same setting (Last activity: the
+//! session that began working newest first; Manual and Recently opened:
+//! the server's order). While the pointer is over the sidebar the drawn
+//! order is frozen, so no row moves under a click
 //! ([`WorkspaceOrderView`]).
 
-use gentle_core::workspaces::{TabOrder, WorkspaceOrder, WorkspaceStamps, workspace_display_order};
+use gentle_core::remote_machines;
+use gentle_core::workspaces::{
+    TabOrder, WorkspaceOrder, WorkspaceOrderView, WorkspaceStamps, remote_session_display_order,
+    workspace_display_order,
+};
 
 use super::*;
+use crate::features::remote;
 use crate::shared::themes;
 
 /// The order in force.
@@ -78,10 +86,30 @@ impl Workspace {
 
     /// The pointer entered or left the tab sidebar: entering freezes the
     /// drawn order, so a row never jumps out from under a click; leaving
-    /// applies the fresh order again.
+    /// applies the fresh order again. Each other machine's session rows
+    /// freeze the same way.
     pub(super) fn workspace_order_hover(&mut self, over: bool, cx: &mut Context<Self>) {
         let fresh = self.fresh_workspace_order(cx);
-        if self.workspace_order_view.pointer(over, &fresh) {
+        let mut moved = self.workspace_order_view.pointer(over, &fresh);
+        let machines = self.fresh_machine_orders(cx);
+        self.machine_order_views = if over {
+            machines
+                .iter()
+                .map(|(fingerprint, fresh)| {
+                    let mut view = WorkspaceOrderView::default();
+                    view.pointer(true, fresh);
+                    (fingerprint.clone(), view)
+                })
+                .collect()
+        } else {
+            moved |= machines.iter().any(|(fingerprint, fresh)| {
+                self.machine_order_views
+                    .get_mut(fingerprint)
+                    .is_some_and(|view| view.pointer(false, fresh))
+            });
+            HashMap::new()
+        };
+        if moved {
             cx.notify();
         }
     }
@@ -91,8 +119,56 @@ impl Workspace {
     /// the pointer.
     pub(super) fn workspace_order_changed(&mut self, cx: &mut Context<Self>) {
         let fresh = self.fresh_workspace_order(cx);
-        if self.workspace_order_view.changed(&fresh) {
+        let mut moved = self.workspace_order_view.changed(&fresh);
+        for (fingerprint, fresh) in self.fresh_machine_orders(cx) {
+            if let Some(view) = self.machine_order_views.get_mut(&fingerprint) {
+                moved |= view.changed(&fresh);
+            }
+        }
+        if moved {
             cx.notify();
         }
     }
+
+    /// The order `machine`'s sessions are drawn in: what the setting and
+    /// their `since` stamps give ([`remote_session_display_order`]),
+    /// frozen while the pointer is over the sidebar.
+    pub(super) fn machine_session_order(&self, machine: &remote::Machine, cx: &App) -> Vec<usize> {
+        let fresh = remote_session_display_order(&machine_since(machine), choice(cx));
+        match self.machine_order_views.get(&machine.saved.fingerprint) {
+            Some(view) => view.drawn(&fresh).to_vec(),
+            None => fresh,
+        }
+    }
+
+    /// Every other machine's fresh session order (fingerprint → the order
+    /// its sessions are drawn in), for the sidebar's freeze.
+    fn fresh_machine_orders(&self, cx: &App) -> Vec<(String, Vec<usize>)> {
+        let order = choice(cx);
+        remote::get(cx)
+            .map(|state| {
+                state
+                    .machines()
+                    .iter()
+                    .filter(|machine| remote_machines::in_machines(&machine.saved))
+                    .map(|machine| {
+                        (
+                            machine.saved.fingerprint.clone(),
+                            remote_session_display_order(&machine_since(machine), order),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// A machine's sessions' `since` stamps, as the order reads them (0: the
+/// session isn't working).
+fn machine_since(machine: &remote::Machine) -> Vec<u64> {
+    machine
+        .sessions
+        .iter()
+        .map(|info| info.since.unwrap_or(0))
+        .collect()
 }
