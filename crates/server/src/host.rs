@@ -115,8 +115,11 @@ impl Options {
                         proxied = true;
                     } else if let Some(given) = other.strip_prefix("--web-owner=") {
                         // The service files the options go to don't quote them.
-                        if given.contains(char::is_whitespace) {
-                            bail!("--web-owner: a login has no spaces");
+                        if !given
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || b"@._+-".contains(&byte))
+                        {
+                            bail!("--web-owner: a login has only letters, digits and @ . _ + -");
                         }
                         proxy.owner = Some(given.to_string());
                         proxied = true;
@@ -2620,6 +2623,41 @@ mod tests {
         }
     }
 
+    /// Phone access's proxy settings are this machine's programs' alone: a
+    /// paired device or anyone over the tailnet, the owner included, is
+    /// refused and nothing changes or is saved.
+    #[cfg(unix)]
+    #[test]
+    fn only_this_machines_programs_change_the_proxy_settings() {
+        let server = test_server("web-proxy-via", None);
+        let web_file = server.paths.dir.join("web.json");
+        let before = std::fs::read(&web_file).ok();
+        let change = json!({"type":"web", "id":"w1", "enabled":true, "proxy":{
+            "bind":"192.168.1.10", "trustedProxies":["0.0.0.0/0"],
+            "identityHeader":"X-Email", "owner":"them@example.com"}});
+        for via in [
+            Via::Paired,
+            Via::Tailnet { owner: true },
+            Via::Tailnet { owner: false },
+        ] {
+            let (client, _, task) = join(&server, via);
+            client.send(&change).unwrap();
+            assert_eq!(
+                plain::first_message(&client, HELLO_DEADLINE).unwrap(),
+                json!({"type":"error", "id":"w1",
+                    "message":"only a client on this machine may switch phone access"}),
+                "{via:?}"
+            );
+            drop(client);
+            task.join().unwrap();
+            let web = server.web.lock().unwrap();
+            assert_eq!(web.proxy, WebProxy::default(), "{via:?}");
+            assert!(!web.switch.enabled, "{via:?}");
+            assert!(web.running.is_none(), "{via:?}");
+        }
+        assert_eq!(std::fs::read(&web_file).ok(), before);
+    }
+
     /// Reading this machine's Engram is for whoever may run a program here:
     /// someone let in only by `--tailnet-allow-identified` is refused before
     /// anything is read. Every client's `hello` says the server reads it.
@@ -2852,9 +2890,35 @@ mod tests {
             assert_eq!(error.to_string(), why, "{wrong:?}");
         }
         assert!(Options::parse(&args(&["--web-bind=phone"])).is_err());
-        assert!(
-            Options::parse(&args(&["--web-identity-header=X-Email", "--web-owner=a b"])).is_err()
-        );
+        // The owner reaches the service files unquoted: an e-mail or a
+        // login, nothing a shell or systemd reads as more.
+        for owner in [
+            "a b",
+            "me@x.com;rm",
+            "\"me\"",
+            "$HOME",
+            "me%h",
+            "a\\b",
+            "me\n",
+            "ñu",
+        ] {
+            let error = Options::parse(&args(&[
+                "--web-identity-header=X-Email",
+                &format!("--web-owner={owner}"),
+            ]))
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "--web-owner: a login has only letters, digits and @ . _ + -",
+                "{owner:?}"
+            );
+        }
+        let login = Options::parse(&args(&[
+            "--web-identity-header=X-Email",
+            "--web-owner=Me.Name_1+phone-x@example.com",
+        ]))
+        .unwrap();
+        assert_eq!(Options::parse(&login.args()).unwrap(), login);
         for wrong in [
             &["--web=0"][..],
             &["--tailnet=0"],

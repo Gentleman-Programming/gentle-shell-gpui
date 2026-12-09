@@ -453,12 +453,13 @@ fn under<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 /// Whether a request from `peer` naming `host`, whose headers `header`
-/// reads, is served; why not. `machine` reads this machine as Tailscale
-/// says it, and is not asked when `proxy` names the owner's login header.
+/// reads (every value of one), is served; why not. A login header sent
+/// twice names nobody. `machine` reads this machine as Tailscale says it,
+/// and is not asked when `proxy` names the owner's login header.
 fn admit<'a>(
     peer: IpAddr,
     host: Option<&str>,
-    header: impl Fn(&str) -> Option<&'a str>,
+    header: impl Fn(&str) -> Vec<&'a str>,
     local: bool,
     proxy: &WebProxy,
     machine: impl Fn() -> Result<Machine, String>,
@@ -487,15 +488,15 @@ fn admit<'a>(
         return Err("phone access answers only as this machine or its own tailnet name".into());
     }
     if let (Some(name), Some(owner)) = (&proxy.identity_header, &proxy.owner) {
-        return match header(name).map(str::trim) {
-            Some(login) if login.eq_ignore_ascii_case(owner.trim()) => Ok(()),
-            Some(login) => Err(format!("{login} is not phone access's owner")),
-            None if local && here => Ok(()),
-            None => Err("phone access answers through your proxy, to its owner".into()),
+        return match header(name).as_slice() {
+            [login] if login.trim().eq_ignore_ascii_case(owner.trim()) => Ok(()),
+            [login] => Err(format!("{} is not phone access's owner", login.trim())),
+            [] if local && here => Ok(()),
+            _ => Err("phone access answers through your proxy, to its owner".into()),
         };
     }
-    match header("tailscale-user-login") {
-        Some(login) => {
+    match header("tailscale-user-login").as_slice() {
+        &[login] => {
             let owner = machine()?.owner;
             if owner.is_empty() {
                 Err("this machine is tagged in Tailscale, so it has no owner to let in".into())
@@ -505,8 +506,8 @@ fn admit<'a>(
                 Err(format!("{login} is not this machine's owner in Tailscale"))
             }
         }
-        None if local && here => Ok(()),
-        None => Err("phone access answers through tailscale serve, to this machine's owner".into()),
+        [] if local && here => Ok(()),
+        _ => Err("phone access answers through tailscale serve, to this machine's owner".into()),
     }
 }
 
@@ -572,6 +573,15 @@ impl Request {
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
+    }
+
+    /// Every value of the header `name`, as sent.
+    fn header_values(&self, name: &str) -> Vec<&str> {
+        self.headers
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+            .collect()
     }
 
     fn query(&self, name: &str) -> Option<&str> {
@@ -780,7 +790,7 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
     let admitted = admit(
         peer.ip(),
         request.header("host"),
-        |name| request.header(name),
+        |name| request.header_values(name),
         auth.local,
         &auth.proxy,
         || auth.machine(),
@@ -1259,8 +1269,9 @@ mod tests {
         let header = |name: &str| {
             headers
                 .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .filter(|(key, _)| key.eq_ignore_ascii_case(name))
                 .map(|(_, value)| *value)
+                .collect()
         };
         admit(peer, host, header, local, proxy, machine)
     }
@@ -1548,6 +1559,67 @@ mod tests {
                 silent
             ),
             Err("x@example.com is not phone access's owner".into())
+        );
+    }
+
+    #[test]
+    fn a_login_header_sent_twice_names_nobody() {
+        let proxy = behind_proxy();
+        let peer: IpAddr = "192.168.1.2".parse().unwrap();
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let host = Some("phone.example.com");
+        let twice = Err("phone access answers through your proxy, to its owner".to_string());
+        for headers in [
+            [(HEADER, "me@example.com"), (HEADER, "you@example.com")],
+            [(HEADER, "me@example.com"), (HEADER, "me@example.com")],
+            [
+                ("cf-access-authenticated-user-email", "you@example.com"),
+                (HEADER, "me@example.com"),
+            ],
+        ] {
+            assert_eq!(
+                ask(peer, host, &headers, false, &proxy, silent),
+                twice,
+                "{headers:?}"
+            );
+            // Not even --web-local from this machine lets it in.
+            assert_eq!(
+                ask(loopback, host, &headers, true, &proxy, silent),
+                twice,
+                "{headers:?}"
+            );
+        }
+        // Tailscale's own header, twice, is ignored behind a proxy...
+        assert_eq!(
+            ask(
+                peer,
+                host,
+                &[
+                    ("Tailscale-User-Login", "you@example.com"),
+                    ("tailscale-user-login", "me@example.com"),
+                    (HEADER, "me@example.com"),
+                ],
+                false,
+                &proxy,
+                silent
+            ),
+            Ok(())
+        );
+        // ...and names nobody through tailscale serve.
+        let own = || machine("me@example.com");
+        assert_eq!(
+            ask(
+                loopback,
+                Some("box.tail1.ts.net"),
+                &[
+                    ("Tailscale-User-Login", "me@example.com"),
+                    ("tailscale-user-login", "me@example.com"),
+                ],
+                true,
+                &WebProxy::default(),
+                own
+            ),
+            Err("phone access answers through tailscale serve, to this machine's owner".into())
         );
     }
 
