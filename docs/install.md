@@ -31,10 +31,11 @@ Download the asset for your system from [Releases](https://github.com/Gentleman-
    ```bash
    git clone https://github.com/Gentleman-Programming/gentle-shell-gpui.git
    cd gentle-shell-gpui
+   cargo build --release
    cargo run --release -p gentle-shell-gpui -- .
    ```
 
-   The first build takes a few minutes. `.` opens the current folder as a workspace; pass any folder instead, or nothing to reopen the last workspace (with none saved, the folder explorer opens to pick one). `--prompt "first message"` starts a new agent tab with that message.
+   The first build takes a few minutes, and it builds the whole workspace: agent tabs run through `gentle-shell-server`, so building only the app (`cargo run -p gentle-shell-gpui`) leaves them failing with `server_missing` (see [README → From source](../README.md#from-source)). `.` opens the current folder as a workspace; pass any folder instead, or nothing to reopen the last workspace (with none saved, the folder explorer opens to pick one). `--prompt "first message"` starts a new agent tab with that message.
 3. Optional, macOS: to run it as a normal app (rose icon in the Dock, Finder, Spotlight), bundle it and copy it to `~/Applications`:
 
    ```bash
@@ -43,11 +44,12 @@ Download the asset for your system from [Releases](https://github.com/Gentleman-
    open ~/Applications/"Gentle Shell.app"
    ```
 
-A build from source never updates itself; `git pull` and run `cargo run --release -p gentle-shell-gpui` again.
+A build from source never updates itself; `git pull`, `cargo build --release` and run `cargo run --release -p gentle-shell-gpui` again.
 
 ## Options
 
 ```bash
+cargo build --release                                  # the workspace, gentle-shell-server included
 cargo run --release -p gentle-shell-gpui -- [FOLDER] [--prompt "first message"]
 ```
 

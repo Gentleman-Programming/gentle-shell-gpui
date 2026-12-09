@@ -345,10 +345,11 @@ Needs Gentle Shell, Node.js and Rust 1.88 or newer ([requirements](docs/install.
 ```bash
 git clone https://github.com/Gentleman-Programming/gentle-shell-gpui.git
 cd gentle-shell-gpui
+cargo build --release
 cargo run --release -p gentle-shell-gpui -- .
 ```
 
-`.` opens the current folder as a workspace; `--prompt "first message"` starts a new agent tab with that message.
+`.` opens the current folder as a workspace; `--prompt "first message"` starts a new agent tab with that message. The workspace is built first because `cargo run -p gentle-shell-gpui` builds only the app: agent tabs run through `gentle-shell-server`, which the app looks for beside the executable or on `PATH`, and without it the window opens but the tabs fail with `server_missing`.
 
 **[Install guide →](docs/install.md)** — requirements, options, updating, and packages.
 
