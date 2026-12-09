@@ -1,6 +1,6 @@
 //! `gentle-secret` requests a server routes by the asking agent's token
-//! (T10a; another machine's, T10d): which tabs take them, how one reaches
-//! the window and how its answer goes back. The servers are played by the
+//! (this machine's server, or another machine's): which tabs take them, how
+//! one reaches the window and how its answer goes back. The servers are played by the
 //! test over socket pairs.
 #![cfg(unix)]
 
@@ -75,7 +75,7 @@ fn at(machine: &str, session: &str) -> SessionRef {
     }
 }
 
-/// A6, T10d D1: a tab of this machine's server takes its secrets, and so
+/// A tab of this machine's server takes its secrets, and so
 /// does a tab following another machine's session (over SSH, the tailnet
 /// or a pairing link): every attach says so, a reattach after the machine
 /// came back too.
@@ -118,7 +118,7 @@ fn handed(requests: &async_channel::Receiver<Incoming>) -> Incoming {
     }
 }
 
-/// A6: a request this machine's server routes reaches the window under an
+/// A request this machine's server routes reaches the window under an
 /// id of the app's own, with the machine and session it is for; the
 /// dialog's answer goes back to the server under the server's id. A request
 /// it says is gone closes its dialog, and so does losing the server; one
@@ -204,7 +204,7 @@ fn this_computers_name() -> String {
     }
 }
 
-/// T10d D1: another machine's routed request reaches the window naming
+/// Another machine's routed request reaches the window naming
 /// that machine, under an id of the app's own that never matches one of
 /// this machine's, even when both servers number it the same; its answer
 /// goes back over that machine's connection alone, naming this computer
@@ -280,7 +280,7 @@ fn another_machines_secret_shows_here_and_its_answer_goes_back_there(cx: &mut Te
     assert!(matches!(handed(&requests), Incoming::SecretGone { id } if id == ours));
 }
 
-/// T10d D1: who answered a request reaches only the tab following the
+/// Who answered a request reaches only the tab following the
 /// session of the machine that showed it here, even when both machines
 /// have a session "s1" and a request "secret-1". A machine's note about a
 /// request only the other machine showed here reaches no tab. Both ways:
@@ -378,7 +378,7 @@ fn nothing_answered(received: &Receiver<Value>) -> bool {
     true
 }
 
-/// C08 R4-001/R3-003: a dialog that closes after its request stopped being
+/// A dialog that closes after its request stopped being
 /// this app's (its server said it's gone, its machine was lost, or the
 /// server showed the same id again since) sends nothing back: no stale
 /// `closed` the server could take for a newer request's answer. One the
@@ -435,7 +435,30 @@ fn a_dialog_closing_after_its_request_left_sends_nothing(cx: &mut TestAppContext
     );
 }
 
-/// C08 R4-003: the window's route survives remote access being set up
+/// A request the window can't take (its queue full) is answered `closed`
+/// without touching a dialog already shown under the same id: that
+/// dialog's answer still goes back.
+#[gpui_kit::test]
+fn a_request_the_window_cant_take_leaves_the_dialog_shown_under_its_id(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("secrets-full");
+    let (from_here, _other, _from_there) = two_servers(&scratch, cx);
+    let (to_window, requests) = async_channel::bounded(1);
+    cx.update(|cx| route_secrets(to_window, cx));
+    let request = json!({"op": "ask", "title": "Secret requested"});
+    let asked = wire::secret("s1", "secret-1", &request);
+    cx.update(|cx| machines::route(THIS_MACHINE, &asked, cx));
+    // The window hasn't taken the first yet: the same id again finds no
+    // room.
+    cx.update(|cx| machines::route(THIS_MACHINE, &asked, cx));
+    let refused = sent(&from_here, "secret_answer").expect("no room: closed");
+    assert_eq!(refused["answer"]["error"]["kind"], "closed");
+    let (_, reply) = routed_reply(&requests);
+    reply.send(answered("CANARY-KEPT", false)).unwrap();
+    let answer = sent(&from_here, "secret_answer").expect("the shown dialog's answer goes");
+    assert_eq!(answer["answer"], answered("CANARY-KEPT", false));
+}
+
+/// The window's route survives remote access being set up
 /// again: a routed request still reaches the window.
 #[gpui_kit::test]
 fn the_windows_route_survives_remote_access_set_up_again(cx: &mut TestAppContext) {
@@ -452,7 +475,7 @@ fn the_windows_route_survives_remote_access_set_up_again(cx: &mut TestAppContext
     assert_eq!(answer["answer"], answered("CANARY-R", false));
 }
 
-/// C08 R1-001/R3-001/R3-002: who answered reaches the tab whenever this
+/// Who answered reaches the tab whenever this
 /// app's reply wasn't the one that won: it declined (an error answer), or
 /// its answer came just after another client's. Only its own answer
 /// winning (the server naming this computer) keeps the tab quiet.
@@ -501,7 +524,7 @@ fn who_answered_reaches_the_tab_unless_this_apps_answer_won(cx: &mut TestAppCont
     assert!(told(&incoming).is_empty(), "this app's own answer");
 }
 
-/// T10b B2: the app's answer names this computer. Who answered a request
+/// The app's answer names this computer. Who answered a request
 /// this app showed reaches the tab following its session when another
 /// client answered it; once this app answered it itself, or for a request
 /// it never showed, nothing does.

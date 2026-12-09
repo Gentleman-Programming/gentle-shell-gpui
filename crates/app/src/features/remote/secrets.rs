@@ -15,7 +15,10 @@
 //! What the window can't show is still answered, as an error: no tab
 //! follows the session (`no_session`), its conversation already shows a
 //! dialog (`busy`), the window is gone (`closed`). The server takes an
-//! error answer as this app declining: other clients may still answer.
+//! error answer as this app declining: other clients still showing it may
+//! answer, and if this app was the last one showing it, the server offers
+//! it again to the session's other clients still there, or, with none,
+//! ends it with this app's error.
 //!
 //! The answer names this computer: "this computer" to its own server, its
 //! host name to another machine's (whose server names a paired or tailnet
@@ -172,12 +175,17 @@ fn asked(fingerprint: &str, session: &str, id: &str, request: &Value, cx: &mut A
                 // machine was lost, the same server id may be another
                 // request's by now, and the server needs nothing more from
                 // this one.
-                if handed && ledger.shown.get(&key) != Some(&local) {
+                let ours = ledger.shown.get(&key) == Some(&local);
+                if handed && !ours {
                     drop(ledger);
                     wipe_answer(&mut given);
                     return;
                 }
-                ledger.shown.remove(&key);
+                // One the window never took is still answered, but a dialog
+                // shown under the same server id stays that dialog's.
+                if ours {
+                    ledger.shown.remove(&key);
+                }
                 ledger
                     .replied
                     .retain(|_, (at, _)| at.elapsed() < REPLIED_FOR);
