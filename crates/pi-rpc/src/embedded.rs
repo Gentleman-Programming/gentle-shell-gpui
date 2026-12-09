@@ -729,9 +729,37 @@ fn version_core(version: &str) -> Option<Vec<u64>> {
     Some(parts)
 }
 
-/// A folder with a payload's Node or gentle-pi, even a partly removed one.
+/// A payload, or what a removal cut short left of one, by a file only a
+/// payload holds, the signal the Windows installer uses too (`IsPayload`,
+/// packaging/windows/installer.iss): its [`MARKER`] naming gentle-pi
+/// ([`remove_payload`] deletes it last), its Node (`node/bin/node`, or
+/// `node/node.exe`) or gentle-pi's `package.json`, each a regular file in
+/// real folders (never through a link). A `node/` or `gentle-pi/` folder
+/// alone is not enough.
 fn looks_like_payload(path: &Path) -> bool {
-    is_real_dir(&path.join("node")) || is_real_dir(&path.join("node_modules").join("gentle-pi"))
+    let marker = real_file(path, &[MARKER])
+        && std::fs::read(path.join(MARKER))
+            .is_ok_and(|text| text.windows(11).any(|w| w == b"\"gentle-pi\""));
+    marker
+        || real_file(path, &["node", "bin", "node"])
+        || real_file(path, &["node", "node.exe"])
+        || real_file(path, &["node_modules", "gentle-pi", "package.json"])
+}
+
+/// Whether `root/<parts>` is a regular file and every folder on the way a
+/// real one (no link followed).
+fn real_file(root: &Path, parts: &[&str]) -> bool {
+    let Some((file, dirs)) = parts.split_last() else {
+        return false;
+    };
+    let mut path = root.to_path_buf();
+    for dir in dirs {
+        path.push(dir);
+        if !is_real_dir(&path) {
+            return false;
+        }
+    }
+    std::fs::symlink_metadata(path.join(file)).is_ok_and(|meta| meta.is_file())
 }
 
 /// A folder, not a link to one.
@@ -774,15 +802,48 @@ fn bundle_of(exe: &Path) -> Option<PathBuf> {
         .then(|| bundle.to_path_buf())
 }
 
-/// Removes `path`, its [`MARKER`] first so a removal cut short leaves a
-/// payload nothing launches. Logs a failure instead of returning it.
+/// Removes `path` as the Windows installer does (`RemovePayload`): its
+/// launcher first, so whatever a removal cut short leaves never starts;
+/// then everything but its [`MARKER`] (links removed, never followed); and
+/// the marker and the folder last, only once nothing else is left, so a
+/// folder a running program kept still carries it and the next start (or
+/// the installer) recognizes it ([`looks_like_payload`]). Logs a failure
+/// instead of returning it; true when `path` is gone.
 fn remove_payload(path: &Path) -> bool {
-    let _ = std::fs::remove_file(path.join(MARKER));
-    match std::fs::remove_dir_all(path) {
+    let _ = std::fs::remove_file(
+        path.join("node_modules")
+            .join("gentle-pi")
+            .join("bin")
+            .join("gentle-shell.mjs"),
+    );
+    let mut failed = None;
+    for entry in std::fs::read_dir(path).into_iter().flatten() {
+        let Ok(entry) = entry else { continue };
+        if entry.file_name() == MARKER {
+            continue;
+        }
+        let removed = match entry.file_type() {
+            Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(entry.path()),
+            // A link (on Windows a folder link or junction needs remove_dir).
+            _ => std::fs::remove_file(entry.path())
+                .or_else(|error| std::fs::remove_dir(entry.path()).map_err(|_| error)),
+        };
+        if let Err(error) = removed {
+            failed.get_or_insert(error);
+        }
+    }
+    let removed = match failed {
+        Some(error) => Err(error),
+        None => match std::fs::remove_file(path.join(MARKER)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => std::fs::remove_dir(path),
+        },
+    };
+    match removed {
         Ok(()) => true,
         Err(error) => {
             eprintln!(
-                "could not remove the old Gentle Shell payload {}: {error}",
+                "could not remove the old Gentle Shell payload {}: {error} (its payload.json stays, so the next start removes the rest)",
                 path.display()
             );
             false
@@ -830,9 +891,13 @@ mod tests {
         };
         touch(&node);
         touch(&cli_of(root));
-        touch(&root.join("payload.json"));
+        touch(&root.join("node_modules/gentle-pi/package.json"));
+        std::fs::write(root.join("payload.json"), MARKER_TEXT).unwrap();
         node
     }
+
+    /// What `build.sh` writes in `payload.json`.
+    const MARKER_TEXT: &str = "{\n  \"node\": \"24.21.0\",\n  \"gentle-pi\": \"5.1.0\",\n  \"pi\": \"1.6.0\",\n  \"engram\": \"3.7.2\"\n}\n";
 
     fn cli_of(root: &Path) -> PathBuf {
         ["node_modules", "gentle-pi", "bin", "gentle-shell.mjs"]
@@ -1037,8 +1102,13 @@ mod tests {
         assert_eq!(names_in(&dir.0), ["shell-0.1.3"]);
     }
 
-    /// D4: a folder that doesn't look like a payload (no `node/` nor
-    /// `node_modules/gentle-pi`) stays, whatever its name.
+    /// D4, S20: a folder is a payload by the files only one holds, the
+    /// signal the Windows installer uses too (`IsPayload`): `payload.json`
+    /// naming gentle-pi, its Node (`node/bin/node`, `node/node.exe`) or
+    /// gentle-pi's `package.json`, each a regular file in real folders. So
+    /// what a removal cut short left still counts, and a folder that only
+    /// resembles one (a `node/` or `gentle-pi/` folder of something else, a
+    /// link where the file goes, another `payload.json`) stays.
     #[test]
     fn folders_that_are_not_payloads_are_kept() {
         let dir = scratch("not-payload");
@@ -1046,18 +1116,98 @@ mod tests {
         payload(&dir.0.join("shell-2.0.0"), false);
         touch(&dir.0.join("shell-1.0.0").join("notes.txt"));
         touch(&dir.0.join("shell").join("notes.txt"));
+        touch(&dir.0.join("shell-1.0.1").join("node").join("mine.txt"));
+        touch(&dir.0.join("shell-1.0.2/node_modules/gentle-pi/README.md"));
+        std::fs::create_dir_all(dir.0.join("shell-1.0.3/node/node.exe")).unwrap();
+        touch(&dir.0.join("shell-1.0.4/notes.txt"));
+        std::fs::write(
+            dir.0.join("shell-1.0.4/payload.json"),
+            r#"{"name":"other"}"#,
+        )
+        .unwrap();
         remove_stale_payloads_at(&exe, "2.0.0", false, false);
-        assert_eq!(names_in(&dir.0), ["shell", "shell-1.0.0", "shell-2.0.0"]);
-        // Half a payload (only its Node, or only gentle-pi) still is one.
-        touch(&dir.0.join("shell-1.0.0").join("node").join("x"));
+        let kept = [
+            "shell",
+            "shell-1.0.0",
+            "shell-1.0.1",
+            "shell-1.0.2",
+            "shell-1.0.3",
+            "shell-1.0.4",
+            "shell-2.0.0",
+        ];
+        assert_eq!(names_in(&dir.0), kept);
+        // What a removal cut short leaves: any one of those files.
+        touch(&dir.0.join("shell-1.1.0/engram/engram"));
+        std::fs::write(dir.0.join("shell-1.1.0/payload.json"), MARKER_TEXT).unwrap();
+        touch(&dir.0.join("shell-1.1.1/node/bin/node"));
+        touch(&dir.0.join("shell-1.1.2/node/node.exe"));
         touch(
             &dir.0
-                .join("shell")
-                .join("node_modules")
-                .join("gentle-pi")
-                .join("x"),
+                .join("shell-1.1.3/node_modules/gentle-pi/package.json"),
         );
+        touch(&dir.0.join("shell-1.1.3/node_modules/gentle-pi/lib/x.js"));
         remove_stale_payloads_at(&exe, "2.0.0", false, false);
+        assert_eq!(names_in(&dir.0), kept);
+    }
+
+    /// S20: a link where a payload's file goes is not that file.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_node_does_not_make_a_payload() {
+        let dir = scratch("linked-node");
+        let outside = scratch("linked-node-outside");
+        let exe = dir.0.join("gentle-shell-gpui");
+        payload(&dir.0.join("shell-2.0.0"), false);
+        touch(&outside.0.join("bin").join("node"));
+        std::fs::create_dir_all(dir.0.join("shell-1.0.0")).unwrap();
+        std::os::unix::fs::symlink(&outside.0, dir.0.join("shell-1.0.0").join("node")).unwrap();
+        touch(&dir.0.join("shell-1.0.1/node/bin/real"));
+        std::os::unix::fs::symlink(
+            outside.0.join("bin/node"),
+            dir.0.join("shell-1.0.1/node/bin/node"),
+        )
+        .unwrap();
+        remove_stale_payloads_at(&exe, "2.0.0", false, false);
+        assert_eq!(
+            names_in(&dir.0),
+            ["shell-1.0.0", "shell-1.0.1", "shell-2.0.0"]
+        );
+        assert!(outside.0.join("bin/node").is_file());
+    }
+
+    /// S20: a removal cut short (a file still in use) leaves a folder
+    /// nothing launches (its `gentle-shell.mjs` goes first) that still
+    /// carries its `payload.json` (which goes last), so the next start, or
+    /// the Windows installer, recognizes and removes it.
+    #[cfg(unix)]
+    #[test]
+    fn a_removal_cut_short_keeps_its_marker() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("cut-short");
+        let exe = dir.0.join("gentle-shell-gpui");
+        payload(&dir.0.join("shell-2.0.0"), false);
+        let old = dir.0.join("shell-1.0.0");
+        payload(&old, false);
+        touch(&old.join("engram").join("engram"));
+        let engram = old.join("engram");
+        std::fs::set_permissions(&engram, std::fs::Permissions::from_mode(0o500)).unwrap();
+        if std::fs::remove_file(engram.join("engram")).is_ok() {
+            eprintln!("skipped: running as root, a read-only folder's files can go");
+            return;
+        }
+        let removed = remove_stale_payloads_at(&exe, "2.0.0", false, false);
+        let marker = std::fs::read_to_string(old.join("payload.json"));
+        let launcher = cli_of(&old).exists();
+        std::fs::set_permissions(&engram, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(removed.is_empty(), "{removed:?}");
+        assert_eq!(marker.unwrap(), MARKER_TEXT);
+        assert!(!launcher, "nothing left can start");
+        assert_eq!(
+            payload_root(&exe, "2.0.0", false, false).unwrap().0,
+            dir.0.join("shell-2.0.0")
+        );
+        // The file free again: the next start removes the rest.
+        assert_eq!(remove_stale_payloads_at(&exe, "2.0.0", false, false), [old]);
         assert_eq!(names_in(&dir.0), ["shell-2.0.0"]);
     }
 
@@ -1412,6 +1562,7 @@ mod tests {
         let dir = scratch("shipped-version");
         let root = dir.0.join("shell");
         payload(&root, false);
+        std::fs::write(root.join("payload.json"), "").unwrap();
         assert_eq!(shipped_engram_version(&root), None, "empty marker");
         std::fs::write(
             root.join("payload.json"),

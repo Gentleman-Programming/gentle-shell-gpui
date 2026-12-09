@@ -225,9 +225,9 @@ end;
 
 // A Gentle Shell payload (packaging/shell/build.sh), or what a removal cut
 // short left of one, by a file only a payload holds: its payload.json marker
-// (RemovePayload deletes it last), its Node (node\node.exe) or gentle-pi's
-// package.json (the server's cleanup, crates/pi-rpc/src/embedded.rs, deletes
-// the marker first), each a real file. A node\ or node_modules\gentle-pi\
+// (RemovePayload, and the server's cleanup in crates/pi-rpc/src/embedded.rs
+// with the same signal, delete it last), its Node (node\node.exe) or
+// gentle-pi's package.json, each a real file. A node\ or node_modules\gentle-pi\
 // folder alone is not enough: {app} may be a folder the user picked and
 // shares, and its shell\ theirs.
 function IsPayload(Dir: string): Boolean;
