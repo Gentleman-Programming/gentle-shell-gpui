@@ -50,6 +50,11 @@ jobs:
             exit 1
           fi
           echo "version=$workspace" >> "$GITHUB_OUTPUT"
+      # Every target `build` packages has its `shell` leg and output (below):
+      # fails here, before any build leg starts, instead of in one of them.
+      - name: Release targets agree
+        shell: bash
+        run: packaging/shell/check-targets.sh .github/workflows/release.yml
 
   # Every artifact's embedded Gentle Shell (packaging/shell/build.sh), each
   # built on its target's own OS and architecture: gentle-pi's postinstall
@@ -59,8 +64,13 @@ jobs:
   # else: no Rust toolchain or cache, no secrets, a read-only token. Its
   # launcher only answers `--version` (never `--mode rpc`). It records the
   # tarball's SHA-256 as an output named after the target; `build` checks it
-  # before unpacking.
+  # before unpacking. Its targets and outputs must match `build`'s matrix
+  # (packaging/shell/check-targets.sh, run by `version`). Every build leg waits
+  # for all of its legs (a job's outputs are only known once its whole matrix
+  # ends); re-running a failed leg and the 7-day artifacts: docs/development.md.
   shell:
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -91,6 +101,12 @@ jobs:
         with:
           go-version: "1.25.14"
           cache: false
+      # The scripts that guard the payload (archive.sh, sandbox.sh,
+      # check-targets.sh), on tiny fake tarballs: seconds, offline, and on each
+      # OS's own tar (bsdtar on macOS, GNU tar on Linux and in Git Bash).
+      - name: Test the packaging scripts
+        shell: bash
+        run: packaging/shell/test.sh
       - name: Build the embedded Gentle Shell
         shell: bash
         env:
@@ -110,7 +126,8 @@ jobs:
           name: shell-${{ matrix.target }}
           path: ${{ runner.temp }}/shell-${{ matrix.target }}.tar.gz
           if-no-files-found: error
-          # Long enough to re-run a failed build leg, which downloads it again.
+          # Long enough to re-run a failed build leg, which downloads it again;
+          # after 7 days re-run the whole workflow (docs/development.md).
           retention-days: 7
 
   build:

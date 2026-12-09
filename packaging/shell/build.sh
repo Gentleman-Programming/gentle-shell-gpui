@@ -216,7 +216,10 @@ check_gentle_ai_source() {
 # are the pinned ones: on macOS and Linux the executable's SHA-256 and the
 # manifest naming the pinned release asset and its digests; on Windows the
 # build information Go embedded (pinned module and hash, go_version, no cgo)
-# and the manifest saying so. The executable reports the pinned version.
+# and the manifest saying so. The manifest is compared field by field
+# (same_fields, sandbox.sh), not byte for byte, so a change in how the
+# postinstall formats it does not matter. The executable reports the pinned
+# version.
 check_gentle_ai() {
   local root="$shell/$pkg/.gentle-ai" bundle executable listing asset asset_sha binary_sha info
   bundle="$root/v$gentle_ai_version"
@@ -236,23 +239,16 @@ check_gentle_ai() {
       grep -qxF -- "$line" <<<"$info" \
         || { echo "gentle-ai.exe was not built from the pinned source: no '$line' in:" >&2; echo "$info" >&2; exit 1; }
     done
-    sandboxed "$node" -e 'const [file, version, module, sum, go, binary] = process.argv.slice(1);
-const m = JSON.parse(require("fs").readFileSync(file, "utf8"));
-const expected = { version, method: "go-sumdb-source-build", package: `${module}/cmd/gentle-ai`, module,
-  tag: `v${version}`, architecture: "x64", binarySha256: binary, moduleChecksum: sum, goVersion: `go${go}`,
-  goos: "windows", goarch: "amd64", buildMode: "exe", compiler: "gc", cgoEnabled: "0" };
-if (JSON.stringify(m) !== JSON.stringify(expected)) {
-  console.error(`integrity.json is ${JSON.stringify(m)}, not ${JSON.stringify(expected)}`); process.exit(1); }' \
-      "$(native "$bundle/integrity.json")" "$gentle_ai_version" "$gentle_ai_module" "$gentle_ai_module_sum" \
-      "$go_version" "$(sha256_of "$bundle/$executable")"
+    same_fields "$bundle/integrity.json" version="$gentle_ai_version" method=go-sumdb-source-build \
+      package="$gentle_ai_module/cmd/gentle-ai" module="$gentle_ai_module" tag="v$gentle_ai_version" \
+      architecture=x64 binarySha256="$(sha256_of "$bundle/$executable")" moduleChecksum="$gentle_ai_module_sum" \
+      goVersion="go$go_version" goos=windows goarch=amd64 buildMode=exe compiler=gc cgoEnabled=0
   else
     read -r asset asset_sha binary_sha <<<"$(gentle_ai_pin "$target")"
     [[ "$(sha256_of "$bundle/$executable")" == "$binary_sha" ]] \
       || { echo "checksum mismatch for $bundle/$executable (expected $binary_sha)" >&2; exit 1; }
-    printf '{"version":"%s","asset":"%s","assetSha256":"%s","binarySha256":"%s"}\n' \
-      "$gentle_ai_version" "$asset" "$asset_sha" "$binary_sha" >"$work/gentle-ai-integrity.json"
-    cmp -s "$work/gentle-ai-integrity.json" "$bundle/integrity.json" \
-      || { echo "$bundle/integrity.json does not name the pinned $asset:" >&2; cat "$bundle/integrity.json" >&2; exit 1; }
+    same_fields "$bundle/integrity.json" version="$gentle_ai_version" asset="$asset" \
+      assetSha256="$asset_sha" binarySha256="$binary_sha"
   fi
   [[ "$(sandboxed "$bundle/$executable" version | tr -d '\r')" == "gentle-ai $gentle_ai_version" ]] \
     || { echo "$bundle/$executable does not report gentle-ai $gentle_ai_version" >&2; exit 1; }

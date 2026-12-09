@@ -4,6 +4,7 @@
 #
 #   sandbox_init <scratch> <node-dir> [<dir>...]
 #   sandboxed [NAME=value...] <program> [args...]
+#   same_fields <json-file> <name>=<value>...
 #
 # `sandboxed` runs <program> under `env -i` with only the variables
 # `sandbox_init` put in `sandbox` (plus the NAME=value given), so nothing else
@@ -16,7 +17,13 @@
 # folder). The proxy variables pass through when set: every download is
 # checked against a pinned SHA-256 or Go's checksum database anyway.
 #
-# Needs `windows` (1 under Git Bash) and `native` from the caller.
+# `same_fields` checks, with the payload's Node under `sandboxed`, that
+# <json-file> is a JSON object with exactly those fields, each a string equal
+# to its value: key order and formatting do not matter, any other difference
+# fails. packaging/shell/test.sh checks both.
+#
+# Needs `windows` (1 under Git Bash) and `native` from the caller, and `node`
+# for `same_fields`.
 
 sandbox=()
 sandbox_path=""
@@ -66,4 +73,19 @@ sandbox_init() {
 
 sandboxed() {
   env -i "${sandbox[@]}" "$@"
+}
+
+same_fields() {
+  local file="$1"
+  shift
+  sandboxed "$node" -e 'const [file, ...fields] = process.argv.slice(1);
+const expected = Object.fromEntries(fields.map((f) => [f.slice(0, f.indexOf("=")), f.slice(f.indexOf("=") + 1)]));
+let found;
+try { found = JSON.parse(require("fs").readFileSync(file, "utf8")); } catch (e) {
+  console.error(`${file} is not JSON: ${e.message}`); process.exit(1); }
+const keys = (o) => JSON.stringify(Object.keys(o).sort());
+if (!found || typeof found !== "object" || Array.isArray(found) || keys(found) !== keys(expected)
+  || Object.keys(expected).some((k) => found[k] !== expected[k])) {
+  console.error(`${file} is ${JSON.stringify(found)}, not ${JSON.stringify(expected)}`); process.exit(1); }' \
+    "$(native "$file")" "$@"
 }
