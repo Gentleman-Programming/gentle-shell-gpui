@@ -115,3 +115,20 @@ jobs:
         with:
           persist-credentials: false
       - run: node scripts/check-locales.mjs
+
+  # The guards of the release's embedded Gentle Shell: archive.sh's unpack
+  # checks, sandbox.sh and check-targets.sh (packaging/shell/test.sh), and the
+  # Windows installer's [Code] run against an in-memory file system
+  # (packaging/windows/test-installer.py). Offline, seconds, with the Node and
+  # Python the runner already has, so a pull request that breaks them fails
+  # here instead of in a release.
+  packaging:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: packaging/shell/test.sh
+      - run: python3 -I packaging/windows/test-installer.py
