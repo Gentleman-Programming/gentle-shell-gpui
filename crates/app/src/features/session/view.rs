@@ -2812,7 +2812,7 @@ impl Render for SessionView {
             })
             .children(self.genui.render_pinned(cx))
             .children(self.render_link_menu())
-            .children(self.render_quote_pill(cx))
+            .children(self.render_quote_pill(window, cx))
     }
 }
 

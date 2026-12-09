@@ -2892,6 +2892,66 @@ fn a_selection_can_be_quoted_into_the_composer(cx: &mut TestAppContext) {
     cx.update(|window, cx| assert_eq!(TextSelection::selected_text(window, cx), ""));
 }
 
+/// Drag across the sent prompt: the pill comes up; where it was drawn.
+fn select_prompt(cx: &mut VisualTestContext) -> gpui_kit::Point<gpui_kit::Pixels> {
+    let bounds = cx.debug_bounds("user-text-0").expect("sent prompt");
+    let start = point(bounds.left() + px(1.), bounds.center().y);
+    let end = point(bounds.right() - px(1.), bounds.center().y);
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    assert!(drawn(cx, "quote-selection"), "the pill follows a selection");
+    cx.debug_bounds("quote-selection")
+        .expect("the pill is drawn")
+        .center()
+}
+
+/// A selection cleared some other way (Esc, a selection elsewhere) takes
+/// the pill with it: a click where it was quotes nothing.
+#[gpui::test]
+fn a_cleared_selection_takes_its_quote_pill(cx: &mut TestAppContext) {
+    use gpui_kit::base::TextSelection;
+
+    let (view, cx) = selectable_prompt(cx);
+    let pill = select_prompt(cx);
+    cx.update(TextSelection::clear);
+    assert!(
+        !drawn(cx, "quote-selection"),
+        "no pill without its selection"
+    );
+    cx.simulate_click(pill, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "");
+}
+
+/// Content that moves under the pill (the conversation following a stream to
+/// the bottom) takes it away: it would sit beside other text.
+#[gpui::test]
+fn moving_content_takes_the_quote_pill(cx: &mut TestAppContext) {
+    let (view, cx) = selectable_prompt(cx);
+    select_prompt(cx);
+    let offset = |view: &Entity<SessionView>, cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            view.list.state().scroll_px_offset_for_scrollbar()
+        })
+    };
+    let before = offset(&view, cx);
+    view.update(cx, |view, cx| {
+        for n in 0..80 {
+            view.transcript
+                .items
+                .push(gentle_core::transcript::Item::User {
+                    text: format!("follow-up {n}"),
+                    images: Vec::new(),
+                });
+        }
+        view.sync_view(cx);
+        cx.notify();
+    });
+    assert!(!drawn(cx, "quote-selection"), "no pill over moved content");
+    assert_ne!(offset(&view, cx), before, "the list followed the new rows");
+}
+
 /// A plain click in the conversation selects nothing and offers nothing.
 #[gpui::test]
 fn a_plain_click_offers_no_quote(cx: &mut TestAppContext) {

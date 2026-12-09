@@ -3,7 +3,10 @@
 //! on it quotes the selection in the composer (`gentle_core::quote`).
 //!
 //! The text is kept when the button comes up: pressing the pill may clear
-//! the window's selection before its click arrives.
+//! the window's selection before its click arrives. The pill lasts only while
+//! the window still selects that text and the conversation has not moved
+//! under it (a scroll, the list following a stream): a selection cleared or
+//! changed some other way takes it away.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TextSelection;
@@ -27,6 +30,10 @@ pub(in crate::features::session) struct Quote {
 struct Pill {
     text: String,
     position: Point<Pixels>,
+    /// The conversation's scroll offset when it came up.
+    scrolled: Point<Pixels>,
+    /// Pressed, its click to come: the press may have cleared the selection.
+    pressed: bool,
 }
 
 impl SessionView {
@@ -63,6 +70,8 @@ impl SessionView {
         self.live.quote.pill = Some(Pill {
             text: text.to_string(),
             position: event.position + point(OFFSET, OFFSET),
+            scrolled: self.list.state().scroll_px_offset_for_scrollbar(),
+            pressed: false,
         });
         cx.notify();
     }
@@ -74,9 +83,30 @@ impl SessionView {
         }
     }
 
+    /// Whether the pill no longer stands for what is on screen: the window
+    /// selects other text (or none), or the conversation moved under it.
+    fn quote_pill_stale(&self, window: &mut Window, cx: &mut App) -> bool {
+        let Some(pill) = self.live.quote.pill.as_ref() else {
+            return false;
+        };
+        pill.scrolled != self.list.state().scroll_px_offset_for_scrollbar()
+            || (!pill.pressed && TextSelection::selected_text(window, cx).trim_end() != pill.text)
+    }
+
+    /// The pill goes away once it is stale ([`Self::quote_pill_stale`]).
+    fn drop_stale_quote_pill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quote_pill_stale(window, cx) {
+            self.hide_quote_pill(cx);
+        }
+    }
+
     /// The selection, quoted at the composer's caret on a line of its own;
     /// the composer takes the focus, the selection and the pill go away.
     fn quote_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quote_pill_stale(window, cx) {
+            self.hide_quote_pill(cx);
+            return;
+        }
         let Some(pill) = self.live.quote.pill.take() else {
             return;
         };
@@ -93,21 +123,48 @@ impl SessionView {
         cx.notify();
     }
 
-    /// The "Reply" pill over everything, beside the selection's end.
-    pub(super) fn render_quote_pill(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The "Reply" pill over everything, beside the selection's end; a stale
+    /// one is dropped instead. The list lays out after this render, so the
+    /// check runs again once the frame is drawn: content that moved in it
+    /// takes the pill with the next frame.
+    pub(super) fn render_quote_pill(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        self.drop_stale_quote_pill(window, cx);
         let pill = self.live.quote.pill.as_ref()?;
+        cx.defer_in(window, Self::drop_stale_quote_pill);
         Some(
             deferred(
                 anchored()
                     .position(pill.position)
                     .snap_to_window_with_margin(px(8.))
                     // A press on the pill keeps it for its click: the
-                    // conversation's press below would hide it. Not an
+                    // conversation's press below would hide it, and the
+                    // selection it may clear no longer counts. Released
+                    // elsewhere, nothing is quoted and the pill goes. Not an
                     // occluding layer, so a new drag passes over it while
                     // it is still drawn.
                     .child(
                         div()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(pill) = this.live.quote.pill.as_mut() {
+                                        pill.pressed = true;
+                                    }
+                                }),
+                            )
+                            .on_mouse_up_out(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    if this.live.quote.pill.as_ref().is_some_and(|p| p.pressed) {
+                                        this.hide_quote_pill(cx);
+                                    }
+                                }),
+                            )
                             .child(Self::quote_pill(cx)),
                     ),
             )
