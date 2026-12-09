@@ -33,6 +33,7 @@ use rio_vt::ansi::graphics::{
 use rio_vt::ansi::kitty_virtual::{
     IncompletePlacement, PlaceholderRun, compute_run_geometry, resolve_virtual_placement,
 };
+use rio_vt::config::colors::{AnsiColor, NamedColor};
 use rio_vt::corcovado::channel::Sender as MachineSender;
 use rio_vt::crosswords::grid::Scroll;
 use rio_vt::crosswords::grid::row::Row;
@@ -218,6 +219,14 @@ pub struct TerminalView {
     exited: bool,
     geometry: Rc<RefCell<Geometry>>,
     images: Rc<RefCell<ImageStore>>,
+    /// The images pasted in this pane, for the card while the pointer rests
+    /// on one of their paths.
+    pasted: Rc<RefCell<Vec<PastedImage>>>,
+    /// The pasted image whose path the pointer is on, if any, and the
+    /// rectangle it is on: for its card.
+    hovered: Rc<RefCell<Option<Hovered>>>,
+    /// Where the last frame painted each pasted path, for the pointer.
+    path_bounds: Rc<RefCell<PathBounds>>,
     /// The cell measured for a font size and family; measured again when the
     /// interface size or the terminal font changes.
     cell: Option<(Pixels, SharedString, CellMetrics)>,
@@ -495,10 +504,52 @@ impl TerminalView {
     }
 }
 
-/// Saves each pasted image as a PNG in `dir`, for the shell to open, and
-/// gives its path. A PNG is written as it came; anything else is decoded
-/// and encoded as PNG.
-fn save_images(images: Vec<Vec<u8>>, dir: &Path) -> Vec<String> {
+/// A pasted image saved for the shell: where, and its pixels for the card.
+struct SavedImage {
+    path: String,
+    width: usize,
+    height: usize,
+    /// RGBA8, as the engine's images come.
+    pixels: Vec<u8>,
+}
+
+/// An image pasted in this pane: the file its picture was saved as, and
+/// the picture for the card while the pointer rests on the path.
+struct PastedImage {
+    path: String,
+    image: DecodedImage,
+}
+
+/// A pasted image's path as the visible rows show it: for each row it runs
+/// through, `(row, first column, cells)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PathSpan {
+    image: usize,
+    parts: Vec<(usize, usize, usize)>,
+}
+
+/// Where a frame painted each pasted path, with its image: for the pointer.
+type PathBounds = Vec<(Bounds<Pixels>, usize)>;
+
+/// The pasted image whose path the pointer is on, and the rectangle it
+/// is on: for its card.
+type Hovered = (usize, Bounds<Pixels>);
+
+/// Space around the card of a pasted picture.
+const CARD_PADDING: f32 = 3.;
+
+/// What a frame keeps of a pasted image for its card: the picture, its
+/// pixel size, and the header line in the pane's own foreground.
+struct PathPaint {
+    index: usize,
+    image: Arc<RenderImage>,
+    natural: (usize, usize),
+    style: RunStyle,
+}
+
+/// Saves each pasted image as a PNG in `dir`, for the shell to open. A PNG
+/// is written as it came; anything else is decoded and encoded as PNG.
+fn save_images(images: Vec<Vec<u8>>, dir: &Path) -> Vec<SavedImage> {
     let serial = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos() as u64);
@@ -506,22 +557,131 @@ fn save_images(images: Vec<Vec<u8>>, dir: &Path) -> Vec<String> {
         .into_iter()
         .enumerate()
         .filter_map(|(index, bytes)| {
-            let png = as_png(&bytes)?;
-            write_image(dir, &png, serial + index as u64)
+            let (png, width, height, pixels) = as_png(&bytes)?;
+            let path = write_image(dir, &png, serial + index as u64)?;
+            Some(SavedImage {
+                path,
+                width,
+                height,
+                pixels,
+            })
         })
         .collect()
 }
 
-/// `bytes` as a PNG file to save; `None` when they aren't an image.
-fn as_png(bytes: &[u8]) -> Option<Vec<u8>> {
+/// `bytes` as the PNG file to save and as RGBA pixels to show; `None` when
+/// they aren't an image.
+fn as_png(bytes: &[u8]) -> Option<(Vec<u8>, usize, usize, Vec<u8>)> {
     const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-    if bytes.starts_with(&PNG_SIGNATURE) {
-        return Some(bytes.to_vec());
-    }
     let picture = image::load_from_memory(bytes).ok()?;
+    let rgba = picture.to_rgba8();
+    let (width, height) = (rgba.width() as usize, rgba.height() as usize);
+    let pixels = rgba.into_raw();
+    if bytes.starts_with(&PNG_SIGNATURE) {
+        return Some((bytes.to_vec(), width, height, pixels));
+    }
     let mut png = std::io::Cursor::new(Vec::new());
     picture.write_to(&mut png, image::ImageFormat::Png).ok()?;
-    Some(png.into_inner())
+    Some((png.into_inner(), width, height, pixels))
+}
+
+/// Where the visible rows show each pasted image's path: every place it
+/// occurs, across the soft wrap of a line too.
+fn path_spans(rows: &[Row<Square>], pasted: &[PastedImage]) -> Vec<PathSpan> {
+    let mut spans = Vec::new();
+    let mut first = 0;
+    while first < rows.len() {
+        // One logical line: this row and every row it soft-wraps into, as
+        // its characters and the cell of each.
+        let mut text = Vec::new();
+        let mut cells = Vec::new();
+        let mut last = first;
+        loop {
+            for (col, square) in rows[last].inner.iter().enumerate() {
+                if matches!(square.wide(), Wide::Spacer | Wide::LeadingSpacer) {
+                    continue;
+                }
+                let c = square.c();
+                text.push(if c.is_control() { ' ' } else { c });
+                cells.push((last, col));
+            }
+            let wrapped = rows[last]
+                .inner
+                .last()
+                .is_some_and(|square| square.wrapline());
+            last += 1;
+            if !wrapped || last == rows.len() {
+                break;
+            }
+        }
+        for (image, pasted) in pasted.iter().enumerate() {
+            let needle: Vec<char> = pasted.path.chars().collect();
+            if needle.is_empty() || text.len() < needle.len() {
+                continue;
+            }
+            for start in 0..=text.len() - needle.len() {
+                if text[start..start + needle.len()] != needle[..] {
+                    continue;
+                }
+                let mut parts: Vec<(usize, usize, usize)> = Vec::new();
+                let mut end = None;
+                for (row, col) in cells[start..start + needle.len()].iter().copied() {
+                    if end != Some((row, col)) {
+                        parts.push((row, col, 0));
+                    }
+                    if let Some((_, _, count)) = parts.last_mut() {
+                        *count += 1;
+                    }
+                    end = Some((row, col + 1));
+                }
+                spans.push(PathSpan { image, parts });
+            }
+        }
+        first = last;
+    }
+    spans
+}
+
+/// The pasted image whose path contains `position`, if any, and the
+/// rectangle the pointer is on.
+fn hovered_path(
+    path_bounds: &[(Bounds<Pixels>, usize)],
+    position: Point<Pixels>,
+) -> Option<Hovered> {
+    path_bounds
+        .iter()
+        .find(|(bounds, _)| bounds.contains(&position))
+        .map(|(bounds, index)| (*index, *bounds))
+}
+
+/// Where a path's card (its header line and picture, `card` big) fits in
+/// the pane: under the path, or above it when the pane ends first.
+fn card_bounds(path: Bounds<Pixels>, card: Size<Pixels>, pane: Bounds<Pixels>) -> Bounds<Pixels> {
+    let pane_end = pane.origin + pane.size.into();
+    let mut origin = point(
+        path.origin.x,
+        path.origin.y + path.size.height + px(CARD_PADDING),
+    );
+    if origin.y + card.height > pane_end.y {
+        origin.y = path.origin.y - card.height - px(CARD_PADDING);
+    }
+    if origin.x + card.width > pane_end.x {
+        origin.x = pane_end.x - card.width;
+    }
+    Bounds::new(
+        point(origin.x.max(pane.origin.x), origin.y.max(pane.origin.y)),
+        card,
+    )
+}
+
+/// The size of a pasted picture in its card: its own, until the pane's
+/// width or three fifths of its height make it smaller.
+fn picture_size(natural: (usize, usize), pane: Size<Pixels>) -> Size<Pixels> {
+    let (natural_width, natural_height) = (natural.0.max(1) as f32, natural.1.max(1) as f32);
+    let scale = (f32::from(pane.width) / natural_width)
+        .min(f32::from(pane.height) * 0.6 / natural_height)
+        .min(1.);
+    size(px(natural_width * scale), px(natural_height * scale))
 }
 
 /// Writes `bytes` to a new `gentle-shell-image-N.png` in `dir` that only its
@@ -700,6 +860,9 @@ impl TerminalView {
             exited: false,
             geometry: Rc::new(RefCell::new(geometry)),
             images: Rc::new(RefCell::new(ImageStore::default())),
+            pasted: Rc::new(RefCell::new(Vec::new())),
+            hovered: Rc::new(RefCell::new(None)),
+            path_bounds: Rc::new(RefCell::new(Vec::new())),
             cell: Some((font_size, ui::terminal_mono(), metrics)),
             selecting: false,
             scroll_accum: 0.,
@@ -1147,7 +1310,7 @@ impl TerminalView {
     /// Paste (⌘V; Ctrl+Shift+V or Shift+Insert off macOS, Ctrl+V too on
     /// Windows): the clipboard's text to the shell, bracketed when the
     /// program asked for it; an image and no text is saved for the shell and
-    /// typed as its path. Nothing is drawn for it.
+    /// typed as its path; resting the pointer on the path shows the picture.
     /// On macOS, while a full-screen program runs (the alternate screen), ⌘V is
     /// that program's own Ctrl+V instead.
     fn paste(&mut self, _: &keys::Paste, _: &mut Window, cx: &mut Context<Self>) {
@@ -1209,8 +1372,22 @@ impl TerminalView {
         .detach();
     }
 
-    /// Types the saved images' paths, as a text paste; nothing is drawn for them.
-    fn images_saved(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+    /// Types the saved images' paths, as a text paste, and keeps each picture
+    /// for the card while the pointer rests on its path.
+    fn images_saved(&mut self, saved: Vec<SavedImage>, cx: &mut Context<Self>) {
+        let paths: Vec<String> = saved.iter().map(|image| image.path.clone()).collect();
+        self.pasted
+            .borrow_mut()
+            .extend(saved.into_iter().filter_map(|image| {
+                Some(PastedImage {
+                    path: image.path,
+                    image: DecodedImage {
+                        image: render_image(image.width, image.height, &image.pixels)?,
+                        width: image.width,
+                        height: image.height,
+                    },
+                })
+            }));
         if !paths.is_empty() {
             self.paste_text(&paths.join(" "), cx);
         }
@@ -1370,6 +1547,14 @@ impl TerminalView {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.selecting {
+            // A pasted path under the pointer shows its picture.
+            let hovered = hovered_path(&self.path_bounds.borrow(), event.position);
+            if hovered != *self.hovered.borrow() {
+                *self.hovered.borrow_mut() = hovered;
+                cx.notify();
+            }
+        }
         if !self.selecting || event.pressed_button != Some(MouseButton::Left) {
             return;
         }
@@ -1388,6 +1573,14 @@ impl TerminalView {
         }
         drop(term);
         cx.notify();
+    }
+
+    /// The pointer left the pane: no pasted path is hovered any more.
+    fn on_hover(&mut self, hovered: &bool, _: &mut Window, cx: &mut Context<Self>) {
+        if !*hovered && self.hovered.borrow().is_some() {
+            *self.hovered.borrow_mut() = None;
+            cx.notify();
+        }
     }
 
     fn on_scroll_event(
@@ -1571,6 +1764,12 @@ struct Frame {
     cell: Size<Pixels>,
     /// The images this frame shows, in the engine's layers.
     images: Vec<ImagePaint>,
+    /// The pasted pictures, for their cards.
+    paths: Vec<PathPaint>,
+    /// Where the frame painted each pasted path, with its image.
+    path_bounds: PathBounds,
+    /// The pasted image whose path the pointer is on, and the rectangle.
+    hovered: Option<Hovered>,
     /// Images the engine dropped since the last repaint; their textures
     /// are freed when this frame is painted.
     freed: Vec<Arc<RenderImage>>,
@@ -1688,6 +1887,8 @@ struct ShapePaint {
 fn build_frame(
     term: &mut Crosswords<Listener>,
     images: &mut ImageStore,
+    pasted: &[PastedImage],
+    hovered: Option<Hovered>,
     origin: Point<Pixels>,
     metrics: CellMetrics,
     focused: bool,
@@ -1729,8 +1930,42 @@ fn build_frame(
         origin,
         cell,
         images: Vec::new(),
+        paths: Vec::new(),
+        path_bounds: Vec::new(),
+        hovered,
         freed: std::mem::take(&mut images.dropped),
     };
+    // Each pasted path's cells, for the pointer and its card; the path's
+    // glyphs stay as they are.
+    let path_fg = palette.foreground(AnsiColor::Named(NamedColor::Foreground), false);
+    let style = || RunStyle {
+        color: path_fg,
+        bold: false,
+        italic: false,
+        underline: false,
+        undercurl: false,
+        strike: false,
+    };
+    for span in path_spans(&rows, pasted) {
+        let Some(picture) = pasted.get(span.image) else {
+            continue;
+        };
+        frame.paths.push(PathPaint {
+            index: span.image,
+            image: picture.image.image.clone(),
+            natural: (picture.image.width, picture.image.height),
+            style: style(),
+        });
+        // Each run of the path's cells is hovered on its own: a path that soft-
+        // wraps is hovered on each of its rows.
+        for &(row, col, count) in &span.parts {
+            let bounds = Bounds::new(
+                origin + gpui_kit::point(cell.width * col as f32, cell.height * row as f32),
+                size(cell.width * count as f32, cell.height),
+            );
+            frame.path_bounds.push((bounds, span.image));
+        }
+    }
     let columns = rows.first().map_or(0, |cells| cells.inner.len());
     let hidden = vec![vec![false; columns]; rows.len()];
     let mut bg_run: Option<(usize, usize, usize, Hsla)> = None; // row, start col, end col, color
@@ -2208,6 +2443,10 @@ fn paint_frame(
 ) {
     let cursor_color = ui::petal_active();
     let text_system = window.text_system().clone();
+    let shaped = |text: &str, style: &RunStyle| {
+        let runs = [style.run(text.chars().count())];
+        text_system.shape_line(text.to_string().into(), font_size, &runs, None)
+    };
     // One layer for the grid: a screen of text is thousands of glyphs, and
     // each took its own place in the window's draw order on every frame
     // the shell wrote. Within it backgrounds still go under the text.
@@ -2243,6 +2482,9 @@ fn paint_frame(
         }
         paint_images(&frame.images, ImageLayer::AboveText, window);
     });
+    if let Some(hovered) = frame.hovered {
+        paint_card(&frame, hovered, bounds, &shaped, window, cx);
+    }
     if let Some(cursor) = frame.cursor.as_ref() {
         let b = cursor.bounds;
         match (cursor.focused, cursor.shape) {
@@ -2269,6 +2511,68 @@ fn paint_frame(
     for image in frame.freed {
         let _ = window.drop_image(image);
     }
+}
+
+/// The card of a pasted picture while the pointer rests on its path: its
+/// header line over the whole picture, next to the path.
+fn paint_card(
+    frame: &Frame,
+    hovered: Hovered,
+    pane: Bounds<Pixels>,
+    shaped: &dyn Fn(&str, &RunStyle) -> ShapedLine,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let (index, over) = hovered;
+    let Some(picture) = frame.paths.iter().find(|path| path.index == index) else {
+        return;
+    };
+    let image = picture_size(picture.natural, pane.size);
+    let header = format!(
+        "[Image#{}] png · {}×{}",
+        picture.index + 1,
+        picture.natural.0,
+        picture.natural.1
+    );
+    let header_width = px(header.chars().count() as f32 * f32::from(frame.cell.width));
+    let card = card_bounds(
+        over,
+        size(
+            image.width.max(header_width),
+            frame.cell.height + image.height,
+        ),
+        pane,
+    );
+    let panel = Bounds::new(
+        card.origin - gpui_kit::point(px(CARD_PADDING), px(CARD_PADDING)),
+        card.size + size(px(2. * CARD_PADDING), px(2. * CARD_PADDING)),
+    );
+    window.paint_quad(quad(
+        panel,
+        px(4.),
+        colors::hsla(colors::background_default()),
+        px(1.),
+        ui::petal_active(),
+        BorderStyle::default(),
+    ));
+    let line = shaped(&header, &picture.style);
+    let _ = line.paint(
+        card.origin,
+        frame.cell.height,
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
+    let at = card.origin + gpui_kit::point(px(0.), frame.cell.height);
+    let _ = window.paint_image(
+        panel,
+        Bounds::new(at, image),
+        Corners::default(),
+        picture.image.clone(),
+        0,
+        false,
+    );
 }
 
 /// One layer of the frame's images; GPUI clips each to its visible part.
@@ -2364,6 +2668,9 @@ impl Render for TerminalView {
         let menu_entity = cx.entity().downgrade();
         let geometry = self.geometry.clone();
         let images = self.images.clone();
+        let pasted = self.pasted.clone();
+        let hovered = self.hovered.clone();
+        let path_bounds = self.path_bounds.clone();
         let focus_handle = self.focus_handle.clone();
         let entity = cx.entity();
 
@@ -2389,7 +2696,17 @@ impl Render for TerminalView {
                     let _ = connection.resize(size.rows, size.cols);
                 }
                 let mut images = images.borrow_mut();
-                build_frame(&mut term, &mut images, bounds.origin, metrics, focused)
+                let frame = build_frame(
+                    &mut term,
+                    &mut images,
+                    &pasted.borrow(),
+                    *hovered.borrow(),
+                    bounds.origin,
+                    metrics,
+                    focused,
+                );
+                *path_bounds.borrow_mut() = frame.path_bounds.clone();
+                frame
             },
             move |bounds, frame, window, cx| {
                 window.handle_input(&focus_handle, ElementInputHandler::new(bounds, entity), cx);
@@ -2424,6 +2741,7 @@ impl Render for TerminalView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_scroll(cx.listener(Self::on_scroll_event))
+            .on_hover(cx.listener(Self::on_hover))
             .drag_over::<FileDrag>(|style, _, _, _| style.bg(ui::surface_hover()))
             .on_drop(cx.listener(Self::drop_file))
             .child(grid)
@@ -2500,9 +2818,10 @@ impl Render for TerminalView {
 #[cfg(test)]
 mod tests {
     use super::{
-        BACKSLASH, CellMetrics, ClipboardPaste, DEFAULT_CURSOR, Geometry, ImageLayer, ImagePaint,
-        ImageStore, Listener, SCROLLBACK_LINES, bgra_pixels, build_frame, clipboard_paste,
-        render_image, same_advance, save_images, windows_argv,
+        BACKSLASH, CellMetrics, ClipboardPaste, DEFAULT_CURSOR, DecodedImage, Frame, Geometry,
+        ImageLayer, ImagePaint, ImageStore, Listener, PastedImage, PathSpan, SCROLLBACK_LINES,
+        bgra_pixels, build_frame, card_bounds, clipboard_paste, hovered_path, path_spans,
+        picture_size, render_image, same_advance, save_images, windows_argv,
     };
     use gpui_kit::{Bounds, ClipboardEntry, ClipboardItem, point, px, size};
     use rio_vt::ansi::CursorShape;
@@ -3187,6 +3506,8 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut ImageStore::default(),
+            &[],
+            None,
             point(px(0.), px(0.)),
             cell(true),
             true,
@@ -3216,6 +3537,8 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut ImageStore::default(),
+            &[],
+            None,
             point(px(0.), px(0.)),
             cell(false),
             true,
@@ -3254,6 +3577,8 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut ImageStore::default(),
+            &[],
+            None,
             point(px(0.), px(0.)),
             cell(true),
             true,
@@ -3384,6 +3709,8 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut images,
+            &[],
+            None,
             point(px(0.), px(0.)),
             cell(true),
             true,
@@ -3478,6 +3805,8 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut images,
+            &[],
+            None,
             point(px(0.), px(0.)),
             cell(true),
             true,
@@ -3498,6 +3827,8 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut images,
+            &[],
+            None,
             point(px(0.), px(0.)),
             cell(true),
             true,
@@ -3515,6 +3846,8 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut images,
+            &[],
+            None,
             point(px(0.), px(0.)),
             cell(true),
             true,
@@ -3578,6 +3911,211 @@ mod tests {
         );
     }
 
+    /// A pasted image whose file is `path`, with a 2 x 2 picture.
+    fn pasted(path: &str) -> PastedImage {
+        PastedImage {
+            path: path.to_string(),
+            image: DecodedImage {
+                image: render_image(2, 2, &[0; 16]).unwrap(),
+                width: 2,
+                height: 2,
+            },
+        }
+    }
+
+    /// A pasted image's path as the visible rows show it: every place it
+    /// occurs, with the cells each run of it takes, across a soft wrap too.
+    #[test]
+    fn a_pasted_path_is_found_in_the_cells_it_runs_through() {
+        // 29 characters.
+        let path = "/tmp/gentle-shell-image-1.png";
+        let wide = term_with(format!("日{path}").as_bytes());
+        // After the two-cell glyph, 18 cells fit on the first row, 11 wrap.
+        assert_eq!(
+            path_spans(&wide.visible_rows(), &[pasted(path)]),
+            [PathSpan {
+                image: 0,
+                parts: vec![(0, 2, 18), (1, 0, 11)],
+            }]
+        );
+        // On the 20-wide terminal: 16 cells on the first row, then 13.
+        let wrapped = term_with(format!("abcd{path}").as_bytes());
+        assert_eq!(
+            path_spans(&wrapped.visible_rows(), &[pasted(path)]),
+            [PathSpan {
+                image: 0,
+                parts: vec![(0, 4, 16), (1, 0, 13)],
+            }]
+        );
+        // A longer name the path starts is still the path, as when the shell
+        // echoes it before more of the command; a path the rows only partly
+        // show is not a hit.
+        assert_eq!(
+            path_spans(
+                &term_with(b"cat /tmp/gentle-shell-image-1.png | x").visible_rows(),
+                &[pasted(path)]
+            )
+            .len(),
+            1
+        );
+        assert!(
+            path_spans(
+                &term_with(b"/tmp/gentle-shell-image-1.pn").visible_rows(),
+                &[pasted(path)]
+            )
+            .is_empty()
+        );
+    }
+
+    /// The pointer picks the path whose cells hold it, and gets the rectangle
+    /// it is on for the card.
+    #[test]
+    fn the_pointer_picks_the_pasted_path_under_it() {
+        let first = (
+            Bounds::new(point(px(0.), px(0.)), size(px(144.), px(16.))),
+            0,
+        );
+        let over_first = Some((0, first.0));
+        let second = (
+            Bounds::new(point(px(0.), px(16.)), size(px(104.), px(16.))),
+            1,
+        );
+        let hits = [first, second];
+        let over_second = Some((1, second.0));
+        assert_eq!(hovered_path(&hits, point(px(50.), px(8.))), over_first);
+        assert_eq!(hovered_path(&hits, point(px(150.), px(8.))), None);
+        assert_eq!(hovered_path(&hits, point(px(50.), px(0.))), over_first);
+        assert_eq!(hovered_path(&hits, point(px(120.), px(24.))), None);
+        assert_eq!(hovered_path(&hits, point(px(50.), px(24.))), over_second);
+    }
+
+    /// The card with the picture goes under the path, or above it when the
+    /// pane ends first, and stays inside the pane's left and right edges.
+    #[test]
+    fn the_card_of_a_pasted_picture_stays_in_the_pane() {
+        let pane = Bounds::new(point(px(0.), px(0.)), size(px(400.), px(100.)));
+        let path = Bounds::new(point(px(0.), px(0.)), size(px(144.), px(16.)));
+        let card = size(px(200.), px(36.));
+        assert_eq!(
+            card_bounds(path, card, pane),
+            Bounds::new(point(px(0.), px(19.)), size(px(200.), px(36.)))
+        );
+        // A path near the pane's bottom: above it, ending a padding over it.
+        let near_bottom = Bounds::new(point(px(0.), px(84.)), size(px(144.), px(16.)));
+        assert_eq!(
+            card_bounds(near_bottom, card, pane),
+            Bounds::new(point(px(0.), px(45.)), size(px(200.), px(36.)))
+        );
+        // A card wider than the room on the right moves left to the pane's edge.
+        assert_eq!(
+            card_bounds(path, size(px(400.), px(36.)), pane).origin.x,
+            px(0.)
+        );
+    }
+
+    /// A pasted path stays plain text — the frame built with the pasted image
+    /// has the text, backgrounds and engine images of the frame built without
+    /// it — and is hovered over the run of its cells, from the pane's origin.
+    #[test]
+    fn a_pasted_path_stays_plain_text_and_is_hovered_over_its_cells() {
+        let path = "/tmp/gentle-shell-image-1.png";
+        let frame_of = |pasted: &[PastedImage]| {
+            build_frame(
+                &mut term_with(format!("cat {path} | x").as_bytes()),
+                &mut ImageStore::default(),
+                pasted,
+                None,
+                point(px(10.), px(20.)),
+                cell(true),
+                true,
+            )
+        };
+        let text = |frame: &Frame| {
+            frame
+                .batches
+                .iter()
+                .map(|batch| (batch.row, batch.col, batch.text.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let plain = frame_of(&[]);
+        let frame = frame_of(&[pasted(path)]);
+        assert_eq!(text(&frame), text(&plain));
+        let rows: String = text(&plain)
+            .iter()
+            .map(|(_, _, text)| text.as_str())
+            .collect();
+        assert_eq!(rows, format!("cat {path} | x"));
+        assert!(frame.backgrounds.is_empty() && frame.images.is_empty());
+        assert!(plain.paths.is_empty() && plain.path_bounds.is_empty());
+        assert_eq!(frame.paths.len(), 1);
+        assert_eq!(frame.paths[0].index, 0);
+        // The 20-wide test terminal: `cat ` then 16 cells of the path on row 0,
+        // the path's last 13 cells wrapped onto row 1.
+        assert_eq!(
+            frame.path_bounds,
+            vec![
+                (
+                    Bounds::new(point(px(42.), px(20.)), size(px(128.), px(16.))),
+                    0,
+                ),
+                (
+                    Bounds::new(point(px(10.), px(36.)), size(px(104.), px(16.))),
+                    0,
+                ),
+            ]
+        );
+    }
+
+    /// A path that soft-wraps is hovered on each of its rows: the pointer
+    /// rests on the second line of a path as on its first.
+    #[test]
+    fn the_wrapped_rest_of_a_pasted_path_is_hovered_too() {
+        let path = "/tmp/gentle-shell-image-1.png";
+        let frame = build_frame(
+            &mut term_with(format!("abcd{path}").as_bytes()),
+            &mut ImageStore::default(),
+            &[pasted(path)],
+            None,
+            point(px(0.), px(0.)),
+            cell(true),
+            true,
+        );
+        assert_eq!(
+            frame.path_bounds,
+            vec![
+                (
+                    Bounds::new(point(px(32.), px(0.)), size(px(128.), px(16.))),
+                    0,
+                ),
+                (
+                    Bounds::new(point(px(0.), px(16.)), size(px(104.), px(16.))),
+                    0,
+                ),
+            ]
+        );
+    }
+
+    /// The card's picture keeps its own size until the pane's width or three
+    /// fifths of its height makes it smaller.
+    #[test]
+    fn a_pasted_picture_shrinks_only_to_fit_the_pane() {
+        let picture = |natural: (usize, usize), width: f32, height: f32| {
+            let got = picture_size(natural, size(px(width), px(height)));
+            (f32::from(got.width), f32::from(got.height))
+        };
+        let near = |got: (f32, f32), want: (f32, f32)| {
+            (got.0 - want.0).abs() < 0.01 && (got.1 - want.1).abs() < 0.01
+        };
+        // Its own size.
+        assert!(near(picture((200, 50), 400., 100.), (200., 50.)));
+        // Wider than the pane: the pane's width.
+        assert!(near(picture((800, 100), 400., 100.), (400., 50.)));
+        // Taller than three fifths of the pane: that height.
+        assert!(near(picture((100, 300), 400., 100.), (20., 60.)));
+        // A picture without pixels still gets one.
+        assert!(near(picture((0, 0), 400., 100.), (1., 1.)));
+    }
+
     #[test]
     fn a_pasted_image_is_saved_as_a_png_file() {
         let dir = std::env::temp_dir().join(format!(
@@ -3596,6 +4134,7 @@ mod tests {
             .unwrap();
         let png = png_bytes(2);
         let saved = save_images(vec![bmp.into_inner(), png.clone()], &dir);
+        let saved: Vec<String> = saved.into_iter().map(|image| image.path).collect();
         assert_eq!(saved.len(), 2);
         for path in &saved {
             assert!(path.starts_with(&dir.display().to_string()));
@@ -3666,6 +4205,8 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut images,
+            &[],
+            None,
             point(px(0.), px(0.)),
             cell(true),
             true,
@@ -3706,6 +4247,8 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut images,
+            &[],
+            None,
             point(px(0.), px(0.)),
             cell(true),
             true,
