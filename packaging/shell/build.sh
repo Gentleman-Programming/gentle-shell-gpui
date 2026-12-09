@@ -12,6 +12,10 @@
 #   shell/engram/engram          Engram's official release, SHA-256 checked (on
 #                                Windows engram\engram.exe), for gentle-ai and
 #                                gentle-engram, so setup installs none
+#   shell/node/.../npm/npmrc     npm's builtin config: its global prefix and cache
+#                                from GENTLE_SHELL_NPM_PREFIX / GENTLE_SHELL_NPM_CACHE,
+#                                which the app sets to folders in the embedded
+#                                Shell's home (EmbeddedInstall::env)
 #   shell/payload.json           the versions inside ({"node","gentle-pi","pi",
 #                                "engram"}), written last, once every check
 #                                passed: the app ignores a shell/ without it
@@ -259,6 +263,8 @@ check_gentle_ai() {
 # crates/pi-rpc/src/embedded.rs (`EmbeddedInstall::env`) sets on top of the
 # sandbox, its home in the scratch folder, and stdin closed, so it exits once
 # its first start (setup included, which installs packages from npm) is done.
+# The sandbox's npm cache is left out, so the payload's npm takes its prefix
+# and cache from its builtin npmrc, as in the app.
 # Memory is off (`ENGRAM_STARTUP_POLICY=disabled`): it never reaches an Engram
 # server running on this machine. One still running after <seconds> is stopped
 # with everything it started (not a failure: its log's tail goes to stderr);
@@ -276,18 +282,20 @@ rpc_start() {
   global="$home/npm-global"
   [[ "$windows" == 1 ]] || global="$home/npm-global/bin"
   mkdir -p "$work/project"
+  local env=() entry
+  for entry in "${sandbox[@]}"; do [[ "$entry" == npm_config_cache=* ]] || env+=("$entry"); done
   # Its own process group (job control), so the whole tree can be stopped.
   set -m
   (
     # A session works in its project folder (the app's tab cwd), never in
     # shell/: gentle-pi writes per-project files (.atl/) there.
     cd "$work/project"
-    exec env -i "${sandbox[@]}" \
+    exec env -i "${env[@]}" \
       GENTLE_SHELL_HOME="$(native "$home/agent")" PI_CODING_AGENT_DIR="$(native "$home/agent")" \
       GENTLE_PI_AGENT_HOME="$(native "$home/agent")" GENTLE_PI_CONFIG_HOME="$(native "$home/gentle-ai")" \
       GENTLE_SHELL_CONFIG="$(native "$home/config.json")" GENTLE_AI_HOME="$(native "$home/gentle-ai-state")" \
       GENTLE_AI_PI_CONFIG_DIR="$(native "$home/gentle-ai")" GENTLE_AI_NO_SELF_UPDATE=1 \
-      npm_config_prefix="$(native "$home/npm-global")" npm_config_cache="$(native "$home/npm-cache")" \
+      GENTLE_SHELL_NPM_PREFIX="$(native "$home/npm-global")" GENTLE_SHELL_NPM_CACHE="$(native "$home/npm-cache")" \
       GENTLE_TOWER_HOME="$(native "$home/tower/sessions")" \
       GENTLE_AI_ENGRAM_BIN="$(native "$engram")" ENGRAM_BIN="$(native "$engram")" \
       ENGRAM_STARTUP_POLICY=disabled PATH="$sandbox_path:$global" \
@@ -463,6 +471,17 @@ for required in "$pkg/bin/gentle-shell.mjs" "$pkg/web/tower/dist/index.html" \
   [[ -f "$required" ]] || { echo "missing $required" >&2; exit 1; }
 done
 check_gentle_ai
+# The payload's npm (Pi installs packages with it on a computer without one;
+# agents' `npm install -g` there) keeps its global prefix and cache in the
+# embedded Shell's home, not inside shell/ (its default prefix) nor in
+# ~/.npm, without npm_config_* in the environment every agent command
+# inherits: npm reads this builtin config (<npm package>/npmrc, below the
+# user's and the global npmrc, npm_config_* and the command line, so Pi's
+# `--prefix` still wins) and expands the variables, which only the app sets
+# (EmbeddedInstall::env); another npm on PATH never reads it. It replaces the one Node's Windows zip ships
+# (prefix=${APPDATA}\npm). Written after npm ci, which runs without them.
+printf '%s\n' "# Gentle Shell GPUI's embedded npm: its prefix and cache are set by the app." \
+  'prefix=${GENTLE_SHELL_NPM_PREFIX}' 'cache=${GENTLE_SHELL_NPM_CACHE}' >"$npm_dir/npmrc"
 # It starts: the launcher answers with the pinned version, from a scratch HOME,
 # and writes nothing inside the payload while doing so (with --rpc-check also
 # once in `--mode rpc`, as the app starts it).

@@ -10,7 +10,8 @@
 //! configuration: every other place its setup and gentle-ai would write
 //! under it is moved to that home through its own variable
 //! ([`EmbeddedInstall::env`]). npm keeps the user's settings: agents' commands
-//! inherit that environment.
+//! inherit that environment. The payload's own npm finds its prefix and cache
+//! in its home through a builtin npmrc naming two variables of its own.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -89,8 +90,9 @@ impl EmbeddedInstall {
         self.home.join("config.json")
     }
 
-    /// The global npm prefix earlier versions gave it, in its home: tools a
-    /// session installed there with `npm install -g` stay on its PATH.
+    /// The payload's npm global prefix, in its home (its builtin npmrc reads
+    /// it from `GENTLE_SHELL_NPM_PREFIX`): tools a session installs with its
+    /// `npm install -g` stay on its PATH.
     fn npm_global(&self) -> PathBuf {
         self.home.join("npm-global")
     }
@@ -120,8 +122,12 @@ impl EmbeddedInstall {
     /// environment is inherited.
     /// No `npm_config_*`: Pi's bash tool passes this environment to every
     /// command agents run, so `node`, `npm` and their prefix and cache in
-    /// the user's projects stay the user's (S22). Pi's own package installs
-    /// pass `--prefix` themselves.
+    /// the user's projects stay the user's (S22). The payload's own npm (on a
+    /// computer without one) reads its prefix and cache from
+    /// `GENTLE_SHELL_NPM_PREFIX` and `GENTLE_SHELL_NPM_CACHE` through the
+    /// builtin npmrc `packaging/shell/build.sh` writes, so it never installs
+    /// into `shell/` nor caches in `~/.npm`; another npm ignores them. Pi's
+    /// own package installs pass `--prefix` themselves.
     pub(crate) fn env(&self, path: &OsStr) -> Vec<(String, OsString)> {
         self.env_with(path, self.engram_for_launch(path).as_deref())
     }
@@ -155,6 +161,14 @@ impl EmbeddedInstall {
             ),
             ("GENTLE_AI_PI_CONFIG_DIR", homes.config.into_os_string()),
             ("GENTLE_AI_NO_SELF_UPDATE", "1".into()),
+            (
+                "GENTLE_SHELL_NPM_PREFIX",
+                self.npm_global().into_os_string(),
+            ),
+            (
+                "GENTLE_SHELL_NPM_CACHE",
+                self.home.join("npm-cache").into_os_string(),
+            ),
             (
                 "GENTLE_TOWER_HOME",
                 self.home.join("tower").join("sessions").into_os_string(),
@@ -1252,6 +1266,11 @@ mod tests {
             ("GENTLE_AI_HOME", home.join("gentle-ai-state")),
             ("GENTLE_AI_PI_CONFIG_DIR", home.join("gentle-ai")),
             ("GENTLE_TOWER_HOME", home.join("tower").join("sessions")),
+            // S22: what the payload's npm reads through its builtin npmrc
+            // (packaging/shell/build.sh), so its global installs and cache
+            // stay in its home, never inside `shell/` or in `~/.npm`.
+            ("GENTLE_SHELL_NPM_PREFIX", home.join("npm-global")),
+            ("GENTLE_SHELL_NPM_CACHE", home.join("npm-cache")),
         ] {
             assert_eq!(env_of(&env, key), Some(path), "{key}");
         }
