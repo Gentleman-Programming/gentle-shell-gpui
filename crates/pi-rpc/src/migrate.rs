@@ -67,6 +67,12 @@
 //! no longer retried. A previous launcher config that exists but can't be
 //! read is such a failure too, not a home without a setup record.
 //!
+//! The marker also records whether the old home was set up (`setUp`, what
+//! Setup reads instead of that home). Once read it is kept; unknown (its
+//! settings or launcher config couldn't be read, `null`) or absent (a
+//! marker from before it was recorded, which alone makes a start retry),
+//! a later start that retries reads it again while that home is there.
+//!
 //! A restored tab that resumed a conversation from the old home while the
 //! migration ran elsewhere (see the bounded wait below) adds turns its copy
 //! lacks: [`migrated_session`] appends them to the copy at the next resume,
@@ -253,7 +259,7 @@ fn migrate(
     // Written last and atomically: once there, nothing is left to wait for
     // but the retries, which never wait (another process is doing them).
     let ended = home.join(MARKER).exists();
-    if ended && !(retry && read_json(&home.join(MARKER)).is_some_and(|m| pending(&m))) {
+    if ended && !(retry && read_json(&home.join(MARKER)).is_some_and(|m| redone(&m))) {
         return Ok(done());
     }
     std::fs::create_dir_all(&home)?;
@@ -282,12 +288,13 @@ fn migrate(
     };
     if home.join(MARKER).exists() {
         return match read_json(&home.join(MARKER)) {
-            Some(marker) if retry && pending(&marker) => Run::new(&home, locked).retry(to, &marker),
+            Some(marker) if retry && redone(&marker) => Run::new(&home, locked).retry(to, &marker),
             _ => Ok(done()),
         };
     }
     let mut run = Run::new(&home, locked);
     if same_dir(&from.agent, &to.agent) {
+        run.set_up = Some(false);
         return run.finish(from);
     }
     run.set_up = set_up(from);
@@ -311,7 +318,15 @@ fn migrate(
 
 /// Whether `from` was set up: its settings list gentle-engram (all a
 /// `--link` setup leaves) or its launcher config has its setup record.
-fn set_up(from: &HomeLayout) -> bool {
+/// `None` when neither says so and one of them exists but can't be read:
+/// nobody knows yet (a later retry reads it again).
+fn set_up(from: &HomeLayout) -> Option<bool> {
+    // Missing: no; unreadable: unknown; not JSON: read, nothing in it.
+    let read = |path: &Path| match std::fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice::<Value>(&bytes).ok()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    };
     let engram = |source: &str| {
         let name = source.strip_prefix("npm:").unwrap_or_default();
         name == "gentle-engram" || name.starts_with("gentle-engram@")
@@ -320,16 +335,42 @@ fn set_up(from: &HomeLayout) -> bool {
         home_key(&from.agent),
         text_of(dunce::simplified(&from.agent)),
     ];
-    read_json(&from.agent.join("settings.json")).is_some_and(|settings| {
-        settings["packages"].as_array().is_some_and(|packages| {
-            (packages.iter())
-                .filter_map(|p| p.as_str().or(p["source"].as_str()))
-                .any(engram)
-        })
-    }) || read_json(&from.launcher_config).is_some_and(|config| {
-        keys.iter()
-            .any(|key| config["provisioned"][key].is_object())
-    })
+    let settings = read(&from.agent.join("settings.json"));
+    let config = read(&from.launcher_config);
+    let listed = settings
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .is_some_and(|settings| {
+            settings["packages"].as_array().is_some_and(|packages| {
+                (packages.iter())
+                    .filter_map(|p| p.as_str().or(p["source"].as_str()))
+                    .any(engram)
+            })
+        });
+    let recorded = config
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .is_some_and(|config| {
+            keys.iter()
+                .any(|key| config["provisioned"][key].is_object())
+        });
+    match listed || recorded {
+        true => Some(true),
+        false => (settings.is_ok() && config.is_ok()).then_some(false),
+    }
+}
+
+/// Whether an ended run (`marker`) has something for a later start: a
+/// failure it still retries, or no `setUp` at all (written before it was
+/// recorded) while the home it names is there to read it from.
+fn redone(marker: &Value) -> bool {
+    pending(marker)
+        || (marker.get("setUp").is_none()
+            && marker["agent"]
+                .as_str()
+                .is_some_and(|agent| Path::new(agent).is_dir()))
 }
 
 /// The homes whose migration a caller in this process gave up waiting for.
@@ -502,8 +543,9 @@ struct Run {
     partial: String,
     /// Folders that gained an entry, flushed before the marker.
     dirs: BTreeSet<PathBuf>,
-    /// Whether the home copied was set up ([`set_up`]), as it was then.
-    set_up: bool,
+    /// Whether the home copied was set up ([`set_up`]), as it was then;
+    /// `None` while unknown (its files could not be read).
+    set_up: Option<bool>,
 }
 
 impl Run {
@@ -523,7 +565,7 @@ impl Run {
                 false => unique_suffix(),
             },
             dirs: BTreeSet::new(),
-            set_up: false,
+            set_up: None,
         }
     }
 
@@ -566,7 +608,13 @@ impl Run {
         let skip_config = config_skip(&from);
         let legacy = from.agent.parent().map(|parent| parent.join("gentle-ai"));
         self.skipped_before = marker["skipped"].as_array().cloned().unwrap_or_default();
-        self.set_up = marker["setUp"] == true;
+        // Once read, what that home was then; else (unknown, or a marker
+        // from before it was recorded) read now, while it is there.
+        self.set_up = match marker["setUp"].as_bool() {
+            Some(set_up) => Some(set_up),
+            None if from.agent.is_dir() => set_up(&from),
+            None => None,
+        };
         let failed = marker["failed"].as_array().cloned().unwrap_or_default();
         for mut failure in failed.iter().filter_map(Failure::of) {
             if !failure.retried() {
@@ -1200,8 +1248,11 @@ pub fn migrated_from(to: &HomeLayout) -> Option<PathBuf> {
 
 /// Whether the home `to` was filled from one set up then (its settings
 /// listed gentle-engram, or it had a setup record), as its migration
-/// recorded it: the previous home is never read again (it may be gone or
-/// changed since). A marker written before that was recorded says no.
+/// recorded it: the previous home is never read again here (it may be gone
+/// or changed since). Unknown says no: a marker written before that was
+/// recorded, or a run that couldn't read the old settings or launcher
+/// config, until a later start reads them (while that home is there; see
+/// the retries in the module docs).
 pub fn migrated_set_up(to: &HomeLayout) -> bool {
     let marker = to.launcher_config.parent().map(|home| home.join(MARKER));
     marker

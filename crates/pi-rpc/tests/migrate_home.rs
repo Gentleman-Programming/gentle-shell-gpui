@@ -1086,3 +1086,108 @@ fn a_failure_a_retry_cannot_redo_is_kept_or_reported() {
     migrate_home(&old, &new).unwrap();
     assert_eq!(failed_named(&new, "x.json").len(), 1, "{}", marker(&new));
 }
+
+/// Rewrite the marker with `edit`.
+fn edit_marker(new: &HomeLayout, edit: impl FnOnce(&mut Value)) {
+    let mut text = marker(new);
+    edit(&mut text);
+    std::fs::write(
+        new.launcher_config.with_file_name("migrated-from.json"),
+        text.to_string(),
+    )
+    .unwrap();
+}
+
+/// R3-004: a marker written before `setUp` was recorded (older builds) gets
+/// it at a later start, from the old home while it can still be read; with
+/// the old home gone it stays unknown, which reads as not set up.
+#[test]
+fn a_marker_without_set_up_gets_it_at_a_later_start() {
+    let scratch = Scratch::new("set-up-absent");
+    let (old, new) = (scratch.old(), scratch.new_home());
+    populate(&old);
+    migrate_home(&old, &new).unwrap();
+    edit_marker(&new, |m| {
+        m.as_object_mut().unwrap().remove("setUp");
+    });
+    assert!(!migrated_set_up(&new));
+
+    let again = migrate_home(&old, &new).unwrap();
+
+    assert!(again.already_done);
+    assert!(again.copied.is_empty(), "{:?}", again.copied);
+    assert_eq!(marker(&new)["setUp"], true);
+    assert!(migrated_set_up(&new));
+
+    // The old home gone: nothing to read it from.
+    edit_marker(&new, |m| {
+        m.as_object_mut().unwrap().remove("setUp");
+    });
+    std::fs::remove_dir_all(old.agent.parent().unwrap()).unwrap();
+    assert!(migrate_home(&old, &new).unwrap().already_done);
+    assert!(!migrated_set_up(&new));
+}
+
+/// R4-001: a first run that couldn't read the old settings (and found no
+/// setup record) doesn't know whether that home was set up: a later start
+/// that retries what failed reads it again.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_source_settings_is_read_again_for_set_up() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new("set-up-unreadable");
+    let (old, new) = (scratch.old(), scratch.new_home());
+    populate(&old);
+    // A `--link` setup: no record, only gentle-engram in the settings.
+    write(&old.launcher_config, "{}");
+    let settings = old.agent.join("settings.json");
+    if !unreadable(&settings) {
+        eprintln!("skipped: running as root, chmod 000 is readable");
+        return;
+    }
+
+    migrate_home(&old, &new).unwrap();
+    assert_eq!(marker(&new)["setUp"], Value::Null);
+    assert!(!migrated_set_up(&new));
+
+    std::fs::set_permissions(&settings, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let again = migrate_home(&old, &new).unwrap();
+
+    assert!(again.failed.is_empty(), "{:?}", again.failed);
+    assert_eq!(marker(&new)["setUp"], true);
+    assert!(migrated_set_up(&new));
+}
+
+/// Once read, it is what that home was then: a later start that retries
+/// some other failure keeps it, whatever the old home became.
+#[cfg(unix)]
+#[test]
+fn a_set_up_read_once_is_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new("set-up-kept");
+    let (old, new) = (scratch.old(), scratch.new_home());
+    populate(&old);
+    write(&old.launcher_config, "{}");
+    write(&old.agent.join("settings.json"), "{}");
+    let locked = old.agent.join("sessions/--work-app--/locked.jsonl");
+    write(&locked, "{}\n");
+    if !unreadable(&locked) {
+        eprintln!("skipped: running as root, chmod 000 is readable");
+        return;
+    }
+
+    migrate_home(&old, &new).unwrap();
+    assert_eq!(marker(&new)["setUp"], false);
+
+    // Set up since (by the user's own Gentle Shell): not this copy's.
+    write(
+        &old.agent.join("settings.json"),
+        r#"{"packages":["npm:gentle-engram"]}"#,
+    );
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let again = migrate_home(&old, &new).unwrap();
+
+    assert_eq!(again.copied.len(), 1, "{:?}", again.copied);
+    assert_eq!(marker(&new)["setUp"], false);
+    assert!(!migrated_set_up(&new));
+}
