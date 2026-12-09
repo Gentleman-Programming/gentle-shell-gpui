@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { segments, blockLines, secretCard, answeredLine, secretRequests, spell, OWN_PRESS_MS } from '../secret.js';
+import { segments, blockLines, secretCard, answeredLine, secretRequests, spell, OWN_PRESS_MS, BY_PHONE } from '../secret.js';
 
 // Just enough of a DOM: elements, text, attributes, listeners.
 class FakeNode {
@@ -418,7 +418,7 @@ test('a press on an answer button exempts one blur only, and a resize long after
 });
 
 test('the keyboard closing because Submit was pressed does not lose that tap', (t) => {
-  // C07 R3-004: pressing Submit takes the focus from the field, the soft
+  // Pressing Submit takes the focus from the field, the soft
   // keyboard closes and the viewport resizes, all before the click: the
   // finger was on Submit before anything moved.
   const { card, view, sent, tick } = settling(t, ASK);
@@ -439,7 +439,7 @@ test('the keyboard closing because Submit was pressed does not lose that tap', (
 });
 
 test('a press anywhere else after one on an answer button leaves it no exemption', (t) => {
-  // C07 R3-005: a press on Submit that never became a tap, then one on
+  // A press on Submit that never became a tap, then one on
   // the card's title: the title's press is what took the focus.
   const { card, view, sent } = settling(t, ASK);
   const [field] = byTag(card.el, 'INPUT');
@@ -462,7 +462,7 @@ test('a press anywhere else after one on an answer button leaves it no exemption
 });
 
 test('while the secret shows, a hint says the keyboard may learn it', (t) => {
-  // C07 R1-002: a shown field is a plain text field to the keyboard.
+  // A shown field is a plain text field to the keyboard.
   withDom(t);
   const card = secretCard({ id: 's1', request: ASK, busy: false, error: '' }, () => {});
   const reveal = revealOf(card.el);
@@ -500,6 +500,48 @@ test('Run and Reject are disabled for a moment after the viewport resizes, then 
   assert.equal(view.count('resize'), 0);
 });
 
+test('a press on Run exempts the resize it causes, and its tap answers', (t) => {
+  const { card, view, sent, tick } = settling(t, CONFIRM);
+  const run = button(card.el, 'Run');
+  press(run);
+  tick(120);
+  view.fire('resize');
+  assert.deepEqual(held(card.el, 'Run', 'Reject'), [false, false]);
+  run.fire('pointerup');
+  run.click();
+  assert.deepEqual(sent, [{ approved: true }]);
+  // The tap done, the next resize counts again.
+  tick(1);
+  view.fire('resize');
+  assert.deepEqual(held(card.el, 'Run', 'Reject'), [true, true]);
+});
+
+test('a press that slides off an answer button keeps no exemption once the finger lifts', (t) => {
+  for (const [request, label, other] of [[ASK, 'Cancel', 'Submit'], [CONFIRM, 'Run', 'Reject']]) {
+    for (const lift of ['pointerup', 'lostpointercapture']) {
+      const { card, view, sent, tick } = settling(t, request);
+      const b = button(card.el, label);
+      // Pressed, slid off and lifted: no click.
+      press(b);
+      tick(50);
+      b.fire(lift);
+      tick(1);
+      view.fire('resize');
+      assert.deepEqual(held(card.el, label, other), [true, true], `${label} ${lift}`);
+      b.click();
+      assert.deepEqual(sent, [], `${label} ${lift}`);
+      card.clear();
+      t.mock.timers.reset();
+    }
+  }
+});
+
+test('the phone\'s own label is the host\'s', () => {
+  const rust = readFileSync(new URL('../../../pi-rpc/src/remote/relay.rs', import.meta.url), 'utf8');
+  const [, label] = rust.match(/pub const BY_PHONE: &str = "([^"]*)";/) ?? [];
+  assert.equal(BY_PHONE, label);
+});
+
 test('a busy card stays disabled through and after a resize', (t) => {
   withDom(t);
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1000 });
@@ -535,7 +577,7 @@ const page = (t, post = () => Promise.resolve()) => {
 const settled = () => new Promise((resolve) => setImmediate(resolve));
 
 test('the page keeps a half-typed secret while the conversation redraws, and shows the oldest request', (t) => {
-  // C07 R3-001: records stream in while the user types; each redraw must
+  // Records stream in while the user types; each redraw must
   // leave the card, and its field, as they are.
   const { box, requests, field } = page(t);
   requests.secret({ id: '1/a', request: ASK });
@@ -586,7 +628,7 @@ test('a failed answer stays on the card to try again, and the next try goes', as
 });
 
 test('who answered shows for another client, never for this phone\'s own answer', async (t) => {
-  // C07 R3-002: this phone answered; a note naming the phone itself, even
+  // This phone answered; a note naming the phone itself, even
   // one that comes before the post is done, is its own answer.
   let done;
   const { box, note, requests, field } = page(t, () => new Promise((resolve) => { done = resolve; }));
@@ -612,7 +654,7 @@ test('who answered shows for another client, never for this phone\'s own answer'
 });
 
 test('forgetting the requests empties the card and hides who answered', (t) => {
-  // C07 R3-003: a new snapshot, the stream down, the session ended or left.
+  // A new snapshot, the stream down, the session ended or left.
   const { box, note, requests, field } = page(t);
   requests.secret({ id: '1/a', request: ASK });
   requests.secret({ id: '1/b', request: ASK });
@@ -628,8 +670,12 @@ test('forgetting the requests empties the card and hides who answered', (t) => {
 });
 
 test('the escaping table is the desktop dialog\'s, character for character', () => {
-  // C07 R2-002: `spell` copies gentle_core::secret's `spell`; both must
-  // spell out the same characters the same way.
+  // `spell` copies gentle_core::secret's `spell`; both must spell out the
+  // same characters the same way. A drift guard, not a proof: it reads the
+  // Rust ranges out of the source text between `fn spell(c: char)` and
+  // `hidden.then(` (a reformatted or renamed function breaks the slice),
+  // compares code points up to U+E00FF only (the Rust table ends at the
+  // tags, U+E007F), and this suite runs by hand, not in CI.
   const rust = readFileSync(new URL('../../../core/src/secret.rs', import.meta.url), 'utf8');
   const spellFn = rust.slice(rust.indexOf('fn spell(c: char)'), rust.indexOf('hidden.then('));
   const body = spellFn.slice(spellFn.indexOf('let hidden ='));

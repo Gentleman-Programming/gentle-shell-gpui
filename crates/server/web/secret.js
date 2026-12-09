@@ -9,9 +9,10 @@ import { h, s as svg } from './dom.js';
 
 // The character `ch` spelled out (`\n`, `\x1b`, `\u{202e}`), or null when it
 // is shown as it is: a copy of `spell` in crates/core/src/secret.rs (whose
-// `model_text_is_shown_literally` test pins it). Change both together:
-// the test "the escaping table is the desktop dialog's" in
-// tests/secret.test.mjs reads the Rust table and fails when they differ.
+// `model_text_is_shown_literally` test pins it). Change both together: the
+// test "the escaping table is the desktop dialog's" in tests/secret.test.mjs
+// compares the two up to U+E00FF, reading the Rust table out of its source
+// text, and is run by hand (`node --test`), not in CI.
 export function spell(ch) {
   const named = { '\n': '\\n', '\r': '\\r', '\t': '\\t', '\0': '\\0' }[ch];
   if (named) return named;
@@ -100,8 +101,8 @@ function rowsOf(request) {
 }
 
 // What the host names this phone's answers: pi_rpc::remote::relay's
-// `BY_PHONE`.
-const BY_PHONE = 'Phone';
+// `BY_PHONE` (tests/secret.test.mjs checks they match).
+export const BY_PHONE = 'Phone';
 
 // The line saying who answered a secret this phone showed, when another
 // client did (`secret_answered`): the name made plain as the server makes
@@ -157,11 +158,19 @@ export function secretCard(s, answer) {
   // focus leaving a field and the soft keyboard closing (a resize) are
   // then that press's own doing, and must not disable the tap it becomes.
   // Any other press forgets it (the page hears every press first, before
-  // the button), and so does its click, a cancelled press, or OWN_PRESS_MS.
+  // the button), and so does its click, a cancelled press, the finger
+  // lifting (right after the click it may make, so a press that slid off
+  // keeps no exemption), or OWN_PRESS_MS.
   let pressed = null;
   const fresh = () => pressed != null && Date.now() - pressed.at < OWN_PRESS_MS;
   const forgetPress = () => {
     pressed = null;
+  };
+  const forgetPressSoon = () => {
+    const lifted = pressed;
+    setTimeout(() => {
+      if (pressed === lifted) pressed = null;
+    }, 0);
   };
   const resized = () => {
     if (!fresh()) settle();
@@ -275,6 +284,8 @@ export function secretCard(s, answer) {
     });
     b.addEventListener('pointercancel', forgetPress);
     b.addEventListener('click', forgetPress);
+    b.addEventListener('pointerup', forgetPressSoon);
+    b.addEventListener('lostpointercapture', forgetPressSoon);
   }
   const el = h('article', { class: 'ask secret', 'aria-labelledby': `${id}-q` },
     h('h2', { class: 'q', id: `${id}-q` }, shown(r.title || 'Secret requested')),
