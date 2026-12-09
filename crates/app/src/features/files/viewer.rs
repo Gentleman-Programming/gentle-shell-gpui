@@ -292,9 +292,9 @@ struct GearMenu {
     wrap_label: String,
     whitespace_label: String,
     indent_guides_label: String,
-    /// The right-aligned hint on the two editor-only items, which are off over
-    /// the read-only diff; `None` while the compare view is showing.
-    editor_only_hint: Option<String>,
+    /// Lists the two editor-only items: only while the compare view shows
+    /// (see [`shows_editor_items`]).
+    editor_items: bool,
     ignore: IgnoreMode,
     highlight: Highlight,
     line_numbers: bool,
@@ -317,35 +317,18 @@ impl GearMenu {
         .disabled(true)
     }
 
-    /// A check that acts on the compare view's editors: dimmed and inert, with
-    /// the muted hint where a shortcut would sit, over the read-only diff.
+    /// A check that acts on the compare view's editors.
     fn editor_item(
-        &self,
         label: &str,
         checked: bool,
         toggle: impl Fn(&mut FileView, &mut Window, &mut Context<FileView>) + 'static,
         view: WeakEntity<FileView>,
     ) -> PopupMenuItem {
-        match self.editor_only_hint.clone() {
-            Some(hint) => {
-                let label = label.to_string();
-                PopupMenuItem::element(move |_, _| {
-                    h_flex()
-                        .w_full()
-                        .gap_3()
-                        .justify_between()
-                        .child(div().opacity(0.5).child(label.clone()))
-                        .child(div().text_xs().text_color(ui::muted()).child(hint.clone()))
-                })
-                .checked(checked)
-                .disabled(true)
-            }
-            None => PopupMenuItem::new(label.to_string())
-                .checked(checked)
-                .on_click(move |_, window, cx| {
-                    let _ = view.update(cx, |this, cx| toggle(this, window, cx));
-                }),
-        }
+        PopupMenuItem::new(label.to_string())
+            .checked(checked)
+            .on_click(move |_, window, cx| {
+                let _ = view.update(cx, |this, cx| toggle(this, window, cx));
+            })
     }
 
     fn build(&self, menu: PopupMenu, view: &WeakEntity<FileView>) -> PopupMenu {
@@ -408,18 +391,20 @@ impl GearMenu {
                         });
                     }),
             )
-            .item(self.editor_item(
-                &self.whitespace_label,
-                show_whitespace,
-                move |this, window, cx| this.set_show_whitespace(!show_whitespace, window, cx),
-                whitespace,
-            ))
-            .item(self.editor_item(
-                &self.indent_guides_label,
-                show_guides,
-                move |this, window, cx| this.set_show_indent_guides(!show_guides, window, cx),
-                guides,
-            ))
+            .when(self.editor_items, |menu| {
+                menu.item(Self::editor_item(
+                    &self.whitespace_label,
+                    show_whitespace,
+                    move |this, window, cx| this.set_show_whitespace(!show_whitespace, window, cx),
+                    whitespace,
+                ))
+                .item(Self::editor_item(
+                    &self.indent_guides_label,
+                    show_guides,
+                    move |this, window, cx| this.set_show_indent_guides(!show_guides, window, cx),
+                    guides,
+                ))
+            })
     }
 }
 
@@ -1912,7 +1897,7 @@ impl FileView {
             wrap_label: language::text(cx, "files.viewer.soft_wrap"),
             whitespace_label: language::text(cx, "files.viewer.show_whitespace"),
             indent_guides_label: language::text(cx, "files.viewer.show_indent_guides"),
-            editor_only_hint: editor_item_hint(comparing).map(|key| language::text(cx, key)),
+            editor_items: shows_editor_items(comparing),
             ignore: self.ignore,
             highlight: self.highlight,
             line_numbers: self.line_numbers,
@@ -2860,11 +2845,11 @@ fn offers_gear(diff_view: bool, showing_diff: bool, comparing: bool, ignored_not
     diff_view && (showing_diff || comparing || ignored_notice)
 }
 
-/// The hint ⚙ › Appearance's Show whitespace and Show indent guides carry when
-/// they can't act: only the compare view's editors draw them, not the kit's
-/// read-only diff. `None` while the compare view is showing.
-fn editor_item_hint(comparing: bool) -> Option<&'static str> {
-    (!comparing).then_some("files.viewer.edit_here")
+/// Whether ⚙ › Appearance lists Show whitespace and Show indent guides: only
+/// while editing in the diff, since only the compare view's editors draw them
+/// (the kit's read-only diff cannot), so they never show as dead rows.
+fn shows_editor_items(comparing: bool) -> bool {
+    comparing
 }
 
 /// The title of the notice an ignore mode leaves when it hides every change.
@@ -3123,10 +3108,10 @@ mod tests {
 
     use super::{
         Detail, DiffChoices, EmbeddedImages, FULL_CONTEXT, IgnoreMode, Notice, Outside, Rope,
-        atomic_write, data_image, diff_context, editor_item_hint, has_scheme, ignore_reloads,
-        ignored_notice, is_markdown, local_target, looks_binary, offers_gear, offline_image,
-        outside_write, parse_patch, percent_decode, pick_patch, read_text, rope_lines, save_rope,
-        scroll_share, side_hashes, status_key, untracked_patch,
+        atomic_write, data_image, diff_context, has_scheme, ignore_reloads, ignored_notice,
+        is_markdown, local_target, looks_binary, offers_gear, offline_image, outside_write,
+        parse_patch, percent_decode, pick_patch, read_text, rope_lines, save_rope, scroll_share,
+        shows_editor_items, side_hashes, status_key, untracked_patch,
     };
     use gentle_core::preview;
     use gpui_kit::assets::IconName;
@@ -3204,8 +3189,9 @@ mod tests {
     fn whitespace_and_indent_guides_work_only_while_editing_in_the_diff() {
         // The kit's read-only `Diff` cannot draw them; the compare view's
         // editors can.
-        assert_eq!(editor_item_hint(false), Some("files.viewer.edit_here"));
-        assert_eq!(editor_item_hint(true), None);
+        // So they are listed only there, never as dead rows over the diff.
+        assert!(!shows_editor_items(false));
+        assert!(shows_editor_items(true));
         // Whitespace is off and indent guides are on until chosen, as the
         // editors showed them before the choices existed.
         let choices = DiffChoices::default();
