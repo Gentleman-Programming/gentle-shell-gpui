@@ -55,6 +55,14 @@ jobs:
       - name: Release targets agree
         shell: bash
         run: packaging/shell/check-targets.sh .github/workflows/release.yml
+      # Offline, in seconds, before any leg starts: the payload's guards with
+      # GNU tar (each `shell` leg runs them again with its OS's tar) and the
+      # Windows installer's [Code] against an in-memory file system.
+      - name: Test the packaging scripts
+        shell: bash
+        run: |
+          packaging/shell/test.sh
+          python3 -I packaging/windows/test-installer.py
 
   # Every artifact's embedded Gentle Shell (packaging/shell/build.sh), each
   # built on its target's own OS and architecture: gentle-pi's postinstall

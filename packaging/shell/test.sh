@@ -4,18 +4,24 @@
 #
 #   packaging/shell/test.sh
 #
-# - archive.sh unpack, on tiny tarballs written here: a well-formed one
-#   unpacks; a missing or malformed SHA-256, a digest mismatch, a member
-#   outside shell/ or with `..`, a symlink or hard link leading outside
-#   shell/ (chains of symlinks through other symlinks included), a member
-#   listed twice or under a symlink, a hard link to an absent, later, folder
-#   or link member, a member that is not a file, folder or link, a shell that
-#   is not a folder, no payload.json and an existing shell/ in <out-dir> each
-#   fail with exit 1 and their message, extracting nothing.
+# - archive.sh unpack, on tiny tarballs written here: a well-formed one and
+#   one laid out like a real payload (npm's .bin links, Node's bin/npm, a
+#   symlinked package folder) unpack; a missing or malformed SHA-256, a
+#   digest mismatch, a member outside shell/ or with `..`, a symlink or hard
+#   link leading outside shell/ (chains of symlinks through other symlinks
+#   included, also when the chain names a link in another letter case,
+#   Unicode normalization or with a trailing dot, and when the owner field
+#   spells a fake link target), a member listed twice or under a symlink, a
+#   hard link to an absent, later, folder or link member, a member that is
+#   not a file, folder or link, a shell that is not a folder, a header
+#   tar-members.mjs does not read, headers that differ from tar's listing, a
+#   checker that crashes, no payload.json and an existing shell/ in
+#   <out-dir> each fail with exit 1 and their message, extracting nothing.
 # - sandbox.sh: `sandboxed` passes exactly its allow-list (none of GITHUB_ENV,
 #   GITHUB_PATH, GITHUB_OUTPUT, GITHUB_STEP_SUMMARY, ACTIONS_*, tokens or npm
 #   and Node settings), and `same_fields` accepts the same fields in any order
-#   and formatting and rejects any other difference.
+#   and formatting and rejects any other difference. The only other variables
+#   tolerated are the ones the OS adds to every process (os_injected).
 # - check-targets.sh accepts release.yml and fails on copies whose shell and
 #   build target lists differ.
 #
@@ -43,46 +49,63 @@ sha256_of() {
 
 # mktar <archive> <entry>...: a .tar.gz (ustar) holding exactly <entry>s, in
 # order: f:<name> (a small file), d:<name>/ (a folder), l:<name>=<target> (a
-# symlink), h:<name>=<target> (a hard link), p:<name> (a FIFO).
+# symlink), h:<name>=<target> (a hard link), p:<name> (a FIFO), x:<key>=<value>
+# (a pax header for the next entry). Names are UTF-8. MKTAR_UNAME sets every
+# header's owner name; MKTAR_MAGIC=v7 writes v7 headers (no magic). The
+# entries go on stdin, never as arguments: Git Bash rewrites an argument such
+# as `l:shell/a=/etc/passwd` into a Windows path for a Windows program.
 mktar() {
-  "$node" -e 'const fs = require("fs"), zlib = require("zlib");
-const [out, ...entries] = process.argv.slice(1);
+  local out="$1"
+  shift
+  printf '%s\n' "$@" | MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' "$node" -e 'const fs = require("fs"), zlib = require("zlib");
+const out = process.argv[1];
+const entries = fs.readFileSync(0, "utf8").split("\n").filter((line) => line !== "");
 const blocks = [];
+const v7 = process.env.MKTAR_MAGIC === "v7";
 for (const entry of entries) {
-  const type = entry[0], rest = entry.slice(2), linked = type === "l" || type === "h";
+  const type = entry[0], rest = entry.slice(2), linked = type === "l" || type === "h" || type === "x";
   const name = linked ? rest.slice(0, rest.indexOf("=")) : rest;
   const link = linked ? rest.slice(rest.indexOf("=") + 1) : "";
-  const data = type === "f" ? Buffer.from("{}\n") : Buffer.alloc(0);
+  let data = type === "f" ? Buffer.from("{}\n") : Buffer.alloc(0);
+  if (type === "x") {
+    const body = ` ${name}=${link}\n`;
+    let length = Buffer.byteLength(body) + 1;
+    while (Buffer.byteLength(length + body) !== length) length++;
+    data = Buffer.from(length + body);
+  }
   const header = Buffer.alloc(512);
-  const put = (text, at, size) => header.write(text, at, size, "latin1");
+  const put = (text, at, size, encoding = "latin1") => header.write(text, at, size, encoding);
   const octal = (n, size) => n.toString(8).padStart(size - 1, "0");
-  put(name, 0, 100);
+  put(type === "x" ? "PaxHeader" : name, 0, 100, "utf8");
   put(octal(type === "d" ? 0o755 : 0o644, 8), 100, 8);
   put(octal(0, 8), 108, 8);
   put(octal(0, 8), 116, 8);
   put(octal(data.length, 12), 124, 12);
   put(octal(1700000000, 12), 136, 12);
   header.fill(0x20, 148, 156);
-  put({ f: "0", d: "5", l: "2", h: "1", p: "6" }[type], 156, 1);
-  put(link, 157, 100);
-  put("ustar\u000000", 257, 8);
+  put({ f: "0", d: "5", l: "2", h: "1", p: "6", x: "x" }[type], 156, 1);
+  if (type !== "x") put(link, 157, 100, "utf8");
+  if (!v7) put("ustar\u000000", 257, 8);
+  if (process.env.MKTAR_UNAME) put(process.env.MKTAR_UNAME, 265, 32, "utf8");
   let sum = 0;
   for (const byte of header) sum += byte;
   put(sum.toString(8).padStart(6, "0") + "\u0000 ", 148, 8);
   blocks.push(header, data, Buffer.alloc((512 - (data.length % 512)) % 512));
 }
 blocks.push(Buffer.alloc(1024));
-fs.writeFileSync(out, zlib.gzipSync(Buffer.concat(blocks)));' "$(native "$1")" "${@:2}"
+fs.writeFileSync(out, zlib.gzipSync(Buffer.concat(blocks)));' "$(native "$out")"
 }
 
 # ---- archive.sh unpack ----
 
 archive="$here/archive.sh"
-# A link to a link, links into folders and up to shell/ itself are fine: no
-# link's path or target goes on through another link.
+# A link to a link and links into folders are fine: no link's path or target
+# goes on through another link. Every leg can extract it: Git Bash's tar
+# copies a symlink's target instead of linking it, so it cannot make a link
+# to a folder holding the link (`.`, shell/ itself: "Too many levels of
+# symbolic links"); those are in good-ancestor-links, on macOS and Linux.
 good=(d:shell/ f:shell/payload.json d:shell/node/ d:shell/node/bin/ f:shell/node/lib.js
-  l:shell/node/bin/npm=../lib.js l:shell/node/bin/npx=npm l:shell/here=. l:shell/up=node/bin/../..
-  h:shell/node/copy.js=shell/node/lib.js)
+  l:shell/node/bin/npm=../lib.js l:shell/node/bin/npx=npm h:shell/node/copy.js=shell/node/lib.js)
 mkdir "$scratch/archives"
 mktar "$scratch/archives/good.tar.gz" "${good[@]}"
 good_sha="$(sha256_of "$scratch/archives/good.tar.gz")"
@@ -96,8 +119,8 @@ unpack_case() {
   stdout="$("$archive" unpack "$2" "$3" "$scratch/$1/out" 2>"$scratch/$1/stderr")" || status=$?
 }
 
-# expect_refused <case> <archive> <sha256> <message line> [<detail>]: exit 1,
-# <message line> as a line of stderr (and <detail> in it), and nothing in
+# expect_refused <case> <archive> <sha256> <message line> [<detail line>]:
+# exit 1, <message line> and <detail line> as lines of stderr, and nothing in
 # <out-dir>.
 expect_refused() {
   local name="$1" line="$4" detail="${5:-}"
@@ -106,7 +129,7 @@ expect_refused() {
     fail "unpack $name: exit $status, expected 1"
   elif ! grep -qxF -- "$line" "$scratch/$name/stderr"; then
     fail "unpack $name: stderr lacks '$line':"; cat "$scratch/$name/stderr" >&2
-  elif [[ -n "$detail" ]] && ! grep -qF -- "$detail" "$scratch/$name/stderr"; then
+  elif [[ -n "$detail" ]] && ! grep -qxF -- "$detail" "$scratch/$name/stderr"; then
     fail "unpack $name: stderr lacks '$detail':"; cat "$scratch/$name/stderr" >&2
   elif [[ -n "$stdout" ]]; then
     fail "unpack $name: printed '$stdout'"
@@ -138,6 +161,42 @@ else
   pass "unpack good"
 fi
 
+# expect_unpacked <case> <entry>...: a tarball of <entry>s unpacks.
+expect_unpacked() {
+  local name="$1" file="$scratch/archives/$1.tar.gz"
+  shift
+  mktar "$file" "$@"
+  unpack_case "$name" "$file" "$(sha256_of "$file")"
+  if [[ "$status" == 0 && "$stdout" == "$(cd "$scratch/$name/out" && pwd)/shell" ]]; then
+    pass "unpack $name"
+  else
+    fail "unpack $name: exit $status, printed '$stdout'"; cat "$scratch/$name/stderr" >&2
+  fi
+}
+# Links to shell/ itself and to the link's own folder (see good).
+if [[ "$windows" == 0 ]]; then
+  expect_unpacked good-ancestor-links d:shell/ f:shell/payload.json d:shell/node/ d:shell/node/bin/ \
+    l:shell/here=. l:shell/up=node/bin/../..
+fi
+# A payload's links as npm and Node's archive make them (build.sh's shell/
+# holds 16, all like these: node_modules/.bin/* and node/bin/*), and a
+# package folder that is itself a symlink (npm's `install-links=false` or a
+# workspace). The rule refuses only a link that goes on through such a
+# folder (payload-layout-through-link below); a built payload has none.
+npm_layout=(d:shell/ f:shell/payload.json d:shell/node/ d:shell/node/bin/ d:shell/node/lib/
+  d:shell/node/lib/node_modules/ d:shell/node/lib/node_modules/npm/ d:shell/node/lib/node_modules/npm/bin/
+  f:shell/node/lib/node_modules/npm/bin/npm-cli.js f:shell/node/lib/node_modules/npm/bin/npx-cli.js
+  l:shell/node/bin/npm=../lib/node_modules/npm/bin/npm-cli.js l:shell/node/bin/npx=../lib/node_modules/npm/bin/npx-cli.js
+  d:shell/node_modules/ d:shell/node_modules/pkg/ d:shell/node_modules/pkg/bin/ f:shell/node_modules/pkg/bin/x
+  d:shell/node_modules/@scope/ d:shell/node_modules/@scope/cli/ f:shell/node_modules/@scope/cli/bin.mjs
+  d:shell/node_modules/.bin/ l:shell/node_modules/.bin/x=../pkg/bin/x l:shell/node_modules/.bin/cli=../@scope/cli/bin.mjs
+  l:shell/node_modules/linked=pkg)
+expect_unpacked payload-layout "${npm_layout[@]}"
+if [[ "$windows" == 0 && "$status" == 0 ]] \
+  && [[ "$(readlink "$scratch/payload-layout/out/shell/node/bin/npm")" != ../lib/node_modules/npm/bin/npm-cli.js ]]; then
+  fail "unpack payload-layout: shell/node/bin/npm is not its symlink"
+fi
+
 # pack, then unpack with the digest it printed: this OS's own tar writes the
 # archive (a symlink and, but on Windows, where `>` is not allowed in a name,
 # a name with ` -> ` in it included).
@@ -145,6 +204,12 @@ mkdir -p "$scratch/src/shell/node/bin"
 echo '{}' >"$scratch/src/shell/payload.json"
 echo lib >"$scratch/src/shell/node/lib.js"
 [[ "$windows" == 1 ]] || echo odd >"$scratch/src/shell/node/a -> b.txt"
+# Over 100 bytes (a GNU long name or a pax path) and not ASCII: the headers
+# tar-members.mjs reads must name what this tar lists.
+long="$scratch/src/shell/node_modules/@a-scope-with-a-long-name/a-package-with-a-long-name/lib/a-deep-folder"
+mkdir -p "$long"
+echo long >"$long/a-file-with-a-long-name-too.js"
+echo accents >"$scratch/src/shell/node/caf$(printf '\303\251').txt"
 ln -s ../lib.js "$scratch/src/shell/node/bin/npm"
 status=0
 packed_sha="$("$archive" pack "$scratch/src/shell" "$scratch/archives/packed.tar.gz" 2>"$scratch/pack.err")" || status=$?
@@ -173,12 +238,12 @@ refused_archive symlink-absolute "$links" "shell/a -> /etc/passwd" l:shell/a=/et
 refused_archive symlink-up "$links" "shell/a -> ../outside" l:shell/a=../outside
 refused_archive symlink-parent "$links" "shell/a -> .." l:shell/a=..
 refused_archive symlink-round-trip "$links" "shell/n/a -> ../../shell/x" d:shell/n/ l:shell/n/a=../../shell/x
-# GNU tar lists a backslash as `\\`, and a hard link target with its leading
-# `shell/../` (or `/`) removed: the detail is only the member.
-refused_archive symlink-backslash "$links" "shell/a -> " 'l:shell/a=..\x'
-refused_archive hardlink-absolute "$links" "shell/b link to" h:shell/b=/etc/passwd
+# Targets as the headers hold them (tar-members.mjs), never as `tar -tv`
+# prints them.
+refused_archive symlink-backslash "$links" 'shell/a -> ..\x' 'l:shell/a=..\x'
+refused_archive hardlink-absolute "$links" "shell/b link to /etc/passwd" h:shell/b=/etc/passwd
 refused_archive hardlink-outside "$links" "shell/b link to other/file" h:shell/b=other/file
-refused_archive hardlink-dotdot "$links" "shell/b link to" h:shell/b=shell/../x
+refused_archive hardlink-dotdot "$links" "shell/b link to shell/../x" h:shell/b=shell/../x
 # Lexically inside shell/, but up is shell/ on disk, so esc is two levels
 # above it (R3-001).
 refused_archive symlink-chain "$links" "shell/n/esc -> up/../.." \
@@ -198,6 +263,49 @@ refused_archive hardlink-later "$links" "shell/b link to shell/c" h:shell/b=shel
 refused_archive hardlink-through-link "$links" "shell/b link to shell/n/esc/x" \
   d:shell/n/ l:shell/n/up=.. l:shell/n/esc=up/../.. h:shell/b=shell/n/esc/x
 refused_archive fifo "$links" "shell/fifo (type p)" p:shell/fifo
+# The rule on a payload-like layout: .bin/y goes on through the symlinked
+# package folder linked.
+refused_archive payload-layout-through-link "$links" "shell/node_modules/.bin/y -> ../linked/bin/x" \
+  "${npm_layout[@]:2}" l:shell/node_modules/.bin/y=../linked/bin/x
+# macOS and Windows find the link up under UP, ú under ú and up under
+# up., so these chains escape there as symlink-chain does (R3-001 of T7d).
+refused_archive symlink-chain-case "$links" "shell/n/esc -> UP/../.." \
+  d:shell/n/ l:shell/n/up=.. l:shell/n/esc=UP/../..
+nfc="$(printf '\303\272')" nfd="u$(printf '\314\201')"
+refused_archive symlink-chain-unicode "$links" "shell/n/esc -> $nfd/../.." \
+  d:shell/n/ "l:shell/n/$nfc=.." "l:shell/n/esc=$nfd/../.."
+refused_archive symlink-chain-trailing-dot "$links" "shell/n/esc -> up./../.." \
+  d:shell/n/ l:shell/n/up=.. l:shell/n/esc=up./../..
+refused_archive member-under-link-case "$links" "shell/l/x (under the link shell/l)" \
+  d:shell/n/ l:shell/L=n f:shell/l/x
+refused_archive hardlink-symlink-case "$links" "shell/b link to shell/f" \
+  f:shell/f l:shell/F=payload.json h:shell/b=shell/f
+refused_archive member-backslash "$links" 'shell/a\\..\\x (a control character or backslash in its name)' 'f:shell/a\..\x'
+# The owner field spells the link's marker with a deeper target: `tar -tv`
+# prints it first, so reading targets from that text finds b/c/d/e/... and
+# never sees ../.. (R1-001 of T7d). The target comes from the header itself.
+MKTAR_UNAME=" shell/n/a -> b/c/d/e/" refused_archive uname-spoof "$links" "shell/n/a -> ../.." \
+  d:shell/n/ l:shell/n/a=../..
+# pax headers win over the ustar fields, as tar reads them.
+refused_archive pax-linkpath "$links" "shell/a -> ../escape" x:linkpath=../escape l:shell/a=payload.json
+refused_archive pax-path "$links" "shell/n/esc -> up/../.." \
+  d:shell/n/ l:shell/n/up=.. x:path=shell/n/esc l:shell/n/ok=up/../..
+MKTAR_MAGIC=v7 refused_archive v7-header "holds a tar header archive.sh does not read:" \
+  "a header that is neither ustar nor GNU (v7)" f:shell/x
+
+# A tar that lists one member more than the headers hold, and a checker that
+# crashes: each refused with its own message, never read as a verdict on the
+# members (R3-003 of T7d).
+mkdir -p "$scratch/fake-tar" "$scratch/fake-node"
+real_tar="$(command -v tar)"
+printf '#!/usr/bin/env bash\n"%s" "$@" || exit $?\n[[ "$1" != -tzf ]] || echo shell/extra\n' "$real_tar" >"$scratch/fake-tar/tar"
+printf '#!/usr/bin/env bash\necho boom >&2\nexit 1\n' >"$scratch/fake-node/node"
+chmod +x "$scratch/fake-tar/tar" "$scratch/fake-node/node"
+PATH="$scratch/fake-tar:$PATH" expect_refused listing-mismatch "$scratch/archives/good.tar.gz" "$good_sha" \
+  "good.tar.gz: its headers do not list the members tar lists:" \
+  'member 9: the headers say "(nothing)", tar listed "shell/extra"'
+PATH="$scratch/fake-node:$PATH" expect_refused checker-crash "$scratch/archives/good.tar.gz" "$good_sha" \
+  "good.tar.gz: could not check its members (tar-members.mjs exited 1)"
 mktar "$scratch/archives/shell-link.tar.gz" l:shell=. f:shell/payload.json
 expect_refused shell-link "$scratch/archives/shell-link.tar.gz" "$(sha256_of "$scratch/archives/shell-link.tar.gz")" \
   "shell-link.tar.gz $links" "shell (type l)"
@@ -227,8 +335,42 @@ sandbox_init "$scratch/sandbox" "$(dirname "$node")"
 allowed=(PATH HOME TMPDIR XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STATE_HOME XDG_DATA_HOME NODE_COMPILE_CACHE
   npm_config_userconfig npm_config_globalconfig npm_config_cache npm_config_update_notifier
   npm_config_fund npm_config_audit HTTPS_PROXY EXTRA)
-# Git Bash's runtime adds SYSTEMDRIVE for every Windows program it starts.
-[[ "$windows" == 0 ]] || allowed+=(USERPROFILE APPDATA LOCALAPPDATA TEMP TMP SystemRoot windir ComSpec PATHEXT SYSTEMDRIVE)
+[[ "$windows" == 0 ]] || allowed+=(USERPROFILE APPDATA LOCALAPPDATA TEMP TMP SystemRoot windir ComSpec PATHEXT)
+platform=linux
+[[ "$(uname -s)" != Darwin ]] || platform=darwin
+[[ "$windows" == 0 ]] || platform=windows
+
+# os_injected <platform>: the variables the OS itself adds to every process
+# it starts, whatever environment it was given, so `env -i` cannot keep them
+# out: macOS's CoreFoundation sets __CF_USER_TEXT_ENCODING, and Git Bash's
+# runtime re-exports MSYSTEM and SYSTEMDRIVE to every Windows program. Named
+# one by one: any other variable is still a failure.
+os_injected() {
+  case "$1" in
+    darwin) echo __CF_USER_TEXT_ENCODING ;;
+    windows) printf '%s\n' MSYSTEM SYSTEMDRIVE ;;
+  esac
+}
+
+# same_env <platform> <expected names> <seen names>: whether the names agree,
+# once <platform>'s os_injected names are dropped from both (and, on Windows,
+# whose names are case-insensitive, in upper case); prints the difference.
+same_env() {
+  local platform="$1" expected="$2" seen="$3" injected
+  injected="$(os_injected "$platform")"
+  if [[ "$platform" == windows ]]; then
+    expected="$(tr '[:lower:]' '[:upper:]' <<<"$expected")" seen="$(tr '[:lower:]' '[:upper:]' <<<"$seen")"
+  fi
+  if [[ -n "$injected" ]]; then
+    expected="$(grep -vxF -e "$injected" <<<"$expected" || true)"
+    seen="$(grep -vxF -e "$injected" <<<"$seen" || true)"
+  fi
+  expected="$(LC_ALL=C sort <<<"$expected")" seen="$(LC_ALL=C sort <<<"$seen")"
+  [[ "$seen" == "$expected" ]] && return
+  diff <(echo "$expected") <(echo "$seen") || true
+  return 1
+}
+
 expected="$(printf '%s\n' "${allowed[@]}" | LC_ALL=C sort)"
 seen="$(
   export GITHUB_ENV=x GITHUB_PATH=x GITHUB_OUTPUT=x GITHUB_STEP_SUMMARY=x GITHUB_TOKEN=x
@@ -239,16 +381,25 @@ seen="$(
   sandbox_init "$scratch/sandbox" "$(dirname "$node")"
   sandboxed EXTRA=1 "$node" -e 'console.log(Object.keys(process.env).join("\n"))' | tr -d '\r' | LC_ALL=C sort
 )"
-if [[ "$windows" == 1 ]]; then
-  # Windows names are case-insensitive, and SYSTEMDRIVE may be absent.
-  seen="$(tr '[:lower:]' '[:upper:]' <<<"$seen" | grep -vx SYSTEMDRIVE | LC_ALL=C sort)"
-  expected="$(tr '[:lower:]' '[:upper:]' <<<"$expected" | grep -vx SYSTEMDRIVE | LC_ALL=C sort)"
-fi
-if [[ "$seen" == "$expected" ]]; then
+if same_env "$platform" "$expected" "$seen" >"$scratch/env.diff"; then
   pass "sandboxed passes only its allow-list"
 else
-  fail "sandboxed passed a different environment:"; diff <(echo "$expected") <(echo "$seen") >&2 || true
+  fail "sandboxed passed a different environment:"; cat "$scratch/env.diff" >&2
 fi
+# same_env itself, on every platform's list: each OS's own variables are
+# tolerated there and nowhere else, and nothing else is.
+env_case() {
+  local name="$1" want="$2" status=0
+  same_env "$3" "$expected" "$(printf '%s\n' "$expected" "${@:4}")" >/dev/null || status=$?
+  if [[ "$status" == "$want" ]]; then pass "same_env $name"; else fail "same_env $name: exit $status, expected $want"; fi
+}
+env_case darwin-cf-encoding 0 darwin __CF_USER_TEXT_ENCODING
+env_case windows-msystem 0 windows MSYSTEM SYSTEMDRIVE
+env_case linux-cf-encoding 1 linux __CF_USER_TEXT_ENCODING
+env_case darwin-msystem 1 darwin MSYSTEM
+env_case windows-other 1 windows MSYSTEM GITHUB_TOKEN
+env_case darwin-other 1 darwin __CF_USER_TEXT_ENCODING NODE_OPTIONS
+env_case windows-lower-case 0 windows msystem
 
 # same_fields <case> <expected exit> <json> <name=value>...
 fields_case() {
