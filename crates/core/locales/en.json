@@ -1607,7 +1607,6 @@
   "files.viewer.soft_wrap": "Soft-wrap",
   "files.viewer.show_whitespace": "Show whitespace",
   "files.viewer.show_indent_guides": "Show indent guides",
-  "files.viewer.editor_only_tip": "Available while editing in the diff (Edit here)",
   "files.viewer.colors_off": "Syntax colors are off for content over",
   "files.viewer.saved": "Saved",
   "files.viewer.save": "Save",

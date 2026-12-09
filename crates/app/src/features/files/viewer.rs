@@ -292,9 +292,9 @@ struct GearMenu {
     wrap_label: String,
     whitespace_label: String,
     indent_guides_label: String,
-    /// Why the two editor-only items are off over the read-only diff; `None`
-    /// while the compare view is showing.
-    editor_only_tip: Option<String>,
+    /// The right-aligned hint on the two editor-only items, which are off over
+    /// the read-only diff; `None` while the compare view is showing.
+    editor_only_hint: Option<String>,
     ignore: IgnoreMode,
     highlight: Highlight,
     line_numbers: bool,
@@ -304,8 +304,21 @@ struct GearMenu {
 }
 
 impl GearMenu {
-    /// A check that acts on the compare view's editors: off, with a tooltip
-    /// saying where it works, over the read-only diff.
+    /// A section title: muted and smaller than the items, and never selectable.
+    fn title(text: &str) -> PopupMenuItem {
+        let text = text.to_string();
+        PopupMenuItem::element(move |_, _| {
+            div()
+                .w_full()
+                .text_xs()
+                .text_color(ui::muted())
+                .child(text.clone())
+        })
+        .disabled(true)
+    }
+
+    /// A check that acts on the compare view's editors: dimmed and inert, with
+    /// the muted hint where a shortcut would sit, over the read-only diff.
     fn editor_item(
         &self,
         label: &str,
@@ -313,18 +326,16 @@ impl GearMenu {
         toggle: impl Fn(&mut FileView, &mut Window, &mut Context<FileView>) + 'static,
         view: WeakEntity<FileView>,
     ) -> PopupMenuItem {
-        match self.editor_only_tip.clone() {
-            Some(tip) => {
+        match self.editor_only_hint.clone() {
+            Some(hint) => {
                 let label = label.to_string();
                 PopupMenuItem::element(move |_, _| {
-                    div()
-                        .id("diff-editor-only-item")
+                    h_flex()
                         .w_full()
-                        .child(label.clone())
-                        .tooltip({
-                            let tip = tip.clone();
-                            move |window, cx| ui::tooltip(tip.clone()).build(window, cx)
-                        })
+                        .gap_3()
+                        .justify_between()
+                        .child(div().opacity(0.5).child(label.clone()))
+                        .child(div().text_xs().text_color(ui::muted()).child(hint.clone()))
                 })
                 .checked(checked)
                 .disabled(true)
@@ -349,7 +360,7 @@ impl GearMenu {
                 )
                 .separator();
         }
-        let mut menu = menu.label(self.ignore_title.clone());
+        let mut menu = menu.item(Self::title(&self.ignore_title));
         for (label, ignore) in &self.ignores {
             let (view, ignore) = (view.clone(), *ignore);
             menu = menu.item(
@@ -360,7 +371,7 @@ impl GearMenu {
                     }),
             );
         }
-        menu = menu.separator().label(self.highlight_title.clone());
+        menu = menu.separator().item(Self::title(&self.highlight_title));
         for (label, highlight) in &self.highlights {
             let (view, highlight) = (view.clone(), *highlight);
             menu = menu.item(
@@ -376,7 +387,7 @@ impl GearMenu {
         let (whitespace, guides) = (view.clone(), view.clone());
         let (show_whitespace, show_guides) = (self.whitespace, self.indent_guides);
         menu.separator()
-            .label(self.appearance_title.clone())
+            .item(Self::title(&self.appearance_title))
             .item(
                 PopupMenuItem::new(self.line_numbers_label.clone())
                     .checked(line_numbers)
@@ -1901,8 +1912,7 @@ impl FileView {
             wrap_label: language::text(cx, "files.viewer.soft_wrap"),
             whitespace_label: language::text(cx, "files.viewer.show_whitespace"),
             indent_guides_label: language::text(cx, "files.viewer.show_indent_guides"),
-            editor_only_tip: (!editor_looks_enabled(comparing))
-                .then(|| language::text(cx, "files.viewer.editor_only_tip")),
+            editor_only_hint: editor_item_hint(comparing).map(|key| language::text(cx, key)),
             ignore: self.ignore,
             highlight: self.highlight,
             line_numbers: self.line_numbers,
@@ -2850,10 +2860,11 @@ fn offers_gear(diff_view: bool, showing_diff: bool, comparing: bool, ignored_not
     diff_view && (showing_diff || comparing || ignored_notice)
 }
 
-/// Whether ⚙ › Appearance's Show whitespace and Show indent guides can act:
-/// only the compare view's editors draw them, not the kit's read-only diff.
-fn editor_looks_enabled(comparing: bool) -> bool {
-    comparing
+/// The hint ⚙ › Appearance's Show whitespace and Show indent guides carry when
+/// they can't act: only the compare view's editors draw them, not the kit's
+/// read-only diff. `None` while the compare view is showing.
+fn editor_item_hint(comparing: bool) -> Option<&'static str> {
+    (!comparing).then_some("files.viewer.edit_here")
 }
 
 /// The title of the notice an ignore mode leaves when it hides every change.
@@ -3112,7 +3123,7 @@ mod tests {
 
     use super::{
         Detail, DiffChoices, EmbeddedImages, FULL_CONTEXT, IgnoreMode, Notice, Outside, Rope,
-        atomic_write, data_image, diff_context, editor_looks_enabled, has_scheme, ignore_reloads,
+        atomic_write, data_image, diff_context, editor_item_hint, has_scheme, ignore_reloads,
         ignored_notice, is_markdown, local_target, looks_binary, offers_gear, offline_image,
         outside_write, parse_patch, percent_decode, pick_patch, read_text, rope_lines, save_rope,
         scroll_share, side_hashes, status_key, untracked_patch,
@@ -3193,8 +3204,8 @@ mod tests {
     fn whitespace_and_indent_guides_work_only_while_editing_in_the_diff() {
         // The kit's read-only `Diff` cannot draw them; the compare view's
         // editors can.
-        assert!(!editor_looks_enabled(false));
-        assert!(editor_looks_enabled(true));
+        assert_eq!(editor_item_hint(false), Some("files.viewer.edit_here"));
+        assert_eq!(editor_item_hint(true), None);
         // Whitespace is off and indent guides are on until chosen, as the
         // editors showed them before the choices existed.
         let choices = DiffChoices::default();
