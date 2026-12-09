@@ -802,18 +802,35 @@ fn bundle_of(exe: &Path) -> Option<PathBuf> {
 /// then everything but its [`MARKER`] (links removed, never followed); and
 /// the marker and the folder last, only once nothing else is left, so a
 /// folder a running program kept still carries it and the next start (or
-/// the installer) recognizes it ([`looks_like_payload`]). Logs a failure
+/// the installer) recognizes it ([`looks_like_payload`]). The launcher goes
+/// only through real folders: where one on the way is a link, what it
+/// reaches is not the payload's (the link goes with the rest). A folder it
+/// can't list, or an entry it can't read, is a failure too. Logs a failure
 /// instead of returning it; true when `path` is gone.
 fn remove_payload(path: &Path) -> bool {
-    let _ = std::fs::remove_file(
-        path.join("node_modules")
-            .join("gentle-pi")
-            .join("bin")
-            .join("gentle-shell.mjs"),
-    );
+    let bin =
+        ["node_modules", "gentle-pi", "bin"]
+            .iter()
+            .try_fold(path.to_path_buf(), |dir, part| {
+                let dir = dir.join(part);
+                is_real_dir(&dir).then_some(dir)
+            });
+    if let Some(bin) = bin {
+        let _ = std::fs::remove_file(bin.join("gentle-shell.mjs"));
+    }
     let mut failed = None;
-    for entry in std::fs::read_dir(path).into_iter().flatten() {
-        let Ok(entry) = entry else { continue };
+    let entries = std::fs::read_dir(path)
+        .map_err(|error| failed = Some(error))
+        .into_iter()
+        .flatten();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                failed.get_or_insert(error);
+                continue;
+            }
+        };
         if entry.file_name() == MARKER {
             continue;
         }
@@ -1202,6 +1219,75 @@ mod tests {
             dir.0.join("shell-2.0.0")
         );
         // The file free again: the next start removes the rest.
+        assert_eq!(remove_stale_payloads_at(&exe, "2.0.0", false, false), [old]);
+        assert_eq!(names_in(&dir.0), ["shell-2.0.0"]);
+    }
+
+    /// R3-001: the launcher removed first is only removed through real
+    /// folders: where `node_modules`, `gentle-pi` or `bin` is a link, the
+    /// `gentle-shell.mjs` it reaches is not the payload's and stays (the
+    /// link itself goes with the rest).
+    #[cfg(unix)]
+    #[test]
+    fn the_launcher_is_never_removed_through_a_link() {
+        let parts = ["node_modules", "gentle-pi", "bin"];
+        for linked in 1..=parts.len() {
+            let dir = scratch(&format!("launcher-link-{linked}"));
+            let outside = scratch(&format!("launcher-link-{linked}-outside"));
+            let exe = dir.0.join("gentle-shell-gpui");
+            payload(&dir.0.join("shell-2.0.0"), false);
+            let old = dir.0.join("shell-1.0.0");
+            payload(&old, false);
+            // The link where the `linked`-th folder goes, naming an outside
+            // folder laid out like the rest of the way.
+            let at = parts[..linked]
+                .iter()
+                .fold(old.clone(), |path, part| path.join(part));
+            std::fs::remove_dir_all(&at).unwrap();
+            let target = outside.0.join("target");
+            let theirs = parts[linked..]
+                .iter()
+                .fold(target.clone(), |path, part| path.join(part))
+                .join("gentle-shell.mjs");
+            touch(&theirs);
+            std::os::unix::fs::symlink(&target, &at).unwrap();
+            assert!(cli_of(&old).is_file(), "reached through the link");
+
+            assert_eq!(
+                remove_stale_payloads_at(&exe, "2.0.0", false, false),
+                [old.clone()]
+            );
+
+            assert!(theirs.is_file(), "{linked}: the linked file stays");
+            assert_eq!(names_in(&dir.0), ["shell-2.0.0"]);
+        }
+    }
+
+    /// R3-002: a payload folder that can't be listed (or an entry that can't
+    /// be read) counts as a failed removal: its `payload.json` stays, so the
+    /// next start, or the installer, still recognizes and removes it.
+    #[cfg(unix)]
+    #[test]
+    fn an_unlistable_payload_keeps_its_marker() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("unlistable");
+        let exe = dir.0.join("gentle-shell-gpui");
+        payload(&dir.0.join("shell-2.0.0"), false);
+        let old = dir.0.join("shell-1.0.0");
+        payload(&old, false);
+        // Its files can be reached and removed, but it can't be listed.
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o300)).unwrap();
+        if std::fs::read_dir(&old).is_ok() {
+            std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o700)).unwrap();
+            eprintln!("skipped: running as root, an unreadable folder can be listed");
+            return;
+        }
+        let removed = remove_stale_payloads_at(&exe, "2.0.0", false, false);
+        let marker = std::fs::read_to_string(old.join("payload.json"));
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(removed.is_empty(), "{removed:?}");
+        assert_eq!(marker.unwrap(), MARKER_TEXT);
+        // Listable again: the next start removes the rest.
         assert_eq!(remove_stale_payloads_at(&exe, "2.0.0", false, false), [old]);
         assert_eq!(names_in(&dir.0), ["shell-2.0.0"]);
     }
