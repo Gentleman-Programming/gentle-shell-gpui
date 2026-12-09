@@ -22,6 +22,8 @@ pub struct Saved {
     pub session_file: Option<String>,
     /// How its agent was started, when a client on this machine chose.
     pub launch: Option<Launch>,
+    /// The name a person gave its tab (`label`).
+    pub label: Option<String>,
 }
 
 impl Saved {
@@ -32,6 +34,7 @@ impl Saved {
             "cwd": self.cwd,
             "sessionFile": self.session_file,
             "launch": self.launch.as_ref().map(Launch::to_json),
+            "label": self.label,
         })
     }
 
@@ -48,6 +51,7 @@ impl Saved {
             cwd: text("cwd")?,
             session_file: text("sessionFile"),
             launch,
+            label: text("label"),
         })
     }
 }
@@ -143,6 +147,7 @@ mod tests {
                     extensions: vec!["/app/extensions/gentle-ui.ts".into()],
                     path: vec!["/app/toolchain/bin".into()],
                 }),
+                label: Some("reviewer".into()),
             },
             Saved {
                 id: "b2".into(),
@@ -150,6 +155,7 @@ mod tests {
                 cwd: "/home/me/api".into(),
                 session_file: None,
                 launch: None,
+                label: None,
             },
         ];
         write(&path, &list).unwrap();
@@ -175,6 +181,8 @@ mod tests {
         let read_back = read(&path).unwrap();
         assert_eq!(read_back.len(), 1);
         assert_eq!(read_back[0].id, "a");
+        // An entry saved before labels has none.
+        assert_eq!(read_back[0].label, None);
         std::fs::write(&path, "{not json").unwrap();
         assert!(read(&path).is_err());
         let _ = std::fs::remove_dir_all(dir);

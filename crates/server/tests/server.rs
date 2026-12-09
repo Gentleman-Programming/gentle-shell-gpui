@@ -218,6 +218,54 @@ fn a_session_started_over_stdio_outlives_its_client_and_answers_the_next() {
     }
 }
 
+/// The first entry of the next `sessions` list whose `label` is `label`
+/// (`None`: has none).
+fn labelled(connection: &Connection, label: Option<&str>) -> Value {
+    loop {
+        let entry = next(connection, "sessions")["sessions"][0].clone();
+        if entry.get("label").and_then(Value::as_str) == label {
+            return entry;
+        }
+    }
+}
+
+#[test]
+fn a_label_a_client_gives_a_session_is_listed_apart_from_its_title() {
+    let scratch = Scratch::new("label");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let (client, hello) = scratch.client_greeted();
+    assert!(plain::takes_labels(&hello), "{hello}");
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    client
+        .send(&relay::label(&session, Some("reviewer")))
+        .unwrap();
+    let entry = labelled(&client, Some("reviewer"));
+    assert_eq!(entry["id"], session.as_str());
+    assert_eq!(entry["title"], "project", "the label is not the title");
+
+    // Every client is told; none removes it.
+    let other = scratch.client();
+    other.send(&json!({"type": "list"})).unwrap();
+    assert_eq!(next(&other, "sessions")["sessions"][0]["label"], "reviewer");
+    client.send(&relay::label(&session, None)).unwrap();
+    let entry = labelled(&client, None);
+    assert_eq!(entry.get("label"), None);
+    assert_eq!(entry["title"], "project");
+
+    client.send(&relay::label("nobody", Some("x"))).unwrap();
+    assert_eq!(
+        next(&client, "error")["message"],
+        "there is no such session"
+    );
+}
+
 #[test]
 fn browsing_lists_a_folder_and_says_why_it_cant() {
     let scratch = Scratch::new("browse");
@@ -2721,6 +2769,17 @@ fn a_restarted_server_brings_its_sessions_back_with_their_ids_and_conversations(
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    // A label is saved with it before the list says so.
+    client
+        .send(&relay::label(&session, Some("reviewer")))
+        .unwrap();
+    loop {
+        let listed = next(&client, "sessions");
+        let entries = listed["sessions"].as_array().unwrap();
+        if entries.iter().any(|entry| entry["label"] == "reviewer") {
+            break;
+        }
+    }
 
     assert!(scratch.command("stop").output().unwrap().status.success());
     drop(client);
@@ -2736,6 +2795,7 @@ fn a_restarted_server_brings_its_sessions_back_with_their_ids_and_conversations(
     assert_eq!(entries[0]["id"], session.as_str());
     assert_eq!(entries[0]["title"], "project");
     assert_eq!(entries[0]["restored"], true);
+    assert_eq!(entries[0]["label"], "reviewer");
     client.send(&relay::attach(&session)).unwrap();
     let snapshot = next(&client, "snapshot");
     assert_eq!(
@@ -3050,7 +3110,7 @@ fn a_device_pairs_with_the_server_and_only_this_machine_manages_pairing() {
     // Its hello says what the server does, as every other client's does;
     // not the machine list's role, which a paired device may not read.
     let paired_hello = json!({"type": "hello", "version": 1,
-        "server": env!("CARGO_PKG_VERSION"), "closeUndo": true, "exec": true,
+        "server": env!("CARGO_PKG_VERSION"), "closeUndo": true, "labels": true, "exec": true,
         "engram": true, "files": true, "login": true, "terminalSessions": true,
         "os": std::env::consts::OS});
     assert_eq!(hello, paired_hello);

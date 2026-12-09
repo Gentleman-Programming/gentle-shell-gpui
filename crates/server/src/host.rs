@@ -307,6 +307,8 @@ pub fn hello(terminals: bool) -> Value {
     hello["server"] = json!(crate::VERSION);
     // `close` with `undo` keeps the agent that long (plain::closes_with_undo).
     hello["closeUndo"] = json!(true);
+    // It keeps the name a person gave a session's tab (plain::takes_labels).
+    hello["labels"] = json!(true);
     // It runs `exec` for the machine's owner (plain::runs_exec), reads its
     // Engram (plain::runs_engram) and its files (plain::runs_files) for the
     // same clients, and when it has terminals (Unix) opens them for them
@@ -495,6 +497,9 @@ struct Session {
     /// Its title is the name its agent gave it, which a prompt never
     /// replaces.
     named: bool,
+    /// The name a person gave its tab (`label`), apart from its title:
+    /// only a client sets it, never its agent's own name.
+    label: Option<String>,
 }
 
 impl Session {
@@ -618,6 +623,7 @@ struct Start {
     launch: Option<Launch>,
     resume: Option<String>,
     restored: bool,
+    label: Option<String>,
 }
 
 struct Attachment {
@@ -701,6 +707,7 @@ impl State {
                 error: s.ended.clone(),
                 restored: s.restored,
                 closed: s.closed.is_some(),
+                label: s.label.clone(),
             })
             .collect();
         wire::sessions(&list)
@@ -753,6 +760,7 @@ impl State {
                 cwd: s.cwd.display().to_string(),
                 session_file: s.session_file.clone(),
                 launch: s.launch.clone(),
+                label: s.label.clone(),
             })
             .collect();
         if let Err(error) = saved::write(path, &list) {
@@ -796,6 +804,7 @@ impl Server {
                     launch: entry.launch,
                     resume,
                     restored: true,
+                    label: entry.label,
                 })
             } else {
                 Err(format!("its folder {} is gone", entry.cwd))
@@ -1565,6 +1574,16 @@ impl Server {
                 }
                 Ok(None)
             }
+            DeviceMessage::Label { session, label } => {
+                let mut state = self.state.lock().unwrap();
+                let found = state.session(&session).ok_or(NO_SESSION)?;
+                if found.label != label {
+                    found.label = label;
+                    state.persist(&self.saved_path());
+                    state.announce();
+                }
+                Ok(None)
+            }
             DeviceMessage::Attach { session } => self.attach(number, session).map(|()| None),
             DeviceMessage::Detach { session } => self.detach(number, &session),
             DeviceMessage::Request {
@@ -1850,6 +1869,7 @@ impl Server {
             launch,
             resume,
             restored: false,
+            label: None,
         })?;
         Ok(id)
     }
@@ -1913,6 +1933,7 @@ impl Server {
                 session_file: start.resume,
                 restored: start.restored,
                 named: false,
+                label: start.label,
             });
             state.persist(&self.saved_path());
             state.announce();
