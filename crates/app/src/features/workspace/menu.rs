@@ -1015,3 +1015,53 @@ impl Workspace {
             .into_any_element()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::view::tests::workspace_window;
+    use super::*;
+    use crate::features::workspaces::{BadgeColor, ProjectGroupStyle};
+    // `super::*` brings gpui's `test` too.
+    use core::prelude::v1::test;
+    use gpui_kit::TestAppContext;
+
+    /// A group whose last member left keeps no style: another group renamed
+    /// to its name shows its own style, once.
+    #[::gpui::test]
+    fn a_group_renamed_to_a_vacated_name_keeps_its_own_style(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        let style = |name: &str, color| ProjectGroupStyle {
+            name: name.into(),
+            badge: Badge {
+                icon: None,
+                color: Some(color),
+            },
+            logo: None,
+        };
+        ws.update(&mut cx, |ws, cx| {
+            ws.spaces[0].project_group = Some("X".into());
+            ws.spaces[1].project_group = Some("Y".into());
+            ws.project_group_styles =
+                vec![style("X", BadgeColor::Danger), style("Y", BadgeColor::Teal)];
+            // X's only member leaves, as clearing Project group… does.
+            ws.spaces[0].project_group = None;
+            ws.schedule_save(cx);
+        });
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.start_group_rename("Y".into(), window, cx);
+                let input = ws.group_rename.as_ref().unwrap().input.clone();
+                input.update(cx, |input, cx| input.set_value("X", window, cx));
+                ws.finish_group_rename(true, window, cx);
+            })
+        });
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(
+                ws.project_group_style("X").and_then(|s| s.badge.color),
+                Some(BadgeColor::Teal)
+            );
+            let named_x = ws.project_group_styles.iter().filter(|s| s.name == "X");
+            assert_eq!(named_x.count(), 1);
+        });
+    }
+}

@@ -224,6 +224,7 @@ impl Workspace {
 
     /// Save soon, at most once per half second.
     pub(super) fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        self.forget_unused_group_styles(cx);
         if self.save_task.is_some() {
             return;
         }
@@ -233,6 +234,34 @@ impl Workspace {
                 .await;
             let _ = this.update(cx, |this, cx| this.save_now(cx));
         }));
+    }
+
+    /// A project group that lost its last member loses its style, so a group
+    /// given that name later starts from its own; a logo no style uses any
+    /// more is deleted, off the UI thread.
+    fn forget_unused_group_styles(&mut self, cx: &mut Context<Self>) {
+        let spaces = &self.spaces;
+        self.project_group_styles.retain(|style| {
+            spaces
+                .iter()
+                .any(|space| space.project_group.as_deref() == Some(style.name.as_str()))
+        });
+        let now = workspaces::group_logos(&self.project_group_styles);
+        let released = gentle_core::workspaces::released_logos(&self.group_logos, &now);
+        self.group_logos = now;
+        let paths: Vec<_> = released
+            .iter()
+            .filter_map(|file| super::badge::group_logo_path(file))
+            .collect();
+        if !paths.is_empty() {
+            cx.background_spawn(async move {
+                for path in paths {
+                    // Already gone is fine.
+                    let _ = std::fs::remove_file(path);
+                }
+            })
+            .detach();
+        }
     }
 
     // ── Actions ─────────────────────────────────────────────────────────────

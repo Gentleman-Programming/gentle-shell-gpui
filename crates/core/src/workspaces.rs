@@ -551,6 +551,18 @@ pub fn ungroup_project<'a>(
     changed
 }
 
+/// The logo files `before` used that no entry of `now` uses any more, each
+/// once, in `before`'s order: copies nothing shows, safe to delete.
+pub fn released_logos(before: &[String], now: &[String]) -> Vec<String> {
+    let mut released: Vec<String> = Vec::new();
+    for logo in before {
+        if !now.contains(logo) && !released.contains(logo) {
+            released.push(logo.clone());
+        }
+    }
+    released
+}
+
 /// The largest image a project group logo may be.
 pub const LOGO_MAX_BYTES: usize = 1024 * 1024;
 
@@ -713,6 +725,20 @@ mod tests {
             &mut collapsed,
             "Missing"
         ));
+    }
+
+    #[test]
+    fn a_logo_is_released_once_no_group_uses_it() {
+        let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Replaced on one group, still shown by another, dropped altogether.
+        let before = names(&["old.png", "shared.svg", "gone.gif", "shared.svg"]);
+        let now = names(&["new.png", "shared.svg"]);
+        assert_eq!(
+            released_logos(&before, &now),
+            names(&["old.png", "gone.gif"])
+        );
+        assert!(released_logos(&now, &now).is_empty());
+        assert!(released_logos(&[], &now).is_empty());
     }
 
     #[test]

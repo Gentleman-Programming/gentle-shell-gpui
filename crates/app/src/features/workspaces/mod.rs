@@ -114,6 +114,14 @@ pub struct ProjectGroupStyle {
     pub logo: Option<String>,
 }
 
+/// The logo files `styles` show, in order.
+pub fn group_logos(styles: &[ProjectGroupStyle]) -> Vec<String> {
+    styles
+        .iter()
+        .filter_map(|style| style.logo.clone())
+        .collect()
+}
+
 impl ProjectGroupStyle {
     pub fn is_default(&self) -> bool {
         self.badge.is_default() && self.logo.is_none()

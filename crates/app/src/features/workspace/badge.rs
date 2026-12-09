@@ -35,7 +35,7 @@ pub(super) fn group_logo_dir() -> Option<PathBuf> {
 }
 
 /// A saved logo's path. Only plain file names the app wrote are accepted.
-fn group_logo_path(file: &str) -> Option<PathBuf> {
+pub(super) fn group_logo_path(file: &str) -> Option<PathBuf> {
     let plain = !file.is_empty()
         && file.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
         && !file.starts_with('.');
