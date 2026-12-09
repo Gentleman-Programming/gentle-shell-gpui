@@ -9,7 +9,7 @@ use super::probe::{
     Version, capture, go_version, output_of, parse_version, run_logged, show_version,
 };
 use super::{
-    Fix, Log, MIN_GENTLE_SHELL, MIN_GO, MIN_PI, Status, Words, prefix_bin, refresh_paths,
+    Fix, Log, MIN_GENTLE_SHELL, MIN_GO, MIN_PI, Need, Status, Words, prefix_bin, refresh_paths,
     toolchain_dir, user_home,
 };
 
@@ -439,16 +439,56 @@ pub fn check_setup(launcher: &Result<Launcher, String>, words: &Words) -> (Statu
     let config = read_json(&pi_rpc::launcher_config_path()).unwrap_or(Value::Null);
     let root = pi_rpc::gentle_pi_root(&launcher.spec);
     let pin = gentle_ai_pin(root.as_deref());
-    match marker_state(
+    let marker = marker_state(
         &config,
         &home_key(&home),
         pin.as_deref(),
         &version.gentle_shell,
-    ) {
+    );
+    let marker = match launcher.spec.embedded() {
+        // Its home came from one the user had set up: the migration ran and
+        // brought that home's packages (the `--link` setup criterion above).
+        true => embedded_marker(
+            marker,
+            pi_rpc::embedded_migrated_from().is_some() && lists_package(&home, "gentle-engram"),
+        ),
+        false => marker,
+    };
+    marker_row(marker, pin.as_deref(), &version.gentle_shell, words)
+}
+
+/// The embedded Shell's marker: a home with no record that was migrated
+/// from one set up by the previous install (`migrated_set_up`; a `--link`
+/// home records nothing) was set up, by an older gentle-pi.
+pub fn embedded_marker(marker: Marker, migrated_set_up: bool) -> Marker {
+    match marker {
+        Marker::Missing if migrated_set_up => Marker::StaleGentlePi { recorded: None },
+        marker => marker,
+    }
+}
+
+/// Whether the Setup row in `status` holds up onboarding. The embedded
+/// Shell's gentle-pi is the one the app ships, so a home set up before (by
+/// the previous install it was migrated from, or by the app's previous
+/// version) is outdated after every app update that moves it; the launcher
+/// brings it up to date by itself when the first agent starts (its
+/// `needsProvisioning`, which [`marker_state`] mirrors), so it can wait
+/// like any recommended step. A home never set up stays required.
+pub fn setup_need(embedded: bool, status: &Status) -> Need {
+    match (embedded, status) {
+        (true, Status::Outdated(_)) => Need::Recommended,
+        _ => Need::Required,
+    }
+}
+
+/// The Setup row for `marker`, with gentle-ai's `pin` and the `installed`
+/// gentle-pi.
+fn marker_row(marker: Marker, pin: Option<&str>, installed: &str, words: &Words) -> (Status, Fix) {
+    match marker {
         Marker::Match { at } => (
             Status::Ok(format!(
                 "Gentle AI {} {} {}",
-                pin.as_deref().unwrap_or(&words.setup_companion),
+                pin.unwrap_or(&words.setup_companion),
                 words.setup_set_up_at,
                 at.get(..10).unwrap_or(&at)
             )),
@@ -469,7 +509,7 @@ pub fn check_setup(launcher: &Result<Launcher, String>, words: &Words) -> (Statu
                 "{} {}; {} {}",
                 words.setup_stale_gentle_pi,
                 recorded.as_deref().unwrap_or(&words.setup_older_version),
-                version.gentle_shell,
+                installed,
                 words.setup_is_installed
             )),
             Fix::Auto,
@@ -818,6 +858,75 @@ mod tests {
             status("gentle-shell 4.8.0\npi 1.1.0\n"),
             (Status::Outdated(why), _) if why.starts_with("pi 1.1.0")
         ));
+    }
+
+    /// A user who had Gentle Shell set up and moves to the embedded one
+    /// (its home migrated from the old one) isn't sent back to onboarding:
+    /// the record names the old install's gentle-pi, or (a `--link` home)
+    /// there is none, and the launcher brings it up to date when the first
+    /// agent starts. A home nobody set up still holds onboarding up.
+    #[test]
+    fn a_migrated_embedded_home_does_not_reopen_onboarding() {
+        let words = Words::english();
+        let migrated =
+            json!({"provisioned":{"/n":{"gentleAi":"1.30.0","gentlePi":"5.0.0","at":"x"}}});
+        let marker = marker_state(&migrated, "/n", Some("1.30.0"), "5.1.0");
+        let (status, fix) = marker_row(
+            embedded_marker(marker, true),
+            Some("1.30.0"),
+            "5.1.0",
+            &words,
+        );
+        assert!(matches!(status, Status::Outdated(_)), "{status:?}");
+        assert_eq!(fix, Fix::Auto);
+        assert_eq!(setup_need(true, &status), Need::Recommended);
+
+        // The old home was `--link`: no record came along.
+        let marker = marker_state(&json!({}), "/n", Some("1.30.0"), "5.1.0");
+        assert_eq!(marker, Marker::Missing);
+        let (status, fix) = marker_row(
+            embedded_marker(marker.clone(), true),
+            Some("1.30.0"),
+            "5.1.0",
+            &words,
+        );
+        assert!(matches!(status, Status::Outdated(_)), "{status:?}");
+        assert_eq!(fix, Fix::Auto);
+        assert_eq!(setup_need(true, &status), Need::Recommended);
+
+        // A new user's embedded home, never set up: still required.
+        let (status, fix) = marker_row(
+            embedded_marker(marker, false),
+            Some("1.30.0"),
+            "5.1.0",
+            &words,
+        );
+        assert!(matches!(status, Status::Missing(_)), "{status:?}");
+        assert_eq!(fix, Fix::Auto);
+        assert_eq!(setup_need(true, &status), Need::Required);
+    }
+
+    /// Without the embedded Shell, an outdated setup still holds onboarding
+    /// up, as before.
+    #[test]
+    fn an_outdated_setup_of_an_installed_shell_stays_required() {
+        let words = Words::english();
+        let config =
+            json!({"provisioned":{"/h":{"gentleAi":"1.30.0","gentlePi":"5.0.0","at":"x"}}});
+        let marker = marker_state(&config, "/h", Some("1.30.0"), "5.1.0");
+        let (status, fix) = marker_row(marker, Some("1.30.0"), "5.1.0", &words);
+        assert!(matches!(status, Status::Outdated(_)), "{status:?}");
+        assert_eq!(fix, Fix::Auto);
+        assert_eq!(setup_need(false, &status), Need::Required);
+        assert_eq!(
+            setup_need(false, &Status::Missing("x".into())),
+            Need::Required
+        );
+        // A home that was set up isn't reported as never set up.
+        assert_eq!(
+            embedded_marker(Marker::Match { at: "x".into() }, true),
+            Marker::Match { at: "x".into() }
+        );
     }
 
     #[test]

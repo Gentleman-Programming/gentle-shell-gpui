@@ -619,19 +619,25 @@ pub fn migrated_session_from(from: &HomeLayout, to: &HomeLayout, path: &Path) ->
     migrated_session_in(to, path)
 }
 
+/// The agent dir the home `to` was filled from, once its migration ended
+/// (whether or not that home existed).
+pub fn migrated_from(to: &HomeLayout) -> Option<PathBuf> {
+    let marker = read_json(&to.launcher_config.parent()?.join(MARKER))?;
+    Some(PathBuf::from(marker.get("agent")?.as_str()?))
+}
+
+/// [`migrated_from`] for the embedded Gentle Shell's home, when it is the
+/// one chosen.
+pub fn embedded_migrated_from() -> Option<PathBuf> {
+    migrated_from(&embedded_layout()?)
+}
+
 /// [`migrated_session`] for the home `to`.
 pub fn migrated_session_in(to: &HomeLayout, path: &Path) -> PathBuf {
-    let Some(marker) = to
-        .launcher_config
-        .parent()
-        .and_then(|home| read_json(&home.join(MARKER)))
-    else {
+    let Some(agent) = migrated_from(to) else {
         return path.to_path_buf();
     };
-    let Some(agent) = marker.get("agent").and_then(Value::as_str) else {
-        return path.to_path_buf();
-    };
-    let old = Path::new(agent).join("sessions");
+    let old = agent.join("sessions");
     let new = to.agent.join("sessions");
     let olds = [Some(old.clone()), dunce::canonicalize(&old).ok()];
     let paths = [Some(path.to_path_buf()), dunce::canonicalize(path).ok()];

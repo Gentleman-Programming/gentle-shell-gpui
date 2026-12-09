@@ -172,6 +172,27 @@ mod tests {
         );
     }
 
+    /// The embedded Shell's setup, set up before by another install (a
+    /// migrated home), comes as a Recommended row: it doesn't reopen
+    /// onboarding, while the same row Required does.
+    #[test]
+    fn an_outdated_setup_only_holds_up_onboarding_when_required() {
+        let setup = |need| {
+            vec![
+                ok(CheckId::Provider, Need::Required),
+                check(
+                    CheckId::Setup,
+                    need,
+                    Status::Outdated("Set up with gentle-pi 5.0.0; 5.1.0 is installed".into()),
+                    Fix::Auto,
+                ),
+            ]
+        };
+        assert!(required_ok(&setup(Need::Recommended)));
+        assert_eq!(install_plan(&setup(Need::Recommended)), [CheckId::Setup]);
+        assert!(!required_ok(&setup(Need::Required)));
+    }
+
     fn check(id: CheckId, need: Need, status: Status, fix: Fix) -> Check {
         Check {
             id,

@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use pi_rpc::{
-    HomeLayout, migrate_home, migrate_home_within, migrated_session_from, migrated_session_in,
+    HomeLayout, migrate_home, migrate_home_within, migrated_from, migrated_session_from,
+    migrated_session_in,
 };
 use serde_json::{Value, json};
 
@@ -396,6 +397,20 @@ fn a_restored_session_resumes_from_the_new_home() {
     let later = old.agent.join("sessions/--work-app--/later.jsonl");
     write(&later, "{}\n");
     assert_eq!(migrated_session_in(&new, &later), later);
+}
+
+/// Setup tells a migrated home (set up by the previous install) from a new
+/// one by the home it came from.
+#[test]
+fn the_home_it_came_from_is_known_once_migrated() {
+    let scratch = Scratch::new("came-from");
+    let (old, new) = (scratch.old(), scratch.new_home());
+    populate(&old);
+    assert_eq!(migrated_from(&new), None);
+
+    migrate_home(&old, &new).unwrap();
+
+    assert_eq!(migrated_from(&new), Some(old.agent.clone()));
 }
 
 #[test]

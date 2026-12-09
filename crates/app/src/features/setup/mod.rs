@@ -739,6 +739,10 @@ pub fn run_checks(words: &Words) -> Vec<Check> {
                 (status, fix)
             };
             let (title, summary, need) = meta(id);
+            let need = match id {
+                CheckId::Setup => gentle::setup_need(embedded, &status),
+                _ => need,
+            };
             Check {
                 id,
                 title,
