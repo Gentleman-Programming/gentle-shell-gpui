@@ -204,7 +204,9 @@ struct Pane {
     session: Option<Entity<SessionView>>,
     /// Folder of a terminal; parent folder of a file.
     cwd: PathBuf,
-    /// The file a file pane shows.
+    /// The file of this computer's a file pane shows; `None` for another
+    /// machine's diff or file ([`Pane::machine_folder`]), whose path isn't
+    /// one here.
     path: Option<PathBuf>,
     /// Last conversation file seen, to save when it changes.
     session_file: Option<PathBuf>,
@@ -225,6 +227,34 @@ struct Pane {
 }
 
 impl Pane {
+    fn terminal_view(&self) -> Option<Entity<crate::features::terminal::TerminalView>> {
+        (self.item.kind == PaneKind::Terminal)
+            .then(|| self.item.view.clone().downcast().ok())
+            .flatten()
+    }
+
+    /// The folder on another machine a diff pane reads
+    /// ([`Workspace::on_open_machine_diff`]), a file pane was opened from
+    /// ([`Workspace::on_open_machine_file`]) or a shell of that machine runs
+    /// in (as the machine listed it); `None` for every other pane.
+    fn machine_folder(&self, cx: &App) -> Option<crate::features::git::Folder> {
+        if let Some(view) = self.terminal_view() {
+            let view = view.read(cx);
+            let (machine, id) = view.relay_terminal()?;
+            return crate::features::remote::terminal_folder(machine, id, cx);
+        }
+        let view = (self.item.kind == PaneKind::File)
+            .then(|| {
+                self.item
+                    .view
+                    .clone()
+                    .downcast::<crate::features::files::FileView>()
+                    .ok()
+            })
+            .flatten()?;
+        view.read(cx).machine_folder().cloned()
+    }
+
     /// Re-read the title and activity; whether any changed.
     fn sync_chrome(&mut self, cx: &App) -> bool {
         let title = (self.item.title)(cx);
@@ -564,7 +594,10 @@ pub struct Workspace {
         Subscription,
     )>,
     sidebar_history_active: bool,
-    sidebar_history: Option<(PathBuf, Entity<crate::features::history::HistoryView>)>,
+    sidebar_history: Option<(
+        crate::features::git::Folder,
+        Entity<crate::features::history::HistoryView>,
+    )>,
     sidebar_visible: bool,
     layout_profiles: LayoutProfiles,
     tabs_sidebar_motion: sidebar_motion::SidebarMotion,
@@ -1034,7 +1067,7 @@ impl Workspace {
         if self.sidebar_memory_active {
             self.ensure_sidebar_memory(window, cx);
         } else if self.sidebar_history_active {
-            self.ensure_sidebar_history(self.root(), window, cx);
+            self.ensure_sidebar_history(self.history_folder(cx), window, cx);
         } else if self.sidebar_agents_active {
             self.ensure_sidebar_agents(window, cx);
         }
@@ -1046,14 +1079,44 @@ impl Workspace {
     /// changed): a tab working in another worktree of the root's repository
     /// shows that worktree. Runs on render, which every focus change brings;
     /// git only runs once the folder differs.
+    /// A tab following another machine's session whose server runs git
+    /// shows its Changes and Branches there instead; its Files list its
+    /// folder there, read-only, when that server reads files, and say why
+    /// they don't otherwise. Files there without git there: Files list and
+    /// only Git says why it shows nothing.
     pub(super) fn sync_sidebar_cwd(&mut self, cx: &mut App) {
         let Some(sidebar) = self.sidebar.clone() else {
             return;
         };
-        let unavailable = self
-            .focused_remote(cx)
-            .map(|machine| crate::features::remote::conversation_only(&machine));
-        sidebar.update(cx, |tree, cx| tree.set_unavailable(unavailable, cx));
+        let files = self.focused_remote_files(cx);
+        let (unavailable, there) = match self.focused_remote_git(cx) {
+            None => (None, None),
+            Some(Ok(folder)) if files.is_some() => (None, Some(folder)),
+            Some(Ok(folder)) => {
+                let machine = folder.machine().map_or("", |machine| machine.name());
+                let memory = self.focused_remote_memory(cx).is_some();
+                let reason = crate::features::remote::git_only(machine, memory, cx);
+                (Some(reason), Some(folder))
+            }
+            Some(Err(reason)) => match &files {
+                Some(folder) => {
+                    let machine = folder.machine().map_or("", |machine| machine.name());
+                    (Some(crate::features::remote::files_only(machine, cx)), None)
+                }
+                None => (Some(reason), None),
+            },
+        };
+        let remote_git = there.is_some();
+        sidebar.update(cx, |tree, cx| {
+            tree.set_unavailable(unavailable, cx);
+            tree.follow_remote(there, cx);
+            tree.follow_files(files, cx);
+        });
+        if remote_git {
+            // Back on a tab here, Changes and Branches follow it again.
+            self.sidebar_cwd = None;
+            return;
+        }
         let cwd = self.active_cwd(cx);
         if self.sidebar_cwd.as_ref() == Some(&cwd) {
             return;
@@ -1145,7 +1208,7 @@ impl Workspace {
                 self.place_preview(id, window, cx);
             }
         } else {
-            self.show_sidebar_history(cwd, window, cx);
+            self.show_sidebar_history(crate::features::git::Folder::here(cwd), window, cx);
         }
     }
 

@@ -18,6 +18,7 @@ use pi_rpc::desktop_rpc::{
 };
 use serde_json::{Value, json};
 
+use super::actions::export_folder;
 use super::apply::{
     SettingsWrite, apply_orchestrator_settings, make_default, sha256_hex, update_managed_ownership,
 };
@@ -1674,7 +1675,7 @@ fn reported_agents_join_only_the_roots_gentle_shell_does_not_read() {
         "defaultOrchestrator": { "status": "set", "model": "openai/gpt-5", "thinking": "high" }
     }))
     .unwrap();
-    let names = reported_names(&definitions, &env);
+    let names = reported_names(&definitions, Some(&env));
     // The same names the file discovery finds, from the Shell where it reads.
     assert_eq!(names, assignment_names(&discover_agents(&env)));
     assert!(names.iter().any(|name| name == "project-covered"));
@@ -1726,7 +1727,7 @@ fn agents_that_say_where_they_came_from_are_the_whole_list() {
         entry("local", "project", Some("project")),
     ]));
     assert_eq!(
-        reported_names(&sourced, &env),
+        reported_names(&sourced, Some(&env)),
         assignment_names_of(["jd-judge-a", "explore", "local"])
     );
 
@@ -1739,7 +1740,7 @@ fn agents_that_say_where_they_came_from_are_the_whole_list() {
         ]));
         assert!(!mixed.lists_every_root(), "{odd:?}");
         assert_eq!(
-            reported_names(&mixed, &env),
+            reported_names(&mixed, Some(&env)),
             assignment_names_of(["also-on-disk", "explore", "on-disk", "worker"]),
             "{odd:?}"
         );
@@ -1766,4 +1767,21 @@ fn publishing_toggles_the_repo_pin_layer_by_name() {
     );
     assert_eq!(write, ConfigWrite::clear_pin(PinSource::Repo));
     assert!(repo_pin_write(None, "team").is_err(), "outside a worktree");
+}
+
+/// Export opens in Gentle Shell's config home on this computer, so
+/// `/gentle:profiles import` finds it, and nowhere before the homes are
+/// resolved; only another machine's tab, which has none here, opens in the
+/// home folder.
+#[test]
+fn export_opens_in_the_config_home_here_and_the_home_folder_only_for_a_remote_tab() {
+    let config = std::path::Path::new("/config");
+    let home = || Some(PathBuf::from("/home"));
+    assert_eq!(
+        export_folder(Some(config), false, home()),
+        Some(config.to_path_buf())
+    );
+    assert_eq!(export_folder(None, false, home()), None, "not resolved yet");
+    assert_eq!(export_folder(None, true, home()), home());
+    assert_eq!(export_folder(None, true, None), None);
 }

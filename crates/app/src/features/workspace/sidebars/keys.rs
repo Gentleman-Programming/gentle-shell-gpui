@@ -167,7 +167,7 @@ impl Workspace {
             .flat_map(|section| section.visible_members(&self.collapsed_project_groups, searching))
             .copied()
             .filter(|space| searching || self.sidebar_space_listed(*space))
-            .flat_map(|space| self.visible_tabs(space, cx))
+            .flat_map(|space| self.accordion_tabs(space, cx))
             .collect()
     }
 

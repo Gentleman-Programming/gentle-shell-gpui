@@ -241,6 +241,7 @@ impl Render for Workspace {
             tab.state.set_focused(inside);
         }
         self.sync_sidebar_cwd(cx);
+        self.sync_docked(window, cx);
         let has_files_sidebar = self.sidebar.is_some();
         let has_right_panel = self.right_sidebar_view().is_some();
         let profile = self.layout_profiles.current();
@@ -419,8 +420,11 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_show_in_pane))
             .on_action(cx.listener(Self::on_close_viewer))
             .on_action(cx.listener(Self::on_open_commit_diff))
+            .on_action(cx.listener(Self::on_open_machine_diff))
+            .on_action(cx.listener(Self::on_open_machine_file))
             .on_action(cx.listener(Self::on_ask_agent))
             .on_action(cx.listener(Self::on_open_terminal_at))
+            .on_action(cx.listener(Self::on_open_machine_terminal))
             .on_action(cx.listener(Self::on_new_terminal_tab))
             .on_action(cx.listener(Self::on_new_canvas_tab))
             .on_action(cx.listener(Self::on_close_tab))

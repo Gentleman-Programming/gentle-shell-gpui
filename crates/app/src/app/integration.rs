@@ -22,7 +22,8 @@ pub fn repo_root(path: &std::path::Path) -> PathBuf {
     } else {
         path.parent().unwrap_or(path)
     };
-    crate::features::git::toplevel(dir).unwrap_or_else(|| dir.to_path_buf())
+    crate::features::git::toplevel(&crate::features::git::Folder::here(dir))
+        .map_or_else(|| dir.to_path_buf(), |top| top.to_path_buf())
 }
 
 pub fn register(cx: &mut App) {

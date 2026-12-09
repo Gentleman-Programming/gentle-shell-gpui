@@ -51,7 +51,7 @@ impl Workspace {
         if self.sidebar_memory.is_some() {
             return;
         }
-        let root = self.root();
+        let root = crate::features::git::Folder::here(self.root());
         let view = cx.new(|cx| MemoryView::new_docked(root, window, cx));
         let subscription =
             cx.subscribe_in(&view, window, |this, _, _: &MemoryEvent, window, cx| {
@@ -59,6 +59,21 @@ impl Workspace {
                     this.toggle_sidebar(window, cx);
                 }
             });
+        // A machine chosen in its picker holds while this tab is shown.
+        cx.subscribe_in(
+            &view,
+            window,
+            |this, memory, picked: &crate::features::memory::PickMachine, window, cx| {
+                let pick = crate::features::memory::MachinePick {
+                    machine: picked.0.clone(),
+                    tab: this.tab().map(|tab| tab.id),
+                };
+                memory.update(cx, |memory, _| memory.set_pick(Some(pick)));
+                this.sync_docked(window, cx);
+                cx.notify();
+            },
+        )
+        .detach();
         self.sidebar_memory = Some((view, subscription));
     }
 
@@ -117,7 +132,7 @@ impl Workspace {
 
     pub(super) fn ensure_sidebar_history(
         &mut self,
-        cwd: PathBuf,
+        cwd: crate::features::git::Folder,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -180,9 +195,104 @@ impl Workspace {
         self.sidebar_history = Some((cwd, view));
     }
 
+    /// The Git history of the repository at `folder` (another machine's
+    /// for a tab following one of its sessions), docked.
+    pub fn show_git_history(
+        &mut self,
+        folder: crate::features::git::Folder,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_sidebar_history(folder, window, cx);
+    }
+
+    /// Point the docked Git history and Memory at the focused tab: the
+    /// history reads another machine's repository while that tab follows
+    /// one of its sessions and its server runs git (the root here again
+    /// once a tab here is focused), and says why not when that server
+    /// can't; Memory reads that machine's Engram for the session's folder
+    /// there when its server reads it, also while a diff or file of that
+    /// machine is focused (this computer's again once a tab here is
+    /// focused), and otherwise says why it shows nothing. A machine picked in
+    /// Memory's picker overrides that while the tab it was picked in is
+    /// shown (and that machine still reads its Engram).
+    pub(super) fn sync_docked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let remote = self.focused_remote_git(cx);
+        let tab = self.tab().map(|tab| tab.id);
+        let picked = self.sidebar_memory.as_ref().and_then(|(memory, _)| {
+            let pick = memory.read(cx).pick()?;
+            let folder = (pick.tab == tab)
+                .then(|| self.picked_memory_folder(pick.machine.as_deref(), cx))
+                .flatten();
+            Some((memory.clone(), folder))
+        });
+        if let Some((memory, folder)) = picked {
+            match folder {
+                Some((folder, project)) => memory.update(cx, |memory, cx| {
+                    memory.set_unavailable(None, cx);
+                    if project {
+                        memory.read_for(folder, cx);
+                    } else {
+                        memory.read_anywhere(folder, cx);
+                    }
+                }),
+                None => memory.update(cx, |memory, _| memory.set_pick(None)),
+            }
+        }
+        if let Some((memory, _)) = &self.sidebar_memory
+            && memory.read(cx).pick().is_none()
+        {
+            let there = self.focused_remote_memory(cx);
+            let reason = match (&there, &remote) {
+                (Some(_), _) | (None, None) => None,
+                (None, Some(Ok(folder))) => folder
+                    .machine()
+                    .map(|machine| crate::features::remote::git_only(machine.name(), false, cx)),
+                (None, Some(Err(reason))) => Some(reason.clone()),
+            };
+            // A shell of another machine whose folder isn't listed yet
+            // keeps what Memory shows: this computer's isn't that machine's.
+            let remote_shell = self
+                .focused_pane()
+                .and_then(|id| self.panes.get(&id))
+                .and_then(|pane| pane.terminal_view())
+                .is_some_and(|view| view.read(cx).is_remote());
+            let folder = there.or_else(|| {
+                let shown = memory.read(cx).folder().is_remote();
+                (shown && remote.is_none() && !remote_shell)
+                    .then(|| crate::features::git::Folder::here(self.root()))
+            });
+            memory.update(cx, |memory, cx| {
+                memory.set_unavailable(reason, cx);
+                if let Some(folder) = folder {
+                    memory.read_for(folder, cx);
+                }
+            });
+        }
+        let Some((shown, history)) = self.sidebar_history.clone() else {
+            return;
+        };
+        let reason = match &remote {
+            Some(Err(reason)) => Some(reason.clone()),
+            _ => None,
+        };
+        history.update(cx, |history, cx| history.set_unavailable(reason, cx));
+        if !self.sidebar_history_active {
+            return;
+        }
+        let wanted = match remote {
+            Some(Ok(folder)) => Some(folder),
+            _ if shown.is_remote() => Some(crate::features::git::Folder::here(self.root())),
+            _ => None,
+        };
+        if let Some(folder) = wanted.filter(|folder| *folder != shown) {
+            self.ensure_sidebar_history(folder, window, cx);
+        }
+    }
+
     pub(super) fn show_sidebar_history(
         &mut self,
-        cwd: PathBuf,
+        cwd: crate::features::git::Folder,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -266,7 +376,7 @@ impl Workspace {
         }
         self.files_sidebar_motion.requested_at = Some(std::time::Instant::now());
         if tool == LayoutTool::History {
-            let cwd = self.root();
+            let cwd = self.history_folder(cx);
             self.show_sidebar_history(cwd, window, cx);
             return;
         }
@@ -441,7 +551,7 @@ impl Workspace {
             } else if self.sidebar_agents_active {
                 self.ensure_sidebar_agents(window, cx);
             } else if self.sidebar_history_active {
-                self.ensure_sidebar_history(self.root(), window, cx);
+                self.ensure_sidebar_history(self.history_folder(cx), window, cx);
             } else if let Some(tree) = self.sidebar.clone() {
                 tree.update(cx, |tree, cx| {
                     tree.select_sidebar_tool(p.dock == LayoutTool::Git, window, cx);

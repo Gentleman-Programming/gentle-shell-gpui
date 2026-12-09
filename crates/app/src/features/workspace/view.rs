@@ -2492,8 +2492,6 @@ pub(super) mod tests {
                 for action in [
                     PaletteAction::Screen(Screen::Changes),
                     PaletteAction::Screen(Screen::Tower),
-                    PaletteAction::Screen(Screen::Resume),
-                    PaletteAction::Sessions,
                     PaletteAction::Memory,
                 ] {
                     let before = window.notifications(cx).len();
@@ -2501,6 +2499,21 @@ pub(super) mod tests {
                     assert!(ws.overlay.is_none());
                     assert_eq!(ws.focused_pane(), pane);
                     assert_eq!(window.notifications(cx).len(), before + 1);
+                }
+                // Its past conversations are its machine's: the sessions
+                // screen opens, and never on this computer's files.
+                for action in [
+                    PaletteAction::Screen(Screen::Resume),
+                    PaletteAction::Sessions,
+                ] {
+                    let before = window.notifications(cx).len();
+                    ws.run_palette_action(action, window, cx);
+                    let Some((super::super::Overlay::Sessions(view), _)) = &ws.overlay else {
+                        panic!("the sessions screen");
+                    };
+                    assert!(!view.read(cx).on_this_computers_files());
+                    assert_eq!(window.notifications(cx).len(), before);
+                    ws.close_overlay(window, cx);
                 }
                 // A window command in a terminal uses its cwd, not the fallback agent.
                 let cwd = ws.root().join("terminal-folder");
@@ -2537,7 +2550,6 @@ pub(super) mod tests {
                     SessionEvent::OpenMemory(Default::default()),
                     SessionEvent::OpenScreen(Screen::Changes),
                     SessionEvent::OpenScreen(Screen::Tower),
-                    SessionEvent::OpenScreen(Screen::Resume),
                 ] {
                     let before = window.notifications(cx).len();
                     ws.on_session_event(issuer, &remote, &event, window, cx);
@@ -2546,6 +2558,18 @@ pub(super) mod tests {
                     assert_eq!(ws.panes.len(), count);
                     assert_eq!(ws.focused_pane(), focused);
                 }
+                // `/resume` from the remote tab shows that tab and lists its
+                // machine's conversations.
+                let before = window.notifications(cx).len();
+                let resume = SessionEvent::OpenScreen(Screen::Resume);
+                ws.on_session_event(issuer, &remote, &resume, window, cx);
+                assert_eq!(window.notifications(cx).len(), before);
+                assert!(matches!(
+                    ws.overlay,
+                    Some((super::super::Overlay::Sessions(_), _))
+                ));
+                assert_eq!(ws.focused_pane(), Some(issuer));
+                assert_eq!(ws.panes.len(), count);
             });
         });
     }
@@ -2598,7 +2622,7 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
-    fn files_git_terminal_and_browser_say_why_a_remote_tab_has_none(cx: &mut TestAppContext) {
+    fn relay_terminal_files_panel_notice_preserves_action_refusals(cx: &mut TestAppContext) {
         use gpui_kit::component::WindowExt as _;
 
         let (workspace, mut cx) = with_remote_tab(cx);
@@ -2611,10 +2635,9 @@ pub(super) mod tests {
                 ws.sidebar = Some(tree.clone());
                 ws.sync_sidebar_cwd(cx);
             });
-            let reason = tree.read(cx).unavailable().map(str::to_string);
-            assert!(
-                reason.is_some_and(|r| r.contains("studio")),
-                "Files and Git"
+            assert_eq!(
+                tree.read(cx).unavailable(),
+                Some(crate::features::remote::conversation_only("studio").as_str())
             );
         });
         // Each says why instead of opening: a terminal, a page, a file.
