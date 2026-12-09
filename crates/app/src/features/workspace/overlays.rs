@@ -438,7 +438,10 @@ impl Workspace {
                 Some(language::text(cx, "workspace.machines.not_connected").replace("{}", &name))
             }
             Some((name, true)) => {
-                let view = cx.new(|cx| ExplorerView::remote(fingerprint.clone(), name, window, cx));
+                let this_folder = self.active_cwd(cx);
+                let view = cx.new(|cx| {
+                    ExplorerView::remote(fingerprint.clone(), name, this_folder, window, cx)
+                });
                 let subscription = cx.subscribe_in(
                     &view,
                     window,
