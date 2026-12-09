@@ -88,13 +88,13 @@
 //! (unsupported, or `ENOLCK` on an NFS mount without a lock daemon), it
 //! runs without the lock, each run under its own temporary names.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, TryLockError};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Map, Value, json};
 
@@ -1159,6 +1159,10 @@ pub fn embedded_migrated_from() -> Option<PathBuf> {
 /// has is ever lost or reordered. A line still being written stays out.
 /// Appending (no rename) keeps the copy's own file and permission bits, and
 /// a cut-off append still begins `source`, so the next resume completes it.
+/// When there is nothing to append (the copy went on by itself, or no new
+/// line is complete), that is remembered for the process with both files'
+/// sizes and modification times, so later resumes don't read both whole
+/// again until one of them changes.
 fn catch_up(source: &Path, copy: &Path) -> io::Result<()> {
     use std::io::Write;
     let (Ok(old), Ok(new)) = (source.metadata(), copy.metadata()) else {
@@ -1167,18 +1171,47 @@ fn catch_up(source: &Path, copy: &Path) -> io::Result<()> {
     if old.len() <= new.len() {
         return Ok(());
     }
+    let key = (source.to_path_buf(), copy.to_path_buf());
+    let stamps = (stamp(&old), stamp(&new));
+    let settled = || {
+        SETTLED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), stamps);
+    };
+    if SETTLED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .is_some_and(|known| *known == stamps)
+    {
+        return Ok(());
+    }
     let (old, new) = (std::fs::read(source)?, std::fs::read(copy)?);
     let Some(end) = old.iter().rposition(|&byte| byte == b'\n') else {
+        settled();
         return Ok(());
     };
     let complete = &old[..=end];
     if complete.len() <= new.len() || !complete.starts_with(&new) {
+        settled();
         return Ok(());
     }
     let mut file = File::options().append(true).open(copy)?;
     file.write_all(&complete[new.len()..])?;
     file.sync_all()
 }
+
+/// A file's size and modification time.
+type Stamp = (u64, Option<SystemTime>);
+
+fn stamp(meta: &std::fs::Metadata) -> Stamp {
+    (meta.len(), meta.modified().ok())
+}
+
+/// The conversations (old file, copy) [`catch_up`] found nothing to append
+/// to, with both stamps then.
+static SETTLED: Mutex<BTreeMap<(PathBuf, PathBuf), (Stamp, Stamp)>> = Mutex::new(BTreeMap::new());
 
 /// [`migrated_session`] for the home `to`.
 pub fn migrated_session_in(to: &HomeLayout, path: &Path) -> PathBuf {
@@ -1340,6 +1373,34 @@ mod tests {
         );
         let marker = read_json(&new.launcher_config.with_file_name(MARKER)).unwrap();
         assert!(marker["skipped"].to_string().contains("mine"), "{marker}");
+    }
+
+    /// A copy that went on by itself (it is no longer how the old file
+    /// begins) is read once: the next resumes don't read both files again
+    /// until one of them changes.
+    #[cfg(unix)]
+    #[test]
+    fn a_diverged_copy_is_not_read_again_until_it_changes() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = Scratch::new("diverged");
+        let (source, copy) = (scratch.0.join("old.jsonl"), scratch.0.join("new.jsonl"));
+        write(&source, "a\nb\nc\n");
+        write(&copy, "a\nx\n");
+        assert!(catch_up(&source, &copy).is_ok());
+        // Unreadable now: a resume that read it again would fail.
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o200)).unwrap();
+        if std::fs::read(&source).is_ok() {
+            eprintln!("skipped: running as root, chmod 200 is readable");
+            return;
+        }
+        assert!(catch_up(&source, &copy).is_ok());
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "a\nx\n");
+        // The old file changed: it is read again.
+        let mut file = File::options().append(true).open(&source).unwrap();
+        file.write_all(b"d\n").unwrap();
+        drop(file);
+        assert!(catch_up(&source, &copy).is_err());
     }
 
     /// A file system without locks (an NFS mount without lockd: `ENOLCK`)
