@@ -13,6 +13,7 @@ mod compact;
 mod keys;
 mod machines;
 mod parts;
+mod status_groups;
 
 pub use keys::bind_keys;
 pub(super) use keys::{TabList, TabListKind};
@@ -115,6 +116,7 @@ fn failed_agent_status() -> Div {
 }
 
 /// One workspace as the sidebar draws it.
+#[derive(Clone)]
 pub(super) struct SpaceEntry {
     pub index: usize,
     pub name: SharedString,
@@ -214,9 +216,16 @@ impl Workspace {
     /// shows as current: there is one selection, and the shortcuts act on
     /// it.
     pub(super) fn sidebar_spaces(&self, cx: &App) -> Vec<SpaceEntry> {
-        self.drawn_workspace_order(cx)
-            .into_iter()
-            .map(|index| {
+        self.sidebar_spaces_in(&self.drawn_workspace_order(cx), cx)
+    }
+
+    /// The workspaces in the order given (indices into the saved list):
+    /// the drawn order for the plain list, the grouped sections' own for
+    /// theirs.
+    pub(super) fn sidebar_spaces_in(&self, order: &[usize], cx: &App) -> Vec<SpaceEntry> {
+        order
+            .iter()
+            .map(|&index| {
                 let space = &self.spaces[index];
                 SpaceEntry {
                     index,

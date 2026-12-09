@@ -76,6 +76,7 @@ mod tab_panel;
 mod tabs;
 mod view;
 mod which_key;
+pub(crate) mod workspace_group;
 pub(crate) mod workspace_order;
 #[cfg(test)]
 pub(crate) use view::tests::isolated as isolate_test_homes;
@@ -713,6 +714,9 @@ pub struct Workspace {
     /// The order each other machine's sessions are drawn in, frozen the
     /// same way, by machine fingerprint ([`workspace_order`]).
     machine_order_views: HashMap<String, gentle_core::workspaces::WorkspaceOrderView>,
+    /// The grouped sections the sidebar draws while Group by is Status,
+    /// frozen the same way ([`workspace_group`]).
+    grouped_view: gentle_core::workspace_groups::GroupedView,
 }
 
 impl EventEmitter<WorkspaceEvent> for Workspace {}
@@ -788,6 +792,11 @@ impl Workspace {
             cx.observe_global::<workspace_order::Choice>(|this, cx| {
                 this.workspace_order_changed(cx)
             }),
+            // The group-by choice redraws the sidebar the same way.
+            cx.observe_global::<workspace_group::Choice>(|this, cx| {
+                this.workspace_order_changed(cx);
+                cx.notify();
+            }),
             // A language chosen later is read again where the tab bar kept what
             // it last read (a title, a brief, the tab search's prompt): the
             // title poll would get to the titles a second later, and the
@@ -852,6 +861,7 @@ impl Workspace {
             last_stamp: 0,
             workspace_order_view: Default::default(),
             machine_order_views: HashMap::new(),
+            grouped_view: Default::default(),
             overlay: None,
             floating_terminal: None,
             web_shown: Default::default(),

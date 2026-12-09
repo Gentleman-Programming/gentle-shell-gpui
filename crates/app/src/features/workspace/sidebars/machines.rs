@@ -360,7 +360,7 @@ impl Workspace {
 
     /// The ids of this machine's sessions its server lists as stopped,
     /// failing.
-    pub(super) fn failed_here(&self, cx: &App) -> Vec<String> {
+    pub(in crate::features::workspace) fn failed_here(&self, cx: &App) -> Vec<String> {
         remote::get(cx)
             .and_then(|state| {
                 state

@@ -3,7 +3,8 @@
 //! marker. A tab of another workspace opens it. While searching, every
 //! workspace with a match opens. After its tabs come this machine's
 //! sessions no tab holds whose folder is in it, detached; those in no
-//! workspace's folder list after the workspaces.
+//! workspace's folder list after the workspaces. While Group by is
+//! Status, the groups become up to three sections (`status_groups`).
 
 use super::machines::Detached;
 use super::parts::INDENT;
@@ -13,12 +14,15 @@ use gentle_core::remote_machines::Placement;
 /// while other workspaces are listed: about a dozen rows.
 const GROUP_MAX_HEIGHT: f32 = 360.;
 use super::*;
+use crate::features::workspace::workspace_group;
 use crate::shared::language;
+use gentle_core::workspace_groups::WorkspaceGroupBy;
 use gpui_kit::component::scroll::ScrollableElement as _;
 
 impl Workspace {
     pub(in super::super) fn render_accordion_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let searching = self.searching(cx);
+        let grouped = workspace_group::choice(cx) == WorkspaceGroupBy::Status;
         let mut list = v_flex()
             .id("accordion-list")
             .flex_1()
@@ -33,58 +37,40 @@ impl Workspace {
         let query = self.tab_search.read(cx).value().trim().to_lowercase();
         let detached = self.detached_sessions(cx);
         let mut matches = 0;
-        for mut space in self.sidebar_spaces(cx) {
-            space.tabs = self.accordion_tab_count(space.index, cx);
-            let tabs = self.accordion_tabs(space.index, cx);
-            let named = space.name.to_lowercase().contains(&query);
-            let sessions: Vec<&Detached> = detached
-                .iter()
-                .filter(|d| d.placement == Placement::Workspace(space.index))
-                .filter(|d| !searching || named || d.at.title.to_lowercase().contains(&query))
-                .collect();
-            if searching && tabs.is_empty() && sessions.is_empty() && !named {
-                continue;
+        if grouped {
+            let (sections, grouped_matches) = self.status_groups(&detached, cx);
+            matches += grouped_matches;
+            for section in sections {
+                list = list.child(section);
             }
-            matches += 1;
-            let open = searching || self.sidebar_space_listed(space.index);
-            list = list.child(self.space_row(&space, Some(open), "accordion-space", cx));
-            if !open {
-                continue;
-            }
-            // The indent guide: a tree's, under the workspace's chevron.
-            // With other workspaces listed, a long one scrolls on its own so
-            // the headings after it stay in reach.
-            let bounded = !searching && self.spaces.len() > 1;
-            let mut guide = v_flex()
-                .id(("accordion-tabs", space.index))
-                .track_scroll(&self.tab_list.group_scroll(space.index))
-                .when(bounded, |guide| {
-                    guide
-                        .max_h(rems(GROUP_MAX_HEIGHT / 16.))
-                        .overflow_y_scroll()
-                })
-                .flex_none()
-                .ml(rems(10. / 16.))
-                .pl(rems(4. / 16.))
-                .border_l_1()
-                .border_color(ui::border().opacity(0.6))
-                .gap_px();
-            if tabs.is_empty() && sessions.is_empty() {
-                guide = guide.child(Self::quiet_row(
-                    language::text(cx, "workspace.sidebar.no_sessions"),
-                    INDENT - 14.,
-                ));
-            }
-            for tab in &tabs {
-                guide = guide.child(self.tab_row(tab, INDENT - 14., cx));
-                if tab.panes > 1 {
-                    guide = guide.children(self.split_sidebar_rows(tab, cx));
+        } else {
+            for mut space in self.sidebar_spaces(cx) {
+                space.tabs = self.accordion_tab_count(space.index, cx);
+                let tabs = self.accordion_tabs(space.index, cx);
+                let named = space.name.to_lowercase().contains(&query);
+                let sessions: Vec<&Detached> = detached
+                    .iter()
+                    .filter(|d| d.placement == Placement::Workspace(space.index))
+                    .filter(|d| !searching || named || d.at.title.to_lowercase().contains(&query))
+                    .collect();
+                if searching && tabs.is_empty() && sessions.is_empty() && !named {
+                    continue;
                 }
+                matches += 1;
+                let open = searching || self.sidebar_space_listed(space.index);
+                list = list.child(self.space_row(
+                    &space,
+                    Some(open),
+                    "accordion-space",
+                    workspace_group::choice(cx).workspaces_draggable(),
+                    cx,
+                ));
+                if !open {
+                    continue;
+                }
+                list =
+                    list.child(self.accordion_guide(space.index, &tabs, &sessions, searching, cx));
             }
-            for session in sessions {
-                guide = guide.child(self.detached_row(session, cx));
-            }
-            list = list.child(guide);
         }
         let elsewhere = self.other_folders_group(&detached, cx);
         let machines = self.machines_section(cx);
@@ -111,6 +97,52 @@ impl Workspace {
             )
             .child(self.new_tab_tiles(("sidebar-add-agent", "sidebar-add-terminal"), cx))
             .into_any_element()
+    }
+
+    /// The indent guide under a workspace's row: its tabs (with a split
+    /// tab's panes under it) and this machine's detached sessions placed
+    /// in it. While other groups are listed and the search isn't
+    /// filtering, a long one scrolls on its own so the headings after it
+    /// stay in reach.
+    pub(super) fn accordion_guide(
+        &self,
+        index: usize,
+        tabs: &[TabEntry],
+        sessions: &[&Detached],
+        searching: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let bounded = !searching && self.spaces.len() > 1;
+        let mut guide = v_flex()
+            .id(("accordion-tabs", index))
+            .track_scroll(&self.tab_list.group_scroll(index))
+            .when(bounded, |guide| {
+                guide
+                    .max_h(rems(GROUP_MAX_HEIGHT / 16.))
+                    .overflow_y_scroll()
+            })
+            .flex_none()
+            .ml(rems(10. / 16.))
+            .pl(rems(4. / 16.))
+            .border_l_1()
+            .border_color(ui::border().opacity(0.6))
+            .gap_px();
+        if tabs.is_empty() && sessions.is_empty() {
+            guide = guide.child(Self::quiet_row(
+                language::text(cx, "workspace.sidebar.no_sessions"),
+                INDENT - 14.,
+            ));
+        }
+        for tab in tabs {
+            guide = guide.child(self.tab_row(tab, INDENT - 14., cx));
+            if tab.panes > 1 {
+                guide = guide.children(self.split_sidebar_rows(tab, cx));
+            }
+        }
+        for session in sessions {
+            guide = guide.child(self.detached_row(session, cx));
+        }
+        guide
     }
 
     /// How many tabs workspace `index` lists here, counted once: those

@@ -152,6 +152,7 @@ pub fn run(
         workspace::last_tab::init(cx);
         workspace::tab_order::init(cx);
         workspace::workspace_order::init(cx);
+        workspace::workspace_group::init(cx);
         crate::features::diagnostics::start(cx);
 
         let key_messages = bind_keys(cx);

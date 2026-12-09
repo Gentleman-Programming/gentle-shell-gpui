@@ -13,6 +13,7 @@
 //! ([`WorkspaceOrderView`]).
 
 use gentle_core::remote_machines;
+use gentle_core::workspace_groups::WorkspaceGroupBy;
 use gentle_core::workspaces::{
     TabOrder, WorkspaceOrder, WorkspaceOrderView, WorkspaceStamps, remote_session_display_order,
     workspace_display_order,
@@ -66,9 +67,14 @@ impl Workspace {
     /// The order the setting and the stamps give right now: the newest
     /// activity stamp of each workspace's tabs (falling back to when it
     /// was last opened), or each workspace's creation, newest first.
-    fn fresh_workspace_order(&self, cx: &App) -> Vec<usize> {
-        let stamps: Vec<WorkspaceStamps> = self
-            .spaces
+    pub(super) fn fresh_workspace_order(&self, cx: &App) -> Vec<usize> {
+        workspace_display_order(&self.workspace_stamps(), choice(cx))
+    }
+
+    /// Each workspace's stamps, as the orders and the grouped sections
+    /// read them.
+    pub(super) fn workspace_stamps(&self) -> Vec<WorkspaceStamps> {
+        self.spaces
             .iter()
             .map(|space| WorkspaceStamps {
                 activity: space
@@ -80,8 +86,7 @@ impl Workspace {
                 last_opened: space.last_active.saturating_mul(1000),
                 opened: space.opened,
             })
-            .collect();
-        workspace_display_order(&stamps, choice(cx))
+            .collect()
     }
 
     /// The pointer entered or left the tab sidebar: entering freezes the
@@ -91,6 +96,12 @@ impl Workspace {
     pub(super) fn workspace_order_hover(&mut self, over: bool, cx: &mut Context<Self>) {
         let fresh = self.fresh_workspace_order(cx);
         let mut moved = self.workspace_order_view.pointer(over, &fresh);
+        // While grouped, the sections freeze as one set: the whole drawn
+        // list holds, not only the orders in it.
+        if workspace_group::choice(cx) == WorkspaceGroupBy::Status {
+            let fresh = self.fresh_group_sections(cx);
+            moved |= self.grouped_view.pointer(over, &fresh);
+        }
         let machines = self.fresh_machine_orders(cx);
         self.machine_order_views = if over {
             machines
@@ -125,6 +136,8 @@ impl Workspace {
                 moved |= view.changed(&fresh);
             }
         }
+        let fresh = self.fresh_group_sections(cx);
+        moved |= self.grouped_view.changed(&fresh);
         if moved {
             cx.notify();
         }
