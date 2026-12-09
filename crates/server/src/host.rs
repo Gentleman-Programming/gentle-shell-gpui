@@ -172,12 +172,20 @@ const FILE_DEADLINE: Duration = Duration::from_secs(5);
 pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
     paths.create()?;
     // Rewritten each start: the server's program moves when it updates.
-    if let Err(error) = write_pane_shim(&paths.dir.join("bin")) {
-        eprintln!("could not write gentle-pane: {error:#}");
-    }
-    if let Err(error) = write_pane_guidance(&paths.dir) {
-        eprintln!("could not write the agents' gentle-pane guidance: {error:#}");
-    }
+    // Agents are told about `gentle-pane` only when this run wrote both,
+    // never from a file an older run left.
+    let pane_guidance = match write_pane_shim(&paths.dir.join("bin"))
+        .context("could not write gentle-pane")
+        .and_then(|()| {
+            write_pane_guidance(&paths.dir)
+                .context("could not write the agents' gentle-pane guidance")
+        }) {
+        Ok(()) => Some(pane_guidance(&paths.dir)),
+        Err(error) => {
+            eprintln!("{error:#}; agents won't be told about gentle-pane");
+            None
+        }
+    };
     // With --tailnet it listens there or doesn't start; else as this
     // machine's programs last switched it.
     let mut switch = tailnet::Switch::load(&paths.dir);
@@ -245,6 +253,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         logins: Arc::default(),
         panes: Mutex::default(),
         pane_wait: Duration::from_millis(wire::PANE_TIMEOUT_MS),
+        pane_guidance,
         web: Mutex::new(Web {
             switch: web_switch,
             local: options.web_local,
@@ -344,19 +353,34 @@ fn write_pane_shim(bin: &std::path::Path) -> Result<()> {
         let quoted = exe.to_string_lossy().replace('\'', r"'\''");
         let shim = bin.join("gentle-pane");
         let temp = bin.join(format!(".gentle-pane.{}.tmp", std::process::id()));
-        std::fs::write(&temp, format!("#!/bin/sh\nexec '{quoted}' pane \"$@\"\n"))?;
-        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755))?;
-        // Renamed over it: an agent running it meanwhile reads it whole.
-        std::fs::rename(&temp, &shim)?;
+        replace_with_temp(&temp, &shim, |temp| {
+            std::fs::write(temp, format!("#!/bin/sh\nexec '{quoted}' pane \"$@\"\n"))?;
+            std::fs::set_permissions(temp, std::fs::Permissions::from_mode(0o755))
+        })?;
     }
     #[cfg(windows)]
     {
         let exe = exe.to_string_lossy().replace('%', "%%");
         let temp = bin.join(format!(".gentle-pane.{}.tmp", std::process::id()));
-        std::fs::write(&temp, format!("@echo off\r\n\"{exe}\" pane %*\r\n"))?;
-        std::fs::rename(&temp, bin.join("gentle-pane.cmd"))?;
+        replace_with_temp(&temp, &bin.join("gentle-pane.cmd"), |temp| {
+            std::fs::write(temp, format!("@echo off\r\n\"{exe}\" pane %*\r\n"))
+        })?;
     }
     Ok(())
+}
+
+/// Write `temp` with `write` and rename it over `target`, so whoever reads
+/// `target` meanwhile reads it whole; `temp` is removed when either fails.
+fn replace_with_temp(
+    temp: &std::path::Path,
+    target: &std::path::Path,
+    write: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let written = write(temp).and_then(|()| std::fs::rename(temp, target));
+    if written.is_err() {
+        let _ = std::fs::remove_file(temp);
+    }
+    written
 }
 
 /// The file each agent gets with `--append-system-prompt`: how to use
@@ -368,9 +392,9 @@ fn pane_guidance(dir: &std::path::Path) -> std::path::PathBuf {
 
 fn write_pane_guidance(dir: &std::path::Path) -> Result<()> {
     let temp = dir.join(format!(".pane-instructions.{}.tmp", std::process::id()));
-    std::fs::write(&temp, crate::pane::GUIDANCE)?;
-    // Renamed over it: an agent starting meanwhile reads it whole.
-    std::fs::rename(&temp, pane_guidance(dir))?;
+    replace_with_temp(&temp, &pane_guidance(dir), |temp| {
+        std::fs::write(temp, crate::pane::GUIDANCE)
+    })?;
     Ok(())
 }
 
@@ -431,6 +455,9 @@ struct Server {
     /// How long a `pane_request` waits for its `pane_result`
     /// ([`wire::PANE_TIMEOUT_MS`]; shorter in tests).
     pane_wait: Duration,
+    /// The `gentle-pane` guidance file each agent gets, when this run
+    /// wrote both it and the shim.
+    pane_guidance: Option<std::path::PathBuf>,
 }
 
 /// A `pane_request`'s client number and where its outcome goes.
@@ -2058,10 +2085,11 @@ impl Server {
             spec.args.push("--session".into());
             spec.args.push(file.to_string());
         }
-        // After the launch's own instructions (Pi appends each in order):
-        // an app on another machine gives none.
-        let guidance = pane_guidance(&self.paths.dir);
-        if guidance.is_file() {
+        // Every agent, after the launch's own instructions (Pi appends each
+        // in order): a remote app's `open` carries no launch, so this file is
+        // that agent's only guidance. Skipped when this run couldn't write it
+        // and the shim.
+        if let Some(guidance) = &self.pane_guidance {
             spec.args.push("--append-system-prompt".into());
             spec.args.push(guidance.to_string_lossy().into_owned());
         }
@@ -2727,6 +2755,22 @@ mod tests {
         assert!(folder("~root-nobody-here").is_err());
     }
 
+    #[test]
+    fn guidance_that_cannot_replace_its_file_leaves_no_temporary_file() {
+        let dir = std::env::temp_dir().join(format!("gss-guidance-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // A folder with something in it where the file goes: the rename fails.
+        std::fs::create_dir_all(pane_guidance(&dir).join("inside")).unwrap();
+        assert!(write_pane_guidance(&dir).is_err());
+        let mut left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["pane-instructions.md"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A server for tests in `gss-<name>-<pid>`, with `terminals`.
     #[cfg(unix)]
     fn test_server(name: &str, terminals: Option<crate::terminal::Terminals>) -> Arc<Server> {
@@ -2749,6 +2793,7 @@ mod tests {
             logins: Arc::default(),
             panes: Mutex::default(),
             pane_wait: Duration::from_millis(wire::PANE_TIMEOUT_MS),
+            pane_guidance: None,
             web: Mutex::new(Web {
                 switch: tailnet::Switch::read(&paths.dir.join("web.json"), web::DEFAULT_PORT),
                 local: false,

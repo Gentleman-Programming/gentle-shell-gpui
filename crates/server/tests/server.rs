@@ -2794,7 +2794,7 @@ fn a_local_client_chooses_how_an_agent_starts_and_restarts_it_under_the_same_id(
         .unwrap();
     assert_eq!(
         next(&client, "response")["record"]["data"]["prompts"],
-        json!([prompt, pane_guidance(&scratch)])
+        json!([prompt, checked_pane_guidance(&scratch)])
     );
 
     // A server has no window: Agent UI events reach the agent.
@@ -2821,6 +2821,14 @@ fn a_local_client_chooses_how_an_agent_starts_and_restarts_it_under_the_same_id(
     assert_eq!(
         next(&client, "snapshot")["messages"][0]["content"],
         format!("resumed {}", conversation.display())
+    );
+    // Restarted, it is told the same, once each.
+    client
+        .send(&relay::request(&session, "p2", json!({"type": "env"})))
+        .unwrap();
+    assert_eq!(
+        next(&client, "response")["record"]["data"]["prompts"],
+        json!([prompt, checked_pane_guidance(&scratch)])
     );
     client.send(&json!({"type": "list"})).unwrap();
     let listed = next(&client, "sessions");
@@ -4956,7 +4964,7 @@ fn pane_split_says_what_is_wrong_before_asking_anyone() {
 
 /// The file the server gives every agent it starts with
 /// `--append-system-prompt`: how to open a pane with `gentle-pane`.
-fn pane_guidance(scratch: &Scratch) -> PathBuf {
+fn checked_pane_guidance(scratch: &Scratch) -> PathBuf {
     let file = scratch.0.join("state").join("pane-instructions.md");
     let text = std::fs::read_to_string(&file).unwrap();
     assert!(text.contains("`gentle-pane split --terminal`"), "{text}");
@@ -4984,7 +4992,37 @@ fn every_agent_the_server_starts_is_told_how_to_split_its_pane() {
         .unwrap();
     assert_eq!(
         next(&client, "response")["record"]["data"]["prompts"],
-        json!([pane_guidance(&scratch)])
+        json!([checked_pane_guidance(&scratch)])
+    );
+}
+
+/// A server that couldn't write `gentle-pane` this run doesn't tell its
+/// agents to run it, even with guidance an older run left.
+#[test]
+fn an_agent_is_not_told_about_gentle_pane_when_the_server_could_not_write_it() {
+    let scratch = Scratch::new("noshim");
+    let state = scratch.0.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    // A file where the shim's folder goes: it can't be written.
+    std::fs::write(state.join("bin"), "").unwrap();
+    std::fs::write(state.join("pane-instructions.md"), "stale").unwrap();
+    let project = scratch.project().join("project");
+    let client = scratch.client();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    client
+        .send(&relay::request(&session, "p1", json!({"type": "env"})))
+        .unwrap();
+    assert_eq!(
+        next(&client, "response")["record"]["data"]["prompts"],
+        json!([])
     );
 }
 

@@ -142,7 +142,7 @@ Ask the agent to "open a terminal beside us", "start another agent below" or "ru
 
 <br>
 
-The agent runs `gentle-pane split --terminal` or `--agent`, which the server that starts the agent teaches it, on this computer or another one; you don't have to name the command. Say where ("on the right", "below") to choose the side, otherwise the app picks one that fits; when nothing fits, the new pane gets a tab of its own in the same workspace. The pane opens even if the conversation's tab isn't the one shown. A command it passes runs once in the new terminal, without asking. On a remote machine's tab the terminal or agent opens on that machine (its server must offer terminals: Linux or macOS). Agents running in WSL or through a command backend can't do this yet. Details in [Remote work](remote.md#panes-an-agent-opens-gentle-pane).
+The agent runs `gentle-pane split --terminal` or `--agent`, which the server that starts the agent teaches it, on this computer or another one; you don't have to name the command. Say where ("on the right", "below") to choose the side, otherwise the app picks one that fits; when nothing fits, the new pane gets a tab of its own in the same workspace. The pane opens even if the conversation's tab isn't the one shown. A command it passes runs once in the new terminal, without asking. On a remote machine's tab the terminal or agent opens on that machine (a terminal needs its server to offer terminals: Linux or macOS). Agents running in WSL or through a command backend can't do this yet. Details in [Remote work](remote.md#panes-an-agent-opens-gentle-pane).
 
 </details>
 
