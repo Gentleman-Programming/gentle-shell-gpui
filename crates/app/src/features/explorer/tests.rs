@@ -248,8 +248,9 @@ fn a_pasted_path_goes_there_on_enter(cx: &mut TestAppContext) {
     cx.run_until_parked();
     view.read_with(cx, |this, _| {
         assert_eq!(this.typed.as_deref(), Some(root.0.join("repo").as_path()));
-        assert!(this.shown.is_empty());
-        assert_eq!(this.target(), None);
+        // It completes from its folder: the folder it names comes first.
+        assert_eq!(this.selected_entry().map(|e| e.name.as_str()), Some("repo"));
+        assert_eq!(this.target(), Some(root.0.join("repo")));
     });
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
@@ -418,7 +419,9 @@ fn a_deep_path_shows_the_whole_current_folder_dropping_the_first_crumbs(cx: &mut
     }
     deep.push("the-current-folder");
     std::fs::create_dir_all(&deep).unwrap();
-    let last = deep.components().count() - 1;
+    // One crumb less than components on Windows: the drive prefix and the
+    // root merge into a single `C:\` crumb.
+    let last = gentle_core::explorer::local_crumbs(&deep).len() - 1;
     let current: &'static str = Box::leak(format!("explorer-crumb-{last}").into_boxed_str());
     let (view, cx) = open(cx, deep);
 

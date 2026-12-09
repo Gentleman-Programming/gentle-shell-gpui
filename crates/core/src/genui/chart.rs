@@ -702,6 +702,38 @@ impl Geometry {
     }
 }
 
+/// The order in which a theme's colors go to chart series, given each
+/// color's `(hue, saturation)` in `0..=1`, so neighboring series differ in
+/// any theme: the first colored one leads, then each next is the one whose
+/// hue is farthest from every hue already handed out (ties keep the given
+/// order). Grays (saturation under 0.15) follow, in the given order.
+pub fn series_order(colors: &[(f32, f32)]) -> Vec<usize> {
+    let gray = |i: &usize| colors[*i].1 < 0.15;
+    let (mut left, grays): (Vec<usize>, Vec<usize>) = (0..colors.len()).partition(|i| !gray(i));
+    let hue_gap = |a: f32, b: f32| {
+        let d = (a - b).rem_euclid(1.);
+        d.min(1. - d)
+    };
+    let mut order = Vec::with_capacity(colors.len());
+    while !left.is_empty() {
+        let farthest = |i: usize| {
+            order
+                .iter()
+                .map(|&o: &usize| hue_gap(colors[i].0, colors[o].0))
+                .fold(f32::INFINITY, f32::min)
+        };
+        let mut pick = 0;
+        for k in 1..left.len() {
+            if farthest(left[k]) > farthest(left[pick]) {
+                pick = k;
+            }
+        }
+        order.push(left.remove(pick));
+    }
+    order.extend(grays);
+    order
+}
+
 /// The middle angle of a slice, for placing its label.
 pub fn mid_angle(start: f32, end: f32) -> f32 {
     (start + end) / 2. - PI / 2.
@@ -914,5 +946,21 @@ mod tests {
             c.mark_text(1, 0),
             Some(("Cost · Jan".into(), "5 k€".into()))
         );
+    }
+
+    #[test]
+    fn series_take_the_farthest_hue_next() {
+        // A theme whose accent and info are both blue (Gentle): the second
+        // blue waits until every other hue has had its turn.
+        let colors = [(0.60, 0.7), (0.58, 0.6), (0.33, 0.5), (0.09, 0.6)];
+        assert_eq!(series_order(&colors), vec![0, 3, 2, 1]);
+    }
+
+    #[test]
+    fn grays_come_after_every_hue() {
+        let colors = [(0.0, 0.05), (0.0, 0.8), (0.6, 0.8)];
+        assert_eq!(series_order(&colors), vec![1, 2, 0]);
+        assert_eq!(series_order(&[(0.3, 0.0), (0.7, 0.1)]), vec![0, 1]);
+        assert!(series_order(&[]).is_empty());
     }
 }

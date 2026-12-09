@@ -6,7 +6,9 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use gpui_kit::component::input::{InlineToken, InputContent, Position};
+use gpui_kit::component::input::{
+    BufferPoint, DisplayPoint, InlineToken, InputContent, Position, RopeExt as _,
+};
 use gpui_kit::*;
 use serde_json::json;
 
@@ -14,6 +16,7 @@ use super::attachments::Kind;
 use super::{SessionEvent, SessionView, attachments, builtins};
 use crate::shared::language;
 use gentle_core::commands::PiBuiltin;
+use gentle_core::composer_rows;
 
 /// What a `!` shell command still carrying a file or an image is told: no
 /// shell answer would show the attachment.
@@ -176,7 +179,7 @@ impl SessionView {
                 // for, and a path it never saw never counts as gone.
                 let now = this.draft(cx);
                 let no_image_model = this.no_image_model().map(str::to_string);
-                let ready = this.process().is_some();
+                let ready = this.link().is_some();
                 let exists = |path: &Path| there.get(path).copied().unwrap_or(true);
                 let wording = Wording {
                     shell: language::text(cx, SHELL_ATTACHMENTS),
@@ -232,7 +235,7 @@ impl SessionView {
         let typed = self.composer.read(cx).value().trim().to_string();
         let shell = typed.starts_with('!');
         let text = attachments::expand(&typed, &self.pasted);
-        if self.process().is_none() {
+        if self.link().is_none() {
             return;
         }
         self.composer
@@ -838,13 +841,14 @@ impl SessionView {
         references
     }
 
-    /// ↑ on the composer's first line recalls the prompt sent before, newest
-    /// first; ↓ on its last line walks back toward the newest, then to the
-    /// draft that was being written. Nothing is sent. Lines in between move
-    /// the cursor as usual, the `/` menu keeps its ↑/↓ until history is
-    /// entered, and a composer holding long pastes or images is left alone (a
-    /// recalled prompt would drop their tokens). Files wait beside the text,
-    /// not in it, so they stay attached.
+    /// ↑ on the composer's first visual row recalls the prompt sent before,
+    /// newest first; ↓ on its last visual row walks back toward the newest,
+    /// then to the draft that was being written. Nothing is sent. A draft
+    /// that wraps by width has several visual rows on one logical line: the
+    /// rows in between move the cursor as usual, the `/` menu keeps its ↑/↓
+    /// until history is entered, and a composer holding long pastes or images
+    /// is left alone (a recalled prompt would drop their tokens). Files wait
+    /// beside the text, not in it, so they stay attached.
     pub(in crate::features::session) fn history_key(
         &mut self,
         keystroke: &Keystroke,
@@ -866,21 +870,45 @@ impl SessionView {
         {
             return false;
         }
-        let (text, line) = {
+        let (text, row, rows) = {
             let state = self.composer.read(cx);
-            (state.value().to_string(), state.cursor_position().line)
+            let map = state.display_map();
+            let point = state.text().offset_to_point(state.cursor());
+            let at = BufferPoint::new(point.row, point.column);
+            let mut row = map.buffer_pos_to_display_pos(at).row;
+            // A soft-wrap boundary is one offset shared by the end of one
+            // visual row and the start of the next; the map opens the next
+            // row. The painted caret says which side the user sees, when it
+            // sits on either of the two.
+            if row > 0
+                && map.display_pos_to_buffer_pos(DisplayPoint::new(row, 0)) == at
+                && map.display_pos_to_buffer_pos(DisplayPoint::new(row - 1, state.text().len()))
+                    == at
+            {
+                let painted = state.cursor_layout().zip(state.text_bounds()).and_then(
+                    |((caret, line_height), text)| {
+                        composer_rows::row_from_bounds(
+                            f32::from(caret.top()),
+                            f32::from(text.top()),
+                            f32::from(line_height),
+                        )
+                    },
+                );
+                row = composer_rows::wrap_boundary_row(row, painted);
+            }
+            (state.value().to_string(), row, map.display_row_count())
         };
         let browsing = self.prompt_history.browsing();
         if !browsing && self.slash_menu_open(cx) {
             return false;
         }
         let recalled = if up {
-            if line != 0 {
+            if !composer_rows::permits_recall(row, rows, true, browsing) {
                 return false;
             }
             self.prompt_history.older(&text)
         } else {
-            if !browsing || line as usize != text.matches('\n').count() {
+            if !composer_rows::permits_recall(row, rows, false, browsing) {
                 return false;
             }
             self.prompt_history.newer()

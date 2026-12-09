@@ -238,9 +238,10 @@ impl Workspace {
         }
     }
 
-    /// Every workspace's tabs, for the palette.
+    /// Every workspace's tabs, for the palette, then this machine's
+    /// sessions no tab holds, under the workspace the sidebar lists them in.
     pub(in super::super) fn palette_tabs(&self, cx: &App) -> Vec<TabRow> {
-        (0..self.spaces.len())
+        let tabs = (0..self.spaces.len())
             .flat_map(|space| self.sidebar_tabs(space, cx))
             .map(|tab| TabRow {
                 id: tab.id,
@@ -248,8 +249,22 @@ impl Workspace {
                 workspace: self.spaces[tab.space].name.clone(),
                 icon: tab.kind.icon(),
                 current: tab.shown,
-            })
-            .collect()
+                detached: None,
+            });
+        let detached = self.detached_sessions(cx).into_iter().map(|d| TabRow {
+            id: 0,
+            title: d.at.title.clone(),
+            workspace: match d.placement {
+                gentle_core::remote_machines::Placement::Workspace(index) => {
+                    self.spaces[index].name.clone()
+                }
+                _ => language::text(cx, "workspace.sidebar.other_folders"),
+            },
+            icon: IconName::Unlink,
+            current: false,
+            detached: Some(d.at),
+        });
+        tabs.chain(detached).collect()
     }
 
     fn cancel_browsing(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
@@ -584,6 +599,7 @@ mod tests {
                     path: None,
                     session: None,
                     title: None,
+                    served: None,
                 }),
                 pinned: false,
                 focused: 0,
@@ -715,6 +731,33 @@ mod tests {
         cx.update(|window, cx| ws.update(cx, |ws, cx| ws.on_prev_tab(&PrevTab, window, cx)));
         draw(cx);
         assert_eq!(shown(&ws, cx), 13);
+    }
+
+    /// Tab browsing walks the workspaces as the Accordion draws them: a
+    /// group's members together under its header, none of them while the
+    /// group is folded.
+    #[::gpui::test]
+    fn tab_browsing_follows_project_groups(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        ws.update(cx, |ws, _| {
+            let mut grouped = Space::new("A2".into(), std::env::temp_dir());
+            grouped.tabs = vec![saved(31)];
+            grouped.project_group = Some("A".into());
+            ws.spaces.push(grouped);
+            ws.spaces[0].project_group = Some("A".into());
+        });
+        draw(cx);
+        let listed = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            ws.read_with(cx, |ws, cx| {
+                ws.listed_tabs(cx).iter().map(|t| t.id).collect::<Vec<_>>()
+            })
+        };
+        // Stored A1, solo, A2; drawn A1, A2 under group A, then solo.
+        assert_eq!(listed(&ws, cx), vec![11, 12, 31, 21, 22]);
+        ws.update(cx, |ws, cx| ws.toggle_sidebar_project("A", cx));
+        draw(cx);
+        assert_eq!(listed(&ws, cx), vec![21, 22]);
     }
 
     /// Activity in a folded workspace keeps no row: nothing can scroll its

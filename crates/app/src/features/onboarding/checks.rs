@@ -24,12 +24,9 @@ pub(super) fn required_ok(checks: &[Check]) -> bool {
     checks.iter().filter(|c| blocks(c)).all(is_ok)
 }
 
-/// Everything but the optional extras passes.
+/// Every check passes, the recommended ones included.
 pub(super) fn all_set(checks: &[Check]) -> bool {
-    checks
-        .iter()
-        .filter(|c| c.need != Need::Optional)
-        .all(is_ok)
+    checks.iter().all(is_ok)
 }
 
 /// gentle-shell can start: the launcher and what it runs on are in place
@@ -46,7 +43,7 @@ pub(super) fn usable(checks: &[Check]) -> bool {
 pub(super) fn install_plan(checks: &[Check]) -> VecDeque<CheckId> {
     checks
         .iter()
-        .filter(|c| c.need != Need::Optional && c.fix == Fix::Auto && !is_ok(c))
+        .filter(|c| c.fix == Fix::Auto && !is_ok(c))
         .map(|c| c.id)
         .collect()
 }
@@ -89,6 +86,19 @@ pub(super) fn push_lines(log: &mut Vec<String>, chunk: &str) {
     }
 }
 
+/// What "Copy log" puts on the clipboard: the kept output, one line each,
+/// then the failure that ended it.
+pub(super) fn log_text(log: &[String], failure: &str) -> String {
+    let mut text =
+        String::with_capacity(log.iter().map(|line| line.len() + 1).sum::<usize>() + failure.len());
+    for line in log {
+        text.push_str(line);
+        text.push('\n');
+    }
+    text.push_str(failure);
+    text
+}
+
 /// The provider check as Gentle Shell's own model registry answers it
 /// (`get_auth_status` of the active agent tab), over what the files and
 /// environment suggested: signed in when it has credentials for any
@@ -129,7 +139,7 @@ mod tests {
                 ok(CheckId::Node, Need::Required),
                 check(
                     CheckId::Provider,
-                    Need::Optional,
+                    Need::Required,
                     Status::Missing("No provider signed in".into()),
                     Fix::Terminal("gentle-shell".into()),
                 ),
@@ -151,7 +161,7 @@ mod tests {
             Fix::Terminal("gentle-shell".into()),
             "its own fix"
         );
-        let mut stale = vec![ok(CheckId::Provider, Need::Optional)];
+        let mut stale = vec![ok(CheckId::Provider, Need::Required)];
         with_registry(&mut stale, &Err("No provider signed in".into()));
         assert_eq!(
             (&stale[0].status, &stale[0].fix),
@@ -207,14 +217,14 @@ mod tests {
             ),
             check(
                 CheckId::Engram,
-                Need::Optional,
+                Need::Recommended,
                 Status::Missing("none".into()),
                 Fix::Auto,
             ),
         ];
         assert_eq!(
             install_plan(&checks),
-            VecDeque::from([CheckId::GentleShell, CheckId::Setup])
+            VecDeque::from([CheckId::GentleShell, CheckId::Setup, CheckId::Engram])
         );
     }
 
@@ -223,12 +233,6 @@ mod tests {
         let mut checks = vec![
             ok(CheckId::Node, Need::Required),
             ok(CheckId::GentleShell, Need::Required),
-            check(
-                CheckId::Engram,
-                Need::Optional,
-                Status::Missing("none".into()),
-                Fix::Auto,
-            ),
         ];
         assert!(required_ok(&checks));
         assert!(all_set(&checks));
@@ -250,6 +254,16 @@ mod tests {
         // Signing in can wait: Continue doesn't, and gentle-shell can start.
         assert!(required_ok(&checks));
         assert!(usable(&checks));
+        // Engram installs with everything else, but a missing one doesn't
+        // hold up Continue.
+        let mut no_engram = checks.clone();
+        no_engram.push(check(
+            CheckId::Engram,
+            Need::Recommended,
+            Status::Missing("none".into()),
+            Fix::Auto,
+        ));
+        assert!(required_ok(&no_engram));
         checks.push(check(
             CheckId::GentleShell,
             Need::Required,
@@ -274,7 +288,6 @@ mod tests {
             Tone::Warn
         );
         assert_eq!(tone(&missing(Need::Recommended)), Tone::Warn);
-        assert_eq!(tone(&missing(Need::Optional)), Tone::Warn);
         assert_eq!(
             tone(&check(
                 CheckId::Node,
@@ -287,7 +300,7 @@ mod tests {
         assert_eq!(
             tone(&check(
                 CheckId::Engram,
-                Need::Optional,
+                Need::Recommended,
                 Status::Failed("x".into()),
                 Fix::Auto
             )),

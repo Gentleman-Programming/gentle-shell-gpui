@@ -24,6 +24,17 @@ pub fn installed<'a>(choice: &str, installed: &'a [String]) -> Option<&'a str> {
         .map(String::as_str)
 }
 
+/// The default family from `candidates`, in order: the first one installed,
+/// as the system spells it (compared like [`installed`]); the first
+/// candidate when none is, so nothing changes where none can be found.
+pub fn first_installed<'a>(candidates: &[&'a str], installed_names: &'a [String]) -> &'a str {
+    candidates
+        .iter()
+        .find_map(|candidate| installed(candidate, installed_names))
+        .or_else(|| candidates.first().copied())
+        .unwrap_or_default()
+}
+
 /// Size limits of a font slot, in px at 100 % interface zoom.
 pub const MIN_SIZE: f32 = 8.;
 pub const MAX_SIZE: f32 = 32.;
@@ -123,6 +134,40 @@ mod tests {
             Some("JetBrainsMono Nerd Font")
         );
         assert_eq!(installed("Menlo", &list), Some("Menlo"));
+    }
+
+    const LINUX: &[&str] = &[
+        "DejaVu Sans Mono",
+        "Noto Sans Mono",
+        "Adwaita Mono",
+        "Liberation Mono",
+    ];
+
+    #[test]
+    fn the_default_is_the_first_installed_candidate() {
+        let list = names(&["Adwaita Mono", "Noto Sans"]);
+        assert_eq!(first_installed(LINUX, &list), "Adwaita Mono");
+        let list = names(&["Liberation Mono", "DejaVu Sans Mono"]);
+        assert_eq!(first_installed(LINUX, &list), "DejaVu Sans Mono");
+        // The candidates' order wins over the system list's order.
+        let list = names(&["Liberation Mono", "Adwaita Mono", "Noto Sans Mono"]);
+        assert_eq!(first_installed(LINUX, &list), "Noto Sans Mono");
+    }
+
+    #[test]
+    fn the_default_uses_the_system_spelling() {
+        let list = names(&["adwaita mono"]);
+        assert_eq!(first_installed(LINUX, &list), "adwaita mono");
+    }
+
+    #[test]
+    fn with_no_candidate_installed_the_default_is_the_first_one() {
+        assert_eq!(
+            first_installed(LINUX, &names(&["Noto Sans"])),
+            "DejaVu Sans Mono"
+        );
+        assert_eq!(first_installed(LINUX, &[]), "DejaVu Sans Mono");
+        assert_eq!(first_installed(&["Menlo"], &[]), "Menlo");
     }
 
     #[test]

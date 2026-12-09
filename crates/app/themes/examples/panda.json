@@ -1,0 +1,16 @@
+{
+  "name": "Panda",
+  "bg": "#0f1712",
+  "text": "#f4efe2",
+  "accent": "#8fca62",
+  "background": {
+    "scene": "panda",
+    "sky": [
+      "#0b130f",
+      "#11201a",
+      "#1a3324"
+    ],
+    "speed": 1,
+    "veil": 0.35
+  }
+}

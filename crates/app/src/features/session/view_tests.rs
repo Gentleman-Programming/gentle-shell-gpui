@@ -2,12 +2,14 @@
 //! headless window, its Desktop channel fed the records Gentle Shell would
 //! send, driven by simulated clicks.
 
+mod conversation_only;
+
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use gentle_core::commands::Screen;
-use gpui_kit::component::input::Position;
+use gpui_kit::component::input::{BufferPoint, DisplayPoint, Position, RopeExt as _};
 use gpui_kit::{
     AppContext as _, Context, Entity, FileDropEvent, InteractiveElement as _, IntoElement,
     Modifiers, MouseButton, ParentElement as _, Render, StatefulInteractiveElement as _,
@@ -1078,7 +1080,7 @@ fn segment_cache_evicts_dirty_suffix_and_clears_on_reset(cx: &mut TestAppContext
             json!({"type": "message_start", "message": {"role": "assistant", "content": [{"type": "text", "text": last}]}}),
             json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": last}]}}),
         ];
-        view.handle_batch(events.into_iter().map(Incoming::Event).collect(), window, cx);
+        view.handle_batch(events.into_iter().map(Incoming::Event), window, cx);
     });
     cx.run_until_parked();
     let prefix = view.read_with(cx, |view, _| {
@@ -1662,11 +1664,7 @@ fn assistant_answer_shows_whole_once_the_message_ends(cx: &mut TestAppContext) {
         ),
     ] {
         view.update_in(cx, |view, window, cx| {
-            view.handle_batch(
-                events.into_iter().map(Incoming::Event).collect(),
-                window,
-                cx,
-            );
+            view.handle_batch(events.into_iter().map(Incoming::Event), window, cx);
         });
         view.read_with(cx, |view, _| {
             assert!(matches!(
@@ -4205,6 +4203,175 @@ fn arrows_recall_sent_prompts_and_return_to_the_draft(cx: &mut TestAppContext) {
     assert_eq!(composer(cx), "draft");
 }
 
+/// The visual row the caret sits on, as the composer's width-aware display
+/// map reports it: a wrapped draft has more rows than logical lines.
+fn caret_visual_row(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> usize {
+    view.read_with(cx, |view, cx| {
+        let composer = view.composer.read(cx);
+        let point = composer.text().offset_to_point(composer.cursor());
+        composer
+            .display_map()
+            .buffer_pos_to_display_pos(BufferPoint::new(point.row, point.column))
+            .row
+    })
+}
+
+/// #599: a draft that wraps by width onto several visual rows keeps ↑/↓ for
+/// the caret: only the first visual row recalls an older prompt, only the
+/// last walks back toward the draft. The logical line stays 0 throughout.
+#[gpui::test]
+fn arrows_move_the_caret_through_a_wrapped_draft(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, _| view.prompt_history.record("previous prompt"));
+    let draft = "word ".repeat(120);
+    cx.update(|window, cx| {
+        let composer = view.read(cx).composer.clone();
+        composer.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.set_value(draft.clone(), window, cx);
+        });
+    });
+    cx.run_until_parked();
+    let rows = view.read_with(cx, |view, cx| {
+        view.composer.read(cx).display_map().display_row_count()
+    });
+    assert!(rows >= 3, "the draft must wrap onto several rows: {rows}");
+
+    // The caret a few characters into the last visual row, as the issue's
+    // repro puts it in the middle of the last visible line.
+    let position = view.read_with(cx, |view, cx| {
+        let composer = view.composer.read(cx);
+        let start = composer
+            .display_map()
+            .display_pos_to_buffer_pos(DisplayPoint::new(rows - 1, 0));
+        let offset = composer.text().line_start_offset(start.line) + start.col + 3;
+        composer.text().offset_to_position(offset)
+    });
+    cx.update(|window, cx| {
+        let composer = view.read(cx).composer.clone();
+        composer.update(cx, |state, cx| {
+            state.set_cursor_position(position, window, cx)
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(caret_visual_row(&view, cx), rows - 1);
+
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    assert_eq!(
+        composer_text(&view, cx),
+        draft,
+        "↑ on a wrapped row moves the caret, it does not recall"
+    );
+    assert_eq!(caret_visual_row(&view, cx), rows - 2);
+
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), draft, "↓ moves the caret back");
+    assert_eq!(caret_visual_row(&view, cx), rows - 1);
+
+    // Up to the first visual row, then ↑ recalls; ↓ returns to the draft.
+    for _ in 1..rows {
+        cx.simulate_keystrokes("up");
+        cx.run_until_parked();
+    }
+    assert_eq!(caret_visual_row(&view, cx), 0);
+    assert_eq!(composer_text(&view, cx), draft);
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "previous prompt");
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), draft);
+    assert_eq!(sent_prompts(&view, cx), 0);
+}
+
+/// #599 mirror: while browsing a recalled prompt that wraps, ↓ on a row
+/// that is not the last moves the caret; only the last visual row walks
+/// back toward the draft.
+#[gpui::test]
+fn down_keeps_editing_a_wrapped_recalled_prompt(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let recalled = "echo ".repeat(120);
+    view.update(cx, |view, _| view.prompt_history.record(&recalled));
+    type_in_composer(&view, cx, "draft");
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), recalled.trim());
+    let rows = view.read_with(cx, |view, cx| {
+        view.composer.read(cx).display_map().display_row_count()
+    });
+    assert!(rows >= 3, "the recalled prompt must wrap: {rows}");
+
+    // Caret on the first visual row of the recalled prompt.
+    cx.update(|window, cx| {
+        let composer = view.read(cx).composer.clone();
+        composer.update(cx, |state, cx| {
+            state.set_cursor_position(Position::new(0, 0), window, cx)
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(caret_visual_row(&view, cx), 0);
+
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert_eq!(
+        composer_text(&view, cx),
+        recalled.trim(),
+        "↓ on a wrapped row moves the caret, it does not recall"
+    );
+    assert_eq!(caret_visual_row(&view, cx), 1);
+
+    // To the last row, then ↓ returns to the draft.
+    for _ in 2..rows {
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+    }
+    assert_eq!(caret_visual_row(&view, cx), rows - 1);
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "draft");
+    assert_eq!(sent_prompts(&view, cx), 0);
+}
+
+/// #599: a caret walked up to the end of the first visual row — a soft-wrap
+/// boundary, drawn on the first row — still recalls with ↑.
+#[gpui::test]
+fn up_recalls_from_the_end_of_the_first_wrapped_row(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, _| view.prompt_history.record("previous prompt"));
+    let draft = "word ".repeat(120);
+    type_in_composer(&view, cx, &draft);
+    let rows = view.read_with(cx, |view, cx| {
+        view.composer.read(cx).display_map().display_row_count()
+    });
+    assert!(rows >= 3, "the draft must wrap onto several rows: {rows}");
+
+    // Walk up from the end of the draft: the remembered column is the far
+    // right, so each press lands at the end of the row above.
+    for _ in 1..rows {
+        cx.simulate_keystrokes("up");
+        cx.run_until_parked();
+    }
+    let painted = view.read_with(cx, |view, cx| {
+        let composer = view.composer.read(cx);
+        let (caret, line_height) = composer.cursor_layout().expect("the composer was drawn");
+        let text = composer.text_bounds().expect("the composer was drawn");
+        gentle_core::composer_rows::row_from_bounds(
+            f32::from(caret.top()),
+            f32::from(text.top()),
+            f32::from(line_height),
+        )
+    });
+    assert_eq!(painted, Some(0), "the caret is drawn on the first row");
+    assert_eq!(composer_text(&view, cx), draft);
+
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "previous prompt");
+    assert_eq!(sent_prompts(&view, cx), 0);
+}
+
 /// The tab with the app's Esc binding (`session::Abort`), the composer
 /// focused, and a turn running: what Esc stops.
 fn running_tab_with_escape(
@@ -4331,6 +4498,151 @@ fn double_escape_stops_the_running_turn(cx: &mut TestAppContext) {
     press_escape(cx);
     assert!(!hint(cx), "with nothing running Esc arms nothing");
     assert_eq!(stopping(cx), None);
+}
+
+/// [`running_tab_with_escape`] on a [`FAKE_BACKEND`] whose `clear_queue`
+/// returns `queue` (Pi's `{steering, followUp}`), stopped with Esc twice: the
+/// backend has read and answered everything that stop sent, the answers' own
+/// follow-ups included.
+#[cfg(unix)]
+fn double_escape_with_queue(
+    cx: &mut TestAppContext,
+    queue: Value,
+    abort_fails: bool,
+) -> (Entity<SessionView>, &mut VisualTestContext, Backend) {
+    stopped_with_queue(cx, queue, abort_fails, false)
+}
+
+/// [`double_escape_with_queue`], or stopped with ⌘. when `stop_key`.
+#[cfg(unix)]
+fn stopped_with_queue(
+    cx: &mut TestAppContext,
+    queue: Value,
+    abort_fails: bool,
+    stop_key: bool,
+) -> (Entity<SessionView>, &mut VisualTestContext, Backend) {
+    let (view, cx) = running_tab_with_escape(cx);
+    let backend = Backend::start(&view, cx);
+    std::fs::write(backend.dir.join("queue.json"), queue.to_string()).unwrap();
+    if abort_fails {
+        std::fs::write(backend.dir.join("abort-fails"), "").unwrap();
+    }
+    if stop_key {
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| view.on_stop(&super::Stop, window, cx));
+        });
+    } else {
+        press_escape(cx);
+        press_escape(cx);
+    }
+    backend.settle(&view, cx, |read| read.iter().any(|kind| kind == "abort"));
+    // A second marker: what the abort's answer sent is read by now too.
+    backend.settle(&view, cx, |_| true);
+    (view, cx, backend)
+}
+
+/// Every command the backend read, in order, but the test's markers.
+#[cfg(unix)]
+fn read_commands(backend: &Backend) -> Vec<Value> {
+    std::fs::read_to_string(&backend.log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|command| command["type"] != "marker")
+        .collect()
+}
+
+/// Esc twice with messages queued does what Gentle Shell's Esc does with
+/// them: it takes them out of the queue, stops the turn and, once stopped,
+/// sends them (steering first, then follow-ups, a blank line apart) as a new
+/// prompt of the user's, not as a steer. The draft stays.
+#[cfg(unix)]
+#[gpui::test]
+fn double_escape_sends_the_queued_messages_after_stopping(cx: &mut TestAppContext) {
+    let queue = json!({"steering": ["change course"], "followUp": ["then sum up"]});
+    let (view, cx, backend) = double_escape_with_queue(cx, queue, false);
+    let commands = read_commands(&backend);
+    backend.stop(&view, cx);
+
+    let kinds: Vec<&str> = commands
+        .iter()
+        .filter_map(|command| command["type"].as_str())
+        .filter(|kind| matches!(*kind, "clear_queue" | "abort" | "prompt"))
+        .collect();
+    assert_eq!(kinds, ["clear_queue", "abort", "prompt"]);
+    let prompt = commands.iter().find(|c| c["type"] == "prompt").unwrap();
+    assert_eq!(prompt["message"], "change course\n\nthen sum up");
+    assert!(prompt.get("streamingBehavior").is_none(), "not a steer");
+    assert!(
+        view.read_with(cx, |view, _| view
+            .live
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.text == "change course\n\nthen sum up")),
+        "it shows as the user's message"
+    );
+    assert_eq!(composer_text(&view, cx), "draft");
+}
+
+/// With nothing queued, Esc twice only stops: no prompt follows.
+#[cfg(unix)]
+#[gpui::test]
+fn double_escape_with_nothing_queued_only_stops(cx: &mut TestAppContext) {
+    let queue = json!({"steering": [], "followUp": []});
+    let (view, cx, backend) = double_escape_with_queue(cx, queue, false);
+    let commands = read_commands(&backend);
+    backend.stop(&view, cx);
+
+    let kinds: Vec<&str> = commands
+        .iter()
+        .filter_map(|command| command["type"].as_str())
+        .filter(|kind| matches!(*kind, "clear_queue" | "abort" | "prompt"))
+        .collect();
+    assert_eq!(kinds, ["clear_queue", "abort"]);
+    assert!(view.read_with(cx, |view, _| view.live.pending.is_none()));
+    assert_eq!(composer_text(&view, cx), "draft");
+}
+
+/// When the abort fails the queued messages are not lost and not sent: they
+/// go back to the composer, ahead of the draft, as Pi's own Esc puts them.
+#[cfg(unix)]
+#[gpui::test]
+fn queued_messages_go_back_to_the_composer_when_the_abort_fails(cx: &mut TestAppContext) {
+    let queue = json!({"steering": ["change course"], "followUp": ["then sum up"]});
+    let (view, cx, backend) = double_escape_with_queue(cx, queue, true);
+    let commands = read_commands(&backend);
+    backend.stop(&view, cx);
+
+    assert!(
+        !commands.iter().any(|c| c["type"] == "prompt"),
+        "nothing sent"
+    );
+    assert_eq!(
+        composer_text(&view, cx),
+        "change course\n\nthen sum up\n\ndraft"
+    );
+}
+
+/// ⌘. (like the Stop button) stops without sending what was queued: the
+/// messages wait in the composer, ahead of the draft, for the user to send.
+#[cfg(unix)]
+#[gpui::test]
+fn the_stop_key_puts_the_queued_messages_back_in_the_composer(cx: &mut TestAppContext) {
+    let queue = json!({"steering": ["change course"], "followUp": ["then sum up"]});
+    let (view, cx, backend) = stopped_with_queue(cx, queue, false, true);
+    let commands = read_commands(&backend);
+    backend.stop(&view, cx);
+
+    let kinds: Vec<&str> = commands
+        .iter()
+        .filter_map(|command| command["type"].as_str())
+        .filter(|kind| matches!(*kind, "clear_queue" | "abort" | "prompt"))
+        .collect();
+    assert_eq!(kinds, ["clear_queue", "abort"], "nothing sent");
+    assert_eq!(
+        composer_text(&view, cx),
+        "change course\n\nthen sum up\n\ndraft"
+    );
 }
 
 /// Counts the tab's requests to close its pane; they count while the
@@ -5503,13 +5815,21 @@ fn a_long_paste_keeps_its_chip(cx: &mut TestAppContext) {
 
 /// A stand-in for `gentle-shell --mode rpc`: it appends every command it
 /// reads to the file named by its first argument and answers each with
-/// success; `get_messages` returns a conversation of one user message.
+/// success; `get_messages` returns a conversation of one user message,
+/// `clear_queue` the contents of `queue.json` beside that file (if any), and
+/// `abort` fails while an `abort-fails` file is there.
 #[cfg(unix)]
 const FAKE_BACKEND: &str = r#"while IFS= read -r line; do
   printf '%s\n' "$line" >> "$1"
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   case "$line" in
     *'"type":"get_messages"'*) data='{"messages":[{"role":"user","content":"hello"}]}' ;;
+    *'"type":"clear_queue"'*) data=$(cat "${1%/*}/queue.json" 2>/dev/null) || data='{}' ;;
+    *'"type":"abort"'*) if [ -e "${1%/*}/abort-fails" ]; then
+        printf '{"type":"response","id":"%s","success":false,"error":"abort failed"}\n' "$id"
+        continue
+      fi
+      data='{}' ;;
     *) data='{}' ;;
   esac
   printf '{"type":"response","id":"%s","success":true,"data":%s}\n' "$id" "$data"
@@ -5528,12 +5848,18 @@ impl Backend {
     fn start(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> Self {
         // The answers come from the process's reader thread.
         cx.executor().allow_parking();
+        // Tests run in parallel and the clock can read the same for two of
+        // them: the count keeps each backend's folder its own.
+        static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("gs-fake-backend-{}-{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "gs-fake-backend-{}-{nanos}-{n}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join("commands.jsonl");
         let spec = pi_rpc::LaunchSpec {
@@ -5551,7 +5877,8 @@ impl Backend {
         };
         let (process, incoming) = pi_rpc::PiProcess::spawn(&spec).expect("spawn the fake backend");
         view.update(cx, |view, _| {
-            view.backend.status = super::state::BackendStatus::Ready(process);
+            view.backend.status =
+                super::state::BackendStatus::Ready(super::state::Link::Local(process));
         });
         Self { dir, log, incoming }
     }
@@ -5608,8 +5935,8 @@ impl Backend {
                 super::state::BackendStatus::Exited(None),
             )
         });
-        if let super::state::BackendStatus::Ready(process) = status {
-            process.shutdown(std::time::Duration::ZERO);
+        if let super::state::BackendStatus::Ready(link) = status {
+            link.shutdown(std::time::Duration::ZERO);
         }
         while let Ok(incoming) = self.incoming.recv_blocking() {
             if matches!(incoming, pi_rpc::Incoming::Exited(_)) {
@@ -6297,6 +6624,238 @@ fn a_tab_whose_folder_is_gone_offers_its_ways_out(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn task_panel_tooltip_only_for_clipped_title(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (_, control) = cx.add_window_view(|_, _| {
+        super::view::todo_styles::TaskTooltip("First line Second line".into())
+    });
+    let mut control_heights = Vec::new();
+    for rem in [12.8, 16., 24.] {
+        control.update(|window, _| window.set_rem_size(px(rem)));
+        control.run_until_parked();
+        control_heights.push(
+            control
+                .debug_bounds("todo-tooltip-text")
+                .unwrap()
+                .size
+                .height,
+        );
+    }
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        super::todo_style::set_test_style(gentle_core::todo_view::TodoStyle::Panel, cx)
+    });
+    let set_title = |view: &Entity<SessionView>, cx: &mut VisualTestContext, title: &str| {
+        view.update(cx, |view, cx| {
+            view.pane_width.set(1400.);
+            view.apply_todo(
+                vec![gentle_core::tools::TodoTask {
+                    title: title.into(),
+                    status: "pending".into(),
+                    note: None,
+                }],
+                cx,
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    for ((rem, width), control_height) in [(12.8, 1200.), (16., 1600.), (24., 2000.)]
+        .into_iter()
+        .zip(control_heights)
+    {
+        cx.simulate_resize(gpui_kit::size(px(width), px(900.)));
+        cx.update(|window, _| window.set_rem_size(px(rem)));
+        for (title, clipped, tooltip) in [
+            ("Short task", false, "todo-panel-task-tooltip:Short task"),
+            (
+                "First line Second line",
+                false,
+                "todo-panel-task-tooltip:First line Second line",
+            ),
+            (
+                "This task title is much too long to fit inside the task panel and should be shown in full",
+                true,
+                "todo-panel-task-tooltip:This task title is much too long to fit inside the task panel and should be shown in full",
+            ),
+            (
+                "First line\nSecond line",
+                true,
+                "todo-panel-task-tooltip:First line\nSecond line",
+            ),
+        ] {
+            cx.simulate_mouse_move(point(px(0.), px(0.)), None, Modifiers::none());
+            set_title(&view, cx, title);
+            let before = cx
+                .debug_bounds("todo-panel-task-title")
+                .expect("title drawn");
+            cx.simulate_mouse_move(before.center(), None, Modifiers::none());
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(2));
+            assert_eq!(drawn(cx, tooltip), clipped, "{title:?} at {rem}");
+            if title.contains('\n') {
+                let text = cx
+                    .debug_bounds("todo-tooltip-text")
+                    .expect("tooltip text drawn");
+                assert!(
+                    text.size.height > control_height * 1.5,
+                    "explicit newline must produce two lines: {text:?}, control height {control_height:?} at {rem}"
+                );
+            }
+            assert_eq!(cx.debug_bounds("todo-panel-task-title"), Some(before));
+        }
+    }
+}
+
+#[gpui::test]
+fn task_panel_title_and_warning_have_independent_overflow_tooltips(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (_, control) =
+        cx.add_window_view(|_, _| super::view::todo_styles::TaskTooltip("Short warning".into()));
+    control.run_until_parked();
+    let line_height = control
+        .debug_bounds("todo-tooltip-text")
+        .unwrap()
+        .size
+        .height;
+    let (view, cx) = tab(cx);
+    let window_width = px(1600.);
+    cx.simulate_resize(gpui_kit::size(window_width, px(900.)));
+    cx.update(|_, cx| {
+        super::todo_style::set_test_style(gentle_core::todo_view::TodoStyle::Panel, cx)
+    });
+    let title =
+        "This task title is much too long to fit inside the task panel and should be shown in full";
+    let long_note = "This warning explains why the task is blocked and is too long to fit on a single line in the panel";
+    let title_tip = "todo-panel-task-tooltip:This task title is much too long to fit inside the task panel and should be shown in full";
+    let note_tip = "todo-panel-task-tooltip:This warning explains why the task is blocked and is too long to fit on a single line in the panel";
+    let set_note = |view: &Entity<SessionView>, cx: &mut VisualTestContext, note: &str| {
+        view.update(cx, |view, cx| {
+            view.pane_width.set(1400.);
+            view.apply_todo(
+                vec![gentle_core::tools::TodoTask {
+                    title: title.into(),
+                    status: "blocked".into(),
+                    note: Some(note.into()),
+                }],
+                cx,
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    let hover = |cx: &mut VisualTestContext, selector: &'static str| {
+        cx.simulate_mouse_move(point(px(0.), px(0.)), None, Modifiers::none());
+        let at = cx.debug_bounds(selector).expect("row text drawn").center();
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+    };
+    set_note(&view, cx, "Short warning");
+    let short_height = cx.debug_bounds("todo-panel-task-note").unwrap().size.height;
+    hover(cx, "todo-panel-task-note");
+    assert!(!drawn(cx, title_tip));
+    assert!(!drawn(cx, "todo-panel-task-tooltip:Short warning"));
+    set_note(&view, cx, long_note);
+    assert_eq!(
+        cx.debug_bounds("todo-panel-task-note").unwrap().size.height,
+        short_height
+    );
+    hover(cx, "todo-panel-task-note");
+    assert!(drawn(cx, note_tip));
+    assert!(!drawn(cx, title_tip));
+    let check_tooltip = |cx: &mut VisualTestContext, selector: &'static str| {
+        let surface = cx.debug_bounds(selector).expect("tooltip surface");
+        let content = cx
+            .debug_bounds("todo-tooltip-content")
+            .expect("tooltip content");
+        let text = cx.debug_bounds("todo-tooltip-text").expect("tooltip text");
+        assert!(
+            content.left() > surface.left()
+                && content.right() < surface.right()
+                && content.top() > surface.top()
+                && content.bottom() < surface.bottom(),
+            "tooltip content must have space on every side: {content:?} in {surface:?}"
+        );
+        assert!(
+            surface.size.width < window_width / 2.,
+            "tooltip too wide: {surface:?}"
+        );
+        assert!(
+            text.size.height > line_height * 1.5,
+            "tooltip text must wrap: {text:?}, single line {line_height:?}"
+        );
+    };
+    check_tooltip(cx, note_tip);
+    hover(cx, "todo-panel-task-title");
+    assert!(drawn(cx, title_tip));
+    assert!(!drawn(cx, note_tip));
+    check_tooltip(cx, title_tip);
+}
+
+#[gpui::test]
+fn task_panel_long_title_and_note_stay_inside_card(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        super::todo_style::set_test_style(gentle_core::todo_view::TodoStyle::Panel, cx)
+    });
+    view.update(cx, |view, cx| {
+        view.pane_width.set(1400.);
+        view.apply_todo(
+            vec![gentle_core::tools::TodoTask {
+                title: "A very long task title that must stay inside the task card rather than extending beyond its edge".into(),
+                status: "blocked".into(),
+                note: Some("A very long warning explaining why this task is blocked that must also stay inside the card".into()),
+            }],
+            cx,
+        );
+        cx.notify();
+    });
+    assert!(drawn(cx, "todo-panel-tasks-card"));
+    let card = cx.debug_bounds("todo-panel-tasks-card").unwrap();
+    for selector in ["todo-panel-task-title", "todo-panel-task-note"] {
+        let text = cx.debug_bounds(selector).expect("task text drawn");
+        assert!(
+            text.left() >= card.left() && text.right() <= card.right(),
+            "{selector} exceeds card: {text:?}, card: {card:?}"
+        );
+    }
+}
+
+#[gpui::test]
+fn task_panel_warning_is_below_its_title(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        super::todo_style::set_test_style(gentle_core::todo_view::TodoStyle::Panel, cx)
+    });
+    view.update(cx, |view, cx| {
+        view.pane_width.set(1400.);
+        view.apply_todo(
+            vec![gentle_core::tools::TodoTask {
+                title: "A blocked task".into(),
+                status: "blocked".into(),
+                note: Some("Waiting for review".into()),
+            }],
+            cx,
+        );
+        cx.notify();
+    });
+    assert!(drawn(cx, "todo-panel"));
+    let title = cx
+        .debug_bounds("todo-panel-task-title")
+        .expect("title drawn");
+    let note = cx.debug_bounds("todo-panel-task-note").expect("note drawn");
+    assert!(
+        note.top() >= title.bottom(),
+        "warning follows the title on a second line"
+    );
+}
+
+#[gpui::test]
 fn the_task_panel_opens_a_helpers_activity_and_a_jobs_output(cx: &mut TestAppContext) {
     let (view, cx) = open(&[], cx);
     cx.update(|_, cx| {
@@ -6348,11 +6907,7 @@ fn a_path_the_agent_just_wrote_shows_in_its_answer(cx: &mut TestAppContext) {
     let (view, cx) = tab_in(cx, dir.clone());
     let send = |view: &Entity<SessionView>, cx: &mut VisualTestContext, events: Vec<Value>| {
         view.update_in(cx, |view, window, cx| {
-            view.handle_batch(
-                events.into_iter().map(Incoming::Event).collect(),
-                window,
-                cx,
-            );
+            view.handle_batch(events.into_iter().map(Incoming::Event), window, cx);
         });
         cx.run_until_parked();
     };
@@ -6667,8 +7222,7 @@ fn a_path_keeps_its_menu_over_an_answer_selection(cx: &mut TestAppContext) {
                 json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": text}]}}),
             ]
             .into_iter()
-            .map(pi_rpc::Incoming::Event)
-            .collect(),
+            .map(pi_rpc::Incoming::Event),
             window,
             cx,
         );
@@ -6708,4 +7262,154 @@ fn a_path_keeps_its_menu_over_an_answer_selection(cx: &mut TestAppContext) {
     );
     assert_eq!(warnings(cx), 0, "no copied toast from the answer's menu");
     let _ = std::fs::remove_file(file);
+}
+
+/// A snapshot onto a tab that already shows its conversation (a remote tab
+/// brought up to date after it fell behind, or after a reconnect) continues
+/// that view: the scroll, the cards and code opened, and the composer's
+/// draft stay, and the tab keeps running.
+#[gpui::test]
+fn a_snapshot_of_the_conversation_shown_keeps_the_view(cx: &mut TestAppContext) {
+    use gpui_kit::{ListOffset, px};
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    let messages = |pairs: usize| -> Vec<Value> {
+        (0..pairs)
+            .flat_map(|n| {
+                [
+                    json!({"role": "user", "content": format!("question {n}")}),
+                    json!({"role": "assistant", "stopReason": "stop", "content": [
+                        {"type": "text", "text": format!("answer {n}\n\n{}", "line\n\n".repeat(8))}
+                    ]}),
+                ]
+            })
+            .collect()
+    };
+    let snapshot = |view: &Entity<SessionView>, cx: &mut VisualTestContext, pairs: usize| {
+        // A turn runs while the snapshot is taken: its events may have
+        // been the ones the tab missed.
+        let event = json!({"type": pi_rpc::remote::SNAPSHOT, "messages": messages(pairs),
+            "state": {"sessionName": "s", "isStreaming": pairs > 30}});
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch([Incoming::Event(event)], window, cx);
+        });
+        cx.run_until_parked();
+    };
+    snapshot(&view, cx, 30);
+    assert!(!view.read_with(cx, |view, _| view.transcript.running));
+    view.update(cx, |view, _| {
+        view.expanded.insert(3);
+        view.expanded_code.insert((1, 0, 0));
+    });
+    type_text(&view, cx, "draft");
+    let state = view.read_with(cx, |view, _| view.list.state());
+
+    // Scrolled up: the same place, not the top.
+    state.scroll_to(ListOffset {
+        item_ix: 20,
+        offset_in_item: px(0.),
+    });
+    cx.run_until_parked();
+    let top = state.logical_scroll_top();
+    assert_eq!(top.item_ix, 20);
+    snapshot(&view, cx, 31);
+    assert_eq!(state.logical_scroll_top(), top);
+
+    // At the bottom: still at the bottom, with the new answer.
+    view.read_with(cx, |view, _| view.list.scroll_to_end());
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |view, _| view.list.at_bottom()));
+    snapshot(&view, cx, 32);
+    view.read_with(cx, |view, _| {
+        assert!(view.list.at_bottom());
+        assert_eq!(view.transcript.items.len(), 64);
+        assert!(view.expanded.contains(&3));
+        assert!(view.expanded_code.contains(&(1, 0, 0)));
+        assert!(view.transcript.running);
+        assert!(!view.reconnecting);
+        assert!(!matches!(
+            view.backend.status,
+            super::state::BackendStatus::Exited(_)
+        ));
+    });
+    assert_eq!(composer_text(&view, cx), "draft");
+}
+
+/// A snapshot that doesn't continue the conversation shown (the host
+/// compacted it, or its tab went to another session) starts the view over:
+/// cards and code opened by index would name other items.
+#[gpui::test]
+fn a_snapshot_of_another_conversation_resets_the_view(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    let pair = |n: usize| {
+        [
+            json!({"role": "user", "content": format!("question {n}")}),
+            json!({"role": "assistant", "stopReason": "stop", "content": [
+                {"type": "text", "text": format!("answer {n}")}
+            ]}),
+        ]
+    };
+    let shown: Vec<Value> = (0..10).flat_map(pair).collect();
+    let snapshot = |cx: &mut VisualTestContext, session: &str, messages: &[Value]| {
+        let event = json!({"type": pi_rpc::remote::SNAPSHOT, "messages": messages,
+            "state": {"sessionId": session}});
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch([Incoming::Event(event)], window, cx);
+        });
+        cx.run_until_parked();
+    };
+    let open = |cx: &mut VisualTestContext| {
+        view.update(cx, |view, _| {
+            view.expanded.insert(3);
+            view.expanded_code.insert((1, 0, 0));
+        });
+    };
+    let kept = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            view.expanded.contains(&3) && view.expanded_code.contains(&(1, 0, 0))
+        })
+    };
+    snapshot(cx, "a", &shown);
+    open(cx);
+
+    // The same conversation, one answer further: the view stays.
+    let further: Vec<Value> = (0..11).flat_map(pair).collect();
+    snapshot(cx, "a", &further);
+    assert!(kept(cx));
+
+    // Compacted: its summary replaces the leading messages.
+    let compacted: Vec<Value> = std::iter::once(json!({"role": "user", "content": "summary"}))
+        .chain((5..12).flat_map(pair))
+        .collect();
+    snapshot(cx, "a", &compacted);
+    assert!(!kept(cx));
+    view.read_with(cx, |view, _| assert_eq!(view.transcript.items.len(), 15));
+
+    // Another session, even one that starts with the same messages.
+    open(cx);
+    let forked: Vec<Value> = compacted.iter().cloned().chain(pair(12)).collect();
+    snapshot(cx, "b", &forked);
+    assert!(!kept(cx));
+
+    // A session attached while still empty, whose conversation then grew
+    // by events: its next snapshot continues it.
+    snapshot(cx, "c", &[]);
+    view.update(cx, |view, _| view.apply_messages(&shown));
+    open(cx);
+    snapshot(cx, "c", &further);
+    assert!(kept(cx));
+
+    // Taken mid-turn, the last message was still being written: the next
+    // snapshot brings it finished and still continues the view.
+    let mut partial: Vec<Value> = (0..11).flat_map(pair).collect();
+    partial.push(pair(11)[0].clone());
+    partial.push(json!({"role": "assistant", "content": [{"type": "text", "text": "answ"}]}));
+    snapshot(cx, "d", &partial);
+    open(cx);
+    let finished: Vec<Value> = (0..12).flat_map(pair).collect();
+    snapshot(cx, "d", &finished);
+    assert!(kept(cx));
 }

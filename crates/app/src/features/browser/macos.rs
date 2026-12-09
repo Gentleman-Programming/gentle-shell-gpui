@@ -16,6 +16,10 @@ pub(super) const NEEDS_PUMP: bool = false;
 
 pub(super) fn pump() {}
 
+pub(super) fn page_focused() -> bool {
+    false
+}
+
 /// The window's content view, which the web view is added to.
 pub(super) struct Host(NonNull<std::ffi::c_void>);
 

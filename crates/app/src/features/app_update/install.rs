@@ -9,7 +9,7 @@ use std::process::Stdio;
 
 use super::archive::{extract, find_payload};
 use super::network::{download, fetch_text};
-use super::release::{Release, platform_asset, verify_digest};
+use super::release::{Asset, Release, platform_asset, verify_digest};
 use super::{BINARY, Phase, Problem, SUMS, Words, fail};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,7 +85,7 @@ fn not_writable(dir: &Path, words: &Words) -> Problem {
     ))
 }
 
-fn ensure_writable(dir: &Path, words: &Words) -> Result<(), Problem> {
+pub(super) fn ensure_writable(dir: &Path, words: &Words) -> Result<(), Problem> {
     let probe = dir.join(format!(".{BINARY}-write-test-{}", std::process::id()));
     match fs::File::create(&probe) {
         Ok(_) => {
@@ -166,6 +166,40 @@ pub(super) fn replace_running_exe(target: &Path, new: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The `gentle-shell-server` the installers put beside the app's `exe`.
+pub(super) fn server_beside(exe: &Path) -> PathBuf {
+    exe.with_file_name(if cfg!(windows) {
+        "gentle-shell-server.exe"
+    } else {
+        "gentle-shell-server"
+    })
+}
+
+/// Windows and Linux: the server that came with the update replaces the
+/// one beside `exe` (macOS's is inside the bundle, swapped whole). An
+/// archive without one leaves it as it is.
+pub(super) fn replace_server(exe: &Path, payload: &Path) -> io::Result<()> {
+    let (new, installed) = (server_beside(payload), server_beside(exe));
+    if !new.is_file() {
+        return Ok(());
+    }
+    if !installed.exists() {
+        // Copied under a hidden name, then renamed: a copy that fails
+        // leaves no partial server for the next start to run.
+        let staged = sibling(&installed, "new");
+        let copied = fs::copy(&new, &staged).and_then(|_| fs::rename(&staged, &installed));
+        if copied.is_err() {
+            let _ = fs::remove_file(&staged);
+        }
+        return copied;
+    }
+    if cfg!(windows) {
+        replace_running_exe(&installed, &new)
+    } else {
+        replace_file(&installed, &new)
+    }
+}
+
 fn replace(target: &Target, payload: &Path, words: &Words) -> Result<(), Problem> {
     let dir = target
         .path()
@@ -197,27 +231,30 @@ fn replace(target: &Target, payload: &Path, words: &Words) -> Result<(), Problem
                 .status();
             Ok(())
         }
-        Target::Exe(exe) if cfg!(windows) => {
-            replace_running_exe(exe, payload).map_err(|e| denied(e, &words.replace_failed))
-        }
         Target::Exe(exe) => {
-            replace_file(exe, payload).map_err(|e| denied(e, &words.replace_failed))
+            let replaced = if cfg!(windows) {
+                replace_running_exe(exe, payload)
+            } else {
+                replace_file(exe, payload)
+            };
+            replaced.map_err(|e| denied(e, &words.replace_failed))?;
+            // The app is updated either way: an older server is replaced
+            // when it connects (`pi_rpc::remote::local`), from this file.
+            if let Err(error) = replace_server(exe, payload) {
+                eprintln!("the update kept the previous gentle-shell-server: {error}");
+            }
+            Ok(())
         }
     }
 }
 
-/// Blocking: download, verify, extract and swap in `release`; returns what a
-/// relaunch should open.
-pub(super) fn install_blocking(
-    release: &Release,
+/// `release`'s archive `asset` and its `SHA256SUMS`, or why it lacks one.
+pub(super) fn archive_and_sums<'a>(
+    release: &'a Release,
+    asset: Option<&'a Asset>,
     words: &Words,
-    progress: &mut dyn FnMut(Phase),
-) -> Result<PathBuf, Problem> {
-    let exe = std::env::current_exe().map_err(fail(words.no_running_app.clone()))?;
-    let exe = dunce::canonicalize(&exe).unwrap_or(exe);
-    let target = install_target(&exe, std::env::consts::OS, words)?;
-    ensure_writable(target.path().parent().unwrap_or(target.path()), words)?;
-    let asset = platform_asset(release).ok_or_else(|| {
+) -> Result<(&'a Asset, &'a Asset), Problem> {
+    let asset = asset.ok_or_else(|| {
         Problem::with_releases(format!(
             "{} {} {} {}-{}.",
             words.release,
@@ -233,6 +270,21 @@ pub(super) fn install_blocking(
             words.release, release.version, words.no_sums
         ))
     })?;
+    Ok((asset, sums))
+}
+
+/// Blocking: download, verify, extract and swap in `release`; returns what a
+/// relaunch should open.
+pub(super) fn install_blocking(
+    release: &Release,
+    words: &Words,
+    progress: &mut dyn FnMut(Phase),
+) -> Result<PathBuf, Problem> {
+    let exe = std::env::current_exe().map_err(fail(words.no_running_app.clone()))?;
+    let exe = dunce::canonicalize(&exe).unwrap_or(exe);
+    let target = install_target(&exe, std::env::consts::OS, words)?;
+    ensure_writable(target.path().parent().unwrap_or(target.path()), words)?;
+    let (asset, sums) = archive_and_sums(release, platform_asset(release), words)?;
     let work = std::env::temp_dir().join(format!("{BINARY}-update-{}", std::process::id()));
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&work).map_err(fail(words.no_download_folder.clone()))?;
@@ -335,6 +387,52 @@ mod tests {
         );
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_update_brings_the_server_beside_the_app() {
+        let installed = temp_dir("server-installed");
+        let payload = temp_dir("server-payload");
+        let exe = installed.join(BINARY);
+        fs::write(&exe, "old app").unwrap();
+        fs::write(server_beside(&exe), "old server").unwrap();
+        let new = payload.join(BINARY);
+        fs::write(&new, "new app").unwrap();
+        fs::write(server_beside(&new), "new server").unwrap();
+        replace(&Target::Exe(exe.clone()), &new, &Words::english()).unwrap();
+        assert_eq!(fs::read_to_string(&exe).unwrap(), "new app");
+        assert_eq!(
+            fs::read_to_string(server_beside(&exe)).unwrap(),
+            "new server"
+        );
+        fs::remove_dir_all(&installed).unwrap();
+        fs::remove_dir_all(&payload).unwrap();
+    }
+
+    #[test]
+    fn an_update_brings_a_missing_server_beside_the_app() {
+        let installed = temp_dir("server-missing");
+        let payload = temp_dir("server-missing-payload");
+        let exe = installed.join(BINARY);
+        fs::write(&exe, "old app").unwrap();
+        let new = payload.join(BINARY);
+        fs::write(&new, "new app").unwrap();
+        fs::write(server_beside(&new), "new server").unwrap();
+        replace(&Target::Exe(exe.clone()), &new, &Words::english()).unwrap();
+        assert_eq!(
+            fs::read_to_string(server_beside(&exe)).unwrap(),
+            "new server"
+        );
+        // No staged server is left behind (Windows also keeps the replaced
+        // program as `*.old`, removed on the next start).
+        let staged = fs::read_dir(&installed)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with('.'))
+            .collect::<Vec<_>>();
+        assert!(staged.is_empty(), "{staged:?}");
+        fs::remove_dir_all(&installed).unwrap();
+        fs::remove_dir_all(&payload).unwrap();
     }
 
     #[test]

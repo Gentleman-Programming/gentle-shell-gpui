@@ -1270,16 +1270,17 @@ pub(super) fn chip_popover(
                 .track_scroll(&scroll)
                 .gap_1p5()
                 .children(rows.into_iter().enumerate().map(|(ix, row)| {
-                    let Some(click) = row_click.clone() else {
+                    let Some((keys, click)) = keys.as_ref() else {
                         return row;
                     };
+                    let click = click.clone();
                     div()
                         .id((SharedString::from(format!("{id}-row")), ix))
                         .px_1()
                         .py_0p5()
                         .rounded(px(ui::ISLAND_ROW))
                         .cursor_pointer()
-                        .hover(|d| d.bg(ui::surface_hover()))
+                        .on_hover(keys.hover(ix))
                         .when(cursor == Some(ix), |d| d.bg(ui::surface_hover()))
                         .on_click(cx.listener(move |state: &mut PopoverState, _, window, cx| {
                             state.dismiss(window, cx);

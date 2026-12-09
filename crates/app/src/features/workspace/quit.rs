@@ -1,7 +1,9 @@
 //! Quitting (⌘Q / Ctrl+Q, the menu, the window's close button) asks first
 //! when it would interrupt work ([`Running`]): agents at work or waiting
 //! for an answer, subagents, background jobs, commands running in
-//! terminals, unsaved files. Otherwise the app quits at once, as before.
+//! terminals, unsaved files. An agent at work or waiting in this machine's
+//! server keeps running without the app: the question says so, and where
+//! to stop it. Otherwise the app quits at once, as before.
 
 use crate::features::terminal::TerminalView;
 use gentle_core::quit::Running;
@@ -46,14 +48,20 @@ impl Workspace {
             });
             if let Some(agent) = agent {
                 let agent = agent.read(cx);
-                if agent.needs_you() {
-                    running.agents_waiting += 1;
-                } else if agent.is_running() || agent.is_running_shell() {
-                    running.agents_working += 1;
+                let busy = agent.needs_you() || agent.is_running() || agent.is_running_shell();
+                if agent.served().is_some() {
+                    // It goes on in the server.
+                    running.continuing += usize::from(busy);
+                } else {
+                    if agent.needs_you() {
+                        running.agents_waiting += 1;
+                    } else if busy {
+                        running.agents_working += 1;
+                    }
+                    let resources = agent.resources();
+                    running.subagents += resources.agents_running;
+                    running.jobs += resources.jobs_running;
                 }
-                let resources = agent.resources();
-                running.subagents += resources.agents_running;
-                running.jobs += resources.jobs_running;
             }
         }
         running
@@ -68,10 +76,17 @@ impl Workspace {
 
     /// The window's close button: whether it may close now (and the app
     /// quit). When work would stop it asks instead, and quits on
-    /// "Quit anyway".
+    /// "Quit anyway"; when only agents in the server go on, it says so and
+    /// quits on "Quit".
     pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(description) = self.running_work(cx).warning() else {
+        let running = self.running_work(cx);
+        let Some(description) = running.warning() else {
             return true;
+        };
+        let (ok, variant) = if running.interrupts() {
+            ("workspace.quit.ok", ButtonVariant::Danger)
+        } else {
+            ("workspace.quit.ok_continuing", ButtonVariant::Primary)
         };
         let asking = cx.try_global::<Asking>().is_some_and(|asking| asking.0);
         // A question closed by something other than its buttons left the
@@ -84,8 +99,8 @@ impl Workspace {
             alert
                 .title(language::text(cx, "workspace.quit.title"))
                 .description(description.clone())
-                .ok_text(language::text(cx, "workspace.quit.ok"))
-                .ok_variant(ButtonVariant::Danger)
+                .ok_text(language::text(cx, ok))
+                .ok_variant(variant)
                 .show_cancel(true)
                 .on_ok(|_, _, cx| {
                     cx.quit();

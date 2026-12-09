@@ -60,7 +60,7 @@ impl Workspace {
             .px(rems(RAIL_INSET / 16.))
             .gap_1();
 
-        let spaces = self.sidebar_spaces();
+        let spaces = self.sidebar_spaces(cx);
         let sections = self.sidebar_project_sections();
         let entries = sections.iter().flat_map(|section| {
             let members = section.visible_members(&self.collapsed_project_groups, false);

@@ -1,0 +1,16 @@
+{
+  "name": "Context Rain",
+  "bg": "#060b0a",
+  "text": "#dff5ea",
+  "accent": "#3fe0a0",
+  "background": {
+    "scene": "context-rain",
+    "sky": [
+      "#030605",
+      "#06100d",
+      "#0a1a14"
+    ],
+    "speed": 1,
+    "veil": 0.45
+  }
+}

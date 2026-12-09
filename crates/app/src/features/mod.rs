@@ -22,6 +22,7 @@ pub mod onboarding;
 pub mod palette;
 pub mod profiles;
 pub mod providers;
+pub mod remote;
 pub mod review;
 pub mod screen;
 pub mod session;

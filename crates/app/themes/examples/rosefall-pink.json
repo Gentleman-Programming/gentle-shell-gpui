@@ -1,0 +1,16 @@
+{
+  "name": "Rosefall Pink",
+  "bg": "#1a101a",
+  "text": "#f7eaf0",
+  "accent": "#f4a1b5",
+  "background": {
+    "scene": "rosefall",
+    "sky": [
+      "#281622",
+      "#190f18",
+      "#100b12"
+    ],
+    "speed": 1,
+    "veil": 0.34
+  }
+}

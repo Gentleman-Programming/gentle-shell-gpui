@@ -169,6 +169,17 @@ pub const SCHEMA: &str = "gentle-shell.desktop-rpc/v1";
 pub const PROMPT_COMMAND: &str = "/gentle:desktop";
 /// Widget key the Desktop records are published under.
 pub const WIDGET_KEY: &str = "gentle-desktop-rpc";
+/// What a host relaying Desktop requests for other machines puts before
+/// their `requestId` (`remote::relay::desktop_command`). This session's own
+/// requests are `desktop-N`, never so.
+pub const RELAYED_REQUEST: &str = "relay-";
+
+/// Whether `request_id` is one a host relayed for another machine: its
+/// answer is that machine's, not this window's.
+pub fn is_relayed_request(request_id: &str) -> bool {
+    request_id.starts_with(RELAYED_REQUEST)
+}
+
 /// Largest inner request accepted, in bytes of its JSON encoding.
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
 /// Largest inner `requestId`, in UTF-16 code units — the unit the server
@@ -2425,14 +2436,11 @@ pub struct UsageWindow {
 
 impl UsageWindow {
     fn from_data(data: &Value) -> Result<Self, DesktopRpcError> {
-        let label = string_field(data, "label")?;
-        if label.is_empty() {
-            return Err(DesktopRpcError::MalformedPayload(
-                "window has no label".into(),
-            ));
-        }
+        // An empty label is valid: NaN Cloud sends `""` for its billing-period
+        // allowance, which the UI renders as "period". Missing or non-string
+        // labels are still rejected by `string_field`.
         Ok(Self {
-            label,
+            label: string_field(data, "label")?,
             used_percent: finite_number_field(data, "usedPercent")?,
             window_seconds: finite_number_field(data, "windowSeconds")?,
             reset_at: usage_reset_at_field(data, "resetAt")?,
@@ -4091,6 +4099,11 @@ impl DesktopSession {
             .is_some_and(|pending| pending.method == DesktopMethod::SwitchSession);
         match &record {
             DesktopRecord::Response(response) => {
+                // Another machine's request through the relay: its answer
+                // reaches that machine, and is not this window's.
+                if response.request_id().is_some_and(is_relayed_request) {
+                    return Ok(None);
+                }
                 let expected = self
                     .pending
                     .as_ref()

@@ -109,7 +109,7 @@ impl SessionView {
                             .py_2()
                             .rounded(rems(ui::ISLAND_ROW / 16.))
                             .cursor_pointer()
-                            .hover(|s| s.bg(ui::surface_hover()))
+                            .on_hover(keys.hover(i))
                             .when(i == cursor, |this| this.bg(ui::surface_hover()))
                             .child(
                                 div()

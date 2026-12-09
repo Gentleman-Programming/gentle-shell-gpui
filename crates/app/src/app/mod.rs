@@ -137,6 +137,7 @@ pub fn run(
         crate::platform::icons::set_dock_icon();
         app_update::init(cx);
         crate::features::hydration::init(cx);
+        crate::features::remote::init(cx);
         crate::shared::kisses::init(cx);
         crate::shared::panel_borders::init(cx);
         crate::features::genui::mode::init(cx);
@@ -207,7 +208,13 @@ pub fn run(
                     .unwrap_or(true)
             });
             built = Some(workspace.clone());
-            cx.new(|_| crate::shared::backdrop::Shell::new(workspace))
+            // The scene reads the shown tab's conversation.
+            let shown = workspace.clone();
+            cx.new(|_| {
+                crate::shared::backdrop::Shell::new(workspace, move |cx| {
+                    shown.read(cx).scene_app(cx)
+                })
+            })
         })
         .expect("failed to open the Gentle Shell window");
         let workspace = built.expect("open_window ran its build closure");
@@ -480,13 +487,25 @@ pub(crate) fn bind_keys_from(user: keymap::Keymap, cx: &mut App) -> Vec<String> 
     messages
 }
 
-/// Every binding in the keymap right now that runs an action (unbinds left
-/// out), as the keymap file spells it.
+/// Every binding in the keymap right now that runs an action, as the keymap
+/// file spells it. Unbinds are left out, and so is what a later unbind
+/// (`"action": null`) took away: the same keys, everywhere or in its context.
 fn bound_keys(cx: &App) -> Vec<keymap::DefaultKey> {
-    cx.key_bindings()
-        .borrow()
-        .bindings()
-        .filter(|b| !b.action().as_any().is::<NoAction>())
+    let keymap = cx.key_bindings();
+    let keymap = keymap.borrow();
+    let all: Vec<_> = keymap.bindings().collect();
+    let unbind = |b: &&KeyBinding| b.action().as_any().is::<NoAction>();
+    all.iter()
+        .enumerate()
+        .filter(|(i, b)| {
+            !unbind(b)
+                && !all[i + 1..].iter().any(|later| {
+                    unbind(later)
+                        && later.keystrokes() == b.keystrokes()
+                        && (later.predicate().is_none() || later.predicate() == b.predicate())
+                })
+        })
+        .map(|(_, b)| b)
         .map(|b| keymap::DefaultKey {
             keys: b
                 .keystrokes()
@@ -788,6 +807,47 @@ mod tests {
         // And the reload still keeps the terminal's Tab bindings.
         assert_eq!(resolve(cx, "tab"), "terminal::Complete");
         assert_eq!(resolve(cx, "shift-tab"), "terminal::BackTab");
+    }
+
+    /// A leader the person freed in text fields (`"action": null` there)
+    /// takes nothing from them, so there is nothing to report.
+    #[gpui::test]
+    fn a_leader_unbound_in_text_fields_is_not_reported(cx: &mut TestAppContext) {
+        use gpui::{KeyContext, Keystroke};
+
+        cx.update(gpui_kit::init);
+        let user = keymap::parse(
+            r#"{"leader": "ctrl-a", "bindings": [
+                {"keys": "ctrl-a", "action": null, "context": "Input"},
+                {"keys": "leader r", "action": "gentle::TogglePaneMode"}
+            ]}"#,
+        );
+        let messages = cx.update(|cx| bind_keys_from(user, cx));
+        // Other views may still bind ctrl-a (Select all on Linux and
+        // Windows); the text fields' key, unbound, is no longer named.
+        assert!(
+            messages.iter().all(|m| !m.contains("(in Input)")),
+            "{messages:?}"
+        );
+        // The leader still works in a text field.
+        let input = [
+            KeyContext::parse("GentleWorkspace").unwrap(),
+            KeyContext::parse("Input").unwrap(),
+        ];
+        let leader_r = [
+            Keystroke::parse("ctrl-a").unwrap(),
+            Keystroke::parse("r").unwrap(),
+        ];
+        let (first, pending) = cx.update(|cx| {
+            let (found, pending) = cx
+                .key_bindings()
+                .borrow()
+                .bindings_for_input(&leader_r, &input);
+            let first = found.first().map(|b| b.action().name().to_string());
+            (first, pending)
+        });
+        assert_eq!(first.as_deref(), Some("gentle::TogglePaneMode"));
+        assert!(!pending);
     }
 
     /// Keys a user entry or the leader take from another action are reported

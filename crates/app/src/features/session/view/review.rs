@@ -157,17 +157,18 @@ pub(super) fn review_chip(
                     let on_pick = on_pick.clone();
                     let id = scope.as_str();
                     h_flex()
-                        // An id, so the row lights up as the pointer enters it.
+                        // An id, so the pointer entering the row reaches it.
                         .id(SharedString::from(format!("review-row-{id}")))
                         .w_full()
                         .gap_3()
                         .px_2()
                         .py_2()
                         .rounded(rems(ui::ISLAND_ROW / 16.))
-                        // The row under the pointer is marked, as other menu
-                        // rows; only its button changes anything, so no pointer
-                        // cursor and no pressed look.
-                        .hover(|s| s.bg(ui::surface_hover()))
+                        // The highlighted row is marked, as other menu rows,
+                        // and the pointer moves the highlight; only its button
+                        // changes anything, so no pointer cursor and no pressed
+                        // look.
+                        .on_hover(keys.hover(i))
                         .when(i == cursor, |this| this.bg(ui::surface_hover()))
                         .child(
                             v_flex()
@@ -259,8 +260,9 @@ pub(super) fn review_chip(
         })
 }
 
-/// A row's button: turning reviews off closes the card first (Gentle Shell's
-/// confirmation shows over the composer); turning them on keeps it open.
+/// A row's button: either way it closes the card first, since Gentle Shell
+/// may ask to confirm turning reviews on as well as off, and its
+/// confirmation shows over the composer, under where the card would stay.
 fn press(
     on_pick: &Pick,
     target: bool,
@@ -269,9 +271,7 @@ fn press(
     window: &mut Window,
     cx: &mut Context<PopoverState>,
 ) {
-    if !target {
-        state.dismiss(window, cx);
-    }
+    state.dismiss(window, cx);
     on_pick(target, scope, window, cx);
 }
 
@@ -661,6 +661,32 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_pointer_moves_the_highlight_enter_presses(cx: &mut TestAppContext) {
+        let (host, cx) = open(cx);
+        click(cx, "review-mode-chip");
+        host.update(cx, |host, cx| {
+            host.pump();
+            host.answer(json!({
+                "effective": "enabled", "source": "default",
+                "scopes": {"global": "unset", "clone": "unset"},
+            }));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        // The pointer over the machine-wide row takes the highlight from this
+        // repository's, so Enter presses its button.
+        let over = cx.debug_bounds("review-global").unwrap().center();
+        cx.simulate_mouse_move(over, None, Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(
+            sent(&host, cx).last().unwrap()["params"],
+            json!({"enabled": false, "scope": "global"})
+        );
+    }
+
+    #[gpui::test]
     fn turning_reviews_off_asks_first_and_resends_only_the_approved_token(cx: &mut TestAppContext) {
         let (host, cx) = open(cx);
         click(cx, "review-mode-chip");
@@ -760,7 +786,7 @@ mod tests {
         click(cx, "review-cancel");
         assert_eq!(sent(&host, cx).len(), before);
 
-        // Turning on retains the existing open-popover behavior.
+        // Turning on closes the card too: Gentle Shell may ask first.
         click(cx, "review-mode-chip");
         host.update(cx, |host, cx| {
             host.pump();
@@ -775,6 +801,16 @@ mod tests {
             sent(&host, cx).last().unwrap()["params"],
             json!({"enabled": true, "scope": "clone"})
         );
-        assert!(cx.debug_bounds("review-clone").is_some());
+        assert!(cx.debug_bounds("review-clone").is_none());
+        host.update(cx, |host, cx| {
+            let mut response = confirmation("on");
+            response["enabled"] = json!(true);
+            response["confirmation"]["title"] = json!("Turn review mode on for this repository?");
+            host.answer(response);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("review-confirm").is_some());
+        assert!(cx.debug_bounds("review-clone").is_none());
     }
 }

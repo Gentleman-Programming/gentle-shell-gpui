@@ -209,7 +209,7 @@ impl ProfilesView {
                         .py_1p5()
                         .rounded(rems(ui::ISLAND_ROW / 16.))
                         .cursor_pointer()
-                        .hover(|s| s.bg(ui::surface_hover()))
+                        .on_hover(keys.hover(i))
                         .when(i == cursor, |d| d.bg(ui::surface_hover()))
                         .child(
                             div()

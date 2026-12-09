@@ -1,0 +1,16 @@
+{
+  "name": "EGDEV Pulso",
+  "bg": "#141518",
+  "text": "#ffffff",
+  "accent": "#ff0036",
+  "background": {
+    "scene": "egdev-pulso",
+    "sky": [
+      "#060103",
+      "#0a0204",
+      "#13070a"
+    ],
+    "speed": 1,
+    "veil": 0.35
+  }
+}

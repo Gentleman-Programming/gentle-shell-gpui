@@ -84,10 +84,6 @@
     },
     {
       "file": "crates/app/src/features/explorer/mod.rs",
-      "literal": "Open Gentle Shell in this folder"
-    },
-    {
-      "file": "crates/app/src/features/explorer/mod.rs",
       "literal": "enter"
     },
     {

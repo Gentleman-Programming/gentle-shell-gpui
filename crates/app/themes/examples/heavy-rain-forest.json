@@ -1,0 +1,17 @@
+{
+  "name": "Heavy Rain Forest",
+  "bg": "#0a1513",
+  "text": "#e2efe9",
+  "accent": "#63d9a8",
+  "background": {
+    "scene": "heavy-rain-forest",
+    "sky": [
+      "#0e211c",
+      "#1b4138",
+      "#143029",
+      "#081210"
+    ],
+    "speed": 1,
+    "veil": 0.25
+  }
+}

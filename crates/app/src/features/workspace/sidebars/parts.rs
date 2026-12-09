@@ -117,11 +117,10 @@ impl Workspace {
                 cx,
                 "workspace.sidebar.workspaces",
             )))
-            .child(Self::new_workspace_button(
-                "sidebar-new-workspace",
-                IconName::FolderPlus,
-                cx,
-            ))
+            .child(
+                Self::new_workspace_button("sidebar-new-workspace", IconName::FolderPlus, cx)
+                    .debug_selector(|| "sidebar-new-workspace".into()),
+            )
     }
 
     /// The row a search with no match leaves, at `indent`.
@@ -431,9 +430,7 @@ impl Workspace {
                         !self.renaming_workspace(index, WorkspaceMenuSource::SidebarRow),
                         |d| {
                             d.on_click(cx.listener(move |this, _, window, cx| {
-                                if this.current != index {
-                                    this.switch_workspace(index, window, cx);
-                                }
+                                this.select_workspace(index, window, cx)
                             }))
                         },
                     )
