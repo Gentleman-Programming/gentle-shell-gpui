@@ -5,6 +5,7 @@
 //! `extension_ui_request` records come out. Records are split on LF only, never
 //! on Unicode line separators, which are valid inside JSON strings.
 
+pub mod data_dir;
 pub mod desktop_rpc;
 mod embedded;
 pub mod file_cache;
@@ -17,7 +18,8 @@ mod record;
 pub mod remote;
 
 pub use embedded::{
-    EmbeddedEngram, EmbeddedLauncher, embedded_engram, embedded_launcher, remove_stale_payloads,
+    EmbeddedEngram, EmbeddedLauncher, embedded_engram, embedded_launcher, engram_version_of,
+    remove_stale_payloads,
 };
 pub use home::{
     Homes, adopt_standalone_config, backend_homes, gentle_pi_root, launcher_config_path,

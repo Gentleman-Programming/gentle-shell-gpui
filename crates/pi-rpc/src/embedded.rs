@@ -15,11 +15,6 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-/// The app's data folder override (`crates/app/src/shared/data_dir.rs`).
-/// `gentle-shell-server` inherits it from the isolated app that starts it,
-/// so both reach the same home.
-const DATA_DIR_OVERRIDE: &str = "GENTLE_SHELL_GPUI_DATA_DIR";
-
 /// The version the app and `gentle-shell-server` share (the workspace's):
 /// an update installs its payload beside them as `shell-<version>`.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -263,9 +258,11 @@ fn engram_core(version: &str) -> Option<Vec<u64>> {
     version_core(version.strip_prefix('v').unwrap_or(version))
 }
 
-/// The version in `engram version`'s output: its first line's last word,
-/// without a `v`, when it is a version.
-fn engram_version_word(text: &str) -> Option<String> {
+/// The version in `engram version`'s output (`engram 3.7.2`, maybe
+/// `v3.7.2`, maybe an update notice after it): its first line's last word,
+/// without a `v`, when it is a version (`1.2`, `1.2.3-rc.1` count). Setup
+/// reads it too, keeping only a stable `X.Y.Z`.
+pub fn engram_version_of(text: &str) -> Option<String> {
     let word = text.lines().next()?.split_whitespace().last()?;
     let version = word.strip_prefix('v').unwrap_or(word);
     engram_core(version).map(|_| version.to_string())
@@ -483,7 +480,7 @@ fn probe_engram_version(path: &Path, timeout: std::time::Duration) -> Option<Str
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     let (_, stdout) = crate::launch::output_within(&mut command, timeout)?;
-    engram_version_word(&stdout)
+    engram_version_of(&stdout)
 }
 
 /// `engram` on `path` (a PATH value), in its order, searching only its
@@ -774,68 +771,9 @@ fn remove_payload(path: &Path) -> bool {
     }
 }
 
-/// `<app data dir>/shell`.
+/// `<app data dir>/shell` ([`crate::data_dir::app`]).
 fn home() -> Option<PathBuf> {
-    home_in(std::env::var_os(DATA_DIR_OVERRIDE), system_data_dir())
-}
-
-/// The app's data folder (`GENTLE_SHELL_GPUI_DATA_DIR` when not empty, else
-/// `<system data dir>/gentle-shell-gpui`, as the app's `data_dir::app`)
-/// joined with `shell`.
-fn home_in(over: Option<OsString>, system: Option<PathBuf>) -> Option<PathBuf> {
-    let app = match over {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => system?.join("gentle-shell-gpui"),
-    };
-    Some(app.join("shell"))
-}
-
-#[cfg(unix)]
-fn env_home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from)
-}
-
-/// The system data folder as the app's `dirs::data_dir` finds it.
-#[cfg(target_os = "macos")]
-fn system_data_dir() -> Option<PathBuf> {
-    env_home().map(|home| home.join("Library").join("Application Support"))
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn system_data_dir() -> Option<PathBuf> {
-    xdg_data_dir(std::env::var_os("XDG_DATA_HOME"), env_home())
-}
-
-/// `$XDG_DATA_HOME` when absolute, else `~/.local/share`.
-#[cfg(all(unix, not(target_os = "macos")))]
-fn xdg_data_dir(xdg: Option<OsString>, home: Option<PathBuf>) -> Option<PathBuf> {
-    match xdg.map(PathBuf::from).filter(|dir| dir.is_absolute()) {
-        Some(dir) => Some(dir),
-        None => home.map(|home| home.join(".local").join("share")),
-    }
-}
-
-/// The roaming AppData known folder, as `dirs::data_dir` reads it.
-#[cfg(windows)]
-fn system_data_dir() -> Option<PathBuf> {
-    use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::UI::Shell::{
-        FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
-    };
-    // SAFETY: the returned string is read once and then freed as documented.
-    unsafe {
-        let path = SHGetKnownFolderPath(&FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, None).ok()?;
-        let dir = path.to_string().ok().map(PathBuf::from);
-        CoTaskMemFree(Some(path.0 as *const _));
-        dir
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn system_data_dir() -> Option<PathBuf> {
-    None
+    crate::data_dir::app().map(|app| app.join("shell"))
 }
 
 #[cfg(test)]
@@ -1250,27 +1188,6 @@ mod tests {
         assert_eq!(found.config_file(), home.join("config.json"));
     }
 
-    #[test]
-    fn the_home_follows_the_app_data_folder() {
-        let system = Some(PathBuf::from("/data"));
-        let app = PathBuf::from("/data")
-            .join("gentle-shell-gpui")
-            .join("shell");
-        assert_eq!(home_in(None, system.clone()), Some(app.clone()));
-        // An empty override is no override, as the app reads it.
-        assert_eq!(home_in(Some(OsString::new()), system.clone()), Some(app));
-        // An isolated app (`GENTLE_SHELL_GPUI_DATA_DIR`) has its own.
-        assert_eq!(
-            home_in(Some("/tmp/iso".into()), system),
-            Some(PathBuf::from("/tmp/iso").join("shell"))
-        );
-        assert_eq!(
-            home_in(Some("/tmp/iso".into()), None),
-            Some(PathBuf::from("/tmp/iso").join("shell"))
-        );
-        assert_eq!(home_in(None, None), None);
-    }
-
     fn env_of(env: &[(String, OsString)], key: &str) -> Option<PathBuf> {
         env.iter()
             .find(|(name, _)| name == key)
@@ -1422,15 +1339,15 @@ mod tests {
     #[test]
     fn the_engram_version_is_its_first_lines_last_word() {
         assert_eq!(
-            engram_version_word("engram 3.7.2\n").as_deref(),
+            engram_version_of("engram 3.7.2\n").as_deref(),
             Some("3.7.2")
         );
         assert_eq!(
-            engram_version_word("engram v3.8.0\nUpdate available: 3.8.0 -> 3.9.0").as_deref(),
+            engram_version_of("engram v3.8.0\nUpdate available: 3.8.0 -> 3.9.0").as_deref(),
             Some("3.8.0")
         );
-        assert_eq!(engram_version_word("engram dev"), None);
-        assert_eq!(engram_version_word(""), None);
+        assert_eq!(engram_version_of("engram dev"), None);
+        assert_eq!(engram_version_of(""), None);
     }
 
     /// S12, S15: the shipped Engram's version is read from `payload.json`,
@@ -1889,25 +1806,5 @@ mod tests {
         }
         let env = found.env_with(OsStr::new(""), None);
         assert_eq!(env_of(&env, "ENGRAM_BIN"), None);
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    #[test]
-    fn the_linux_data_folder_is_xdg_like_the_app_reads_it() {
-        let home = Some(PathBuf::from("/home/me"));
-        assert_eq!(
-            xdg_data_dir(None, home.clone()),
-            Some(PathBuf::from("/home/me/.local/share"))
-        );
-        assert_eq!(
-            xdg_data_dir(Some("/xdg".into()), home.clone()),
-            Some(PathBuf::from("/xdg"))
-        );
-        // A relative XDG folder is ignored, as `dirs` does.
-        assert_eq!(
-            xdg_data_dir(Some("rel".into()), home),
-            Some(PathBuf::from("/home/me/.local/share"))
-        );
-        assert_eq!(xdg_data_dir(None, None), None);
     }
 }

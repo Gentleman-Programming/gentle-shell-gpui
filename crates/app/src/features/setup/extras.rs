@@ -585,10 +585,12 @@ fn upgrade_embedded(
     upgraded_engram(&after, words)
 }
 
+/// The version in `engram version`'s output ([`pi_rpc::engram_version_of`],
+/// which the embedded Shell's Engram choice reads too), only as a stable
+/// `X.Y.Z`: what Setup shows and compares.
 pub(super) fn engram_version_of(text: &str) -> Option<String> {
-    let word = text.lines().next()?.split_whitespace().last()?;
-    let version = word.strip_prefix('v').unwrap_or(word);
-    gentle_core::version::stable_parts(version).map(|_| version.to_string())
+    pi_rpc::engram_version_of(text)
+        .filter(|version| gentle_core::version::stable_parts(version).is_some())
 }
 
 /// Update Engram the way it was installed: `brew upgrade` for Homebrew's,
