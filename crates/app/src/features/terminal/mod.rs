@@ -701,7 +701,7 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         let selecting = std::mem::replace(&mut self.selecting, false);
         let copied = finish_selection(
             &mut self.term.lock(),
@@ -710,6 +710,7 @@ impl TerminalView {
         );
         if let Some(text) = copied {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
+            crate::shared::copy_on_select::announce(event.position, window, cx);
         }
         cx.notify();
     }

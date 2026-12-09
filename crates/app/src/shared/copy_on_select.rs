@@ -2,18 +2,26 @@
 //! button goes up (app-wide), saved in the app's `settings.json`
 //! ([`SETTINGS_KEY`]). On by default.
 
-use gentle_core::copy_on_select::{Press, should_copy};
+use crate::shared::{language, ui};
+use gentle_core::copy_on_select::{
+    CHIP_FADE, CHIP_VISIBLE, Press, chip_lifetime, chip_origin, should_copy,
+};
 #[cfg(test)]
 use gpui_kit::Entity;
 use gpui_kit::EntityId;
+use gpui_kit::assets::IconName;
 use gpui_kit::base::TextSelection;
 use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{
-    AnyView, App, ClipboardItem, Context, Global, IntoElement, MouseButton, MouseDownEvent,
-    MouseUpEvent, ParentElement as _, Pixels, Point, Render, SharedString, Styled as _, Window,
-    canvas, div,
+    Anchor, AnyElement, AnyView, App, ClipboardItem, Context, Global, IntoElement, MouseButton,
+    MouseDownEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, RenderOnce,
+    SharedString, Styled as _, Window, WindowId, anchored, canvas, deferred, div, px,
 };
+use std::collections::HashMap;
 use std::ops::Range;
+#[cfg(test)]
+use std::time::Duration;
 
 /// `false` turns copy on select off; missing (the default) leaves it on.
 const SETTINGS_KEY: &str = "copyOnSelect";
@@ -45,6 +53,116 @@ pub fn set(on: bool, cx: &mut App) {
     {
         eprintln!("gentle-shell-gpui: could not save copy on select: {err}");
     }
+}
+
+/// The "Copied" chips on screen, one per window.
+#[derive(Default)]
+struct Chips {
+    on_screen: HashMap<WindowId, Chip>,
+    /// Counts copies, so every chip is a new one to the animator.
+    copies: usize,
+}
+
+struct Chip {
+    /// Where the button went up, in window coordinates.
+    at: (f32, f32),
+    /// Which copy this is: an older copy's timer must not hide the chip a
+    /// newer copy restarted.
+    serial: usize,
+}
+
+impl Global for Chips {}
+
+/// Show the "Copied" chip by `at` (where the button went up) after something
+/// was copied by selecting, for every surface. A chip already showing moves to
+/// the new point and starts over. Does nothing when copy on select is off.
+pub fn announce(at: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    if !enabled(cx) {
+        return;
+    }
+    let id = window.window_handle().window_id();
+    let chips = cx.default_global::<Chips>();
+    chips.copies += 1;
+    let serial = chips.copies;
+    chips.on_screen.insert(
+        id,
+        Chip {
+            at: position(at),
+            serial,
+        },
+    );
+    let life = chip_lifetime(cx.reduce_motion());
+    window
+        .spawn(cx, async move |cx| {
+            cx.background_executor().timer(life).await;
+            cx.update(|window, cx| {
+                let chips = cx.default_global::<Chips>();
+                if chips
+                    .on_screen
+                    .get(&id)
+                    .is_some_and(|chip| chip.serial == serial)
+                {
+                    chips.on_screen.remove(&id);
+                    window.refresh();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    window.refresh();
+}
+
+/// The chip, drawn above everything at its place and never in the way: a
+/// deferred, window-anchored element with no handlers, so it has no hitbox,
+/// takes no clicks or focus and shifts nothing.
+fn chip_element(window: &Window, cx: &App) -> Option<AnyElement> {
+    let chip = cx
+        .try_global::<Chips>()?
+        .on_screen
+        .get(&window.window_handle().window_id())?;
+    let size = window.viewport_size();
+    let (x, y) = chip_origin(chip.at, (size.width.into(), size.height.into()));
+    let text = language::text(cx, "copy_on_select.copied");
+    let body = ui::chip(text, ui::success())
+        .flex()
+        .flex_row_reverse()
+        .items_center()
+        .gap_1()
+        .child(
+            Icon::new(IconName::Check)
+                .xsmall()
+                .text_color(ui::success()),
+        );
+    #[cfg(test)]
+    let body = {
+        use gpui_kit::InteractiveElement as _;
+        body.id("copied-chip-body")
+            .debug_selector(|| "copied-chip".into())
+    };
+    let id = ("copied-chip", chip.serial);
+    let shown = if cx.reduce_motion() {
+        body.into_any_element()
+    } else {
+        // A holder for the fade, so the chip's own entrance and the fade
+        // multiply instead of fighting over one opacity.
+        ui::fade_out(
+            id,
+            CHIP_VISIBLE,
+            CHIP_FADE,
+            div().child(ui::appear(id, body)),
+        )
+        .into_any_element()
+    };
+    Some(
+        deferred(
+            anchored()
+                .position(Point::new(px(x), px(y)))
+                .anchor(Anchor::TopLeft)
+                .child(shown),
+        )
+        .with_priority(usize::MAX)
+        .into_any_element(),
+    )
 }
 
 /// Where and how the left button last went down: the press a release ends.
@@ -81,6 +199,24 @@ impl Global for Pressed {}
 ///   selection; a masked input refuses it, as it does for ⌘C;
 /// - terminals copy their own selection and are neither of those.
 pub fn layer() -> impl IntoElement {
+    Layer
+}
+
+/// [`layer`]'s element: the hook, plus the "Copied" chip while one shows.
+#[derive(IntoElement)]
+struct Layer;
+
+impl RenderOnce for Layer {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        div()
+            .absolute()
+            .size_0()
+            .child(hook())
+            .children(chip_element(window, cx))
+    }
+}
+
+fn hook() -> impl IntoElement {
     canvas(
         |_, _, _| (),
         |_, _, window, _| {
@@ -114,6 +250,7 @@ pub fn layer() -> impl IntoElement {
                 if !enabled(cx) || !press.is_selection_gesture() {
                     return;
                 }
+                let event_up = event.position;
                 window.defer(cx, move |window, cx| {
                     // Read-only text first: a press on selectable text, or a
                     // gesture that changed the window selection (a drag that
@@ -124,9 +261,10 @@ pub fn layer() -> impl IntoElement {
                         let text = text.trim();
                         if should_copy(true, &press, text) {
                             cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+                            announce(event_up, window, cx);
                         }
                     } else if !down.selectable {
-                        copy_focused_input(&press, down.input, window, cx);
+                        copy_focused_input(&press, down.input, event_up, window, cx);
                     }
                 });
             });
@@ -215,6 +353,7 @@ fn focused_input_state(window: &mut Window, cx: &mut App) -> Option<FocusedInput
 fn copy_focused_input(
     press: &Press,
     before: Option<(EntityId, Range<usize>)>,
+    up: Point<Pixels>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -232,12 +371,23 @@ fn copy_focused_input(
         && should_copy(true, press, &text)
     {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
+        announce(up, window, cx);
     }
 }
 
 /// The input's selected text, when it may be copied out.
 fn selected(copyable: bool, text: impl FnOnce() -> SharedString) -> Option<String> {
     copyable.then(|| text().to_string())
+}
+
+/// Where the chip is shown in the window now, if it is.
+#[cfg(test)]
+fn shown_at(window: &Window, cx: &App) -> Option<(f32, f32)> {
+    let id = window.window_handle().window_id();
+    cx.try_global::<Chips>()?
+        .on_screen
+        .get(&id)
+        .map(|chip| chip.at)
 }
 
 /// Set the choice for a test, without touching the saved settings.
@@ -803,5 +953,143 @@ index 3b18e51..a1c2d3e 100644
         );
         // Source only: no gutters, markers or the other side's lines.
         assert_eq!(clipboard(cx), "println!(\"old line\");");
+    }
+
+    /// The chip's bounds as drawn, if it is on screen.
+    fn chip(cx: &mut VisualTestContext) -> Option<Bounds<Pixels>> {
+        cx.run_until_parked();
+        cx.debug_bounds("copied-chip")
+    }
+
+    fn chip_state(cx: &mut VisualTestContext) -> Option<(f32, f32)> {
+        cx.run_until_parked();
+        cx.update(|window, cx| shown_at(window, cx))
+    }
+
+    /// Where `drag_across` lets go of `name`.
+    fn release_point(cx: &mut VisualTestContext, name: &'static str) -> Point<Pixels> {
+        let b = bounds(cx, name);
+        point(b.right() - px(12.), b.center().y)
+    }
+
+    fn assert_near(chip: Bounds<Pixels>, release: Point<Pixels>) {
+        let dx = f32::from(chip.left() - release.x);
+        let dy = f32::from(chip.center().y - release.y).abs();
+        assert!(
+            (0. ..=40.).contains(&dx) && dy <= 40.,
+            "chip {chip:?} is not by the release point {release:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn a_copy_shows_the_chip_by_the_release_point(cx: &mut TestAppContext) {
+        let cx = mount(cx);
+        drag_across(cx, "text");
+        assert_eq!(clipboard(cx), TEXT);
+        let release = release_point(cx, "text");
+        let at = chip_state(cx).expect("the copy announces itself");
+        assert!((at.0 - f32::from(release.x)).abs() < 40.);
+        assert_near(chip(cx).expect("the chip is drawn"), release);
+    }
+
+    #[gpui::test]
+    fn an_input_copy_shows_the_chip_too(cx: &mut TestAppContext) {
+        let cx = mount(cx);
+        drag_across(cx, "plain");
+        assert_eq!(clipboard(cx), TEXT);
+        let release = release_point(cx, "plain");
+        assert_near(chip(cx).expect("the chip is drawn"), release);
+    }
+
+    #[gpui::test]
+    fn the_chip_does_not_shift_the_layout(cx: &mut TestAppContext) {
+        let cx = mount(cx);
+        let before = [bounds(cx, "other"), bounds(cx, "plain")];
+        drag_across(cx, "text");
+        assert!(chip(cx).is_some(), "the chip is drawn");
+        assert_eq!(before, [bounds(cx, "other"), bounds(cx, "plain")]);
+    }
+
+    #[gpui::test]
+    fn nothing_copied_shows_no_chip(cx: &mut TestAppContext) {
+        let cx = mount(cx);
+        click(cx, "text");
+        drag_across(cx, "blank");
+        drag_across(cx, "spaces");
+        drag_across(cx, "masked");
+        drag_across(cx, "other");
+        assert_eq!(clipboard(cx), "sentinel");
+        assert_eq!(chip_state(cx), None);
+        assert!(chip(cx).is_none());
+    }
+
+    #[gpui::test]
+    fn setting_off_shows_no_chip(cx: &mut TestAppContext) {
+        let cx = mount(cx);
+        cx.update(|_, cx| set_for_test(false, cx));
+        drag_across(cx, "text");
+        drag_across(cx, "plain");
+        assert_eq!(chip_state(cx), None);
+        assert!(chip(cx).is_none());
+    }
+
+    #[gpui::test]
+    fn the_chip_goes_away_after_its_time(cx: &mut TestAppContext) {
+        let cx = mount(cx);
+        drag_across(cx, "text");
+        assert!(chip_state(cx).is_some());
+        // Still there before the visible window ends.
+        cx.executor()
+            .advance_clock(gentle_core::copy_on_select::CHIP_VISIBLE / 2);
+        assert!(chip_state(cx).is_some());
+        assert!(chip(cx).is_some());
+        cx.executor()
+            .advance_clock(gentle_core::copy_on_select::CHIP_VISIBLE);
+        assert_eq!(chip_state(cx), None);
+        assert!(chip(cx).is_none());
+    }
+
+    #[gpui::test]
+    fn with_reduced_motion_the_chip_hides_after_the_visible_window(cx: &mut TestAppContext) {
+        let cx = mount(cx);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        drag_across(cx, "text");
+        assert!(chip(cx).is_some());
+        cx.executor()
+            .advance_clock(gentle_core::copy_on_select::CHIP_VISIBLE + Duration::from_millis(1));
+        assert_eq!(chip_state(cx), None);
+        assert!(chip(cx).is_none());
+    }
+
+    #[gpui::test]
+    fn a_second_copy_restarts_the_chip_at_the_new_point(cx: &mut TestAppContext) {
+        let cx = mount(cx);
+        drag_across(cx, "text");
+        let first = chip_state(cx).expect("shown");
+        cx.executor()
+            .advance_clock(gentle_core::copy_on_select::CHIP_VISIBLE * 3 / 4);
+        sentinel(cx);
+        drag_across(cx, "plain");
+        let second = chip_state(cx).expect("still shown");
+        assert_ne!(first, second);
+        // The first copy's timer must not hide the restarted chip.
+        cx.executor()
+            .advance_clock(gentle_core::copy_on_select::CHIP_VISIBLE / 2);
+        assert_eq!(chip_state(cx), Some(second));
+        // The restarted one lives its own full time.
+        cx.executor()
+            .advance_clock(gentle_core::copy_on_select::CHIP_VISIBLE);
+        assert_eq!(chip_state(cx), None);
+    }
+
+    #[gpui::test]
+    fn announcing_shows_the_chip_for_a_copy_made_elsewhere(cx: &mut TestAppContext) {
+        let cx = mount(cx);
+        cx.update(|window, cx| announce(point(px(120.), px(90.)), window, cx));
+        assert_eq!(chip_state(cx), Some((120., 90.)));
+        assert!(chip(cx).is_some());
+        cx.update(|_, cx| set_for_test(false, cx));
+        cx.update(|window, cx| announce(point(px(10.), px(10.)), window, cx));
+        assert_eq!(chip_state(cx), Some((120., 90.)));
     }
 }

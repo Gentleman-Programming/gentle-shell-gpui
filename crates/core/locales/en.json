@@ -213,6 +213,7 @@
   "settings.appearance.selection.section": "Text selection",
   "settings.appearance.selection.copy_on_select": "Copy on select",
   "settings.appearance.selection.copy_on_select_hint": "Selecting text copies it to the clipboard as soon as you release the mouse button.",
+  "copy_on_select.copied": "Copied",
   "settings.appearance.terminal.section": "Terminal appearance",
   "settings.appearance.terminal.banner": "Banner",
   "settings.appearance.terminal.theme": "Theme (terminal)",

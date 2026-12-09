@@ -213,6 +213,7 @@
   "settings.appearance.selection.section": "Selección de texto",
   "settings.appearance.selection.copy_on_select": "Copiar al seleccionar",
   "settings.appearance.selection.copy_on_select_hint": "Al seleccionar texto se copia al portapapeles en cuanto sueltas el botón del mouse.",
+  "copy_on_select.copied": "Copiado",
   "settings.appearance.terminal.section": "Apariencia de la terminal",
   "settings.appearance.terminal.banner": "Banner",
   "settings.appearance.terminal.theme": "Tema (terminal)",
