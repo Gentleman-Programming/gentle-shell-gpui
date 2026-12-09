@@ -872,3 +872,173 @@ fn a_restored_session_waits_for_the_migration() {
     });
     assert_eq!(resolved, new.agent.join("sessions/--many--/1499.jsonl"));
 }
+
+/// The failures of the marker's `failed` whose path ends with `name`.
+fn failed_named(new: &HomeLayout, name: &str) -> Vec<Value> {
+    marker(new)["failed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["path"].as_str().unwrap().ends_with(name))
+        .cloned()
+        .collect()
+}
+
+/// The config folder's, the older config folder's and the setup record's
+/// failures are retried at a later start, each with its own rules, like the
+/// agent dir's.
+#[cfg(unix)]
+#[test]
+fn config_legacy_and_setup_failures_are_retried() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new("retry-trees");
+    let (old, new) = (scratch.old(), scratch.new_home());
+    populate(&old);
+    let profile = old.config.join("profiles").join("work.json");
+    write(&profile, "work");
+    let legacy = old.agent.parent().unwrap().join("gentle-ai");
+    let routing = legacy.join("routing.json");
+    write(&routing, "legacy routing");
+    // The new launcher config can't be read (a folder where it goes): the
+    // setup record fails.
+    std::fs::create_dir_all(&new.launcher_config).unwrap();
+    if !unreadable(&profile) || !unreadable(&routing) {
+        eprintln!("skipped: running as root, chmod 000 is readable");
+        return;
+    }
+
+    let first = migrate_home(&old, &new).unwrap();
+    let failed: Vec<&PathBuf> = first.failed.iter().map(|(path, _)| path).collect();
+    assert!(failed.contains(&&profile), "{failed:?}");
+    assert!(failed.contains(&&routing), "{failed:?}");
+    assert!(failed.contains(&&old.launcher_config), "{failed:?}");
+    for (name, tree) in [
+        ("work.json", "config"),
+        ("routing.json", "legacy"),
+        ("config.json", "provisioned"),
+    ] {
+        let entries = failed_named(&new, name);
+        assert_eq!(entries.len(), 1, "{name}: {}", marker(&new));
+        assert_eq!(entries[0]["tree"], tree, "{name}");
+    }
+
+    for path in [&profile, &routing] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    std::fs::remove_dir(&new.launcher_config).unwrap();
+    let again = migrate_home(&old, &new).unwrap();
+    assert!(again.already_done);
+    assert!(again.failed.is_empty(), "{:?}", again.failed);
+    assert_eq!(read(&new.config.join("profiles").join("work.json")), "work");
+    assert_eq!(read(&new.config.join("routing.json")), "legacy routing");
+    assert_eq!(
+        json_of(&new.launcher_config)["provisioned"][key(&new.agent)]["gentlePi"],
+        "5.1.0"
+    );
+    assert_eq!(marker(&new)["failed"], json!([]));
+}
+
+/// A previous launcher config that exists but can't be read is a failure
+/// (recorded and retried), not a home without a setup record.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_setup_record_is_recorded() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new("unreadable-record");
+    let (old, new) = (scratch.old(), scratch.new_home());
+    populate(&old);
+    if !unreadable(&old.launcher_config) {
+        eprintln!("skipped: running as root, chmod 000 is readable");
+        return;
+    }
+    let first = migrate_home(&old, &new).unwrap();
+    assert!(
+        first
+            .failed
+            .iter()
+            .any(|(path, _)| path == &old.launcher_config),
+        "{:?}",
+        first.failed
+    );
+    std::fs::set_permissions(&old.launcher_config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let again = migrate_home(&old, &new).unwrap();
+    assert!(again.failed.is_empty(), "{:?}", again.failed);
+    assert_eq!(
+        json_of(&new.launcher_config)["provisioned"][key(&new.agent)]["gentlePi"],
+        "5.1.0"
+    );
+}
+
+/// A retry never drops a failure silently: a folder that failed, where the
+/// new home now has a file, is reported as left out; a failure the marker
+/// can't map back to its tree (its path outside it, or no older config
+/// folder to take it from) stays in the marker and is no longer retried.
+#[cfg(unix)]
+#[test]
+fn a_failure_a_retry_cannot_redo_is_kept_or_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new("retry-kept");
+    let (old, new) = (scratch.old(), scratch.new_home());
+    populate(&old);
+    let folder = old.agent.join("sessions").join("--locked--");
+    write(&folder.join("a.jsonl"), "{}\n");
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&folder).is_ok() {
+        eprintln!("skipped: running as root, chmod 000 is readable");
+        return;
+    }
+    let first = migrate_home(&old, &new).unwrap();
+    assert!(
+        first.failed.iter().any(|(path, _)| path == &folder),
+        "{:?}",
+        first.failed
+    );
+    // The user (or Pi) put a file where the folder goes.
+    let dest = new.agent.join("sessions").join("--locked--");
+    write(&dest, "mine");
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // Two more failures the marker can't map back: an agent path recorded
+    // under the config tree, and an older config folder's failure in a
+    // marker whose agent dir has no parent.
+    let path = new.launcher_config.with_file_name("migrated-from.json");
+    let mut text = marker(&new);
+    let outside = old.agent.join("models.json");
+    text["failed"].as_array_mut().unwrap().push(json!({
+        "path": outside.to_string_lossy(), "error": "x", "tree": "config", "attempts": 1
+    }));
+    std::fs::write(&path, text.to_string()).unwrap();
+
+    let again = migrate_home(&old, &new).unwrap();
+    assert!(again.already_done);
+    assert_eq!(read(&dest), "mine");
+    assert!(
+        again.skipped.iter().any(|(path, _)| path == &folder),
+        "{:?}",
+        again.skipped
+    );
+    assert!(
+        failed_named(&new, "--locked--").is_empty(),
+        "{}",
+        marker(&new)
+    );
+    assert!(marker(&new)["skipped"].to_string().contains("--locked--"));
+    let kept = failed_named(&new, "models.json");
+    assert_eq!(kept.len(), 1, "{}", marker(&new));
+    assert_eq!(kept[0]["attempts"], 5, "no longer retried");
+    // Nothing left to retry: the next start does nothing.
+    let third = migrate_home(&old, &new).unwrap();
+    assert!(third.already_done && third.copied.is_empty() && third.skipped.is_empty());
+    assert_eq!(failed_named(&new, "models.json").len(), 1);
+
+    let legacy = old.agent.parent().unwrap().join("gentle-ai").join("x.json");
+    write(&legacy, "{}");
+    let mut text = marker(&new);
+    text["agent"] = json!("/");
+    text["failed"] = json!([{
+        "path": legacy.to_string_lossy(),
+        "error": "x", "tree": "legacy", "attempts": 1
+    }]);
+    std::fs::write(&path, text.to_string()).unwrap();
+    migrate_home(&old, &new).unwrap();
+    assert_eq!(failed_named(&new, "x.json").len(), 1, "{}", marker(&new));
+}

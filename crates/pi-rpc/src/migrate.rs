@@ -59,7 +59,11 @@
 //! until each copies, its source is gone, or [`MAX_ATTEMPTS`] runs tried
 //! it, so a passing error (a file another program holds, a full disk) heals
 //! by itself. A restored tab doesn't retry; it only waits for the first run.
-//! A folder that failed part way gets what it still lacks.
+//! A folder that failed part way gets what it still lacks; one where the
+//! new home now has a file or a link is listed in `skipped`. A failure a
+//! retry can't map back to what it was copying stays in the marker,
+//! no longer retried. A previous launcher config that exists but can't be
+//! read is such a failure too, not a home without a setup record.
 //!
 //! A restored tab that resumed a conversation from the old home while the
 //! migration ran elsewhere (see the bounded wait below) adds turns its copy
@@ -520,6 +524,9 @@ impl Run {
     /// it names, with the rules it used: each entry until it copies, its
     /// source is gone, or [`MAX_ATTEMPTS`] runs tried it. Only what is still
     /// missing is written; the marker is rewritten with what still fails.
+    /// A failure it can't map back to what it was copying (a path outside
+    /// that tree, no older config folder to take it from, an unknown tree)
+    /// stays in the marker as it was, no longer retried.
     fn retry(mut self, to: &HomeLayout, marker: &Value) -> io::Result<Migration> {
         let path = |key: &str| PathBuf::from(marker[key].as_str().unwrap_or_default());
         let from = HomeLayout {
@@ -531,7 +538,7 @@ impl Run {
         let legacy = from.agent.parent().map(|parent| parent.join("gentle-ai"));
         self.skipped_before = marker["skipped"].as_array().cloned().unwrap_or_default();
         let failed = marker["failed"].as_array().cloned().unwrap_or_default();
-        for failure in failed.iter().filter_map(Failure::of) {
+        for mut failure in failed.iter().filter_map(Failure::of) {
             if !failure.retried() {
                 self.given_up.push(failure);
                 continue;
@@ -542,26 +549,31 @@ impl Run {
             }
             self.attempts = failure.attempts + 1;
             let source = failure.path.as_path();
-            match failure.tree.as_str() {
+            let retried = match failure.tree.as_str() {
                 AGENT_TREE => {
                     self.tree = AGENT_TREE;
-                    self.retry_in(&from.agent, &to.agent, source, &agent_skip);
+                    self.retry_in(&from.agent, &to.agent, source, &agent_skip)
                 }
                 CONFIG_TREE => {
                     self.tree = CONFIG_TREE;
-                    self.retry_in(&from.config, &to.config, source, &skip_config);
+                    self.retry_in(&from.config, &to.config, source, &skip_config)
                 }
                 LEGACY_TREE => {
                     self.tree = LEGACY_TREE;
-                    if let Some(legacy) = &legacy {
-                        self.retry_in(legacy, &to.config, source, &skip_config);
-                    }
+                    legacy.as_ref().is_some_and(|legacy| {
+                        self.retry_in(legacy, &to.config, source, &skip_config)
+                    })
                 }
                 SETUP_TREE => {
                     self.tree = SETUP_TREE;
                     self.provisioned(&from, to);
+                    true
                 }
-                _ => self.given_up.push(failure.clone()),
+                _ => false,
+            };
+            if !retried {
+                failure.attempts = MAX_ATTEMPTS;
+                self.given_up.push(failure);
             }
         }
         let mut migration = self.finish(&from)?;
@@ -571,20 +583,26 @@ impl Run {
 
     /// Copy again `source`, an entry of the tree `root` (copied to `to`)
     /// that failed: a folder's missing entries, or the entry when missing.
+    /// What it can't copy is recorded again (failed, or left out when the
+    /// new home now has something else where a folder goes); false when
+    /// `source` is not in `root`.
     fn retry_in(
         &mut self,
         root: &Path,
         to: &Path,
         source: &Path,
         skip: &dyn Fn(usize, &str) -> bool,
-    ) {
+    ) -> bool {
         let Ok(rest) = source.strip_prefix(root) else {
-            return;
+            return false;
         };
         let dest = to.join(rest);
         let kind = match source.symlink_metadata() {
             Ok(meta) => meta.file_type(),
-            Err(error) => return self.fail(source, error),
+            Err(error) => {
+                self.fail(source, error);
+                return true;
+            }
         };
         let missing = dest.symlink_metadata().is_err();
         let name = source
@@ -599,10 +617,20 @@ impl Run {
         } else if kind.is_dir() {
             if missing || dest.symlink_metadata().is_ok_and(|m| m.is_dir()) {
                 self.copy_missing(root, source, &dest, rest.components().count(), skip);
+            } else {
+                self.skip(
+                    source,
+                    "the new home has a file or a link where this folder goes",
+                );
+            }
+        } else if kind.is_file() {
+            if missing {
+                self.copy_file(source, parent, &dest, &name);
             }
         } else if missing {
-            self.copy_file(source, parent, &dest, &name);
+            self.skip(source, "not a file, folder or link (a socket or a pipe)");
         }
+        true
     }
 
     /// `path` was written: its folder (and the ones created for it) get
@@ -1016,10 +1044,16 @@ fn read_json(path: &Path) -> Option<Value> {
 
 /// Put `from`'s `provisioned` record into `to`'s launcher config under the
 /// new agent dir's key, when it has none: true when written. A new config
-/// that isn't a JSON object is left alone.
+/// that isn't a JSON object is left alone; an old one that is missing or
+/// isn't JSON has no record, one that can't be read is an error.
 fn copy_provisioned(from: &HomeLayout, to: &HomeLayout) -> io::Result<bool> {
-    let Some(source) = read_json(&from.launcher_config) else {
-        return Ok(false);
+    let source = match std::fs::read(&from.launcher_config) {
+        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+            Ok(source) => source,
+            Err(_) => return Ok(false),
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
     };
     let keys = [
         home_key(&from.agent),
