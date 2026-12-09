@@ -32,8 +32,12 @@
 //! place, so Pi still loads what the user linked: a relative link that stays
 //! inside the folder being copied keeps its text (it names the copy); one
 //! that leaves it gets the absolute path it resolved to. Where the system
-//! refuses to create links (Windows without Developer Mode), that entry is
-//! recorded as failed.
+//! refuses to create links (Windows without Developer Mode, for symlinks and
+//! for the junctions recreated as them), a link to a folder is replaced by a
+//! copy of that folder (not following the links inside it, at most
+//! [`LINK_COPY_FILES`] files and [`LINK_COPY_BYTES`]; a larger one is left
+//! out), recorded in the marker's `skipped`; a link to a file is recorded as
+//! failed.
 //!
 //! Files keep their permission bits (`fs::copy`) and so do the folders it
 //! creates (a private `sessions/` stays private whatever the umask); a
@@ -150,6 +154,11 @@ const AGENT_SKIP: &[&str] = &[
     "pi-debug.log",
     "crashes.json",
 ];
+
+/// How much of a linked folder is copied instead, where the system refuses
+/// to create the link: past either, the folder is left out (recorded).
+const LINK_COPY_FILES: u64 = 2_000;
+const LINK_COPY_BYTES: u64 = 64 << 20;
 
 /// Deeper than any session tree; links are never followed, so this only
 /// guards against a pathological folder.
@@ -431,6 +440,14 @@ impl Failure {
     }
 }
 
+/// What a linked folder copied instead of linked may still take.
+struct Budget {
+    files: u64,
+    bytes: u64,
+    /// It had more: the copy is dropped.
+    over: bool,
+}
+
 /// One migration's progress.
 struct Run {
     home: PathBuf,
@@ -443,6 +460,9 @@ struct Run {
     /// (kept in the marker, not reported again).
     skipped: Vec<(PathBuf, String)>,
     skipped_before: Vec<Value>,
+    /// While a linked folder is copied instead of linked: what it may
+    /// still copy.
+    budget: Option<Budget>,
     /// What is being copied, and which attempt this is, for the failures.
     tree: &'static str,
     attempts: u64,
@@ -463,6 +483,7 @@ impl Run {
             given_up: Vec::new(),
             skipped: Vec::new(),
             skipped_before: Vec::new(),
+            budget: None,
             tree: "",
             attempts: 1,
             partial: match locked {
@@ -637,6 +658,10 @@ impl Run {
             },
         };
         for entry in entries {
+            // A linked folder copied instead that turned out too big.
+            if self.budget.as_ref().is_some_and(|budget| budget.over) {
+                break;
+            }
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
@@ -698,6 +723,15 @@ impl Run {
     }
 
     fn copy_file(&mut self, source: &Path, to: &Path, dest: &Path, name: &str) {
+        if let Some(budget) = &mut self.budget {
+            let size = source.metadata().map(|meta| meta.len()).unwrap_or(0);
+            if budget.over || budget.files == 0 || size > budget.bytes {
+                budget.over = true;
+                return;
+            }
+            budget.files -= 1;
+            budget.bytes -= size;
+        }
         if let Err(error) = std::fs::create_dir_all(to) {
             return self.fail(source, error);
         }
@@ -728,14 +762,89 @@ impl Run {
         if partial.symlink_metadata().is_ok() {
             let _ = std::fs::remove_file(&partial).or_else(|_| std::fs::remove_dir(&partial));
         }
-        match make_link(source, &target, &partial).and_then(|()| std::fs::rename(&partial, dest)) {
+        match create_link(source, &target, &partial).and_then(|()| std::fs::rename(&partial, dest))
+        {
             Ok(()) => self.wrote(dest),
             Err(error) => {
                 if partial.symlink_metadata().is_ok() {
                     let _ =
                         std::fs::remove_file(&partial).or_else(|_| std::fs::remove_dir(&partial));
                 }
-                self.fail(source, error);
+                if self.budget.is_some() {
+                    // Inside a linked folder copied instead: its own links
+                    // are never followed.
+                    self.skip(
+                        source,
+                        format!("a link the system refused to create: {error}"),
+                    );
+                } else if source.metadata().is_ok_and(|meta| meta.is_dir()) {
+                    self.copy_linked_folder(source, &partial, dest, &error);
+                } else {
+                    self.fail(source, error);
+                }
+            }
+        }
+    }
+
+    /// The system refused to recreate `source`, a link to a folder (Windows
+    /// without Developer Mode): copy that folder's content to `dest` instead,
+    /// through `partial` (renamed into place once complete), not following
+    /// the links inside it, and at most [`LINK_COPY_FILES`] files and
+    /// [`LINK_COPY_BYTES`]; a larger folder is left out. Either way it is
+    /// recorded in `skipped`.
+    fn copy_linked_folder(
+        &mut self,
+        source: &Path,
+        partial: &Path,
+        dest: &Path,
+        refused: &io::Error,
+    ) {
+        // What a cut-off run left under the temporary name: only its copy.
+        if partial.symlink_metadata().is_ok() {
+            let _ = std::fs::remove_dir_all(partial);
+        }
+        let before = (self.copied.len(), self.failed.len(), self.skipped.len());
+        self.budget = Some(Budget {
+            files: LINK_COPY_FILES,
+            bytes: LINK_COPY_BYTES,
+            over: false,
+        });
+        self.copy_missing(source, source, partial, 0, &|_, _| false);
+        let over = self.budget.take().is_some_and(|budget| budget.over);
+        let placed = match over {
+            true => Err(None),
+            false => std::fs::rename(partial, dest).map_err(Some),
+        };
+        match placed {
+            Ok(()) => {
+                for copied in &mut self.copied[before.0..] {
+                    if let Ok(rest) = copied.strip_prefix(partial) {
+                        *copied = dest.join(rest);
+                    }
+                }
+                if let Some(parent) = dest.parent() {
+                    self.dirs.insert(parent.to_path_buf());
+                }
+                self.skip(
+                    source,
+                    format!("a link the system refused to create ({refused}): the folder it names was copied instead"),
+                );
+            }
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(partial);
+                self.copied.truncate(before.0);
+                self.failed.truncate(before.1);
+                self.skipped.truncate(before.2);
+                match error {
+                    Some(error) => self.fail(source, error),
+                    None => self.skip(
+                        source,
+                        format!(
+                            "a link the system refused to create ({refused}), to a folder of more than {LINK_COPY_FILES} files or {} MiB",
+                            LINK_COPY_BYTES >> 20
+                        ),
+                    ),
+                }
             }
         }
     }
@@ -822,6 +931,24 @@ fn lexical(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The tests' stand-in for a system that refuses links.
+    static REFUSE_LINKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`make_link`], or (tests) the refusal of a system without the right.
+fn create_link(source: &Path, target: &Path, at: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if REFUSE_LINKS.get() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "a required privilege is not held by the client",
+        ));
+    }
+    make_link(source, target, at)
 }
 
 /// A link at `at` naming `target`, of the same kind as `source` (a file or
@@ -1066,6 +1193,119 @@ mod tests {
         );
         assert_ne!(a, b);
         assert!(a.to_string_lossy().ends_with(PARTIAL));
+    }
+
+    #[cfg(unix)]
+    /// A fresh folder of its own under the system temp folder.
+    struct Scratch(PathBuf);
+
+    #[cfg(unix)]
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("pi-rpc-migrate-unit-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn layout(&self, home: &str) -> HomeLayout {
+            let home = self.0.join(home);
+            HomeLayout {
+                agent: home.join("agent"),
+                config: home.join("gentle-ai"),
+                launcher_config: home.join("config.json"),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// Where the system refuses links (Windows without Developer Mode), a
+    /// linked folder (a skill in a working repository) is copied instead,
+    /// without following the links inside it, and only up to a size: a
+    /// larger one is left out. Both are recorded; nothing is half there.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_link_the_system_refuses_is_copied_instead() {
+        use std::os::unix::fs::symlink;
+        let scratch = Scratch::new("refused-links");
+        let (old, new) = (scratch.layout("old"), scratch.layout("new"));
+        let repo = scratch.0.join("repo");
+        write(&repo.join("SKILL.md"), "skill");
+        write(&repo.join("docs/a.md"), "a");
+        symlink("SKILL.md", repo.join("alias.md")).unwrap();
+        let huge = scratch.0.join("huge");
+        for i in 0..=LINK_COPY_FILES {
+            write(&huge.join(format!("f{i}")), "x");
+        }
+        std::fs::create_dir_all(old.agent.join("skills")).unwrap();
+        symlink(&repo, old.agent.join("skills/mine")).unwrap();
+        symlink(&huge, old.agent.join("skills/huge")).unwrap();
+        write(&old.agent.join("prompts/base.md"), "base");
+        symlink("base.md", old.agent.join("prompts/alias.md")).unwrap();
+
+        REFUSE_LINKS.set(true);
+        let migration = migrate_home(&old, &new);
+        REFUSE_LINKS.set(false);
+        let migration = migration.unwrap();
+
+        let mine = new.agent.join("skills/mine");
+        assert!(mine.symlink_metadata().unwrap().is_dir());
+        assert_eq!(
+            std::fs::read_to_string(mine.join("SKILL.md")).unwrap(),
+            "skill"
+        );
+        assert_eq!(
+            std::fs::read_to_string(mine.join("docs/a.md")).unwrap(),
+            "a"
+        );
+        assert!(migration.copied.contains(&mine.join("SKILL.md")));
+        // The link inside is never followed.
+        assert!(mine.join("alias.md").symlink_metadata().is_err());
+        let skipped = |path: &Path| migration.skipped.iter().any(|(p, _)| p == path);
+        assert!(
+            skipped(&old.agent.join("skills/mine")),
+            "{:?}",
+            migration.skipped
+        );
+        assert!(skipped(&old.agent.join("skills/mine/alias.md")));
+        // Too big: left out whole, with no temporary folder behind.
+        assert!(new.agent.join("skills/huge").symlink_metadata().is_err());
+        assert!(skipped(&old.agent.join("skills/huge")));
+        assert!(
+            !migration
+                .copied
+                .iter()
+                .any(|p| p.to_string_lossy().contains("huge"))
+        );
+        let left: Vec<_> = std::fs::read_dir(new.agent.join("skills"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["mine"]);
+        // A file link can't be copied that way: recorded as failed.
+        assert!(
+            migration
+                .failed
+                .iter()
+                .any(|(p, _)| p == &old.agent.join("prompts/alias.md")),
+            "{:?}",
+            migration.failed
+        );
+        let marker = read_json(&new.launcher_config.with_file_name(MARKER)).unwrap();
+        assert!(marker["skipped"].to_string().contains("mine"), "{marker}");
     }
 
     /// A file system without locks (an NFS mount without lockd: `ENOLCK`)
