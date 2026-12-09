@@ -657,13 +657,17 @@ impl SessionView {
     }
 
     pub(super) fn refresh_git(&mut self, cx: &mut Context<Self>) {
-        // This computer's folder isn't the remote agent's.
-        if self.remote.is_some() {
-            return;
-        }
+        // This computer's folder isn't the remote agent's: its own folder
+        // there, when its machine runs git, else nothing.
+        let cwd = match &self.remote {
+            None => git::Folder::here(&self.cwd),
+            Some(at) => match crate::features::remote::session_folder(at, cx) {
+                Some(folder) => folder,
+                None => return,
+            },
+        };
         self.git.seq += 1;
         self.git.at = Some(Instant::now());
-        let cwd = self.cwd.clone();
         cx.spawn(async move |this, cx| {
             let (snapshot, repository) = cx
                 .background_executor()

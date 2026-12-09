@@ -22,7 +22,7 @@ use gpui_kit::component::input::{
 use gpui_kit::component::{Selectable as _, WindowExt as _, h_flex};
 use gpui_kit::*;
 
-use super::{Body, Editing, FileView, Save, content_language, git, read_text, stamp_of};
+use super::{Body, Editing, FileView, Save, content_language, read, read_text, stamp_of};
 use crate::shared::button::ActionButton;
 use crate::shared::language;
 use crate::shared::ui;
@@ -171,6 +171,10 @@ impl FileView {
     pub(super) fn offers_edit_here(&self) -> bool {
         self.edit_here
             && !self.separate
+            && !self
+                .patch
+                .as_ref()
+                .is_some_and(|source| source.root.is_remote())
             && matches!(self.body, Body::Diff(_) | Body::Compare(_))
             && self.edit_blocked().is_none()
     }
@@ -195,15 +199,14 @@ impl FileView {
                 .background_executor()
                 .spawn(async move {
                     // Untracked files and unborn branches have no HEAD text.
-                    let head = git(&source.root, &["show", &format!("HEAD:./{}", source.rel)])
-                        .unwrap_or_default();
+                    let head = read(&source.root, &["show", &format!("HEAD:./{}", source.rel)]);
                     (head, stamp_of(&path), read_text(&path, true))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let (head, stamp, read) = loaded;
-                if let (Body::Diff(_), Ok((text, size))) = (&this.body, read) {
-                    this.show_compare(head, text, size, stamp, window, cx);
+                if let (Body::Diff(_), Ok((text, size)), Ok(head)) = (&this.body, read, head) {
+                    this.show_compare(head.unwrap_or_default(), text, size, stamp, window, cx);
                 }
             });
         })
@@ -397,7 +400,7 @@ impl FileView {
             compare.leave_on_save = true;
         }
         self.save(&Save, window, cx);
-        if !self.has_unsaved() {
+        if !self.has_unsaved() && !self.edit.as_ref().is_some_and(|edit| edit.saving) {
             self.saved_in_compare(true, window, cx);
         }
     }
@@ -414,7 +417,19 @@ impl FileView {
         let Body::Compare(compare) = &mut self.body else {
             return;
         };
-        if std::mem::take(&mut compare.leave_on_save) && ok {
+        if !std::mem::take(&mut compare.leave_on_save) || !ok {
+            return;
+        }
+        // A prior save may have been in flight when Save was chosen, or the
+        // user may have typed more while this write ran. Never drop that
+        // newer buffer: save its current snapshot before leaving.
+        if self.has_unsaved() {
+            self.save(&Save, window, cx);
+            let saving = self.edit.as_ref().is_some_and(|edit| edit.saving);
+            if let Body::Compare(compare) = &mut self.body {
+                compare.leave_on_save = saving;
+            }
+        } else {
             self.leave_edit_here_now(window, cx);
         }
     }
@@ -517,6 +532,53 @@ mod tests {
             ]
         );
         assert_eq!(left_over, 0);
+    }
+
+    #[gpui::test]
+    fn leaving_after_an_in_flight_save_preserves_newer_edits(cx: &mut gpui_kit::TestAppContext) {
+        use super::{Body, FileView, Save};
+        use crate::features::git;
+
+        let Some(dir) = git::tests::stat_dirty_repo("compare-save-race") else {
+            return;
+        };
+        let path = dir.join("edit.txt");
+        let (root, file) = (dir.path().to_path_buf(), path.clone());
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (view, window) =
+            cx.add_window_view(move |window, cx| FileView::diff(root, file, window, cx));
+        window.run_until_parked();
+        window.update(|window, cx| {
+            view.update(cx, |view, cx| view.toggle_edit_here(window, cx));
+        });
+        window.run_until_parked();
+        let local = view.read_with(window, |view, _| {
+            let Body::Compare(compare) = &view.body else {
+                panic!("expected an editable compare");
+            };
+            compare.local.clone()
+        });
+        window.update(|window, cx| {
+            local.update(cx, |editor, cx| editor.set_value("first\n", window, cx));
+            view.update(cx, |view, cx| {
+                view.refresh_dirty(cx);
+                view.save(&Save, window, cx);
+            });
+            // The first write has not run yet. The leave dialog's Save must
+            // also persist this newer text before dropping the compare.
+            local.update(cx, |editor, cx| editor.set_value("second\n", window, cx));
+            view.update(cx, |view, cx| {
+                view.refresh_dirty(cx);
+                view.save_and_leave(window, cx);
+            });
+        });
+        window.run_until_parked();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "second\n");
+        view.read_with(window, |view, _| {
+            assert!(!view.has_unsaved());
+            assert!(matches!(view.body, Body::Diff(_)));
+        });
     }
 
     #[test]
