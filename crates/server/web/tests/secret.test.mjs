@@ -522,21 +522,26 @@ test('a press on Run exempts the resize it causes, and its tap answers', (t) => 
 
 test('a tap whose blur and resize come after the finger lifts on the button still answers', (t) => {
   for (const [request, label, other, reply] of [[ASK, 'Submit', 'Cancel', { cancelled: true }], [CONFIRM, 'Run', 'Reject', { approved: true }]]) {
-    for (const lift of ['pointerup', 'lostpointercapture']) {
+    for (const capture of [{}, { clientX: 0, clientY: 0 }]) {
       const { card, view, sent, tick } = settling(t, request);
       const b = button(card.el, label);
+      const what = `${label} ${JSON.stringify(capture)}`;
       press(b);
       tick(40);
       document.hit = b.childNodes[0];
-      b.fire(lift, { clientX: 10, clientY: 10 });
+      b.fire('pointerup', { clientX: 10, clientY: 10 });
+      // Chromium's capture release after it carries no point (0, 0 hits
+      // the page's corner): it must not undo the lift on the button.
+      document.hit = card.el;
+      b.fire('lostpointercapture', capture);
       // On a touch screen the focus moves (and the keyboard closes) with
       // the tap's mouse events, after the finger lifted.
       tick(1);
       byTag(card.el, 'INPUT').find((i) => i.getAttribute('type') === 'password')?.fire('blur');
       view.fire('resize');
-      assert.deepEqual(held(card.el, label, other), [false, false], `${label} ${lift}`);
+      assert.deepEqual(held(card.el, label, other), [false, false], what);
       b.click();
-      assert.deepEqual(sent, [reply], `${label} ${lift}`);
+      assert.deepEqual(sent, [reply], what);
       card.clear();
       t.mock.timers.reset();
     }
@@ -545,19 +550,20 @@ test('a tap whose blur and resize come after the finger lifts on the button stil
 
 test('a press that slides off an answer button keeps no exemption once the finger lifts', (t) => {
   for (const [request, label, other] of [[ASK, 'Cancel', 'Submit'], [CONFIRM, 'Run', 'Reject']]) {
-    for (const lift of ['pointerup', 'lostpointercapture']) {
+    for (const lift of [{ clientX: 10, clientY: 300 }, {}]) {
       const { card, view, sent, tick } = settling(t, request);
       const b = button(card.el, label);
-      // Pressed, slid off and lifted elsewhere: no click.
+      const what = `${label} ${JSON.stringify(lift)}`;
+      // Pressed, slid off and lifted elsewhere (or with no point): no click.
       press(b);
       tick(50);
       document.hit = card.el;
-      b.fire(lift, { clientX: 10, clientY: 300 });
+      b.fire('pointerup', lift);
       tick(1);
       view.fire('resize');
-      assert.deepEqual(held(card.el, label, other), [true, true], `${label} ${lift}`);
+      assert.deepEqual(held(card.el, label, other), [true, true], what);
       b.click();
-      assert.deepEqual(sent, [], `${label} ${lift}`);
+      assert.deepEqual(sent, [], what);
       card.clear();
       t.mock.timers.reset();
     }

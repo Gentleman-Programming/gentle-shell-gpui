@@ -291,8 +291,10 @@ export function secretCard(s, answer) {
     const lift = (e) => {
       if (liftedOff(b, e)) forgetPress();
     };
+    // Only `pointerup` names where the finger lifted (a touch keeps the
+    // button's capture, so it comes here even off it); the
+    // `lostpointercapture` after it carries no point in Chromium.
     b.addEventListener('pointerup', lift);
-    b.addEventListener('lostpointercapture', lift);
   }
   const el = h('article', { class: 'ask secret', 'aria-labelledby': `${id}-q` },
     h('h2', { class: 'q', id: `${id}-q` }, shown(r.title || 'Secret requested')),
