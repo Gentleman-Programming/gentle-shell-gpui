@@ -223,7 +223,34 @@ pub struct Policy {
     pub value: Value,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TestBlock {
+    /// The file is not usable, so the real player would use the silent preset.
+    FileMissing,
+    FileInvalid,
+    FileUnreadable,
+    /// The master switch is off.
+    SoundsOff,
+    /// This alert has no sound.
+    AlertOff,
+}
+
 impl Policy {
+    /// Why a Test cannot play `alert`. File state comes first: a missing or
+    /// invalid file also reads as `enabled: false`, but the file is the cause.
+    pub fn test_block(&self, alert: Alert) -> Option<TestBlock> {
+        match self.state {
+            FileState::Missing => return Some(TestBlock::FileMissing),
+            FileState::Invalid => return Some(TestBlock::FileInvalid),
+            FileState::Unreadable => return Some(TestBlock::FileUnreadable),
+            FileState::Valid => {}
+        }
+        if !self.enabled() {
+            return Some(TestBlock::SoundsOff);
+        }
+        self.sound(alert).is_none().then_some(TestBlock::AlertOff)
+    }
+
     pub fn from_read(file: PathBuf, read: std::io::Result<String>) -> Self {
         let (state, value) = match read {
             Ok(raw) => match parse(&raw, cfg!(windows)) {
@@ -319,6 +346,23 @@ impl Policy {
         }
         value
     }
+}
+
+/// The first non-empty player-output line, trimmed to 200 Unicode scalar
+/// values. Error details stay readable without filling the settings section.
+pub fn player_error_line(output: &str) -> &str {
+    const LIMIT: usize = 200;
+    output
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| {
+            line.char_indices()
+                .nth(LIMIT)
+                .map(|(end, _)| &line[..end])
+                .unwrap_or(line)
+        })
+        .unwrap_or("")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -441,6 +485,64 @@ mod tests {
         assert_eq!(events["agent.started"], Value::Null);
         // Round-trips through Gentle Shell's own validation.
         assert!(parse(&missing.value.to_string(), false).is_some());
+    }
+
+    #[test]
+    fn player_error_uses_the_first_non_empty_line_and_a_unicode_safe_limit() {
+        assert_eq!(
+            player_error_line("\n  \n  first line  \nsecond"),
+            "first line"
+        );
+        assert_eq!(player_error_line(" \n\t\n"), "");
+        let long = "ñ".repeat(201);
+        assert_eq!(player_error_line(&long), "ñ".repeat(200));
+        let exact = "a".repeat(200);
+        assert_eq!(player_error_line(&exact), exact);
+    }
+
+    #[test]
+    fn test_reports_the_file_state_before_the_silent_default_preset() {
+        for (state, read, expected) in [
+            (
+                FileState::Missing,
+                Err(std::io::ErrorKind::NotFound.into()),
+                TestBlock::FileMissing,
+            ),
+            (
+                FileState::Invalid,
+                Ok("not json".into()),
+                TestBlock::FileInvalid,
+            ),
+            (
+                FileState::Unreadable,
+                Err(std::io::ErrorKind::PermissionDenied.into()),
+                TestBlock::FileUnreadable,
+            ),
+        ] {
+            let policy = Policy::from_read(PathBuf::from("notifications.json"), read);
+            assert_eq!(policy.state, state);
+            assert!(!policy.enabled());
+            for alert in Alert::ALL {
+                assert_eq!(policy.test_block(alert), Some(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn test_distinguishes_master_off_from_an_alert_without_a_sound() {
+        let off = policy_of(&file_with(false, json!({})));
+        assert_eq!(off.test_block(Alert::TurnEnded), Some(TestBlock::SoundsOff));
+
+        let on = policy_of(&file_with(true, json!({})));
+        for alert in Alert::ALL {
+            assert_eq!(on.test_block(alert), Some(TestBlock::AlertOff));
+        }
+        let ready = policy_of(&file_with(
+            true,
+            json!({"agent.completed": "builtin:success"}),
+        ));
+        assert_eq!(ready.test_block(Alert::TurnEnded), None);
+        assert_eq!(ready.test_block(Alert::NeedsYou), Some(TestBlock::AlertOff));
     }
 
     #[test]
