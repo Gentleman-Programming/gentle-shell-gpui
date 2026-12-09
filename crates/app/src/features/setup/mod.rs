@@ -767,10 +767,41 @@ fn for_managed_install(id: CheckId, status: Status, fix: Fix, words: &Words) -> 
 }
 
 /// Whether `gentle-shell <args>` would update the Gentle Shell shipped
-/// inside the app (`upgrade`, or `update` of Pi or its packages): the app's
-/// own update replaces that one, never its launcher.
+/// inside the app (`upgrade`, or an `update` that reaches Pi): the app's own
+/// update replaces that one, never its launcher. The packages the user
+/// installed live in its home, not in the app, so `update --extensions`,
+/// `update --extension <source>`, `update <source>` and `update --models`
+/// still run.
 fn refuses_embedded(spec: &pi_rpc::LaunchSpec, args: &[&str]) -> bool {
-    spec.embedded() && matches!(args.first(), Some(&"upgrade" | &"update"))
+    spec.embedded()
+        && match args.split_first() {
+            Some((&"upgrade", _)) => true,
+            Some((&"update", rest)) => update_reaches_pi(rest),
+            _ => false,
+        }
+}
+
+/// Whether `gentle-shell update <rest>` updates Pi itself, as Pi's package
+/// manager reads it: `--self`, `--all`, a `self` or `pi` target, or no
+/// target at all (a bare `update` means Pi). Only a packages target
+/// (`--extensions`, `--extension <source>`, `<source>`, `--models`) leaves
+/// Pi alone.
+fn update_reaches_pi(rest: &[&str]) -> bool {
+    let mut packages_only = false;
+    let mut args = rest.iter();
+    while let Some(&arg) = args.next() {
+        match arg {
+            "--self" | "--all" | "self" | "pi" => return true,
+            "--extensions" | "--models" => packages_only = true,
+            "--extension" => {
+                args.next();
+                packages_only = true;
+            }
+            flag if flag.starts_with('-') => {}
+            _source => packages_only = true,
+        }
+    }
+    !packages_only
 }
 
 /// Blocking: run `gentle-shell <args>` (e.g. `install <source>`) for the
@@ -796,7 +827,16 @@ pub fn run_gentle_shell_refusing(
     refusal: &str,
 ) -> Result<String, String> {
     let spec = crate::features::backend::shell_spec(cwd).map_err(|e| format!("{e:#}"))?;
-    if refuses_embedded(&spec, args) {
+    run_spec_refusing(&spec, args, refusal)
+}
+
+/// [`run_gentle_shell_refusing`] through an already resolved `spec`.
+fn run_spec_refusing(
+    spec: &pi_rpc::LaunchSpec,
+    args: &[&str],
+    refusal: &str,
+) -> Result<String, String> {
+    if refuses_embedded(spec, args) {
         return Err(refusal.to_string());
     }
     let out = spec
@@ -959,8 +999,9 @@ mod tests {
         }
     }
 
-    /// S14: no `upgrade` or `update` (Pi or packages) reaches the Gentle
-    /// Shell shipped inside the app; its packages still install and go.
+    /// S14/S17: neither `upgrade` nor a bare `update` (Pi, inside the app's
+    /// payload) reaches the Gentle Shell shipped inside the app; the
+    /// packages the user installed in its home still install, update and go.
     #[test]
     fn the_embedded_shell_is_never_updated_by_its_launcher() {
         let embedded = test_spec(true);
@@ -968,19 +1009,87 @@ mod tests {
             &["upgrade"][..],
             &["upgrade", "--channel", "main"],
             &["update"],
-            &["update", "--extensions"],
+            &["update", "--force"],
+            &["update", "--self"],
+            &["update", "--all"],
+            &["update", "pi"],
+            &["update", "self", "--extensions"],
+            &["update", "--extensions", "--self"],
         ] {
             assert!(refuses_embedded(&embedded, args), "{args:?}");
-            assert!(!refuses_embedded(&test_spec(false), args), "{args:?}");
         }
         for args in [
-            &["install", "npm:pi-web-access"][..],
+            &["update", "--extensions"][..],
+            &["update", "npm:pi-web-access"],
+            &["update", "--extension", "npm:pi-web-access"],
+            &["update", "--extension", "pi"],
+            &["update", "--models"],
+            &["install", "npm:pi-web-access"],
             &["remove", "npm:pi-web-access"],
             &["setup"],
             &[],
         ] {
             assert!(!refuses_embedded(&embedded, args), "{args:?}");
         }
+    }
+
+    /// S17 (preserved): another Gentle Shell runs every update itself.
+    #[test]
+    fn another_shell_runs_every_update() {
+        let other = test_spec(false);
+        for args in [
+            &["upgrade"][..],
+            &["upgrade", "--channel", "main"],
+            &["update"],
+            &["update", "--extensions"],
+            &["update", "npm:pi-web-access"],
+        ] {
+            assert!(!refuses_embedded(&other, args), "{args:?}");
+        }
+    }
+
+    /// A launch spec whose "launcher" prints the arguments it got and the
+    /// agent home of its env, so a test sees what reached it.
+    #[cfg(unix)]
+    fn echo_spec(embedded: bool) -> pi_rpc::LaunchSpec {
+        let mut spec = test_spec(embedded);
+        spec.program = PathBuf::from("/bin/sh");
+        spec.args = vec![
+            "-c".into(),
+            r#"printf '%s ' "$@"; printf '%s' "$PI_CODING_AGENT_DIR""#.into(),
+            "sh".into(),
+            "--mode".into(),
+            "rpc".into(),
+        ];
+        spec.env = vec![("PI_CODING_AGENT_DIR".into(), "/embedded/agent".into())];
+        spec
+    }
+
+    /// S17: the user's packages update through the embedded launcher, with
+    /// its env (its home); Pi's own update is refused with the given words.
+    #[cfg(unix)]
+    #[test]
+    fn embedded_packages_update_through_its_launcher() {
+        let embedded = echo_spec(true);
+        assert_eq!(
+            run_spec_refusing(&embedded, &["update", "--extensions"], "refused"),
+            Ok("update --extensions /embedded/agent".to_string())
+        );
+        assert_eq!(
+            run_spec_refusing(&embedded, &["update", "npm:pi-web-access"], "refused"),
+            Ok("update npm:pi-web-access /embedded/agent".to_string())
+        );
+        for args in [&["update"][..], &["upgrade"]] {
+            assert_eq!(
+                run_spec_refusing(&embedded, args, "refused"),
+                Err("refused".to_string()),
+                "{args:?}"
+            );
+        }
+        assert_eq!(
+            run_spec_refusing(&echo_spec(false), &["update"], "refused"),
+            Ok("update /embedded/agent".to_string())
+        );
     }
 
     #[test]
