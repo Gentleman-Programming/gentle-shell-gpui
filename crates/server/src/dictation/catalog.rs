@@ -129,9 +129,6 @@ pub struct Model {
     pub languages: &'static [&'static str],
     /// The license the model card declares.
     pub license: &'static str,
-    /// A language hint changes what it writes (transcribe.cpp's model
-    /// docs): with one, detection can prefer the preferred languages.
-    pub language_hint: bool,
 }
 
 impl Model {
@@ -190,7 +187,6 @@ pub const MODELS: &[Model] = &[
             "en", "fr", "de", "it", "es", "pt", "el", "nl", "pl", "zh", "ja", "ko", "vi", "ar",
         ],
         license: "apache-2.0",
-        language_hint: true,
     },
     Model {
         id: "parakeet-tdt-0.6b-v3-q4_k_m",
@@ -206,8 +202,6 @@ pub const MODELS: &[Model] = &[
             "lt", "mt", "pl", "pt", "ro", "ru", "sk", "sl", "es", "sv", "uk",
         ],
         license: "cc-by-4.0",
-        // Takes a hint but writes the same without it (docs/models/parakeet.md).
-        language_hint: false,
     },
     Model {
         id: "whisper-large-v3-turbo-q4_k_m",
@@ -220,7 +214,6 @@ pub const MODELS: &[Model] = &[
         wer_centi: 204,
         languages: WHISPER_V3,
         license: "mit",
-        language_hint: true,
     },
     Model {
         id: "qwen3-asr-0.6b-q4_k_m",
@@ -237,7 +230,6 @@ pub const MODELS: &[Model] = &[
             "hu", "mk",
         ],
         license: "apache-2.0",
-        language_hint: true,
     },
     Model {
         id: "whisper-small-q5_k_m",
@@ -250,7 +242,6 @@ pub const MODELS: &[Model] = &[
         wer_centi: 337,
         languages: WHISPER,
         license: "apache-2.0",
-        language_hint: true,
     },
     Model {
         id: "whisper-base-q5_k_m",
@@ -263,7 +254,6 @@ pub const MODELS: &[Model] = &[
         wer_centi: 519,
         languages: WHISPER,
         license: "apache-2.0",
-        language_hint: true,
     },
 ];
 
@@ -353,27 +343,6 @@ mod tests {
             assert_eq!(bundle.root, format!("transcribe-native-{}", bundle.lane));
             assert!(!bundle.lane.contains("cuda"));
         }
-    }
-
-    /// Parakeet v3 takes a hint but writes the same without it
-    /// (docs/models/parakeet.md of v0.6.0); the others follow it.
-    #[test]
-    fn only_models_a_hint_changes_say_they_take_one() {
-        let takes: Vec<_> = MODELS
-            .iter()
-            .map(|model| (model.id, model.language_hint))
-            .collect();
-        assert_eq!(
-            takes,
-            [
-                ("cohere-transcribe-2.0-nano-q8_0", true),
-                ("parakeet-tdt-0.6b-v3-q4_k_m", false),
-                ("whisper-large-v3-turbo-q4_k_m", true),
-                ("qwen3-asr-0.6b-q4_k_m", true),
-                ("whisper-small-q5_k_m", true),
-                ("whisper-base-q5_k_m", true),
-            ]
-        );
     }
 
     #[test]

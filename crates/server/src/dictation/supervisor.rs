@@ -83,8 +83,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use pi_rpc::remote::dictation::{
     CatalogEntry, Device, DeviceStatus, DictationSettings, DictationStatus, DictationText,
-    DownloadStatus, Engine as EngineKind, EngineState, LanguageAbilities, LoadedStatus,
-    MAX_AUDIO_SAMPLES, SAMPLE_RATE, Style, UnloadAfter,
+    DownloadStatus, Engine as EngineKind, EngineState, LoadedStatus, MAX_AUDIO_SAMPLES,
+    SAMPLE_RATE, Style, UnloadAfter,
 };
 use serde_json::Value;
 
@@ -250,8 +250,7 @@ fn native_bundle(bundle: Option<&'static NativeBundle>) -> Result<&'static Nativ
     })
 }
 
-/// The models offered, as `dictation_catalog` lists them. None can prefer
-/// languages: nothing identifies the language before the model.
+/// The models offered, as `dictation_catalog` lists them.
 pub fn catalog() -> Vec<CatalogEntry> {
     catalog::MODELS
         .iter()
@@ -266,21 +265,10 @@ pub fn catalog() -> Vec<CatalogEntry> {
                 .map(|code| code.to_string())
                 .collect(),
             license: model.license.into(),
-            language_hint: model.language_hint,
+            language_hint: false,
             language_id: false,
         })
         .collect()
-}
-
-/// What the model `id`, loaded advertising `languages` as the codes a hint
-/// may name, can do with languages; nothing identifies the language before
-/// it.
-fn abilities(id: &str, languages: &[String]) -> LanguageAbilities {
-    LanguageAbilities {
-        language_hint: !languages.is_empty()
-            && catalog::model(id).is_some_and(|model| model.language_hint),
-        language_id: false,
-    }
 }
 
 /// How many workers are alive (none or one): a load waits for the last
@@ -688,10 +676,6 @@ impl Dictation {
         {
             state = EngineState::Failed(stuck_reason(pid));
         }
-        let capabilities = match &inner.engine {
-            Engine::Ready { model, loaded, .. } => Some(abilities(model, &loaded.languages)),
-            _ => None,
-        };
         DictationStatus {
             settings: inner.settings.clone(),
             state,
@@ -710,7 +694,7 @@ impl Dictation {
                     memory_total: device.memory_total,
                 })
                 .collect(),
-            capabilities,
+            capabilities: None,
             langid: None,
         }
     }
@@ -869,7 +853,7 @@ impl Dictation {
                 text: transcript.text,
                 ms: transcript.ms,
                 audio_ms: u64::try_from(audio.as_millis()).unwrap_or(u64::MAX),
-                language: transcript.language,
+                language: None,
             });
         }
     }

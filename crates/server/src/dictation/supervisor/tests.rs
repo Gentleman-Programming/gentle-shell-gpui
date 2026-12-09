@@ -86,12 +86,10 @@ fn install(state: &Path, id: &str) {
 }
 
 /// A stand-in worker, the `$SPAWN`th started. It lists one CPU, says
-/// `loaded` after `$LOAD_DELAY` seconds (with `$LANGUAGES`, a JSON list,
-/// as the codes a hint may name), then answers each run with
-/// `<samples> <language or auto> <style>` (the reply's `language` is the
-/// run's) after `$RUN_DELAY` seconds; the runs of start number `$CRASH_ON`
-/// end it instead. Started with `--list-devices`, it lists the CPU and
-/// ends.
+/// `loaded` after `$LOAD_DELAY` seconds, then answers each run with
+/// `<samples> <language or auto> <style>` after `$RUN_DELAY` seconds; the
+/// runs of start number `$CRASH_ON` end it instead. Started with
+/// `--list-devices`, it lists the CPU and ends.
 ///
 /// With `$DIR` it signals there: `pid-<start>` (its process id) and
 /// `args-<start>` (its arguments) as it starts, `overlap` if a worker
@@ -131,7 +129,7 @@ if [ -n "${DIR:-}" ]; then
 fi
 listed "${LOAD_GATE:-}" "$SPAWN" && gate "load-$SPAWN"
 sleep "${LOAD_DELAY:-0}"
-printf '%s\n' "$devices" '{"type":"loaded","backend":"cpu","device":"Test CPU","ms":5,"warmupMs":2'"${LANGUAGES:+,\"languages\":$LANGUAGES}"'}'
+printf '%s\n' "$devices" '{"type":"loaded","backend":"cpu","device":"Test CPU","ms":5,"warmupMs":2}'
 run=0
 while IFS= read -r header; do
   run=$((run + 1))
@@ -156,7 +154,7 @@ while IFS= read -r header; do
   elif listed "${BACKEND_ON:-}" "$SPAWN-$run"; then
     printf '{"type":"error","id":%s,"message":"vulkan: device lost","backend":true}\n' "$id"
   else
-    printf '{"type":"text","id":%s,"text":"%s %s %s","ms":1%s}\n' "$id" "$samples" "${language:-auto}" "${style:-verbatim}" "${language:+,\"language\":\"$language\"}"
+    printf '{"type":"text","id":%s,"text":"%s %s %s","ms":1}\n' "$id" "$samples" "${language:-auto}" "${style:-verbatim}"
   fi
 done
 "#;
@@ -1693,71 +1691,6 @@ fn the_catalog_lists_every_model_with_its_size_and_error_rate() {
     assert_eq!(base.wer_centi, 519);
     assert!(base.languages.iter().any(|code| code == "es"));
     assert_eq!(base.license, "apache-2.0");
-    // Whisper follows a hint; Parakeet v3 writes the same with or without
-    // one. Neither can prefer languages: nothing identifies them first.
-    assert!(base.language_hint && !base.language_id);
-    let parakeet = entries
-        .iter()
-        .find(|entry| entry.id == "parakeet-tdt-0.6b-v3-q4_k_m")
-        .unwrap();
-    assert!(!parakeet.language_hint && !parakeet.language_id);
-}
-
-/// What a loaded model can do with languages: a hint needs the model to
-/// advertise codes and to follow one; nothing identifies the language
-/// before it.
-#[test]
-fn a_loaded_models_language_abilities_follow_its_codes_and_its_catalog_entry() {
-    let codes = vec!["en".to_string(), "es".to_string()];
-    let able = |id, languages: &[String]| {
-        let abilities = abilities(id, languages);
-        (abilities.language_hint, abilities.language_id)
-    };
-    assert_eq!(able(BASE, &codes), (true, false));
-    assert_eq!(able(BASE, &[]), (false, false));
-    assert_eq!(able("parakeet-tdt-0.6b-v3-q4_k_m", &codes), (false, false));
-    assert_eq!(able("not-a-model", &codes), (false, false));
-}
-
-/// The status says what the loaded model can do with languages: nothing
-/// while none is loaded; a hint once it loads advertising codes.
-#[cfg(unix)]
-#[test]
-fn the_status_says_what_the_loaded_model_can_do_with_languages() {
-    let (_scratch, dictation, _signals, _spawned) = staged(
-        "abilities",
-        json!({}),
-        &[("LANGUAGES", r#"["en","es"]"#)],
-        |_| {},
-    );
-    assert_eq!(dictation.status().capabilities, None);
-    dictation.preload().unwrap();
-    let loaded = wait_for(&dictation, |status| status.state == EngineState::Loaded);
-    let abilities = |hint, id| {
-        Some(LanguageAbilities {
-            language_hint: hint,
-            language_id: id,
-        })
-    };
-    assert_eq!(loaded.capabilities, abilities(true, false));
-    dictation.unload();
-    assert_eq!(dictation.status().capabilities, None);
-}
-
-/// A worker that advertises no codes takes no hint.
-#[cfg(unix)]
-#[test]
-fn a_model_that_advertises_no_languages_takes_no_hint() {
-    let (_scratch, dictation, _signals, _spawned) = staged("no-languages", json!({}), &[], |_| {});
-    dictation.preload().unwrap();
-    let loaded = wait_for(&dictation, |status| status.state == EngineState::Loaded);
-    assert_eq!(
-        loaded.capabilities,
-        Some(LanguageAbilities {
-            language_hint: false,
-            language_id: false,
-        })
-    );
 }
 
 /// An invalid preferred list is refused with why, and keeps the file.

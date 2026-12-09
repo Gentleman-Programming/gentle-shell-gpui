@@ -47,7 +47,6 @@ const FEATURE_TRANSCRIPT_STYLE: c_int = 11;
 const ABI_MODEL_LOAD_PARAMS: c_int = 0;
 const ABI_SESSION_PARAMS: c_int = 1;
 const ABI_RUN_PARAMS: c_int = 2;
-const ABI_CAPABILITIES: c_int = 4;
 const ABI_DEVICE_INFO: c_int = 13;
 const ABI_BACKEND_INIT_PARAMS: c_int = 15;
 const LOG_WARN: c_int = 2;
@@ -112,30 +111,10 @@ struct BackendInitParams {
     allowed_backends: u32,
 }
 
-/// `struct transcribe_capabilities`.
-#[repr(C)]
-struct Capabilities {
-    struct_size: u64,
-    native_sample_rate: i32,
-    n_languages: c_int,
-    languages: *const *const c_char,
-    max_timestamp_kind: c_int,
-    supports_language_detect: bool,
-    supports_translate: bool,
-    supports_streaming: bool,
-    supports_spec_decode: bool,
-    max_audio_ms: i64,
-    n_translate_target_languages: c_int,
-    translate_target_languages: *const *const c_char,
-}
-
 type LogCallback = extern "C" fn(c_int, *const c_char, *mut c_void);
 
 /// The library's functions this module calls, copied out of it once. They
 /// stay valid because the library is never unloaded (see [`Engine::open`]).
-/// Those about languages come in a part of their own, left out (with why)
-/// when the library lacks one of its functions or its structs differ from
-/// ours: dictation then works without it.
 struct Api {
     version: unsafe extern "C" fn() -> *const c_char,
     abi_struct_size: unsafe extern "C" fn(c_int) -> usize,
@@ -163,17 +142,6 @@ struct Api {
     run: unsafe extern "C" fn(*mut c_void, *const f32, c_int, *const RunParams) -> c_int,
     full_text: unsafe extern "C" fn(*const c_void) -> *const c_char,
     session_free: unsafe extern "C" fn(*mut c_void),
-    /// The codes a model takes as a hint, and the language it detected;
-    /// else why not.
-    languages: Result<LanguageApi, String>,
-}
-
-/// What a model can do with languages (`transcribe_capabilities`) and the
-/// language it detected.
-struct LanguageApi {
-    capabilities_init: unsafe extern "C" fn(*mut Capabilities),
-    model_get_capabilities: unsafe extern "C" fn(*const c_void, *mut Capabilities) -> c_int,
-    detected_language: unsafe extern "C" fn(*const c_void) -> *const c_char,
 }
 
 /// transcribe.cpp, loaded from one bundle folder with its backends
@@ -214,25 +182,16 @@ impl Engine {
         // The backends it registers can't be unloaded safely, and the
         // functions in `api` point into it: it stays for the process.
         std::mem::forget(library);
-        let mut engine = Engine { api, dir };
+        let engine: &'static Engine = Box::leak(Box::new(Engine { api, dir }));
         engine.check()?;
-        // Said once: the engine is opened once per worker.
-        if let Err(why) = &engine.api.languages {
-            let _ = writeln!(
-                std::io::stderr(),
-                "dictation worker: no language hints: {why}"
-            );
-        }
-        let engine: &'static Engine = Box::leak(Box::new(engine));
         engine.start()?;
         *opened = Some(engine);
         Ok(engine)
     }
 
     /// Refuse a library that isn't [`VERSION`] or whose structs differ in
-    /// size from ours; a part about languages whose structs differ is left
-    /// out, saying why.
-    fn check(&mut self) -> Result<()> {
+    /// size from ours.
+    fn check(&self) -> Result<()> {
         // SAFETY: `transcribe_version` takes nothing and returns a pointer to
         // a static NUL-terminated string (or, defensively, NULL).
         let version = unsafe { text((self.api.version)()) }.unwrap_or_default();
@@ -242,23 +201,43 @@ impl Engine {
                 self.dir.display()
             );
         }
-        let sizes = self.api.abi_struct_size;
-        // SAFETY: `transcribe_abi_struct_size` only reads its integer
-        // argument; an unknown id returns 0.
-        let theirs = |which| unsafe { sizes(which) };
-        let differs = |layouts: &[Layout]| {
-            mismatch(layouts, theirs).map(|why| {
-                format!(
-                    "transcribe.cpp {VERSION} in {} does not match this build: {why}",
+        for (which, name, ours) in [
+            (
+                ABI_MODEL_LOAD_PARAMS,
+                "transcribe_model_load_params",
+                size_of::<ModelLoadParams>(),
+            ),
+            (
+                ABI_SESSION_PARAMS,
+                "transcribe_session_params",
+                size_of::<SessionParams>(),
+            ),
+            (
+                ABI_RUN_PARAMS,
+                "transcribe_run_params",
+                size_of::<RunParams>(),
+            ),
+            (
+                ABI_DEVICE_INFO,
+                "transcribe_device_info",
+                size_of::<DeviceInfo>(),
+            ),
+            (
+                ABI_BACKEND_INIT_PARAMS,
+                "transcribe_backend_init_params",
+                size_of::<BackendInitParams>(),
+            ),
+        ] {
+            // SAFETY: `transcribe_abi_struct_size` only reads its integer
+            // argument; an unknown id returns 0.
+            let theirs = unsafe { (self.api.abi_struct_size)(which) };
+            if theirs != ours {
+                bail!(
+                    "transcribe.cpp {VERSION} in {} does not match this build: \
+                     struct {name} is {theirs} bytes there and {ours} here",
                     self.dir.display()
-                )
-            })
-        };
-        if let Some(why) = differs(&REQUIRED) {
-            bail!(why);
-        }
-        if let (Ok(_), Some(why)) = (&self.api.languages, differs(&LANGUAGE_LAYOUTS)) {
-            self.api.languages = Err(why);
+                );
+            }
         }
         Ok(())
     }
@@ -563,49 +542,6 @@ impl Session {
         let text = unsafe { text((api.full_text)(self.handle.as_ptr())) };
         Ok(text.unwrap_or_default().trim().to_string())
     }
-
-    /// The language the model says it detected on the last run; `None`
-    /// when it was told one, or reports none.
-    pub fn detected_language(&self) -> Option<String> {
-        let languages = self.engine.api.languages.as_ref().ok()?;
-        // SAFETY: the session is live; the string belongs to it until the
-        // next run and is copied here.
-        unsafe { text((languages.detected_language)(self.handle.as_ptr())) }
-    }
-
-    /// The language codes a hint may name, as the model advertises them
-    /// (empty: it advertises none, or this library can't say, so it takes
-    /// no hint).
-    pub fn languages(&self) -> Result<Vec<String>> {
-        let api = &self.engine.api;
-        let Ok(languages) = &api.languages else {
-            // Said when the engine opened.
-            return Ok(Vec::new());
-        };
-        // SAFETY: the struct's size was checked against the library's; its
-        // `_init` fills every field, then the library fills it from the
-        // session's live model.
-        let (status, caps) = unsafe {
-            let mut caps = std::mem::MaybeUninit::<Capabilities>::zeroed();
-            (languages.capabilities_init)(caps.as_mut_ptr());
-            let status = (languages.model_get_capabilities)(
-                (api.get_model)(self.handle.as_ptr()),
-                caps.as_mut_ptr(),
-            );
-            (status, caps.assume_init())
-        };
-        self.engine
-            .ok(status, "could not read what the model can do")?;
-        let count = usize::try_from(caps.n_languages).unwrap_or_default();
-        if caps.languages.is_null() {
-            return Ok(Vec::new());
-        }
-        Ok((0..count)
-            // SAFETY: `languages` holds `n_languages` NUL-terminated codes
-            // owned by the model, which lives as long as the session.
-            .filter_map(|index| unsafe { text(*caps.languages.add(index)) })
-            .collect())
-    }
 }
 
 impl Drop for Session {
@@ -616,150 +552,59 @@ impl Drop for Session {
     }
 }
 
-/// Finds a function of the library by its NUL-terminated name: its
-/// address, or why not.
-type Lookup<'a> = &'a dyn Fn(&[u8]) -> Result<*mut c_void>;
-
 impl Api {
-    /// The functions of `library`, opened from `path`. A missing one is
-    /// named once: the loader's own words (which name it again, or only
-    /// say it wasn't found) are left out.
+    /// The functions of `library`, opened from `path`.
     fn resolve(library: &Library, path: &Path) -> Result<Self> {
-        let lookup = |name: &[u8]| {
-            // SAFETY: only the symbol's address is read; it is cast to the
-            // header's type of `name` by `function`.
-            unsafe { library.get::<*mut c_void>(name) }
-                .map(|address| *address)
-                .map_err(|_| {
-                    let name = String::from_utf8_lossy(&name[..name.len() - 1]);
-                    anyhow!("{} has no function {name}", path.display())
-                })
-        };
-        Self::find(&lookup)
-    }
-
-    /// The functions `lookup` finds: those about languages may be missing;
-    /// any other is needed.
-    fn find(lookup: Lookup<'_>) -> Result<Self> {
-        let f = |name: &[u8]| function_address(lookup, name);
-        // SAFETY (each `function`): the type asked for is the field's, the
-        // `unsafe extern "C" fn` type of the header's declaration of that
-        // name.
-        unsafe {
-            Ok(Self {
-                version: function(f(b"transcribe_version\0")?),
-                abi_struct_size: function(f(b"transcribe_abi_struct_size\0")?),
-                status_string: function(f(b"transcribe_status_string\0")?),
-                log_set: function(f(b"transcribe_log_set\0")?),
-                backend_init_params_init: function(f(b"transcribe_backend_init_params_init\0")?),
-                init_backends_ex: function(f(b"transcribe_init_backends_ex\0")?),
-                device_count: function(f(b"transcribe_device_count\0")?),
-                device_get: function(f(b"transcribe_device_get\0")?),
-                device_info_init: function(f(b"transcribe_device_info_init\0")?),
-                device_get_info: function(f(b"transcribe_device_get_info\0")?),
-                model_load_params_init: function(f(b"transcribe_model_load_params_init\0")?),
-                session_params_init: function(f(b"transcribe_session_params_init\0")?),
-                run_params_init: function(f(b"transcribe_run_params_init\0")?),
-                open: function(f(b"transcribe_open\0")?),
-                get_model: function(f(b"transcribe_get_model\0")?),
-                model_supports: function(f(b"transcribe_model_supports\0")?),
-                model_backend: function(f(b"transcribe_model_backend\0")?),
-                model_device: function(f(b"transcribe_model_device\0")?),
-                run: function(f(b"transcribe_run\0")?),
-                full_text: function(f(b"transcribe_full_text\0")?),
-                session_free: function(f(b"transcribe_session_free\0")?),
-                languages: LanguageApi::find(lookup).map_err(|why| format!("{why:#}")),
-            })
-        }
+        Ok(Self {
+            version: symbol(library, path, b"transcribe_version\0")?,
+            abi_struct_size: symbol(library, path, b"transcribe_abi_struct_size\0")?,
+            status_string: symbol(library, path, b"transcribe_status_string\0")?,
+            log_set: symbol(library, path, b"transcribe_log_set\0")?,
+            backend_init_params_init: symbol(
+                library,
+                path,
+                b"transcribe_backend_init_params_init\0",
+            )?,
+            init_backends_ex: symbol(library, path, b"transcribe_init_backends_ex\0")?,
+            device_count: symbol(library, path, b"transcribe_device_count\0")?,
+            device_get: symbol(library, path, b"transcribe_device_get\0")?,
+            device_info_init: symbol(library, path, b"transcribe_device_info_init\0")?,
+            device_get_info: symbol(library, path, b"transcribe_device_get_info\0")?,
+            model_load_params_init: symbol(library, path, b"transcribe_model_load_params_init\0")?,
+            session_params_init: symbol(library, path, b"transcribe_session_params_init\0")?,
+            run_params_init: symbol(library, path, b"transcribe_run_params_init\0")?,
+            open: symbol(library, path, b"transcribe_open\0")?,
+            get_model: symbol(library, path, b"transcribe_get_model\0")?,
+            model_supports: symbol(library, path, b"transcribe_model_supports\0")?,
+            model_backend: symbol(library, path, b"transcribe_model_backend\0")?,
+            model_device: symbol(library, path, b"transcribe_model_device\0")?,
+            run: symbol(library, path, b"transcribe_run\0")?,
+            full_text: symbol(library, path, b"transcribe_full_text\0")?,
+            session_free: symbol(library, path, b"transcribe_session_free\0")?,
+        })
     }
 }
 
-impl LanguageApi {
-    fn find(lookup: Lookup<'_>) -> Result<Self> {
-        let f = |name: &[u8]| function_address(lookup, name);
-        // SAFETY: as in `Api::find`.
-        unsafe {
-            Ok(Self {
-                capabilities_init: function(f(b"transcribe_capabilities_init\0")?),
-                model_get_capabilities: function(f(b"transcribe_model_get_capabilities\0")?),
-                detected_language: function(f(b"transcribe_detected_language\0")?),
-            })
-        }
-    }
-}
-
-/// The address of the function named `name` (NUL-terminated), as `lookup`
-/// finds it; NULL is none. Its version is not known yet, so a missing one
-/// is told against the file.
-fn function_address(lookup: Lookup<'_>, name: &[u8]) -> Result<*mut c_void> {
-    let address = lookup(name)?;
-    if address.is_null() {
-        let name = String::from_utf8_lossy(&name[..name.len() - 1]);
-        bail!("the library's function {name} is NULL");
-    }
-    Ok(address)
-}
-
-/// A function's address as the function pointer type `T`.
-///
-/// # Safety
-///
-/// `T` is the `unsafe extern "C" fn` type of the function at `address`,
-/// which stays loaded for as long as the result is used (the library is,
-/// for the process).
-unsafe fn function<T: Copy>(address: *mut c_void) -> T {
+/// A function of `library` (opened from `path`) by its NUL-terminated
+/// `name`, typed as the field it is stored in, which mirrors the header's
+/// declaration. Its version is not known yet, so a missing one is told
+/// against the file, naming the function once; one found at NULL is
+/// refused rather than called.
+fn symbol<T: Copy>(library: &Library, path: &Path, name: &[u8]) -> Result<T> {
     const { assert!(size_of::<T>() == size_of::<*mut c_void>()) };
-    // SAFETY: same size, checked above; the type is the caller's promise.
-    unsafe { std::mem::transmute_copy::<*mut c_void, T>(&address) }
-}
-
-/// A struct this view has: its `transcribe_abi_struct` id, its name, and
-/// its size here.
-type Layout = (c_int, &'static str, usize);
-
-/// The structs dictation can't do without.
-const REQUIRED: [Layout; 5] = [
-    (
-        ABI_MODEL_LOAD_PARAMS,
-        "transcribe_model_load_params",
-        size_of::<ModelLoadParams>(),
-    ),
-    (
-        ABI_SESSION_PARAMS,
-        "transcribe_session_params",
-        size_of::<SessionParams>(),
-    ),
-    (
-        ABI_RUN_PARAMS,
-        "transcribe_run_params",
-        size_of::<RunParams>(),
-    ),
-    (
-        ABI_DEVICE_INFO,
-        "transcribe_device_info",
-        size_of::<DeviceInfo>(),
-    ),
-    (
-        ABI_BACKEND_INIT_PARAMS,
-        "transcribe_backend_init_params",
-        size_of::<BackendInitParams>(),
-    ),
-];
-
-/// The structs of [`LanguageApi`].
-const LANGUAGE_LAYOUTS: [Layout; 1] = [(
-    ABI_CAPABILITIES,
-    "transcribe_capabilities",
-    size_of::<Capabilities>(),
-)];
-
-/// The first of `layouts` whose size the library reports (`theirs`)
-/// differs from ours, told.
-fn mismatch(layouts: &[Layout], theirs: impl Fn(c_int) -> usize) -> Option<String> {
-    layouts.iter().find_map(|&(which, name, ours)| {
-        let theirs = theirs(which);
-        (theirs != ours).then(|| format!("struct {name} is {theirs} bytes there and {ours} here"))
-    })
+    let shown = || String::from_utf8_lossy(&name[..name.len() - 1]).into_owned();
+    // SAFETY: the symbol's address is read as a plain pointer, never called.
+    let address = unsafe { library.get::<*mut c_void>(name) }
+        .map(|address| *address)
+        .map_err(|_| anyhow!("{} has no function {}", path.display(), shown()))?;
+    if address.is_null() {
+        bail!("the library's function {} is NULL", shown());
+    }
+    // SAFETY: same size, checked above; every `T` asked for is the
+    // `unsafe extern "C" fn` type of the header's declaration of `name`, and
+    // the pointer is used only while the library stays loaded, which is for
+    // the process.
+    Ok(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&address) })
 }
 
 /// Open the library file. On Windows its dependent DLLs (`ggml*.dll`) are
@@ -900,17 +745,6 @@ mod tests {
         );
     }
 
-    /// Our view of the struct added for languages has the size
-    /// transcribe.cpp 0.6.0 reports for it on 64-bit targets (its
-    /// `transcribe_abi_struct_size`, read from the v0.6.0 bundle), and the
-    /// id its headers give.
-    #[cfg(target_pointer_width = "64")]
-    #[test]
-    fn the_language_structs_match_transcribe_cpp_0_6_0() {
-        assert_eq!(size_of::<Capabilities>(), 56);
-        assert_eq!(ABI_CAPABILITIES, 4);
-    }
-
     #[test]
     fn device_types_unknown_to_this_view_are_never_taken_for_a_gpu() {
         for (raw, expected) in [
@@ -949,9 +783,8 @@ mod tests {
         assert_eq!(devices, vec![device(0), device(3)]);
     }
 
-    /// A library without one of the functions is told by its path (its
-    /// version isn't known yet), naming the function once: the loader's
-    /// own words, which name it again, are left out (T9t.4).
+    /// A library without one of the functions is told by its path: its
+    /// version isn't known yet.
     #[cfg(unix)]
     #[test]
     fn a_missing_function_names_the_library_file() {
@@ -960,152 +793,10 @@ mod tests {
         let Err(error) = Api::resolve(&this, path) else {
             panic!("this test program has transcribe.cpp's functions");
         };
+        // Named once, without the loader's own words after it.
         assert_eq!(
             format!("{error:#}"),
             "/bundle/libtranscribe.so has no function transcribe_version"
-        );
-    }
-
-    /// Stands in for every function of a library in these tests: it is
-    /// never called, only told apart from none.
-    extern "C" fn never() {}
-
-    extern "C" fn version() -> *const c_char {
-        c"0.6.0".as_ptr()
-    }
-
-    /// Our size of each struct.
-    fn ours(which: c_int) -> usize {
-        REQUIRED
-            .iter()
-            .chain(&LANGUAGE_LAYOUTS)
-            .find(|layout| layout.0 == which)
-            .map_or(0, |layout| layout.2)
-    }
-
-    extern "C" fn sizes_as_ours(which: c_int) -> usize {
-        ours(which)
-    }
-
-    /// A library whose `transcribe_run_params` grew.
-    extern "C" fn run_params_grew(which: c_int) -> usize {
-        if which == ABI_RUN_PARAMS {
-            ours(which) + 8
-        } else {
-            ours(which)
-        }
-    }
-
-    /// The functions of a library that has all but those `missing` says
-    /// (by name), with `sizes` as its `transcribe_abi_struct_size`.
-    fn api(missing: impl Fn(&str) -> bool, sizes: extern "C" fn(c_int) -> usize) -> Result<Api> {
-        let lookup = |name: &[u8]| {
-            let name = std::str::from_utf8(&name[..name.len() - 1]).unwrap();
-            if missing(name) {
-                bail!("/bundle/libtranscribe.so has no function {name}");
-            }
-            Ok(match name {
-                "transcribe_version" => version as *mut c_void,
-                "transcribe_abi_struct_size" => sizes as *mut c_void,
-                _ => never as *mut c_void,
-            })
-        };
-        Api::find(&lookup)
-    }
-
-    fn checked(api: Api) -> Result<Engine> {
-        let mut engine = Engine {
-            api,
-            dir: "/bundle".into(),
-        };
-        engine.check().map(|()| engine)
-    }
-
-    /// A library whose `transcribe_capabilities` grew.
-    extern "C" fn capabilities_grew(which: c_int) -> usize {
-        if which == ABI_CAPABILITIES {
-            ours(which) + 8
-        } else {
-            ours(which)
-        }
-    }
-
-    /// T9t.5 (verify mxf1ani9): a `transcribe_capabilities` of another size
-    /// leaves language hints out.
-    #[test]
-    fn a_capabilities_struct_of_another_size_leaves_language_hints_out() {
-        let engine = checked(api(|_| false, capabilities_grew).unwrap()).unwrap();
-        let why = engine.api.languages.as_ref().err().unwrap();
-        assert!(why.contains("struct transcribe_capabilities is"), "{why}");
-    }
-
-    /// The functions of a library that has them all, the one named `skip`
-    /// found at NULL.
-    fn null_at(skip: &'static str) -> impl Fn(&[u8]) -> Result<*mut c_void> {
-        move |name: &[u8]| {
-            let name = std::str::from_utf8(&name[..name.len() - 1]).unwrap();
-            Ok(match name {
-                _ if name == skip => std::ptr::null_mut(),
-                "transcribe_version" => version as *mut c_void,
-                "transcribe_abi_struct_size" => sizes_as_ours as *mut c_void,
-                _ => never as *mut c_void,
-            })
-        }
-    }
-
-    /// T9t.5 (verify mxf1ani9): a language function found at NULL leaves
-    /// its part out; a needed one at NULL refuses the library.
-    #[test]
-    fn a_null_language_function_leaves_its_part_out_and_a_null_needed_one_refuses() {
-        let engine = checked(Api::find(&null_at("transcribe_detected_language")).unwrap()).unwrap();
-        assert_eq!(
-            engine.api.languages.as_ref().err().map(String::as_str),
-            Some("the library's function transcribe_detected_language is NULL")
-        );
-        let Err(error) = Api::find(&null_at("transcribe_run")) else {
-            panic!("transcribe_run at NULL is refused");
-        };
-        assert_eq!(
-            error.to_string(),
-            "the library's function transcribe_run is NULL"
-        );
-    }
-
-    /// T9s.1 (R3-001): a library without what a model can do with
-    /// languages still opens; only that part is left out, saying why. Any
-    /// other function is needed.
-    #[test]
-    fn a_library_missing_a_language_function_still_opens_without_that_part() {
-        let engine =
-            checked(api(|name| name == "transcribe_detected_language", sizes_as_ours).unwrap())
-                .unwrap();
-        assert_eq!(
-            engine.api.languages.as_ref().err().map(String::as_str),
-            Some("/bundle/libtranscribe.so has no function transcribe_detected_language")
-        );
-        let Err(error) = api(|name| name == "transcribe_run", sizes_as_ours) else {
-            panic!("transcribe_run is needed");
-        };
-        assert_eq!(
-            error.to_string(),
-            "/bundle/libtranscribe.so has no function transcribe_run"
-        );
-    }
-
-    /// T9s.1 (R3-001): structs of the sizes ours have keep every part; one
-    /// dictation needs of another size refuses the library.
-    #[test]
-    fn a_language_struct_of_another_size_leaves_its_part_out() {
-        let all = checked(api(|_| false, sizes_as_ours).unwrap()).unwrap();
-        assert!(all.api.languages.is_ok());
-        let Err(error) = checked(api(|_| false, run_params_grew).unwrap()) else {
-            panic!("run params of another size are refused");
-        };
-        assert!(
-            error
-                .to_string()
-                .contains("struct transcribe_run_params is"),
-            "{error}"
         );
     }
 

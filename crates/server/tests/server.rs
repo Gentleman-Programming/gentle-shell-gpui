@@ -2948,11 +2948,7 @@ fn dictation_answers_this_machines_clients_and_keeps_what_they_set() {
     local.send(&relay::dictation_action("catalog")).unwrap();
     let models = relay::parse_dictation_catalog(&next(&local, "dictation_catalog")).unwrap();
     assert_eq!(models.len(), 6);
-    let base = models
-        .iter()
-        .find(|model| model.id == "whisper-base-q5_k_m")
-        .unwrap();
-    assert!(base.language_hint && !base.language_id);
+    assert!(models.iter().any(|model| model.id == "whisper-base-q5_k_m"));
 
     // Refused, with why; a transcription's refusal carries its id.
     let transcribe = |audio: Value| json!({"type": "dictation", "action": "transcribe", "id": "t1", "audio": audio});

@@ -140,8 +140,7 @@ fn spoken(samples: usize) -> String {
 fn heard(samples: usize) -> (u16, Value) {
     (
         200,
-        json!({"text": format!("{samples} auto verbatim"), "ms": 1, "audioMs": samples / 16,
-            "language": null}),
+        json!({"text": format!("{samples} auto verbatim"), "ms": 1, "audioMs": samples / 16}),
     )
 }
 
@@ -177,8 +176,8 @@ fn until(what: &str, holds: impl Fn() -> bool) {
 }
 
 /// The phone's audio goes to the host's dictation and comes back as text
-/// (in the language it asks for, else the setting's, which the answer
-/// says); a preload is answered at once; and nothing of the audio is kept.
+/// (in the language it asks for, else the setting's); a preload is
+/// answered at once; and nothing of the audio is kept.
 #[cfg(unix)]
 #[test]
 fn the_phones_audio_comes_back_as_text_and_none_of_it_is_kept() {
@@ -200,7 +199,7 @@ fn the_phones_audio_comes_back_as_text_and_none_of_it_is_kept() {
         phone.post("/api/transcribe", &own, &spanish),
         (
             200,
-            json!({"text": "3200 es verbatim", "ms": 1, "audioMs": 200, "language": "es"})
+            json!({"text": "3200 es verbatim", "ms": 1, "audioMs": 200})
         )
     );
     assert_eq!(spawned.load(Ordering::SeqCst), 1, "one worker, preloaded");

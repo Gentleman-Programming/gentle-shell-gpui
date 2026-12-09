@@ -16,9 +16,7 @@
 //!                    "kind","type","memoryTotal"}]}     first, then on request
 //!                  {"type":"loaded","backend":"Vulkan1","device":"…","ms":812,
 //!                    "warmupMs":95}                      (+ "fallback":"cpu","reason":"…")
-//!                    (+ "languages":["en",…]: the codes a hint may name)
 //!                  {"type":"text","id":1,"text":"…","ms":140}
-//!                    (+ "language":"en": the one it was told, else detected)
 //!                  {"type":"error","id":1,"message":"…"}        that run failed
 //!                    (+ "backend":true: the GPU's backend failed it, the CPU may not)
 //!                  {"type":"rejected","id":4|null,"message":"…"} a request it can't act on
@@ -41,9 +39,6 @@
 //! The style is applied where the model supports it (transcribe.cpp's
 //! `TRANSCRIBE_FEATURE_TRANSCRIPT_STYLE`); elsewhere the model's own is
 //! kept.
-//!
-//! A run with no `language` leaves it to the model. The `text` reply says
-//! the language the model was told, else the one it reports it detected.
 //!
 //! `dictation-worker --list-devices --native <dir>` loads no model: it
 //! tells the devices and ends.
@@ -200,15 +195,11 @@ pub enum Reply {
         warmup_ms: u64,
         /// Why it runs on the CPU instead of the GPU asked for.
         fallback: Option<String>,
-        /// The codes a language hint may name; empty: it takes none.
-        languages: Vec<String>,
     },
     Text {
         id: u64,
         text: String,
         ms: u64,
-        /// The language the model was told, else the one it detected.
-        language: Option<String>,
     },
     /// A run that failed (`id`), or the worker's own failure (`None`),
     /// after which it ends.
@@ -401,7 +392,6 @@ pub fn encode_reply(reply: &Reply) -> String {
             ms,
             warmup_ms,
             fallback,
-            languages,
         } => {
             let mut value = json!({
                 "type": "loaded", "backend": backend, "device": device, "ms": ms,
@@ -411,23 +401,9 @@ pub fn encode_reply(reply: &Reply) -> String {
                 value["fallback"] = json!("cpu");
                 value["reason"] = json!(reason);
             }
-            if !languages.is_empty() {
-                value["languages"] = json!(languages);
-            }
             value
         }
-        Reply::Text {
-            id,
-            text,
-            ms,
-            language,
-        } => {
-            let mut value = json!({"type": "text", "id": id, "text": text, "ms": ms});
-            if let Some(language) = language {
-                value["language"] = json!(language);
-            }
-            value
-        }
+        Reply::Text { id, text, ms } => json!({"type": "text", "id": id, "text": text, "ms": ms}),
         Reply::Error {
             id,
             message,
@@ -472,34 +448,16 @@ pub fn decode_reply(line: &str) -> Result<Reply, String> {
                 }
                 Some(_) => return Err("a loaded reply can only fall back to cpu".into()),
             };
-            let languages = match value.get("languages") {
-                None | Some(Value::Null) => Vec::new(),
-                Some(codes) => codes
-                    .as_array()
-                    .and_then(|codes| {
-                        codes
-                            .iter()
-                            .map(|code| code.as_str().map(String::from))
-                            .collect::<Option<Vec<_>>>()
-                    })
-                    .ok_or("a loaded reply's languages must be a list of codes")?,
-            };
             Ok(Reply::Loaded {
                 backend,
                 device,
                 ms,
                 warmup_ms,
                 fallback,
-                languages,
             })
         }
         Some("text") => match (number("id"), text("text"), number("ms")) {
-            (Some(id), Some(text), Some(ms)) => Ok(Reply::Text {
-                id,
-                text,
-                ms,
-                language: text_or_none(&value, "language"),
-            }),
+            (Some(id), Some(text), Some(ms)) => Ok(Reply::Text { id, text, ms }),
             _ => Err("a text reply needs id, text and ms".into()),
         },
         Some("error") => Ok(Reply::Error {
@@ -528,15 +486,6 @@ pub fn decode_reply(line: &str) -> Result<Reply, String> {
         Some(other) => Err(format!("unknown reply type {other:?}")),
         None => Err("unknown reply type".into()),
     }
-}
-
-/// `value[key]` when it is text that isn't empty.
-fn text_or_none(value: &Value, key: &str) -> Option<String> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-        .map(String::from)
 }
 
 fn json_object(line: &str) -> Option<Value> {
@@ -755,10 +704,6 @@ fn serve(args: &WorkerArgs, input: &mut impl BufRead, output: &mut impl Write) -
         |gpu| engine.load(&args.model, gpu, args.threads),
         |session| session.run(&silence, None, Style::Verbatim).map(drop),
     )?;
-    let languages = session.languages().unwrap_or_else(|error| {
-        eprintln!("dictation worker: {error:#}; no language hints");
-        Vec::new()
-    });
     send(
         output,
         &Reply::Loaded {
@@ -767,16 +712,10 @@ fn serve(args: &WorkerArgs, input: &mut impl BufRead, output: &mut impl Write) -
             ms: ready.ms,
             warmup_ms: ready.warmup_ms,
             fallback: ready.fallback,
-            languages,
         },
     )?;
     answer(input, output, &devices, |pcm, language, style| {
-        let text = session.run(pcm, language, style)?;
-        // The language the model was told, else the one it detected.
-        let language = language
-            .map(String::from)
-            .or_else(|| session.detected_language());
-        Ok(Said { text, language })
+        session.run(pcm, language, style)
     })?;
     Ok(())
 }
@@ -846,22 +785,13 @@ fn get_ready<S>(
     Ok((session, ready))
 }
 
-/// What a run gave: its text, and its language when known.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Said {
-    text: String,
-    language: Option<String>,
-}
-
-type Ran = Result<Said, ffi::Failure>;
-
 /// Answer each request on `input` until it ends, transcribing runs with
 /// `transcribe`; a run its backend failed says so.
 fn answer(
     input: &mut impl BufRead,
     output: &mut impl Write,
     devices: &[EngineDevice],
-    mut transcribe: impl FnMut(&[f32], Option<&str>, Style) -> Ran,
+    mut transcribe: impl FnMut(&[f32], Option<&str>, Style) -> Result<String, ffi::Failure>,
 ) -> io::Result<()> {
     loop {
         let reply = match read_request(input)? {
@@ -876,11 +806,10 @@ fn answer(
             } => {
                 let started = Instant::now();
                 match transcribe(&pcm, language.as_deref(), style) {
-                    Ok(said) => Reply::Text {
+                    Ok(text) => Reply::Text {
                         id,
-                        text: said.text,
+                        text,
                         ms: millis(started),
-                        language: said.language,
                     },
                     Err(failed) => Reply::Error {
                         id: Some(id),
@@ -916,16 +845,13 @@ pub struct Loaded {
     pub warmup_ms: u64,
     /// Why it runs on the CPU instead of the GPU asked for.
     pub fallback: Option<String>,
-    /// The codes a language hint may name; empty: it takes none.
-    pub languages: Vec<String>,
 }
 
-/// One run's text, how long it took and its language, when known.
+/// One run's text and how long it took.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Transcript {
     pub text: String,
     pub ms: u64,
-    pub language: Option<String>,
 }
 
 /// A run the GPU's backend failed (its error said `"backend":true`): the
@@ -1105,7 +1031,6 @@ impl WorkerProcess {
                     ms,
                     warmup_ms,
                     fallback,
-                    languages,
                 } => {
                     worker.loaded = Loaded {
                         backend,
@@ -1113,7 +1038,6 @@ impl WorkerProcess {
                         ms,
                         warmup_ms,
                         fallback,
-                        languages,
                     };
                     return Ok(());
                 }
@@ -1262,10 +1186,7 @@ impl WorkerProcess {
                     id: answered,
                     text,
                     ms,
-                    language,
-                } if answered == id => {
-                    break Ok(Transcript { text, ms, language });
-                }
+                } if answered == id => break Ok(Transcript { text, ms }),
                 Reply::Error {
                     id: Some(answered),
                     message,
@@ -1712,7 +1633,6 @@ pub(super) mod tests {
                     ms: 812,
                     warmup_ms: 95,
                     fallback: None,
-                    languages: Vec::new(),
                 },
                 json!({"type": "loaded", "backend": "vulkan", "device": "AMD Radeon RX 7800 XT", "ms": 812, "warmupMs": 95}),
             ),
@@ -1723,7 +1643,6 @@ pub(super) mod tests {
                     ms: 300,
                     warmup_ms: 120,
                     fallback: Some("could not load the model: backend failure".into()),
-                    languages: Vec::new(),
                 },
                 json!({
                     "type": "loaded", "backend": "CPU", "device": "Ryzen", "ms": 300,
@@ -1750,7 +1669,6 @@ pub(super) mod tests {
                     id: 9,
                     text: "hola\nmundo".into(),
                     ms: 140,
-                    language: None,
                 },
                 json!({"type": "text", "id": 9, "text": "hola\nmundo", "ms": 140}),
             ),
@@ -1988,9 +1906,7 @@ pub(super) mod tests {
             |pcm, language, _style| {
                 heard.push((pcm.to_vec(), language.map(String::from)));
                 match language {
-                    Some(language) => {
-                        Ok(said(&format!("{} samples in {language}", pcm.len()), None))
-                    }
+                    Some(language) => Ok(format!("{} samples in {language}", pcm.len())),
                     None => Err(ffi::Failure {
                         backend: false,
                         error: anyhow!("the model stopped"),
@@ -2068,7 +1984,7 @@ pub(super) mod tests {
             &mut io::Cursor::new(stream),
             &mut Vec::new(),
             &[],
-            |_, _, _| Ok(said("", None)),
+            |_, _, _| Ok::<_, ffi::Failure>(String::new()),
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
@@ -2103,7 +2019,6 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
                 ms: 5,
                 warmup_ms: 2,
                 fallback: None,
-                languages: Vec::new(),
             }
         );
         assert_eq!(worker.devices().len(), 1);
@@ -2120,7 +2035,6 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
             Transcript {
                 text: "hola".into(),
                 ms: 3,
-                language: None,
             }
         );
         // The script is done: the next run finds it gone.
@@ -2175,7 +2089,6 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
             id,
             text: "hola".into(),
             ms: 1,
-            language: None,
         };
         let mut stdout = b"\xff\xfe not text\n{\"type\":\"text\"\n\n".to_vec();
         stdout.extend_from_slice(encode_reply(&text(1)).as_bytes());
@@ -2207,7 +2120,6 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
             id,
             text: "hola".into(),
             ms: 1,
-            language: None,
         };
         let mut stdout = b"ggml_vulkan: found 1 device".to_vec();
         stdout.extend_from_slice(encode_reply(&text(1)).as_bytes());
@@ -2403,7 +2315,7 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
                 &mut io::Cursor::new(stream),
                 &mut output,
                 &[],
-                |_, _, _| -> Ran { panic!("nothing to transcribe") },
+                |_, _, _| -> Result<String, ffi::Failure> { panic!("nothing to transcribe") },
             )
             .unwrap_err();
             assert_eq!(error.to_string(), message, "{header}");
@@ -2997,98 +2909,6 @@ exec cat >/dev/null"#
                 .text,
             "hola"
         );
-    }
-
-    fn codes(codes: &[&str]) -> Vec<String> {
-        codes.iter().map(|code| code.to_string()).collect()
-    }
-
-    /// What a run gave: `text` in `language`.
-    fn said(text: &str, language: Option<&str>) -> Said {
-        Said {
-            text: text.into(),
-            language: language.map(String::from),
-        }
-    }
-
-    /// A text reply says its language when known, and a loaded one the
-    /// codes a hint may name; either is left out when there is none, and a
-    /// reply from before them reads as none.
-    #[test]
-    fn replies_say_the_language_and_the_codes_a_hint_may_name() {
-        let said = Reply::Text {
-            id: 2,
-            text: "hello".into(),
-            ms: 9,
-            language: Some("en".into()),
-        };
-        let line = encode_reply(&said);
-        assert_eq!(
-            json_line(&line),
-            json!({"type": "text", "id": 2, "text": "hello", "ms": 9, "language": "en"})
-        );
-        assert_eq!(decode_reply(&line), Ok(said));
-        let loaded = Reply::Loaded {
-            backend: "CPU".into(),
-            device: "Ryzen".into(),
-            ms: 30,
-            warmup_ms: 10,
-            fallback: None,
-            languages: codes(&["en", "es"]),
-        };
-        let line = encode_reply(&loaded);
-        assert_eq!(
-            json_line(&line),
-            json!({"type": "loaded", "backend": "CPU", "device": "Ryzen", "ms": 30,
-                "warmupMs": 10, "languages": ["en", "es"]})
-        );
-        assert_eq!(decode_reply(&line), Ok(loaded));
-        assert_eq!(
-            decode_reply(r#"{"type":"text","id":2,"text":"x","ms":1,"language":""}"#),
-            Ok(Reply::Text {
-                id: 2,
-                text: "x".into(),
-                ms: 1,
-                language: None,
-            })
-        );
-        assert_eq!(
-            decode_reply(
-                r#"{"type":"loaded","backend":"b","device":"d","ms":1,"warmupMs":1,"languages":"en"}"#
-            ),
-            Err("a loaded reply's languages must be a list of codes".to_string())
-        );
-    }
-
-    /// T9s.9: requests and replies with fields this build doesn't know
-    /// still read (the server and its worker are one program, but a
-    /// worker may outlive an update of the file).
-    #[test]
-    fn worker_lines_with_unknown_fields_still_read() {
-        assert_eq!(
-            decode_request(r#"{"type":"run","id":1,"samples":2,"later":{"x":1}}"#),
-            Ok(Request::Run {
-                id: 1,
-                samples: 2,
-                language: None,
-                style: Style::Verbatim,
-            })
-        );
-        assert_eq!(
-            decode_reply(r#"{"type":"text","id":2,"text":"x","ms":1,"later":true}"#),
-            Ok(Reply::Text {
-                id: 2,
-                text: "x".into(),
-                ms: 1,
-                language: None,
-            })
-        );
-        assert!(matches!(
-            decode_reply(
-                r#"{"type":"loaded","backend":"b","device":"d","ms":1,"warmupMs":1,"vram":9}"#
-            ),
-            Ok(Reply::Loaded { .. })
-        ));
     }
 
     /// 16 kHz mono 16-bit PCM from a WAV file.
