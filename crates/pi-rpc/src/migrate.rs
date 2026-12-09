@@ -43,6 +43,9 @@
 //! only gains the missing key) and the old home is only read. Copying, not
 //! moving: the user's own `gentle-shell` keeps using it.
 //!
+//! What it leaves out on purpose (a socket or a pipe, a folder deeper than
+//! [`MAX_DEPTH`]) is listed in the marker's `skipped` and printed on stderr.
+//!
 //! One entry that can't be copied (unreadable, a link the system refuses, a
 //! full disk) is recorded and skipped; the rest, the config folder and the
 //! setup record are still attempted, and the marker lists what failed
@@ -97,12 +100,14 @@ pub struct HomeLayout {
 }
 
 /// What a migration did: the files (and links) it wrote in the new home,
-/// what it could not copy (the source path and why), or that an earlier one
-/// had already finished.
+/// what it could not copy and what it left out on purpose (a socket or a
+/// pipe, a folder deeper than it goes; the source path and why), or that an
+/// earlier one had already finished.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Migration {
     pub copied: Vec<PathBuf>,
     pub failed: Vec<(PathBuf, String)>,
+    pub skipped: Vec<(PathBuf, String)>,
     pub already_done: bool,
 }
 
@@ -171,10 +176,16 @@ pub fn migrate_embedded_home() -> io::Result<Migration> {
     reported(migrate_home(&crate::home::previous_layout(), &to))
 }
 
-/// Print what a migration could not copy.
+/// Print what a migration could not copy or left out.
 fn reported(result: io::Result<Migration>) -> io::Result<Migration> {
     const SHOWN: usize = 20;
     if let Ok(migration) = &result {
+        for (path, why) in migration.skipped.iter().take(SHOWN) {
+            eprintln!(
+                "left {} out of the copy of the previous Gentle Shell home: {why}",
+                path.display()
+            );
+        }
         for (path, error) in migration.failed.iter().take(SHOWN) {
             eprintln!(
                 "could not copy {} from the previous Gentle Shell home: {error}",
@@ -428,6 +439,10 @@ struct Run {
     /// Failures of an earlier run no longer retried: kept in the marker,
     /// not reported again.
     given_up: Vec<Failure>,
+    /// What was left out on purpose, and what an earlier run left out
+    /// (kept in the marker, not reported again).
+    skipped: Vec<(PathBuf, String)>,
+    skipped_before: Vec<Value>,
     /// What is being copied, and which attempt this is, for the failures.
     tree: &'static str,
     attempts: u64,
@@ -446,6 +461,8 @@ impl Run {
             copied: Vec::new(),
             failed: Vec::new(),
             given_up: Vec::new(),
+            skipped: Vec::new(),
+            skipped_before: Vec::new(),
             tree: "",
             attempts: 1,
             partial: match locked {
@@ -463,6 +480,10 @@ impl Run {
             tree: self.tree.to_string(),
             attempts: self.attempts,
         });
+    }
+
+    fn skip(&mut self, path: &Path, why: impl std::fmt::Display) {
+        self.skipped.push((path.to_path_buf(), why.to_string()));
     }
 
     /// Bring `from`'s setup record into `to`'s launcher config.
@@ -487,6 +508,7 @@ impl Run {
         };
         let skip_config = config_skip(&from);
         let legacy = from.agent.parent().map(|parent| parent.join("gentle-ai"));
+        self.skipped_before = marker["skipped"].as_array().cloned().unwrap_or_default();
         let failed = marker["failed"].as_array().cloned().unwrap_or_default();
         for failure in failed.iter().filter_map(Failure::of) {
             if !failure.retried() {
@@ -598,7 +620,7 @@ impl Run {
         skip: &dyn Fn(usize, &str) -> bool,
     ) {
         if depth > MAX_DEPTH {
-            return;
+            return self.skip(from, format!("deeper than {MAX_DEPTH} folders"));
         }
         let entries = match std::fs::read_dir(from) {
             Ok(entries) => entries,
@@ -647,8 +669,12 @@ impl Run {
                 if missing || dest.symlink_metadata().is_ok_and(|m| m.is_dir()) {
                     self.copy_missing(root, &source, &dest, depth + 1, skip);
                 }
-            } else if kind.is_file() && missing {
-                self.copy_file(&source, to, &dest, &text);
+            } else if kind.is_file() {
+                if missing {
+                    self.copy_file(&source, to, &dest, &text);
+                }
+            } else if missing {
+                self.skip(&source, "not a file, folder or link (a socket or a pipe)");
             }
         }
         if let Some(permissions) = created {
@@ -726,11 +752,22 @@ impl Run {
             .chain(&self.failed)
             .map(Failure::to_json)
             .collect();
+        let skipped: Vec<Value> = self
+            .skipped_before
+            .iter()
+            .cloned()
+            .chain(
+                self.skipped
+                    .iter()
+                    .map(|(path, why)| json!({"path": text_of(path), "why": why})),
+            )
+            .collect();
         let marker = json!({
             "agent": text_of(&from.agent),
             "config": text_of(&from.config),
             "launcherConfig": text_of(&from.launcher_config),
             "failed": failed,
+            "skipped": skipped,
         });
         write_atomically(&self.home.join(MARKER), marker.to_string().as_bytes())?;
         sync_dir(&self.home);
@@ -741,6 +778,7 @@ impl Run {
                 .into_iter()
                 .map(|failure| (failure.path, failure.error))
                 .collect(),
+            skipped: self.skipped,
             already_done: false,
         })
     }

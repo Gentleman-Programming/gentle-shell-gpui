@@ -484,6 +484,57 @@ fn folders_keep_their_permission_bits() {
     set(&new.agent.join("prompts/frozen"), 0o700);
 }
 
+/// What the copy leaves out on purpose is listed in the marker and the
+/// result, like a failure: a named pipe (or socket) an extension left
+/// behind, and a folder deeper than the copy goes.
+#[cfg(unix)]
+#[test]
+fn pipes_and_too_deep_folders_are_recorded() {
+    let scratch = Scratch::new("skipped");
+    let (old, new) = (scratch.old(), scratch.new_home());
+    populate(&old);
+    let pipe = old.agent.join("extensions/daemon.fifo");
+    std::fs::create_dir_all(pipe.parent().unwrap()).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let mut deep = old.agent.join("extensions/deep");
+    for i in 0..40 {
+        deep.push(format!("{i}"));
+    }
+    write(&deep.join("leaf.md"), "leaf");
+
+    let migration = migrate_home(&old, &new).unwrap();
+
+    assert!(
+        new.agent
+            .join("extensions/daemon.fifo")
+            .symlink_metadata()
+            .is_err()
+    );
+    assert!(
+        migration.skipped.iter().any(|(path, _)| path == &pipe),
+        "{:?}",
+        migration.skipped
+    );
+    let cut = migration
+        .skipped
+        .iter()
+        .find(|(path, _)| path.starts_with(old.agent.join("extensions/deep")))
+        .unwrap_or_else(|| panic!("{:?}", migration.skipped));
+    assert!(deep.starts_with(&cut.0));
+    assert!(migration.failed.is_empty(), "{:?}", migration.failed);
+    let skipped = marker(&new)["skipped"].to_string();
+    assert!(skipped.contains("daemon.fifo"), "{skipped}");
+    assert!(skipped.contains("deep"), "{skipped}");
+    // Not retried, and still listed after a later start.
+    let again = migrate_home(&old, &new).unwrap();
+    assert!(again.skipped.is_empty(), "{:?}", again.skipped);
+    assert!(marker(&new)["skipped"].to_string().contains("daemon.fifo"));
+}
+
 /// Setup tells a migrated home (set up by the previous install) from a new
 /// one by the home it came from.
 #[test]
