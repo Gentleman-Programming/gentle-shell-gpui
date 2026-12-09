@@ -88,6 +88,11 @@ fn shown(view: &Entity<ExplorerView>, cx: &VisualTestContext) -> Vec<String> {
     })
 }
 
+/// The machine whose folders it browses, by key and name.
+fn machine(view: &Entity<ExplorerView>, cx: &VisualTestContext) -> Option<(String, String)> {
+    view.read_with(cx, |this, _| this.machine())
+}
+
 fn dir(view: &Entity<ExplorerView>, cx: &VisualTestContext) -> PathBuf {
     view.read_with(cx, |this, _| this.dir.clone())
 }
@@ -516,4 +521,40 @@ fn the_tree_switch_keeps_open_here_in_the_panel_at_any_zoom(cx: &mut TestAppCont
         );
         assert!(bounds("explorer-crumbs", cx).right() <= switch.left());
     }
+}
+
+/// Which side the explorer stands on decides what its events mean — a folder
+/// picked here becomes a workspace, one picked on a machine starts a session
+/// there — and the header's switch crosses between them while it is open.
+#[gpui_kit::test]
+fn crossing_to_a_machine_and_back_changes_the_side_its_events_belong_to(cx: &mut TestAppContext) {
+    let root = temp("cross");
+    project(&root.0);
+    init(cx);
+    let box_machine = ("tailscale://box:47471".to_string(), "box".to_string());
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        ExplorerView::remote(
+            box_machine.0.clone(),
+            box_machine.1.clone(),
+            root.0.clone(),
+            window,
+            cx,
+        )
+    });
+    // Opened on the machine: a folder picked there starts a session there.
+    assert_eq!(machine(&view, cx), Some(box_machine.clone()));
+
+    // Back to this computer's folders, on the folder it was handed: a folder
+    // picked now is this computer's.
+    view.update_in(cx, |this, window, cx| this.switch_to(None, window, cx));
+    cx.run_until_parked();
+    assert_eq!(machine(&view, cx), None);
+    assert_eq!(dir(&view, cx), root.0);
+    assert!(shown(&view, cx).contains(&"src/".to_string()));
+
+    // And back again: the machine's folders, its events again.
+    view.update_in(cx, |this, window, cx| {
+        this.switch_to(Some(box_machine.clone()), window, cx)
+    });
+    assert_eq!(machine(&view, cx), Some(box_machine));
 }

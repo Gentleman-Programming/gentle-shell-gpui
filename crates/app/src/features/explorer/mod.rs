@@ -275,6 +275,16 @@ impl ExplorerView {
         }
     }
 
+    /// The machine whose folders it browses, by its key and name; `None` while
+    /// it browses this computer's. What its events mean depends on it: opening
+    /// a folder starts a session on that machine, and a workspace here only on
+    /// this computer.
+    pub(crate) fn machine(&self) -> Option<(String, String)> {
+        self.remote
+            .as_ref()
+            .map(|machine| (machine.fingerprint.clone(), machine.name.clone()))
+    }
+
     /// Nothing read yet, the filter focused.
     fn empty(
         start: PathBuf,
