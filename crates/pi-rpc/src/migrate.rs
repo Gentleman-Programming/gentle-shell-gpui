@@ -71,7 +71,8 @@
 //! to disk and renamed into place, so a file cut off never counts as copied;
 //! a run that stops half way is resumed by the next one (only what is still
 //! missing is copied); a marker, written last once the copies and their
-//! folders are on disk, ends it for good. App and server may run it at the
+//! folders are on disk, ends it (after it, only the failures it lists are
+//! tried again, above). App and server may run it at the
 //! same time: an exclusive lock on a file in the new home (released by the
 //! system if a process dies) makes the second wait and then find the marker.
 //! That wait is bounded ([`LOCK_WAIT`]) and happens once per process: a
@@ -79,10 +80,9 @@
 //! server) gives the first caller a `TimedOut` error, and it starts without
 //! migrating; its restored tabs then resume from the old home at once
 //! (without waiting again), which still has every conversation, and the
-//! next start finds the marker. Where
-//! the file system can't lock files (unsupported, or `ENOLCK` on an NFS
-//! mount without a lock daemon), it runs without the lock, each run under
-//! its own temporary names.
+//! next start finds the marker. Where the file system can't lock files
+//! (unsupported, or `ENOLCK` on an NFS mount without a lock daemon), it
+//! runs without the lock, each run under its own temporary names.
 
 use std::collections::BTreeSet;
 use std::fs::{File, TryLockError};
