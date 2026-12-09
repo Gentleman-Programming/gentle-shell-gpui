@@ -8,6 +8,7 @@ import {
   groupOf,
   joinPath,
   parentPath,
+  profilesOf,
   renderItem,
   routeParts,
   testSummary,
@@ -267,4 +268,42 @@ test('an expanded tool shows its output in its own contained scroll', () => {
   assert.match(rule('.tool-detail'), /overscroll-behavior: contain/);
   assert.match(rule('.tool-line'), /font: [^;]*var\(--ui\)/);
   assert.match(rule('.tool-line'), /text-overflow: ellipsis|overflow: hidden/);
+});
+
+test('the Profiles sheet names the machine whose profiles it shows when it is not the host', () => {
+  const there = profilesOf({ id: 'ssh://me@bee', name: 'bee', host: false });
+  assert.equal(there.title, 'Profiles on bee');
+  assert.equal(there.using('openai'), 'Using \u201copenai\u201d in this session on bee.');
+  assert.equal(there.failed('the session did not answer the request'), 'bee can\u2019t show its profiles here: the session did not answer the request');
+  assert.match(there.empty, /No profiles on bee yet/);
+  const here = profilesOf({ id: 'this', name: 'mac', host: true });
+  assert.equal(here.title, 'Profiles');
+  assert.equal(here.using('openai'), 'Using \u201copenai\u201d in this session.');
+  assert.equal(here.failed('nope'), 'nope');
+  assert.equal(profilesOf(null).title, 'Profiles');
+});
+
+const PNG = 'iVBORw0KGgo=';
+const pic = (mimeType = 'image/png', data = PNG) => ({ type: 'image', mimeType, data });
+
+test('images in user messages and tool results are kept, live and from a snapshot', () => {
+  const { c, loadSnapshot, applyRecord } = transcriptModel();
+  loadSnapshot({
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'look' }, pic(), pic('image/svg+xml'), pic('image/jpeg', '')] },
+      { role: 'assistant', content: [{ type: 'toolCall', id: 'r1', name: 'read', arguments: { path: 'shot.png' } }] },
+      { role: 'toolResult', toolCallId: 'r1', content: [{ type: 'text', text: 'Read image file [image/png]' }, pic('image/webp')] },
+    ],
+    state: { isStreaming: true },
+  });
+  assert.deepEqual(c.items[0], { kind: 'user', text: 'look', images: [{ mimeType: 'image/png', data: PNG }] });
+  assert.deepEqual(c.tools.get('r1').images, [{ mimeType: 'image/webp', data: PNG }]);
+  assert.equal(c.tools.get('r1').output, 'Read image file [image/png]');
+
+  applyRecord({ type: 'message_start', message: { role: 'user', content: [pic('image/gif')] } });
+  assert.deepEqual(c.items.at(-1), { kind: 'user', text: '', images: [{ mimeType: 'image/gif', data: PNG }] });
+  applyRecord({ type: 'tool_execution_start', toolCallId: 'r2', toolName: 'read', args: { path: 'b.jpg' } });
+  assert.deepEqual(c.tools.get('r2').images, []);
+  applyRecord({ type: 'tool_execution_end', toolCallId: 'r2', isError: false, result: { content: [pic('image/jpeg')] } });
+  assert.deepEqual(c.tools.get('r2').images, [{ mimeType: 'image/jpeg', data: PNG }]);
 });

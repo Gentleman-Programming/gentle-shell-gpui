@@ -127,8 +127,13 @@ impl Tailscale {
                 app.is_file().then_some(app)
             })
             .ok_or_else(|| {
+                // The PATH is the one the server started with: Tailscale
+                // installed since is found only once it starts again.
                 anyhow!(
-                    "--tailnet needs Tailscale on this machine, and its tailscale CLI was not found"
+                    "--tailnet needs Tailscale on this machine, and its tailscale CLI was not \
+                     found. Installed since this server started? Restart the server \
+                     (`gentle-shell-server stop`, then start it or reopen Gentle Shell Desktop), or set \
+                     GENTLE_SHELL_TAILSCALE to the CLI's path"
                 )
             })?;
         Ok(Self { program })

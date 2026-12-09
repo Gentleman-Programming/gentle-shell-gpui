@@ -10,7 +10,7 @@ How to build, run, test and release Gentle Shell GPUI, and how to work on the pr
 | Components | `clippy` (CI installs it explicitly) and `rustfmt`. |
 | Gentle Shell | Needed for agent tabs: `npm install -g gentle-pi --allow-scripts=gentle-pi` and `gentle-shell setup`, or the standalone install in `~/.gentle-shell/bin/gentle-shell`. Without it the app still opens and shows the setup screen. Not needed with an embedded payload (`shell/` beside the executable, or `shell-<version>/`; release builds ship one, see [The embedded Gentle Shell](#the-embedded-gentle-shell-shell)): it brings its own Node and Gentle Shell. |
 | Node.js | On the PATH (or the one the app installs in `<data dir>/gentle-shell-gpui/toolchain`). Not needed with an embedded payload. |
-| Linux | GPUI and WebKitGTK libraries, the same ones CI installs (`.github/workflows/ci.yml`). |
+| Linux | GPUI, WebKitGTK and GStreamer libraries, the same ones CI installs (`.github/workflows/ci.yml`). |
 | macOS (packaging) | `codesign`, `ditto`, `hdiutil`, `plutil` (ship with the system/Xcode CLT). Regenerating icons: `python3`, `swift`, `iconutil`. |
 | Windows (installer) | Inno Setup 6 (`ISCC.exe`). |
 
@@ -19,7 +19,8 @@ Linux packages (Debian/Ubuntu), copied from CI:
 ```bash
 sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
   libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev \
-  libwebkit2gtk-4.1-dev libgtk-3-dev
+  libwebkit2gtk-4.1-dev libgtk-3-dev \
+  libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
 ```
 
 ## Workspace
@@ -418,7 +419,7 @@ Therefore: renaming an asset, changing the `SHA256SUMS` format or the binary nam
 
 - GPUI only applies the window icon on X11: `platform/icons.rs` (`window_icon`) scales it down to 128 px because of `_NET_WM_ICON` limits. `app_id` is `dev.gentle-shell.gpui`, the same as `StartupWMClass` in `packaging/linux/gentle-shell-gpui.desktop`.
 - The built-in browser uses WebKitGTK as a child of the X11 window (`wry` with `x11`, `gtk`); Wayland has no child windows. So under a Wayland session with XWayland (`WAYLAND_DISPLAY` and `DISPLAY` both set) `app::run` starts GPUI on X11 with `Application::with_windowing`, given the session's environment without `WAYLAND_DISPLAY` (`platform/display.rs`, decided by `gentle_core::display_server::linux_window`), and `browser/linux.rs` limits GTK to its X11 backend (`gdk::set_allowed_backends`). The process environment is left alone, so terminals and agents still see `WAYLAND_DISPLAY`; programs GPUI launches (`open_url`, `xdg-open`) get the X11 environment. `GENTLE_SHELL_GPUI_WAYLAND=1` keeps the window on Wayland, and agent tabs then let Gentle Shell open the design canvas in the browser (`design_launch_env`). Costs of XWayland: fractional scaling can look soft where the compositor scales X11 apps itself, IME goes through XIM, no compositor blur behind the window (GPUI's X11 backend never asks for it).
-- At runtime `libwebkit2gtk-4.1-0` is required.
+- At runtime `libwebkit2gtk-4.1-0` is required. It already pulls in GStreamer (`libgstreamer1.0-0`, `libgstreamer-plugins-base1.0-0`), which the app also links for video theme backgrounds (`platform/video/linux.rs`: `filesrc ! decodebin ! videoscale ! videoconvert ! appsink`). Playing a video also needs GStreamer's plugins: `gstreamer1.0-plugins-base` (decodebin, videoconvert, videoscale, appsink), `gstreamer1.0-plugins-good` (MP4/MOV and WebM demuxers, VP8/VP9) and, for H.264/HEVC, `gstreamer1.0-libav`. A missing decoder is reported as a codec error naming it; the picture of the theme stays.
 
 ### Icons
 

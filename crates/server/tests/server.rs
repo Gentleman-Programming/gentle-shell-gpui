@@ -21,7 +21,8 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// `--session <file>`), `get_state` naming its conversation file
 /// `conversation.jsonl` in its folder, `ask` with a confirm dialog whose id
 /// is the command's `tag`, `run` and `settle` with a run's start and end,
-/// `crash` by exiting with 3, and an Agent UI event with the outcome
+/// `say` with the user's prompt "Fix the titles", `name` with the session
+/// named "Auth fixes", `crash` by exiting with 3, and an Agent UI event with the outcome
 /// widget, its `reply` back.
 const STAND_IN: &str = r#"#!/bin/sh
 message=${GENTLE_UI_MODE:-hello}
@@ -49,6 +50,8 @@ while IFS= read -r line; do
     *gentle-ui:event*)
       reply=$(printf '%s' "$line" | sed -n 's/.*\\"reply\\":\\"\(relay-[0-9]*-\)\\".*/\1/p')
       printf '{"type":"extension_ui_request","id":"w","method":"setWidget","widgetKey":"gentle-ui.outcome","widgetLines":["{\\"id\\":\\"s\\",\\"ok\\":true,\\"reply\\":\\"%s\\"}"]}\n' "$reply" ;;
+    *'"type":"say"'*) printf '{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"Fix the titles\\nmore"}]}}\n' ;;
+    *'"type":"name"'*) printf '{"type":"session_info_changed","name":"Auth fixes"}\n' ;;
     *'"type":"crash"'*) exit 3 ;;
   esac
   printf '{"type":"response","id":"%s","command":"x","success":true,"data":%s}\n' "$id" "$data"
@@ -270,6 +273,1496 @@ fn opening_a_folder_that_is_not_there_says_why() {
             .unwrap()
             .starts_with("/definitely/not/here/gentle:")
     );
+}
+
+/// A stand-in for the Pi package the sign-in helper drives
+/// (`@earendil-works/pi-coding-agent`'s `dist/index.js`): one provider,
+/// OpenAI, signed in with an API key it asks for after showing a sign-in
+/// page, kept in `auth.json` in the agent dir the helper is given. Each
+/// helper adds its pid to `helper.pids` there. Signing in to `quits`
+/// prints a line longer than 1 MiB and exits.
+const FAKE_PI: &str = r#"
+import { appendFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+export const getAgentDir = () => process.env.PI_CODING_AGENT_DIR;
+mkdirSync(getAgentDir(), { recursive: true });
+appendFileSync(join(getAgentDir(), "helper.pids"), `${process.pid}\n`);
+const auth = () => join(getAgentDir(), "auth.json");
+export class SettingsManager {
+  static create() { return { getOrCreateDeviceId: () => "device" }; }
+}
+export class ModelRuntime {
+  static async create() { return new ModelRuntime(); }
+  getProviders() { return [{ id: "openai", name: "OpenAI", auth: { apiKey: { login: true } } }]; }
+  getProviderAuthStatus() { return existsSync(auth()) ? { configured: true, source: "stored" } : { configured: false }; }
+  async login(provider, authType, callbacks) {
+    if (provider === "quits") {
+      const line = JSON.stringify({ type: "event", event: { type: "info", message: "x".repeat(1100000) } });
+      process.stdout.write(`${line}\n`, () => process.exit(0));
+      return new Promise(() => {});
+    }
+    callbacks.notify({ type: "auth_url", url: "https://example.test/sign-in" });
+    const key = await callbacks.prompt({ type: "secret", message: "API key" });
+    writeFileSync(auth(), JSON.stringify({ [provider]: { type: authType, key } }));
+  }
+  async logout() { rmSync(auth(), { force: true }); }
+}
+"#;
+
+/// Whether process `pid` is gone (or a zombie no more), within ten seconds.
+fn gone(pid: &str) -> bool {
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < until {
+        if gone_now(pid) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+/// The next answer about sign-in helper `id` (`login_message` and
+/// `login_closed` for it, or an `error` naming it), others skipped.
+fn login_reply(connection: &Connection, id: &str) -> Value {
+    loop {
+        let message = plain::first_message(connection, Duration::from_secs(20))
+            .unwrap_or_else(|| panic!("no answer about {id} came"));
+        if message["id"] == id {
+            return message;
+        }
+    }
+}
+
+/// The next message sign-in helper `id` wrote.
+fn helper_wrote(connection: &Connection, id: &str) -> Value {
+    let reply = login_reply(connection, id);
+    assert_eq!(reply["type"], "login_message", "{reply}");
+    reply["message"].clone()
+}
+
+/// A client of a server whose machine has gentle-pi with the stand-in Pi
+/// package ([`FAKE_PI`]), past `hello`, and that machine's agent dir
+/// (its credentials file, its helpers' `helper.pids`).
+fn sign_in_client(scratch: &Scratch) -> (Connection, PathBuf) {
+    let home = scratch.0.join("home");
+    let gentle_pi = scratch.0.join("gp");
+    let pi = gentle_pi.join("node_modules/@earendil-works/pi-coding-agent");
+    std::fs::create_dir_all(pi.join("dist")).unwrap();
+    std::fs::create_dir_all(gentle_pi.join("bin")).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(gentle_pi.join("package.json"), r#"{"name":"gentle-pi"}"#).unwrap();
+    std::fs::write(gentle_pi.join("bin/gentle-shell.mjs"), "").unwrap();
+    std::fs::write(
+        pi.join("package.json"),
+        r#"{"name":"@earendil-works/pi-coding-agent","type":"module"}"#,
+    )
+    .unwrap();
+    std::fs::write(pi.join("dist/index.js"), FAKE_PI).unwrap();
+
+    let mut stdio = scratch.command("stdio");
+    stdio
+        .env("HOME", &home)
+        .env("GENTLE_SHELL_BIN", gentle_pi.join("bin/gentle-shell.mjs"));
+    // Where this test runs (an agent's tab) names its own homes.
+    for key in [
+        "PI_CODING_AGENT_DIR",
+        "GENTLE_SHELL_HOME",
+        "GENTLE_SHELL_ARGS",
+        "GENTLE_SHELL_CONFIG",
+        "GENTLE_SHELL_USER_PI_HOME",
+        "GENTLE_PI_CONFIG_HOME",
+    ] {
+        stdio.env_remove(key);
+    }
+    let child = stdio
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let client = Connection::plain(Stream::Child(child), "test".into()).unwrap();
+    let hello = plain::greet(&client, Duration::from_secs(20))
+        .unwrap()
+        .unwrap();
+    assert!(plain::runs_login(&hello), "{hello}");
+    (client, home.join(".gentle-shell/agent"))
+}
+
+/// A client signs in on the server's machine through the server's own
+/// sign-in helper, which writes that machine's `auth.json` (under the
+/// server's homes): the sign-in page, the prompt and its answer, as the
+/// app's Sign in does here. Closing the helper, or the client leaving,
+/// stops it; one client has at most two open, one per id.
+#[test]
+fn a_client_signs_in_on_the_servers_machine_through_its_helper() {
+    let scratch = Scratch::new("login");
+    let (client, agent) = sign_in_client(&scratch);
+
+    client.send(&relay::login_open("s1")).unwrap();
+    assert_eq!(login_reply(&client, "s1"), relay::login_opened("s1"));
+    assert_eq!(helper_wrote(&client, "s1"), json!({"type": "ready"}));
+    let list = relay::login_input("s1", &pi_rpc::LoginRequest::List);
+    client.send(&list).unwrap();
+    let providers = helper_wrote(&client, "s1");
+    assert_eq!(providers["providers"][0]["id"], "openai", "{providers}");
+    assert_eq!(providers["providers"][0]["configured"], false);
+
+    let login = pi_rpc::LoginRequest::Login {
+        provider: "openai".into(),
+        oauth: false,
+    };
+    client.send(&relay::login_input("s1", &login)).unwrap();
+    assert_eq!(
+        helper_wrote(&client, "s1"),
+        json!({"type": "event", "event": {"type": "auth_url", "url": "https://example.test/sign-in"}})
+    );
+    let prompt = helper_wrote(&client, "s1");
+    assert_eq!(prompt["type"], "prompt", "{prompt}");
+    assert_eq!(prompt["prompt"]["type"], "secret");
+    let answer = pi_rpc::LoginRequest::Answer {
+        id: prompt["id"].as_u64().unwrap(),
+        value: "sk-on-the-server".into(),
+    };
+    client.send(&relay::login_input("s1", &answer)).unwrap();
+    assert_eq!(
+        helper_wrote(&client, "s1"),
+        json!({"type": "done", "provider": "openai"})
+    );
+    client.send(&list).unwrap();
+    let providers = helper_wrote(&client, "s1");
+    assert_eq!(providers["providers"][0]["configured"], true, "{providers}");
+    assert_eq!(providers["providers"][0]["source"], "stored");
+    // The server's machine's auth.json: its homes, under its HOME.
+    let saved = std::fs::read_to_string(agent.join("auth.json")).unwrap();
+    assert!(saved.contains("sk-on-the-server"), "{saved}");
+
+    // One per id, at most two at once.
+    client.send(&relay::login_open("s1")).unwrap();
+    assert_eq!(
+        login_reply(&client, "s1"),
+        json!({"type": "error", "id": "s1", "message": "a sign-in helper by that id is open"})
+    );
+    client.send(&relay::login_open("s2")).unwrap();
+    assert_eq!(login_reply(&client, "s2"), relay::login_opened("s2"));
+    client.send(&relay::login_open("s3")).unwrap();
+    assert_eq!(
+        login_reply(&client, "s3"),
+        json!({"type": "error", "id": "s3",
+            "message": "at most 2 sign-in helpers may be open at once"})
+    );
+
+    // Closing it stops it, and says so.
+    let pids = || std::fs::read_to_string(agent.join("helper.pids")).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while pids().lines().count() < 2 {
+        assert!(std::time::Instant::now() < until, "s2 never started");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let first = pids().lines().next().unwrap().to_string();
+    client.send(&relay::login_close("s1")).unwrap();
+    loop {
+        let reply = login_reply(&client, "s1");
+        if reply["type"] == "login_closed" {
+            break;
+        }
+        assert_eq!(reply["type"], "login_message", "{reply}");
+    }
+    assert!(gone(&first), "helper {first} still runs after its close");
+    client.send(&list).unwrap();
+    assert_eq!(
+        login_reply(&client, "s1"),
+        json!({"type": "error", "id": "s1", "message": "there is no such sign-in helper"})
+    );
+
+    // The client leaving stops the one it left open.
+    let second = pids().lines().nth(1).unwrap().to_string();
+    assert!(!gone_now(&second), "s2 runs while its client is here");
+    drop(client);
+    assert!(
+        gone(&second),
+        "helper {second} still runs after its client left"
+    );
+}
+
+/// What the server's sign-in refuses, it refuses without repeating it: an
+/// answer too long or not text, a request of a type the helper doesn't
+/// take. A valid answer lands in the machine's credentials. A helper that
+/// ends on its own (after a line too long to relay) is closed once and
+/// leaves no helper behind; a close frees its slot. Nothing it was given
+/// reaches the server's log.
+#[test]
+fn a_servers_sign_in_refuses_without_repeating_and_closes_once() {
+    let scratch = Scratch::new("login-edge");
+    let (client, agent) = sign_in_client(&scratch);
+    let input =
+        |id: &str, request: Value| json!({"type": "login_input", "id": id, "request": request});
+    let refused = |id: &str| {
+        let reply = login_reply(&client, id);
+        assert_eq!(reply["type"], "error", "{reply}");
+        reply["message"].as_str().unwrap().to_string()
+    };
+
+    client.send(&relay::login_open("s1")).unwrap();
+    assert_eq!(login_reply(&client, "s1"), relay::login_opened("s1"));
+    assert_eq!(helper_wrote(&client, "s1"), json!({"type": "ready"}));
+
+    let oversized = format!("sk-oversized-{}", "k".repeat(64 * 1024));
+    let not_text = "sk-not-text-secret";
+    let unknown = "sk-unknown-type-secret";
+    let valid = "sk-valid-secret";
+    let too_long = "an answer must be text of at most 65536 bytes";
+    client
+        .send(&input(
+            "s1",
+            json!({"type": "response", "id": 1, "value": oversized}),
+        ))
+        .unwrap();
+    let why = refused("s1");
+    assert_eq!(why, too_long);
+    assert!(!why.contains("sk-oversized"), "{why}");
+    client
+        .send(&input(
+            "s1",
+            json!({"type": "response", "id": 1, "value": {"key": not_text}}),
+        ))
+        .unwrap();
+    let why = refused("s1");
+    assert_eq!(why, too_long);
+    assert!(!why.contains(not_text), "{why}");
+    client
+        .send(&input("s1", json!({"type": "run", "code": unknown})))
+        .unwrap();
+    let why = refused("s1");
+    assert_eq!(
+        why,
+        "request must be list, login, logout, response, cancel_prompt or cancel"
+    );
+    assert!(!why.contains(unknown), "{why}");
+
+    let login = pi_rpc::LoginRequest::Login {
+        provider: "openai".into(),
+        oauth: false,
+    };
+    client.send(&relay::login_input("s1", &login)).unwrap();
+    assert_eq!(helper_wrote(&client, "s1")["event"]["type"], "auth_url");
+    let prompt = helper_wrote(&client, "s1");
+    assert_eq!(prompt["type"], "prompt", "{prompt}");
+    let answer = pi_rpc::LoginRequest::Answer {
+        id: prompt["id"].as_u64().unwrap(),
+        value: valid.into(),
+    };
+    client.send(&relay::login_input("s1", &answer)).unwrap();
+    assert_eq!(
+        helper_wrote(&client, "s1"),
+        json!({"type": "done", "provider": "openai"})
+    );
+    let saved = std::fs::read_to_string(agent.join("auth.json")).unwrap();
+    assert!(saved.contains(valid), "{saved}");
+
+    // A close frees its slot; a second close of the same id has nothing
+    // to close.
+    client.send(&relay::login_open("s2")).unwrap();
+    assert_eq!(login_reply(&client, "s2"), relay::login_opened("s2"));
+    client.send(&relay::login_open("s3")).unwrap();
+    assert_eq!(
+        refused("s3"),
+        "at most 2 sign-in helpers may be open at once"
+    );
+    client.send(&relay::login_close("s2")).unwrap();
+    loop {
+        let reply = login_reply(&client, "s2");
+        if reply["type"] == "login_closed" {
+            break;
+        }
+        assert_eq!(reply["type"], "login_message", "{reply}");
+    }
+    client.send(&relay::login_open("s3")).unwrap();
+    assert_eq!(login_reply(&client, "s3"), relay::login_opened("s3"));
+    client.send(&relay::login_close("s2")).unwrap();
+    assert_eq!(refused("s2"), "there is no such sign-in helper");
+
+    // s1's helper prints a line past the relay's limit and exits: the line
+    // goes unrelayed and it is closed exactly once.
+    let first = std::fs::read_to_string(agent.join("helper.pids"))
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    let quits = pi_rpc::LoginRequest::Login {
+        provider: "quits".into(),
+        oauth: false,
+    };
+    client.send(&relay::login_input("s1", &quits)).unwrap();
+    assert_eq!(login_reply(&client, "s1"), relay::login_closed("s1"));
+    // The next word about s1, after its close, is that there is none.
+    client
+        .send(&relay::login_input("s1", &pi_rpc::LoginRequest::List))
+        .unwrap();
+    assert_eq!(refused("s1"), "there is no such sign-in helper");
+    assert!(gone(&first), "helper {first} still runs after it exited");
+
+    let log = std::fs::read_to_string(scratch.0.join("state/server.log")).unwrap();
+    for secret in ["sk-oversized", not_text, unknown, valid] {
+        assert!(!log.contains(secret), "the log holds {secret}: {log}");
+    }
+}
+
+/// Whether process `pid` is gone now.
+fn gone_now(pid: &str) -> bool {
+    !Command::new("kill")
+        .args(["-0", pid])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// `exec`, as a client sends it: `argv` in `cwd`, with `extra`'s fields
+/// (`env`, `timeoutMs`) added.
+fn exec(id: &str, cwd: &Path, argv: &[&str], extra: Value) -> Value {
+    let mut message = json!({"type": "exec", "id": id, "cwd": cwd, "argv": argv});
+    if let Value::Object(extra) = extra {
+        for (field, value) in extra {
+            message[field] = value;
+        }
+    }
+    message
+}
+
+/// The next answer to an exec (`exec_result`, `exec_error` or `error`).
+fn exec_answer(connection: &Connection) -> Value {
+    loop {
+        let message = plain::first_message(connection, Duration::from_secs(20))
+            .unwrap_or_else(|| panic!("no exec answer came"));
+        if matches!(
+            message["type"].as_str(),
+            Some("exec_result" | "exec_error" | "error")
+        ) {
+            return message;
+        }
+    }
+}
+
+#[test]
+fn exec_runs_a_program_in_a_folder_and_answers_its_code_and_output() {
+    let scratch = Scratch::new("exec");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    std::fs::write(project.join("readme.md"), "hi").unwrap();
+    let (client, hello) = scratch.client_greeted();
+    assert_eq!(hello["exec"], true, "{hello}");
+
+    // Found on the login PATH, run in the folder, with the variables given.
+    let script = "printf out; printf err >&2; printf \" %s \" \"$GREETING\"; pwd";
+    client
+        .send(&exec(
+            "e1",
+            &project,
+            &["sh", "-c", script],
+            json!({"env": {"GREETING": "hola"}}),
+        ))
+        .unwrap();
+    assert_eq!(
+        exec_answer(&client),
+        json!({"type": "exec_result", "id": "e1", "code": 0,
+            "stdout": format!("out hola {}\n", project.display()), "stderr": "err",
+            "truncated": false})
+    );
+
+    // A failing program's code; output that isn't UTF-8 comes lossy.
+    client
+        .send(&exec(
+            "e2",
+            &project,
+            &["sh", "-c", "printf 'a\\377b'; exit 3"],
+            json!({}),
+        ))
+        .unwrap();
+    assert_eq!(
+        exec_answer(&client),
+        json!({"type": "exec_result", "id": "e2", "code": 3,
+            "stdout": "a\u{FFFD}b", "stderr": "", "truncated": false})
+    );
+
+    // A folder that isn't there, or isn't a folder, and a program that
+    // isn't there: why, under the id.
+    let missing = Path::new("/definitely/not/here/gentle");
+    client
+        .send(&exec("e3", missing, &["sh"], json!({})))
+        .unwrap();
+    assert_eq!(
+        exec_answer(&client),
+        json!({"type": "exec_error", "id": "e3",
+            "error": "/definitely/not/here/gentle: No such file or directory (os error 2)"})
+    );
+    let file = project.join("readme.md");
+    client.send(&exec("e4", &file, &["sh"], json!({}))).unwrap();
+    assert_eq!(
+        exec_answer(&client),
+        json!({"type": "exec_error", "id": "e4",
+            "error": format!("{} is not a folder", file.display())})
+    );
+    client
+        .send(&exec(
+            "e5",
+            &project,
+            &["gentle-no-such-program"],
+            json!({}),
+        ))
+        .unwrap();
+    assert_eq!(
+        exec_answer(&client),
+        json!({"type": "exec_error", "id": "e5",
+            "error": "program not found: gentle-no-such-program"})
+    );
+
+    // A malformed one is refused as any message is, and runs nothing.
+    client
+        .send(&exec(
+            "e6",
+            Path::new("project"),
+            &["touch", "ran"],
+            json!({}),
+        ))
+        .unwrap();
+    assert_eq!(
+        exec_answer(&client),
+        json!({"type": "error", "id": "e6",
+            "message": "cwd must be an absolute folder of 1 to 4096 bytes"})
+    );
+    assert!(!project.join("ran").exists());
+}
+
+#[test]
+fn an_exec_past_its_time_is_stopped_with_what_it_started() {
+    let scratch = Scratch::new("exectime");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    let started = std::time::Instant::now();
+    client
+        .send(&exec(
+            "t1",
+            &project,
+            &["sh", "-c", "sleep 30 & echo $! > child.pid; wait"],
+            json!({"timeoutMs": 500}),
+        ))
+        .unwrap();
+    assert_eq!(
+        exec_answer(&client),
+        json!({"type": "exec_error", "id": "t1",
+            "error": "sh took longer than 500 ms and was stopped"})
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+    // The process it started went with it.
+    stopped_soon(&project.join("child.pid"));
+}
+
+/// Whether process `pid` runs: there, and not a zombie (one killed and
+/// not reaped yet, which `kill -0` would still find).
+fn running(pid: &str) -> bool {
+    let state = Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .stderr(Stdio::null())
+        .output()
+        .unwrap();
+    let state = String::from_utf8_lossy(&state.stdout);
+    let state = state.trim();
+    !state.is_empty() && !state.starts_with('Z')
+}
+
+/// The process whose pid `file` holds stops running within five seconds.
+fn stopped_soon(file: &Path) {
+    let pid = std::fs::read_to_string(file).unwrap();
+    let pid = pid.trim();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while running(pid) {
+        assert!(std::time::Instant::now() < deadline, "{pid} still runs");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The file `file` exists within ten seconds.
+fn appears(file: &Path) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !file.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no {}",
+            file.display()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn an_exec_stops_with_what_it_started_when_its_client_leaves() {
+    let scratch = Scratch::new("execgone");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    client
+        .send(&exec(
+            "g1",
+            &project,
+            &[
+                "sh",
+                "-c",
+                "sleep 30 & echo $! > child.pid; echo $$ > sh.pid; wait",
+            ],
+            json!({"timeoutMs": 60_000}),
+        ))
+        .unwrap();
+    appears(&project.join("child.pid"));
+    appears(&project.join("sh.pid"));
+    drop(client);
+    stopped_soon(&project.join("sh.pid"));
+    stopped_soon(&project.join("child.pid"));
+}
+
+/// An exec whose client left is asked to stop (SIGTERM) before it is
+/// killed, so one in the middle of a change (a `git commit` holding
+/// `index.lock`) can clean up and exit.
+#[test]
+fn an_exec_whose_client_leaves_may_clean_up_before_it_stops() {
+    let scratch = Scratch::new("execterm");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    client
+        .send(&exec(
+            "c1",
+            &project,
+            &[
+                "sh",
+                "-c",
+                "trap 'echo bye > cleaned; exit 0' TERM; echo $$ > sh.pid; \
+                 while :; do sleep 0.1; done",
+            ],
+            json!({"timeoutMs": 60_000}),
+        ))
+        .unwrap();
+    appears(&project.join("sh.pid"));
+    drop(client);
+    stopped_soon(&project.join("sh.pid"));
+    assert_eq!(
+        std::fs::read_to_string(project.join("cleaned")).unwrap(),
+        "bye\n"
+    );
+}
+
+/// One that ignores being asked is still stopped once a short grace ends.
+#[test]
+fn an_exec_that_ignores_being_asked_to_stop_is_killed() {
+    let scratch = Scratch::new("execdeaf");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    let started = std::time::Instant::now();
+    client
+        .send(&exec(
+            "k1",
+            &project,
+            &[
+                "sh",
+                "-c",
+                "trap '' TERM; echo $$ > sh.pid; while :; do sleep 0.1; done",
+            ],
+            json!({"timeoutMs": 500}),
+        ))
+        .unwrap();
+    assert_eq!(
+        exec_answer(&client),
+        json!({"type": "exec_error", "id": "k1",
+            "error": "sh took longer than 500 ms and was stopped"})
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+    stopped_soon(&project.join("sh.pid"));
+}
+
+/// Output a process the program left running still holds open when it
+/// ended isn't all of it: the answer says so.
+#[test]
+fn an_exec_whose_output_was_not_read_to_its_end_says_it_was_cut() {
+    let scratch = Scratch::new("execdrain");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    client
+        .send(&exec(
+            "d1",
+            &project,
+            &["sh", "-c", "echo hi; (sleep 2; echo late) &"],
+            json!({}),
+        ))
+        .unwrap();
+    assert_eq!(
+        exec_answer(&client),
+        json!({"type": "exec_result", "id": "d1", "code": 0, "stdout": "hi\n",
+            "stderr": "", "truncated": true})
+    );
+}
+
+#[test]
+fn exec_output_past_its_limit_is_cut_and_says_so() {
+    let scratch = Scratch::new("execcap");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    let script = "head -c 9000000 /dev/zero | tr '\\0' a; printf done >&2";
+    client
+        .send(&exec("c1", &project, &["sh", "-c", script], json!({})))
+        .unwrap();
+    let answer = exec_answer(&client);
+    assert_eq!(answer["type"], "exec_result", "{}", answer["type"]);
+    assert_eq!(answer["id"], "c1");
+    assert_eq!(answer["code"], 0);
+    assert_eq!(answer["stderr"], "done");
+    assert_eq!(answer["truncated"], true);
+    let stdout = answer["stdout"].as_str().unwrap();
+    assert_eq!(stdout.len(), 8 * 1024 * 1024);
+    assert!(stdout.bytes().all(|byte| byte == b'a'));
+}
+
+#[test]
+fn execs_run_side_by_side_while_the_connection_keeps_answering() {
+    let scratch = Scratch::new("execpar");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    // The first waits for what the second does: run one after the other,
+    // the first would never end.
+    client
+        .send(&exec(
+            "w1",
+            &project,
+            &[
+                "sh",
+                "-c",
+                "while [ ! -f go ]; do sleep 0.05; done; echo one",
+            ],
+            json!({"timeoutMs": 15000}),
+        ))
+        .unwrap();
+    client.send(&json!({"type": "list"})).unwrap();
+    let first = plain::first_message(&client, Duration::from_secs(10)).expect("an answer");
+    assert_eq!(first, json!({"type": "sessions", "sessions": []}));
+    client
+        .send(&exec(
+            "w2",
+            &project,
+            &["sh", "-c", "touch go; echo two"],
+            json!({}),
+        ))
+        .unwrap();
+    let mut answers = [exec_answer(&client), exec_answer(&client)];
+    answers.sort_by_key(|answer| answer["id"].as_str().unwrap_or_default().to_string());
+    assert_eq!(
+        answers,
+        [
+            json!({"type": "exec_result", "id": "w1", "code": 0, "stdout": "one\n",
+                "stderr": "", "truncated": false}),
+            json!({"type": "exec_result", "id": "w2", "code": 0, "stdout": "two\n",
+                "stderr": "", "truncated": false}),
+        ]
+    );
+}
+
+/// Large exec answers to a client that pauses reading wait their turn
+/// instead of overflowing the connection's queue and closing it.
+#[test]
+fn large_exec_answers_to_a_slow_reader_keep_the_connection() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    let scratch = Scratch::new("execslow");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let mut child = scratch
+        .command("stdio")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let script =
+        "head -c 8500000 /dev/zero | tr '\\0' a; head -c 8500000 /dev/zero | tr '\\0' b >&2";
+    writeln!(input, "{}", plain::hello()).unwrap();
+    for n in 0..8 {
+        let message = exec(
+            &format!("f{n}"),
+            &project,
+            &["sh", "-c", script],
+            json!({"timeoutMs": 120_000}),
+        );
+        writeln!(input, "{message}").unwrap();
+    }
+    std::thread::sleep(Duration::from_secs(5));
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut answered = 0;
+    while answered < 8 {
+        let line = lines.next().expect("the connection closed").unwrap();
+        if line.is_empty() {
+            continue;
+        }
+        let message: Value = serde_json::from_str(&line).expect("a whole line");
+        if message["type"] == "exec_result" {
+            assert_eq!(message["truncated"], true);
+            answered += 1;
+        }
+    }
+    writeln!(input, "{}", json!({"type": "list"})).unwrap();
+    let still_open = lines.any(|line| line.is_ok_and(|l| l.contains("\"sessions\"")));
+    assert!(still_open, "the connection closed after the answers");
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// A stand-in for this machine's Engram on loopback: each request's target
+/// and `Authorization` header are recorded, and it is answered by
+/// [`engram_says`]. Its port, and what it heard.
+fn stand_in_engram() -> (u16, std::sync::mpsc::Receiver<(String, Option<String>)>) {
+    stand_in_engram_answering(|target| {
+        let (status, body) = engram_says(target);
+        http_answer(status, "", body)
+    })
+}
+
+/// An HTTP answer with `status`, the extra `headers` (each ending in CRLF)
+/// and a JSON `body`.
+fn http_answer(status: u16, headers: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{headers}\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// [`stand_in_engram`], each request answered with what `answer` makes of
+/// its target (the whole HTTP answer).
+fn stand_in_engram_answering(
+    answer: impl Fn(&str) -> String + Send + 'static,
+) -> (u16, std::sync::mpsc::Receiver<(String, Option<String>)>) {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (heard, hearing) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let Some(Ok(first)) = lines.next() else {
+                continue;
+            };
+            let target = first.split(' ').nth(1).unwrap_or_default().to_string();
+            let mut auth = None;
+            for line in lines.map_while(Result::ok).take_while(|l| !l.is_empty()) {
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("authorization")
+                {
+                    auth = Some(value.trim().to_string());
+                }
+            }
+            let reply = answer(&target);
+            let _ = heard.send((format!("{} {target}", &first[..3]), auth));
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    (port, hearing)
+}
+
+/// A loopback listener that records the first line of every connection it
+/// gets and closes it: a proxy, or where a redirect points. Its port, and
+/// what it heard.
+fn listener_hearing() -> (u16, std::sync::mpsc::Receiver<String>) {
+    use std::io::{BufRead as _, BufReader};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (heard, hearing) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { break };
+            let mut first = String::new();
+            let _ = BufReader::new(stream).read_line(&mut first);
+            let _ = heard.send(first);
+        }
+    });
+    (port, hearing)
+}
+
+/// What the stand-in Engram answers for `target`.
+fn engram_says(target: &str) -> (u16, &'static str) {
+    match target {
+        t if t.starts_with("/project/current") => (200, r#"{"project":"shop"}"#),
+        t if t.starts_with("/observations/recent") => (200, r#"[{"id":1,"title":"one"}]"#),
+        t if t.starts_with("/search") => (200, r#"[{"id":2,"title":"two"}]"#),
+        "/observations/7" => (404, r#"{"error":"observation not found"}"#),
+        "/projects" => (
+            200,
+            r#"{"count":1,"projects":[{"name":"shop","observation_count":3}]}"#,
+        ),
+        _ => (200, "not json"),
+    }
+}
+
+/// The next answer to an Engram read (`engram_result` or `error`).
+fn engram_answer(connection: &Connection) -> Value {
+    loop {
+        let message = plain::first_message(connection, Duration::from_secs(20))
+            .unwrap_or_else(|| panic!("no engram answer came"));
+        if matches!(message["type"].as_str(), Some("engram_result" | "error")) {
+            return message;
+        }
+    }
+}
+
+/// Each of the five reads Memory makes reaches this machine's own Engram
+/// as the app would ask it (`ENGRAM_URL`, `ENGRAM_HTTP_TOKEN`), answered
+/// with Engram's status and JSON body; anything else is refused and never
+/// reaches Engram.
+#[test]
+fn engram_reads_reach_this_machines_engram_and_nothing_else_does() {
+    let scratch = Scratch::new("engram");
+    let (port, heard) = stand_in_engram();
+    let started = scratch
+        .command("start")
+        .env("ENGRAM_URL", format!("http://127.0.0.1:{port}/"))
+        .env("ENGRAM_HTTP_TOKEN", "secret")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let (client, hello) = scratch.client_greeted();
+    assert!(plain::runs_engram(&hello), "{hello}");
+
+    let shop = json!([{"id": 1, "title": "one"}]);
+    let found = json!([{"id": 2, "title": "two"}]);
+    let reads = [
+        (
+            json!({"kind": "project", "cwd": "/home/me/my app"}),
+            "/project/current?cwd=%2Fhome%2Fme%2Fmy%20app",
+            json!({"status": 200, "body": {"project": "shop"}}),
+        ),
+        (
+            json!({"kind": "recent", "project": "shop", "limit": 61}),
+            "/observations/recent?project=shop&limit=61",
+            json!({"status": 200, "body": shop}),
+        ),
+        (
+            json!({"kind": "recent", "limit": 61}),
+            "/observations/recent?all_projects=true&limit=61",
+            json!({"status": 200, "body": shop}),
+        ),
+        (
+            json!({"kind": "search", "q": "a&b", "project": "shop", "limit": 40}),
+            "/search?q=a%26b&project=shop&limit=40",
+            json!({"status": 200, "body": found}),
+        ),
+        (
+            json!({"kind": "search", "q": "x", "limit": 40}),
+            "/search?q=x&all_projects=true&limit=40",
+            json!({"status": 200, "body": found}),
+        ),
+        (
+            json!({"kind": "observation", "id": 7}),
+            "/observations/7",
+            json!({"status": 404, "body": {"error": "observation not found"}}),
+        ),
+        (
+            json!({"kind": "projects"}),
+            "/projects",
+            json!({"status": 200, "body": {"count": 1,
+                "projects": [{"name": "shop", "observation_count": 3}]}}),
+        ),
+        // An answer that isn't JSON comes without a body.
+        (
+            json!({"kind": "observation", "id": 8}),
+            "/observations/8",
+            json!({"status": 200}),
+        ),
+    ];
+    for (n, (read, target, answer)) in reads.into_iter().enumerate() {
+        let id = format!("m{n}");
+        client
+            .send(&json!({"type": "engram", "id": id, "read": read}))
+            .unwrap();
+        let mut expected = answer;
+        expected["type"] = json!("engram_result");
+        expected["id"] = json!(id);
+        assert_eq!(engram_answer(&client), expected, "{read}");
+        assert_eq!(
+            heard.recv_timeout(Duration::from_secs(5)).unwrap(),
+            (format!("GET {target}"), Some("Bearer secret".to_string()))
+        );
+    }
+
+    // Not one of the five: refused, and Engram never asked.
+    for read in [
+        json!({"kind": "save", "title": "x"}),
+        json!({"kind": "delete", "id": 7}),
+        json!("/observations/7"),
+        json!({"kind": "recent"}),
+        json!({"kind": "recent", "limit": 0}),
+        json!({"kind": "search", "q": "", "limit": 40}),
+        json!({"kind": "observation", "id": -1}),
+        json!({"kind": "project", "cwd": ""}),
+    ] {
+        client
+            .send(&json!({"type": "engram", "id": "bad", "read": read}))
+            .unwrap();
+        let answer = engram_answer(&client);
+        assert_eq!(
+            (&answer["type"], &answer["id"]),
+            (&json!("error"), &json!("bad")),
+            "{read}"
+        );
+    }
+    assert!(heard.recv_timeout(Duration::from_millis(300)).is_err());
+}
+
+/// The proxy variables of the server's environment never take an Engram
+/// read (and its token) anywhere but `ENGRAM_URL`.
+#[test]
+fn engram_reads_ignore_proxy_variables() {
+    let scratch = Scratch::new("engramproxy");
+    let (port, heard) = stand_in_engram();
+    let (proxy, proxied) = listener_hearing();
+    let mut start = scratch.command("start");
+    start
+        .env("ENGRAM_URL", format!("http://127.0.0.1:{port}"))
+        .env("ENGRAM_HTTP_TOKEN", "secret");
+    for key in [
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ] {
+        start.env(key, format!("http://127.0.0.1:{proxy}"));
+    }
+    for key in ["NO_PROXY", "no_proxy"] {
+        start.env_remove(key);
+    }
+    let started = start.output().unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client
+        .send(&json!({"type": "engram", "id": "m1",
+            "read": {"kind": "recent", "project": "shop", "limit": 5}}))
+        .unwrap();
+    assert_eq!(
+        engram_answer(&client),
+        json!({"type": "engram_result", "id": "m1", "status": 200,
+            "body": [{"id": 1, "title": "one"}]})
+    );
+    assert_eq!(
+        heard.recv_timeout(Duration::from_secs(5)).unwrap(),
+        (
+            "GET /observations/recent?project=shop&limit=5".to_string(),
+            Some("Bearer secret".to_string())
+        )
+    );
+    assert!(
+        proxied.recv_timeout(Duration::from_millis(300)).is_err(),
+        "the proxy was asked"
+    );
+}
+
+/// Whatever a read's values hold, they stay values of its one fixed path:
+/// percent-encoded, they add no parameter and change no path; fields a
+/// read doesn't have are ignored; a read that isn't valid is refused and
+/// never reaches Engram.
+#[test]
+fn engram_read_values_never_choose_the_path() {
+    let scratch = Scratch::new("engrampath");
+    let (port, heard) = stand_in_engram();
+    let started = scratch
+        .command("start")
+        // Padded as an environment file may leave it: trimmed, as the app does.
+        .env("ENGRAM_URL", format!(" http://127.0.0.1:{port}/ "))
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    let long = "p".repeat(300);
+    let reads = [
+        (
+            json!({"kind": "search", "q": "a&limit=1&all_projects=true#x",
+                "project": "p&q=b", "limit": 40}),
+            "/search?q=a%26limit%3D1%26all_projects%3Dtrue%23x&project=p%26q%3Db&limit=40"
+                .to_string(),
+        ),
+        (
+            json!({"kind": "project", "cwd": "/a?b=c/../d e+f%20"}),
+            "/project/current?cwd=%2Fa%3Fb%3Dc%2F..%2Fd%20e%2Bf%2520".to_string(),
+        ),
+        // Fields of no read's: ignored, the path stays the read's own.
+        (
+            json!({"kind": "recent", "limit": 3, "path": "/observations/1",
+                "method": "DELETE", "headers": {"X": "y"}}),
+            "/observations/recent?all_projects=true&limit=3".to_string(),
+        ),
+        // An Engram project name as long as a folder's.
+        (
+            json!({"kind": "recent", "project": long, "limit": 3}),
+            format!("/observations/recent?project={long}&limit=3"),
+        ),
+    ];
+    for (n, (read, target)) in reads.into_iter().enumerate() {
+        let id = format!("m{n}");
+        client
+            .send(&json!({"type": "engram", "id": id, "read": read}))
+            .unwrap();
+        let answer = engram_answer(&client);
+        assert_eq!(
+            (&answer["type"], &answer["id"]),
+            (&json!("engram_result"), &json!(id)),
+            "{answer}"
+        );
+        assert_eq!(
+            heard.recv_timeout(Duration::from_secs(5)).unwrap(),
+            (format!("GET {target}"), None)
+        );
+    }
+    for read in [
+        json!({"kind": "observation", "id": "7/../../delete"}),
+        json!({"kind": "observation", "id": 1.5}),
+        json!({"kind": "search", "q": "a\u{0}b", "limit": 40}),
+        json!({"kind": "recent", "project": "p".repeat(4097), "limit": 3}),
+        json!({"kind": "recent", "project": "", "limit": 3}),
+        json!({"kind": "recent", "limit": 10_001}),
+        json!({"kind": "project", "cwd": "c".repeat(4097)}),
+        json!({"kind": "Recent", "limit": 3}),
+        json!(null),
+    ] {
+        client
+            .send(&json!({"type": "engram", "id": "bad", "read": read}))
+            .unwrap();
+        let answer = engram_answer(&client);
+        assert_eq!(
+            (&answer["type"], &answer["id"]),
+            (&json!("error"), &json!("bad")),
+            "{read}"
+        );
+    }
+    assert!(heard.recv_timeout(Duration::from_millis(300)).is_err());
+}
+
+/// A redirect from Engram is not followed: its status goes back as
+/// Engram's answer, and where it points hears nothing.
+#[test]
+fn an_engram_redirect_is_not_followed() {
+    let scratch = Scratch::new("engram302");
+    let (elsewhere, went) = listener_hearing();
+    let (port, heard) = stand_in_engram_answering(move |_| {
+        let location = format!("Location: http://127.0.0.1:{elsewhere}/observations/1\r\n");
+        http_answer(302, &location, "{}")
+    });
+    let started = scratch
+        .command("start")
+        .env("ENGRAM_URL", format!("http://127.0.0.1:{port}"))
+        .env("ENGRAM_HTTP_TOKEN", "secret")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client
+        .send(&json!({"type": "engram", "id": "m1",
+            "read": {"kind": "observation", "id": 7}}))
+        .unwrap();
+    assert_eq!(
+        engram_answer(&client),
+        json!({"type": "engram_result", "id": "m1", "status": 302, "body": {}})
+    );
+    assert!(heard.recv_timeout(Duration::from_secs(5)).is_ok());
+    assert!(
+        went.recv_timeout(Duration::from_millis(300)).is_err(),
+        "the redirect was followed"
+    );
+}
+
+/// An answer from Engram larger than one exec stream's
+/// (`relay::EXEC_OUTPUT_LIMIT`, 8 MiB) isn't sent on: the read says so.
+#[test]
+fn an_engram_answer_past_its_cap_is_refused_naming_it() {
+    let scratch = Scratch::new("engrambig");
+    let (port, _heard) = stand_in_engram_answering(|_| {
+        let body = format!("\"{}\"", "a".repeat(relay::EXEC_OUTPUT_LIMIT + 1));
+        http_answer(200, "", &body)
+    });
+    let started = scratch
+        .command("start")
+        .env("ENGRAM_URL", format!("http://127.0.0.1:{port}"))
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client
+        .send(&json!({"type": "engram", "id": "m1",
+            "read": {"kind": "recent", "limit": 5}}))
+        .unwrap();
+    assert_eq!(
+        engram_answer(&client),
+        json!({"type": "error", "id": "m1",
+            "message": "Engram's answer is larger than 8 MiB"})
+    );
+}
+
+/// Why an Engram read got no answer says what went wrong (Engram not
+/// answering in time, an `ENGRAM_URL` that isn't an address, a secure
+/// connection that failed), and the server's log keeps the cause.
+#[test]
+fn an_engram_read_says_why_engram_could_not_be_asked() {
+    // Takes connections and never answers.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent_port = silent.local_addr().unwrap().port();
+    // Plain HTTP where TLS is expected: it answers before it is asked.
+    let plain = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let plain_port = plain.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        for stream in plain.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let _ = stream.write_all(http_answer(400, "", "{}").as_bytes());
+            let _ = stream.read(&mut [0; 1024]);
+        }
+    });
+    for (name, url, said) in [
+        (
+            "engramslow",
+            format!("http://127.0.0.1:{silent_port}"),
+            "Engram didn't answer in 8 s",
+        ),
+        (
+            "engramurl",
+            "http://not a host".to_string(),
+            "ENGRAM_URL on this machine is not an address Engram can be reached at",
+        ),
+        (
+            "engramtls",
+            format!("https://127.0.0.1:{plain_port}"),
+            "could not make a secure (TLS) connection to Engram on this machine",
+        ),
+    ] {
+        let scratch = Scratch::new(name);
+        let started = scratch
+            .command("start")
+            .env("ENGRAM_URL", url)
+            .output()
+            .unwrap();
+        assert!(started.status.success(), "{started:?}");
+        let client = scratch.client();
+        client
+            .send(&json!({"type": "engram", "id": "m1",
+                "read": {"kind": "recent", "limit": 5}}))
+            .unwrap();
+        let answer = engram_answer(&client);
+        let log = std::fs::read_to_string(scratch.0.join("state/server.log")).unwrap();
+        assert_eq!(
+            answer,
+            json!({"type": "error", "id": "m1", "message": said}),
+            "{name}: {log}"
+        );
+        assert!(log.contains("engram read failed: "), "{name}: {log}");
+    }
+    drop(silent);
+}
+
+/// A read while this machine's Engram isn't running says so.
+#[test]
+fn an_engram_read_says_when_engram_is_not_running_here() {
+    let scratch = Scratch::new("engramoff");
+    let started = scratch
+        .command("start")
+        .env("ENGRAM_URL", format!("http://127.0.0.1:{}", free_port()))
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    let read = json!({"type": "engram", "id": "m1",
+        "read": {"kind": "recent", "limit": 5}});
+    client.send(&read).unwrap();
+    assert_eq!(
+        engram_answer(&client),
+        json!({"type": "error", "id": "m1",
+            "message": "Engram is not running on this machine"})
+    );
+}
+
+/// The next answer to a file read (`fs_list_result`, `fs_read_result` or
+/// `error`).
+fn fs_answer(connection: &Connection) -> Value {
+    loop {
+        let message = plain::first_message(connection, Duration::from_secs(20))
+            .unwrap_or_else(|| panic!("no file answer came"));
+        if matches!(
+            message["type"].as_str(),
+            Some("fs_list_result" | "fs_read_result" | "error")
+        ) {
+            return message;
+        }
+    }
+}
+
+/// A remote tab's Files reads this machine's folders as the app's tree
+/// reads its own: one level, folders first, `.gitignore` (here and in
+/// parent folders) honored unless ignored entries are asked for, which come
+/// marked, and `.git` never; the same listing the app makes
+/// (`relay::listing::list_dir`).
+#[test]
+fn a_folder_lists_as_the_apps_tree_lists_it() {
+    let scratch = Scratch::new("fslist");
+    let (client, hello) = scratch.client_greeted();
+    assert!(plain::runs_files(&hello), "{hello}");
+    let root = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    std::fs::write(root.join(".gitignore"), "target/\n*.log\n").unwrap();
+    for dir in [".git", "target/debug", "src/nested"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    for file in ["main.rs", "debug.log", "src/lib.rs", "src/trace.log"] {
+        std::fs::write(root.join(file), "x").unwrap();
+    }
+    let list = |dir: &Path, show: bool| {
+        let id = format!("l{show}");
+        client
+            .send(&relay::fs_list(&id, dir.to_str().unwrap(), show))
+            .unwrap();
+        let answer = fs_answer(&client);
+        assert_eq!(answer["id"], id.as_str(), "{answer}");
+        let listed = relay::parse_fs_list_answer(&answer).unwrap().unwrap();
+        assert!(!listed.truncated);
+        let entries = listed.entries;
+        // The app's own listing of the same folder, entry for entry.
+        let apps: Vec<relay::FsEntry> = relay::listing::list_dir(dir, show)
+            .into_iter()
+            .map(|e| relay::FsEntry {
+                name: e.name,
+                is_dir: e.is_dir,
+                hidden: e.hidden,
+                ignored: e.ignored,
+            })
+            .collect();
+        assert_eq!(entries, apps);
+        entries
+            .into_iter()
+            .map(|e| (e.name, e.is_dir, e.ignored))
+            .collect::<Vec<_>>()
+    };
+    let shown = list(&root, false);
+    for (name, is_dir, _) in [("src", true, false), ("main.rs", false, false)] {
+        assert!(shown.contains(&(name.into(), is_dir, false)), "{shown:?}");
+    }
+    assert_eq!(shown.first(), Some(&("src".to_string(), true, false)));
+    for gone in ["target", "debug.log", ".git"] {
+        assert!(!shown.iter().any(|(name, ..)| name == gone), "{gone}");
+    }
+    let all = list(&root, true);
+    assert!(all.contains(&("target".into(), true, true)), "{all:?}");
+    assert!(all.contains(&("debug.log".into(), false, true)), "{all:?}");
+    assert!(!all.iter().any(|(name, ..)| name == ".git"));
+    // The root's `.gitignore` still applies listing a subfolder.
+    assert_eq!(
+        list(&root.join("src"), false),
+        vec![
+            ("nested".to_string(), true, false),
+            ("lib.rs".to_string(), false, false)
+        ]
+    );
+}
+
+/// A file reads whole up to the limit asked, its first bytes past it (said
+/// cut), or only its size and when it was written with `0`; a folder, a
+/// relative or missing path, and a limit past `FS_READ_LIMIT` are refused,
+/// and so is listing a file.
+#[test]
+fn a_file_reads_up_to_its_limit_and_nothing_else_does() {
+    let scratch = Scratch::new("fsread");
+    let client = scratch.client();
+    let root = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let file = root.join("main.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+    let modified = std::fs::metadata(&file)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let path = file.to_str().unwrap();
+    let read = |limit: u64| {
+        client.send(&relay::fs_read("r", path, limit)).unwrap();
+        relay::parse_fs_read_answer(&fs_answer(&client))
+            .unwrap()
+            .unwrap()
+    };
+    let whole = read(relay::FS_READ_LIMIT);
+    assert_eq!(
+        whole,
+        relay::FsFile {
+            len: 13,
+            modified: Some(modified),
+            data: b"fn main() {}\n".to_vec(),
+            truncated: false
+        }
+    );
+    let cut = read(3);
+    assert_eq!(
+        (cut.len, cut.data, cut.truncated),
+        (13, b"fn ".to_vec(), true)
+    );
+    let stamp = read(0);
+    assert_eq!(
+        (stamp.len, stamp.modified, stamp.data.len()),
+        (13, Some(modified), 0)
+    );
+
+    let missing = root.join("missing.rs");
+    for (n, wrong) in [
+        relay::fs_read("w0", root.to_str().unwrap(), 10),
+        relay::fs_read("w1", missing.to_str().unwrap(), 10),
+        relay::fs_read("w2", "main.rs", 10),
+        relay::fs_read("w3", path, relay::FS_READ_LIMIT + 1),
+        relay::fs_list("w4", path, false),
+        relay::fs_list("w5", missing.to_str().unwrap(), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        client.send(&wrong).unwrap();
+        let answer = fs_answer(&client);
+        assert_eq!(
+            (&answer["type"], &answer["id"]),
+            (&json!("error"), &json!(format!("w{n}"))),
+            "{wrong}: {answer}"
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "fn main() {}\n");
+}
+
+/// A path that isn't a regular file (a FIFO, a character device) is
+/// refused before it is opened, so a read never waits on it: the answer
+/// comes at once, `error`, and the next read is answered too.
+#[test]
+fn what_isnt_a_regular_file_is_refused_without_waiting_on_it() {
+    let scratch = Scratch::new("fsfifo");
+    let client = scratch.client();
+    let root = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let fifo = root.join("pipe");
+    let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(made.success());
+    let file = root.join("main.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+    for (n, path) in [fifo.as_path(), Path::new("/dev/null")]
+        .into_iter()
+        .enumerate()
+    {
+        let id = format!("x{n}");
+        client
+            .send(&relay::fs_read(&id, path.to_str().unwrap(), 10))
+            .unwrap();
+        let answer = fs_answer(&client);
+        assert_eq!(
+            (&answer["type"], &answer["id"]),
+            (&json!("error"), &json!(id)),
+            "{path:?}: {answer}"
+        );
+        assert!(
+            answer["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("not a regular file")),
+            "{answer}"
+        );
+    }
+    client
+        .send(&relay::fs_read("ok", file.to_str().unwrap(), 10))
+        .unwrap();
+    let answer = fs_answer(&client);
+    assert_eq!(answer["type"], "fs_read_result", "{answer}");
+}
+
+/// A folder that is there but can't be read answers why (permission
+/// denied), never an empty listing that looks like an empty folder.
+#[test]
+fn an_unreadable_folder_says_why_instead_of_listing_nothing() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = Scratch::new("fslocked");
+    let client = scratch.client();
+    let root = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let locked = root.join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::write(locked.join("secret.txt"), "x").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Whoever reads every folder anyway (root) has nothing to refuse.
+    let readable = std::fs::read_dir(&locked).is_ok();
+    let answer = (!readable).then(|| {
+        client
+            .send(&relay::fs_list("l", locked.to_str().unwrap(), false))
+            .unwrap();
+        fs_answer(&client)
+    });
+    // Readable again, so the scratch folder goes whatever the answer was.
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if let Some(answer) = answer {
+        assert_eq!(
+            (&answer["type"], &answer["id"]),
+            (&json!("error"), &json!("l")),
+            "{answer}"
+        );
+        assert!(
+            answer["message"]
+                .as_str()
+                .is_some_and(|m| m.contains(locked.to_str().unwrap())),
+            "{answer}"
+        );
+    }
+}
+
+/// A folder of more entries than `FOLDER_LIMIT` lists its first ones and
+/// says it was cut; one within it says it wasn't.
+#[test]
+fn a_folder_past_the_limit_says_it_was_cut() {
+    let scratch = Scratch::new("fsmany");
+    let client = scratch.client();
+    let root = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let many = root.join("many");
+    std::fs::create_dir_all(&many).unwrap();
+    for n in 0..=relay::FOLDER_LIMIT {
+        std::fs::write(many.join(format!("f{n:05}")), "").unwrap();
+    }
+    for (id, dir, count, cut) in [
+        ("many", &many, relay::FOLDER_LIMIT, true),
+        ("root", &root, 1, false),
+    ] {
+        client
+            .send(&relay::fs_list(id, dir.to_str().unwrap(), false))
+            .unwrap();
+        let answer = fs_answer(&client);
+        assert_eq!(answer["id"], id, "{answer}");
+        assert_eq!(answer["entries"].as_array().map(Vec::len), Some(count));
+        assert_eq!(answer["truncated"], cut, "{id}");
+    }
+}
+
+/// The largest read (`FS_READ_LIMIT`, 8 MiB) comes through whole, in one
+/// answer, within the time a client waits for one.
+#[test]
+fn the_largest_read_arrives_whole_in_time() {
+    use std::sync::Arc;
+    let scratch = Scratch::new("fsbig");
+    let client = Arc::new(scratch.client());
+    let root = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let file = root.join("big.bin");
+    let bytes: Vec<u8> = (0..relay::FS_READ_LIMIT as usize)
+        .map(|n| (n % 251) as u8)
+        .collect();
+    std::fs::write(&file, &bytes).unwrap();
+    let execs = Arc::new(pi_rpc::remote::Execs::default());
+    let (incoming, reading) = (client.incoming(), execs.clone());
+    let reader = std::thread::spawn(move || {
+        while let Ok(message) = incoming.recv_blocking() {
+            reading.deliver(&message);
+        }
+        reading.lost();
+    });
+    let started = std::time::Instant::now();
+    let read = execs
+        .read_file(&client, file.to_str().unwrap(), relay::FS_READ_LIMIT)
+        .expect("read within the answer margin");
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert_eq!((read.len, read.truncated), (relay::FS_READ_LIMIT, false));
+    assert!(read.data == bytes, "the bytes came back as they are");
+    drop(execs);
+    drop(client);
+    drop(reader);
 }
 
 #[test]
@@ -739,6 +2232,76 @@ fn only_the_owner_writes_the_machine_list_from_the_tailnet() {
     assert!(machines_of(&owner).machines.is_empty());
     owner.send(&relay::notify()).unwrap();
     assert!(relay::parse_notify_status(&next(&owner, "notify")).is_some());
+}
+
+/// `exec` runs for the machine's owner over the tailnet, and someone let in
+/// only by `--tailnet-allow-identified` is refused and runs nothing.
+#[test]
+fn exec_is_for_this_machines_owner_only_over_the_tailnet() {
+    let scratch = Scratch::new("texec");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let tailscale = stand_in_tailscale(&scratch);
+    tailnet_status(&scratch, json!(null));
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--tailnet={port}"))
+        .arg("--tailnet-allow-identified")
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+
+    tailnet_caller(&scratch, 8);
+    let (stranger, greeted) = dial_tailnet(port).unwrap();
+    assert!(greeted.unwrap().is_some());
+    stranger
+        .send(&exec("r1", &project, &["touch", "ran"], json!({})))
+        .unwrap();
+    assert_eq!(
+        exec_answer(&stranger),
+        json!({"type": "exec_error", "id": "r1",
+            "error": "only this machine's owner may run commands on it"})
+    );
+    assert!(!project.join("ran").exists());
+    // A terminal is a program run here: refused the same way.
+    stranger
+        .send(&json!({"type": "terminal_open", "id": "t1", "cwd": project, "rows": 24, "cols": 80}))
+        .unwrap();
+    assert_eq!(
+        next(&stranger, "error"),
+        json!({"type": "error", "id": "t1",
+            "message": "only this machine's owner may run commands on it"})
+    );
+    stranger
+        .send(&json!({"type": "terminal_list", "id": "t2"}))
+        .unwrap();
+    assert_eq!(
+        next(&stranger, "error")["message"],
+        "only this machine's owner may run commands on it"
+    );
+
+    tailnet_caller(&scratch, 7);
+    let (owner, greeted) = dial_tailnet(port).unwrap();
+    let greeted = greeted.unwrap().unwrap();
+    assert_eq!(greeted["exec"], true);
+    assert!(plain::supports_terminal_sessions(&greeted));
+    owner
+        .send(&exec("r2", &project, &["sh", "-c", "echo mine"], json!({})))
+        .unwrap();
+    assert_eq!(
+        exec_answer(&owner),
+        json!({"type": "exec_result", "id": "r2", "code": 0, "stdout": "mine\n",
+            "stderr": "", "truncated": false})
+    );
+    // Nothing the stranger asked for opened.
+    owner
+        .send(&json!({"type": "terminal_list", "id": "t3"}))
+        .unwrap();
+    assert_eq!(
+        next(&owner, "terminals"),
+        json!({"type": "terminals", "id": "t3", "terminals": []})
+    );
 }
 
 /// ntfy is kept owner-only, its token never comes back, and a test that
@@ -1370,7 +2933,7 @@ fn pairing_in_background(
     identity: &pi_rpc::remote::Identity,
 ) -> (
     std::sync::mpsc::Receiver<String>,
-    std::sync::mpsc::Receiver<anyhow::Result<Connection>>,
+    std::sync::mpsc::Receiver<anyhow::Result<(Connection, Value)>>,
 ) {
     let (shown, code) = std::sync::mpsc::channel();
     let (done, outcome) = std::sync::mpsc::channel();
@@ -1394,6 +2957,52 @@ fn asked(client: &Connection) -> pi_rpc::remote::PairingRequest {
             return request;
         }
     }
+}
+
+/// Revoking a paired device stops the program it runs here, with what that
+/// started: its connection closes, as when it leaves.
+#[test]
+fn a_revoked_devices_exec_is_stopped_with_what_it_started() {
+    use pi_rpc::remote::{Identity, PairingLink};
+
+    let scratch = Scratch::new("execrevoke");
+    let client = scratch.client();
+    let setting = relay::HostSetting {
+        enabled: true,
+        address: "127.0.0.1".parse().unwrap(),
+        port: free_port(),
+    };
+    client.send(&relay::host(Some(&setting))).unwrap();
+    next(&client, "hosting");
+    client.send(&relay::pair("p1", "localhost")).unwrap();
+    let link = PairingLink::parse(next(&client, "pairing")["link"].as_str().unwrap()).unwrap();
+    let identity = Identity::load_or_create(&scratch.0.join("phone")).unwrap();
+    let (_shown, phone) = pairing_in_background(&link, "Phone", &identity);
+    let request = asked(&client);
+    client.send(&relay::confirm(&request.key)).unwrap();
+    let (phone, _) = phone
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    phone
+        .send(&exec(
+            "r1",
+            &project,
+            &[
+                "sh",
+                "-c",
+                "sleep 30 & echo $! > child.pid; echo $$ > sh.pid; wait",
+            ],
+            json!({"timeoutMs": 60_000}),
+        ))
+        .unwrap();
+    appears(&project.join("child.pid"));
+    appears(&project.join("sh.pid"));
+    client.send(&relay::revoke(&identity.public_key())).unwrap();
+    stopped_soon(&project.join("sh.pid"));
+    stopped_soon(&project.join("child.pid"));
+    drop(phone);
 }
 
 #[test]
@@ -1434,10 +3043,23 @@ fn a_device_pairs_with_the_server_and_only_this_machine_manages_pairing() {
     client
         .send(&relay::confirm(&identity.public_key()))
         .unwrap();
-    let phone = phone
+    let (phone, hello) = phone
         .recv_timeout(Duration::from_secs(10))
         .unwrap()
         .unwrap();
+    // Its hello says what the server does, as every other client's does;
+    // not the machine list's role, which a paired device may not read.
+    let paired_hello = json!({"type": "hello", "version": 1,
+        "server": env!("CARGO_PKG_VERSION"), "closeUndo": true, "exec": true,
+        "engram": true, "files": true, "login": true, "terminalSessions": true,
+        "os": std::env::consts::OS});
+    assert_eq!(hello, paired_hello);
+    assert!(plain::runs_exec(&hello));
+    assert!(plain::runs_login(&hello));
+    assert!(plain::runs_engram(&hello));
+    assert!(plain::runs_files(&hello));
+    assert!(plain::supports_terminal_sessions(&hello));
+    assert!(plain::closes_with_undo(&hello));
     // Told the new device, and no longer asked about it, in either order.
     let (mut devices, mut answered) = (Vec::new(), false);
     while devices.is_empty() || !answered {
@@ -1456,6 +3078,69 @@ fn a_device_pairs_with_the_server_and_only_this_machine_manages_pairing() {
     // change the host, or stop the server.
     phone.send(&json!({"type": "list"})).unwrap();
     next(&phone, "sessions");
+    // Paired by the owner, it runs commands as the owner does.
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    phone
+        .send(&exec(
+            "x1",
+            &project,
+            &["sh", "-c", "echo paired"],
+            json!({}),
+        ))
+        .unwrap();
+    assert_eq!(
+        exec_answer(&phone),
+        json!({"type": "exec_result", "id": "x1", "code": 0, "stdout": "paired\n",
+            "stderr": "", "truncated": false})
+    );
+    // And opens a terminal there, in the folder it names.
+    phone
+        .send(&json!({"type": "terminal_open", "id": "t1", "cwd": project, "rows": 24, "cols": 80}))
+        .unwrap();
+    let terminal = next(&phone, "terminal_opened")["terminal"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    phone
+        .send(&json!({"type": "terminal_list", "id": "t2"}))
+        .unwrap();
+    assert_eq!(
+        next(&phone, "terminals"),
+        json!({"type": "terminals", "id": "t2",
+            "terminals": [{"terminal": terminal, "cwd": project}]})
+    );
+    phone
+        .send(&json!({"type": "terminal_close", "id": "t3", "terminal": terminal}))
+        .unwrap();
+    next(&phone, "terminal_closed");
+    // And it closes with undo as its hello says: the agent runs on hidden,
+    // and attaching again undoes the close.
+    phone
+        .send(&relay::open("po", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&phone, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    phone.send(&relay::close_undoable(&session, 60)).unwrap();
+    let hidden = listed_where(&phone, |l| l["sessions"][0]["closed"] == true);
+    assert_eq!(hidden["sessions"][0]["id"], session.as_str());
+    phone.send(&relay::attach(&session)).unwrap();
+    let (mut snapshot, mut shown) = (false, false);
+    while !(snapshot && shown) {
+        let message = plain::first_message(&phone, Duration::from_secs(10))
+            .unwrap_or_else(|| panic!("attached: {snapshot}, listed: {shown}"));
+        match message["type"].as_str() {
+            Some("snapshot") => snapshot = true,
+            Some("sessions") => {
+                let listed = &message["sessions"][0];
+                shown |= listed["id"] == session.as_str() && listed.get("closed").is_none();
+            }
+            _ => {}
+        }
+    }
+    phone.send(&relay::close(&session)).unwrap();
+    listed_where(&phone, |l| l["sessions"] == json!([]));
     for message in [
         relay::pair("p2", "localhost"),
         relay::host(None),
@@ -1536,8 +3221,9 @@ fn a_device_pairs_with_the_server_and_only_this_machine_manages_pairing() {
     client.send(&relay::host(None)).unwrap();
     let hosting = relay::parse_hosting(&next(&client, "hosting")).unwrap();
     assert_eq!(hosting.listening.map(|a| a.port()), Some(setting.port));
-    let phone =
+    let (phone, hello) =
         pi_rpc::remote::connect("127.0.0.1", setting.port, &link.fingerprint, &identity).unwrap();
+    assert_eq!(hello, paired_hello);
 
     // Revoked, its connection closes.
     client.send(&relay::revoke(&identity.public_key())).unwrap();
@@ -2236,6 +3922,134 @@ fn phone_access_streams_machines_and_sessions_and_drives_them() {
     panic!("the closed session is still listed");
 }
 
+/// Phone access has no way to run a program on the machine: no route of
+/// its own, and an `exec` sent as a session's command or a Desktop request
+/// runs nothing. Nor to read its Engram (`engram`): no route, no Desktop
+/// method.
+#[test]
+fn phone_access_has_no_way_to_run_a_program() {
+    let scratch = Scratch::new("webexec");
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    assert_eq!((web.on, web.error), (true, None));
+    let port = (port, web.prefix.as_str());
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sent = exec("p1", &project, &["touch", "ran"], json!({}));
+
+    let (status, _) = http(port, "POST", "/api/exec", None, Some(&sent));
+    assert_eq!(status, 404);
+    let body = json!({"machine": "this", "session": session, "command": sent});
+    let (status, _) = http(port, "POST", "/api/command", None, Some(&body));
+    assert_eq!(status, 200, "goes to the agent, as any command");
+    let body = json!({"machine": "this", "session": session, "method": "exec",
+        "params": sent});
+    let (status, _) = http(port, "POST", "/api/desktop", None, Some(&body));
+    assert_eq!(status, 403);
+    let read = json!({"type": "engram", "id": "m1", "read": {"kind": "recent", "limit": 5}});
+    for method in ["GET", "POST"] {
+        let (status, _) = http(port, method, "/api/engram", None, Some(&read));
+        assert_eq!(status, 404, "{method}");
+    }
+    let body = json!({"machine": "this", "session": session, "method": "engram",
+        "params": read});
+    let (status, _) = http(port, "POST", "/api/desktop", None, Some(&body));
+    assert_eq!(status, 403);
+    // Nor to read its files (`fs_list`, `fs_read`).
+    let path = project.to_str().unwrap();
+    for read in [
+        relay::fs_list("f1", path, true),
+        relay::fs_read("f2", path, 10),
+    ] {
+        for route in ["/api/fs", "/api/fs_list", "/api/fs_read"] {
+            for method in ["GET", "POST"] {
+                let (status, _) = http(port, method, route, None, Some(&read));
+                assert_eq!(status, 404, "{method} {route}");
+            }
+        }
+        let body = json!({"machine": "this", "session": session,
+            "method": read["type"], "params": read});
+        let (status, _) = http(port, "POST", "/api/desktop", None, Some(&body));
+        assert_eq!(status, 403, "{read}");
+    }
+    // The machine's own client still runs one: had one of those run, its
+    // file would be there by now.
+    client
+        .send(&exec("p2", &project, &["touch", "after"], json!({})))
+        .unwrap();
+    assert_eq!(exec_answer(&client)["id"], "p2");
+    assert!(project.join("after").exists());
+    assert!(!project.join("ran").exists());
+}
+
+/// Phone access has no way to a terminal either: no route, no Desktop
+/// method, and a terminal request sent as an agent command goes to the
+/// agent, never to the server's terminals.
+#[test]
+fn phone_access_has_no_way_to_open_a_terminal() {
+    let scratch = Scratch::new("webterm");
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    assert_eq!((web.on, web.error), (true, None));
+    let port = (port, web.prefix.as_str());
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let open = json!({"type": "terminal_open", "id": "p1", "cwd": project,
+        "rows": 24, "cols": 80});
+
+    for path in ["/api/terminal", "/api/terminal_open", "/api/terminals"] {
+        let (status, _) = http(port, "POST", path, None, Some(&open));
+        assert_eq!(status, 404, "{path}");
+    }
+    let body = json!({"machine": "this", "session": session, "command": open});
+    let (status, _) = http(port, "POST", "/api/command", None, Some(&body));
+    assert_eq!(status, 200, "goes to the agent, as any command");
+    for method in ["terminal_open", "terminal_list", "terminal_input"] {
+        let body = json!({"machine": "this", "session": session, "method": method,
+            "params": open});
+        let (status, _) = http(port, "POST", "/api/desktop", None, Some(&body));
+        assert_eq!(status, 403, "{method}");
+    }
+    // None of those opened one.
+    client
+        .send(&json!({"type": "terminal_list", "id": "l1"}))
+        .unwrap();
+    assert_eq!(
+        next(&client, "terminals"),
+        json!({"type": "terminals", "id": "l1", "terminals": []})
+    );
+}
+
 /// Through `tailscale serve`, only this machine's owner in Tailscale gets
 /// in; without its header, nobody unless `--web-local`; never a page that
 /// names another host.
@@ -2452,6 +4266,88 @@ fn phone_access_drops_a_request_that_trickles_and_caps_its_connections() {
     let _ = std::io::Read::read_to_end(&mut socket, &mut answer);
     let answer = String::from_utf8_lossy(&answer);
     assert!(!answer.starts_with("HTTP/1.1 200"), "{answer}");
+}
+
+/// `gentle-shell-server phone-url` says how the phone reaches this machine
+/// (the `tailscale serve` command with the secret prefix, then the address
+/// to open), or why it can't; `status` only says that it serves, never the
+/// prefix.
+#[test]
+fn phone_url_says_how_the_phone_reaches_this_machine_or_why_not() {
+    let scratch = Scratch::new("phoneurl");
+    let tailscale = stand_in_tailscale(&scratch);
+    tailnet_status(&scratch, json!(null));
+    let phone_url = || {
+        scratch
+            .command("phone-url")
+            .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+            .output()
+            .unwrap()
+    };
+    let status = || {
+        let status = scratch.command("status").output().unwrap();
+        assert!(status.status.success(), "{status:?}");
+        String::from_utf8_lossy(&status.stdout).into_owned()
+    };
+    let refused = |output: std::process::Output, why: &str| {
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(said.contains(why), "{said}");
+    };
+
+    // No server: it says so and doesn't start one.
+    refused(phone_url(), "no server runs here");
+    assert!(status().starts_with("not running"));
+
+    // Switched on, but this machine isn't the host.
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    refused(
+        phone_url(),
+        "phone access is not serving: this machine isn't the host",
+    );
+    assert!(
+        status().contains("\nphone access: not serving (this machine isn't the host"),
+        "{}",
+        status()
+    );
+
+    // The host serves it: the command with the prefix, then the address.
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let prefix = web_of(&client).prefix;
+    assert_eq!(prefix.len(), 64);
+    let url = phone_url();
+    assert!(url.status.success(), "{url:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&url.stdout),
+        format!(
+            "Run this once on this machine:\n  \
+             tailscale serve --bg http://127.0.0.1:{port}/{prefix}\n\
+             Then open https://box.tail1234.ts.net/ on your phone, on the same tailnet, \
+             signed in to Tailscale as this machine's owner.\n"
+        )
+    );
+    let said = status();
+    assert!(
+        said.contains(
+            "\nphone access: serving; `gentle-shell-server phone-url` says how to reach it\n"
+        ),
+        "{said}"
+    );
+    assert!(!said.contains(&prefix), "{said}");
+
+    // Switched off.
+    client.send(&relay::web(Some(false))).unwrap();
+    web_of(&client);
+    refused(phone_url(), "phone access is off");
+    assert!(!status().contains("phone access"));
 }
 
 /// A stand-in `ssh` in `scratch`'s `bin` that notes each call in
@@ -2758,4 +4654,44 @@ fn the_host_follows_its_machines_over_ssh_and_keeps_the_last_known_when_one_goes
     let status = other.command("status").output().unwrap();
     assert!(String::from_utf8_lossy(&status.stdout).starts_with("not running"));
     assert_eq!(calls(), before, "the hub reached the machine again");
+}
+
+/// A session is listed by what it is about, not its folder: its first
+/// prompt's first line until the agent names it, then that name, which a
+/// later prompt never replaces.
+#[test]
+fn a_listed_session_takes_its_first_prompt_then_its_name() {
+    let scratch = Scratch::new("title");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    assert_eq!(next(&client, "sessions")["sessions"][0]["title"], "project");
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    // The list goes out again when the title changes.
+    let titled = |command: &str, expected: &str| {
+        client
+            .send(&relay::request(&session, command, json!({"type": command})))
+            .unwrap();
+        while next(&client, "sessions")["sessions"][0]["title"] != expected {}
+    };
+    titled("say", "Fix the titles");
+    titled("name", "Auth fixes");
+    client
+        .send(&relay::request(&session, "say2", json!({"type": "say"})))
+        .unwrap();
+    next(&client, "response");
+    // A later client sees the name, and a new prompt did not replace it.
+    let later = scratch.client();
+    later.send(&json!({"type": "list"})).unwrap();
+    assert_eq!(
+        next(&later, "sessions")["sessions"][0]["title"],
+        "Auth fixes"
+    );
 }

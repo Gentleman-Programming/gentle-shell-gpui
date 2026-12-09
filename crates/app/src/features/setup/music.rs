@@ -223,6 +223,7 @@ fn remote_install(choice: &Backend, log: &Log, words: &Words) -> Result<(), Stri
         "UV_PYTHON_PREFERENCE=only-managed".to_string(),
         "UV_PYTHON_DOWNLOADS=automatic".to_string(),
         "UV_NO_CONFIG=1".to_string(),
+        "UV_NATIVE_TLS=1".to_string(),
     ];
     let uv = format!("{music}/uv");
     let uv_command = |args: &[&str]| {

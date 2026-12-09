@@ -756,9 +756,29 @@ impl SessionView {
             })
     }
 
-    /// The title a restored tab had; see [`Self::named_title`].
-    pub fn set_restored_title(&mut self, title: Option<String>) {
+    /// The title a restored tab had; see [`Self::named_title`]. Without one,
+    /// its session file names it (its name, else its first prompt), read in
+    /// the background, so the tab, the sidebar and other machines see what it
+    /// is about before it starts.
+    pub fn set_restored_title(&mut self, title: Option<String>, cx: &mut Context<Self>) {
         self.restored_title = title;
+        self.sync_chrome(cx);
+        let (None, Some(file)) = (&self.restored_title, self.session_file()) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let title = cx
+                .background_executor()
+                .spawn(async move { crate::features::sessions::file_title(&file) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.restored_title.is_none() {
+                    this.restored_title = title;
+                    this.sync_chrome(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Its conversation was named in the file while no backend of this tab
@@ -993,6 +1013,15 @@ impl SessionView {
                 )
             })
             .collect()
+    }
+
+    /// The session's model as its agent last reported it: provider, id and
+    /// name.
+    pub fn current_model(&self) -> Option<(String, String, String)> {
+        self.models
+            .current
+            .as_ref()
+            .map(|m| (m.provider.clone(), m.id.clone(), m.name.clone()))
     }
 
     /// Whether the session's Agents window is open.
