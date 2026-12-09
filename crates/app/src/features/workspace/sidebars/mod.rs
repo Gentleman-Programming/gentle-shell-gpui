@@ -209,24 +209,27 @@ impl Workspace {
         }
     }
 
-    /// The workspaces as the sidebar lists them. While a machine is
-    /// selected none shows as current: there is one selection, and the
-    /// shortcuts act on it.
+    /// The workspaces as the sidebar lists them, in the order they are
+    /// drawn ([`workspace_order`]). While a machine is selected none
+    /// shows as current: there is one selection, and the shortcuts act on
+    /// it.
     pub(super) fn sidebar_spaces(&self, cx: &App) -> Vec<SpaceEntry> {
-        self.spaces
-            .iter()
-            .enumerate()
-            .map(|(index, space)| SpaceEntry {
-                index,
-                name: space.name.clone().into(),
-                mark: Mark::of(space),
-                current: index == self.current && self.selected_machine.is_none(),
-                activity: self.space_activity(space),
-                tabs: space
-                    .tabs
-                    .iter()
-                    .filter(|tab| self.tab_machine(&tab.state, cx).is_none())
-                    .count(),
+        self.drawn_workspace_order(cx)
+            .into_iter()
+            .map(|index| {
+                let space = &self.spaces[index];
+                SpaceEntry {
+                    index,
+                    name: space.name.clone().into(),
+                    mark: Mark::of(space),
+                    current: index == self.current && self.selected_machine.is_none(),
+                    activity: self.space_activity(space),
+                    tabs: space
+                        .tabs
+                        .iter()
+                        .filter(|tab| self.tab_machine(&tab.state, cx).is_none())
+                        .count(),
+                }
             })
             .collect()
     }

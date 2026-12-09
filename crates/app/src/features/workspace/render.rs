@@ -853,6 +853,13 @@ impl Render for Workspace {
                                 .flex_none()
                                 .h_full()
                                 .relative()
+                                // While the pointer is over the sidebar the
+                                // drawn workspace order freezes, so no row
+                                // moves out from under a click; it applies
+                                // again when the pointer leaves.
+                                .on_hover(cx.listener(|this, &over: &bool, _, cx| {
+                                    this.workspace_order_hover(over, cx);
+                                }))
                                 .on_mouse_down(
                                     MouseButton::Right,
                                     cx.listener(|this, event: &MouseDownEvent, window, cx| {

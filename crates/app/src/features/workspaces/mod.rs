@@ -72,6 +72,11 @@ pub struct SavedWorkspace {
     /// The workspace's badge as the person chose it.
     #[serde(default, skip_serializing_if = "Badge::is_default")]
     pub badge: Badge,
+    /// Unix milliseconds, when the workspace was created; 0 in files saved
+    /// before the stamp existed, which the workspace order draws after the
+    /// stamped ones.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub opened: u64,
     /// Older layouts show all workspaces expanded by default.
     #[serde(default = "shown")]
     pub sidebar_expanded: bool,
@@ -272,6 +277,12 @@ where
     Ok(Option::<serde_json::Value>::deserialize(d)?.and_then(|v| T::deserialize(v).ok()))
 }
 
+/// Zero stays unwritten, as the tab stamps do: a workspace saved before
+/// the creation stamp existed keeps the file as it was.
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 /// Which presentation the workspace uses for its tabs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -451,5 +462,13 @@ pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// [`now`] in milliseconds, for the stamps the workspace order reads.
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }

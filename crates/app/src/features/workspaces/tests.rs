@@ -49,6 +49,7 @@ fn sample() -> SavedState {
                 last_active: 10,
                 badge: Badge::default(),
                 sidebar_expanded: true,
+                opened: 0,
             },
             SavedWorkspace {
                 name: "project".into(),
@@ -76,6 +77,7 @@ fn sample() -> SavedState {
                     icon: Some(BadgeIcon::Rocket),
                     color: Some(BadgeColor::Teal),
                 },
+                opened: 20,
             },
         ],
         sidebar: false,
@@ -363,4 +365,27 @@ fn tab_stamps_round_trip_and_are_optional() {
     let back: SavedState = serde_json::from_value(json).unwrap();
     assert_eq!(back.workspaces, state.workspaces);
     assert!(back.workspaces[1].tabs[0].stamps.is_unset());
+}
+
+/// A file saved before a workspace's creation stamp existed loads without
+/// it, an `opened` stamp round-trips, and zero stays unwritten (an older
+/// binary writes the file as it read it).
+#[test]
+fn a_workspace_creation_stamp_is_optional_and_round_trips() {
+    let json = serde_json::json!({
+        "version": VERSION,
+        "current": 0,
+        "workspaces": [
+            {"name": "A", "root": "/tmp"},
+            {"name": "B", "root": "/tmp/b", "opened": 1234}
+        ]
+    });
+    let state: SavedState = serde_json::from_value(json).unwrap();
+    assert_eq!(state.workspaces[0].opened, 0, "the older file loads");
+    assert_eq!(state.workspaces[1].opened, 1234);
+    let json = serde_json::to_value(&state).unwrap();
+    assert!(json["workspaces"][0].get("opened").is_none());
+    assert_eq!(json["workspaces"][1]["opened"], 1234);
+    let back: SavedState = serde_json::from_value(json).unwrap();
+    assert_eq!(back.workspaces, state.workspaces);
 }

@@ -57,7 +57,7 @@ impl Workspace {
             .active_session()
             .map(|t| t.read(cx).commands())
             .unwrap_or_default();
-        let workspaces = self.workspace_rows();
+        let workspaces = self.workspace_rows(cx);
         let input = PaletteInput {
             tabs: self.palette_tabs(cx),
             commands,
@@ -87,17 +87,20 @@ impl Workspace {
         self.show_overlay(Overlay::Palette(view), subscription, window, cx);
     }
 
-    /// Every workspace as the switcher lists it, with what its agents do.
-    pub(super) fn workspace_rows(&self) -> Vec<WorkspaceRow> {
-        self.spaces
-            .iter()
-            .enumerate()
-            .map(|(index, space)| WorkspaceRow {
-                index,
-                name: space.name.clone(),
-                tabs: space.tabs.len(),
-                current: index == self.current,
-                activity: self.space_activity(space),
+    /// Every workspace as the switcher lists it, with what its agents do,
+    /// in the order they are drawn ([`workspace_order`]).
+    pub(super) fn workspace_rows(&self, cx: &App) -> Vec<WorkspaceRow> {
+        self.drawn_workspace_order(cx)
+            .into_iter()
+            .map(|index| {
+                let space = &self.spaces[index];
+                WorkspaceRow {
+                    index,
+                    name: space.name.clone(),
+                    tabs: space.tabs.len(),
+                    current: index == self.current,
+                    activity: self.space_activity(space),
+                }
             })
             .collect()
     }
