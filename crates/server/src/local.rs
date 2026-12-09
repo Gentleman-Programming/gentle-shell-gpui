@@ -18,9 +18,12 @@
 //! That narrows who can, it doesn't close the door: a process that left
 //! the agent's tree before connecting (its parent exited and it was
 //! reparented, a double fork, `setsid` under a service manager) looks like
-//! any other of the owner's. Windows' loopback port doesn't say who
-//! connected, nor does a Linux architecture [`peer`] doesn't know, so
-//! there every client counts as the owner's, as before.
+//! any other of the owner's. Nor can the walk read past another account's
+//! process where `/proc` is mounted with `hidepid`: there a program of the
+//! owner's started through `sudo`, `doas` or `pkexec` (another account's
+//! process in its line) counts as the owner's. Windows' loopback port
+//! doesn't say who connected, nor does a Linux architecture [`peer`]
+//! doesn't know, so there every client counts as the owner's, as before.
 
 use std::io::Write as _;
 use std::path::Path;
@@ -483,17 +486,19 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn another_accounts_process_that_cant_be_read_is_foreign() {
-        use std::os::unix::fs::MetadataExt as _;
+        unsafe extern "C" {
+            fn kill(pid: i32, signal: std::ffi::c_int) -> std::ffi::c_int;
+        }
         assert_eq!(unreadable(0), Up::Unknown);
         assert_eq!(unreadable(i32::MAX as u32), Up::Unknown, "gone");
-        // A file this test makes is owned by the account it runs as.
-        let file = std::env::temp_dir().join(format!("gss-uid-{}", std::process::id()));
-        std::fs::write(&file, b"").unwrap();
-        let uid = std::fs::metadata(&file).unwrap().uid();
-        let _ = std::fs::remove_file(&file);
-        if uid != 0 {
-            assert_eq!(unreadable(1), Up::Foreign);
+        // SAFETY: signal 0 sends nothing; it only says whether this account
+        // may signal the first process.
+        if unsafe { kill(1, 0) } == 0 {
+            // Root, or a rootless container or sandbox whose first process
+            // is this account's: no other account's process to try.
+            return;
         }
+        assert_eq!(unreadable(1), Up::Foreign);
     }
 
     #[test]

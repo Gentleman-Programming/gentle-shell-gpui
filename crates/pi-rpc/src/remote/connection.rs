@@ -376,16 +376,14 @@ impl Connection {
 
     /// Send `message` as one line. Never waits for the peer: when the peer
     /// has left too much unread, the connection closes and this fails. The
-    /// line is overwritten once handed on, and so is each buffer it
-    /// outgrew while serialized ([`Wiped`]): a message may carry a secret's
-    /// answer (best effort: what TLS keeps is out of reach).
+    /// line is overwritten when it goes, handed on or not, and so is each
+    /// buffer it outgrew while serialized ([`Wiped`]): a message may carry
+    /// a secret's answer (best effort: what TLS keeps is out of reach).
     pub fn send(&self, message: &Value) -> Result<()> {
         let mut line = Wiped::default();
         serde_json::to_writer(&mut line, message)?;
         line.write_all(b"\n")?;
-        let sent = self.wire.send(&line.0);
-        wipe(line.0);
-        sent
+        self.wire.send(&line.0)
     }
 
     /// Close in order: what was sent before goes out, then the connection
@@ -430,9 +428,16 @@ impl Drop for Connection {
 }
 
 /// A line being serialized that leaves no copy behind: each buffer it
-/// outgrows is overwritten before it is freed.
+/// outgrows is overwritten before it is freed, and so is the last one when
+/// it is dropped, on every path.
 #[derive(Default)]
 struct Wiped(Vec<u8>);
+
+impl Drop for Wiped {
+    fn drop(&mut self) {
+        wipe(std::mem::take(&mut self.0));
+    }
+}
 
 impl Write for Wiped {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
