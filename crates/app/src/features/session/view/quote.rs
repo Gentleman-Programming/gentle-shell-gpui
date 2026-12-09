@@ -21,7 +21,7 @@ use std::rc::Rc;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TextSelection;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, Sizable as _, h_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex};
 use gpui_kit::*;
 
 use super::super::SessionView;
@@ -321,7 +321,11 @@ impl SessionView {
         )
     }
 
+    /// Dressed as the selection it quotes: its highlight, made solid over a
+    /// floating card so the text behind never bleeds through, and the
+    /// accent for its label.
     fn quote_pill(cx: &mut Context<Self>) -> impl IntoElement {
+        let bg = ui::popover_bg().blend(cx.theme().selection);
         h_flex()
             .id("quote-selection")
             .debug_selector(|| "quote-selection".into())
@@ -329,13 +333,11 @@ impl SessionView {
             .px_2()
             .py_1()
             .rounded_full()
-            .bg(ui::popover_bg())
-            .border_1()
-            .border_color(ui::border())
+            .bg(bg)
             .text_sm()
-            .text_color(ui::muted())
+            .text_color(ui::accent())
             .cursor_pointer()
-            .hover(|s| s.text_color(ui::fg()).bg(ui::surface_hover()))
+            .hover(|s| s.text_color(ui::petal_active()))
             .tooltip(|window, cx| {
                 Tooltip::new(language::text(cx, "session.view.reply_selection_tip"))
                     .build(window, cx)
