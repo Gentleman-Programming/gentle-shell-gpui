@@ -67,7 +67,10 @@ impl ReviewView {
         let root = cx.spawn_in(window, async move |this, cx| {
             let root = cx
                 .background_executor()
-                .spawn(async move { crate::features::git::toplevel(&folder).unwrap_or(folder) })
+                .spawn(async move {
+                    crate::features::git::toplevel(&crate::features::git::Folder::here(&folder))
+                        .map_or(folder, |top| top.to_path_buf())
+                })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| this.attach(root, window, cx));
         });
@@ -302,7 +305,11 @@ mod tests {
         ));
         let sub = dir.join("crates").join("app");
         std::fs::create_dir_all(&sub).unwrap();
-        crate::features::git::run(&dir, &["init", "-q", "-b", "main"]).unwrap();
+        crate::features::git::run(
+            &crate::features::git::Folder::here(&dir),
+            &["init", "-q", "-b", "main"],
+        )
+        .unwrap();
         let top = std::fs::canonicalize(&dir).unwrap();
 
         let cx = cx.add_empty_window();

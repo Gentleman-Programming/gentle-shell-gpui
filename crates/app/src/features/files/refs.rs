@@ -18,7 +18,7 @@ use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::features::git::{self, RefEntry, RefsSnapshot, StashAction, Worktree};
+use crate::features::git::{self, Folder, RefEntry, RefsSnapshot, StashAction, Worktree};
 use crate::features::workspace::Workspace;
 use crate::shared::{language, ui};
 
@@ -29,10 +29,11 @@ const ROW_HEIGHT: f32 = 26.;
 pub enum RefsEvent {
     /// HEAD or the refs changed (checkout, stash pop, …).
     Changed,
-    /// Open an agent tab in this worktree's folder.
-    OpenAgent(PathBuf),
+    /// Open an agent tab in this worktree's folder (on another machine, a
+    /// session there).
+    OpenAgent(Folder),
     /// Show this repository's Git pane.
-    OpenHistory(PathBuf),
+    OpenHistory(Folder),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -63,7 +64,7 @@ impl Section {
 
 #[derive(Clone, PartialEq)]
 struct Repo {
-    toplevel: PathBuf,
+    toplevel: Folder,
     refs: RefsSnapshot,
 }
 
@@ -97,8 +98,8 @@ pub struct RefsView {
     repo: Option<Option<Repo>>,
     /// The work tree shown once the sidebar picked it from the focused tab
     /// ([`Self::show_worktree`]); until then the root's, found by the first
-    /// read.
-    worktree: Option<PathBuf>,
+    /// read. Another machine's for a tab following one of its sessions.
+    worktree: Option<Folder>,
     filter: Entity<InputState>,
     collapsed: HashSet<Section>,
     /// The list's rows, rebuilt when the refs, filter or collapsed sections change.
@@ -117,6 +118,7 @@ pub struct RefsView {
 }
 
 impl EventEmitter<RefsEvent> for RefsView {}
+impl EventEmitter<super::GitRan> for RefsView {}
 
 impl RefsView {
     pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -197,8 +199,9 @@ impl RefsView {
     }
 
     /// Show the work tree at `toplevel`: the root's, or another worktree of
-    /// its repository the focused tab works in.
-    pub fn show_worktree(&mut self, toplevel: PathBuf, cx: &mut Context<Self>) {
+    /// its repository the focused tab works in, or the one on another
+    /// machine a tab following one of its sessions works in.
+    pub fn show_worktree(&mut self, toplevel: Folder, cx: &mut Context<Self>) {
         if self.worktree.as_ref() == Some(&toplevel) {
             return;
         }
@@ -207,6 +210,12 @@ impl RefsView {
         if moved && self.visible {
             self.refresh(cx);
         }
+    }
+
+    /// The work tree shown, once one was ([`Self::show_worktree`]).
+    #[cfg(all(test, unix))]
+    pub fn shown_worktree(&self) -> Option<&Folder> {
+        self.worktree.as_ref()
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -225,7 +234,7 @@ impl RefsView {
             .clone()
             .or_else(|| self.snapshot().map(|repo| repo.toplevel.clone()));
         async move {
-            let toplevel = known.or_else(|| git::toplevel(&root))?;
+            let toplevel = known.or_else(|| git::toplevel(&Folder::here(&root)))?;
             let refs = git::refs_snapshot(&toplevel)?;
             Some(Repo { toplevel, refs })
         }
@@ -351,7 +360,7 @@ impl RefsView {
     /// Run a git operation in the background, then re-read the refs.
     fn git_op(
         &mut self,
-        job: impl FnOnce(&Path) -> Result<(), String> + Send + 'static,
+        job: impl FnOnce(&Folder) -> Result<(), String> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
         self.git_op_then_open(move |top| job(top).map(|()| None), cx);
@@ -361,7 +370,7 @@ impl RefsView {
     /// worktree) to open an agent tab in once it succeeds.
     fn git_op_then_open(
         &mut self,
-        job: impl FnOnce(&Path) -> Result<Option<PathBuf>, String> + Send + 'static,
+        job: impl FnOnce(&Folder) -> Result<Option<Folder>, String> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
         let Some(toplevel) = self.snapshot().map(|repo| repo.toplevel.clone()) else {
@@ -370,6 +379,7 @@ impl RefsView {
         self.busy = true;
         self.error = None;
         cx.notify();
+        let ran = toplevel.clone();
         cx.spawn(async move |this, cx| {
             let (result, repo) = cx
                 .background_executor()
@@ -390,6 +400,7 @@ impl RefsView {
                     Err(error) => this.error = Some(error),
                 }
                 this.apply(repo, cx);
+                cx.emit(super::GitRan(ran));
                 cx.notify();
             });
         })
@@ -410,7 +421,7 @@ impl RefsView {
                 .update(cx, |state, cx| state.set_value("", window, cx));
         }
         self.git_op_then_open(
-            move |top| git::add_worktree(top, &branch, new).map(Some),
+            move |top| git::add_worktree(top, &branch, new).map(|folder| Some(top.at(folder))),
             cx,
         );
     }
@@ -419,7 +430,9 @@ impl RefsView {
     /// nothing and says so instead.
     fn open_worktree(&mut self, tree: &Worktree, cx: &mut Context<Self>) {
         if !tree.missing {
-            cx.emit(RefsEvent::OpenAgent(tree.path.clone()));
+            if let Some(repo) = self.snapshot() {
+                cx.emit(RefsEvent::OpenAgent(repo.toplevel.at(&tree.path)));
+            }
             return;
         }
         let next = language::text(
@@ -436,6 +449,12 @@ impl RefsView {
             tree.path.display(),
             language::text(cx, "files.refs.is_missing"),
         ));
+        cx.notify();
+    }
+
+    /// Say `why` something asked from the list didn't happen.
+    pub fn show_error(&mut self, why: String, cx: &mut Context<Self>) {
+        self.error = Some(why);
         cx.notify();
     }
 
@@ -456,10 +475,13 @@ impl RefsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(folder) = self.snapshot().map(|repo| repo.toplevel.at(&path)) else {
+            return;
+        };
         self.busy = true;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let folder = path.clone();
+            let remote = folder.is_remote();
             let contents = cx
                 .background_executor()
                 .spawn(async move { git::folder_contents(&folder) })
@@ -471,7 +493,9 @@ impl RefsView {
                     || language::text(cx, "files.refs.remove_note"),
                     |contents| contents.removal_note(),
                 );
-                let workspace = this.workspace.clone();
+                // This computer's tabs never work in another machine's
+                // folder, whatever its path.
+                let workspace = this.workspace.clone().filter(|_| !remote);
                 let tabs = workspace
                     .as_ref()
                     .and_then(WeakEntity::upgrade)
@@ -556,10 +580,7 @@ impl RefsView {
             return;
         }
         if !repo.refs.head.dirty {
-            self.git_op(
-                move |top| crate::features::palette::switch_branch(top, &branch),
-                cx,
-            );
+            self.git_op(move |top| switch_branch(top, &branch), cx);
             return;
         }
         let title = format!(
@@ -579,14 +600,17 @@ impl RefsView {
                 .on_ok(move |_, _, cx| {
                     let branch = branch.clone();
                     let _ = this.update(cx, |this, cx| {
-                        this.git_op(
-                            move |top| crate::features::palette::switch_branch(top, &branch),
-                            cx,
-                        )
+                        this.git_op(move |top| switch_branch(top, &branch), cx)
                     });
                     true
                 })
         });
+    }
+
+    /// Switch to `branch`, as its row's click does.
+    #[cfg(test)]
+    pub(crate) fn switch_to(&mut self, branch: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.checkout(branch.to_string(), window, cx);
     }
 
     fn confirm_drop(
@@ -906,7 +930,7 @@ impl RefsView {
                     let _ = weak.update(cx, |this, cx| this.open_worktree(&tree, cx));
                 }
             };
-            let path_op = |op: fn(&Path, &Path) -> Result<(), String>| {
+            let path_op = |op: fn(&Folder, &Path) -> Result<(), String>| {
                 let (weak, path) = (weak.clone(), tree.path.clone());
                 move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                     let path = path.clone();
@@ -1401,6 +1425,16 @@ fn detail(text: String) -> AnyElement {
         .text_color(ui::faint())
         .child(text)
         .into_any_element()
+}
+
+/// Switch `top`'s work tree to `branch`: as the palette does on this
+/// computer, with the same `git switch` on another machine.
+fn switch_branch(top: &Folder, branch: &str) -> Result<(), String> {
+    if top.is_remote() {
+        git::ops::switch(top, branch)
+    } else {
+        crate::features::palette::switch_branch(top, branch)
+    }
 }
 
 /// A filter worth offering as a new branch: one word. git judges the rest

@@ -698,6 +698,22 @@ export function profileList(answer) {
   return { names, active, summary };
 }
 
+// Whose profiles the Profiles sheet shows: always those of the session's
+// own machine, whose Gentle Shell answers, named when it isn't the host the
+// phone talks to; and why it can't show them, naming that machine.
+export function profilesOf(machine) {
+  const there = machine && !machine.host ? machine.name : null;
+  return {
+    title: there ? `Profiles on ${there}` : 'Profiles',
+    loading: there ? `Loading ${there}’s profiles…` : 'Loading profiles…',
+    using: (name) => (there ? `Using “${name}” in this session on ${there}.` : `Using “${name}” in this session.`),
+    failed: (message) => (there ? `${there} can’t show its profiles here: ${message}` : message),
+    empty: there
+      ? `No profiles on ${there} yet. Make them in Gentle Shell there.`
+      : 'No profiles yet. Make them in Gentle Shell on a computer.',
+  };
+}
+
 function diffList(rows, label) {
   return h('ul', { class: 'diff', 'aria-label': label },
     rows.map((r) => h('li', { class: r.kind }, h('span', { class: 'ln' }, r.num), h('span', { class: 'sg' }, r.sign), h('span', {}, r.text))));
@@ -1704,7 +1720,9 @@ function conversation(machineId, sessionId) {
   }
 
   async function showProfiles() {
-    const sheet = openSheet('Profiles', h('p', { class: 'loading' }, icon('spin', 'spin'), 'Loading profiles…'));
+    const of = profilesOf(meta().machine);
+    const sheet = openSheet(of.title, h('p', { class: 'loading' }, icon('spin', 'spin'), of.loading));
+    const failed = (error) => h('p', { class: 'err' }, of.failed(error.message));
     try {
       const list = profileList(await ask('get_config', { store: 'profiles' }));
       bar.profiles = list;
@@ -1716,7 +1734,7 @@ function conversation(machineId, sessionId) {
             h('p', { class: 'msg' }, h('b', {}, confirm.title || 'Apply this profile?'), h('br', {}), confirm.message || ''),
             h('div', { class: 'acts' },
               h('button', { class: 'btn sec', type: 'button', onclick: () => sheet.close() }, 'Cancel'),
-              h('button', { class: 'btn primary', type: 'button', onclick: () => apply(name, confirm.token).catch((error) => sheet.body.append(h('p', { class: 'err' }, error.message))) }, 'Apply')),
+              h('button', { class: 'btn primary', type: 'button', onclick: () => apply(name, confirm.token).catch((error) => sheet.body.append(failed(error))) }, 'Apply')),
           ]);
           return;
         }
@@ -1725,7 +1743,7 @@ function conversation(machineId, sessionId) {
         if (applied) bar.profile = name;
         const notes = result?.notes || [];
         refill(sheet.body, [
-          h('p', { class: 'msg' }, applied ? `Using “${name}” in this session.` : `“${name}” was not applied.`),
+          h('p', { class: 'msg' }, applied ? of.using(name) : `“${name}” was not applied.`),
           notes.map((n) => h('p', { class: `line ${n.level === 'warning' ? 'warn' : ''}` }, n.text)),
         ]);
         refreshAgent();
@@ -1734,11 +1752,11 @@ function conversation(machineId, sessionId) {
       refill(sheet.body, list.names.length
         ? h('ul', { class: 'opts' }, list.names.map((name) => h('li', {}, h('button', {
           class: `opt compact${name === list.active ? ' on' : ''}`, type: 'button',
-          onclick: () => apply(name).catch((error) => sheet.body.append(h('p', { class: 'err' }, error.message))),
+          onclick: () => apply(name).catch((error) => sheet.body.append(failed(error))),
         }, h('span', { class: 'ol' }, h('b', {}, name), h('span', { class: 'd' }, list.summary(name))), name === list.active ? icon('check', 'go') : null))))
-        : h('p', { class: 'hint' }, 'No profiles yet. Make them in Gentle Shell on a computer.'));
+        : h('p', { class: 'hint' }, of.empty));
     } catch (error) {
-      refill(sheet.body, h('p', { class: 'err' }, error.message));
+      refill(sheet.body, failed(error));
     }
   }
 

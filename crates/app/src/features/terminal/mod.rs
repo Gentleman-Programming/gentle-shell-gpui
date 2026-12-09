@@ -1,5 +1,5 @@
-//! A real terminal pane: the user's login shell in a PTY (alacritty_terminal's
-//! `tty` + `EventLoop` + `Term`), painted cell-accurately with GPUI.
+//! An Alacritty terminal painted cell-accurately with GPUI, driven by a
+//! local PTY or a relay-owned shell.
 
 mod colors;
 mod keys;
@@ -24,13 +24,16 @@ use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::tty;
-use alacritty_terminal::vte::ansi::CursorShape;
+use alacritty_terminal::vte::ansi::{CursorShape, Processor, StdSyncHandler};
 use gentle_core::box_drawing::{self, Corner, Piece};
 use gentle_core::double_interrupt::{self, DoubleInterrupt, Outcome};
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::{WindowExt as _, notification::Notification};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::features::remote::{self, RelayTerminal, TerminalRecord};
 use crate::platform::shell_idle::ShellIdle;
 use crate::shared::language;
 use crate::shared::ui;
@@ -39,6 +42,8 @@ use crate::shared::ui;
 const FONT_SIZE: f32 = 13.;
 const LINE_HEIGHT: f32 = 1.3;
 const PADDING: f32 = 10.;
+
+pub(crate) const INITIAL_GRID: (u16, u16) = (24, 80);
 
 /// The terminal's font size: its own chosen size at the interface zoom,
 /// independent of the interface font size (which sets the rem).
@@ -55,15 +60,31 @@ pub enum TerminalEvent {
     Exited,
     /// Ctrl+C twice at an idle prompt: close the pane like ⌘W would.
     CloseRequested,
+    /// This computer's shell wrote ([`TerminalView::shell_cwd`] may have
+    /// changed: a `cd` prints its prompt), at most once every
+    /// [`SHELL_WROTE_EVERY`]; a write within it is told when it is up.
+    ShellWrote,
 }
 
 /// Forwards PTY/terminal events from the I/O thread to the view.
 #[derive(Clone)]
-struct Listener(async_channel::Sender<TermEvent>);
+struct Listener {
+    events: async_channel::Sender<TermEvent>,
+    relay: bool,
+}
 
 impl EventListener for Listener {
     fn send_event(&self, event: TermEvent) {
-        let _ = self.0.try_send(event);
+        // OSC 52 from a relay is untrusted. Human copy and paste bypass
+        // these emulator events and still use the host clipboard.
+        if !self.relay
+            || !matches!(
+                event,
+                TermEvent::ClipboardStore(..) | TermEvent::ClipboardLoad(..)
+            )
+        {
+            let _ = self.events.try_send(event);
+        }
     }
 }
 
@@ -120,12 +141,51 @@ impl Geometry {
     }
 }
 
+/// The program and arguments a PTY of this computer runs when no backend
+/// runs its shell: [`login_shell`], or a test's shell.
+type LocalShell = fn() -> (String, Vec<String>);
+
+// Tests: how many times this thread read a shell's folder from the system.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SHELL_CWD_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+enum Launch {
+    Pty(PathBuf, Option<Vec<String>>, LocalShell),
+    Relay(RemoteShell),
+}
+
+/// At most how often a shell of this computer that keeps writing tells
+/// its pane so ([`TerminalEvent::ShellWrote`]).
+const SHELL_WROTE_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+struct RemoteShell {
+    machine: String,
+    id: String,
+    title: SharedString,
+    connection: Option<Rc<RelayTerminal>>,
+    ending_detached: bool,
+}
+
 pub struct TerminalView {
     term: Arc<FairMutex<Term<Listener>>>,
     pty: Option<EventLoopSender>,
+    relay: Option<RemoteShell>,
     error: Option<SharedString>,
     focus_handle: FocusHandle,
-    cwd: PathBuf,
+    cwd: Option<PathBuf>,
+    /// The process of this computer's login shell (on Linux and macOS),
+    /// whose folder [`Self::shell_cwd`] reads; `None` for a backend's or
+    /// another machine's shell, a PTY that didn't start, and on Windows.
+    shell: Option<u32>,
+    /// Its folder as last read ([`Self::shell_cwd`]).
+    shell_folder: Option<PathBuf>,
+    _focused: Subscription,
+    /// When [`TerminalEvent::ShellWrote`] was last told, and whether a
+    /// write waits to be told once [`SHELL_WROTE_EVERY`] is up.
+    shell_told: Option<Instant>,
+    shell_due: bool,
     osc_title: Option<String>,
     exited: bool,
     geometry: Rc<RefCell<Geometry>>,
@@ -188,15 +248,17 @@ fn login_shell() -> (String, Vec<String>) {
 }
 
 /// Starts the PTY and its I/O thread. Also a way to ask whether the shell is
-/// idle, for the local login shell only: a backend's shell (`wsl.exe`,
-/// `ssh`) runs its jobs where this machine can't see them.
+/// idle, and its process (Linux and macOS), for the local login shell only:
+/// a backend's shell (`wsl.exe`, `ssh`) runs its jobs, in its folders,
+/// where this machine can't see them.
 fn spawn_pty(
     cwd: &Path,
     term: Arc<FairMutex<Term<Listener>>>,
     listener: Listener,
     size: WindowSize,
     backend: Option<Vec<String>>,
-) -> anyhow::Result<(EventLoopSender, Option<ShellIdle>)> {
+    local_shell: LocalShell,
+) -> anyhow::Result<(EventLoopSender, Option<ShellIdle>, Option<u32>)> {
     // Where the project's agents run, the backend's login shell in the
     // project folder; there the folder is the backend's, so the PTY starts
     // from the user's home here.
@@ -207,7 +269,7 @@ fn spawn_pty(
             None,
         ),
         None => {
-            let (program, args) = login_shell();
+            let (program, args) = local_shell();
             let working_directory = if cwd.is_dir() {
                 cwd.to_path_buf()
             } else {
@@ -252,11 +314,15 @@ fn spawn_pty(
         options.escape_args = true;
     }
     let pty = tty::new(&options, size, 0)?;
+    #[cfg(unix)]
+    let shell = local.as_ref().map(|_| pty.child().id());
+    #[cfg(not(unix))]
+    let shell = None;
     let shell_idle = local.and_then(|program| ShellIdle::new(&pty, &program));
     let event_loop = EventLoop::new(term, listener, pty, true, false)?;
     let sender = event_loop.channel();
     event_loop.spawn();
-    Ok((sender, shell_idle))
+    Ok((sender, shell_idle, shell))
 }
 
 fn mono_font() -> Font {
@@ -273,26 +339,56 @@ pub(crate) fn bind_keys(cx: &mut App) {
 impl TerminalView {
     pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let backend = crate::features::backend::terminal(&cwd);
-        Self::with_shell(cwd, backend, window, cx)
+        Self::build(Launch::Pty(cwd, backend, login_shell), window, cx)
     }
 
     /// The floating shell runs on this computer, independently of where
     /// the workspace runs its agents and terminal panes.
     pub fn new_local(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::with_shell(cwd, None, window, cx)
+        Self::build(Launch::Pty(cwd, None, login_shell), window, cx)
     }
 
-    fn with_shell(
+    /// A shell of this computer in `cwd` that runs `shell` instead of the
+    /// user's login shell.
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_shell(
         cwd: PathBuf,
-        backend: Option<Vec<String>>,
+        shell: LocalShell,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::build(Launch::Pty(cwd, None, shell), window, cx)
+    }
+
+    pub(crate) fn new_remote(
+        machine: String,
+        title: SharedString,
+        connection: RelayTerminal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(
+            Launch::Relay(RemoteShell {
+                machine,
+                id: connection.id().to_owned(),
+                title,
+                connection: Some(Rc::new(connection)),
+                ending_detached: false,
+            }),
+            window,
+            cx,
+        )
+    }
+
+    fn build(launch: Launch, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (tx, rx) = async_channel::unbounded::<TermEvent>();
-        let listener = Listener(tx);
+        let listener = Listener {
+            events: tx,
+            relay: matches!(launch, Launch::Relay(_)),
+        };
         let dims = TermDims {
-            columns: 80,
-            lines: 24,
+            columns: INITIAL_GRID.1.into(),
+            lines: INITIAL_GRID.0.into(),
         };
         let term = Arc::new(FairMutex::new(Term::new(
             TermConfig::default(),
@@ -306,22 +402,34 @@ impl TerminalView {
             cell: metrics.size,
             dims,
         };
-        let (pty, shell_idle, error) = match spawn_pty(
-            &cwd,
-            term.clone(),
-            listener,
-            geometry.window_size(),
-            backend,
-        ) {
-            Ok((sender, shell_idle)) => (Some(sender), shell_idle, None),
-            Err(err) => (
-                None,
-                None,
-                Some(SharedString::from(format!(
-                    "{} {err}",
-                    language::text(cx, "terminal.error.start.prefix")
-                ))),
-            ),
+        let (cwd, relay, pty, shell_idle, error, shell) = match launch {
+            Launch::Pty(cwd, backend, local_shell) => match spawn_pty(
+                &cwd,
+                term.clone(),
+                listener,
+                geometry.window_size(),
+                backend,
+                local_shell,
+            ) {
+                Ok((sender, shell_idle, shell)) => {
+                    (Some(cwd), None, Some(sender), shell_idle, None, shell)
+                }
+                Err(err) => (
+                    Some(cwd),
+                    None,
+                    None,
+                    None,
+                    Some(SharedString::from(format!(
+                        "{} {err}",
+                        language::text(cx, "terminal.error.start.prefix")
+                    ))),
+                    None,
+                ),
+            },
+            Launch::Relay(relay) => {
+                Self::read_relay(relay.connection.as_ref().unwrap().incoming(), cx);
+                (None, Some(relay), None, None, None, None)
+            }
         };
 
         cx.spawn(async move |this, cx| {
@@ -343,12 +451,19 @@ impl TerminalView {
         })
         .detach();
 
+        let focus_handle = cx.focus_handle();
         Self {
             term,
             pty,
+            relay,
             error,
-            focus_handle: cx.focus_handle(),
+            _focused: cx.on_focus(&focus_handle, window, |this, _, cx| this.on_focused(cx)),
+            focus_handle,
             cwd,
+            shell,
+            shell_folder: None,
+            shell_told: None,
+            shell_due: false,
             osc_title: None,
             exited: false,
             geometry: Rc::new(RefCell::new(geometry)),
@@ -362,8 +477,239 @@ impl TerminalView {
         }
     }
 
+    fn read_relay(incoming: async_channel::Receiver<serde_json::Value>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            // Escape sequences (including UTF-8) can span output records.
+            let mut parser: Processor<StdSyncHandler> = Processor::new();
+            loop {
+                let received = if let Some(deadline) = parser.sync_timeout().sync_timeout() {
+                    let timer = cx
+                        .background_executor()
+                        .timer(deadline.saturating_duration_since(Instant::now()));
+                    smol::future::or(async { Some(incoming.recv().await) }, async {
+                        timer.await;
+                        None
+                    })
+                    .await
+                } else {
+                    Some(incoming.recv().await)
+                };
+                let alive = this.update(cx, |this, cx| {
+                    let Some(relay) = &mut this.relay else {
+                        return false;
+                    };
+                    let Some(connection) = &relay.connection else {
+                        return false;
+                    };
+                    let was_closing = connection.closing();
+                    let record = match received {
+                        None => {
+                            parser.stop_sync(&mut *this.term.lock());
+                            cx.notify();
+                            return true;
+                        }
+                        Some(Ok(message)) => connection.record(&message),
+                        Some(Err(_)) => {
+                            // EOF only detaches. Keep the screen readable.
+                            parser.stop_sync(&mut *this.term.lock());
+                            relay.connection = None;
+                            if was_closing {
+                                remote::refresh_terminals(&relay.machine, cx);
+                            }
+                            cx.notify();
+                            return false;
+                        }
+                    };
+                    match record {
+                        Ok(Some(TerminalRecord::Output(bytes))) => {
+                            parser.advance(&mut *this.term.lock(), &bytes);
+                            remote::shell_wrote(&relay.machine, cx);
+                        }
+                        Ok(Some(TerminalRecord::Ended)) => {
+                            relay.connection = None;
+                            remote::terminal_ended(&relay.machine, &relay.id, cx);
+                            this.on_term_event(TermEvent::Exit, cx);
+                            cx.notify();
+                            return false;
+                        }
+                        Ok(Some(TerminalRecord::Refused(why))) => {
+                            if was_closing && !connection.closing() {
+                                remote::refresh_terminals(&relay.machine, cx);
+                            }
+                            this.error = Some(why.into());
+                        }
+                        Err(error) => {
+                            relay.connection = None;
+                            if was_closing {
+                                remote::refresh_terminals(&relay.machine, cx);
+                            }
+                            this.error = Some(error.to_string().into());
+                            cx.notify();
+                            return false;
+                        }
+                        Ok(None) => return true,
+                    }
+                    cx.notify();
+                    true
+                });
+                if !matches!(alive, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn is_remote(&self) -> bool {
+        self.relay.is_some()
+    }
+
+    pub(crate) fn relay_machine(&self) -> Option<&str> {
+        self.relay.as_ref().map(|relay| relay.machine.as_str())
+    }
+
+    /// The machine (its key) and the relay's id of the shell this pane
+    /// shows from another machine; `None` for a shell of this computer.
+    pub(crate) fn relay_terminal(&self) -> Option<(&str, &str)> {
+        self.relay
+            .as_ref()
+            .map(|relay| (relay.machine.as_str(), relay.id.as_str()))
+    }
+
+    /// Shell identity survives EOF so its pane and inventory still list once.
+    pub(crate) fn follows_terminal(&self, machine: &str, id: &str) -> bool {
+        !self.exited
+            && self
+                .relay
+                .as_ref()
+                .is_some_and(|relay| relay.machine == machine && relay.id == id)
+    }
+
+    pub(crate) fn can_reattach(&self) -> bool {
+        !self.exited
+            && self
+                .relay
+                .as_ref()
+                .is_some_and(|relay| relay.connection.is_none() && !relay.ending_detached)
+    }
+
+    pub(crate) fn end_relay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(relay) = &mut self.relay else {
+            return;
+        };
+        if self.exited || relay.ending_detached {
+            return;
+        }
+        if let Some(connection) = &relay.connection {
+            if connection.closing() {
+                return;
+            }
+            self.error = connection.end().err().map(|error| {
+                remote::refresh_terminals(&relay.machine, cx);
+                error.to_string().into()
+            });
+        } else {
+            // A shell that can't be ended (relay restarted, machine gone) never keeps its pane.
+            let title = relay.title.clone();
+            let abandon = move |this: &mut Self,
+                                error: anyhow::Error,
+                                window: &mut Window,
+                                cx: &mut Context<Self>| {
+                window.push_notification(Notification::warning(format!("{title}: {error}")), cx);
+                this.on_term_event(TermEvent::Exit, cx);
+            };
+            match remote::close_detached_terminal(&relay.machine, &relay.id, cx) {
+                Ok(close) => {
+                    relay.ending_detached = true;
+                    self.error = None;
+                    cx.spawn_in(window, async move |this, cx| {
+                        let result = close.await;
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            if let Some(relay) = &mut this.relay {
+                                relay.ending_detached = false;
+                            }
+                            match result {
+                                Ok(()) => this.on_term_event(TermEvent::Exit, cx),
+                                Err(error) => abandon(this, error, window, cx),
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+                Err(error) => abandon(self, error, window, cx),
+            }
+        }
+        cx.notify();
+    }
+
     pub(crate) fn has_pty(&self) -> bool {
         self.pty.is_some()
+    }
+
+    /// The folder this computer's login shell worked in when last read
+    /// (after it wrote, or when the pane gained focus: never on a draw);
+    /// `None` when that can't be told ([`Self::shell`]), before the first
+    /// read, or once it has exited.
+    pub(crate) fn shell_cwd(&self) -> Option<PathBuf> {
+        self.shell_folder.clone().filter(|_| !self.exited)
+    }
+
+    /// Read the shell's folder from its process ([`Self::shell_cwd`]);
+    /// whether it changed.
+    fn read_shell_cwd(&mut self) -> bool {
+        let Some(pid) = self.shell.filter(|_| !self.exited) else {
+            return false;
+        };
+        #[cfg(test)]
+        SHELL_CWD_READS.with(|reads| reads.set(reads.get() + 1));
+        let folder = pi_rpc::process_cwd(pid);
+        let changed = folder.is_some() && folder != self.shell_folder;
+        if changed {
+            self.shell_folder = folder;
+        }
+        changed
+    }
+
+    /// The pane gained focus: this computer's shell's folder is read
+    /// again (the docked panels redraw when it moved); another machine's
+    /// shell has that machine asked again at its quickest
+    /// ([`remote::shell_focused`]).
+    fn on_focused(&mut self, cx: &mut Context<Self>) {
+        if let Some(relay) = &self.relay {
+            remote::shell_focused(&relay.machine, cx);
+        } else if self.read_shell_cwd() {
+            cx.notify();
+        }
+    }
+
+    /// This computer's shell wrote: tell [`TerminalEvent::ShellWrote`] now,
+    /// or, within [`SHELL_WROTE_EVERY`] of the last time, once it is up (on
+    /// the app's clock), so its last `cd` is told; nothing while it writes
+    /// nothing.
+    fn tell_shell_wrote(&mut self, cx: &mut Context<Self>) {
+        if self.shell.is_none() || self.shell_due {
+            return;
+        }
+        let now = cx.background_executor().now();
+        let wait = self.shell_told.map_or(std::time::Duration::ZERO, |told| {
+            SHELL_WROTE_EVERY.saturating_sub(now.saturating_duration_since(told))
+        });
+        if wait.is_zero() {
+            self.shell_told = Some(now);
+            self.read_shell_cwd();
+            cx.emit(TerminalEvent::ShellWrote);
+            return;
+        }
+        self.shell_due = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, cx| {
+                this.shell_due = false;
+                this.tell_shell_wrote(cx);
+            });
+        })
+        .detach();
     }
 
     /// Whether a command runs at the shell's prompt, which closing the
@@ -378,14 +724,17 @@ impl TerminalView {
         if let Some(title) = self.osc_title.as_ref().filter(|t| !t.trim().is_empty()) {
             return title.clone().into();
         }
+        if let Some(relay) = &self.relay {
+            return relay.title.clone();
+        }
+        let cwd = self.cwd.as_deref().unwrap_or_else(|| Path::new(""));
         let user = std::env::var("USER")
             .or_else(|_| std::env::var("USERNAME"))
             .unwrap_or_default();
-        let leaf = self
-            .cwd
+        let leaf = cwd
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| self.cwd.display().to_string());
+            .unwrap_or_else(|| cwd.display().to_string());
         if user.is_empty() {
             leaf.into()
         } else {
@@ -432,6 +781,12 @@ impl TerminalView {
         }
         if let Some(pty) = &self.pty {
             let _ = pty.send(Msg::Input(bytes));
+        } else if let Some(connection) = self
+            .relay
+            .as_ref()
+            .and_then(|relay| relay.connection.as_ref())
+        {
+            let _ = connection.input(&bytes);
         }
     }
 
@@ -515,10 +870,8 @@ impl TerminalView {
                     cx.emit(TerminalEvent::Exited);
                 }
             }
-            TermEvent::Wakeup
-            | TermEvent::Bell
-            | TermEvent::MouseCursorDirty
-            | TermEvent::CursorBlinkingChange => {}
+            TermEvent::Wakeup => self.tell_shell_wrote(cx),
+            TermEvent::Bell | TermEvent::MouseCursorDirty | TermEvent::CursorBlinkingChange => {}
         }
     }
 
@@ -1264,6 +1617,19 @@ impl Render for TerminalView {
         self.term.lock().is_focused = focused;
         let term = self.term.clone();
         let pty = self.pty.clone();
+        let relay = self
+            .relay
+            .as_ref()
+            .and_then(|relay| relay.connection.as_ref());
+        let relay_resize = relay.map(Rc::downgrade);
+        let relay_closing = relay.is_some_and(|connection| connection.closing())
+            || self
+                .relay
+                .as_ref()
+                .is_some_and(|shell| shell.ending_detached);
+        let relay_detached =
+            self.relay.is_some() && relay.is_none() && !self.exited && !relay_closing;
+        let menu_entity = cx.entity().downgrade();
         let geometry = self.geometry.clone();
         let focus_handle = self.focus_handle.clone();
         let entity = cx.entity();
@@ -1284,6 +1650,10 @@ impl Render for TerminalView {
                         let _ = pty.send(Msg::Resize(geometry.window_size()));
                     }
                 }
+                if let Some(connection) = relay_resize.as_ref().and_then(std::rc::Weak::upgrade) {
+                    let size = geometry.window_size();
+                    let _ = connection.resize(size.num_lines, size.num_cols);
+                }
                 build_frame(&term, bounds.origin, metrics, focused)
             },
             move |bounds, frame, window, cx| {
@@ -1295,7 +1665,7 @@ impl Render for TerminalView {
         )
         .size_full();
 
-        div()
+        let terminal = div()
             .id("terminal")
             .debug_selector(|| "terminal-input".into())
             .key_context(keys::CONTEXT)
@@ -1333,13 +1703,25 @@ impl Render for TerminalView {
                         ),
                 )
             })
-            .when(self.exited, |this| {
+            .when(self.exited || relay_detached || relay_closing, |this| {
                 this.child(
                     div()
                         .absolute()
                         .bottom(rems(PADDING / 16.))
                         .right(rems(PADDING / 16.))
-                        .child(ui::chip(language::text(cx, "terminal.exited"), ui::faint())),
+                        .child(ui::chip(
+                            language::text(
+                                cx,
+                                if relay_detached {
+                                    "terminal.relay.detached"
+                                } else if relay_closing {
+                                    "terminal.relay.ending"
+                                } else {
+                                    "terminal.exited"
+                                },
+                            ),
+                            ui::faint(),
+                        )),
                 )
             })
             .when(self.double_interrupt.armed().is_some(), |this| {
@@ -1355,7 +1737,23 @@ impl Render for TerminalView {
                             cx.theme().font_family.clone(),
                         )),
                 )
-            })
+            });
+        if self.relay.is_some() && !self.exited {
+            terminal
+                .context_menu(move |menu, _, cx| {
+                    let entity = menu_entity.clone();
+                    menu.item(
+                        PopupMenuItem::new(language::text(cx, "terminal.relay.end"))
+                            .disabled(relay_closing)
+                            .on_click(move |_, window, cx| {
+                                let _ = entity.update(cx, |this, cx| this.end_relay(window, cx));
+                            }),
+                    )
+                })
+                .into_any_element()
+        } else {
+            terminal.into_any_element()
+        }
     }
 }
 
@@ -1367,6 +1765,222 @@ mod tests {
     use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
     use gpui_kit::{point, px, size};
 
+    /// A window showing the terminal `build` makes, and the number of
+    /// [`super::TerminalEvent::ShellWrote`] it told so far.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn told_view(
+        cx: &mut gpui::TestAppContext,
+        build: impl FnOnce(
+            &mut gpui_kit::Window,
+            &mut gpui_kit::Context<super::TerminalView>,
+        ) -> super::TerminalView,
+    ) -> (
+        gpui_kit::Entity<super::TerminalView>,
+        gpui_kit::VisualTestContext,
+        std::rc::Rc<std::cell::Cell<usize>>,
+        gpui_kit::Subscription,
+    ) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (view, cx) = cx.add_window_view(build);
+        let mut cx = cx.clone();
+        let told = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = told.clone();
+        let subscription = cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event, _| {
+                if *event == super::TerminalEvent::ShellWrote {
+                    count.set(count.get() + 1);
+                }
+            })
+        });
+        (view, cx, told, subscription)
+    }
+
+    /// The PTY says it read output, as for each batch the shell writes.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn wake(view: &gpui_kit::Entity<super::TerminalView>, cx: &mut gpui_kit::VisualTestContext) {
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.on_term_event(alacritty_terminal::event::Event::Wakeup, cx)
+            })
+        });
+        cx.run_until_parked();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn silent_shell() -> (String, Vec<String>) {
+        (
+            "/bin/sh".to_string(),
+            vec!["-c".to_string(), "exec sleep 30".to_string()],
+        )
+    }
+
+    /// A shell of this computer that writes is told at once; what it
+    /// writes within the second after is told once, when the second is up
+    /// (on the app's clock); nothing while it writes nothing.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_local_shells_writes_are_told_at_most_once_a_second(cx: &mut gpui::TestAppContext) {
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir();
+        let (view, mut cx, told, _subscription) = told_view(cx, |window, cx| {
+            super::TerminalView::with_shell(dir, silent_shell, window, cx)
+        });
+        wake(&view, &mut cx);
+        assert_eq!(told.get(), 1, "not told at once");
+        wake(&view, &mut cx);
+        wake(&view, &mut cx);
+        cx.executor().advance_clock(Duration::from_millis(999));
+        cx.run_until_parked();
+        assert_eq!(told.get(), 1, "told again within the second");
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+        assert_eq!(told.get(), 2, "the write within the second was lost");
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+        assert_eq!(told.get(), 2, "told while it wrote nothing");
+    }
+
+    /// Neither a backend's shell nor another machine's tells it wrote:
+    /// their folders aren't this computer's.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn only_a_shell_of_this_computer_tells_it_wrote(cx: &mut gpui::TestAppContext) {
+        use std::net::{TcpListener, TcpStream};
+        use std::time::Duration;
+
+        use pi_rpc::remote::{Connection, Stream};
+
+        let (backend, mut backend_cx, backend_told, _backend) = told_view(cx, |window, cx| {
+            let argv = vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()];
+            let launch = super::Launch::Pty(std::env::temp_dir(), Some(argv), super::login_shell);
+            super::TerminalView::build(launch, window, cx)
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let desktop = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        let connection = Connection::plain(Stream::Tcp(desktop), "relay".into()).unwrap();
+        let (relay, mut relay_cx, relay_told, _relay) = told_view(cx, |window, cx| {
+            let terminal = crate::features::remote::RelayTerminal::for_test(connection, "shell");
+            super::TerminalView::new_remote("box".into(), "box".into(), terminal, window, cx)
+        });
+        for _ in 0..3 {
+            wake(&backend, &mut backend_cx);
+            wake(&relay, &mut relay_cx);
+        }
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!((backend_told.get(), relay_told.get()), (0, 0));
+    }
+
+    /// A shell of this computer that moved while writing nothing is read
+    /// again when its pane gains focus, not before.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_local_shells_folder_is_read_again_on_focus(cx: &mut gpui::TestAppContext) {
+        use std::time::{Duration, Instant};
+
+        use gpui_kit::Focusable as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "gentle-shell-focus-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let moved = dir.join("moved");
+        std::fs::create_dir_all(&moved).unwrap();
+        let opened = dir.clone();
+        let (view, mut cx, _, _subscription) = told_view(cx, |window, cx| {
+            let shell = || {
+                let script = "cd moved && exec sleep 30";
+                ("/bin/sh".to_string(), vec!["-c".to_string(), script.into()])
+            };
+            super::TerminalView::with_shell(opened, shell, window, cx)
+        });
+        let expected = moved.canonicalize().unwrap();
+        let pid = view.read_with(&cx, |view, _| view.shell.unwrap());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pi_rpc::process_cwd(pid).as_ref() != Some(&expected) {
+            assert!(Instant::now() < deadline, "the shell never moved");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        cx.run_until_parked();
+        let before = view.read_with(&cx, |view, _| view.shell_cwd());
+        cx.update(|window, cx| {
+            window.activate_window();
+            view.focus_handle(cx).focus(window, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        let after = view.read_with(&cx, |view, _| view.shell_cwd());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(before, None, "read before it wrote or was focused");
+        assert_eq!(after, Some(expected));
+    }
+
+    /// The process a PTY of this computer keeps for its shell is the shell
+    /// that reads what is typed: a `cd` typed there moves it. A backend's
+    /// shell keeps none (its folders are the backend's).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_local_ptys_process_is_the_shell_typed_into() {
+        use std::borrow::Cow;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use alacritty_terminal::event::WindowSize;
+        use alacritty_terminal::event_loop::Msg;
+        use alacritty_terminal::sync::FairMutex;
+
+        let dir = std::env::temp_dir().join(format!("gentle-pty-cwd-{}", std::process::id()));
+        let moved = dir.join("moved");
+        std::fs::create_dir_all(&moved).unwrap();
+        let size = WindowSize {
+            num_lines: 4,
+            num_cols: 20,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let spawn = |backend: Option<Vec<String>>| {
+            let (events, _rx) = async_channel::unbounded();
+            let listener = Listener {
+                events,
+                relay: false,
+            };
+            let dims = TermDims {
+                columns: 20,
+                lines: 4,
+            };
+            let term = Term::new(Config::default(), &dims, listener.clone());
+            let shell = || ("/bin/sh".to_string(), Vec::new());
+            let term = Arc::new(FairMutex::new(term));
+            super::spawn_pty(&dir, term, listener, size, backend, shell).unwrap()
+        };
+        let (local, _, pid) = spawn(None);
+        let pid = pid.expect("the local shell's process");
+        local
+            .send(Msg::Input(Cow::Borrowed(b"cd moved\n")))
+            .unwrap();
+        let expected = moved.canonicalize().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut found = pi_rpc::process_cwd(pid);
+        while found.as_ref() != Some(&expected) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            found = pi_rpc::process_cwd(pid);
+        }
+        let backend = vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()];
+        let (remote, _, none) = spawn(Some(backend));
+        let _ = local.send(Msg::Shutdown);
+        let _ = remote.send(Msg::Shutdown);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, Some(expected));
+        assert_eq!(none, None);
+    }
+
     fn term_with(bytes: &[u8]) -> Term<Listener> {
         let (tx, _rx) = async_channel::unbounded();
         let mut term = Term::new(
@@ -1375,11 +1989,62 @@ mod tests {
                 columns: 20,
                 lines: 4,
             },
-            Listener(tx),
+            Listener {
+                events: tx,
+                relay: false,
+            },
         );
         let mut parser: Processor<StdSyncHandler> = Processor::new();
         parser.advance(&mut term, bytes);
         term
+    }
+
+    #[test]
+    fn relay_terminal_blocks_both_clipboard_events_but_keeps_emulator_replies() {
+        use alacritty_terminal::event::Event;
+        use alacritty_terminal::term::Osc52;
+
+        for relay in [true, false] {
+            let (events, rx) = async_channel::unbounded();
+            // Exercise both clipboard events even if the default config allows only one.
+            let config = Config {
+                osc52: Osc52::CopyPaste,
+                ..Default::default()
+            };
+            let dims = TermDims {
+                columns: 20,
+                lines: 4,
+            };
+            let mut term = Term::new(config, &dims, Listener { events, relay });
+            let mut parser: Processor<StdSyncHandler> = Processor::new();
+            for record in [
+                b"x\x1b]5".as_slice(),
+                b"2;c;SGk=\x07\x1b]52;c;?",
+                b"\x07\x1b[",
+                b"6n",
+            ] {
+                parser.advance(&mut term, record);
+            }
+            let mut stored = Vec::new();
+            let mut loaded = 0;
+            let mut replies = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                match event {
+                    Event::ClipboardStore(_, text) => stored.push(text),
+                    Event::ClipboardLoad(..) => loaded += 1,
+                    Event::PtyWrite(text) => replies.push(text),
+                    _ => {}
+                }
+            }
+            if relay {
+                assert!(stored.is_empty());
+                assert_eq!(loaded, 0);
+            } else {
+                assert_eq!(stored, ["Hi"]);
+                assert_eq!(loaded, 1);
+            }
+            assert_eq!(replies, ["\x1b[1;2R"]);
+        }
     }
 
     fn cell(monospace: bool) -> CellMetrics {

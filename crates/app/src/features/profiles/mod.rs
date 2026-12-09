@@ -28,6 +28,14 @@
 //! switch. `list_agent_definitions` gives the agent list and Pi's default
 //! orchestrator, and `clear_profile_binding` clears the session binding,
 //! each only where advertised.
+//!
+//! A tab of another machine edits that machine's profiles only: its Gentle
+//! Shell over the relayed Desktop channel, never this computer's files,
+//! homes or Claude accounts. When that Shell can't serve them (no Desktop
+//! extension, too old, or its session is gone) the screen says so, naming
+//! the machine, instead of showing this computer's, and decides again once
+//! the tab's session changes (it reconnects, its Shell is probed again) or
+//! on Retry.
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -71,6 +79,26 @@ use files::{
 /// the config stores before saying so instead of spinning.
 const SUPPORT_DEADLINE: Duration = Duration::from_secs(15);
 
+/// Another machine's Shell confirms it doesn't serve its profiles.
+const UNSERVED: &str = "profiles.error.remote_unserved";
+
+/// Why another machine's profiles can't be read, from its tab's session:
+/// its connection is down, its Desktop channel failed, its Shell hasn't
+/// said yet, or its Shell doesn't serve them.
+fn unserved_key(support: ConfigSupport, up: bool) -> &'static str {
+    match support {
+        _ if !up => "profiles.error.remote_down",
+        ConfigSupport::Unavailable => "profiles.error.remote_channel_failed",
+        ConfigSupport::NotReady => "profiles.error.remote_not_reported",
+        ConfigSupport::Legacy | ConfigSupport::Rpc => UNSERVED,
+    }
+}
+
+/// The text for `key` with `{machine}` in it filled with `machine`.
+fn machine_text(cx: &App, key: &'static str, machine: &str) -> String {
+    language::text(cx, key).replace("{machine}", machine)
+}
+
 /// What the screen does once one of its config writes lands.
 type Then = Box<dyn FnOnce(&mut ProfilesView, &SetConfigResult, &mut Context<ProfilesView>)>;
 
@@ -82,6 +110,12 @@ enum Backend {
     Legacy,
     /// Through the tab's Desktop RPC session.
     Rpc(Box<Remote<Then>>),
+    /// Another machine's Shell isn't serving its config: nothing is read or
+    /// written, and the screen says why. `support` and `up` are the tab's
+    /// session as that reason was decided from: once either changes (it
+    /// reconnects, its Shell is probed again) or on Retry, the screen
+    /// decides again.
+    Unserved { support: ConfigSupport, up: bool },
 }
 
 /// The tab's session as the screen's [`ConfigPort`].
@@ -139,12 +173,19 @@ pub enum ProfilesEvent {
     RunCommand(String),
     /// `profiles.json`, routing, pins or Pi settings were written.
     Changed,
+    /// Open the Sign in screen for the tab's machine (this computer's for
+    /// a local tab): an apply kept the session's model for want of a
+    /// sign-in there.
+    SignIn,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tone {
     Info,
     Good,
+    /// Done, but not all of it: the profile applied while the session's
+    /// model stayed.
+    Warn,
     Bad,
 }
 
@@ -187,6 +228,9 @@ pub struct ProfilesView {
     cwd: PathBuf,
     /// The tab whose Gentle Shell owns the config, when there is one.
     session: Option<Entity<SessionView>>,
+    /// The machine that tab's session runs on, when it is another one: its
+    /// files are never this computer's.
+    machine: Option<String>,
     backend: Backend,
     /// The agent names and Pi's default were read (they are not config
     /// stores: Gentle Shell's `list_agent_definitions` where it offers that,
@@ -232,6 +276,9 @@ pub struct ProfilesView {
     stored_controlled: bool,
     draft_controlled: bool,
     status: Option<(String, Tone)>,
+    /// The status line offers Sign in: the session's model stayed for want
+    /// of a sign-in on its machine. Cleared with every new status.
+    sign_in: bool,
     busy: bool,
     name_mode: Option<NameMode>,
     name_input: Entity<InputState>,
@@ -251,6 +298,71 @@ pub struct ProfilesView {
 }
 
 impl EventEmitter<ProfilesEvent> for ProfilesView {}
+
+#[cfg(test)]
+impl ProfilesView {
+    /// Why the screen shows no profiles, when it says so.
+    pub(crate) fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Whether the stores are read through the tab's Gentle Shell.
+    pub(crate) fn on_rpc(&self) -> bool {
+        self.is_rpc()
+    }
+
+    /// Whether the screen took this computer's files: the direct-file path,
+    /// or the homes resolved here.
+    pub(crate) fn on_this_computers_files(&self) -> bool {
+        matches!(self.backend, Backend::Legacy) || self.env.is_some()
+    }
+
+    /// The profiles listed, and the one shown.
+    pub(crate) fn listed(&self) -> (Vec<String>, Option<&str>) {
+        let names = self.file.names().map(str::to_string).collect();
+        (names, self.selected.as_deref())
+    }
+
+    /// The status line, when there is one.
+    pub(crate) fn status(&self) -> Option<&str> {
+        self.status.as_ref().map(|(text, _)| text.as_str())
+    }
+
+    /// The status line's tone: `info`, `good`, `warn` or `bad`.
+    pub(crate) fn status_tone(&self) -> Option<&'static str> {
+        self.status.as_ref().map(|(_, tone)| match tone {
+            Tone::Info => "info",
+            Tone::Good => "good",
+            Tone::Warn => "warn",
+            Tone::Bad => "bad",
+        })
+    }
+
+    /// Whether the status line offers Sign in.
+    pub(crate) fn offers_sign_in(&self) -> bool {
+        self.sign_in
+    }
+
+    /// Press Use in this session.
+    pub(crate) fn press_use_in_session(&mut self, cx: &mut Context<Self>) {
+        self.use_in_session(cx);
+    }
+
+    /// Press Make default.
+    pub(crate) fn press_make_default(&mut self, cx: &mut Context<Self>) {
+        self.request_make_default(cx);
+    }
+
+    /// Press Retry, or the header's refresh: both re-read.
+    pub(crate) fn press_refresh(&mut self, cx: &mut Context<Self>) {
+        self.reload(cx);
+    }
+
+    /// The folder Export opens in.
+    pub(crate) fn export_folder(&self) -> Option<PathBuf> {
+        self.export_location()
+    }
+}
 
 impl ProfilesView {
     pub fn new(
@@ -311,10 +423,14 @@ impl ProfilesView {
         let in_session = session
             .as_ref()
             .and_then(|s| s.read(cx).session_profile().map(str::to_string));
+        let machine = session
+            .as_ref()
+            .and_then(|s| s.read(cx).remote_machine().map(str::to_string));
         let mut this = Self {
             env: None,
             cwd,
             session,
+            machine,
             backend: Backend::Undecided,
             local_loaded: false,
             definitions: None,
@@ -341,6 +457,7 @@ impl ProfilesView {
             stored_controlled: false,
             draft_controlled: false,
             status: None,
+            sign_in: false,
             busy: false,
             name_mode: None,
             name_input,
@@ -397,16 +514,25 @@ impl ProfilesView {
     /// profile survive when that profile still exists. Which path reads them
     /// is decided here, once, from what the tab's Shell reports.
     fn reload(&mut self, cx: &mut Context<Self>) {
-        self.read_claude_accounts(cx);
+        if self.machine.is_none() {
+            self.read_claude_accounts(cx);
+        }
         match self.backend {
             Backend::Legacy => return self.reload_files(cx),
             Backend::Rpc(_) => return self.reload_rpc(cx),
+            // Retry: what failed may have been passing.
+            Backend::Unserved { .. } => self.backend = Backend::Undecided,
             Backend::Undecided => {}
         }
         let support = match &self.session {
             Some(session) => session.read(cx).config_support(),
             None => ConfigSupport::Legacy,
         };
+        if let Some(machine) = self.machine.clone()
+            && matches!(support, ConfigSupport::Legacy | ConfigSupport::Unavailable)
+        {
+            return self.remote_unserved(&machine, None, cx);
+        }
         match support {
             ConfigSupport::Legacy => {
                 self.backend = Backend::Legacy;
@@ -419,12 +545,18 @@ impl ProfilesView {
             ConfigSupport::NotReady => {
                 self.loading = true;
                 self.error = None;
+                let machine = self.machine.clone();
                 self._deadline = cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(SUPPORT_DEADLINE).await;
                     let _ = this.update(cx, |this, cx| {
                         if matches!(this.backend, Backend::Undecided) {
                             this.loading = false;
-                            this.error = Some(language::text(cx, "profiles.error.not_reported"));
+                            this.error = Some(match &machine {
+                                Some(machine) => {
+                                    machine_text(cx, "profiles.error.remote_not_reported", machine)
+                                }
+                                None => language::text(cx, "profiles.error.not_reported"),
+                            });
                             cx.notify();
                         }
                     });
@@ -436,6 +568,50 @@ impl ProfilesView {
             }
         }
         cx.notify();
+    }
+
+    /// Another machine's Shell can't serve its config now (no extension,
+    /// no config methods, a failed channel, its connection down, or no
+    /// session to ask): say why, naming it, with what its Shell answered
+    /// (`failure`) when that is the reason. Nothing of this computer's is
+    /// read in its place; the screen decides again when the tab's session
+    /// changes, or on Retry.
+    fn remote_unserved(
+        &mut self,
+        machine: &str,
+        failure: Option<&ConfigFailure>,
+        cx: &mut Context<Self>,
+    ) {
+        let (support, up) = self.session_state(cx);
+        let key = unserved_key(support, up);
+        let reason = machine_text(cx, key, machine);
+        self.backend = Backend::Unserved { support, up };
+        self.loading = false;
+        self.error = Some(match failure {
+            Some(failure) if key == UNSERVED => format!("{} {reason}", failure.message()),
+            _ => reason,
+        });
+        self.sync_busy();
+        cx.notify();
+    }
+
+    /// Why another machine's profiles can't be read or changed now, naming
+    /// it.
+    fn remote_reason(&self, machine: &str, cx: &App) -> String {
+        let (support, up) = self.session_state(cx);
+        machine_text(cx, unserved_key(support, up), machine)
+    }
+
+    /// The tab's session as a reason is decided from: where its config is
+    /// served, and whether its backend is up.
+    fn session_state(&self, cx: &App) -> (ConfigSupport, bool) {
+        match &self.session {
+            Some(session) => {
+                let session = session.read(cx);
+                (session.config_support(), session.backend_up())
+            }
+            None => (ConfigSupport::Legacy, false),
+        }
     }
 
     /// Re-read which Claude account each profile uses. The file is Gentle
@@ -470,6 +646,12 @@ impl ProfilesView {
         }
         match self.backend {
             Backend::Legacy => {}
+            Backend::Unserved { support, up } => {
+                if self.session_state(cx) != (support, up) {
+                    self.backend = Backend::Undecided;
+                    self.reload(cx);
+                }
+            }
             Backend::Undecided => {
                 if session.read(cx).config_support() != ConfigSupport::NotReady {
                     self.reload(cx);
@@ -553,7 +735,9 @@ impl ProfilesView {
 
     /// The agent names (when `full`) and Pi's default orchestrator: Gentle
     /// Shell's `list_agent_definitions` where it advertises it, else the
-    /// agent files and Pi's `settings.json`, as before.
+    /// agent files and Pi's `settings.json`, as before. Another machine's
+    /// tab never reads this computer's: without that read it lists no
+    /// agents beyond the orchestrator, and no Pi default.
     fn read_agents(&mut self, full: bool, cx: &mut Context<Self>) {
         if let Some(session) = self.session.clone()
             && session
@@ -571,6 +755,9 @@ impl ProfilesView {
     }
 
     fn read_agent_files(&mut self, full: bool, cx: &mut Context<Self>) {
+        if self.machine.is_some() {
+            return self.agents_read(None, full.then(Vec::new), None, cx);
+        }
         let env = self.env.clone();
         let cwd = self.cwd.clone();
         self.run_io(
@@ -581,7 +768,7 @@ impl ProfilesView {
                 let pi_default = read_orchestrator_settings(&env.settings_path());
                 (env, names, pi_default)
             },
-            |this, (env, names, pi_default), cx| this.agents_read(env, names, pi_default, cx),
+            |this, (env, names, pi_default), cx| this.agents_read(Some(env), names, pi_default, cx),
         );
     }
 
@@ -605,27 +792,35 @@ impl ProfilesView {
             self.pi_default = pi_default;
             return;
         }
+        if self.machine.is_some() {
+            // Its own agents only: the roots an older Shell does not read
+            // are that machine's too, not this computer's.
+            let names = reported_names(&definitions, None);
+            return self.agents_read(None, Some(names), pi_default, cx);
+        }
         let env = self.env.clone();
         let cwd = self.cwd.clone();
         self.run_io(
             cx,
             move || {
                 let env = env.unwrap_or_else(|| Env::resolve(cwd));
-                let names = reported_names(&definitions, &env);
+                let names = reported_names(&definitions, Some(&env));
                 (env, Some(names), pi_default)
             },
-            |this, (env, names, pi_default), cx| this.agents_read(env, names, pi_default, cx),
+            |this, (env, names, pi_default), cx| this.agents_read(Some(env), names, pi_default, cx),
         );
     }
 
     fn agents_read(
         &mut self,
-        env: Env,
+        env: Option<Env>,
         names: Option<Vec<String>>,
         pi_default: Option<RouteEntry>,
         cx: &mut Context<Self>,
     ) {
-        self.env = Some(env);
+        if env.is_some() {
+            self.env = env;
+        }
         self.pi_default = pi_default;
         if let Some(names) = names {
             self.names = names;
@@ -787,8 +982,12 @@ impl ProfilesView {
         if let Backend::Rpc(remote) = &mut self.backend {
             remote.forget();
         }
-        self.backend = Backend::Legacy;
         self.seeding = false;
+        // Another machine's files are not here to fall back to.
+        if let Some(machine) = self.machine.clone() {
+            return self.remote_unserved(&machine, Some(failure), cx);
+        }
+        self.backend = Backend::Legacy;
         self.say(
             format!(
                 "{} {}",
@@ -950,6 +1149,7 @@ impl ProfilesView {
 
     fn say(&mut self, message: impl Into<String>, tone: Tone) {
         self.status = Some((message.into(), tone));
+        self.sign_in = false;
     }
 
     fn pin_winner(&self) -> Option<String> {
