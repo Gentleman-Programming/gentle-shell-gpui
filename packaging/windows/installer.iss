@@ -275,12 +275,13 @@ begin
 end;
 
 // Whether the folder Dir, a payload's Part (node, node\node_modules, engram,
-// node_modules, or inside that a scope, node_modules\@, or npm's
-// node_modules\.bin), holds only what that part of a payload holds, each
+// node_modules; plus two labels that name no real path: node_modules\@ for
+// any @scope\ folder, node_modules\.bin for npm's .bin\), holds only what
+// that part of a payload holds, each
 // real: node\ Node's own files and its node_modules\ (itself only npm\ and
 // corepack\), engram\ only engram.exe, node_modules\ only packages (folders
 // with a package.json; a package cut short before its package.json keeps the
-// folder), scopes of packages (@name\), .bin\ of files and npm's
+// whole staging folder), scopes of packages (@name\), .bin\ of files and npm's
 // .package-lock.json. Empty counts; a folder it can't list doesn't.
 function IsPayloadPart(Dir, Part: string): Boolean;
 var
