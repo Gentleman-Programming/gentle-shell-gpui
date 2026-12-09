@@ -656,20 +656,25 @@ impl SessionView {
         this
     }
 
-    /// The session of this machine's server the tab's agent runs in.
+    /// The session of its machine's server ([`Self::served_machine`]) the
+    /// tab's agent runs in.
     pub fn served(&self) -> Option<&str> {
         self.served.as_deref()
     }
 
+    /// The key of the machine whose server runs this tab's agent when it is
+    /// [`Self::served`]: the WSL distro's it runs on, else this machine's.
+    pub fn served_machine(&self) -> String {
+        served_on(&self.credential_backend())
+    }
+
     /// The server session this tab's agent runs in, as its machine's key
-    /// and the session's id: this machine's, or another machine's server.
-    /// A paired machine's tab isn't one: closing it only detaches.
+    /// and the session's id: this machine's, a WSL distro's, or another
+    /// machine's server. A paired machine's tab isn't one: closing it only
+    /// detaches.
     pub fn on_server(&self, cx: &App) -> Option<(String, String)> {
         match (&self.served, &self.remote) {
-            (Some(served), _) => Some((
-                gentle_core::remote_machines::THIS_MACHINE.to_string(),
-                served.clone(),
-            )),
+            (Some(served), _) => Some((self.served_machine(), served.clone())),
             (None, Some(at)) if crate::features::remote::is_server(&at.machine, cx) => {
                 Some((at.machine.clone(), at.session.clone()))
             }
@@ -1321,6 +1326,32 @@ impl SessionView {
         self.live.interrupt_held = false;
         self.live.escape_down = false;
     }
+}
+
+/// The machine whose server runs the agents of tabs on `backend`, so they
+/// outlive the app and other devices see them: this machine's for this
+/// computer, the distro's for a WSL distro; none for a command backend,
+/// whose agents the app runs itself.
+pub(crate) fn server_for(
+    backend: &gentle_core::backend::Backend,
+) -> Option<gentle_core::remote_machines::Machine> {
+    use gentle_core::backend::Backend;
+    use gentle_core::remote_machines::Machine;
+    match backend {
+        Backend::Local => Some(Machine::this_machine()),
+        Backend::Wsl { distro } => Some(Machine::in_wsl(distro)),
+        Backend::Command { .. } => None,
+    }
+}
+
+/// The key of the machine whose server runs a served agent on `backend`
+/// ([`server_for`]); this machine's for a backend with none, whose
+/// served agents were started there before it was chosen.
+pub(crate) fn served_on(backend: &gentle_core::backend::Backend) -> String {
+    server_for(backend).map_or_else(
+        || gentle_core::remote_machines::THIS_MACHINE.to_string(),
+        |server| server.fingerprint,
+    )
 }
 
 /// The wire permission mode for the picker's mode.

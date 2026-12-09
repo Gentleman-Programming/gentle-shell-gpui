@@ -437,21 +437,21 @@ impl Workspace {
     }
 
     /// The pane of the tab following `machine`'s session `session`, if one
-    /// does: for this machine, the local tab whose agent runs in it.
+    /// does: for this machine or a WSL distro's server, the tab whose agent
+    /// runs in it.
     pub(in super::super) fn remote_session_pane(
         &self,
         machine: &str,
         session: &str,
         cx: &App,
     ) -> Option<PaneId> {
-        let here = machine == gentle_core::remote_machines::THIS_MACHINE;
         self.panes.iter().find_map(|(id, pane)| {
             let view = pane.session.as_ref()?.read(cx);
-            let found = if here {
-                view.served() == Some(session)
-            } else {
-                view.remote_session()
-                    .is_some_and(|at| at.machine == machine && at.session == session)
+            let found = match view.served() {
+                Some(served) => served == session && view.served_machine() == machine,
+                None => view
+                    .remote_session()
+                    .is_some_and(|at| at.machine == machine && at.session == session),
             };
             found.then_some(*id)
         })

@@ -2089,17 +2089,17 @@ impl Workspace {
 }
 
 /// The agents of a tab closed before it was built, never attached, end in
-/// this machine's server as a built tab's would (`SessionView::close_agent`).
+/// their server (this machine's, or the WSL distro's their folder runs in)
+/// as a built tab's would (`SessionView::close_agent`).
 pub(super) fn close_unbuilt_agents(saved: &SavedTab, cx: &mut App) {
-    for served in saved
-        .layout
-        .leaves()
-        .iter()
-        .filter_map(|p| p.served.as_ref())
-    {
+    for pane in saved.layout.leaves() {
+        let Some(served) = &pane.served else {
+            continue;
+        };
         let undo = Some(pi_rpc::remote::relay::UNDO_CLOSE_SECS);
-        let here = gentle_core::remote_machines::THIS_MACHINE;
-        let _ = crate::features::remote::close_session(here, served, undo, cx);
+        let machine =
+            crate::features::session::served_on(&crate::features::backend::for_tab(&pane.cwd));
+        let _ = crate::features::remote::close_session(&machine, served, undo, cx);
     }
 }
 
