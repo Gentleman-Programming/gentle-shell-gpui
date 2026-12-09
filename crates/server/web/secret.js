@@ -159,18 +159,22 @@ export function secretCard(s, answer) {
   // then that press's own doing, and must not disable the tap it becomes.
   // Any other press forgets it (the page hears every press first, before
   // the button), and so does its click, a cancelled press, the finger
-  // lifting (right after the click it may make, so a press that slid off
-  // keeps no exemption), or OWN_PRESS_MS.
+  // lifting off the button (a press that slid off makes no click, so it
+  // keeps no exemption), or OWN_PRESS_MS. Lifting on the button forgets
+  // nothing: on a touch screen the blur the tap causes may come after the
+  // finger lifts, before the click.
   let pressed = null;
   const fresh = () => pressed != null && Date.now() - pressed.at < OWN_PRESS_MS;
   const forgetPress = () => {
     pressed = null;
   };
-  const forgetPressSoon = () => {
-    const lifted = pressed;
-    setTimeout(() => {
-      if (pressed === lifted) pressed = null;
-    }, 0);
+  // Where the finger lifted, if not on `button` (no point, or nothing hit,
+  // counts as off it).
+  const liftedOff = (button, e) => {
+    const hit = Number.isFinite(e?.clientX) && Number.isFinite(e?.clientY)
+      ? globalThis.document?.elementFromPoint?.(e.clientX, e.clientY)
+      : null;
+    return !hit || !button.contains(hit);
   };
   const resized = () => {
     if (!fresh()) settle();
@@ -284,8 +288,11 @@ export function secretCard(s, answer) {
     });
     b.addEventListener('pointercancel', forgetPress);
     b.addEventListener('click', forgetPress);
-    b.addEventListener('pointerup', forgetPressSoon);
-    b.addEventListener('lostpointercapture', forgetPressSoon);
+    const lift = (e) => {
+      if (liftedOff(b, e)) forgetPress();
+    };
+    b.addEventListener('pointerup', lift);
+    b.addEventListener('lostpointercapture', lift);
   }
   const el = h('article', { class: 'ask secret', 'aria-labelledby': `${id}-q` },
     h('h2', { class: 'q', id: `${id}-q` }, shown(r.title || 'Secret requested')),

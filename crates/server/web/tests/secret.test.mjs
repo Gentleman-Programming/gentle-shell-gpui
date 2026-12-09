@@ -24,6 +24,7 @@ class FakeElement extends FakeNode {
   setSelectionRange(start, end) { this.selection = [start, end]; }
   append(...nodes) { this.childNodes.push(...nodes.map((n) => (n instanceof FakeNode ? n : new FakeText(String(n))))); }
   replaceChildren(...nodes) { this.childNodes = []; this.append(...nodes); }
+  contains(node) { return all(this).includes(node); }
 }
 const all = (el) => [el, ...(el.childNodes || []).flatMap(all)];
 const byTag = (el, tag) => all(el).filter((n) => n.tagName === tag);
@@ -41,6 +42,9 @@ const withDom = (t) => {
     removeEventListener(type, fn) { listeners[type] = (listeners[type] || []).filter((f) => f !== fn); },
     fire(type, event = {}) { for (const fn of listeners[type] || []) fn({ type, ...event }); },
     count(type) { return (listeners[type] || []).length; },
+    // What a point hits: `document.hit`, set by a test (none by default).
+    hit: null,
+    elementFromPoint() { return this.hit; },
   };
   t.after(() => { delete globalThis.document; delete globalThis.Node; });
 };
@@ -516,15 +520,39 @@ test('a press on Run exempts the resize it causes, and its tap answers', (t) => 
   assert.deepEqual(held(card.el, 'Run', 'Reject'), [true, true]);
 });
 
+test('a tap whose blur and resize come after the finger lifts on the button still answers', (t) => {
+  for (const [request, label, other, reply] of [[ASK, 'Submit', 'Cancel', { cancelled: true }], [CONFIRM, 'Run', 'Reject', { approved: true }]]) {
+    for (const lift of ['pointerup', 'lostpointercapture']) {
+      const { card, view, sent, tick } = settling(t, request);
+      const b = button(card.el, label);
+      press(b);
+      tick(40);
+      document.hit = b.childNodes[0];
+      b.fire(lift, { clientX: 10, clientY: 10 });
+      // On a touch screen the focus moves (and the keyboard closes) with
+      // the tap's mouse events, after the finger lifted.
+      tick(1);
+      byTag(card.el, 'INPUT').find((i) => i.getAttribute('type') === 'password')?.fire('blur');
+      view.fire('resize');
+      assert.deepEqual(held(card.el, label, other), [false, false], `${label} ${lift}`);
+      b.click();
+      assert.deepEqual(sent, [reply], `${label} ${lift}`);
+      card.clear();
+      t.mock.timers.reset();
+    }
+  }
+});
+
 test('a press that slides off an answer button keeps no exemption once the finger lifts', (t) => {
   for (const [request, label, other] of [[ASK, 'Cancel', 'Submit'], [CONFIRM, 'Run', 'Reject']]) {
     for (const lift of ['pointerup', 'lostpointercapture']) {
       const { card, view, sent, tick } = settling(t, request);
       const b = button(card.el, label);
-      // Pressed, slid off and lifted: no click.
+      // Pressed, slid off and lifted elsewhere: no click.
       press(b);
       tick(50);
-      b.fire(lift);
+      document.hit = card.el;
+      b.fire(lift, { clientX: 10, clientY: 300 });
       tick(1);
       view.fire('resize');
       assert.deepEqual(held(card.el, label, other), [true, true], `${label} ${lift}`);
