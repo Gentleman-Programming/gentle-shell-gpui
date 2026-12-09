@@ -399,6 +399,52 @@ fn a_restored_session_resumes_from_the_new_home() {
     assert_eq!(migrated_session_in(&new, &later), later);
 }
 
+fn append(path: &Path, text: &str) {
+    use std::io::Write;
+    let mut file = std::fs::File::options().append(true).open(path).unwrap();
+    file.write_all(text.as_bytes()).unwrap();
+}
+
+/// A tab resumed from the old home while another process was still copying
+/// it (a start that gave up waiting) added turns its copy lacks: the next
+/// resume brings the complete ones over, as long as the copy is how the old
+/// conversation began; a copy that went its own way is left alone.
+#[test]
+fn a_restored_session_catches_up_with_turns_added_to_the_old_copy() {
+    let scratch = Scratch::new("catch-up");
+    let (old, new) = (scratch.old(), scratch.new_home());
+    populate(&old);
+    migrate_home(&old, &new).unwrap();
+    let (saved, copy) = (old.agent.join(SESSION), new.agent.join(SESSION));
+    // Two turns, and a third still being written.
+    append(&saved, "{\"turn\":2}\n{\"turn\":3}\n{\"tur");
+
+    assert_eq!(migrated_session_in(&new, &saved), copy);
+
+    assert_eq!(
+        read(&copy),
+        "{\"type\":\"session\"}\n{\"turn\":2}\n{\"turn\":3}\n"
+    );
+    // Its permission bits are the copy's own, untouched.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
+        append(&saved, "n\":3.5}\n");
+        migrated_session_in(&new, &saved);
+        let mode = copy.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(read(&copy).ends_with("{\"turn\":3.5}\n"), "{}", read(&copy));
+    }
+
+    // The new home's copy got a turn of its own: never touched again.
+    append(&copy, "{\"turn\":\"new\"}\n");
+    append(&saved, "{\"turn\":\"old\"}\n");
+    let diverged = read(&copy);
+    assert_eq!(migrated_session_in(&new, &saved), copy);
+    assert_eq!(read(&copy), diverged);
+}
+
 /// Setup tells a migrated home (set up by the previous install) from a new
 /// one by the home it came from.
 #[test]

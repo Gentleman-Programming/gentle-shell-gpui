@@ -50,6 +50,12 @@
 //! by itself. A restored tab doesn't retry; it only waits for the first run.
 //! A folder that failed part way gets what it still lacks.
 //!
+//! A restored tab that resumed a conversation from the old home while the
+//! migration ran elsewhere (see the bounded wait below) adds turns its copy
+//! lacks: [`migrated_session`] appends them to the copy at the next resume,
+//! when the copy is exactly how the old file begins (a copy that went on by
+//! itself is left alone), so the history doesn't split.
+//!
 //! Crash-safe and once: each file is written under a temporary name, flushed
 //! to disk and renamed into place, so a file cut off never counts as copied;
 //! a run that stops half way is resumed by the next one (only what is still
@@ -868,6 +874,34 @@ pub fn embedded_migrated_from() -> Option<PathBuf> {
     migrated_from(&embedded_layout()?)
 }
 
+/// Append to `copy`, a conversation's copy, the complete lines its source
+/// gained since it was copied (a tab resumed the source while the
+/// migration ran elsewhere, or the user's own `gentle-shell` went on with
+/// it): only when `copy` is exactly how `source` begins, so nothing the copy
+/// has is ever lost or reordered. A line still being written stays out.
+/// Appending (no rename) keeps the copy's own file and permission bits, and
+/// a cut-off append still begins `source`, so the next resume completes it.
+fn catch_up(source: &Path, copy: &Path) -> io::Result<()> {
+    use std::io::Write;
+    let (Ok(old), Ok(new)) = (source.metadata(), copy.metadata()) else {
+        return Ok(());
+    };
+    if old.len() <= new.len() {
+        return Ok(());
+    }
+    let (old, new) = (std::fs::read(source)?, std::fs::read(copy)?);
+    let Some(end) = old.iter().rposition(|&byte| byte == b'\n') else {
+        return Ok(());
+    };
+    let complete = &old[..=end];
+    if complete.len() <= new.len() || !complete.starts_with(&new) {
+        return Ok(());
+    }
+    let mut file = File::options().append(true).open(copy)?;
+    file.write_all(&complete[new.len()..])?;
+    file.sync_all()
+}
+
 /// [`migrated_session`] for the home `to`.
 pub fn migrated_session_in(to: &HomeLayout, path: &Path) -> PathBuf {
     let Some(agent) = migrated_from(to) else {
@@ -882,6 +916,12 @@ pub fn migrated_session_in(to: &HomeLayout, path: &Path) -> PathBuf {
             if let Ok(rest) = candidate.strip_prefix(base) {
                 let copy = new.join(rest);
                 if copy.is_file() {
+                    if let Err(error) = catch_up(candidate, &copy) {
+                        eprintln!(
+                            "could not bring {} up to date from the previous Gentle Shell home: {error}",
+                            copy.display()
+                        );
+                    }
                     return copy;
                 }
             }
