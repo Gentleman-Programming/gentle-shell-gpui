@@ -45,6 +45,7 @@ use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
+use pi_rpc::remote::pane::Direction;
 use pi_rpc::remote::relay::{self as wire, Activity, DeviceMessage, Launch, SessionInfo};
 use pi_rpc::remote::{Connection, Stream, plain};
 use pi_rpc::{Incoming, PiProcess, UiAnswer, UiRequest};
@@ -170,6 +171,10 @@ const FILE_DEADLINE: Duration = Duration::from_secs(5);
 /// so, until a client asks the server to stop.
 pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
     paths.create()?;
+    // Rewritten each start: the server's program moves when it updates.
+    if let Err(error) = write_pane_shim(&paths.dir.join("bin")) {
+        eprintln!("could not write gentle-pane: {error:#}");
+    }
     // With --tailnet it listens there or doesn't start; else as this
     // machine's programs last switched it.
     let mut switch = tailnet::Switch::load(&paths.dir);
@@ -235,6 +240,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         #[cfg(unix)]
         terminals,
         logins: Arc::default(),
+        panes: Mutex::default(),
         web: Mutex::new(Web {
             switch: web_switch,
             local: options.web_local,
@@ -323,6 +329,30 @@ pub fn hello(terminals: bool) -> Value {
     hello
 }
 
+/// Write `gentle-pane` in `bin`, the folder each agent finds first on its
+/// PATH: it runs this program's `pane` (`gentle-pane split …`).
+fn write_pane_shim(bin: &std::path::Path) -> Result<()> {
+    let exe = crate::service::dunce_exe()?;
+    std::fs::create_dir_all(bin)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let quoted = exe.to_string_lossy().replace('\'', r"'\''");
+        let shim = bin.join("gentle-pane");
+        std::fs::write(&shim, format!("#!/bin/sh\nexec '{quoted}' pane \"$@\"\n"))?;
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755))?;
+    }
+    #[cfg(windows)]
+    {
+        let exe = exe.to_string_lossy().replace('%', "%%");
+        std::fs::write(
+            bin.join("gentle-pane.cmd"),
+            format!("@echo off\r\n\"{exe}\" pane %*\r\n"),
+        )?;
+    }
+    Ok(())
+}
+
 /// The tailnet listeners bound, with who may come in that way and, when
 /// MagicDNS names the machine, its address there.
 type Bound = (Tailscale, tailnet::Policy, Vec<TcpListener>, Option<String>);
@@ -374,7 +404,13 @@ struct Server {
     terminals: Option<crate::terminal::Terminals>,
     /// Sign-in helpers ([`crate::login`]), for the same clients.
     logins: Arc<crate::login::Logins>,
+    /// Each `pane_request` waiting for its `pane_result`, by its id: the
+    /// client it was sent to, and where its outcome goes.
+    panes: Mutex<HashMap<String, PaneWait>>,
 }
+
+/// A `pane_request`'s client number and where its outcome goes.
+type PaneWait = (u64, mpsc::Sender<Result<Direction, String>>);
 
 /// Phone access: how it is switched, and while it serves, where.
 struct Web {
@@ -495,6 +531,9 @@ struct Session {
     /// Its title is the name its agent gave it, which a prompt never
     /// replaces.
     named: bool,
+    /// What its agent proves it is with when it asks to split the pane
+    /// that shows it (`GENTLE_SHELL_PANE_TOKEN`); kept across restarts.
+    pane_token: String,
 }
 
 impl Session {
@@ -630,6 +669,12 @@ struct Attachment {
     /// Its forwarder's records: closed when it ends, so a forwarder waiting
     /// on a quiet agent stops now and lets go of the client's connection.
     records: async_channel::Receiver<Value>,
+    /// The client splits the pane that shows the session (`attach` with
+    /// `panes`).
+    panes: bool,
+    /// When the client attached, or last sent the session a request or an
+    /// answer: the latest gets its agent's `pane_request`.
+    used: Instant,
 }
 
 impl Drop for Attachment {
@@ -1085,6 +1130,11 @@ impl Server {
             .unwrap()
             .clients
             .retain(|client| client.number != number);
+        // Its pane requests end: whoever waits on them hears it left.
+        self.panes
+            .lock()
+            .unwrap()
+            .retain(|_, (asked, _)| *asked != number);
     }
 
     /// Listen for paired devices as `setting` says (saved), or as the saved
@@ -1565,9 +1615,30 @@ impl Server {
                 }
                 Ok(None)
             }
-            DeviceMessage::Attach { session, .. } => self.attach(number, session).map(|()| None),
-            DeviceMessage::PaneSplit { .. } | DeviceMessage::PaneResult { .. } => {
-                Err("this server can't split panes yet".into())
+            DeviceMessage::Attach { session, panes } => {
+                self.attach(number, session, panes).map(|()| None)
+            }
+            // Only the session's agent has its token, and runs here.
+            DeviceMessage::PaneSplit {
+                id,
+                session,
+                token,
+                split,
+            } => {
+                only_here("split a session's pane")?;
+                self.pane_split(number, id, &session, &token, &split)
+                    .map(|()| None)
+            }
+            DeviceMessage::PaneResult { id, outcome } => {
+                // Answered only by the client it was sent to.
+                let mut panes = self.panes.lock().unwrap();
+                if !panes.get(&id).is_some_and(|(asked, _)| *asked == number) {
+                    return Err("there is no such pane request".into());
+                }
+                if let Some((_, wait)) = panes.remove(&id) {
+                    let _ = wait.send(outcome);
+                }
+                Ok(None)
             }
             DeviceMessage::Detach { session } => self.detach(number, &session),
             DeviceMessage::Request {
@@ -1591,12 +1662,13 @@ impl Server {
                 answer,
             } => {
                 let mut state = self.state.lock().unwrap();
-                let attached = state
+                let attachment = state
                     .client(number)
-                    .is_some_and(|client| client.attached.iter().any(|a| a.session == session));
-                if !attached {
+                    .and_then(|client| client.attached.iter_mut().find(|a| a.session == session));
+                let Some(attachment) = attachment else {
                     return Err(NOT_ATTACHED.into());
-                }
+                };
+                attachment.used = Instant::now();
                 let found = state.session(&session).ok_or(NO_SESSION)?;
                 answer_question(found, &id, answer)?;
                 state.touched(&session);
@@ -1819,8 +1891,9 @@ impl Server {
         let mut state = self.state.lock().unwrap();
         let attachment = state
             .client(number)
-            .and_then(|client| client.attached.iter().find(|a| a.session == session))
+            .and_then(|client| client.attached.iter_mut().find(|a| a.session == session))
             .ok_or(NOT_ATTACHED)?;
+        attachment.used = Instant::now();
         let command = command(attachment.number)?;
         let process = attachment
             .process
@@ -1832,6 +1905,76 @@ impl Server {
         let ours = process.relay(command).map_err(|err| format!("{err:#}"))?;
         pending.insert(ours, id);
         Ok(None)
+    }
+
+    /// Ask the client attached to `session` with `panes` that used it last
+    /// to split the pane showing it as `split` says, when `token` is the
+    /// session's; client `number` is answered `pane_opened` or `error`
+    /// under `id` once that client answers, leaves, or
+    /// [`wire::PANE_TIMEOUT_MS`] pass.
+    fn pane_split(
+        self: &Arc<Self>,
+        number: u64,
+        id: String,
+        session: &str,
+        token: &str,
+        split: &pi_rpc::remote::pane::PaneSplit,
+    ) -> Result<(), String> {
+        use subtle::ConstantTimeEq as _;
+        let host_id = format!("pane-{}", self.next());
+        let (outcome, waiting) = mpsc::channel();
+        {
+            let mut state = self.state.lock().unwrap();
+            let found = state.session(session).ok_or(NO_SESSION)?;
+            if !bool::from(found.pane_token.as_bytes().ct_eq(token.as_bytes())) {
+                return Err("this session's pane token doesn't match".into());
+            }
+            let chosen = state
+                .clients
+                .iter()
+                .filter(|client| client.via.runs_programs())
+                .filter_map(|client| {
+                    let attachment = client
+                        .attached
+                        .iter()
+                        .find(|a| a.session == session && a.panes)?;
+                    Some((attachment.used, client))
+                })
+                .max_by_key(|(used, _)| *used)
+                .map(|(_, client)| client)
+                .ok_or("no Gentle Shell Desktop is showing this session")?;
+            // Registered before it is sent, and while the client is listed:
+            // one leaving drops it (`serve_client`).
+            self.panes
+                .lock()
+                .unwrap()
+                .insert(host_id.clone(), (chosen.number, outcome));
+            let _ = chosen
+                .connection
+                .send(&wire::pane_request(&host_id, session, split));
+        }
+        let server = self.clone();
+        let wait = host_id.clone();
+        let spawned = self.answer_apart(number, "pane", move |_| {
+            let outcome = waiting.recv_timeout(Duration::from_millis(wire::PANE_TIMEOUT_MS));
+            server.panes.lock().unwrap().remove(&wait);
+            let reason = match outcome {
+                Ok(Ok(direction)) => return wire::pane_opened(&id, direction),
+                Ok(Err(reason)) => reason,
+                Err(mpsc::RecvTimeoutError::Timeout) => format!(
+                    "the app didn't answer within {} seconds",
+                    wire::PANE_TIMEOUT_MS / 1000
+                ),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    "the app showing this session went away".into()
+                }
+            };
+            json!({"type": "error", "id": id, "message": reason})
+        });
+        spawned.map_err(|error| {
+            self.panes.lock().unwrap().remove(&host_id);
+            format!("could not wait for the app: {error}")
+        })
     }
 
     /// Start an agent in `cwd` (`~` is this account's home), by `launch`
@@ -1860,11 +2003,14 @@ impl Server {
     /// Start an agent in `cwd` as the server resolves `gentle-shell`, with
     /// what a local tab's `launch` adds (its allowed variables, the app's
     /// instructions, extensions and toolchain folders), resuming the
-    /// conversation in `resume`.
+    /// conversation in `resume`. It is told its session `id` and pane
+    /// `token`, and finds `gentle-pane` first on its PATH.
     fn spawn_agent(
+        &self,
         cwd: &std::path::Path,
         launch: Option<&Launch>,
         resume: Option<&str>,
+        (id, token): (&str, &str),
     ) -> Result<(Arc<PiProcess>, async_channel::Receiver<Incoming>), String> {
         let mut spec = match launch {
             Some(launch) => pi_rpc::resolve_backend_with(cwd, &launch.options()),
@@ -1883,14 +2029,37 @@ impl Server {
             spec.args.push("--session".into());
             spec.args.push(file.to_string());
         }
+        spec.env.push(("GENTLE_SHELL_SESSION".into(), id.into()));
+        spec.env
+            .push(("GENTLE_SHELL_PANE_TOKEN".into(), token.into()));
+        // The PATH the agent gets is the last one given; the child's own
+        // when none is.
+        let bin = self.paths.dir.join("bin");
+        let path = match spec.env.iter().rposition(|(key, _)| key == "PATH") {
+            Some(at) => &mut spec.env[at].1,
+            None => {
+                spec.env.push(("PATH".into(), pi_rpc::child_path()));
+                &mut spec.env.last_mut().expect("just pushed").1
+            }
+        };
+        let dirs = std::iter::once(bin).chain(std::env::split_paths(&*path).collect::<Vec<_>>());
+        match std::env::join_paths(dirs) {
+            Ok(joined) => *path = joined,
+            Err(error) => eprintln!("gentle-pane is not on the agent's PATH: {error}"),
+        }
         PiProcess::spawn(&spec).map_err(|err| format!("{err:#}"))
     }
 
     /// Start a session's agent as `start` says, then list and save it and
     /// follow its agent.
     fn start(self: &Arc<Self>, start: Start) -> Result<(), String> {
-        let (process, incoming) =
-            Self::spawn_agent(&start.cwd, start.launch.as_ref(), start.resume.as_deref())?;
+        let pane_token = local::token().map_err(|err| format!("{err:#}"))?;
+        let (process, incoming) = self.spawn_agent(
+            &start.cwd,
+            start.launch.as_ref(),
+            start.resume.as_deref(),
+            (&start.id, &pane_token),
+        )?;
         let id = start.id;
         {
             let mut state = self.state.lock().unwrap();
@@ -1916,6 +2085,7 @@ impl Server {
                 session_file: start.resume,
                 restored: start.restored,
                 named: false,
+                pane_token,
             });
             state.persist(&self.saved_path());
             state.announce();
@@ -1956,9 +2126,10 @@ impl Server {
         let cwd = folder(cwd)?;
         // Out of the way first: the attachments end quietly, and the old
         // agent's exit is no failure.
-        let (old, launch, attached) = {
+        let (old, launch, attached, token) = {
             let mut state = self.state.lock().unwrap();
             let session = state.session(id).ok_or(NO_SESSION)?;
+            let token = session.pane_token.clone();
             session.closing = true;
             // Restarted: a close waiting to stop it is undone.
             session.closed = None;
@@ -1976,7 +2147,7 @@ impl Server {
                     false
                 });
             }
-            (old, launch, attached)
+            (old, launch, attached, token)
         };
         // The conversation file is written by one agent at a time.
         old.shutdown(STOP_GRACE);
@@ -1986,7 +2157,7 @@ impl Server {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        let spawned = Self::spawn_agent(&cwd, launch.as_ref(), resume.as_deref());
+        let spawned = self.spawn_agent(&cwd, launch.as_ref(), resume.as_deref(), (id, &token));
         let mut state = self.state.lock().unwrap();
         let Some(session) = state.session(id) else {
             // Closed meanwhile.
@@ -2216,7 +2387,9 @@ impl Server {
 
     /// Attach client `number` to `session`: a tap on its agent, and the
     /// requests whose answers make the snapshot, before any record goes.
-    fn attach(self: &Arc<Self>, number: u64, session: String) -> Result<(), String> {
+    /// With `panes` it splits the pane that shows the session when its
+    /// agent asks.
+    fn attach(self: &Arc<Self>, number: u64, session: String, panes: bool) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();
         let process = match state.session(&session) {
             None => return Err(NO_SESSION.into()),
@@ -2255,6 +2428,8 @@ impl Server {
             gate,
             process: Arc::downgrade(&process),
             records,
+            panes,
+            used: Instant::now(),
         });
         // Attached again: a close waiting to stop it is undone.
         if let Some(found) = state.session(&session)
@@ -2536,6 +2711,7 @@ mod tests {
             hub: Mutex::default(),
             terminals,
             logins: Arc::default(),
+            panes: Mutex::default(),
             web: Mutex::new(Web {
                 switch: tailnet::Switch::read(&paths.dir.join("web.json"), web::DEFAULT_PORT),
                 local: false,
@@ -2558,6 +2734,248 @@ mod tests {
         let task = std::thread::spawn(move || server.admit(accepted, via, None));
         let hello = plain::greet(&client, HELLO_DEADLINE).unwrap().unwrap();
         (client, hello, task)
+    }
+
+    /// [`join`], once the server lists the client: its connection, its
+    /// number and the task serving it.
+    #[cfg(unix)]
+    fn joined(server: &Arc<Server>, via: Via) -> (Connection, u64, std::thread::JoinHandle<()>) {
+        let (client, _, task) = join(server, via);
+        client.send(&json!({"type": "list"})).unwrap();
+        assert_eq!(
+            plain::first_message(&client, HELLO_DEADLINE).unwrap()["type"],
+            "sessions"
+        );
+        let number = server.state.lock().unwrap().clients.last().unwrap().number;
+        (client, number, task)
+    }
+
+    /// Session `id`, whose pane token is `token`, listed on `server`; its
+    /// agent reads and never answers.
+    #[cfg(unix)]
+    fn quiet_session(server: &Server, id: &str, token: &str) -> Arc<PiProcess> {
+        let spec = pi_rpc::LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "cat >/dev/null".into()],
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+            launcher: "/bin/sh".into(),
+            bundled: None,
+        };
+        let (process, _) = PiProcess::spawn(&spec).unwrap();
+        server.state.lock().unwrap().sessions.push(Session {
+            id: id.into(),
+            title: id.into(),
+            cwd: std::env::temp_dir(),
+            process: process.clone(),
+            generation: 0,
+            launch: None,
+            questions: Vec::new(),
+            running: false,
+            background: Default::default(),
+            ended: None,
+            closing: false,
+            closed: None,
+            activity: Activity::Idle,
+            since: now_ms(),
+            session_file: None,
+            restored: false,
+            named: false,
+            pane_token: token.into(),
+        });
+        process
+    }
+
+    /// Client `number` attached to `session`, splitting panes or not, last
+    /// using it at `used`; no records follow.
+    #[cfg(unix)]
+    fn attached(server: &Server, number: u64, session: &str, panes: bool, used: Instant) {
+        let (_, records) = async_channel::bounded(1);
+        let serial = server.next();
+        let mut state = server.state.lock().unwrap();
+        state.client(number).unwrap().attached.push(Attachment {
+            session: session.into(),
+            number: serial,
+            pending: Pending::default(),
+            gate: Gate::default(),
+            process: Weak::new(),
+            records,
+            panes,
+            used,
+        });
+    }
+
+    /// A terminal `pane_split` for session `s1` with `token`.
+    #[cfg(unix)]
+    fn split_with(token: &str) -> Value {
+        let split = pi_rpc::remote::pane::PaneSplit {
+            kind: pi_rpc::remote::pane::PaneKind::Terminal,
+            direction: None,
+            cwd: Some("/w".into()),
+            command: Vec::new(),
+        };
+        wire::pane_split("cli", "s1", token, &split)
+    }
+
+    /// Only this machine's programs may ask to split a session's pane: a
+    /// session's agent runs here. Anyone else is refused before the
+    /// session is looked at.
+    #[cfg(unix)]
+    #[test]
+    fn only_this_machines_programs_ask_to_split_a_pane() {
+        let server = test_server("pane-via", None);
+        for via in [
+            Via::Paired,
+            Via::Tailnet { owner: true },
+            Via::Tailnet { owner: false },
+        ] {
+            let (client, _, task) = join(&server, via);
+            client.send(&split_with("t")).unwrap();
+            assert_eq!(
+                plain::first_message(&client, HELLO_DEADLINE).unwrap(),
+                json!({"type": "error", "id": "cli", "session": "s1",
+                    "message": "only a client on this machine may split a session's pane"}),
+                "{via:?}"
+            );
+            drop(client);
+            task.join().unwrap();
+        }
+    }
+
+    /// A split needs a session that is there, its own token, and an app
+    /// attached to it that splits panes; a phone attached isn't asked.
+    #[cfg(unix)]
+    #[test]
+    fn a_pane_split_needs_the_session_its_token_and_an_app_showing_it() {
+        let server = test_server("pane-refused", None);
+        let (cli, cli_number, task) = joined(&server, Via::Local);
+        let refused = |message: Value| {
+            cli.send(&message).unwrap();
+            let answer = plain::first_message(&cli, HELLO_DEADLINE).unwrap();
+            assert_eq!(
+                (&answer["type"], &answer["id"]),
+                (&json!("error"), &json!("cli"))
+            );
+            answer["message"].as_str().unwrap().to_string()
+        };
+        assert_eq!(refused(split_with("t")), NO_SESSION);
+        let process = quiet_session(&server, "s1", "right");
+        for wrong in ["wrong", "righ", "right!"] {
+            assert_eq!(
+                refused(split_with(wrong)),
+                "this session's pane token doesn't match"
+            );
+        }
+        assert_eq!(
+            refused(split_with("right")),
+            "no Gentle Shell Desktop is showing this session"
+        );
+        attached(&server, cli_number, "s1", false, Instant::now());
+        assert_eq!(
+            refused(split_with("right")),
+            "no Gentle Shell Desktop is showing this session"
+        );
+        assert!(server.panes.lock().unwrap().is_empty());
+        drop(cli);
+        task.join().unwrap();
+        process.shutdown(STOP_GRACE);
+    }
+
+    /// The app attached with `panes` that used the session last is asked;
+    /// only it may answer, and the command hears its answer, or that it
+    /// left. Someone let in only by `--tailnet-allow-identified` is never
+    /// asked.
+    #[cfg(unix)]
+    #[test]
+    fn a_pane_split_goes_to_the_app_that_used_the_session_last() {
+        use pi_rpc::remote::pane::Direction;
+        let server = test_server("pane-route", None);
+        let process = quiet_session(&server, "s1", "tok");
+        let (older, older_number, older_task) = joined(&server, Via::Local);
+        let (latest, latest_number, latest_task) = joined(&server, Via::Local);
+        let (stranger, stranger_number, stranger_task) =
+            joined(&server, Via::Tailnet { owner: false });
+        let (cli, _, cli_task) = joined(&server, Via::Local);
+        let now = Instant::now();
+        attached(&server, older_number, "s1", true, now);
+        attached(
+            &server,
+            latest_number,
+            "s1",
+            true,
+            now + Duration::from_secs(1),
+        );
+        attached(
+            &server,
+            stranger_number,
+            "s1",
+            true,
+            now + Duration::from_secs(2),
+        );
+        let asked = || {
+            cli.send(&split_with("tok")).unwrap();
+            let request = plain::first_message(&latest, HELLO_DEADLINE).unwrap();
+            assert_eq!(request["type"], "pane_request", "{request}");
+            assert_eq!(request["session"], "s1");
+            assert_eq!(request["split"], json!({"kind": "terminal", "cwd": "/w"}));
+            request["id"].as_str().unwrap().to_string()
+        };
+
+        let id = asked();
+        older
+            .send(&wire::pane_result(&id, &Ok(Direction::Right)))
+            .unwrap();
+        assert_eq!(
+            plain::first_message(&older, HELLO_DEADLINE).unwrap()["message"],
+            "there is no such pane request"
+        );
+        latest
+            .send(&wire::pane_result(&id, &Ok(Direction::Right)))
+            .unwrap();
+        assert_eq!(
+            plain::first_message(&cli, HELLO_DEADLINE).unwrap(),
+            wire::pane_opened("cli", Direction::Right)
+        );
+        // Answered once.
+        latest
+            .send(&wire::pane_result(&id, &Ok(Direction::Right)))
+            .unwrap();
+        assert_eq!(
+            plain::first_message(&latest, HELLO_DEADLINE).unwrap()["message"],
+            "there is no such pane request"
+        );
+
+        let id = asked();
+        latest
+            .send(&wire::pane_result(&id, &Err("no room".into())))
+            .unwrap();
+        assert_eq!(
+            plain::first_message(&cli, HELLO_DEADLINE).unwrap(),
+            json!({"type": "error", "id": "cli", "message": "no room"})
+        );
+
+        asked();
+        drop(latest);
+        latest_task.join().unwrap();
+        assert_eq!(
+            plain::first_message(&cli, HELLO_DEADLINE).unwrap(),
+            json!({"type": "error", "id": "cli",
+                "message": "the app showing this session went away"})
+        );
+        assert!(server.panes.lock().unwrap().is_empty());
+        assert!(
+            plain::first_message(&stranger, Duration::from_millis(100)).is_none(),
+            "never asked"
+        );
+        for (connection, task) in [
+            (older, older_task),
+            (stranger, stranger_task),
+            (cli, cli_task),
+        ] {
+            drop(connection);
+            task.join().unwrap();
+        }
+        process.shutdown(STOP_GRACE);
     }
 
     /// Every terminal request, for a terminal nobody has.

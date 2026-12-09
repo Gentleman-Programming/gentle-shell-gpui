@@ -22,8 +22,9 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// `conversation.jsonl` in its folder, `ask` with a confirm dialog whose id
 /// is the command's `tag`, `run` and `settle` with a run's start and end,
 /// `say` with the user's prompt "Fix the titles", `name` with the session
-/// named "Auth fixes", `crash` by exiting with 3, and an Agent UI event with the outcome
-/// widget, its `reply` back.
+/// named "Auth fixes", `crash` by exiting with 3, `env` with its
+/// `GENTLE_SHELL_SESSION`, `GENTLE_SHELL_PANE_TOKEN` and `PATH`, and an Agent
+/// UI event with the outcome widget, its `reply` back.
 const STAND_IN: &str = r#"#!/bin/sh
 message=${GENTLE_UI_MODE:-hello}
 prev=
@@ -41,6 +42,7 @@ while IFS= read -r line; do
   case "$line" in
     *'"type":"get_messages"'*) data="{\"messages\":[{\"role\":\"user\",\"content\":\"$message\"}]}" ;;
     *'"type":"get_state"'*) data="{\"isStreaming\":false,\"sessionFile\":\"$PWD/conversation.jsonl\"}" ;;
+    *'"type":"env"'*) data="{\"session\":\"$GENTLE_SHELL_SESSION\",\"token\":\"$GENTLE_SHELL_PANE_TOKEN\",\"path\":\"$PATH\"}" ;;
     *'"type":"ask"'*) printf '{"type":"extension_ui_request","id":"%s","method":"confirm","title":"Go?","message":"Sure?"}\n' "$tag" ;;
     *'"type":"run"'*) printf '{"type":"agent_start"}\n' ;;
     *'"type":"settle"'*) printf '{"type":"agent_settled","aborted":false}\n' ;;
@@ -4693,5 +4695,253 @@ fn a_listed_session_takes_its_first_prompt_then_its_name() {
     assert_eq!(
         next(&later, "sessions")["sessions"][0]["title"],
         "Auth fixes"
+    );
+}
+
+/// `gentle-pane <args>` as the session's agent runs it: the shim in the
+/// agent's PATH's first folder `bin`, in `cwd`, with `session` and `token`
+/// as the agent was given them.
+fn gentle_pane(
+    scratch: &Scratch,
+    bin: &Path,
+    (session, token): (&str, &str),
+    cwd: &Path,
+    args: &[&str],
+) -> std::process::Child {
+    let mut command = Command::new(bin.join("gentle-pane"));
+    command
+        .args(args)
+        .current_dir(cwd)
+        .env("GENTLE_SHELL_SERVER_DIR", scratch.0.join("state"))
+        .env("GENTLE_SHELL_SESSION", session)
+        .env("GENTLE_SHELL_PANE_TOKEN", token)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command.spawn().unwrap()
+}
+
+/// A finished command's exit code, stdout and stderr.
+fn outcome(output: std::process::Output) -> (Option<i32>, String, String) {
+    (
+        output.status.code(),
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
+}
+
+/// An agent splits the pane that shows its session: its agent was given
+/// the session's id and pane token and `gentle-pane` on its PATH, which
+/// reaches the server; the server asks the app attached with `panes` that
+/// used the session last, and the command says where the pane opened, or
+/// why it didn't. A wrong token is refused before any app is asked.
+#[test]
+fn an_agent_splits_its_pane_through_the_app_that_used_its_session_last() {
+    let scratch = Scratch::new("pane");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let first = scratch.client();
+    first
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&first, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    first.send(&relay::attach_with_panes(&session)).unwrap();
+    next(&first, "snapshot");
+    let second = scratch.client();
+    second.send(&relay::attach_with_panes(&session)).unwrap();
+    next(&second, "snapshot");
+    // A client attached without panes (a phone) is never asked.
+    let viewer = scratch.client();
+    viewer.send(&relay::attach(&session)).unwrap();
+    next(&viewer, "snapshot");
+
+    // The first app asks the agent something: it used the session last.
+    first
+        .send(&relay::request(&session, "e1", json!({"type": "env"})))
+        .unwrap();
+    let env = next(&first, "response")["record"]["data"].clone();
+    assert_eq!(env["session"], session.as_str(), "{env}");
+    let token = env["token"].as_str().unwrap().to_string();
+    assert_eq!(token.len(), 64, "256 random bits in hex: {token}");
+    assert!(token.chars().all(|c| c.is_ascii_hexdigit()), "{token}");
+    let bin = scratch.0.join("state/bin");
+    let path = env["path"].as_str().unwrap();
+    assert_eq!(
+        std::env::split_paths(path).next().as_deref(),
+        Some(bin.as_path()),
+        "{path}"
+    );
+    assert!(
+        std::env::split_paths(path).count() > 1,
+        "the agent's own PATH follows: {path}"
+    );
+
+    let split = gentle_pane(
+        &scratch,
+        &bin,
+        (&session, &token),
+        &project,
+        &["split", "--terminal", "--down", "--", "echo", "hi"],
+    );
+    let request = next(&first, "pane_request");
+    assert_eq!(request["session"], session.as_str());
+    assert_eq!(
+        request["split"],
+        json!({"kind": "terminal", "direction": "down",
+            "cwd": project.to_str().unwrap(), "command": ["echo", "hi"]})
+    );
+    let id = request["id"].as_str().unwrap().to_string();
+    // Only the app asked may answer.
+    second
+        .send(&relay::pane_result(
+            &id,
+            &Ok(pi_rpc::remote::pane::Direction::Right),
+        ))
+        .unwrap();
+    assert_eq!(
+        next(&second, "error")["message"],
+        "there is no such pane request"
+    );
+    first
+        .send(&relay::pane_result(
+            &id,
+            &Ok(pi_rpc::remote::pane::Direction::Down),
+        ))
+        .unwrap();
+    assert_eq!(
+        outcome(split.wait_with_output().unwrap()),
+        (
+            Some(0),
+            format!("Opened a terminal pane (below) in {}\n", project.display()),
+            String::new()
+        )
+    );
+
+    // Now the second app uses it; a relative --cwd is the caller's folder's.
+    second
+        .send(&relay::request(&session, "e2", json!({"type": "env"})))
+        .unwrap();
+    next(&second, "response");
+    let split = gentle_pane(
+        &scratch,
+        &bin,
+        (&session, &token),
+        scratch.project(),
+        &["split", "--agent", "--cwd", "project"],
+    );
+    let request = next(&second, "pane_request");
+    assert_eq!(
+        request["split"],
+        json!({"kind": "agent", "cwd": project.to_str().unwrap()})
+    );
+    second
+        .send(&relay::pane_result(
+            request["id"].as_str().unwrap(),
+            &Err("there's no room for it".into()),
+        ))
+        .unwrap();
+    assert_eq!(
+        outcome(split.wait_with_output().unwrap()),
+        (
+            Some(1),
+            String::new(),
+            "Error: there's no room for it\n".into()
+        )
+    );
+
+    let wrong = gentle_pane(
+        &scratch,
+        &bin,
+        (&session, "wrong"),
+        &project,
+        &["split", "--terminal"],
+    );
+    assert_eq!(
+        outcome(wrong.wait_with_output().unwrap()),
+        (
+            Some(1),
+            String::new(),
+            "Error: this session's pane token doesn't match\n".into()
+        )
+    );
+}
+
+/// `gentle-shell-server pane …` (what `gentle-pane` runs) with a usage
+/// mistake, outside a session, or with no server: why, on stderr, with an
+/// exit code a script tells apart; `--help` on stdout.
+#[test]
+fn pane_split_says_what_is_wrong_before_asking_anyone() {
+    let scratch = Scratch::new("panecli");
+    let pane = |args: &[&str], vars: &[(&str, &str)]| {
+        let mut command = scratch.command("pane");
+        command
+            .args(args)
+            .env_remove("GENTLE_SHELL_SESSION")
+            .env_remove("GENTLE_SHELL_PANE_TOKEN")
+            .current_dir(scratch.project());
+        for (key, value) in vars {
+            command.env(key, value);
+        }
+        outcome(command.output().unwrap())
+    };
+    assert_eq!(
+        pane(&["split"], &[]),
+        (
+            Some(2),
+            String::new(),
+            "Error: Choose one of --terminal or --agent. Run gentle-pane --help.\n".into()
+        )
+    );
+    assert_eq!(
+        pane(&["--help"], &[]),
+        (
+            Some(0),
+            format!("{}\n", pi_rpc::remote::pane::HELP),
+            String::new()
+        )
+    );
+    assert_eq!(
+        pane(&["split", "--terminal"], &[]),
+        (
+            Some(1),
+            String::new(),
+            "Error: not inside a Gentle Shell session (GENTLE_SHELL_SESSION is not set)\n".into()
+        )
+    );
+    assert_eq!(
+        pane(&["split", "--terminal"], &[("GENTLE_SHELL_SESSION", "s1")]),
+        (
+            Some(1),
+            String::new(),
+            "Error: not inside a Gentle Shell session (GENTLE_SHELL_PANE_TOKEN is not set)\n"
+                .into()
+        )
+    );
+    let inside = [
+        ("GENTLE_SHELL_SESSION", "s1"),
+        ("GENTLE_SHELL_PANE_TOKEN", "t"),
+    ];
+    assert_eq!(
+        pane(&["split", "--terminal", "--cwd", "nowhere"], &inside),
+        (
+            Some(1),
+            String::new(),
+            format!(
+                "Error: {} is not a folder\n",
+                std::fs::canonicalize(scratch.project())
+                    .unwrap()
+                    .join("nowhere")
+                    .display()
+            )
+        )
+    );
+    assert_eq!(
+        pane(&["split", "--terminal"], &inside),
+        (
+            Some(1),
+            String::new(),
+            "Error: gentle-shell-server is not running on this machine\n".into()
+        )
     );
 }

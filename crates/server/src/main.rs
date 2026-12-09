@@ -12,7 +12,8 @@
 //! `--web`, serves the phone on loopback for `tailscale serve` (`web.rs`).
 //! From a
 //! terminal, `list` names its sessions and `rpc <id>` speaks Pi's RPC
-//! protocol for one of them (`rpc.rs`).
+//! protocol for one of them (`rpc.rs`). A session's agent splits the pane
+//! that shows it with `gentle-pane split …`, which runs `pane` (`pane.rs`).
 //!
 //! ```text
 //! gentle-shell-server run [OPTIONS]      serve in the foreground (systemd runs this)
@@ -23,6 +24,7 @@
 //! gentle-shell-server stdio              bridge stdin and stdout to the server (SSH)
 //! gentle-shell-server list [--json]      this machine's sessions
 //! gentle-shell-server rpc <id>           one session in Pi's RPC protocol, on stdin and stdout
+//! gentle-shell-server pane split …       split the pane showing this agent's session (gentle-pane)
 //! gentle-shell-server install [OPTIONS]  start at boot and keep running logged out
 //! gentle-shell-server uninstall          undo install
 //! gentle-shell-server version
@@ -38,6 +40,7 @@ mod local;
 mod login;
 mod notify;
 mod pairing;
+mod pane;
 mod paths;
 mod push;
 mod role;
@@ -74,6 +77,9 @@ Commands:
              session <id>, as one more client, starting the server if
              needed; end of input or Ctrl+C detaches, the agent runs on.
              From another machine: ssh HOST gentle-shell-server rpc <id>
+  pane split  Split the pane that shows this agent's session with a
+             terminal or an agent, from inside a session (what
+             gentle-pane, on each agent's PATH, runs); pane --help for more
   install    Start the server with this machine or session, and now, with
              the options given (systemd, launchd, or the Windows Run key)
   uninstall  Undo install
@@ -115,6 +121,8 @@ fn main() -> ExitCode {
             print!("{USAGE}");
             Ok(())
         }
+        // Its own messages and exit codes (2 for a usage mistake).
+        "pane" => return pane::main(&arguments()),
         other => run(other),
     };
     match result {
