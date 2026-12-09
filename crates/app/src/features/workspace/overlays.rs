@@ -386,13 +386,36 @@ impl Workspace {
         let recent = self.recent_folders();
         let backend = crate::features::backend::saved();
         let view = cx.new(|cx| ExplorerView::new(dir, recent, backend, window, cx));
-        let subscription = cx.subscribe_in(
-            &view,
+        let subscription = self.explorer_subscription(&view, window, cx);
+        self.show_overlay(Overlay::Explorer(view), subscription, window, cx);
+    }
+
+    /// What the explorer's events do. Which side it stands on decides: a
+    /// folder picked while it browses this computer's becomes a workspace here,
+    /// and one picked while it browses a machine's starts a session there — the
+    /// header's switch crosses between the two while it is open, so the answer
+    /// is read at the event, never from how it opened.
+    fn explorer_subscription(
+        &self,
+        view: &Entity<ExplorerView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe_in(
+            view,
             window,
-            |this, _, event: &ExplorerEvent, window, cx| {
+            |this, view, event: &ExplorerEvent, window, cx| {
                 this.close_overlay(window, cx);
-                match event {
-                    ExplorerEvent::OpenAgent(folder) => {
+                match (event, view.read(cx).machine()) {
+                    (ExplorerEvent::OpenAgent(folder), Some((fingerprint, _))) => {
+                        let folder = crate::features::explorer::remote_path(folder);
+                        if let Err(why) =
+                            crate::features::remote::open_session(&fingerprint, &folder, cx)
+                        {
+                            window.push_notification(Notification::warning(why), cx);
+                        }
+                    }
+                    (ExplorerEvent::OpenAgent(folder), None) => {
                         this.show_folder(folder.clone(), window, cx);
                         // "Open Gentle Shell in this folder": a workspace that
                         // has no agent yet gets one; one that has is shown.
@@ -400,16 +423,20 @@ impl Workspace {
                             this.open_tab(PaneKind::Agent, folder.clone(), None, None, window, cx);
                         }
                     }
-                    ExplorerEvent::OpenTerminal(folder) => {
+                    (ExplorerEvent::OpenTerminal(folder), None) => {
                         this.show_folder(folder.clone(), window, cx);
                         this.open_tab(PaneKind::Terminal, folder.clone(), None, None, window, cx);
                     }
-                    ExplorerEvent::OpenFile(path) => this.open_file(path.clone(), window, cx),
-                    ExplorerEvent::Close => {}
+                    // A machine has agents, not terminals, and its files are
+                    // not read here: only a folder starts something there.
+                    (ExplorerEvent::OpenTerminal(_) | ExplorerEvent::OpenFile(_), Some(_)) => {}
+                    (ExplorerEvent::OpenFile(path), None) => {
+                        this.open_file(path.clone(), window, cx)
+                    }
+                    (ExplorerEvent::Close, _) => {}
                 }
             },
-        );
-        self.show_overlay(Overlay::Explorer(view), subscription, window, cx);
+        )
     }
 
     /// The folder explorer on the machine whose key is `fingerprint`: its
@@ -438,22 +465,11 @@ impl Workspace {
                 Some(language::text(cx, "workspace.machines.not_connected").replace("{}", &name))
             }
             Some((name, true)) => {
-                let view = cx.new(|cx| ExplorerView::remote(fingerprint.clone(), name, window, cx));
-                let subscription = cx.subscribe_in(
-                    &view,
-                    window,
-                    move |this, _, event: &ExplorerEvent, window, cx| {
-                        this.close_overlay(window, cx);
-                        if let ExplorerEvent::OpenAgent(folder) = event {
-                            let folder = crate::features::explorer::remote_path(folder);
-                            if let Err(why) =
-                                crate::features::remote::open_session(&fingerprint, &folder, cx)
-                            {
-                                window.push_notification(Notification::warning(why), cx);
-                            }
-                        }
-                    },
-                );
+                let this_folder = self.active_cwd(cx);
+                let view = cx.new(|cx| {
+                    ExplorerView::remote(fingerprint.clone(), name, this_folder, window, cx)
+                });
+                let subscription = self.explorer_subscription(&view, window, cx);
                 self.show_overlay(Overlay::Explorer(view), subscription, window, cx);
                 None
             }

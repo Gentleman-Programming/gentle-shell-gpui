@@ -282,6 +282,17 @@ impl Machines {
 }
 
 impl Machine {
+    /// The folder its newest session runs in, as its server last listed
+    /// them: where browsing its folders starts when nothing better is known,
+    /// so it opens on the project someone works there, not on its home.
+    pub fn newest_folder(&self) -> Option<&str> {
+        self.sessions
+            .iter()
+            .filter(|session| !session.closed)
+            .max_by_key(|session| session.since.unwrap_or_default())
+            .and_then(|session| session.cwd.as_deref())
+    }
+
     /// Whether its row offers Make host.
     pub fn host_offer(&self) -> HostOffer {
         remote_machines::host_offer(&self.saved, self.os.as_deref())
