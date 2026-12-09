@@ -41,7 +41,6 @@ const SLOW_TIMEOUT: Duration = Duration::from_secs(120);
 struct Request {
     action: &'static str,
     value: Option<String>,
-    shell: Option<PathBuf>,
     timeout: Duration,
 }
 
@@ -50,10 +49,32 @@ impl Request {
         Self {
             action,
             value: None,
-            shell: None,
             timeout: SLOW_TIMEOUT,
         }
     }
+}
+
+/// Where the Gentle Shell that reads a mood comes from.
+enum MoodShell {
+    /// A backend's own `gentle-shell`, on its login PATH.
+    InBackend,
+    /// This computer's, found off the UI thread ([`local_mood_shell`]);
+    /// `missing` is the note when there is none.
+    Here { missing: String },
+}
+
+/// This computer's Gentle Shell for gentle-stream's `--gentle-shell`: the
+/// embedded one without asking Engram its version
+/// ([`pi_rpc::embedded_launcher`]), else the launcher
+/// [`pi_rpc::resolve_backend`] finds. Blocking (the login PATH may be read):
+/// off the UI thread.
+fn local_mood_shell() -> Option<PathBuf> {
+    if let Some(embedded) = pi_rpc::embedded_launcher() {
+        return Some(embedded.cli);
+    }
+    pi_rpc::resolve_backend(&std::env::temp_dir())
+        .ok()
+        .map(|spec| spec.launcher)
 }
 
 /// Run one ctl request against the resolved player. `Ok(None)` means nothing
@@ -376,22 +397,20 @@ impl Music {
 
     /// Start the player (the default lo-fi piece).
     pub fn start(&mut self, cx: &mut Context<Self>) {
-        self.run_job(Job::Starting, vec![Request::slow("start")], false, cx);
+        self.run_job(Job::Starting, vec![Request::slow("start")], false, None, cx);
     }
 
     /// Recompose to `mood` (starting the player when nothing plays).
     pub fn set_mood(&mut self, mood: String, cx: &mut Context<Self>) {
         // In a backend the player runs there, with its login PATH: its
         // `gentle-shell` reads the mood.
+        // Here it is found with the job, off the UI thread.
         let shell = if crate::features::backend::saved() != gentle_core::backend::Backend::Local {
-            PathBuf::from("gentle-shell")
+            MoodShell::InBackend
         } else {
-            let Ok(spec) = pi_rpc::resolve_backend(&std::env::temp_dir()) else {
-                self.note = Some((language::text(cx, "music.install_first"), false));
-                cx.notify();
-                return;
-            };
-            spec.launcher
+            MoodShell::Here {
+                missing: language::text(cx, "music.install_first"),
+            }
         };
         let mut requests = Vec::new();
         // A mood applied to nothing starts the player first: `ctl mood` only
@@ -403,22 +422,26 @@ impl Music {
         requests.push(Request {
             action: "mood",
             value: Some(mood.clone()),
-            shell: Some(shell),
             timeout: SLOW_TIMEOUT,
         });
-        self.run_job(Job::Composing(mood), requests, true, cx);
+        self.run_job(Job::Composing(mood), requests, true, Some(shell), cx);
     }
 
+    /// Runs `requests` in order off the UI thread, until one fails. With
+    /// `shell`, the Gentle Shell `mood` passes is found first; without one,
+    /// nothing runs.
     fn run_job(
         &mut self,
         job: Job,
         requests: Vec<Request>,
         note_on_success: bool,
+        shell: Option<MoodShell>,
         cx: &mut Context<Self>,
     ) {
         if self.job.is_some() {
             return;
         }
+        let was_ours = self.started_here;
         // Starting (or a mood with nothing playing) makes the player ours.
         if self.state.is_none() {
             self.started_here = true;
@@ -430,23 +453,39 @@ impl Music {
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    let shell = match shell {
+                        None => None,
+                        Some(MoodShell::InBackend) => Some(PathBuf::from("gentle-shell")),
+                        Some(MoodShell::Here { missing }) => match local_mood_shell() {
+                            Some(shell) => Some(shell),
+                            None => return (Err(missing), false),
+                        },
+                    };
                     let mut last: Result<Option<MusicState>, String> = Ok(None);
                     for request in requests {
+                        let shell = (request.action == "mood")
+                            .then_some(shell.as_deref())
+                            .flatten();
                         last = run_request(
                             request.action,
                             request.value.as_deref(),
-                            request.shell.as_deref(),
+                            shell,
                             request.timeout,
                         );
                         if last.is_err() {
                             break;
                         }
                     }
-                    last
+                    (last, true)
                 })
                 .await;
+            let (result, ran) = result;
             let _ = this.update(cx, |this, cx| {
                 this.job = None;
+                // No Gentle Shell to read the mood: nothing started.
+                if !ran {
+                    this.started_here = was_ours;
+                }
                 this.note = match &result {
                     Ok(Some(state)) if note_on_success => Some((
                         format!(

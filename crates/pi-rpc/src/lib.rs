@@ -16,7 +16,9 @@ mod migrate;
 mod record;
 pub mod remote;
 
-pub use embedded::{EmbeddedEngram, embedded_engram, remove_stale_payloads};
+pub use embedded::{
+    EmbeddedEngram, EmbeddedLauncher, embedded_engram, embedded_launcher, remove_stale_payloads,
+};
 pub use home::{
     Homes, adopt_standalone_config, backend_homes, gentle_pi_root, launcher_config_path,
     pi_package, resolve_homes, use_backend_homes,

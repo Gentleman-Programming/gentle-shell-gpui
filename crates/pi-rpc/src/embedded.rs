@@ -219,6 +219,25 @@ pub fn embedded_engram() -> Option<EmbeddedEngram> {
     crate::launch::chosen_embedded_install()?.resolve_engram_on(&crate::launch::child_path())
 }
 
+/// The embedded Gentle Shell as a program a caller runs itself (music's
+/// mood reading): its Node, its `gentle-shell.mjs` (the first argument)
+/// and the environment of its launches ([`EmbeddedInstall::env`]: homes,
+/// PATH, the Engram it runs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbeddedLauncher {
+    pub node: PathBuf,
+    pub cli: PathBuf,
+    pub env: Vec<(String, OsString)>,
+}
+
+/// [`EmbeddedLauncher`] of the embedded Gentle Shell on the app's search
+/// PATH, or `None` when it isn't the one chosen. It never runs
+/// `engram version` ([`EmbeddedInstall::launcher`]); the search PATH may
+/// still be read from the login shell once: call it off the UI thread.
+pub fn embedded_launcher() -> Option<EmbeddedLauncher> {
+    Some(crate::launch::chosen_embedded_install()?.launcher(&crate::launch::child_path()))
+}
+
 /// How long `engram version` may take: a Go binary answers in milliseconds.
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long a failed `engram version` is kept before asking again.
@@ -325,6 +344,16 @@ impl UserVersions {
             entries: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             answered: std::sync::Condvar::new(),
             wait,
+        }
+    }
+
+    /// The version kept for `path` while its stamp is unchanged, without
+    /// running or waiting for anything: `None` when not known yet.
+    fn known(&self, path: &Path) -> Option<String> {
+        let stamp = crate::file_cache::Stamp::of(path)?;
+        match self.lock().get(path) {
+            Some((at_stamp, Answer::Known(version, _))) if *at_stamp == stamp => version.clone(),
+            _ => None,
         }
     }
 
@@ -491,6 +520,28 @@ impl EmbeddedInstall {
     /// first on it, in the app and in `gentle-shell-server`.
     fn engram_for_launch(&self, path: &OsStr) -> Option<PathBuf> {
         self.resolve_engram_on(path).map(|chosen| chosen.path)
+    }
+
+    /// Itself as an [`EmbeddedLauncher`] for a child whose PATH is `path`.
+    /// The Engram it names is [`choose_engram`]'s with the user's version
+    /// as already known ([`UserVersions::known`]): never asked here, so a
+    /// user Engram no tab start asked yet counts as unknown (the shipped
+    /// one runs, as S15 does for an unknown version).
+    pub(crate) fn launcher(&self, path: &OsStr) -> EmbeddedLauncher {
+        let engram = self.engram().map(|shipped| {
+            choose_engram(
+                &shipped,
+                shipped_engram_version(&self.root),
+                engram_on(path),
+                |user| USER_VERSIONS.known(user),
+            )
+            .path
+        });
+        EmbeddedLauncher {
+            node: self.node(),
+            cli: self.cli(),
+            env: self.env_with(path, engram.as_deref()),
+        }
     }
 }
 
@@ -1767,6 +1818,42 @@ mod tests {
                 "{dirs:?}"
             );
         }
+    }
+
+    /// S21: the launcher a one-shot caller gets (music's mood) never runs
+    /// `engram version`: a user Engram not asked yet counts as unknown (the
+    /// shipped one), one a tab start already asked keeps its answer.
+    #[cfg(unix)]
+    #[test]
+    fn the_launcher_never_asks_engram_its_version() {
+        let dir = scratch("engram-launcher");
+        let (found, shipped) = shipping_engram(&dir.0);
+        let newer = dir.0.join("newer");
+        let asked = dir.0.join("asked");
+        let user = script(
+            &newer,
+            "engram",
+            &format!("touch '{}'; echo 'engram 3.9.0'", asked.display()),
+        );
+        let launcher = found.launcher(newer.as_os_str());
+        assert!(!asked.exists(), "the launcher ran engram version");
+        assert_eq!(launcher.node, found.node());
+        assert_eq!(launcher.cli, found.cli());
+        assert_eq!(env_of(&launcher.env, "ENGRAM_BIN"), Some(shipped.clone()));
+        assert_eq!(
+            env_of(&launcher.env, "GENTLE_SHELL_HOME"),
+            Some(home().unwrap().join("agent"))
+        );
+        // A tab start asks; the launcher then names the newer one it found.
+        assert_eq!(
+            env_of(&found.env(newer.as_os_str()), "ENGRAM_BIN"),
+            Some(user.clone())
+        );
+        assert!(asked.exists());
+        std::fs::remove_file(&asked).unwrap();
+        let launcher = found.launcher(newer.as_os_str());
+        assert_eq!(env_of(&launcher.env, "ENGRAM_BIN"), Some(user));
+        assert!(!asked.exists());
     }
 
     /// S15, S3a: the chosen Engram (here the user's) is the one both
