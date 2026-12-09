@@ -103,8 +103,9 @@ gpui_kit::assets::icon_assets!(
         Smartphone,
         MonitorSmartphone,
         Power,
-        // The music player.
+        // The music player and the Spotify island.
         Music,
+        SkipBack,
         SkipForward,
         Volume2,
         Square,

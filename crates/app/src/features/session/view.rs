@@ -45,6 +45,7 @@ mod rail;
 mod review;
 mod session_details;
 mod slash_menu;
+mod spotify_island;
 mod todo_board;
 mod todo_island;
 /// Room the message rail takes on the conversation's left edge.
@@ -2779,6 +2780,12 @@ impl Render for SessionView {
             .when(todo_floats, |d| {
                 d.children(self.render_todo_panel(rem_size, true, cx))
             })
+            .when_some(
+                (!surface_open)
+                    .then(|| self.render_spotify_island(rem_size, cx))
+                    .flatten(),
+                |this, island| this.child(island),
+            )
             .children(self.genui.render_templates(self.live_slots.cover(), cx))
             // Last, so it lies over the conversation and the composer both.
             // No `occlude()`: a drop anywhere on the tab must still reach it.
