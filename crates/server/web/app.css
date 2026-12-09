@@ -38,7 +38,8 @@
 
 * { box-sizing: border-box }
 /* The page never scrolls, bounces or pulls to refresh: only the lists inside do,
-   so the bars and the composer stay put. The keyboard resizes the layout. */
+   so the bars and the composer stay put. The keyboard resizes the layout
+   (an iOS Home Screen app follows it instead: see `.ios-home`). */
 html, body { margin: 0; height: 100%; overflow: hidden; overscroll-behavior: none }
 body {
   background: var(--panel);
@@ -70,6 +71,16 @@ code, pre, .mono { font-family: var(--mono) }
   max-width: 40rem;
   margin: 0 auto;
 }
+/* An iOS Home Screen app: the large viewport is the screen, which 100dvh
+   falls short of there; with the keyboard up the shell is pinned to the
+   visible part of the window, which iOS moves instead of resizing. iOS 26
+   also blurs the band under the status bar, above the page: the shell starts
+   below it. */
+.ios-home:not(.typing), .ios-home:not(.typing) body, .ios-home:not(.typing) .app { height: 100lvh }
+.ios-home .app { padding-top: calc(env(safe-area-inset-top) + 1.5rem) }
+.ios-home:not(.typing) .sheet-back { bottom: auto; height: 100lvh }
+.ios-home:not(.typing) .sheet-back.full .sheet { height: 100lvh }
+.ios-home.typing .app { position: fixed; left: 0; right: 0; top: var(--vv-top, 0px); height: var(--vv-height, 100dvh); padding-bottom: 0 }
 .screen { flex: 1; min-height: 0; display: flex; flex-direction: column }
 .screen > main { flex: 1; min-height: 0; display: flex; flex-direction: column }
 .scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; padding: 0 var(--inset) var(--section) }

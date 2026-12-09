@@ -15,6 +15,7 @@ import {
   toolLine,
   toolResult,
   transcriptModel,
+  typesText,
 } from '../app.js';
 
 test('testSummary sums cargo crates and reads node and plain summaries', () => {
@@ -306,4 +307,15 @@ test('images in user messages and tool results are kept, live and from a snapsho
   assert.deepEqual(c.tools.get('r2').images, []);
   applyRecord({ type: 'tool_execution_end', toolCallId: 'r2', isError: false, result: { content: [pic('image/jpeg')] } });
   assert.deepEqual(c.tools.get('r2').images, [{ mimeType: 'image/jpeg', data: PNG }]);
+});
+
+test('typesText counts fields that raise a keyboard, not pickers or buttons', () => {
+  assert.equal(typesText({ tagName: 'TEXTAREA' }), true);
+  assert.equal(typesText({ tagName: 'INPUT', type: 'text' }), true);
+  assert.equal(typesText({ tagName: 'INPUT', type: 'search' }), true);
+  assert.equal(typesText({ tagName: 'DIV', isContentEditable: true }), true);
+  assert.equal(typesText({ tagName: 'INPUT', type: 'file' }), false);
+  assert.equal(typesText({ tagName: 'INPUT', type: 'checkbox' }), false);
+  assert.equal(typesText({ tagName: 'BUTTON' }), false);
+  assert.equal(typesText(null), false);
 });

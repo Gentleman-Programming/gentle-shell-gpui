@@ -2443,8 +2443,65 @@ async function pushTest() {
 
 // ---------------------------------------------------------------------------
 
+/** Whether a keyboard is up for this element. */
+export function typesText(el) {
+  if (!el) return false;
+  if (el.isContentEditable || el.tagName === 'TEXTAREA') return true;
+  return el.tagName === 'INPUT' && !/^(button|checkbox|color|file|hidden|image|radio|range|reset|submit)$/.test(el.type);
+}
+
+// A Home Screen app on iOS reports the window shorter than the screen, by
+// the status bar (iOS 26) or by what the keyboard left after it closed
+// (WebKit bug 329518): a black band under the app and its bottom cut off.
+// `ios-home` sizes the shell and its sheets to the large viewport, the whole
+// screen; while a field has the keyboard up (`typing`) the shell is pinned to
+// the visible part of the window instead. Once it closes, scroll back.
+// `navigator.standalone` exists only in WebKit on iOS and iPadOS.
+function fitHomeScreen() {
+  if (navigator.standalone !== true) return;
+  const root = document.documentElement;
+  root.classList.add('ios-home');
+  // With the keyboard up the shell follows the visible part of the window,
+  // which iOS moves around rather than resizing the page.
+  const vv = window.visualViewport;
+  const follow = () => {
+    if (!vv || !root.classList.contains('typing')) return;
+    root.style.setProperty('--vv-top', `${vv.offsetTop}px`);
+    root.style.setProperty('--vv-height', `${vv.height}px`);
+  };
+  // Whether a field has the keyboard up, read again on every focus change and
+  // viewport resize: a field taken out of the page may never blur.
+  let timer = 0;
+  const settle = () => {
+    const typing = typesText(document.activeElement);
+    if (!typing && root.classList.contains('typing')) {
+      root.style.removeProperty('--vv-top');
+      root.style.removeProperty('--vv-height');
+      window.scrollTo(0, 0);
+    }
+    root.classList.toggle('typing', typing);
+    follow();
+  };
+  const later = () => {
+    clearTimeout(timer);
+    timer = setTimeout(settle, 150);
+  };
+  document.addEventListener('focusin', (event) => {
+    if (typesText(event.target)) root.classList.add('typing');
+    follow();
+    later();
+  });
+  document.addEventListener('focusout', later);
+  vv?.addEventListener('resize', () => {
+    follow();
+    later();
+  });
+  vv?.addEventListener('scroll', follow);
+}
+
 function boot() {
   events = openEvents();
+  fitHomeScreen();
   for (const name of ['online', 'focus']) window.addEventListener(name, reviveAll);
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') reviveAll();
