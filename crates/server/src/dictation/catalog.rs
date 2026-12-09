@@ -267,26 +267,6 @@ pub const MODELS: &[Model] = &[
     },
 ];
 
-/// The language identification model (VoxLingua107 ECAPA-TDNN, 107
-/// languages; transcribe.cpp's LANGID role, include/transcribe/langid.h):
-/// the models offered don't identify languages themselves, so detection
-/// that prefers some runs this one first. Not offered as a dictation model;
-/// fetched when preferred languages are set. Its word error rate doesn't
-/// apply (86.30 % top-1 accuracy on FLEURS, per its model card).
-pub const LANGID: Model = Model {
-    id: "lang-id-voxlingua107-ecapa-q8_0",
-    label: "VoxLingua107 ECAPA language ID (Q8_0)",
-    repo: "lang-id-voxlingua107-ecapa-gguf",
-    revision: "e59f0f3847e77723b7d58447ef9456fa0c7e9436",
-    file: "lang-id-voxlingua107-ecapa-Q8_0.gguf",
-    sha256: "063e6cb0af3d53085fc7d68356dfde5ecee2ffa7bc79855f7e4ff930081bfe3a",
-    bytes: 26_693_632,
-    wer_centi: 0,
-    languages: &[],
-    license: "apache-2.0",
-    language_hint: false,
-};
-
 /// The catalog model named `id`.
 pub fn model(id: &str) -> Option<&'static Model> {
     MODELS.iter().find(|model| model.id == id)
@@ -394,21 +374,6 @@ mod tests {
                 ("whisper-base-q5_k_m", true),
             ]
         );
-    }
-
-    /// The language identification model is pinned like the others, kept
-    /// apart from the models offered, and no setting can choose it.
-    #[test]
-    fn the_language_id_model_is_pinned_and_not_offered() {
-        assert!(is_sha256(LANGID.sha256));
-        assert_eq!(LANGID.revision.len(), 40);
-        assert_eq!(
-            LANGID.url(),
-            "https://huggingface.co/handy-computer/lang-id-voxlingua107-ecapa-gguf/resolve/e59f0f3847e77723b7d58447ef9456fa0c7e9436/lang-id-voxlingua107-ecapa-Q8_0.gguf"
-        );
-        assert_eq!(LANGID.bytes, 26_693_632);
-        assert_eq!(super::model(LANGID.id), None);
-        assert!(MODELS.iter().all(|model| model.file != LANGID.file));
     }
 
     #[test]

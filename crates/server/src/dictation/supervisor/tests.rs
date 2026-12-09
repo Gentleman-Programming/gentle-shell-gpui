@@ -1222,6 +1222,29 @@ fn the_language_asked_for_wins_over_the_setting_and_the_style_is_sent() {
     assert_eq!(spawned.load(Ordering::SeqCst), 1);
 }
 
+/// S16: with Automatic nothing decides the language before the model: a
+/// `dictation.json` still carrying the removed `preferredLanguages` sends
+/// the worker no language, so the model detects it itself; the rest of
+/// the file is kept.
+#[cfg(unix)]
+#[test]
+fn automatic_sends_no_language_even_with_preferred_languages_saved() {
+    let spawned = Arc::new(AtomicUsize::new(0));
+    let scratch = Scratch::new("automatic");
+    install(&scratch.0, BASE);
+    let saved = json!({
+        "model": BASE,
+        "language": null,
+        "preferredLanguages": ["en", "es"],
+        "style": "clean",
+    });
+    std::fs::write(scratch.0.join("dictation.json"), saved.to_string()).unwrap();
+    let dictation = Dictation::new(scratch.0.clone(), parts(&spawned, &[], no_fetch()));
+    assert_eq!(text(&dictation, 2, None), "2 auto clean");
+    assert_eq!(dictation.status().settings.model.as_deref(), Some(BASE));
+    assert_eq!(spawned.load(Ordering::SeqCst), 1);
+}
+
 #[cfg(unix)]
 #[test]
 fn the_devices_are_listed_by_a_worker_of_their_own_until_one_is_loaded() {
@@ -1690,100 +1713,39 @@ fn the_catalog_lists_every_model_with_its_size_and_error_rate() {
     assert_eq!(base.wer_centi, 519);
     assert!(base.languages.iter().any(|code| code == "es"));
     assert_eq!(base.license, "apache-2.0");
-    // Whisper follows a hint, so it can prefer languages; Parakeet v3
-    // writes the same with or without one.
-    assert!(base.language_hint && base.language_id);
+    // Whisper follows a hint; Parakeet v3 writes the same with or without
+    // one. Neither can prefer languages: nothing identifies them first.
+    assert!(base.language_hint && !base.language_id);
     let parakeet = entries
         .iter()
         .find(|entry| entry.id == "parakeet-tdt-0.6b-v3-q4_k_m")
         .unwrap();
     assert!(!parakeet.language_hint && !parakeet.language_id);
-    // The identification model is not offered.
-    assert!(entries.iter().all(|entry| entry.id != catalog::LANGID.id));
 }
 
 /// What a loaded model can do with languages: a hint needs the model to
-/// advertise codes and to follow one; identification needs a hint and its
-/// own model here.
+/// advertise codes and to follow one; nothing identifies the language
+/// before it.
 #[test]
-fn a_loaded_models_language_abilities_follow_its_codes_its_catalog_entry_and_the_id_model() {
+fn a_loaded_models_language_abilities_follow_its_codes_and_its_catalog_entry() {
     let codes = vec!["en".to_string(), "es".to_string()];
-    let able = |id, languages: &[String], langid| {
-        let abilities = abilities(id, languages, langid, false);
+    let able = |id, languages: &[String]| {
+        let abilities = abilities(id, languages);
         (abilities.language_hint, abilities.language_id)
     };
-    assert_eq!(able(BASE, &codes, true), (true, true));
-    assert_eq!(able(BASE, &codes, false), (true, false));
-    // A worker that couldn't load the identification model can't use it.
-    let failed = abilities(BASE, &codes, true, true);
-    assert!(failed.language_hint && !failed.language_id);
-    assert_eq!(able(BASE, &[], true), (false, false));
-    assert_eq!(
-        able("parakeet-tdt-0.6b-v3-q4_k_m", &codes, true),
-        (false, false)
-    );
-    assert_eq!(able("not-a-model", &codes, true), (false, false));
+    assert_eq!(able(BASE, &codes), (true, false));
+    assert_eq!(able(BASE, &[]), (false, false));
+    assert_eq!(able("parakeet-tdt-0.6b-v3-q4_k_m", &codes), (false, false));
+    assert_eq!(able("not-a-model", &codes), (false, false));
 }
 
-/// Detection (no language asked for, none set) hands the worker the
-/// preferred languages; a language asked for or set is used alone, and the
-/// transcript says it.
-#[cfg(unix)]
-#[test]
-fn only_detection_hands_the_worker_the_preferred_languages() {
-    let (scratch, dictation, _signals, _spawned) = staged(
-        "preferred",
-        json!({"preferredLanguages": ["es", "en-US"]}),
-        &[],
-        |_| {},
-    );
-    place_langid(&scratch.0);
-    let detected = dictation.transcribe(&[0.1; 4], None).unwrap();
-    assert_eq!(
-        detected.text,
-        "4 auto verbatim preferring es,en-US identifying"
-    );
-    assert_eq!(detected.language, None);
-    let asked = dictation.transcribe(&[0.1; 4], Some("fr")).unwrap();
-    assert_eq!(asked.text, "4 fr verbatim");
-    assert_eq!(asked.language.as_deref(), Some("fr"));
-    dictation.change(&json!({"language": "de"})).unwrap();
-    let set = dictation.transcribe(&[0.1; 4], None).unwrap();
-    assert_eq!(set.text, "4 de verbatim");
-    assert_eq!(set.language.as_deref(), Some("de"));
-    // None preferred: plain detection, as before.
-    dictation
-        .change(&json!({"language": null, "preferredLanguages": []}))
-        .unwrap();
-    assert_eq!(text(&dictation, 4, None), "4 auto verbatim");
-}
-
-/// A model a hint doesn't change (Parakeet v3) is handed no preferred
-/// codes, nor the identification model.
-#[cfg(unix)]
-#[test]
-fn a_model_a_hint_does_not_change_is_handed_no_preferred_languages() {
-    const PARAKEET: &str = "parakeet-tdt-0.6b-v3-q4_k_m";
-    let (scratch, dictation, signals, _spawned) = staged(
-        "preferred-parakeet",
-        json!({"model": PARAKEET, "preferredLanguages": ["es", "en"]}),
-        &[],
-        |_| {},
-    );
-    install(&scratch.0, PARAKEET);
-    assert_eq!(text(&dictation, 4, None), "4 auto verbatim");
-    let args = std::fs::read_to_string(signals.join("args-1")).unwrap();
-    assert!(!args.contains("--langid"), "{args}");
-}
-
-/// The worker is given where the identification model is kept, and the
-/// status says what the loaded model can do with languages: nothing while
-/// none is loaded; a hint once it loads advertising codes; identification
-/// once its model is here too.
+/// The status says what the loaded model can do with languages: nothing
+/// while none is loaded; a hint once it loads advertising codes. The worker
+/// is never given an identification model.
 #[cfg(unix)]
 #[test]
 fn the_status_says_what_the_loaded_model_can_do_with_languages() {
-    let (scratch, dictation, signals, _spawned) = staged(
+    let (_scratch, dictation, signals, _spawned) = staged(
         "abilities",
         json!({}),
         &[("LANGUAGES", r#"["en","es"]"#)],
@@ -1799,135 +1761,10 @@ fn the_status_says_what_the_loaded_model_can_do_with_languages() {
         })
     };
     assert_eq!(loaded.capabilities, abilities(true, false));
-    // No preferred languages: the identification model isn't loaded
-    // (T9s.2, R4-001).
     let args = std::fs::read_to_string(signals.join("args-1")).unwrap();
     assert!(!args.contains("--langid"), "{args}");
-    let langid = fetch::model_path(&scratch.0, &catalog::LANGID);
-    let file = std::fs::File::create(&langid).unwrap();
-    file.set_len(catalog::LANGID.bytes).unwrap();
-    assert_eq!(dictation.status().capabilities, abilities(true, true));
     dictation.unload();
     assert_eq!(dictation.status().capabilities, None);
-}
-
-/// T9s.2/T9s.5: with preferred languages set for a model a hint changes,
-/// the worker is started with the identification model, and every run
-/// detecting its language carries it (for a worker started before they
-/// were set); a fixed language, or none preferred, carries nothing.
-#[cfg(unix)]
-#[test]
-fn preferred_languages_hand_the_worker_the_identification_model() {
-    let (scratch, dictation, signals, spawned) = staged(
-        "langid-given",
-        json!({}),
-        &[("LANGUAGES", r#"["en","es"]"#)],
-        |_| {},
-    );
-    place_langid(&scratch.0);
-    // Started with none preferred: no identification model.
-    assert_eq!(text(&dictation, 2, None), "2 auto verbatim");
-    let args = std::fs::read_to_string(signals.join("args-1")).unwrap();
-    assert!(!args.contains("--langid"), "{args}");
-    // Set while it runs: the same worker is handed it with each run.
-    dictation
-        .change(&json!({"preferredLanguages": ["es"]}))
-        .unwrap();
-    assert_eq!(
-        text(&dictation, 2, None),
-        "2 auto verbatim preferring es identifying"
-    );
-    assert_eq!(text(&dictation, 2, Some("fr")), "2 fr verbatim");
-    assert_eq!(spawned.load(Ordering::SeqCst), 1);
-    // The next worker is started with it.
-    dictation.unload();
-    assert_eq!(
-        text(&dictation, 2, None),
-        "2 auto verbatim preferring es identifying"
-    );
-    let args = std::fs::read_to_string(signals.join("args-2")).unwrap();
-    let langid = fetch::model_path(&scratch.0, &catalog::LANGID);
-    assert!(
-        args.contains(&format!("--langid {}", langid.display())),
-        "{args}"
-    );
-    // Cleared: the next worker isn't.
-    dictation
-        .change(&json!({"preferredLanguages": []}))
-        .unwrap();
-    assert_eq!(text(&dictation, 2, None), "2 auto verbatim");
-    dictation.unload();
-    assert_eq!(text(&dictation, 2, None), "2 auto verbatim");
-    let args = std::fs::read_to_string(signals.join("args-3")).unwrap();
-    assert!(!args.contains("--langid"), "{args}");
-}
-
-/// T9s.4 (R3-004/R4-002): a worker that couldn't load the identification
-/// model says so, at start or in a run's reply: the status then says
-/// identification can't be used and why, for that worker's life; the next
-/// worker tries again.
-#[cfg(unix)]
-#[test]
-fn a_worker_that_could_not_load_the_identification_model_says_so_in_the_status() {
-    const BROKEN: &str = "the language identification model is broken";
-    let (scratch, dictation, _signals, _spawned) = staged(
-        "langid-broken",
-        json!({"preferredLanguages": ["es"]}),
-        &[
-            ("LANGUAGES", r#"["en","es"]"#),
-            ("LANGID_FAIL_ON", "1"),
-            ("RUN_LANGID_FAIL_ON", "2-2"),
-        ],
-        |_| {},
-    );
-    let langid = fetch::model_path(&scratch.0, &catalog::LANGID);
-    std::fs::create_dir_all(langid.parent().unwrap()).unwrap();
-    std::fs::File::create(&langid)
-        .unwrap()
-        .set_len(catalog::LANGID.bytes)
-        .unwrap();
-    let told = told_states(&dictation);
-    let abilities = |hint, id| {
-        Some(LanguageAbilities {
-            language_hint: hint,
-            language_id: id,
-        })
-    };
-    let langid_status = |error: Option<&str>| {
-        Some(LangidStatus {
-            id: catalog::LANGID.id.into(),
-            installed: true,
-            bytes: catalog::LANGID.bytes,
-            error: error.map(String::from),
-        })
-    };
-    // Said at start.
-    dictation.preload().unwrap();
-    let loaded = wait_for(&dictation, |status| status.state == EngineState::Loaded);
-    assert_eq!(loaded.capabilities, abilities(true, false));
-    assert_eq!(loaded.langid, langid_status(Some(BROKEN)));
-    // The next worker tries again, and can.
-    dictation.unload();
-    assert_eq!(dictation.status().langid, langid_status(None));
-    assert_eq!(
-        text(&dictation, 2, None),
-        "2 auto verbatim preferring es identifying"
-    );
-    let status = dictation.status();
-    assert_eq!(status.capabilities, abilities(true, true));
-    assert_eq!(status.langid, langid_status(None));
-    // Said by a run that loaded it: told to every client.
-    let before = told.lock().unwrap().len();
-    text(&dictation, 2, None);
-    assert_eq!(dictation.status().langid, langid_status(Some(BROKEN)));
-    assert_eq!(dictation.status().capabilities, abilities(true, false));
-    let heard = told.lock().unwrap();
-    assert!(
-        heard[before..]
-            .iter()
-            .any(|status| status.langid == langid_status(Some(BROKEN))),
-        "{heard:?}"
-    );
 }
 
 /// A worker that advertises no codes takes no hint.
@@ -1944,86 +1781,6 @@ fn a_model_that_advertises_no_languages_takes_no_hint() {
             language_id: false,
         })
     );
-}
-
-/// Setting preferred languages fetches the identification model when it is
-/// missing, once; clearing them, or having it, fetches nothing.
-#[test]
-fn preferring_languages_fetches_the_identification_model_when_missing() {
-    let fetched = Arc::new(Mutex::new(Vec::new()));
-    let seen = fetched.clone();
-    let fetch: Fetch = Box::new(move |state, target, _, _| {
-        seen.lock().unwrap().push(target.name().to_string());
-        if let Target::Model(model) = target {
-            let path = fetch::model_path(state, model);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::File::create(&path)
-                .unwrap()
-                .set_len(model.bytes)
-                .unwrap();
-        }
-        Ok(())
-    });
-    let (_scratch, dictation) = setup("fetch-langid", json!({}), no_worker(fetch));
-    dictation.change(&json!({"style": "clean"})).unwrap();
-    downloads_done(&dictation);
-    assert!(fetched.lock().unwrap().is_empty());
-    dictation
-        .change(&json!({"preferredLanguages": ["es", "en"]}))
-        .unwrap();
-    eventually("the identification model is fetched", || {
-        fetched.lock().unwrap().len() == 1
-    });
-    downloads_done(&dictation);
-    dictation
-        .change(&json!({"preferredLanguages": ["en"]}))
-        .unwrap();
-    downloads_done(&dictation);
-    assert_eq!(*fetched.lock().unwrap(), [catalog::LANGID.id]);
-    // Not offered among the models downloaded.
-    assert!(
-        dictation
-            .status()
-            .installed
-            .iter()
-            .all(|id| id != catalog::LANGID.id)
-    );
-}
-
-/// T9s.3 (R3-005, verify mxez4u1j): a model a hint doesn't change
-/// (Parakeet v3) fetches no identification model when preferred languages
-/// are set; choosing one a hint changes then does.
-#[test]
-fn preferring_languages_for_a_model_a_hint_does_not_change_fetches_nothing() {
-    const PARAKEET: &str = "parakeet-tdt-0.6b-v3-q4_k_m";
-    let fetched = Arc::new(Mutex::new(Vec::new()));
-    let seen = fetched.clone();
-    let fetch: Fetch = Box::new(move |_, target, _, _| {
-        seen.lock().unwrap().push(target.name().to_string());
-        Ok(())
-    });
-    let (_scratch, dictation) = setup("fetch-langid-parakeet", json!({}), no_worker(fetch));
-    dictation.change(&json!({"model": PARAKEET})).unwrap();
-    dictation
-        .change(&json!({"preferredLanguages": ["es", "en"]}))
-        .unwrap();
-    downloads_done(&dictation);
-    assert!(fetched.lock().unwrap().is_empty(), "{fetched:?}");
-    dictation.change(&json!({"model": BASE})).unwrap();
-    downloads_done(&dictation);
-    assert_eq!(*fetched.lock().unwrap(), [catalog::LANGID.id]);
-}
-
-/// The identification model placed where it is kept.
-#[cfg(unix)]
-fn place_langid(state: &Path) -> PathBuf {
-    let langid = fetch::model_path(state, &catalog::LANGID);
-    std::fs::create_dir_all(langid.parent().unwrap()).unwrap();
-    std::fs::File::create(&langid)
-        .unwrap()
-        .set_len(catalog::LANGID.bytes)
-        .unwrap();
-    langid
 }
 
 /// An invalid preferred list is refused with why, and keeps the file.

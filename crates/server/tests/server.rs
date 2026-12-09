@@ -2911,8 +2911,7 @@ fn dictation_answers_this_machines_clients_and_keeps_what_they_set() {
         json!({
             "settings": defaults, "state": "unloaded", "error": null, "installed": [],
             "download": null, "loaded": null, "devices": [], "capabilities": null,
-            "langid": {"id": "lang-id-voxlingua107-ecapa-q8_0", "installed": false,
-                "bytes": 26_693_632, "error": null},
+            "langid": null,
         })
     );
 
@@ -2953,7 +2952,7 @@ fn dictation_answers_this_machines_clients_and_keeps_what_they_set() {
         .iter()
         .find(|model| model.id == "whisper-base-q5_k_m")
         .unwrap();
-    assert!(base.language_hint && base.language_id);
+    assert!(base.language_hint && !base.language_id);
 
     // Refused, with why; a transcription's refusal carries its id.
     let transcribe = |audio: Value| json!({"type": "dictation", "action": "transcribe", "id": "t1", "audio": audio});
@@ -3348,9 +3347,7 @@ fn wav_samples(path: &Path) -> Vec<i16> {
 /// Needs an extracted transcribe.cpp 0.6.0 bundle for this platform
 /// (`GSS_TRANSCRIBE_NATIVE`), whisper-base-Q5_K_M.gguf
 /// (`GSS_TRANSCRIBE_MODEL`) and a 16 kHz mono 16-bit WAV
-/// (`GSS_TRANSCRIBE_AUDIO`). With `GSS_TRANSCRIBE_LANGID`
-/// (lang-id-voxlingua107-ecapa-Q8_0.gguf) and English speech, it then
-/// prefers Spanish and English and is told the take was in English.
+/// (`GSS_TRANSCRIBE_AUDIO`).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 #[ignore = "needs GSS_TRANSCRIBE_NATIVE, GSS_TRANSCRIBE_MODEL and GSS_TRANSCRIBE_AUDIO"]
@@ -3417,47 +3414,6 @@ fn the_real_engine_transcribes_through_the_relay() {
     assert_eq!(reply.id.as_deref(), Some("real"));
     assert!(reply.text.to_lowercase().contains("dictation"), "{reply:?}");
     assert_eq!(reply.audio_ms, samples.len() as u64 * 1000 / 16_000);
-    if let Some(langid) = std::env::var_os("GSS_TRANSCRIBE_LANGID") {
-        use pi_rpc::remote::dictation::LanguageAbilities;
-        std::os::unix::fs::symlink(
-            langid,
-            dictation.join("models/lang-id-voxlingua107-ecapa-q8_0.gguf"),
-        )
-        .unwrap();
-        local
-            .send(&relay::set_dictation(
-                json!({"preferredLanguages": ["es", "en"]}),
-            ))
-            .unwrap();
-        let told = dictation_of(&local);
-        assert_eq!(told.settings.preferred_languages, ["es", "en"]);
-        assert_eq!(
-            told.capabilities,
-            Some(LanguageAbilities {
-                language_hint: true,
-                language_id: true,
-            })
-        );
-        local
-            .send(&relay::dictation_transcribe(
-                Some("preferred"),
-                &samples,
-                None,
-            ))
-            .unwrap();
-        let preferred = loop {
-            let message = plain::first_message(&local, Duration::from_secs(120)).expect("no text");
-            if message["type"] == "error" {
-                panic!("transcription failed: {message}");
-            }
-            if let Some(text) = relay::parse_dictation_text(&message) {
-                break text;
-            }
-        };
-        eprintln!("preferring es, en: {preferred:?}");
-        assert_eq!(preferred.id.as_deref(), Some("preferred"));
-        assert_eq!(preferred.language.as_deref(), Some("en"));
-    }
     // A loaded model isn't deleted; unloaded, it is.
     local
         .send(&relay::dictation_delete("whisper-base-q5_k_m"))
