@@ -51,7 +51,7 @@ impl Workspace {
         if self.sidebar_memory.is_some() {
             return;
         }
-        let root = self.root();
+        let root = crate::features::git::Folder::here(self.root());
         let view = cx.new(|cx| MemoryView::new_docked(root, window, cx));
         let subscription =
             cx.subscribe_in(&view, window, |this, _, _: &MemoryEvent, window, cx| {
@@ -59,6 +59,21 @@ impl Workspace {
                     this.toggle_sidebar(window, cx);
                 }
             });
+        // A machine chosen in its picker holds while this tab is shown.
+        cx.subscribe_in(
+            &view,
+            window,
+            |this, memory, picked: &crate::features::memory::PickMachine, window, cx| {
+                let pick = crate::features::memory::MachinePick {
+                    machine: picked.0.clone(),
+                    tab: this.tab().map(|tab| tab.id),
+                };
+                memory.update(cx, |memory, _| memory.set_pick(Some(pick)));
+                this.sync_docked(window, cx);
+                cx.notify();
+            },
+        )
+        .detach();
         self.sidebar_memory = Some((view, subscription));
     }
 
@@ -117,7 +132,7 @@ impl Workspace {
 
     pub(super) fn ensure_sidebar_history(
         &mut self,
-        cwd: PathBuf,
+        cwd: crate::features::git::Folder,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -180,9 +195,118 @@ impl Workspace {
         self.sidebar_history = Some((cwd, view));
     }
 
+    /// Changes or Branches ran a Git action in the work tree at `toplevel`
+    /// (here or on another machine): the docked history reads it again when
+    /// it shows that repository, shown or not.
+    pub fn reload_docked_history(
+        &mut self,
+        toplevel: &crate::features::git::Folder,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((_, history)) = &self.sidebar_history {
+            history.update(cx, |history, cx| history.reload_if_shows(toplevel, cx));
+        }
+    }
+
+    /// The Git history of the repository at `folder` (another machine's
+    /// for a tab following one of its sessions), docked.
+    pub fn show_git_history(
+        &mut self,
+        folder: crate::features::git::Folder,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_sidebar_history(folder, window, cx);
+    }
+
+    /// Point the docked Git history and Memory at the focused tab: the
+    /// history reads another machine's repository while that tab follows
+    /// one of its sessions and its server runs git (the root here again
+    /// once a tab here is focused), and says why not when that server
+    /// can't; Memory reads that machine's Engram for the session's folder
+    /// there when its server reads it, also while a diff or file of that
+    /// machine is focused (this computer's again once a tab here is
+    /// focused), and otherwise says why it shows nothing. A machine picked in
+    /// Memory's picker overrides that while the tab it was picked in is
+    /// shown (and that machine still reads its Engram).
+    pub(super) fn sync_docked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.follow_focused_shell(cx);
+        let remote = self.focused_remote_git(cx);
+        let tab = self.tab().map(|tab| tab.id);
+        let picked = self.sidebar_memory.as_ref().and_then(|(memory, _)| {
+            let pick = memory.read(cx).pick()?;
+            let folder = (pick.tab == tab)
+                .then(|| self.picked_memory_folder(pick.machine.as_deref(), cx))
+                .flatten();
+            Some((memory.clone(), folder))
+        });
+        if let Some((memory, folder)) = picked {
+            match folder {
+                Some((folder, project)) => memory.update(cx, |memory, cx| {
+                    memory.set_unavailable(None, cx);
+                    if project {
+                        memory.read_for(folder, cx);
+                    } else {
+                        memory.read_anywhere(folder, cx);
+                    }
+                }),
+                None => memory.update(cx, |memory, _| memory.set_pick(None)),
+            }
+        }
+        if let Some((memory, _)) = &self.sidebar_memory
+            && memory.read(cx).pick().is_none()
+        {
+            let there = self.focused_remote_memory(cx);
+            let reason = match (&there, &remote) {
+                (Some(_), _) | (None, None) => None,
+                (None, Some(Ok(folder))) => folder
+                    .machine()
+                    .map(|machine| crate::features::remote::git_only(machine.name(), false, cx)),
+                (None, Some(Err(reason))) => Some(reason.clone()),
+            };
+            // A shell of another machine whose folder isn't listed yet
+            // keeps what Memory shows: this computer's isn't that machine's.
+            let remote_shell = self
+                .focused_pane()
+                .and_then(|id| self.panes.get(&id))
+                .and_then(|pane| pane.terminal_view())
+                .is_some_and(|view| view.read(cx).is_remote());
+            let folder = there.or_else(|| {
+                let shown = memory.read(cx).folder().is_remote();
+                (shown && remote.is_none() && !remote_shell)
+                    .then(|| crate::features::git::Folder::here(self.root()))
+            });
+            memory.update(cx, |memory, cx| {
+                memory.set_unavailable(reason, cx);
+                if let Some(folder) = folder {
+                    memory.read_for(folder, cx);
+                }
+            });
+        }
+        let Some((shown, history)) = self.sidebar_history.clone() else {
+            return;
+        };
+        let reason = match &remote {
+            Some(Err(reason)) => Some(reason.clone()),
+            _ => None,
+        };
+        history.update(cx, |history, cx| history.set_unavailable(reason, cx));
+        if !self.sidebar_history_active {
+            return;
+        }
+        let wanted = match remote {
+            Some(Ok(folder)) => Some(folder),
+            _ if shown.is_remote() => Some(crate::features::git::Folder::here(self.root())),
+            _ => None,
+        };
+        if let Some(folder) = wanted.filter(|folder| *folder != shown) {
+            self.ensure_sidebar_history(folder, window, cx);
+        }
+    }
+
     pub(super) fn show_sidebar_history(
         &mut self,
-        cwd: PathBuf,
+        cwd: crate::features::git::Folder,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -266,7 +390,7 @@ impl Workspace {
         }
         self.files_sidebar_motion.requested_at = Some(std::time::Instant::now());
         if tool == LayoutTool::History {
-            let cwd = self.root();
+            let cwd = self.history_folder(cx);
             self.show_sidebar_history(cwd, window, cx);
             return;
         }
@@ -441,7 +565,7 @@ impl Workspace {
             } else if self.sidebar_agents_active {
                 self.ensure_sidebar_agents(window, cx);
             } else if self.sidebar_history_active {
-                self.ensure_sidebar_history(self.root(), window, cx);
+                self.ensure_sidebar_history(self.history_folder(cx), window, cx);
             } else if let Some(tree) = self.sidebar.clone() {
                 tree.update(cx, |tree, cx| {
                     tree.select_sidebar_tool(p.dock == LayoutTool::Git, window, cx);
@@ -756,5 +880,167 @@ impl Workspace {
                     .children(footer),
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod history_refresh_tests {
+    use std::path::Path;
+
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+
+    use super::super::{Space, Workspace, render::tests::drawn_workspace};
+    use crate::features::git::{self, Folder};
+    use crate::features::history::GitSection;
+    use crate::features::workspaces::LayoutTool;
+
+    /// A repository at `dir` on `main` with one commit, `first`, that
+    /// commits without signing whatever the user's configuration says.
+    fn repository(dir: &Path, first: &str) -> bool {
+        if pi_rpc::command("git").arg("--version").output().is_err() {
+            return false;
+        }
+        std::fs::create_dir_all(dir).unwrap();
+        let here = Folder::here(dir);
+        git::run(&here, &["init", "-q", "-b", "main"]).unwrap();
+        for (key, value) in [
+            ("user.name", "T"),
+            ("user.email", "t@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git::run(&here, &["config", key, value]).unwrap();
+        }
+        commit(dir, "a.txt", first);
+        true
+    }
+
+    /// `file` written and committed in `dir` with `subject`, outside the app.
+    fn commit(dir: &Path, file: &str, subject: &str) {
+        std::fs::write(dir.join(file), subject).unwrap();
+        let here = Folder::here(dir);
+        git::run(&here, &["add", file]).unwrap();
+        git::run(&here, &["commit", "-q", "-m", subject]).unwrap();
+    }
+
+    /// A workspace at `root` with its sidebar mounted as the app mounts it,
+    /// the docked history showing the repository at `shown`, then the Git
+    /// tool (Changes, or Branches) on screen instead, both read.
+    fn workspace(
+        cx: &mut TestAppContext,
+        root: &Path,
+        shown: &Path,
+        section: GitSection,
+    ) -> (Entity<Workspace>, VisualTestContext) {
+        let (workspace, mut cx) =
+            drawn_workspace(cx, Space::new("app".into(), root.to_path_buf()), 1280., 1.);
+        cx.update(|window, cx| {
+            crate::features::files::init(cx);
+            crate::app::integration::attach_sidebar(&workspace, window, cx);
+            workspace.update(cx, |ws, cx| {
+                ws.show_git_history(Folder::here(shown), window, cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.select_right_tool(LayoutTool::Git, window, cx);
+                let tree = ws.sidebar.clone().unwrap();
+                tree.update(cx, |tree, cx| tree.show_git_section(section, window, cx));
+            })
+        });
+        cx.run_until_parked();
+        (workspace, cx)
+    }
+
+    /// The subjects the docked history lists, without pressing its refresh
+    /// button.
+    fn docked(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.sidebar_history.as_ref().unwrap().1.read(cx).subjects()
+        })
+    }
+
+    /// Commit what is staged at `root` from the sidebar's Changes.
+    fn commit_from_changes(
+        workspace: &Entity<Workspace>,
+        summary: &str,
+        cx: &mut VisualTestContext,
+    ) {
+        cx.update(|window, cx| {
+            let tree = workspace.read(cx).sidebar.clone().unwrap();
+            let (changes, _) = tree.read(cx).git_views();
+            changes.update(cx, |changes, cx| changes.commit_as(summary, window, cx));
+        });
+        cx.run_until_parked();
+    }
+
+    /// A commit from Changes shows in the docked history of its repository
+    /// at once, with no refresh pressed.
+    #[gpui_kit::test]
+    fn a_commit_from_changes_shows_in_the_docked_history(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let root = scratch.0.join("app");
+        if !repository(&root, "first") {
+            return;
+        }
+        let (workspace, mut cx) = workspace(cx, &root, &root, GitSection::Changes);
+        assert_eq!(docked(&workspace, &mut cx), ["first"]);
+
+        std::fs::write(root.join("b.txt"), "b").unwrap();
+        git::run(&Folder::here(&root), &["add", "b.txt"]).unwrap();
+        commit_from_changes(&workspace, "second", &mut cx);
+        let log = git::run(&Folder::here(&root), &["log", "-1", "--format=%s"]).unwrap();
+        assert_eq!(log.trim(), "second");
+        assert_eq!(docked(&workspace, &mut cx), ["second", "first"]);
+    }
+
+    /// A branch switched to from Branches shows in the docked history of its
+    /// repository at once, with no refresh pressed.
+    #[gpui_kit::test]
+    fn a_switch_from_branches_shows_in_the_docked_history(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let root = scratch.0.join("app");
+        if !repository(&root, "first") {
+            return;
+        }
+        let here = Folder::here(&root);
+        git::run(&here, &["switch", "-q", "-c", "other"]).unwrap();
+        commit(&root, "b.txt", "on other");
+        git::run(&here, &["switch", "-q", "main"]).unwrap();
+        let (workspace, mut cx) = workspace(cx, &root, &root, GitSection::Branches);
+        assert_eq!(docked(&workspace, &mut cx), ["first"]);
+
+        cx.update(|window, cx| {
+            let tree = workspace.read(cx).sidebar.clone().unwrap();
+            let (_, refs) = tree.read(cx).git_views();
+            refs.update(cx, |refs, cx| refs.switch_to("other", window, cx));
+        });
+        cx.run_until_parked();
+        let head = git::run(&here, &["branch", "--show-current"]).unwrap();
+        assert_eq!(head.trim(), "other");
+        assert_eq!(docked(&workspace, &mut cx), ["on other", "first"]);
+    }
+
+    /// A docked history showing another repository is not read again for
+    /// a commit from Changes in the sidebar's: it keeps what it listed.
+    #[gpui_kit::test]
+    fn a_docked_history_of_another_repository_is_not_read_again(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let (root, other) = (scratch.0.join("app"), scratch.0.join("other"));
+        if !repository(&root, "first") || !repository(&other, "other first") {
+            return;
+        }
+        let (workspace, mut cx) = workspace(cx, &root, &other, GitSection::Changes);
+        assert_eq!(docked(&workspace, &mut cx), ["other first"]);
+
+        commit(&other, "b.txt", "other second");
+        std::fs::write(root.join("b.txt"), "b").unwrap();
+        git::run(&Folder::here(&root), &["add", "b.txt"]).unwrap();
+        commit_from_changes(&workspace, "second", &mut cx);
+        assert_eq!(docked(&workspace, &mut cx), ["other first"]);
+        let log = git::run(&Folder::here(&root), &["log", "--format=%s"]).unwrap();
+        assert_eq!(log.lines().collect::<Vec<_>>(), ["second", "first"]);
     }
 }

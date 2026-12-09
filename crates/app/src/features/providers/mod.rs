@@ -1,12 +1,14 @@
 //! Providers: sign in to model providers (OAuth or API key) without a terminal.
 //! This file keeps the view's types and constructor; children add `impl`s.
+//! For a tab following another machine's session it signs in on that
+//! machine, with its own helper and credentials (`remote::open_login`).
 
 use std::path::PathBuf;
 
 use gentle_core::backend::Backend;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
-use pi_rpc::{AuthPrompt, LoginHelper, ProviderInfo};
+use pi_rpc::{AuthPrompt, ProviderInfo};
 
 use crate::shared::language;
 
@@ -17,11 +19,23 @@ mod render;
 
 pub enum ProvidersEvent {
     Close,
-    /// Credentials changed; sessions should reload their models.
-    Changed,
+    /// Credentials changed; sessions should reload their models: this
+    /// computer's (`None`), or those of the machine whose key it is.
+    Changed(Option<String>),
     /// Agents run in a backend: sign in there, in a terminal in this folder
     /// with this command typed (`gentle-shell`, then `/login`).
     Terminal(PathBuf, String),
+    /// The machine's server can't sign in there: a terminal there instead,
+    /// to run `gentle-shell` and `/login` in.
+    MachineTerminal(crate::features::remote::OpenTerminal),
+}
+
+/// The other machine whose credentials the screen is about: a tab follows
+/// one of its sessions.
+pub(crate) struct OnMachine {
+    /// Its key fingerprint.
+    pub fingerprint: String,
+    pub name: String,
 }
 
 struct Flow {
@@ -43,7 +57,7 @@ enum Mode {
 pub struct ProvidersView {
     mode: Mode,
     pending_logout: Option<ProviderInfo>,
-    helper: Option<LoginHelper>,
+    helper: Option<login::Helper>,
     error: Option<String>,
     providers: Vec<ProviderInfo>,
     filter: Entity<InputState>,
@@ -59,6 +73,10 @@ pub struct ProvidersView {
     /// Where the folder's agents run, when not on this computer: they sign in
     /// there (`/login` in a terminal), not with this computer's helper.
     remote: Option<(PathBuf, String)>,
+    /// The other machine it signs in on, when the tab follows one of its
+    /// sessions; with why it can't, when its server is from before that or
+    /// it isn't connected.
+    machine: Option<(OnMachine, Option<String>)>,
     _io: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -84,6 +102,31 @@ impl ProvidersView {
         Self::with_backend(cwd, backend, mode, window, cx)
     }
 
+    /// For a tab following a session of `machine`: its providers, signed
+    /// in and out there (`logout`: `Some(true)` for `/logout`, `Some(false)`
+    /// for `/login`, `None` for the screen itself).
+    pub(crate) fn for_machine(
+        machine: OnMachine,
+        logout: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mode = match logout {
+            None => Mode::Manage,
+            Some(false) => Mode::Login,
+            Some(true) => Mode::Logout,
+        };
+        let mut this = Self::blank(mode, window, cx);
+        this.start_on_machine(machine, window, cx);
+        this
+    }
+
+    /// The other machine it signs in on, when it does.
+    #[cfg(test)]
+    pub(crate) fn machine(&self) -> Option<&str> {
+        self.machine.as_ref().map(|(m, _)| m.fingerprint.as_str())
+    }
+
     fn with_backend(
         cwd: PathBuf,
         backend: Backend,
@@ -91,6 +134,15 @@ impl ProvidersView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut this = Self::blank(mode, window, cx);
+        match backend {
+            Backend::Local => this.start(cwd, window, cx),
+            choice => this.remote = Some((cwd, choice.label())),
+        }
+        this
+    }
+
+    fn blank(mode: Mode, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let filter = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(language::text(cx, "providers.search.placeholder"))
@@ -111,7 +163,7 @@ impl ProvidersView {
             cx.subscribe_in(&filter, window, |_, _, _: &InputEvent, _, cx| cx.notify()),
             cx.subscribe_in(&answer, window, submit_on_enter),
         ];
-        let mut this = Self {
+        Self {
             mode,
             pending_logout: None,
             helper: None,
@@ -124,13 +176,9 @@ impl ProvidersView {
             option_cursor: 0,
             focus: cx.focus_handle(),
             remote: None,
+            machine: None,
             _io: Task::ready(()),
             _subscriptions: subscriptions,
-        };
-        match backend {
-            Backend::Local => this.start(cwd, window, cx),
-            choice => this.remote = Some((cwd, choice.label())),
         }
-        this
     }
 }

@@ -32,9 +32,13 @@
 //! ```
 
 mod bridge;
+mod engram;
+mod exec;
+mod files;
 mod host;
 mod hub;
 mod local;
+mod login;
 mod notify;
 mod pairing;
 mod paths;
@@ -45,6 +49,8 @@ mod saved;
 mod secret;
 mod service;
 mod tailnet;
+#[cfg(unix)]
+mod terminal;
 mod web;
 
 use std::process::ExitCode;

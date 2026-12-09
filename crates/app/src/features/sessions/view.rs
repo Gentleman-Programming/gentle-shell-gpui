@@ -73,13 +73,19 @@ impl Target {
 
 /// Who should list the sessions of `cwd`, given the agent tab (if any):
 /// its Shell only when it browses the same folder (Gentle Shell's project
-/// is the tab's) and offers both methods; the files when it cannot.
+/// is the tab's) and offers both methods; the files when it cannot. A tab
+/// following another machine's session (`remote`) browses its folder
+/// there, which is not the tab's own: its Shell lists, or nobody does, and
+/// never this computer's files.
 pub(super) fn choose_source(
     tab_cwd: Option<&Path>,
     cwd: &Path,
     support: [ReadSupport; 2],
+    remote: bool,
 ) -> Source {
-    if tab_cwd != Some(cwd) || support.contains(&ReadSupport::Legacy) {
+    if remote && support.contains(&ReadSupport::Legacy) {
+        Source::Unserved
+    } else if !remote && (tab_cwd != Some(cwd) || support.contains(&ReadSupport::Legacy)) {
         Source::Files
     } else if support.contains(&ReadSupport::NotReady) {
         Source::Undecided
@@ -115,6 +121,51 @@ pub(super) fn opens_elsewhere(failure: &ReadFailure, scope: Option<SessionsScope
             failure.code() == Some(DesktopErrorCode::NotFound)
                 && scope == Some(SessionsScope::Project)
         }
+    }
+}
+
+#[cfg(test)]
+impl SessionsView {
+    /// The ids of the sessions listed, from either source.
+    pub(crate) fn listed_ids(&self) -> Vec<String> {
+        match self.source {
+            Source::Shell => self.entries.iter().map(|e| e.id.clone()).collect(),
+            _ => self.sessions.iter().map(|s| s.id.clone()).collect(),
+        }
+    }
+
+    /// Why the last list or open did not happen, when the screen says so.
+    pub(crate) fn error_text(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Whether the screen took this computer's session files: as its
+    /// source, or rows read from them.
+    pub(crate) fn on_this_computers_files(&self) -> bool {
+        self.source == Source::Files || !self.sessions.is_empty()
+    }
+
+    /// Click the listed row of session `id`, when there is one.
+    pub(crate) fn press_open(&mut self, id: &str, cx: &mut Context<Self>) {
+        let target = self
+            .entries
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| Row::Shell(e).target())
+            .or_else(|| {
+                self.sessions
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map(|s| Row::File(s).target())
+            });
+        if let Some(target) = target {
+            self.open_target(&target, cx);
+        }
+    }
+
+    /// Pick "This project" or "All".
+    pub(crate) fn press_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        self.set_scope(scope, cx);
     }
 }
 
@@ -157,11 +208,15 @@ impl SessionsView {
         if let Some(session) = &session {
             subscriptions.push(cx.observe(session, |this, _, cx| this.session_changed(cx)));
         }
+        let machine = session
+            .as_ref()
+            .and_then(|s| s.read(cx).remote_machine().map(str::to_string));
         Self {
             cwd,
             current: current_session_file,
             scope: Scope::Project,
             session,
+            machine,
             source: Source::Files,
             sessions: Vec::new(),
             current_rows: Vec::new(),
@@ -189,13 +244,19 @@ impl SessionsView {
             &self.cwd,
             [DesktopMethod::ListSessions, DesktopMethod::SwitchSession]
                 .map(|method| session.read_support(method)),
+            session.is_remote(),
         )
     }
 
     pub(super) fn reload(&mut self, cx: &mut Context<Self>) {
         self.error = None;
+        if self.source == Source::Unserved {
+            // The tab may be back, or its Shell updated, since it said no.
+            self.source = self.decide(cx);
+        }
         match self.source {
             Source::Files => self.reload_files(cx),
+            Source::Unserved => self.use_files(None, cx),
             Source::Shell => self.list_page(false, cx),
             Source::Undecided => {
                 self.loading = true;
@@ -203,7 +264,7 @@ impl SessionsView {
                     cx.background_executor().timer(READ_DECIDE_WAIT).await;
                     let _ = this.update(cx, |this, cx| {
                         if this.source == Source::Undecided {
-                            this.use_files(cx);
+                            this.use_files(None, cx);
                         }
                     });
                 });
@@ -212,13 +273,14 @@ impl SessionsView {
         }
     }
 
-    /// The agent tab changed: a probe that just answered decides who lists,
-    /// and Gentle Shell's answer to the read in flight is taken.
+    /// The agent tab changed: a probe that just answered decides who lists
+    /// (also for another machine's tab whose Shell could not, once it is
+    /// back), and Gentle Shell's answer to the read in flight is taken.
     fn session_changed(&mut self, cx: &mut Context<Self>) {
         match self.source {
-            Source::Undecided => {
+            Source::Undecided | Source::Unserved => {
                 let source = self.decide(cx);
-                if source != Source::Undecided {
+                if source != self.source && source != Source::Undecided {
                     self.source = source;
                     self.reload(cx);
                 }
@@ -228,8 +290,47 @@ impl SessionsView {
         }
     }
 
-    /// From here on the app reads the files: the tab's Shell cannot list.
-    fn use_files(&mut self, cx: &mut Context<Self>) {
+    /// The text for `key`, naming the machine of another machine's tab.
+    pub(super) fn machine_text(&self, key: &'static str, cx: &App) -> String {
+        let machine = self.machine.as_deref().unwrap_or_default();
+        language::text(cx, key).replace("{machine}", machine)
+    }
+
+    /// Why another machine's tab lists or opens nothing: its session is
+    /// gone, its Shell hasn't said or can't list and switch by id, or the
+    /// read (`failure`) didn't answer.
+    fn remote_reason(&self, failure: Option<&ReadFailure>, cx: &App) -> String {
+        let up = self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.read(cx).backend_up());
+        match failure {
+            _ if !up => self.machine_text("sessions.error.remote_down", cx),
+            None if self.source == Source::Undecided => {
+                self.machine_text("sessions.error.remote_not_reported", cx)
+            }
+            None | Some(ReadFailure::Unsupported | ReadFailure::NotOffered) => {
+                self.machine_text("sessions.error.remote_unserved", cx)
+            }
+            Some(failure) => self
+                .machine_text("sessions.error.remote_failed", cx)
+                .replace("{reason}", &failure.message(&ReadFailure::words(cx))),
+        }
+    }
+
+    /// From here on the app reads the files: the tab's Shell cannot list
+    /// (`failure`, when a read said so). Another machine's tab reads none of
+    /// this computer's: it lists nothing and says why.
+    fn use_files(&mut self, failure: Option<&ReadFailure>, cx: &mut Context<Self>) {
+        if self.machine.is_some() {
+            self.error = Some(self.remote_reason(failure, cx));
+            self.pending = None;
+            self.entries.clear();
+            self.next_cursor = None;
+            self.loading = false;
+            cx.notify();
+            return;
+        }
         self.source = Source::Files;
         self.pending = None;
         self.entries.clear();
@@ -267,7 +368,7 @@ impl SessionsView {
     /// after the ones shown.
     pub(super) fn list_page(&mut self, more: bool, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else {
-            return self.use_files(cx);
+            return self.use_files(None, cx);
         };
         if matches!(self.pending, Some(Pending::Switch { .. })) {
             return;
@@ -294,7 +395,7 @@ impl SessionsView {
                 self.loading = true;
                 cx.notify();
             }
-            Err(_) => self.use_files(cx),
+            Err(failure) => self.use_files(Some(&failure), cx),
         }
     }
 
@@ -323,7 +424,10 @@ impl SessionsView {
                 }
                 self.loading = false;
             }
-            (Some(Pending::List { .. }), _) => self.use_files(cx),
+            (Some(Pending::List { .. }), ReadOutcome::Failed(failure)) => {
+                self.use_files(Some(&failure), cx)
+            }
+            (Some(Pending::List { .. }), _) => self.use_files(None, cx),
             (Some(Pending::Switch { .. }), ReadOutcome::Switched(result)) => {
                 if result.cancelled {
                     self.error = Some(language::text(cx, "sessions.error.switch_cancelled"));
@@ -333,7 +437,11 @@ impl SessionsView {
                 }
             }
             (Some(Pending::Switch { entry, scope, .. }), ReadOutcome::Failed(failure)) => {
-                if opens_elsewhere(&failure, scope) {
+                if self.machine.is_some()
+                    && matches!(failure, ReadFailure::Unsupported | ReadFailure::NotOffered)
+                {
+                    self.error = Some(self.remote_reason(Some(&failure), cx));
+                } else if opens_elsewhere(&failure, scope) {
                     self.open_from_file(entry, cx);
                 } else {
                     self.error = Some(failure.message(&ReadFailure::words(cx)));
@@ -372,7 +480,7 @@ impl SessionsView {
     pub(super) fn count(&self) -> usize {
         match self.source {
             Source::Shell => self.entries.len(),
-            Source::Undecided | Source::Files => self.sessions.len(),
+            Source::Undecided | Source::Files | Source::Unserved => self.sessions.len(),
         }
     }
 
@@ -390,7 +498,7 @@ impl SessionsView {
                 .filter(|e| listed_matches(&query, e.name.as_deref(), &e.first_message, &e.project))
                 .map(Row::Shell)
                 .collect(),
-            Source::Undecided | Source::Files => self
+            Source::Undecided | Source::Files | Source::Unserved => self
                 .sessions
                 .iter()
                 .filter(|s| s.matches(&query))
@@ -466,15 +574,34 @@ impl SessionsView {
                     scope,
                 });
             }
+            Err(failure) if self.machine.is_some() => {
+                self.error = Some(self.remote_reason(Some(&failure), cx));
+            }
             Err(_) => self.open_from_file(entry.clone(), cx),
         }
         cx.notify();
+    }
+
+    /// Whether this is another machine's tab, where a session that doesn't
+    /// switch by id in it (another project's there) can't open: no file of
+    /// this computer stands for it, and no tab here runs that machine's
+    /// agent. It says so, naming the machine.
+    fn refuse_elsewhere(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.machine.is_none() {
+            return false;
+        }
+        self.error = Some(self.machine_text("sessions.error.remote_elsewhere", cx));
+        cx.notify();
+        true
     }
 
     /// Find `entry`'s file by its id and open it the files' way: in a new tab
     /// rooted at its folder (or, for this folder, Pi's `switch_session
     /// {sessionPath}`).
     fn open_from_file(&mut self, entry: SessionEntry, cx: &mut Context<Self>) {
+        if self.refuse_elsewhere(cx) {
+            return;
+        }
         let agent = pi_rpc::resolve_homes().agent;
         let id = entry.id;
         self._load = cx.spawn(async move |this, cx| {

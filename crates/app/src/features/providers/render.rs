@@ -64,12 +64,66 @@ pub(super) fn notice(icon: IconName, color: Hsla, text: String) -> Div {
         )
 }
 
+impl ProvidersView {
+    /// The header's line: whose credentials these are.
+    pub(crate) fn hint(&self, cx: &App) -> String {
+        match (self.mode, &self.machine) {
+            (Mode::Logout, None) => language::text(cx, "providers.header.logout_hint"),
+            (_, None) => language::text(cx, "providers.header.hint"),
+            (Mode::Logout, Some((machine, _))) => {
+                language::text(cx, "providers.header.machine_logout_hint")
+                    .replace("{}", &machine.name)
+            }
+            (_, Some((machine, _))) => {
+                language::text(cx, "providers.header.machine_hint").replace("{}", &machine.name)
+            }
+        }
+    }
+
+    /// Why it can't sign in on the other machine, when it can't.
+    #[cfg(test)]
+    pub(crate) fn machine_refusal(&self) -> Option<&str> {
+        self.machine.as_ref()?.1.as_deref()
+    }
+}
+
 impl Render for ProvidersView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let listing = self.flow.is_none()
             && self.pending_logout.is_none()
             && !(self.error.is_some() && self.helper.is_none());
-        let body: AnyElement = if let Some((cwd, label)) = &self.remote {
+        let refused = self
+            .machine
+            .as_ref()
+            .and_then(|(machine, why)| Some((machine, why.as_ref()?)));
+        let body: AnyElement = if let Some((machine, why)) = refused {
+            let open = crate::features::remote::OpenTerminal {
+                machine: machine.fingerprint.clone(),
+                name: machine.name.clone(),
+                cwd: "~".into(),
+            };
+            v_flex()
+                .gap_3()
+                .child(notice(IconName::SquareTerminal, ui::accent(), why.clone()))
+                .child(
+                    h_flex().child(
+                        ActionButton::new("providers-machine-terminal")
+                            .debug_selector(|| "providers-machine-terminal".into())
+                            .primary()
+                            .small()
+                            .icon(Icon::new(IconName::SquareTerminal))
+                            .label(format!(
+                                "{} {}",
+                                language::text(cx, "providers.remote.open_terminal_prefix"),
+                                machine.name
+                            ))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(ProvidersEvent::MachineTerminal(open.clone()))
+                            })),
+                    ),
+                )
+                .into_any_element()
+        } else if let Some((cwd, label)) = &self.remote {
             let (cwd, label) = (cwd.clone(), label.clone());
             let command = if self.mode == Mode::Logout {
                 "/logout"
@@ -133,7 +187,12 @@ impl Render for ProvidersView {
                         "{} {}?{}",
                         language::text(cx, "providers.logout.title_prefix"),
                         provider.name,
-                        language::text(cx, "providers.logout.why"),
+                        match &self.machine {
+                            Some((machine, _)) =>
+                                language::text(cx, "providers.logout.why_machine")
+                                    .replace("{}", &machine.name),
+                            None => language::text(cx, "providers.logout.why"),
+                        },
                     ),
                 ))
                 .child(
@@ -213,12 +272,7 @@ impl Render for ProvidersView {
                                     .truncate()
                                     .text_xs()
                                     .text_color(ui::muted())
-                                    .child(match self.mode {
-                                        Mode::Logout => {
-                                            language::text(cx, "providers.header.logout_hint")
-                                        }
-                                        _ => language::text(cx, "providers.header.hint"),
-                                    }),
+                                    .child(self.hint(cx)),
                             )
                             .child(
                                 ActionButton::new("providers-close")

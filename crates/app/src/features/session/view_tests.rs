@@ -3,13 +3,15 @@
 //! send, driven by simulated clicks.
 
 mod conversation_only;
+mod remote_profiles;
+mod remote_resume;
 
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use gentle_core::commands::Screen;
-use gpui_kit::component::input::Position;
+use gpui_kit::component::input::{BufferPoint, DisplayPoint, Position, RopeExt as _};
 use gpui_kit::{
     AppContext as _, Context, Entity, FileDropEvent, InteractiveElement as _, IntoElement,
     Modifiers, MouseButton, ParentElement as _, Render, StatefulInteractiveElement as _,
@@ -4203,6 +4205,175 @@ fn arrows_recall_sent_prompts_and_return_to_the_draft(cx: &mut TestAppContext) {
     assert_eq!(composer(cx), "draft");
 }
 
+/// The visual row the caret sits on, as the composer's width-aware display
+/// map reports it: a wrapped draft has more rows than logical lines.
+fn caret_visual_row(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> usize {
+    view.read_with(cx, |view, cx| {
+        let composer = view.composer.read(cx);
+        let point = composer.text().offset_to_point(composer.cursor());
+        composer
+            .display_map()
+            .buffer_pos_to_display_pos(BufferPoint::new(point.row, point.column))
+            .row
+    })
+}
+
+/// #599: a draft that wraps by width onto several visual rows keeps ↑/↓ for
+/// the caret: only the first visual row recalls an older prompt, only the
+/// last walks back toward the draft. The logical line stays 0 throughout.
+#[gpui::test]
+fn arrows_move_the_caret_through_a_wrapped_draft(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, _| view.prompt_history.record("previous prompt"));
+    let draft = "word ".repeat(120);
+    cx.update(|window, cx| {
+        let composer = view.read(cx).composer.clone();
+        composer.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.set_value(draft.clone(), window, cx);
+        });
+    });
+    cx.run_until_parked();
+    let rows = view.read_with(cx, |view, cx| {
+        view.composer.read(cx).display_map().display_row_count()
+    });
+    assert!(rows >= 3, "the draft must wrap onto several rows: {rows}");
+
+    // The caret a few characters into the last visual row, as the issue's
+    // repro puts it in the middle of the last visible line.
+    let position = view.read_with(cx, |view, cx| {
+        let composer = view.composer.read(cx);
+        let start = composer
+            .display_map()
+            .display_pos_to_buffer_pos(DisplayPoint::new(rows - 1, 0));
+        let offset = composer.text().line_start_offset(start.line) + start.col + 3;
+        composer.text().offset_to_position(offset)
+    });
+    cx.update(|window, cx| {
+        let composer = view.read(cx).composer.clone();
+        composer.update(cx, |state, cx| {
+            state.set_cursor_position(position, window, cx)
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(caret_visual_row(&view, cx), rows - 1);
+
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    assert_eq!(
+        composer_text(&view, cx),
+        draft,
+        "↑ on a wrapped row moves the caret, it does not recall"
+    );
+    assert_eq!(caret_visual_row(&view, cx), rows - 2);
+
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), draft, "↓ moves the caret back");
+    assert_eq!(caret_visual_row(&view, cx), rows - 1);
+
+    // Up to the first visual row, then ↑ recalls; ↓ returns to the draft.
+    for _ in 1..rows {
+        cx.simulate_keystrokes("up");
+        cx.run_until_parked();
+    }
+    assert_eq!(caret_visual_row(&view, cx), 0);
+    assert_eq!(composer_text(&view, cx), draft);
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "previous prompt");
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), draft);
+    assert_eq!(sent_prompts(&view, cx), 0);
+}
+
+/// #599 mirror: while browsing a recalled prompt that wraps, ↓ on a row
+/// that is not the last moves the caret; only the last visual row walks
+/// back toward the draft.
+#[gpui::test]
+fn down_keeps_editing_a_wrapped_recalled_prompt(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let recalled = "echo ".repeat(120);
+    view.update(cx, |view, _| view.prompt_history.record(&recalled));
+    type_in_composer(&view, cx, "draft");
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), recalled.trim());
+    let rows = view.read_with(cx, |view, cx| {
+        view.composer.read(cx).display_map().display_row_count()
+    });
+    assert!(rows >= 3, "the recalled prompt must wrap: {rows}");
+
+    // Caret on the first visual row of the recalled prompt.
+    cx.update(|window, cx| {
+        let composer = view.read(cx).composer.clone();
+        composer.update(cx, |state, cx| {
+            state.set_cursor_position(Position::new(0, 0), window, cx)
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(caret_visual_row(&view, cx), 0);
+
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert_eq!(
+        composer_text(&view, cx),
+        recalled.trim(),
+        "↓ on a wrapped row moves the caret, it does not recall"
+    );
+    assert_eq!(caret_visual_row(&view, cx), 1);
+
+    // To the last row, then ↓ returns to the draft.
+    for _ in 2..rows {
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+    }
+    assert_eq!(caret_visual_row(&view, cx), rows - 1);
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "draft");
+    assert_eq!(sent_prompts(&view, cx), 0);
+}
+
+/// #599: a caret walked up to the end of the first visual row — a soft-wrap
+/// boundary, drawn on the first row — still recalls with ↑.
+#[gpui::test]
+fn up_recalls_from_the_end_of_the_first_wrapped_row(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, _| view.prompt_history.record("previous prompt"));
+    let draft = "word ".repeat(120);
+    type_in_composer(&view, cx, &draft);
+    let rows = view.read_with(cx, |view, cx| {
+        view.composer.read(cx).display_map().display_row_count()
+    });
+    assert!(rows >= 3, "the draft must wrap onto several rows: {rows}");
+
+    // Walk up from the end of the draft: the remembered column is the far
+    // right, so each press lands at the end of the row above.
+    for _ in 1..rows {
+        cx.simulate_keystrokes("up");
+        cx.run_until_parked();
+    }
+    let painted = view.read_with(cx, |view, cx| {
+        let composer = view.composer.read(cx);
+        let (caret, line_height) = composer.cursor_layout().expect("the composer was drawn");
+        let text = composer.text_bounds().expect("the composer was drawn");
+        gentle_core::composer_rows::row_from_bounds(
+            f32::from(caret.top()),
+            f32::from(text.top()),
+            f32::from(line_height),
+        )
+    });
+    assert_eq!(painted, Some(0), "the caret is drawn on the first row");
+    assert_eq!(composer_text(&view, cx), draft);
+
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "previous prompt");
+    assert_eq!(sent_prompts(&view, cx), 0);
+}
+
 /// The tab with the app's Esc binding (`session::Abort`), the composer
 /// focused, and a turn running: what Esc stops.
 fn running_tab_with_escape(
@@ -6452,6 +6623,238 @@ fn a_tab_whose_folder_is_gone_offers_its_ways_out(cx: &mut TestAppContext) {
     assert_eq!(*moves.borrow(), 1);
     // The tab itself moves nothing: the window does.
     view.read_with(cx, |view, _| assert_eq!(view.cwd(), &gone));
+}
+
+#[gpui::test]
+fn task_panel_tooltip_only_for_clipped_title(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (_, control) = cx.add_window_view(|_, _| {
+        super::view::todo_styles::TaskTooltip("First line Second line".into())
+    });
+    let mut control_heights = Vec::new();
+    for rem in [12.8, 16., 24.] {
+        control.update(|window, _| window.set_rem_size(px(rem)));
+        control.run_until_parked();
+        control_heights.push(
+            control
+                .debug_bounds("todo-tooltip-text")
+                .unwrap()
+                .size
+                .height,
+        );
+    }
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        super::todo_style::set_test_style(gentle_core::todo_view::TodoStyle::Panel, cx)
+    });
+    let set_title = |view: &Entity<SessionView>, cx: &mut VisualTestContext, title: &str| {
+        view.update(cx, |view, cx| {
+            view.pane_width.set(1400.);
+            view.apply_todo(
+                vec![gentle_core::tools::TodoTask {
+                    title: title.into(),
+                    status: "pending".into(),
+                    note: None,
+                }],
+                cx,
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    for ((rem, width), control_height) in [(12.8, 1200.), (16., 1600.), (24., 2000.)]
+        .into_iter()
+        .zip(control_heights)
+    {
+        cx.simulate_resize(gpui_kit::size(px(width), px(900.)));
+        cx.update(|window, _| window.set_rem_size(px(rem)));
+        for (title, clipped, tooltip) in [
+            ("Short task", false, "todo-panel-task-tooltip:Short task"),
+            (
+                "First line Second line",
+                false,
+                "todo-panel-task-tooltip:First line Second line",
+            ),
+            (
+                "This task title is much too long to fit inside the task panel and should be shown in full",
+                true,
+                "todo-panel-task-tooltip:This task title is much too long to fit inside the task panel and should be shown in full",
+            ),
+            (
+                "First line\nSecond line",
+                true,
+                "todo-panel-task-tooltip:First line\nSecond line",
+            ),
+        ] {
+            cx.simulate_mouse_move(point(px(0.), px(0.)), None, Modifiers::none());
+            set_title(&view, cx, title);
+            let before = cx
+                .debug_bounds("todo-panel-task-title")
+                .expect("title drawn");
+            cx.simulate_mouse_move(before.center(), None, Modifiers::none());
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(2));
+            assert_eq!(drawn(cx, tooltip), clipped, "{title:?} at {rem}");
+            if title.contains('\n') {
+                let text = cx
+                    .debug_bounds("todo-tooltip-text")
+                    .expect("tooltip text drawn");
+                assert!(
+                    text.size.height > control_height * 1.5,
+                    "explicit newline must produce two lines: {text:?}, control height {control_height:?} at {rem}"
+                );
+            }
+            assert_eq!(cx.debug_bounds("todo-panel-task-title"), Some(before));
+        }
+    }
+}
+
+#[gpui::test]
+fn task_panel_title_and_warning_have_independent_overflow_tooltips(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (_, control) =
+        cx.add_window_view(|_, _| super::view::todo_styles::TaskTooltip("Short warning".into()));
+    control.run_until_parked();
+    let line_height = control
+        .debug_bounds("todo-tooltip-text")
+        .unwrap()
+        .size
+        .height;
+    let (view, cx) = tab(cx);
+    let window_width = px(1600.);
+    cx.simulate_resize(gpui_kit::size(window_width, px(900.)));
+    cx.update(|_, cx| {
+        super::todo_style::set_test_style(gentle_core::todo_view::TodoStyle::Panel, cx)
+    });
+    let title =
+        "This task title is much too long to fit inside the task panel and should be shown in full";
+    let long_note = "This warning explains why the task is blocked and is too long to fit on a single line in the panel";
+    let title_tip = "todo-panel-task-tooltip:This task title is much too long to fit inside the task panel and should be shown in full";
+    let note_tip = "todo-panel-task-tooltip:This warning explains why the task is blocked and is too long to fit on a single line in the panel";
+    let set_note = |view: &Entity<SessionView>, cx: &mut VisualTestContext, note: &str| {
+        view.update(cx, |view, cx| {
+            view.pane_width.set(1400.);
+            view.apply_todo(
+                vec![gentle_core::tools::TodoTask {
+                    title: title.into(),
+                    status: "blocked".into(),
+                    note: Some(note.into()),
+                }],
+                cx,
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    let hover = |cx: &mut VisualTestContext, selector: &'static str| {
+        cx.simulate_mouse_move(point(px(0.), px(0.)), None, Modifiers::none());
+        let at = cx.debug_bounds(selector).expect("row text drawn").center();
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+    };
+    set_note(&view, cx, "Short warning");
+    let short_height = cx.debug_bounds("todo-panel-task-note").unwrap().size.height;
+    hover(cx, "todo-panel-task-note");
+    assert!(!drawn(cx, title_tip));
+    assert!(!drawn(cx, "todo-panel-task-tooltip:Short warning"));
+    set_note(&view, cx, long_note);
+    assert_eq!(
+        cx.debug_bounds("todo-panel-task-note").unwrap().size.height,
+        short_height
+    );
+    hover(cx, "todo-panel-task-note");
+    assert!(drawn(cx, note_tip));
+    assert!(!drawn(cx, title_tip));
+    let check_tooltip = |cx: &mut VisualTestContext, selector: &'static str| {
+        let surface = cx.debug_bounds(selector).expect("tooltip surface");
+        let content = cx
+            .debug_bounds("todo-tooltip-content")
+            .expect("tooltip content");
+        let text = cx.debug_bounds("todo-tooltip-text").expect("tooltip text");
+        assert!(
+            content.left() > surface.left()
+                && content.right() < surface.right()
+                && content.top() > surface.top()
+                && content.bottom() < surface.bottom(),
+            "tooltip content must have space on every side: {content:?} in {surface:?}"
+        );
+        assert!(
+            surface.size.width < window_width / 2.,
+            "tooltip too wide: {surface:?}"
+        );
+        assert!(
+            text.size.height > line_height * 1.5,
+            "tooltip text must wrap: {text:?}, single line {line_height:?}"
+        );
+    };
+    check_tooltip(cx, note_tip);
+    hover(cx, "todo-panel-task-title");
+    assert!(drawn(cx, title_tip));
+    assert!(!drawn(cx, note_tip));
+    check_tooltip(cx, title_tip);
+}
+
+#[gpui::test]
+fn task_panel_long_title_and_note_stay_inside_card(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        super::todo_style::set_test_style(gentle_core::todo_view::TodoStyle::Panel, cx)
+    });
+    view.update(cx, |view, cx| {
+        view.pane_width.set(1400.);
+        view.apply_todo(
+            vec![gentle_core::tools::TodoTask {
+                title: "A very long task title that must stay inside the task card rather than extending beyond its edge".into(),
+                status: "blocked".into(),
+                note: Some("A very long warning explaining why this task is blocked that must also stay inside the card".into()),
+            }],
+            cx,
+        );
+        cx.notify();
+    });
+    assert!(drawn(cx, "todo-panel-tasks-card"));
+    let card = cx.debug_bounds("todo-panel-tasks-card").unwrap();
+    for selector in ["todo-panel-task-title", "todo-panel-task-note"] {
+        let text = cx.debug_bounds(selector).expect("task text drawn");
+        assert!(
+            text.left() >= card.left() && text.right() <= card.right(),
+            "{selector} exceeds card: {text:?}, card: {card:?}"
+        );
+    }
+}
+
+#[gpui::test]
+fn task_panel_warning_is_below_its_title(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        super::todo_style::set_test_style(gentle_core::todo_view::TodoStyle::Panel, cx)
+    });
+    view.update(cx, |view, cx| {
+        view.pane_width.set(1400.);
+        view.apply_todo(
+            vec![gentle_core::tools::TodoTask {
+                title: "A blocked task".into(),
+                status: "blocked".into(),
+                note: Some("Waiting for review".into()),
+            }],
+            cx,
+        );
+        cx.notify();
+    });
+    assert!(drawn(cx, "todo-panel"));
+    let title = cx
+        .debug_bounds("todo-panel-task-title")
+        .expect("title drawn");
+    let note = cx.debug_bounds("todo-panel-task-note").expect("note drawn");
+    assert!(
+        note.top() >= title.bottom(),
+        "warning follows the title on a second line"
+    );
 }
 
 #[gpui::test]

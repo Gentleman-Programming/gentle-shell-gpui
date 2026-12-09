@@ -164,7 +164,7 @@ impl Workspace {
         let searching = self.searching(cx);
         (0..self.spaces.len())
             .filter(|space| searching || self.sidebar_space_listed(*space))
-            .flat_map(|space| self.visible_tabs(space, cx))
+            .flat_map(|space| self.accordion_tabs(space, cx))
             .collect()
     }
 
