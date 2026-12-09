@@ -8,8 +8,9 @@ use super::{
 use crate::shared::pane::{PaneKind, PaneTree, SplitAxis};
 
 fn sample() -> SavedState {
+    // A tab a person named: its label round-trips.
     let agent = SavedPane {
-        label: None,
+        label: Some("reviewer".into()),
         kind: PaneKind::Agent,
         cwd: PathBuf::from("/tmp/project"),
         path: None,

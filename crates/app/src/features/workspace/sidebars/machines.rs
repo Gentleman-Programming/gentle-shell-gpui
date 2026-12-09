@@ -96,7 +96,10 @@ impl Workspace {
                 let sessions: Vec<_> = machine
                     .sessions
                     .iter()
-                    .filter(|info| named || found(&info.title))
+                    .filter(|info| {
+                        // Its title, or the name its row shows.
+                        named || found(&info.title) || found(&remote::shown_title(info, cx))
+                    })
                     .map(|info| {
                         (
                             info.id.clone(),
@@ -310,7 +313,7 @@ impl Workspace {
                     machine: here.saved.fingerprint.clone(),
                     machine_name: here.saved.name.clone(),
                     session: info.id.clone(),
-                    title: info.title.clone(),
+                    title: remote::shown_title(info, cx),
                 },
                 status: here.status(info),
                 cwd: info.cwd.clone(),

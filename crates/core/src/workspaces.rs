@@ -375,6 +375,22 @@ impl AgentNames {
     }
 }
 
+/// The label a person gives an agent's tab by naming it `name`, in folder
+/// `folder`: the name trimmed and cut to `limit` bytes on a character
+/// boundary; none when it is the folder's own name, which takes the label
+/// away so the tab says its folder again.
+pub fn tab_label(name: &str, folder: &str, limit: usize) -> Option<String> {
+    let name = name.trim();
+    if name == folder {
+        return None;
+    }
+    let mut end = name.len().min(limit);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(name[..end].to_string()).filter(|label| !label.is_empty())
+}
+
 /// When a tab was opened and when it last had activity (a message sent or
 /// a reply finished), as increasing stamps. Zero: unknown (a tab saved
 /// before they existed), which keeps its saved place among equals.
@@ -1005,5 +1021,29 @@ mod agent_names_tests {
             "reviewer"
         );
         assert_eq!(names.title(Some("  "), None, "issue-871"), "issue-871");
+    }
+}
+
+#[cfg(test)]
+mod tab_label_tests {
+    use super::tab_label;
+
+    /// What a person typed becomes the tab's label, trimmed; the folder's
+    /// own name takes the label away, so the tab says its folder again.
+    #[test]
+    fn a_name_is_the_label_and_the_folders_own_name_removes_it() {
+        assert_eq!(
+            tab_label("  reviewer ", "issue-871", 256),
+            Some("reviewer".into())
+        );
+        assert_eq!(tab_label("issue-871", "issue-871", 256), None);
+        assert_eq!(tab_label(" issue-871 ", "issue-871", 256), None);
+    }
+
+    /// Longer than `limit` bytes, it is cut on a character boundary.
+    #[test]
+    fn a_long_name_is_cut_to_the_limit_on_a_character() {
+        assert_eq!(tab_label("abcdef", "x", 4), Some("abcd".into()));
+        assert_eq!(tab_label("añob", "x", 2), Some("a".into()));
     }
 }

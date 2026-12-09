@@ -1318,8 +1318,6 @@ pub fn open_session(fingerprint: &str, folder: &str, cx: &mut App) -> Result<(),
     Ok(())
 }
 
-/// Stop the session `session` on the machine whose key is `fingerprint`:
-/// its agent ends there, and the tabs following it are told. With `undo`
 /// Tell the server of machine `fingerprint` the name a person gave its
 /// session `session`'s tab (`None`: none), so its rows elsewhere say it; a
 /// server that didn't say in its `hello` that it keeps one, or a machine not
@@ -1336,6 +1334,8 @@ pub fn label_session(fingerprint: &str, session: &str, label: Option<&str>, cx: 
     }
 }
 
+/// Stop the session `session` on the machine whose key is `fingerprint`:
+/// its agent ends there, and the tabs following it are told. With `undo`
 /// (seconds; a server only), its agent runs on hidden that long, and
 /// following it again meanwhile brings it back; a server that didn't say in
 /// its `hello` that it can isn't asked at all. Why not, when it can't be

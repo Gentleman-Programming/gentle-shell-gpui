@@ -293,8 +293,9 @@ pub struct SessionView {
     restored_title: Option<String>,
     /// The name a person gave the tab (renaming it, `/name`): with
     /// [`AgentNames::Folder`](gentle_core::workspaces::AgentNames) it is the
-    /// only thing that names the tab instead of its folder. It belongs to
-    /// the tab, so another conversation in it keeps it.
+    /// only thing that names the tab instead of its folder (for another
+    /// machine's session, before the label its machine lists). It belongs
+    /// to the tab, so another conversation in it keeps it.
     label: Option<String>,
     /// The conversation a model was asked to title ([`Self::conversation`]),
     /// so each one is asked once.
@@ -740,10 +741,11 @@ impl SessionView {
         if let Some(at) = &self.remote {
             // Named after its folder, it follows what its machine lists.
             let name = match names {
-                gentle_core::workspaces::AgentNames::Folder => {
-                    crate::features::remote::listed_title(at, cx)
-                        .unwrap_or_else(|| at.title.clone())
-                }
+                gentle_core::workspaces::AgentNames::Folder => self
+                    .label
+                    .clone()
+                    .or_else(|| crate::features::remote::listed_title(at, cx))
+                    .unwrap_or_else(|| at.title.clone()),
                 gentle_core::workspaces::AgentNames::Conversation => at.title.clone(),
             };
             return format!("{name} · {}", at.machine_name);
@@ -766,17 +768,33 @@ impl SessionView {
         self.sync_chrome(cx);
     }
 
-    /// A person names the tab (renaming it, `/name`): its label, and its
+    /// A person names the tab (renaming it, `/name`): its label (none when
+    /// the name is its folder's own, so it says its folder again), and its
     /// session's name as [`Self::rename`] gives it.
     pub fn name_by_person(&mut self, name: String, cx: &mut Context<Self>) {
         let name = name.trim().to_string();
         if name.is_empty() {
             return;
         }
-        self.label = Some(name.clone());
+        self.label = gentle_core::workspaces::tab_label(
+            &name,
+            &self.folder_name(cx),
+            pi_rpc::remote::relay::LABEL_LIMIT,
+        );
         self.send_label(cx);
         self.rename(name, cx);
         self.sync_chrome(cx);
+    }
+
+    /// The name of the folder the tab's agent runs in, on its machine.
+    fn folder_name(&self, cx: &App) -> String {
+        match &self.remote {
+            Some(at) => crate::features::remote::session_cwd(at, cx).map_or_else(
+                || at.title.clone(),
+                |cwd| gentle_core::remote_machines::folder_name(&cwd.to_string_lossy()),
+            ),
+            None => ui::split_path(&self.cwd).1,
+        }
     }
 
     /// The server running the tab's session (another machine's, or this

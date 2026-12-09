@@ -1361,9 +1361,10 @@ impl SessionView {
     }
 
     /// The first prompt of a conversation without a name, while agents are
-    /// named after their conversation: ask the tab's model, once, for a short title (as Tern names its tabs), and name the
-    /// session with it, unless a name arrived meanwhile or the conversation
-    /// changed. Commands and `!shell` lines are not prompts to title.
+    /// named after their conversation: ask the tab's model, once, for a
+    /// short title (as Tern names its tabs), and name the session with it,
+    /// unless a name arrived meanwhile or the conversation changed.
+    /// Commands and `!shell` lines are not prompts to title.
     fn ask_title(&mut self, text: &str, cx: &mut Context<Self>) {
         let text = text.trim();
         let first = !self

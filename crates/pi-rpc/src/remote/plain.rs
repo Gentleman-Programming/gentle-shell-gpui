@@ -2,8 +2,8 @@
 //! reached (its local socket, SSH, the tailnet): each end sends `hello` in
 //! [`PROTOCOL_VERSION`] first; the server's adds its version,
 //! `"closeUndo": true` ([`closes_with_undo`]), `"labels": true` (it keeps
-//! the name a person gave a session's tab, [`takes_labels`]), `"exec": true` (it runs
-//! `exec` for the machine's owner, [`runs_exec`]), `"engram": true` (it
+//! the name a person gave a session's tab, [`takes_labels`]), `"exec":
+//! true` (it runs `exec` for the machine's owner, [`runs_exec`]), `"engram": true` (it
 //! reads its Engram for the same clients, [`runs_engram`]), `"files": true`
 //! (it lists and reads its files for them, read-only, [`runs_files`]),
 //! `"login": true` (it runs its sign-in helper for them, [`runs_login`]),

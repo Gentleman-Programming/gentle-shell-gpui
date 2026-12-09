@@ -773,7 +773,11 @@ impl Workspace {
             // The tab order chosen in Configuration redraws the tab lists.
             cx.observe_global::<tab_order::Choice>(|_, cx| cx.notify()),
             // The agent names chosen in Configuration rename every tab.
-            cx.observe_global::<agent_names::Choice>(|this, cx| this.refresh_titles(cx)),
+            // (tabs not built yet read it as they are drawn).
+            cx.observe_global::<agent_names::Choice>(|this, cx| {
+                this.refresh_titles(cx);
+                cx.notify();
+            }),
             // A language chosen later is read again where the tab bar kept what
             // it last read (a title, a brief, the tab search's prompt): the
             // title poll would get to the titles a second later, and the
