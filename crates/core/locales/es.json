@@ -1915,6 +1915,7 @@
   "workspace.sidebar.no_sessions": "Todavía no hay sesiones",
   "workspace.sidebar.detached": "desacoplada",
   "workspace.sidebar.detached_open": "{}\nDesacoplada: su agente se ejecuta en esta máquina sin pestaña. Ábrela como pestaña",
+  "workspace.sidebar.detached_open_wsl": "{}\nDesacoplada: su agente se ejecuta en WSL {distro} sin pestaña. Ábrela como pestaña",
   "workspace.sidebar.detached_stop": "Detener \"{}\": su agente termina",
   "workspace.sidebar.other_folders": "Otras carpetas",
   "workspace.sidebar.other_folders_tip": "Sesiones de esta máquina en carpetas que ningún espacio de trabajo contiene. Abrir una añade el espacio de trabajo de su carpeta",

@@ -1915,6 +1915,7 @@
   "workspace.sidebar.no_sessions": "No sessions yet",
   "workspace.sidebar.detached": "detached",
   "workspace.sidebar.detached_open": "{}\nDetached: its agent runs on this machine with no tab. Open it as a tab",
+  "workspace.sidebar.detached_open_wsl": "{}\nDetached: its agent runs in WSL {distro} with no tab. Open it as a tab",
   "workspace.sidebar.detached_stop": "Stop \"{}\": its agent ends",
   "workspace.sidebar.other_folders": "Other folders",
   "workspace.sidebar.other_folders_tip": "Sessions of this machine in folders no workspace holds. Opening one adds the workspace of its folder",

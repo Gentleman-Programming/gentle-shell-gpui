@@ -851,16 +851,13 @@ impl Workspace {
             Some(folder) => format!("{}{what}\n{folder}", at.title),
             None => format!("{}{what}", at.title),
         };
-        let tip: SharedString = language::text(
-            cx,
-            match (folder, open) {
-                (Some(_), _) => "workspace.sidebar.detached_open",
-                (None, true) => "workspace.machines.session_shown",
-                (None, false) => "workspace.machines.session_open",
-            },
-        )
-        .replace("{}", &named)
-        .into();
+        let distro = at
+            .machine
+            .strip_prefix(gentle_core::remote_machines::WSL_SCHEME);
+        let tip: SharedString = language::text(cx, session_tip_key(folder.is_some(), open, distro))
+            .replace("{distro}", distro.unwrap_or_default())
+            .replace("{}", &named)
+            .into();
         // The same slot as a tab's: a spinner while it works, an amber dot
         // while it waits for you, a red one once it stopped failing.
         let indicator = match status.as_ref().map(|status| status.tone) {
@@ -947,6 +944,40 @@ impl Workspace {
                     .child(Icon::new(IconName::X).xsmall()),
             )
     }
+}
+
+/// The tooltip text of a session row: a detached one (listed with its
+/// `folder`) says where its agent runs, this machine or the WSL `distro`
+/// whose server runs it; a machine's says whether its tab is `open`.
+fn session_tip_key(folder: bool, open: bool, distro: Option<&str>) -> &'static str {
+    match (folder, open, distro) {
+        (true, _, Some(_)) => "workspace.sidebar.detached_open_wsl",
+        (true, _, None) => "workspace.sidebar.detached_open",
+        (false, true, _) => "workspace.machines.session_shown",
+        (false, false, _) => "workspace.machines.session_open",
+    }
+}
+
+// The std attribute by path: GPUI's `test` (glob-imported here) shadows it.
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn a_detached_wsl_session_s_tip_names_its_distro_not_this_machine() {
+    assert_eq!(
+        session_tip_key(true, false, Some("Ubuntu")),
+        "workspace.sidebar.detached_open_wsl"
+    );
+    assert_eq!(
+        session_tip_key(true, false, None),
+        "workspace.sidebar.detached_open"
+    );
+    assert_eq!(
+        session_tip_key(false, true, None),
+        "workspace.machines.session_shown"
+    );
+    assert_eq!(
+        session_tip_key(false, false, None),
+        "workspace.machines.session_open"
+    );
 }
 
 /// A folder for Remote access's files, removed after.
