@@ -227,6 +227,10 @@ fn socket_option<T>(
 
 /// What [`parent`] says of a process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos")),
+    allow(dead_code)
+)]
 pub enum Up {
     /// Its parent's id; 0 above the first process.
     Parent(u32),

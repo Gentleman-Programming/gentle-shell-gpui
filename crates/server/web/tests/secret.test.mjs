@@ -60,7 +60,7 @@ const ASK = {
   title: 'Secret <b>requested</b>',
   rows: [
     { label: 'Name', value: 'prod_db\n<i>x</i>' },
-    { label: 'Command', value: '  ssh host \\\r\n    ./tool ‮create\x1b[0m\n', block: true },
+    { label: 'Command', value: '  ssh host \\\r\n    ./tool \u202ecreate\x1b[0m\n', block: true },
   ],
   fieldLabel: 'Token:',
   toggle: { label: 'Also save to the vault as "prod-db"', suggested: true },
@@ -77,7 +77,7 @@ const CONFIRM = {
 
 test('model text keeps markup literal and spells out control and bidi characters as the desktop does', () => {
   assert.deepEqual(segments('<b>a_b</b>'), [{ text: '<b>a_b</b>' }]);
-  assert.deepEqual(segments('a\nb\x1b[0m‮c\t'), [
+  assert.deepEqual(segments('a\nb\x1b[0m\u202ec\t'), [
     { text: 'a' }, { escaped: '\\n' }, { text: 'b' }, { escaped: '\\x1b' }, { text: '[0m' }, { escaped: '\\u{202e}' }, { text: 'c' }, { escaped: '\\t' },
   ]);
   assert.deepEqual(segments('​ \u{e0041}\x7f'), [{ escaped: '\\u{200b}\\u{2028}\\u{e0041}\\x7f' }]);
@@ -730,7 +730,7 @@ test('the escaping table is the desktop dialog\'s, character for character', () 
     assert.equal(spell(ch), `\\${named}`);
   }
   assert.equal(spell('\x1b'), '\\x1b');
-  assert.equal(spell('‮'), '\\u{202e}');
+  assert.equal(spell('\u202e'), '\\u{202e}');
 });
 
 test('nothing of a secret is stored or parsed as markup', () => {
