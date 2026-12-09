@@ -120,6 +120,11 @@ fn embedded_mood_shell(embedded: &pi_rpc::EmbeddedLauncher) -> std::io::Result<P
 #[cfg(unix)]
 static LAUNCHER_TEMPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// How many taken temporary names [`stream_launcher`] steps over before
+/// giving up.
+#[cfg(unix)]
+const LAUNCHER_TEMP_ATTEMPTS: u32 = 16;
+
 /// `<dir>/gentle-shell`, a script running the embedded Gentle Shell
 /// (`launcher`): gentle-stream runs `--gentle-shell` as one program
 /// (`<it> -- -p …`) with its own environment, while the embedded one is a
@@ -133,14 +138,22 @@ static LAUNCHER_TEMPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 /// out.
 #[cfg(unix)]
 fn stream_launcher(launcher: &pi_rpc::EmbeddedLauncher, dir: &Path) -> std::io::Result<PathBuf> {
+    stream_launcher_counting(launcher, dir, &LAUNCHER_TEMPS)
+}
+
+/// [`stream_launcher`] numbering its temporary names from `temps`.
+#[cfg(unix)]
+fn stream_launcher_counting(
+    launcher: &pi_rpc::EmbeddedLauncher,
+    dir: &Path,
+    temps: &std::sync::atomic::AtomicU64,
+) -> std::io::Result<PathBuf> {
     use std::io::Write as _;
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
     use std::sync::atomic::Ordering;
 
     const MODE: u32 = 0o700;
-    /// How many taken temporary names it steps over before giving up.
-    const TEMP_ATTEMPTS: u32 = 16;
 
     fn quoted(out: &mut Vec<u8>, value: &std::ffi::OsStr) {
         out.push(b'\'');
@@ -185,7 +198,7 @@ fn stream_launcher(launcher: &pi_rpc::EmbeddedLauncher, dir: &Path) -> std::io::
         let temp = dir.join(format!(
             ".gentle-shell.{}.{}.tmp",
             std::process::id(),
-            LAUNCHER_TEMPS.fetch_add(1, Ordering::Relaxed)
+            temps.fetch_add(1, Ordering::Relaxed)
         ));
         match std::fs::OpenOptions::new()
             .write(true)
@@ -196,7 +209,7 @@ fn stream_launcher(launcher: &pi_rpc::EmbeddedLauncher, dir: &Path) -> std::io::
             Ok(file) => break (temp, file),
             Err(error)
                 if error.kind() == std::io::ErrorKind::AlreadyExists
-                    && attempts < TEMP_ATTEMPTS =>
+                    && attempts < LAUNCHER_TEMP_ATTEMPTS =>
             {
                 attempts += 1;
             }
@@ -653,10 +666,11 @@ impl Music {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{mood_shell, stream_launcher};
+    use super::{LAUNCHER_TEMP_ATTEMPTS, mood_shell, stream_launcher, stream_launcher_counting};
     use std::ffi::OsString;
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     struct Scratch(PathBuf);
 
@@ -819,23 +833,52 @@ mod tests {
         assert!(temps(&launchers).is_empty());
     }
 
+    /// `count` temporary names a crashed run left (its process id reused by
+    /// this one), numbered from 0 as a fresh counter hands them out.
+    fn plant_stale(launchers: &Path, count: u32) -> Vec<PathBuf> {
+        std::fs::create_dir_all(launchers).unwrap();
+        (0..u64::from(count))
+            .map(|n| launchers.join(format!(".gentle-shell.{}.{n}.tmp", std::process::id())))
+            .inspect(|path| std::fs::write(path, "stale").unwrap())
+            .collect()
+    }
+
     /// T9c: a temporary name a crashed run left (its process id reused by
-    /// this one) is stepped over, never written into nor removed.
+    /// this one) is stepped over, never written into nor removed, up to
+    /// `LAUNCHER_TEMP_ATTEMPTS` of them; the counter (its own here, so no
+    /// other test moves it) ends past every one.
     #[test]
     fn a_stale_temporary_file_is_stepped_over() {
         let dir = scratch("stale-temp");
         let launchers = dir.0.join("launchers");
-        std::fs::create_dir_all(&launchers).unwrap();
-        let next = super::LAUNCHER_TEMPS.load(std::sync::atomic::Ordering::Relaxed);
-        let stale: Vec<PathBuf> = (next..next + 3)
-            .map(|n| launchers.join(format!(".gentle-shell.{}.{n}.tmp", std::process::id())))
-            .collect();
-        for path in &stale {
-            std::fs::write(path, "stale").unwrap();
-        }
-        let shell = stream_launcher(&launcher(&dir.0, "/home"), &launchers).unwrap();
+        let stale = plant_stale(&launchers, LAUNCHER_TEMP_ATTEMPTS);
+        let counter = AtomicU64::new(0);
+        let shell =
+            stream_launcher_counting(&launcher(&dir.0, "/home"), &launchers, &counter).unwrap();
         let text = std::fs::read_to_string(&shell).unwrap();
         assert!(text.contains("export GENTLE_SHELL_HOME='/home'"), "{text}");
+        assert_eq!(
+            counter.load(Ordering::Relaxed),
+            u64::from(LAUNCHER_TEMP_ATTEMPTS) + 1
+        );
+        for path in &stale {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "stale");
+        }
+        assert_eq!(temps(&launchers).len(), stale.len());
+    }
+
+    /// One taken name more than it steps over: the write fails as taken,
+    /// writing no launcher and touching none of them.
+    #[test]
+    fn too_many_stale_temporary_files_fail_the_write() {
+        let dir = scratch("stale-temps");
+        let launchers = dir.0.join("launchers");
+        let stale = plant_stale(&launchers, LAUNCHER_TEMP_ATTEMPTS + 1);
+        let counter = AtomicU64::new(0);
+        let error =
+            stream_launcher_counting(&launcher(&dir.0, "/home"), &launchers, &counter).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(!launchers.join("gentle-shell").exists());
         for path in &stale {
             assert_eq!(std::fs::read_to_string(path).unwrap(), "stale");
         }
