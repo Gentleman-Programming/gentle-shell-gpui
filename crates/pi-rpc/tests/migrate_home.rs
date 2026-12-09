@@ -484,6 +484,47 @@ fn folders_keep_their_permission_bits() {
     set(&new.agent.join("prompts/frozen"), 0o700);
 }
 
+/// A folder whose copy had a failure under it doesn't take the source's
+/// permission bits (a read-only one would refuse the retry): it stays
+/// writable by its owner only, and a later start copies what failed into
+/// it.
+#[cfg(unix)]
+#[test]
+fn a_folder_with_a_failure_stays_writable_for_the_retry() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
+    let set = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    let scratch = Scratch::new("modes-failed");
+    let (old, new) = (scratch.old(), scratch.new_home());
+    populate(&old);
+    let frozen = old.agent.join("prompts").join("frozen");
+    write(&frozen.join("base.md"), "base");
+    let locked = frozen.join("locked.md");
+    write(&locked, "locked");
+    if !unreadable(&locked) {
+        eprintln!("skipped: running as root, chmod 000 is readable");
+        return;
+    }
+    set(&frozen, 0o500);
+    let copy = new.agent.join("prompts").join("frozen");
+
+    let first = migrate_home(&old, &new).unwrap();
+    let first_mode = mode(&copy);
+    set(&locked, 0o600);
+    let again = migrate_home(&old, &new).unwrap();
+    // Writable again, so the scratch folder can go.
+    set(&frozen, 0o700);
+    set(&copy, 0o700);
+
+    assert!(first.failed.iter().any(|(path, _)| path == &locked));
+    assert_eq!(first_mode, 0o700);
+    assert!(again.failed.is_empty(), "{:?}", again.failed);
+    assert_eq!(read(&copy.join("locked.md")), "locked");
+    assert_eq!(read(&copy.join("base.md")), "base");
+}
+
 /// What the copy leaves out on purpose is listed in the marker and the
 /// result, like a failure: a named pipe (or socket) an extension left
 /// behind, and a folder deeper than the copy goes.

@@ -41,7 +41,9 @@
 //!
 //! Files keep their permission bits (`fs::copy`) and so do the folders it
 //! creates (a private `sessions/` stays private whatever the umask); a
-//! folder the new home already had keeps its own.
+//! folder the new home already had keeps its own. A folder an entry under
+//! which failed stays its owner's only (`0700`), so a later start can still
+//! copy that entry into it, even from a read-only source folder.
 //!
 //! Nothing that exists in the new home is overwritten (the launcher config
 //! only gains the missing key) and the old home is only read. Copying, not
@@ -677,7 +679,10 @@ impl Run {
         };
         // A folder this creates gets the source's permission bits once its
         // entries are in (until then its owner can write it): a private
-        // `sessions/` stays private whatever the umask.
+        // `sessions/` stays private whatever the umask. Not when an entry
+        // under it failed: it stays its owner's only, writable for the
+        // later start that retries that entry.
+        let failures = self.failed.len();
         let created = match to.symlink_metadata() {
             Ok(_) => None,
             Err(_) => match self.create_dir(to) {
@@ -730,7 +735,9 @@ impl Run {
                 self.skip(&source, "not a file, folder or link (a socket or a pipe)");
             }
         }
-        if let Some(permissions) = created {
+        if let Some(permissions) = created
+            && self.failed.len() == failures
+        {
             keep_permissions(to, permissions);
         }
     }
