@@ -43,8 +43,12 @@
 //! full disk) is recorded and skipped; the rest, the config folder and the
 //! setup record are still attempted, and the marker lists what failed
 //! (also printed on stderr). The old home keeps all of it, so nothing is
-//! lost; it is not retried, so what the user deletes in the new home stays
-//! deleted.
+//! lost, and the app's and the server's later starts retry those entries
+//! (and only those: what the user deletes in the new home stays deleted)
+//! until each copies, its source is gone, or [`MAX_ATTEMPTS`] runs tried
+//! it, so a passing error (a file another program holds, a full disk) heals
+//! by itself. A restored tab doesn't retry; it only waits for the first run.
+//! A folder that failed part way gets what it still lacks.
 //!
 //! Crash-safe and once: each file is written under a temporary name, flushed
 //! to disk and renamed into place, so a file cut off never counts as copied;
@@ -96,6 +100,17 @@ const LOCK: &str = ".migration.lock";
 
 /// How long a start waits for another process's migration.
 const LOCK_WAIT: Duration = Duration::from_secs(10);
+
+/// How many runs in all try an entry that failed: the first and the starts
+/// after it.
+const MAX_ATTEMPTS: u64 = 5;
+
+/// What a failure was copying (its marker `tree`), so a later start retries
+/// it with the same source, destination and rules.
+const AGENT_TREE: &str = "agent";
+const CONFIG_TREE: &str = "config";
+const LEGACY_TREE: &str = "legacy";
+const SETUP_TREE: &str = "provisioned";
 
 /// A file being copied, before it is renamed into place.
 const PARTIAL: &str = ".migrating";
@@ -174,6 +189,17 @@ pub fn migrate_home_within(
     to: &HomeLayout,
     wait: Duration,
 ) -> io::Result<Migration> {
+    migrate(from, to, wait, true)
+}
+
+/// [`migrate_home_within`]; `retry`: once it ended, retry what it recorded
+/// as failed (a start does; a restored tab only needs it ended).
+fn migrate(
+    from: &HomeLayout,
+    to: &HomeLayout,
+    wait: Duration,
+    retry: bool,
+) -> io::Result<Migration> {
     let home = to
         .launcher_config
         .parent()
@@ -183,8 +209,10 @@ pub fn migrate_home_within(
         already_done: true,
         ..Migration::default()
     };
-    // Written last and atomically: once there, nothing is left to wait for.
-    if home.join(MARKER).exists() {
+    // Written last and atomically: once there, nothing is left to wait for
+    // but the retries, which never wait (another process is doing them).
+    let ended = home.join(MARKER).exists();
+    if ended && !(retry && read_json(&home.join(MARKER)).is_some_and(|m| pending(&m))) {
         return Ok(done());
     }
     std::fs::create_dir_all(&home)?;
@@ -194,43 +222,66 @@ pub fn migrate_home_within(
         .write(true)
         .open(home.join(LOCK))?;
     // Held until `lock` drops, at the end of this function.
-    let locked = acquire(&lock, wait)?;
+    let locked = match acquire(&lock, if ended { Duration::ZERO } else { wait }) {
+        Err(error) if ended && error.kind() == io::ErrorKind::TimedOut => return Ok(done()),
+        locked => locked?,
+    };
     if home.join(MARKER).exists() {
-        return Ok(done());
+        return match read_json(&home.join(MARKER)) {
+            Some(marker) if retry && pending(&marker) => Run::new(&home, locked).retry(to, &marker),
+            _ => Ok(done()),
+        };
     }
     let mut run = Run::new(&home, locked);
     if same_dir(&from.agent, &to.agent) {
         return run.finish(from);
     }
-    run.copy_tree(&from.agent, &to.agent, &|depth, name| {
-        depth == 0
-            && (AGENT_SKIP.contains(&name) || name.ends_with(".lock") || name.ends_with(".tmp"))
-    });
-    let launcher_config = from.launcher_config.clone();
-    let skip_config = |depth: usize, name: &str| {
-        name == ADOPTED_MARKER
-            || (depth == 0
-                && launcher_config.file_name().is_some_and(|n| n == name)
-                && launcher_config.parent() == Some(from.config.as_path()))
-    };
+    run.tree = AGENT_TREE;
+    run.copy_tree(&from.agent, &to.agent, &agent_skip);
+    let skip_config = config_skip(from);
     if !same_dir(&from.config, &to.config) {
+        run.tree = CONFIG_TREE;
         run.copy_tree(&from.config, &to.config, &skip_config);
     }
-    // The folder an older launcher kept beside the agent dir, unless the
-    // current one already adopted it (then it is history).
-    if let Some(legacy) = from.agent.parent().map(|parent| parent.join("gentle-ai"))
-        && legacy != from.config
-        && !from.config.join(ADOPTED_MARKER).exists()
+    if let Some(legacy) = legacy_config(from)
         && !same_dir(&legacy, &to.config)
     {
+        run.tree = LEGACY_TREE;
         run.copy_tree(&legacy, &to.config, &skip_config);
     }
-    match copy_provisioned(from, to) {
-        Ok(true) => run.wrote(&to.launcher_config),
-        Ok(false) => {}
-        Err(error) => run.fail(&from.launcher_config, error),
-    }
+    run.tree = SETUP_TREE;
+    run.provisioned(from, to);
     run.finish(from)
+}
+
+/// What the agent dir's copy leaves out: Pi's own, only at its top.
+fn agent_skip(depth: usize, name: &str) -> bool {
+    depth == 0 && (AGENT_SKIP.contains(&name) || name.ends_with(".lock") || name.ends_with(".tmp"))
+}
+
+/// What a config folder's copy leaves out: the adoption marker, and the
+/// launcher config when it sits at the folder's top (its record is merged).
+fn config_skip(from: &HomeLayout) -> impl Fn(usize, &str) -> bool + '_ {
+    move |depth: usize, name: &str| {
+        name == ADOPTED_MARKER
+            || (depth == 0
+                && from.launcher_config.file_name().is_some_and(|n| n == name)
+                && from.launcher_config.parent() == Some(from.config.as_path()))
+    }
+}
+
+/// The folder an older launcher kept beside the agent dir, unless the
+/// current one already adopted it (then it is history).
+fn legacy_config(from: &HomeLayout) -> Option<PathBuf> {
+    let legacy = from.agent.parent()?.join("gentle-ai");
+    (legacy != from.config && !from.config.join(ADOPTED_MARKER).exists()).then_some(legacy)
+}
+
+/// A marker's failures that a later start still retries.
+fn pending(marker: &Value) -> bool {
+    marker["failed"]
+        .as_array()
+        .is_some_and(|failed| failed.iter().filter_map(Failure::of).any(|f| f.retried()))
 }
 
 /// Take `lock`, waiting at most `wait`: true when held, false when the file
@@ -266,11 +317,53 @@ fn text_of(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+/// An entry that could not be copied, as the marker keeps it.
+#[derive(Debug, Clone)]
+struct Failure {
+    path: PathBuf,
+    error: String,
+    /// What it was copying (`*_TREE`); empty when unknown (never retried).
+    tree: String,
+    /// The runs that tried it.
+    attempts: u64,
+}
+
+impl Failure {
+    fn of(entry: &Value) -> Option<Self> {
+        Some(Self {
+            path: PathBuf::from(entry["path"].as_str()?),
+            error: entry["error"].as_str().unwrap_or_default().to_string(),
+            tree: entry["tree"].as_str().unwrap_or_default().to_string(),
+            attempts: entry["attempts"].as_u64().unwrap_or(MAX_ATTEMPTS),
+        })
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "path": text_of(&self.path),
+            "error": self.error,
+            "tree": self.tree,
+            "attempts": self.attempts,
+        })
+    }
+
+    /// A later start tries it again.
+    fn retried(&self) -> bool {
+        !self.tree.is_empty() && self.attempts < MAX_ATTEMPTS
+    }
+}
+
 /// One migration's progress.
 struct Run {
     home: PathBuf,
     copied: Vec<PathBuf>,
-    failed: Vec<(PathBuf, String)>,
+    failed: Vec<Failure>,
+    /// Failures of an earlier run no longer retried: kept in the marker,
+    /// not reported again.
+    given_up: Vec<Failure>,
+    /// What is being copied, and which attempt this is, for the failures.
+    tree: &'static str,
+    attempts: u64,
     /// Suffix of the temporary names: plain under the lock, with the
     /// process id without one, so two processes never write the same file.
     partial: String,
@@ -284,6 +377,9 @@ impl Run {
             home: home.to_path_buf(),
             copied: Vec::new(),
             failed: Vec::new(),
+            given_up: Vec::new(),
+            tree: "",
+            attempts: 1,
             partial: match locked {
                 true => PARTIAL.to_string(),
                 false => format!(".{}{PARTIAL}", std::process::id()),
@@ -293,7 +389,109 @@ impl Run {
     }
 
     fn fail(&mut self, path: &Path, error: impl std::fmt::Display) {
-        self.failed.push((path.to_path_buf(), error.to_string()));
+        self.failed.push(Failure {
+            path: path.to_path_buf(),
+            error: error.to_string(),
+            tree: self.tree.to_string(),
+            attempts: self.attempts,
+        });
+    }
+
+    /// Bring `from`'s setup record into `to`'s launcher config.
+    fn provisioned(&mut self, from: &HomeLayout, to: &HomeLayout) {
+        match copy_provisioned(from, to) {
+            Ok(true) => self.wrote(&to.launcher_config),
+            Ok(false) => {}
+            Err(error) => self.fail(&from.launcher_config, error),
+        }
+    }
+
+    /// Try again what an ended run (`marker`) could not copy, from the home
+    /// it names, with the rules it used: each entry until it copies, its
+    /// source is gone, or [`MAX_ATTEMPTS`] runs tried it. Only what is still
+    /// missing is written; the marker is rewritten with what still fails.
+    fn retry(mut self, to: &HomeLayout, marker: &Value) -> io::Result<Migration> {
+        let path = |key: &str| PathBuf::from(marker[key].as_str().unwrap_or_default());
+        let from = HomeLayout {
+            agent: path("agent"),
+            config: path("config"),
+            launcher_config: path("launcherConfig"),
+        };
+        let skip_config = config_skip(&from);
+        let legacy = from.agent.parent().map(|parent| parent.join("gentle-ai"));
+        let failed = marker["failed"].as_array().cloned().unwrap_or_default();
+        for failure in failed.iter().filter_map(Failure::of) {
+            if !failure.retried() {
+                self.given_up.push(failure);
+                continue;
+            }
+            match failure.path.symlink_metadata() {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                _ => {}
+            }
+            self.attempts = failure.attempts + 1;
+            let source = failure.path.as_path();
+            match failure.tree.as_str() {
+                AGENT_TREE => {
+                    self.tree = AGENT_TREE;
+                    self.retry_in(&from.agent, &to.agent, source, &agent_skip);
+                }
+                CONFIG_TREE => {
+                    self.tree = CONFIG_TREE;
+                    self.retry_in(&from.config, &to.config, source, &skip_config);
+                }
+                LEGACY_TREE => {
+                    self.tree = LEGACY_TREE;
+                    if let Some(legacy) = &legacy {
+                        self.retry_in(legacy, &to.config, source, &skip_config);
+                    }
+                }
+                SETUP_TREE => {
+                    self.tree = SETUP_TREE;
+                    self.provisioned(&from, to);
+                }
+                _ => self.given_up.push(failure.clone()),
+            }
+        }
+        let mut migration = self.finish(&from)?;
+        migration.already_done = true;
+        Ok(migration)
+    }
+
+    /// Copy again `source`, an entry of the tree `root` (copied to `to`)
+    /// that failed: a folder's missing entries, or the entry when missing.
+    fn retry_in(
+        &mut self,
+        root: &Path,
+        to: &Path,
+        source: &Path,
+        skip: &dyn Fn(usize, &str) -> bool,
+    ) {
+        let Ok(rest) = source.strip_prefix(root) else {
+            return;
+        };
+        let dest = to.join(rest);
+        let kind = match source.symlink_metadata() {
+            Ok(meta) => meta.file_type(),
+            Err(error) => return self.fail(source, error),
+        };
+        let missing = dest.symlink_metadata().is_err();
+        let name = source
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let parent = dest.parent().unwrap_or(to);
+        if kind.is_symlink() {
+            if missing {
+                self.copy_link(root, source, parent, &dest, &name);
+            }
+        } else if kind.is_dir() {
+            if missing || dest.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                self.copy_missing(root, source, &dest, rest.components().count(), skip);
+            }
+        } else if missing {
+            self.copy_file(source, parent, &dest, &name);
+        }
     }
 
     /// `path` was written: its folder (and the ones created for it) get
@@ -427,9 +625,10 @@ impl Run {
             sync_dir(dir);
         }
         let failed: Vec<Value> = self
-            .failed
+            .given_up
             .iter()
-            .map(|(path, error)| json!({"path": text_of(path), "error": error}))
+            .chain(&self.failed)
+            .map(Failure::to_json)
             .collect();
         let marker = json!({
             "agent": text_of(&from.agent),
@@ -441,7 +640,11 @@ impl Run {
         sync_dir(&self.home);
         Ok(Migration {
             copied: self.copied,
-            failed: self.failed,
+            failed: self
+                .failed
+                .into_iter()
+                .map(|failure| (failure.path, failure.error))
+                .collect(),
             already_done: false,
         })
     }
@@ -613,7 +816,7 @@ pub fn migrated_session(path: &Path) -> PathBuf {
 
 /// [`migrated_session`] from the home `from` into `to`.
 pub fn migrated_session_from(from: &HomeLayout, to: &HomeLayout, path: &Path) -> PathBuf {
-    if let Err(error) = reported(migrate_home(from, to)) {
+    if let Err(error) = reported(migrate(from, to, LOCK_WAIT, false)) {
         eprintln!("could not copy the previous Gentle Shell home: {error}");
     }
     migrated_session_in(to, path)

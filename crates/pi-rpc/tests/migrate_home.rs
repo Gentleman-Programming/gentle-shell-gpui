@@ -593,14 +593,64 @@ fn an_unreadable_file_is_recorded_and_the_rest_still_comes() {
             .exists()
     );
 
-    // A later start neither retries it nor brings back what the user deleted.
+    // Readable again (the lock or the antivirus let go): a restored tab
+    // doesn't retry it, it resumes the old copy.
     std::fs::remove_file(new.agent.join("models.json")).unwrap();
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(migrated_session_from(&old, &new, &locked), locked);
+    assert!(!dest.exists());
+    // A later start retries what failed, and only that: what the user
+    // deleted stays deleted.
     let again = migrate_home(&old, &new).unwrap();
     assert!(again.already_done);
-    assert!(again.copied.is_empty(), "{:?}", again.copied);
+    assert_eq!(again.copied, vec![dest.clone()]);
+    assert!(again.failed.is_empty(), "{:?}", again.failed);
+    assert_eq!(read(&dest), "{}\n");
     assert!(!new.agent.join("models.json").exists());
-    assert!(!dest.exists());
+    assert_eq!(marker(&new)["failed"], json!([]));
+    assert_eq!(migrated_session_from(&old, &new, &locked), dest);
+    // Nothing left to retry.
+    let third = migrate_home(&old, &new).unwrap();
+    assert!(third.already_done);
+    assert!(third.copied.is_empty(), "{:?}", third.copied);
+}
+
+/// Retried at the next starts until it copies, its source is gone, or five
+/// starts in all tried it.
+#[cfg(unix)]
+#[test]
+fn a_failed_copy_is_retried_a_bounded_number_of_times() {
+    let scratch = Scratch::new("retry-bound");
+    let (old, new) = (scratch.old(), scratch.new_home());
+    populate(&old);
+    let locked = old.agent.join("sessions/--work-app--/locked.jsonl");
+    write(&locked, "{}\n");
+    let gone = old.agent.join("sessions/--work-app--/gone.jsonl");
+    write(&gone, "{}\n");
+    if !unreadable(&locked) || !unreadable(&gone) {
+        eprintln!("skipped: running as root, chmod 000 is readable");
+        return;
+    }
+    let first = migrate_home(&old, &new).unwrap();
+    assert_eq!(first.failed.len(), 2, "{:?}", first.failed);
+    // One of them is deleted from the old home: no longer retried.
+    std::fs::remove_file(&gone).unwrap();
+
+    let retries: Vec<_> = (0..8).map(|_| migrate_home(&old, &new).unwrap()).collect();
+
+    let failing: Vec<usize> = retries.iter().map(|run| run.failed.len()).collect();
+    assert_eq!(failing, [1, 1, 1, 1, 0, 0, 0, 0]);
+    assert!(retries.iter().all(|run| run.already_done));
+    let failed = marker(&new)["failed"].clone();
+    assert_eq!(failed.as_array().unwrap().len(), 1, "{failed}");
+    assert!(
+        failed[0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("locked.jsonl")
+    );
+    assert_eq!(failed[0]["attempts"], 5);
+    assert!(!new.agent.join("sessions/--work-app--/gone.jsonl").exists());
 }
 
 #[test]
