@@ -51,10 +51,6 @@ pub const ID_PREFIX: &str = "dictation:";
 /// model, so its error says which model failed.
 const DOWNLOAD: &str = "download:";
 
-/// What a change of the preferred languages' action is: its refusal
-/// ends the list waited for.
-const CHANGE_PREFERRED: &str = "change:preferred";
-
 /// What a take's transcription's action is, before its number.
 const MIC: &str = "mic:";
 
@@ -138,11 +134,6 @@ pub struct Dictation {
     /// Whether the catalog came (it stays once it did): until then a
     /// chosen model's languages are on their way, not unknown.
     catalog_known: bool,
-    /// The preferred languages last sent and not yet said back by the
-    /// server: the next change builds on them, so two quick changes both
-    /// count. It ends with a status that lists them, their refusal, or the
-    /// server going.
-    pending_preferred: Option<Vec<String>>,
     /// What went wrong with the last request, if anything.
     problem: Option<Problem>,
     /// Models asked for that aren't downloaded yet. Each leaves once a
@@ -188,17 +179,6 @@ impl Dictation {
     /// Whether the server's catalog came.
     pub fn catalog_known(&self) -> bool {
         self.catalog_known
-    }
-
-    /// The preferred languages as they will stand: the ones last sent
-    /// while the server hasn't said them back, else the server's.
-    pub fn preferred_languages(&self) -> Vec<String> {
-        self.pending_preferred.clone().unwrap_or_else(|| {
-            self.status
-                .as_ref()
-                .map(|status| status.settings.preferred_languages.clone())
-                .unwrap_or_default()
-        })
     }
 
     /// Why the server refused the last request, or couldn't do it.
@@ -251,9 +231,6 @@ impl Dictation {
     fn take_status(&mut self, status: DictationStatus) {
         self.requested
             .retain(|id| !status.installed.iter().any(|installed| installed == id));
-        if self.pending_preferred.as_ref() == Some(&status.settings.preferred_languages) {
-            self.pending_preferred = None;
-        }
         if let Some(known) = &self.devices_asked
             && (status.devices != *known || status.download.is_none())
         {
@@ -324,9 +301,6 @@ impl Dictation {
         if action == "devices" {
             self.devices_asked = None;
         }
-        if action == CHANGE_PREFERRED {
-            self.pending_preferred = None;
-        }
         if let Some(model) = action.strip_prefix(DOWNLOAD) {
             if self.cancelled.remove(model) {
                 return;
@@ -365,15 +339,6 @@ pub fn refresh(cx: &mut App) {
 /// the server answers with the new state, to every app on this machine.
 pub fn change(change: Value, cx: &mut App) {
     tell(wire::set_dictation(change), "change", cx);
-}
-
-/// Prefer `languages` from now on, in their order: until the server says
-/// them back they are what the page shows and the next change builds on.
-pub fn change_preferred(languages: Vec<String>, cx: &mut App) {
-    let message = wire::set_dictation(json!({ "preferredLanguages": languages }));
-    if tell(message, CHANGE_PREFERRED, cx) {
-        cx.default_global::<Dictation>().pending_preferred = Some(languages);
-    }
 }
 
 /// Load the chosen model now, in the background.
@@ -748,8 +713,8 @@ pub(crate) fn connected(connection: &pi_rpc::remote::Connection) {
 
 /// This machine's server went: nothing is known of its dictation, and
 /// nothing asked of it is waited for any more (models asked for, a device
-/// list, the errors a Cancel brings, preferred languages sent). The catalog and the last problem
-/// stay: the page says the server isn't answering.
+/// list, the errors a Cancel brings). The catalog and the last problem stay:
+/// the page says the server isn't answering.
 pub(crate) fn lost(cx: &mut App) {
     if !cx.has_global::<Dictation>() {
         return;
@@ -759,7 +724,6 @@ pub(crate) fn lost(cx: &mut App) {
     dictation.requested.clear();
     dictation.cancelled.clear();
     dictation.devices_asked = None;
-    dictation.pending_preferred = None;
     // A text awaited from the server that went won't come. A take still
     // recording goes on: stopping it says the server isn't there.
     if matches!(dictation.takes.now(), Take::Transcribing(_)) {

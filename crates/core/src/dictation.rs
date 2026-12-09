@@ -2,10 +2,9 @@
 //! rate, languages and a download's progress read, which sentence says how
 //! the engine stands, the CPU threads stepper's bounds, and which actions
 //! each state allows; and the Language page's: a language code's name in
-//! the interface language ([`language_name`]), the lists it offers
-//! ([`language_choices`], [`preferred_additions`]) and whether preferred
-//! languages can be chosen ([`preferred_state`]) and whether the chosen
-//! model's languages are known yet ([`model_languages`]). The settings and the
+//! the interface language ([`language_name`]), the list it offers
+//! ([`language_choices`]) and whether the chosen model's languages are
+//! known yet ([`model_languages`]). The settings and the
 //! state themselves are the server's (`pi_rpc::remote::dictation`); the app
 //! mirrors the state here as [`Phase`] so these rules stay free of the
 //! protocol.
@@ -228,14 +227,6 @@ pub fn cancel_downloads(downloading: bool, waiting: bool, connected: bool) -> bo
     connected && (downloading || waiting)
 }
 
-/// The language identification model's download target: the server fetches
-/// it on its own the first time preferred languages are saved, and the
-/// catalog doesn't list it, so the page names it itself.
-pub const LANGID_TARGET: &str = "lang-id-voxlingua107-ecapa-q8_0";
-
-/// Its download size (VoxLingua107 ECAPA, Q8_0), as the server pins it.
-pub const LANGID_BYTES: u64 = 26_693_632;
-
 /// Each language code the catalog's models use, with its name in English
 /// and in Spanish (the interface's languages).
 const LANGUAGE_NAMES: &[(&str, &str, &str)] = &[
@@ -404,52 +395,6 @@ pub fn language_choices(codes: &[String], keep: &[String], ui: &str) -> Vec<Lang
     }
     choices.sort_by_cached_key(|choice| (sort_key(&choice.name), choice.code.clone()));
     choices
-}
-
-/// What Add language offers: the model's languages not preferred yet.
-pub fn preferred_additions(
-    codes: &[String],
-    preferred: &[String],
-    ui: &str,
-) -> Vec<LanguageChoice> {
-    let open: Vec<String> = codes
-        .iter()
-        .filter(|code| !preferred.contains(code))
-        .cloned()
-        .collect();
-    language_choices(&open, &[], ui)
-}
-
-/// Whether preferred languages can be chosen now, or why not.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PreferredState {
-    /// Automatic detection with a model that takes a language hint.
-    Open,
-    /// No model chosen (or the catalog doesn't know it yet).
-    NoModel,
-    /// The model detects the language on its own: a hint changes nothing.
-    DetectsAlone,
-    /// A fixed language is chosen: detection doesn't run.
-    Fixed,
-}
-
-/// Whether preferred languages apply: a chosen model that takes a language
-/// hint (`loaded_hint`, what the loaded model's worker found, wins over
-/// `catalog_hint`, what the catalog says of the chosen model; neither known
-/// counts as no model) and Automatic (`automatic`).
-pub fn preferred_state(
-    model_chosen: bool,
-    loaded_hint: Option<bool>,
-    catalog_hint: Option<bool>,
-    automatic: bool,
-) -> PreferredState {
-    match loaded_hint.or(catalog_hint) {
-        _ if !model_chosen => PreferredState::NoModel,
-        None => PreferredState::NoModel,
-        Some(false) => PreferredState::DetectsAlone,
-        Some(true) if !automatic => PreferredState::Fixed,
-        Some(true) => PreferredState::Open,
-    }
 }
 
 /// Whether the active model's languages can be listed yet.
@@ -1375,56 +1320,6 @@ mod tests {
             "a kept language the model lists shows once"
         );
         assert!(language_choices(&[], &[], "en").is_empty());
-    }
-
-    /// S13: Add language offers only the model's languages not preferred
-    /// yet.
-    #[test]
-    fn add_language_offers_the_model_languages_not_preferred_yet() {
-        let model = codes(&["en", "es", "fr"]);
-        let offered = |preferred: &[&str]| {
-            preferred_additions(&model, &codes(preferred), "en")
-                .into_iter()
-                .map(|choice| choice.code)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(offered(&[]), ["en", "fr", "es"]);
-        assert_eq!(offered(&["es", "de"]), ["en", "fr"]);
-        assert!(offered(&["es", "en", "fr"]).is_empty());
-    }
-
-    /// S13: preferred languages apply with a chosen model that takes a
-    /// hint and Automatic; the loaded model's capability wins over the
-    /// catalog's word; otherwise they say why not.
-    #[test]
-    fn preferred_languages_open_only_with_automatic_and_a_model_that_takes_a_hint() {
-        use PreferredState::*;
-        assert_eq!(preferred_state(true, None, Some(true), true), Open);
-        assert_eq!(preferred_state(true, Some(true), Some(false), true), Open);
-        assert_eq!(
-            preferred_state(true, Some(false), Some(true), true),
-            DetectsAlone
-        );
-        assert_eq!(preferred_state(true, None, Some(false), true), DetectsAlone);
-        assert_eq!(preferred_state(true, None, Some(true), false), Fixed);
-        assert_eq!(
-            preferred_state(true, None, Some(false), false),
-            DetectsAlone,
-            "a model that detects alone says so, fixed or not"
-        );
-        assert_eq!(preferred_state(false, None, None, true), NoModel);
-        assert_eq!(
-            preferred_state(false, Some(true), Some(true), true),
-            NoModel
-        );
-        assert_eq!(preferred_state(true, None, None, true), NoModel);
-    }
-
-    /// The language identification model reads as the page says it.
-    #[test]
-    fn the_language_identification_model_size_reads_as_the_catalog_sizes_do() {
-        assert_eq!(model_size(LANGID_BYTES), "25.5 MB");
-        assert_eq!(LANGID_TARGET, "lang-id-voxlingua107-ecapa-q8_0");
     }
 
     fn bound(keys: &str, action: &str, context: Option<&str>) -> DefaultKey {

@@ -409,7 +409,7 @@ impl SettingsPage {
                 "settings-nav-dictation-language",
                 "settings.nav.dictation.language",
                 "settings.nav.dictation.language.description",
-                "dictation spoken language languages automatic detect detection preferred style verbatim clean filler",
+                "dictation spoken language languages automatic detect detection style verbatim clean filler",
             ),
             Self::DictationInput => (
                 C::Dictation,
@@ -1034,7 +1034,6 @@ mod tests {
             ("unload", SettingsPage::DictationPerformance),
             ("dictation threads", SettingsPage::DictationPerformance),
             ("verbatim", SettingsPage::DictationLanguage),
-            ("preferred languages", SettingsPage::DictationLanguage),
             ("dictation language", SettingsPage::DictationLanguage),
             ("spoken language", SettingsPage::DictationLanguage),
             ("microphone", SettingsPage::DictationInput),

@@ -1,8 +1,8 @@
 //! Dictation's pages, each under what applies to all of them (the server
 //! hasn't answered, or why it refused): Models (the engine and the model
 //! catalog), Performance (the device, how long the model stays loaded and
-//! how it stands), Language (the spoken language, preferred languages and
-//! the text style), Input (the composer's shortcut and the recording Test)
+//! how it stands), Language (the spoken language and the text style),
+//! Input (the composer's shortcut and the recording Test)
 //! and Bubble (a live preview of the recording bubble, its wave and color,
 //! its size, shape and what it shows).
 
@@ -24,7 +24,6 @@ pub(super) fn render(
             .child(view.dictation_keep_section(cx)),
         SettingsPage::DictationLanguage => stack
             .child(view.dictation_language_section(cx))
-            .child(view.dictation_preferred_section(cx))
             .child(view.dictation_style_section(cx)),
         SettingsPage::DictationInput => stack
             .child(view.dictation_shortcut_section(cx))

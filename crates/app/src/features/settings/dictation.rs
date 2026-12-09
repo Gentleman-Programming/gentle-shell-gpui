@@ -5,11 +5,10 @@
 //! downloads for all, as the server cancels them together); the device
 //! (Automatic, each GPU the engine found, or the CPU with a thread cap);
 //! how long the model stays loaded and how it stands now (Load now,
-//! Unload); the text style (the spoken and preferred languages are
+//! Unload); the text style (the spoken language is
 //! `dictation_language.rs`'s); a Test that records from the microphone,
 //! transcribes through the composer's own path and shows the text with how
-//! long it took and in which language (the recording bubble's look is
-//! `dictation_bubble.rs`'s). Everything else here is this machine's
+//! long it took (the recording bubble's look is `dictation_bubble.rs`'s). Everything else here is this machine's
 //! server's (`features::dictation`): the page shows what it last said and
 //! asks it to change, and every answer redraws it. Except the Shortcut,
 //! the composer's own keys (`dictation::shortcut`), and the bubble's look,
@@ -202,7 +201,6 @@ impl SettingsView {
             .collect::<Vec<_>>();
         section
             .children(rows)
-            .children(status.as_ref().and_then(|s| langid_progress(s, cx)))
             .when(can_cancel, |section| {
                 section.child(
                     actions().child(
@@ -709,7 +707,6 @@ impl SettingsView {
                     .on_click(move |_, _, cx| dictation::press(page, Taker::Test, cx)),
             ),
         };
-        let ui_language = language::code(cx);
         let result = tested.map(|tested| {
             let text = if tested.text.trim().is_empty() {
                 language::text(cx, "settings.dictation.test.empty")
@@ -719,11 +716,6 @@ impl SettingsView {
             let latency = language::text(cx, "settings.dictation.test.latency")
                 .replace("{ms}", &tested.ms.to_string())
                 .replace("{audio}", &rules::seconds(tested.audio_ms));
-            // The language the model was told, when the server says it.
-            let spoken = tested.language.as_ref().map(|code| {
-                language::text(cx, "settings.dictation.test.language")
-                    .replace("{}", &rules::language_name(code, &ui_language))
-            });
             v_flex()
                 .gap_1p5()
                 .pt_2()
@@ -738,19 +730,7 @@ impl SettingsView {
                         .text_color(ui::fg())
                         .child(text),
                 )
-                .child(
-                    h_flex()
-                        .gap_x_1()
-                        .flex_wrap()
-                        .text_xs()
-                        .text_color(ui::muted())
-                        .child(latency)
-                        .children(spoken.map(|spoken| {
-                            div()
-                                .debug_selector(|| "dictation-test-language".into())
-                                .child(format!("· {spoken}"))
-                        })),
-                )
+                .child(div().text_xs().text_color(ui::muted()).child(latency))
         });
         section_described(
             IconName::Mic,
@@ -976,29 +956,6 @@ fn model_row(
         .children(progress)
 }
 
-/// The language identification model's download while it comes: the
-/// catalog doesn't list it (the server fetches it once preferred languages
-/// are saved), so its line is named here.
-pub(super) fn langid_progress(status: &DictationStatus, cx: &App) -> Option<Div> {
-    let download = status
-        .download
-        .as_ref()
-        .filter(|d| d.target == rules::LANGID_TARGET)?;
-    Some(
-        div()
-            .debug_selector(|| "dictation-langid-progress".into())
-            .w_full()
-            .py_2()
-            .child(progress(
-                language::text(cx, "settings.dictation.preferred.langid_downloading").replace(
-                    "{}",
-                    &rules::download_progress(download.done, download.total),
-                ),
-                rules::download_fraction(download.done, download.total),
-            )),
-    )
-}
-
 /// A download's line: a small spinner, what it is and how far, and a bar
 /// once its size is known.
 pub(super) fn progress(text: String, fraction: Option<f32>) -> Div {
@@ -1182,7 +1139,7 @@ mod tests {
     use gpui_kit::{TestAppContext, px, size};
     use pi_rpc::remote::dictation::{
         CatalogEntry, Device, DeviceStatus, DictationSettings, DictationStatus, DownloadStatus,
-        EngineState, LangidStatus, LoadedStatus,
+        EngineState, LoadedStatus,
     };
     use pi_rpc::remote::relay as wire;
 
@@ -1203,21 +1160,18 @@ mod tests {
         }
     }
 
-    /// What the server says in these tests: whisper base active (it takes
-    /// a language hint), downloaded and loaded on the CPU with a fallback,
-    /// a download under way, a GPU found, Automatic with two preferred
-    /// languages (one the model doesn't offer).
+    /// What the server says in these tests: whisper base active,
+    /// downloaded and loaded on the CPU with a fallback, a download under
+    /// way, a GPU found, Automatic.
     fn a_status() -> DictationStatus {
         DictationStatus {
             settings: DictationSettings {
                 model: Some("whisper-base".into()),
                 device: Device::Cpu(Some(4)),
                 language: None,
-                preferred_languages: vec!["es".into(), "pt-BR".into()],
                 ..DictationSettings::default()
             },
             state: EngineState::Loaded,
-            capabilities: None,
             installed: vec!["whisper-base".into()],
             download: Some(DownloadStatus {
                 target: "parakeet".into(),
@@ -1241,20 +1195,15 @@ mod tests {
         }
     }
 
-    /// The catalog: whisper base and small take a hint, Parakeet doesn't.
+    /// The catalog: whisper base, Parakeet and whisper small.
     fn a_catalog() -> Vec<CatalogEntry> {
-        let hint = |mut entry: CatalogEntry| {
-            entry.language_hint = true;
-            entry.language_id = true;
-            entry
-        };
         vec![
-            hint(model("whisper-base", "Whisper base (Q5_K_M)")),
+            model("whisper-base", "Whisper base (Q5_K_M)"),
             model(
                 "parakeet",
                 "Parakeet TDT 0.6B v3, twenty-five European languages (Q4_K_M)",
             ),
-            hint(model("whisper-small", "Whisper small (Q5_K_M)")),
+            model("whisper-small", "Whisper small (Q5_K_M)"),
         ]
     }
 
@@ -1291,12 +1240,7 @@ mod tests {
         ),
         (
             SettingsPage::DictationLanguage,
-            &[
-                "dictation-language-select",
-                "dictation-preferred-add",
-                "dictation-preferred-remove-0",
-                "dictation-preferred-remove-1",
-            ],
+            &["dictation-language-select"],
         ),
         (
             SettingsPage::DictationInput,
@@ -1322,8 +1266,7 @@ mod tests {
 
     /// S14: each Dictation page keeps its actions inside the window, narrow
     /// or wide, at 80, 100 and 150 % interface size, with a long model
-    /// name, a download under way, a CPU fallback and preferred languages
-    /// on screen.
+    /// name, a download under way and a CPU fallback on screen.
     #[gpui::test]
     fn every_page_keeps_its_actions_inside_narrow_and_wide_windows(cx: &mut TestAppContext) {
         use crate::features::workspace::{isolated_with_shell, settings_capture_window};
@@ -1501,177 +1444,6 @@ mod tests {
         assert_eq!(change_in(next(&received)), json!({"language": null}));
     }
 
-    /// S13: with Automatic and a model that takes a hint, a language added
-    /// is saved after the others and a removed one leaves the list; with a
-    /// model that detects alone (the catalog's word, or the loaded model's
-    /// capability over it), a fixed language or no model, a note says why
-    /// and removing does nothing.
-    #[gpui::test]
-    fn preferred_languages_save_and_close_with_their_reason(cx: &mut TestAppContext) {
-        use super::super::dictation_language::{prefer_language, unprefer_language};
-        use crate::features::dictation;
-        use crate::features::workspace::{isolated_with_shell, settings_capture_window};
-        use pi_rpc::remote::dictation::LanguageAbilities;
-        use serde_json::json;
-        if isolated_with_shell(
-            "features::settings::dictation::tests::preferred_languages_save_and_close_with_their_reason",
-            false,
-        ) {
-            return;
-        }
-        let (settings, mut cx) = settings_capture_window(cx);
-        cx.simulate_resize(size(px(1280.), px(1400.)));
-        let received = cx.update(|_, cx| dictation::fake_server(cx));
-        let draw = |status: &DictationStatus, cx: &mut gpui_kit::VisualTestContext| {
-            let status = status.clone();
-            cx.update(|window, cx| {
-                say(&status, cx);
-                settings.update(cx, |this, cx| {
-                    this.navigate_to(SettingsPage::DictationLanguage, cx)
-                });
-                let _ = window.draw(cx);
-            });
-            while received
-                .recv_timeout(std::time::Duration::from_millis(300))
-                .is_ok()
-            {}
-        };
-        let open = a_status();
-        draw(&open, &mut cx);
-        assert!(cx.debug_bounds("dictation-preferred-note").is_none());
-        cx.update(|_, cx| prefer_language("en".into(), cx));
-        assert_eq!(
-            change_in(next(&received)),
-            json!({"preferredLanguages": ["es", "pt-BR", "en"]})
-        );
-        cx.update(|_, cx| prefer_language("es".into(), cx));
-        assert!(quiet(&received), "preferred already");
-        // The remove button of the first, clicked.
-        let at = cx
-            .debug_bounds("dictation-preferred-remove-0")
-            .unwrap()
-            .center();
-        cx.simulate_click(at, gpui_kit::Modifiers::default());
-        assert_eq!(
-            change_in(next(&received)),
-            json!({"preferredLanguages": ["pt-BR", "en"]}),
-            "built on the addition sent before"
-        );
-        // The server says the list back.
-        let mut echoed = a_status();
-        echoed.settings.preferred_languages = ["pt-BR", "en"].map(String::from).to_vec();
-        draw(&echoed, &mut cx);
-
-        let mut parakeet = a_status();
-        parakeet.settings.model = Some("parakeet".into());
-        let mut told_no = a_status();
-        told_no.capabilities = Some(LanguageAbilities {
-            language_hint: false,
-            language_id: false,
-        });
-        let mut fixed = a_status();
-        fixed.settings.language = Some("es".into());
-        let mut none = a_status();
-        none.settings.model = None;
-        for (why, status) in [
-            ("parakeet", parakeet),
-            ("loaded model takes no hint", told_no),
-            ("fixed", fixed),
-            ("no model", none),
-        ] {
-            draw(&status, &mut cx);
-            assert!(
-                cx.debug_bounds("dictation-preferred-note").is_some(),
-                "{why}"
-            );
-            let at = cx
-                .debug_bounds("dictation-preferred-remove-0")
-                .unwrap()
-                .center();
-            cx.simulate_click(at, gpui_kit::Modifiers::default());
-            assert!(quiet(&received), "{why}: removing does nothing");
-        }
-        // Removing from the list saves what is left.
-        draw(&open, &mut cx);
-        cx.update(|_, cx| unprefer_language("pt-BR", cx));
-        assert_eq!(
-            change_in(next(&received)),
-            json!({"preferredLanguages": ["es"]})
-        );
-    }
-
-    /// T9b follow-up: two quick Add language clicks are both kept: the
-    /// second adds to the first one sent, not to the list the server last
-    /// echoed; a stale echo doesn't lose a pending one; once the server
-    /// says the list, or refuses it, its word counts again.
-    #[gpui::test]
-    fn two_quick_additions_are_both_kept(cx: &mut TestAppContext) {
-        use super::super::dictation_language::{prefer_language, unprefer_language};
-        use crate::features::dictation;
-        use crate::features::workspace::{isolated_with_shell, settings_capture_window};
-        use serde_json::json;
-        if isolated_with_shell(
-            "features::settings::dictation::tests::two_quick_additions_are_both_kept",
-            false,
-        ) {
-            return;
-        }
-        let (settings, mut cx) = settings_capture_window(cx);
-        let received = cx.update(|_, cx| dictation::fake_server(cx));
-        cx.update(|window, cx| {
-            say(&a_status(), cx);
-            settings.update(cx, |this, cx| {
-                this.navigate_to(SettingsPage::DictationLanguage, cx)
-            });
-            let _ = window.draw(cx);
-        });
-        while received
-            .recv_timeout(std::time::Duration::from_millis(300))
-            .is_ok()
-        {}
-        cx.update(|_, cx| prefer_language("en".into(), cx));
-        cx.update(|_, cx| prefer_language("fr".into(), cx));
-        assert_eq!(
-            change_in(next(&received)),
-            json!({"preferredLanguages": ["es", "pt-BR", "en"]})
-        );
-        assert_eq!(
-            change_in(next(&received)),
-            json!({"preferredLanguages": ["es", "pt-BR", "en", "fr"]}),
-            "the second keeps the first"
-        );
-        // The echo of the first comes: the second is still on its way.
-        let mut first = a_status();
-        first.settings.preferred_languages = ["es", "pt-BR", "en"].map(String::from).to_vec();
-        cx.update(|_, cx| say(&first, cx));
-        cx.update(|_, cx| unprefer_language("es", cx));
-        assert_eq!(
-            change_in(next(&received)),
-            json!({"preferredLanguages": ["pt-BR", "en", "fr"]})
-        );
-        // The server says the list: its word counts.
-        let mut both = a_status();
-        both.settings.preferred_languages = ["pt-BR", "en", "fr"].map(String::from).to_vec();
-        cx.update(|_, cx| say(&both, cx));
-        cx.update(|_, cx| prefer_language("de".into(), cx));
-        assert_eq!(
-            change_in(next(&received)),
-            json!({"preferredLanguages": ["pt-BR", "en", "fr", "de"]})
-        );
-        // Refused: the list the server holds counts again.
-        cx.update(|_, cx| {
-            assert!(dictation::heard(
-                &json!({"type": "error", "id": "dictation:change:preferred", "message": "too many"}),
-                cx
-            ));
-        });
-        cx.update(|_, cx| prefer_language("it".into(), cx));
-        assert_eq!(
-            change_in(next(&received)),
-            json!({"preferredLanguages": ["pt-BR", "en", "fr", "it"]})
-        );
-    }
-
     /// T9b follow-up: with a model chosen, the Language page waits for
     /// the catalog with a neutral line, never "choose a model"; once the
     /// catalog comes the list opens. With no model chosen it says so.
@@ -1701,148 +1473,17 @@ mod tests {
         });
         draw(&mut cx);
         assert!(cx.debug_bounds("dictation-language-loading").is_some());
-        assert!(cx.debug_bounds("dictation-preferred-loading").is_some());
-        assert!(
-            cx.debug_bounds("dictation-preferred-note").is_none(),
-            "no reason while it loads"
-        );
         cx.update(|_, cx| {
             assert!(dictation::heard(&wire::dictation_catalog(&a_catalog()), cx));
         });
         draw(&mut cx);
         assert!(cx.debug_bounds("dictation-language-loading").is_none());
-        assert!(cx.debug_bounds("dictation-preferred-loading").is_none());
-        assert!(
-            cx.debug_bounds("dictation-preferred-note").is_none(),
-            "open"
-        );
-        // No model chosen: that is the reason.
+        // No model chosen: nothing is loading (the hint asks for a model).
         let mut none = a_status();
         none.settings.model = None;
         cx.update(|_, cx| say(&none, cx));
         draw(&mut cx);
         assert!(cx.debug_bounds("dictation-language-loading").is_none());
-        assert!(cx.debug_bounds("dictation-preferred-note").is_some());
-    }
-
-    /// S13: the language identification model's download, which the
-    /// catalog doesn't list, is named on Language and on Models.
-    #[gpui::test]
-    fn the_language_identification_download_is_named(cx: &mut TestAppContext) {
-        use crate::features::workspace::{isolated_with_shell, settings_capture_window};
-        if isolated_with_shell(
-            "features::settings::dictation::tests::the_language_identification_download_is_named",
-            false,
-        ) {
-            return;
-        }
-        let (settings, mut cx) = settings_capture_window(cx);
-        cx.simulate_resize(size(px(1280.), px(1400.)));
-        let mut status = a_status();
-        cx.update(|_, cx| say(&status, cx));
-        for page in [
-            SettingsPage::DictationLanguage,
-            SettingsPage::DictationModels,
-        ] {
-            cx.update(|window, cx| {
-                settings.update(cx, |this, cx| this.navigate_to(page, cx));
-                let _ = window.draw(cx);
-            });
-            assert!(cx.debug_bounds("dictation-langid-progress").is_none());
-        }
-        status.download = Some(DownloadStatus {
-            target: gentle_core::dictation::LANGID_TARGET.into(),
-            done: 5_000_000,
-            total: gentle_core::dictation::LANGID_BYTES,
-        });
-        cx.update(|_, cx| say(&status, cx));
-        for page in [
-            SettingsPage::DictationLanguage,
-            SettingsPage::DictationModels,
-        ] {
-            cx.update(|window, cx| {
-                settings.update(cx, |this, cx| this.navigate_to(page, cx));
-                let _ = window.draw(cx);
-            });
-            assert!(
-                cx.debug_bounds("dictation-langid-progress").is_some(),
-                "{page:?}"
-            );
-        }
-        // Cancel downloads stops it too.
-        assert!(cx.debug_bounds("dictation-cancel-downloads").is_some());
-    }
-
-    /// S13: the Test's result names the language the model was told, when
-    /// the server says it.
-    #[gpui::test]
-    fn the_test_shows_the_language_used(cx: &mut TestAppContext) {
-        use crate::features::dictation::{self, Taker};
-        use crate::features::workspace::{isolated_with_shell, settings_capture_window};
-        use pi_rpc::remote::dictation::DictationText;
-        if isolated_with_shell(
-            "features::settings::dictation::tests::the_test_shows_the_language_used",
-            false,
-        ) {
-            return;
-        }
-        let (settings, mut cx) = settings_capture_window(cx);
-        cx.simulate_resize(size(px(1280.), px(1400.)));
-        let received = cx.update(|_, cx| dictation::fake_server(cx));
-        let page = settings.entity_id();
-        cx.update(|window, cx| {
-            say(&a_status(), cx);
-            settings.update(cx, |this, cx| {
-                this.navigate_to(SettingsPage::DictationInput, cx)
-            });
-            let _ = window.draw(cx);
-        });
-        for language in [None, Some("es".to_string())] {
-            // What the page asked before this take (status, catalog).
-            while received
-                .recv_timeout(std::time::Duration::from_millis(300))
-                .is_ok()
-            {}
-            cx.update(|_, cx| {
-                assert!(dictation::start_heard(
-                    page,
-                    Taker::Test,
-                    vec![0.2; 1_600],
-                    cx
-                ));
-            });
-            let mut ids = Vec::new();
-            cx.update(|_, cx| dictation::stop(cx));
-            cx.run_until_parked();
-            while let Some(message) = next(&received) {
-                let action = message["action"].as_str().unwrap_or_default().to_string();
-                ids.push(message["id"].as_str().unwrap_or_default().to_string());
-                if action == "transcribe" {
-                    break;
-                }
-            }
-            let transcribe = ids.last().cloned().expect("the take's transcription");
-            let text = DictationText {
-                id: Some(transcribe),
-                text: "hola".into(),
-                ms: 40,
-                audio_ms: 1_000,
-                language: language.clone(),
-            };
-            cx.update(|window, cx| {
-                assert!(crate::features::dictation::heard(
-                    &wire::dictation_text(&text),
-                    cx
-                ));
-                let _ = window.draw(cx);
-            });
-            assert!(cx.debug_bounds("dictation-test-text").is_some());
-            assert_eq!(
-                cx.debug_bounds("dictation-test-language").is_some(),
-                language.is_some(),
-                "{language:?}"
-            );
-        }
     }
 
     /// What the app's `settings.json` holds for the dictation shortcut.
@@ -2079,42 +1720,5 @@ mod tests {
                 "no Test recording once the page is left"
             )
         });
-    }
-
-    /// The language identification note says the model will download only
-    /// while it isn't on this machine; once it is, it says so instead.
-    #[gpui::test]
-    fn the_language_identification_note_follows_whether_it_is_downloaded(cx: &mut TestAppContext) {
-        use crate::features::workspace::{isolated_with_shell, settings_capture_window};
-        if isolated_with_shell(
-            "features::settings::dictation::tests::the_language_identification_note_follows_whether_it_is_downloaded",
-            false,
-        ) {
-            return;
-        }
-        let (settings, mut cx) = settings_capture_window(cx);
-        cx.simulate_resize(size(px(1280.), px(1400.)));
-        let mut status = a_status();
-        let draw = |status: &DictationStatus, cx: &mut gpui_kit::VisualTestContext| {
-            cx.update(|_, cx| say(status, cx));
-            cx.update(|window, cx| {
-                settings.update(cx, |this, cx| {
-                    this.navigate_to(SettingsPage::DictationLanguage, cx)
-                });
-                let _ = window.draw(cx);
-            });
-        };
-        draw(&status, &mut cx);
-        assert!(cx.debug_bounds("dictation-langid-note").is_some());
-        assert!(cx.debug_bounds("dictation-langid-ready").is_none());
-        status.langid = Some(LangidStatus {
-            id: gentle_core::dictation::LANGID_TARGET.into(),
-            installed: true,
-            bytes: gentle_core::dictation::LANGID_BYTES,
-            error: None,
-        });
-        draw(&status, &mut cx);
-        assert!(cx.debug_bounds("dictation-langid-ready").is_some());
-        assert!(cx.debug_bounds("dictation-langid-note").is_none());
     }
 }
