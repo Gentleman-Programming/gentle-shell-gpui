@@ -175,6 +175,9 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
     if let Err(error) = write_pane_shim(&paths.dir.join("bin")) {
         eprintln!("could not write gentle-pane: {error:#}");
     }
+    if let Err(error) = write_pane_guidance(&paths.dir) {
+        eprintln!("could not write the agents' gentle-pane guidance: {error:#}");
+    }
     // With --tailnet it listens there or doesn't start; else as this
     // machine's programs last switched it.
     let mut switch = tailnet::Switch::load(&paths.dir);
@@ -353,6 +356,21 @@ fn write_pane_shim(bin: &std::path::Path) -> Result<()> {
         std::fs::write(&temp, format!("@echo off\r\n\"{exe}\" pane %*\r\n"))?;
         std::fs::rename(&temp, bin.join("gentle-pane.cmd"))?;
     }
+    Ok(())
+}
+
+/// The file each agent gets with `--append-system-prompt`: how to use
+/// `gentle-pane` ([`crate::pane::GUIDANCE`]). A file, as the app's own:
+/// arguments through Windows' `.cmd` launcher mangle quotes and newlines.
+fn pane_guidance(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join("pane-instructions.md")
+}
+
+fn write_pane_guidance(dir: &std::path::Path) -> Result<()> {
+    let temp = dir.join(format!(".pane-instructions.{}.tmp", std::process::id()));
+    std::fs::write(&temp, crate::pane::GUIDANCE)?;
+    // Renamed over it: an agent starting meanwhile reads it whole.
+    std::fs::rename(&temp, pane_guidance(dir))?;
     Ok(())
 }
 
@@ -2014,7 +2032,8 @@ impl Server {
     /// what a local tab's `launch` adds (its allowed variables, the app's
     /// instructions, extensions and toolchain folders), resuming the
     /// conversation in `resume`. It is told its session `id` and pane
-    /// `token`, and finds `gentle-pane` first on its PATH.
+    /// `token`, finds `gentle-pane` first on its PATH and is told how to
+    /// use it.
     fn spawn_agent(
         &self,
         cwd: &std::path::Path,
@@ -2038,6 +2057,13 @@ impl Server {
         if let Some(file) = resume {
             spec.args.push("--session".into());
             spec.args.push(file.to_string());
+        }
+        // After the launch's own instructions (Pi appends each in order):
+        // an app on another machine gives none.
+        let guidance = pane_guidance(&self.paths.dir);
+        if guidance.is_file() {
+            spec.args.push("--append-system-prompt".into());
+            spec.args.push(guidance.to_string_lossy().into_owned());
         }
         spec.env.push(("GENTLE_SHELL_SESSION".into(), id.into()));
         spec.env

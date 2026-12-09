@@ -16,20 +16,21 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 
 /// A stand-in for `gentle-shell --mode rpc`: it answers every command with
 /// success, `get_messages` with one message ("hello", or `$GENTLE_UI_MODE`
-/// when set, with ` prompt=<file>` when started with
-/// `--append-system-prompt <file>`, or "resumed <file>" when started with
-/// `--session <file>`), `get_state` naming its conversation file
-/// `conversation.jsonl` in its folder, `ask` with a confirm dialog whose id
-/// is the command's `tag`, `run` and `settle` with a run's start and end,
-/// `say` with the user's prompt "Fix the titles", `name` with the session
-/// named "Auth fixes", `crash` by exiting with 3, `env` with its
-/// `GENTLE_SHELL_SESSION`, `GENTLE_SHELL_PANE_TOKEN` and `PATH`, and an Agent
-/// UI event with the outcome widget, its `reply` back.
+/// when set, or "resumed <file>" when started with `--session <file>`),
+/// `get_state` naming its conversation file `conversation.jsonl` in its
+/// folder, `ask` with a confirm dialog whose id is the command's `tag`,
+/// `run` and `settle` with a run's start and end, `say` with the user's
+/// prompt "Fix the titles", `name` with the session named "Auth fixes",
+/// `crash` by exiting with 3, `env` with its `GENTLE_SHELL_SESSION`,
+/// `GENTLE_SHELL_PANE_TOKEN`, `PATH` and each `--append-system-prompt`
+/// argument in order (`prompts`), and an Agent UI event with the outcome
+/// widget, its `reply` back.
 const STAND_IN: &str = r#"#!/bin/sh
 message=${GENTLE_UI_MODE:-hello}
+prompts=
 prev=
 for arg; do
-  [ "$prev" = --append-system-prompt ] && message="$message prompt=$arg"
+  [ "$prev" = --append-system-prompt ] && prompts="$prompts,\"$arg\""
   [ "$prev" = --session ] && message="resumed $arg"
   prev=$arg
 done
@@ -42,7 +43,7 @@ while IFS= read -r line; do
   case "$line" in
     *'"type":"get_messages"'*) data="{\"messages\":[{\"role\":\"user\",\"content\":\"$message\"}]}" ;;
     *'"type":"get_state"'*) data="{\"isStreaming\":false,\"sessionFile\":\"$PWD/conversation.jsonl\"}" ;;
-    *'"type":"env"'*) data="{\"session\":\"$GENTLE_SHELL_SESSION\",\"token\":\"$GENTLE_SHELL_PANE_TOKEN\",\"path\":\"$PATH\"}" ;;
+    *'"type":"env"'*) data="{\"session\":\"$GENTLE_SHELL_SESSION\",\"token\":\"$GENTLE_SHELL_PANE_TOKEN\",\"path\":\"$PATH\",\"prompts\":[${prompts#,}]}" ;;
     *'"type":"ask"'*) printf '{"type":"extension_ui_request","id":"%s","method":"confirm","title":"Go?","message":"Sure?"}\n' "$tag" ;;
     *'"type":"run"'*) printf '{"type":"agent_start"}\n' ;;
     *'"type":"settle"'*) printf '{"type":"agent_settled","aborted":false}\n' ;;
@@ -2782,11 +2783,18 @@ fn a_local_client_chooses_how_an_agent_starts_and_restarts_it_under_the_same_id(
         .unwrap()
         .to_string();
     client.send(&relay::attach(&session)).unwrap();
-    // The server's own gentle-shell, with the tab's variable and the app's
-    // instructions.
+    // The server's own gentle-shell, with the tab's variable, the app's
+    // instructions and then the server's, once each.
     assert_eq!(
         next(&client, "snapshot")["messages"][0]["content"],
-        format!("chosen prompt={}", prompt.display())
+        "chosen"
+    );
+    client
+        .send(&relay::request(&session, "p1", json!({"type": "env"})))
+        .unwrap();
+    assert_eq!(
+        next(&client, "response")["record"]["data"]["prompts"],
+        json!([prompt, pane_guidance(&scratch)])
     );
 
     // A server has no window: Agent UI events reach the agent.
@@ -4943,6 +4951,40 @@ fn pane_split_says_what_is_wrong_before_asking_anyone() {
             String::new(),
             "Error: gentle-shell-server is not running on this machine\n".into()
         )
+    );
+}
+
+/// The file the server gives every agent it starts with
+/// `--append-system-prompt`: how to open a pane with `gentle-pane`.
+fn pane_guidance(scratch: &Scratch) -> PathBuf {
+    let file = scratch.0.join("state").join("pane-instructions.md");
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("`gentle-pane split --terminal`"), "{text}");
+    file
+}
+
+/// An agent opened with no launch (a remote app's `open`) is still told
+/// how to open a pane beside its conversation, once.
+#[test]
+fn every_agent_the_server_starts_is_told_how_to_split_its_pane() {
+    let scratch = Scratch::new("guide");
+    let project = scratch.project().join("project");
+    let client = scratch.client();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    client
+        .send(&relay::request(&session, "p1", json!({"type": "env"})))
+        .unwrap();
+    assert_eq!(
+        next(&client, "response")["record"]["data"]["prompts"],
+        json!([pane_guidance(&scratch)])
     );
 }
 

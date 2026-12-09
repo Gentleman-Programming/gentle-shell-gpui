@@ -18,6 +18,20 @@ use crate::paths::Paths;
 
 const NOT_RUNNING: &str = "gentle-shell-server is not running on this machine";
 
+/// What the server tells every agent it starts about `gentle-pane`
+/// (appended to its system prompt), wherever the app showing it runs.
+pub const GUIDANCE: &str = "\
+- Panes beside the conversation: when the user asks you to open a terminal, a shell or another agent, \
+or to run something (a dev server, tests) in a pane beside or below this conversation, run \
+`gentle-pane split --terminal` (or `--agent`) yourself; the user doesn't have to name the command. \
+Add `--right` or `--down` only when the user says where (otherwise the app picks), `--cwd <dir>` only \
+when they name another folder (it opens in your current folder), and `-- <command>` to run a command \
+in the new terminal (`-- 'npm run dev'`). It opens on your own machine, beside the pane that shows \
+this conversation, without moving the user's focus, and prints one line when it opened; it exits 1 \
+with the reason (for example, no Gentle Shell Desktop is showing this session) and 2 for a usage \
+mistake. Run `gentle-pane --help` when unsure.
+";
+
 /// Run `pane` with the words after it: 0 once the pane opened, 2 for a
 /// usage mistake, 1 for anything else, with why on stderr.
 pub fn main(args: &[String]) -> ExitCode {
