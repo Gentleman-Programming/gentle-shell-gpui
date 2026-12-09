@@ -8,6 +8,7 @@ import {
   groupOf,
   joinPath,
   parentPath,
+  profilesOf,
   renderItem,
   routeParts,
   testSummary,
@@ -267,6 +268,19 @@ test('an expanded tool shows its output in its own contained scroll', () => {
   assert.match(rule('.tool-detail'), /overscroll-behavior: contain/);
   assert.match(rule('.tool-line'), /font: [^;]*var\(--ui\)/);
   assert.match(rule('.tool-line'), /text-overflow: ellipsis|overflow: hidden/);
+});
+
+test('the Profiles sheet names the machine whose profiles it shows when it is not the host', () => {
+  const there = profilesOf({ id: 'ssh://me@bee', name: 'bee', host: false });
+  assert.equal(there.title, 'Profiles on bee');
+  assert.equal(there.using('openai'), 'Using \u201copenai\u201d in this session on bee.');
+  assert.equal(there.failed('the session did not answer the request'), 'bee can\u2019t show its profiles here: the session did not answer the request');
+  assert.match(there.empty, /No profiles on bee yet/);
+  const here = profilesOf({ id: 'this', name: 'mac', host: true });
+  assert.equal(here.title, 'Profiles');
+  assert.equal(here.using('openai'), 'Using \u201copenai\u201d in this session.');
+  assert.equal(here.failed('nope'), 'nope');
+  assert.equal(profilesOf(null).title, 'Profiles');
 });
 
 const PNG = 'iVBORw0KGgo=';
