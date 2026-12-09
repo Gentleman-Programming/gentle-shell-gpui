@@ -280,7 +280,7 @@ impl SettingsPage {
                 "settings-nav-appearance-terminal",
                 "settings.nav.appearance.terminal",
                 "settings.nav.appearance.terminal.description",
-                "terminal theme banner rose text shell",
+                "terminal theme banner rose text shell copy select selection clipboard",
             ),
             Self::KeyboardKeymap => (
                 C::Keyboard,
@@ -866,6 +866,8 @@ mod tests {
             ("tower", SettingsPage::IntegrationsTower),
             ("terminal theme", SettingsPage::AppearanceTerminal),
             ("banner", SettingsPage::AppearanceTerminal),
+            ("copy on select", SettingsPage::AppearanceTerminal),
+            ("clipboard", SettingsPage::AppearanceTerminal),
             ("scene motion", SettingsPage::AppearanceEffects),
             ("blur", SettingsPage::AppearanceEffects),
             ("theme library", SettingsPage::AppearanceThemes),

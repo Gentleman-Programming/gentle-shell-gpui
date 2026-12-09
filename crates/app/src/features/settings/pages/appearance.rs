@@ -1,6 +1,6 @@
 //! Appearance's sections, one page each: Workspace (layout, composer, task
 //! list, language), Tool placement, Typography, Themes, Visual effects and
-//! Terminal (read only, from Gentle Shell's configuration).
+//! Terminal (copy on select, then Gentle Shell's configuration read only).
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::v_flex;
@@ -8,10 +8,11 @@ use gpui_kit::*;
 
 use super::super::{
     SettingsView,
-    layout::{Tone, note, or_dash, row, section},
+    layout::{Tone, note, or_dash, row, section, setting, switch},
     navigation::SettingsPage,
     snapshot::Snapshot,
 };
+use crate::features::terminal::copy_on_select;
 use crate::shared::{language, ui};
 
 /// Every section but Terminal draws without the configuration snapshot.
@@ -40,7 +41,9 @@ pub(super) fn render(
                 .child(view.background_section(cx)),
         ),
         SettingsPage::AppearanceEffects => stack.child(view.effects_section(cx)),
-        SettingsPage::AppearanceTerminal => stack.child(terminal(snapshot?, cx)),
+        SettingsPage::AppearanceTerminal => stack
+            .child(copy_on_select_section(cx))
+            .child(terminal(snapshot?, cx)),
         // Workspace (`render_page` only sends Appearance's pages here).
         _ => stack
             .child(view.layout_section(cx))
@@ -48,6 +51,27 @@ pub(super) fn render(
             .child(view.todo_style_section(cx))
             .child(view.language_section(cx)),
     })
+}
+
+fn copy_on_select_section(cx: &mut Context<SettingsView>) -> Div {
+    let title = language::text(cx, "settings.appearance.terminal.copy_on_select");
+    let hint = language::text(cx, "settings.appearance.terminal.copy_on_select_hint");
+    section(
+        IconName::Copy,
+        language::text(cx, "settings.appearance.terminal.behavior"),
+    )
+    .child(setting(
+        title,
+        Some(hint.into()),
+        switch(
+            "terminal-copy-on-select",
+            copy_on_select::enabled(cx),
+            cx.listener(|_, on: &bool, _, cx| {
+                copy_on_select::set(*on, cx);
+                cx.notify();
+            }),
+        ),
+    ))
 }
 
 fn terminal(snapshot: &Snapshot, cx: &mut Context<SettingsView>) -> Div {
