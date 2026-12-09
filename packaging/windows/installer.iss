@@ -236,14 +236,16 @@ begin
     IsRealFile(Dir + '\node_modules\gentle-pi\package.json');
 end;
 
-// Whether Dir holds nothing at all.
+// Whether Dir holds nothing at all. Not when it can't be listed (access
+// denied): then nobody knows, and nothing is deleted on a guess.
 function IsEmptyDir(Dir: string): Boolean;
 var
   FindRec: TFindRec;
 begin
-  Result := True;
+  Result := False;
   if FindFirst(Dir + '\*', FindRec) then
   try
+    Result := True;
     repeat
       if (FindRec.Name <> '.') and (FindRec.Name <> '..') then
         Result := False;
@@ -253,33 +255,75 @@ begin
   end;
 end;
 
-// What an in-app update unpacks into .shell-staging-<pid>\ (the Windows
-// release zip: the app, the server and shell\;
-// crates/app/src/features/app_update/install.rs, staging_beside), even an
-// interrupted, empty or half-written one: every entry is one of those, real
-// files and a real folder, and that shell\ a payload (IsPayload) or empty.
-// Anything else in it keeps the folder.
-function IsStaging(Dir: string): Boolean;
+// What an unpack cut short leaves of a release's shell\: every entry is one
+// a payload has at its top (packaging/shell/build.sh), of its kind and real:
+// the node\, node_modules\ and engram\ folders, the package.json,
+// package-lock.json and payload.json files. Not when it can't be listed.
+function IsPartialPayload(Dir: string): Boolean;
 var
   FindRec: TFindRec;
   Name: string;
 begin
-  Result := True;
+  Result := False;
   if FindFirst(Dir + '\*', FindRec) then
   try
+    Result := True;
     repeat
       Name := FindRec.Name;
       if (Name <> '.') and (Name <> '..') and
-        not (((CompareText(Name, 'shell') = 0) and IsRealDir(Dir + '\' + Name) and
-            (IsPayload(Dir + '\' + Name) or IsEmptyDir(Dir + '\' + Name))) or
-          (((CompareText(Name, 'gentle-shell-gpui.exe') = 0) or
-            (CompareText(Name, 'gentle-shell-server.exe') = 0)) and
-           IsRealFile(Dir + '\' + Name))) then
+        not ((((CompareText(Name, 'node') = 0) or (CompareText(Name, 'node_modules') = 0) or
+              (CompareText(Name, 'engram') = 0)) and IsRealDir(Dir + '\' + Name)) or
+          (((CompareText(Name, 'package.json') = 0) or
+            (CompareText(Name, 'package-lock.json') = 0) or
+            (CompareText(Name, 'payload.json') = 0)) and IsRealFile(Dir + '\' + Name))) then
         Result := False;
     until not FindNext(FindRec);
   finally
     FindClose(FindRec);
   end;
+end;
+
+// What an in-app update unpacks into .shell-staging-<pid>\ (the Windows
+// release zip: the app, the server and shell\, in that order;
+// crates/app/src/features/app_update/install.rs, staging_beside), even an
+// interrupted, empty or half-written one: every entry is one of those, real
+// files and a real folder, and that shell\ a payload (IsPayload), empty, or,
+// with both programs already unpacked before it, what an unpack cut short
+// leaves of one (IsPartialPayload). Anything else in it, or a folder it can't
+// list, keeps the folder.
+function IsStaging(Dir: string): Boolean;
+var
+  FindRec: TFindRec;
+  Name, Shell: string;
+  HasApp, HasServer: Boolean;
+begin
+  Result := False;
+  HasApp := False;
+  HasServer := False;
+  Shell := '';
+  if FindFirst(Dir + '\*', FindRec) then
+  try
+    Result := True;
+    repeat
+      Name := FindRec.Name;
+      if (Name <> '.') and (Name <> '..') then
+      begin
+        if (CompareText(Name, 'gentle-shell-gpui.exe') = 0) and IsRealFile(Dir + '\' + Name) then
+          HasApp := True
+        else if (CompareText(Name, 'gentle-shell-server.exe') = 0) and IsRealFile(Dir + '\' + Name) then
+          HasServer := True
+        else if (CompareText(Name, 'shell') = 0) and IsRealDir(Dir + '\' + Name) then
+          Shell := Dir + '\' + Name
+        else
+          Result := False;
+      end;
+    until not FindNext(FindRec);
+  finally
+    FindClose(FindRec);
+  end;
+  if Result and (Shell <> '') then
+    Result := IsPayload(Shell) or IsEmptyDir(Shell) or
+      (HasApp and HasServer and IsPartialPayload(Shell));
 end;
 
 // Whether Dir holds nothing but its payload.json.
@@ -405,7 +449,8 @@ begin
         if not RealDir then
           Log(Path + ': kept, not a folder (a file, link or junction)')
         else if not IsStaging(Path) then
-          Log(Path + ': kept, it holds something an update does not unpack (or a shell\ that is not a payload)')
+          Log(Path + ': kept, it holds something an update does not unpack, a shell\ that is not ' +
+            'a payload (nor the start of one, after both programs), or something it can''t list')
         else
         begin
           SetArrayLength(Doomed, N + 1);

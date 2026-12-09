@@ -26,7 +26,9 @@ real disk.
   (CurUninstallStepChanged(usUninstall)): which folders go, which stay
   (links, junctions, files, other names, user folders, a shell\\ whose only
   likeness is a node\\ or node_modules\\gentle-pi\\ folder, a staging
-  folder whose shell\\ is not a payload), that a removal cut short by a
+  folder whose shell\\ is not a payload, nor the start of one after both
+  programs, or one it can't list), that an unpack cut short half way through
+  a staging folder's shell\\ is still removed, that a removal cut short by a
   locked file leaves a folder the next run still recognizes and removes,
   that an install never goes on with an {app}\\shell it could not remove (so
   [Files] never merges into it), that a Setup cancelled after
@@ -459,6 +461,7 @@ class Node:
     def __init__(self, name, kind, content="", locked=False):
         self.name, self.kind, self.content, self.locked = name, kind, content, locked
         self.children = {}  # lower name -> Node (folders only)
+        self.unlistable = False  # FindFirst(<it>\*) fails (access denied)
 
     @property
     def attributes(self):
@@ -554,7 +557,7 @@ class FakeInno:
         def findfirst(pattern, rec):
             if pattern.endswith("\\*"):
                 node = f.lookup(pattern[:-2])
-                if node is None or node.kind != "dir":
+                if node is None or node.kind != "dir" or node.unlistable:
                     return False
                 rec.pending = [Node(".", "dir"), Node("..", "dir")] + sorted(
                     node.children.values(), key=lambda c: c.name.lower())
@@ -1057,19 +1060,56 @@ def test_uninstall(parser):
     fake.put(app + r"\.shell-staging-21\gentle-shell-gpui.exe")
     fake.put(app + r"\.shell-staging-21\shell\docs\notes.txt")
     fake.put(app + r"\.shell-staging-22\shell\node_modules\gentle-pi\package.json")
+    # R3-002 of review-98418b4e2bbd22d1: an unpack cut short half way
+    # through shell\ (the zip holds the app and the server before it, so
+    # both are there): every entry of that shell\ is one a payload has at
+    # its top, of its kind (node\, node_modules\, engram\ folders;
+    # package.json, package-lock.json, payload.json files).
+    for n in (23, 24):
+        fake.put(app + rf"\.shell-staging-{n}\gentle-shell-gpui.exe")
+        fake.put(app + rf"\.shell-staging-{n}\gentle-shell-server.exe")
+    fake.put(app + r"\.shell-staging-23\shell\engram\engram.exe")
+    fake.put(app + r"\.shell-staging-23\shell\node\corepack.cmd")
+    fake.put(app + r"\.shell-staging-24\shell\package.json")
+    fake.put(app + r"\.shell-staging-24\shell\package-lock.json")
+    fake.put(app + r"\.shell-staging-24\shell\node_modules\npm\index.js")
+    # Not one: something a payload never has at its top, a kind it never
+    # has there (a link, a folder named like its files), only one of the
+    # two programs, or a shell\ it can't list (R1-001: IsEmptyDir and
+    # IsStaging fail closed).
+    for n in (25, 26, 27, 28, 29, 30):
+        fake.put(app + rf"\.shell-staging-{n}\gentle-shell-server.exe")
+        if n != 27:
+            fake.put(app + rf"\.shell-staging-{n}\gentle-shell-gpui.exe")
+    fake.put(app + r"\.shell-staging-25\shell\node\mine.txt", content="user data")
+    fake.put(app + r"\.shell-staging-25\shell\notes\todo.txt", content="user data")
+    fake.put(app + r"\.shell-staging-26\shell\node", kind="dirlink")
+    fake.put(app + r"\.shell-staging-27\shell\engram\engram.exe")
+    fake.put(app + r"\.shell-staging-28\shell\mine.txt", content="user data")
+    fake.lookup(app + r"\.shell-staging-28\shell").unlistable = True
+    fake.put(app + r"\.shell-staging-29\shell\payload.json\mine.txt", content="user data")
+    fake.put(app + r"\.shell-staging-30\mine.txt", content="user data")
+    fake.lookup(app + r"\.shell-staging-30").unlistable = True
     inno.uninstall()
     for gone in ["shell", "shell-2.0.0", ".shell-staging-11", ".shell-staging-12",
                  ".shell-staging-13", ".shell-staging-14", "shell-2.0.1",
-                 ".shell-staging-18", ".shell-staging-22"]:
+                 ".shell-staging-18", ".shell-staging-22", ".shell-staging-23",
+                 ".shell-staging-24"]:
         check(not fake.exists(app + "\\" + gone), f"uninstall: {gone} is removed")
     for kept in [".shell-staging-12a", ".shell-staging-", ".shell-staging-15",
                  ".shell-staging-16", ".shell-staging-17", "shell-3.0.0",
-                 ".shell-staging-19", ".shell-staging-20", ".shell-staging-21"]:
+                 ".shell-staging-19", ".shell-staging-20", ".shell-staging-21",
+                 ".shell-staging-25", ".shell-staging-26", ".shell-staging-27",
+                 ".shell-staging-28", ".shell-staging-29", ".shell-staging-30"]:
         check(fake.exists(app + "\\" + kept), f"uninstall: {kept} stays")
         check(logged(fake, app + "\\" + kept + ":"), f"uninstall: keeping {kept} is logged with a reason")
     check(fake.exists(app + r"\.shell-staging-19\shell\mine.txt")
           and fake.exists(app + r"\.shell-staging-20\shell\node\mine.txt")
-          and fake.exists(app + r"\.shell-staging-21\shell\docs\notes.txt"),
+          and fake.exists(app + r"\.shell-staging-21\shell\docs\notes.txt")
+          and fake.exists(app + r"\.shell-staging-25\shell\node\mine.txt")
+          and fake.exists(app + r"\.shell-staging-28\shell\mine.txt")
+          and fake.exists(app + r"\.shell-staging-29\shell\payload.json\mine.txt")
+          and fake.exists(app + r"\.shell-staging-30\mine.txt"),
           "uninstall: what a kept staging folder's shell\\ holds is untouched")
     check(fake.exists(app + r"\gentle-shell-gpui.exe"), "uninstall: the app's exe is Inno's to remove")
 
