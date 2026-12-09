@@ -1253,10 +1253,7 @@ mod tests {
             std::os::unix::fs::symlink(&target, &at).unwrap();
             assert!(cli_of(&old).is_file(), "reached through the link");
 
-            assert_eq!(
-                remove_stale_payloads_at(&exe, "2.0.0", false, false),
-                [old.clone()]
-            );
+            assert_eq!(remove_stale_payloads_at(&exe, "2.0.0", false, false), [old]);
 
             assert!(theirs.is_file(), "{linked}: the linked file stays");
             assert_eq!(names_in(&dir.0), ["shell-2.0.0"]);
