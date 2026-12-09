@@ -241,6 +241,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         terminals,
         logins: Arc::default(),
         panes: Mutex::default(),
+        pane_wait: Duration::from_millis(wire::PANE_TIMEOUT_MS),
         web: Mutex::new(Web {
             switch: web_switch,
             local: options.web_local,
@@ -339,16 +340,18 @@ fn write_pane_shim(bin: &std::path::Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt as _;
         let quoted = exe.to_string_lossy().replace('\'', r"'\''");
         let shim = bin.join("gentle-pane");
-        std::fs::write(&shim, format!("#!/bin/sh\nexec '{quoted}' pane \"$@\"\n"))?;
-        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755))?;
+        let temp = bin.join(format!(".gentle-pane.{}.tmp", std::process::id()));
+        std::fs::write(&temp, format!("#!/bin/sh\nexec '{quoted}' pane \"$@\"\n"))?;
+        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755))?;
+        // Renamed over it: an agent running it meanwhile reads it whole.
+        std::fs::rename(&temp, &shim)?;
     }
     #[cfg(windows)]
     {
         let exe = exe.to_string_lossy().replace('%', "%%");
-        std::fs::write(
-            bin.join("gentle-pane.cmd"),
-            format!("@echo off\r\n\"{exe}\" pane %*\r\n"),
-        )?;
+        let temp = bin.join(format!(".gentle-pane.{}.tmp", std::process::id()));
+        std::fs::write(&temp, format!("@echo off\r\n\"{exe}\" pane %*\r\n"))?;
+        std::fs::rename(&temp, bin.join("gentle-pane.cmd"))?;
     }
     Ok(())
 }
@@ -407,6 +410,9 @@ struct Server {
     /// Each `pane_request` waiting for its `pane_result`, by its id: the
     /// client it was sent to, and where its outcome goes.
     panes: Mutex<HashMap<String, PaneWait>>,
+    /// How long a `pane_request` waits for its `pane_result`
+    /// ([`wire::PANE_TIMEOUT_MS`]; shorter in tests).
+    pane_wait: Duration,
 }
 
 /// A `pane_request`'s client number and where its outcome goes.
@@ -1923,7 +1929,7 @@ impl Server {
         use subtle::ConstantTimeEq as _;
         let host_id = format!("pane-{}", self.next());
         let (outcome, waiting) = mpsc::channel();
-        {
+        let chosen = {
             let mut state = self.state.lock().unwrap();
             let found = state.session(session).ok_or(NO_SESSION)?;
             if !bool::from(found.pane_token.as_bytes().ct_eq(token.as_bytes())) {
@@ -1949,14 +1955,18 @@ impl Server {
                 .lock()
                 .unwrap()
                 .insert(host_id.clone(), (chosen.number, outcome));
-            let _ = chosen
-                .connection
-                .send(&wire::pane_request(&host_id, session, split));
+            chosen.connection.clone()
+        };
+        // Sent with the state free: a slow client holds up no one else.
+        if let Err(error) = chosen.send(&wire::pane_request(&host_id, session, split)) {
+            self.panes.lock().unwrap().remove(&host_id);
+            return Err(format!("could not ask the app: {error:#}"));
         }
         let server = self.clone();
         let wait = host_id.clone();
+        let timeout = self.pane_wait;
         let spawned = self.answer_apart(number, "pane", move |_| {
-            let outcome = waiting.recv_timeout(Duration::from_millis(wire::PANE_TIMEOUT_MS));
+            let outcome = waiting.recv_timeout(timeout);
             server.panes.lock().unwrap().remove(&wait);
             let reason = match outcome {
                 Ok(Ok(direction)) => return wire::pane_opened(&id, direction),
@@ -2712,6 +2722,7 @@ mod tests {
             terminals,
             logins: Arc::default(),
             panes: Mutex::default(),
+            pane_wait: Duration::from_millis(wire::PANE_TIMEOUT_MS),
             web: Mutex::new(Web {
                 switch: tailnet::Switch::read(&paths.dir.join("web.json"), web::DEFAULT_PORT),
                 local: false,
@@ -2878,6 +2889,43 @@ mod tests {
         assert!(server.panes.lock().unwrap().is_empty());
         drop(cli);
         task.join().unwrap();
+        process.shutdown(STOP_GRACE);
+    }
+
+    /// An app that doesn't answer in time: the command hears so, the wait
+    /// is dropped, and the app's late answer is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_pane_split_nobody_answers_in_time_times_out() {
+        use pi_rpc::remote::pane::Direction;
+        let mut server = test_server("pane-timeout", None);
+        Arc::get_mut(&mut server).unwrap().pane_wait = Duration::from_millis(100);
+        let process = quiet_session(&server, "s1", "tok");
+        let (app, app_number, app_task) = joined(&server, Via::Local);
+        let (cli, _, cli_task) = joined(&server, Via::Local);
+        attached(&server, app_number, "s1", true, Instant::now());
+        cli.send(&split_with("tok")).unwrap();
+        let request = plain::first_message(&app, HELLO_DEADLINE).unwrap();
+        assert_eq!(request["type"], "pane_request", "{request}");
+        assert_eq!(
+            plain::first_message(&cli, HELLO_DEADLINE).unwrap(),
+            json!({"type": "error", "id": "cli",
+                "message": "the app didn't answer within 10 seconds"})
+        );
+        assert!(server.panes.lock().unwrap().is_empty());
+        app.send(&wire::pane_result(
+            request["id"].as_str().unwrap(),
+            &Ok(Direction::Right),
+        ))
+        .unwrap();
+        assert_eq!(
+            plain::first_message(&app, HELLO_DEADLINE).unwrap()["message"],
+            "there is no such pane request"
+        );
+        for (connection, task) in [(app, app_task), (cli, cli_task)] {
+            drop(connection);
+            task.join().unwrap();
+        }
         process.shutdown(STOP_GRACE);
     }
 

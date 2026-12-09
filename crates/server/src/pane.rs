@@ -5,14 +5,18 @@
 //! is with the id and token the server gave its agent
 //! (`GENTLE_SHELL_SESSION`, `GENTLE_SHELL_PANE_TOKEN`).
 
+use std::io::ErrorKind;
 use std::process::ExitCode;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use pi_rpc::remote::pane::{self, PaneSplit, Parsed};
-use pi_rpc::remote::{plain, relay};
+use pi_rpc::remote::relay;
 use serde_json::Value;
 
 use crate::paths::Paths;
+
+const NOT_RUNNING: &str = "gentle-shell-server is not running on this machine";
 
 /// Run `pane` with the words after it: 0 once the pane opened, 2 for a
 /// usage mistake, 1 for anything else, with why on stderr.
@@ -62,9 +66,8 @@ fn split_pane(mut split: PaneSplit) -> Result<String, String> {
     let cwd = dunce::canonicalize(&cwd).map_err(|error| format!("{error}"))?;
     split.cwd = Some(cwd.clone());
 
-    const NOT_RUNNING: &str = "gentle-shell-server is not running on this machine";
     let paths = Paths::resolve().map_err(|error| format!("{error:#}"))?;
-    let socket = crate::local::connect(&paths).map_err(|_| NOT_RUNNING)?;
+    let socket = crate::local::connect(&paths).map_err(|error| connect_failed(&error))?;
     let connection = crate::service::join(socket).map_err(|_| NOT_RUNNING)?;
     connection
         .send(&relay::pane_split("cli", &session, &token, &split))
@@ -75,11 +78,30 @@ fn split_pane(mut split: PaneSplit) -> Result<String, String> {
         "the app didn't answer within {} seconds",
         relay::PANE_TIMEOUT_MS / 1000
     );
+    // One reader for the whole wait: a closed connection ends it, apart
+    // from the deadline passing.
+    let incoming = connection.incoming();
+    let (sent, received) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("pane-answer".into())
+        .spawn(move || {
+            while let Ok(message) = incoming.recv_blocking() {
+                if sent.send(message).is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(|error| format!("could not wait for the server: {error}"))?;
     loop {
         let left = until.saturating_duration_since(Instant::now());
         // Other messages (the session list, how it hosts) may come first.
-        let message: Value =
-            plain::first_message(&connection, left).ok_or_else(|| timed_out.clone())?;
+        let message: Value = match received.recv_timeout(left) {
+            Ok(message) => message,
+            Err(RecvTimeoutError::Timeout) => return Err(timed_out),
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err("gentle-shell-server stopped before answering".into());
+            }
+        };
         if message["id"] != "cli" {
             continue;
         }
@@ -97,5 +119,36 @@ fn split_pane(mut split: PaneSplit) -> Result<String, String> {
             }
             _ => {}
         }
+    }
+}
+
+/// Why connecting to the server on this machine failed: no endpoint, or
+/// one nobody listens on, is a server that isn't running.
+fn connect_failed(error: &std::io::Error) -> String {
+    match error.kind() {
+        ErrorKind::NotFound | ErrorKind::ConnectionRefused => NOT_RUNNING.into(),
+        _ => format!("could not reach gentle-shell-server: {error}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+
+    /// No endpoint, or one nobody listens on, is a server that isn't
+    /// running; anything else says what kept the command from it.
+    #[test]
+    fn a_failed_connect_says_whether_the_server_runs() {
+        for kind in [ErrorKind::NotFound, ErrorKind::ConnectionRefused] {
+            assert_eq!(
+                connect_failed(&Error::from(kind)),
+                "gentle-shell-server is not running on this machine"
+            );
+        }
+        assert_eq!(
+            connect_failed(&Error::new(ErrorKind::PermissionDenied, "denied")),
+            "could not reach gentle-shell-server: denied"
+        );
     }
 }

@@ -4945,3 +4945,96 @@ fn pane_split_says_what_is_wrong_before_asking_anyone() {
         )
     );
 }
+
+/// Session `session`'s agent's `GENTLE_SHELL_PANE_TOKEN`, asked through
+/// `client`, attached to it, under `id`.
+fn pane_token(client: &Connection, session: &str, id: &str) -> String {
+    client
+        .send(&relay::request(session, id, json!({"type": "env"})))
+        .unwrap();
+    next(client, "response")["record"]["data"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// A restarted session's agent is given the token it had, and the server
+/// still accepts it.
+#[test]
+fn a_restarted_session_keeps_its_pane_token() {
+    let scratch = Scratch::new("panerestart");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let app = scratch.client();
+    app.send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&app, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    app.send(&relay::attach_with_panes(&session)).unwrap();
+    next(&app, "snapshot");
+    let token = pane_token(&app, &session, "e1");
+
+    app.send(&relay::restart(
+        &session,
+        project.to_str().unwrap(),
+        None,
+        None,
+    ))
+    .unwrap();
+    next(&app, "detached");
+    app.send(&relay::attach_with_panes(&session)).unwrap();
+    next(&app, "snapshot");
+    assert_eq!(pane_token(&app, &session, "e2"), token);
+
+    let split = gentle_pane(
+        &scratch,
+        &scratch.0.join("state/bin"),
+        (&session, &token),
+        &project,
+        &["split", "--terminal", "--right"],
+    );
+    let request = next(&app, "pane_request");
+    app.send(&relay::pane_result(
+        request["id"].as_str().unwrap(),
+        &Ok(pi_rpc::remote::pane::Direction::Right),
+    ))
+    .unwrap();
+    assert_eq!(outcome(split.wait_with_output().unwrap()).0, Some(0));
+}
+
+/// A server that stops while `gentle-pane` waits for the app: the command
+/// says so at once, not that the app took too long.
+#[test]
+fn pane_split_says_when_the_server_stopped_before_answering() {
+    let scratch = Scratch::new("panestop");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let app = scratch.client();
+    app.send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&app, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    app.send(&relay::attach_with_panes(&session)).unwrap();
+    next(&app, "snapshot");
+    let token = pane_token(&app, &session, "e1");
+
+    let split = gentle_pane(
+        &scratch,
+        &scratch.0.join("state/bin"),
+        (&session, &token),
+        &project,
+        &["split", "--terminal"],
+    );
+    next(&app, "pane_request");
+    assert!(scratch.command("stop").output().unwrap().status.success());
+    assert_eq!(
+        outcome(split.wait_with_output().unwrap()),
+        (
+            Some(1),
+            String::new(),
+            "Error: gentle-shell-server stopped before answering\n".into()
+        )
+    );
+}
