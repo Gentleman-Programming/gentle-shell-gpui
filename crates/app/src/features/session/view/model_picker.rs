@@ -207,7 +207,7 @@ impl SessionView {
                 format!(
                     "{} {} {}",
                     language::text(cx, "session.picker.sign_in_there.prefix"),
-                    choice.label(),
+                    choice.label_text(&|key| language::text(cx, key)),
                     language::text(cx, "session.picker.sign_in_there.suffix"),
                 )
             }
