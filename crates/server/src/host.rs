@@ -1862,13 +1862,19 @@ impl Server {
         else {
             return Ok(());
         };
+        let refused = answer.get("error").is_some();
         if wire::declines(answer) {
             state.asked[at].shown.retain(|shown| *shown != number);
-            let gone = wire::secret_gone(session, id);
-            if let Some(client) = state.client(number) {
-                let _ = client.connection.send(&gone);
+            // Others still show it: this client only steps aside. The last
+            // one declining (a lone tab already showing a dialog says
+            // `busy`) ends it with that answer, or it would wait unseen.
+            if !state.asked[at].shown.is_empty() {
+                let gone = wire::secret_gone(session, id);
+                if let Some(client) = state.client(number) {
+                    let _ = client.connection.send(&gone);
+                }
+                return Ok(());
             }
-            return Ok(());
         }
         let asked = state.asked.remove(at);
         let answered = wire::secret_answered(session, &asked.id, &by);
@@ -1886,7 +1892,7 @@ impl Server {
                     .iter()
                     .any(|a| a.secrets && a.session == session);
                 // Who answered first, so it's said before the dialog goes.
-                if shown || takes {
+                if (shown || takes) && !refused {
                     let _ = client.connection.send(&answered);
                 }
                 if shown {
