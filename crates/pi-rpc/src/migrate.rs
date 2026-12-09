@@ -35,6 +35,10 @@
 //! refuses to create links (Windows without Developer Mode), that entry is
 //! recorded as failed.
 //!
+//! Files keep their permission bits (`fs::copy`) and so do the folders it
+//! creates (a private `sessions/` stays private whatever the umask); a
+//! folder the new home already had keeps its own.
+//!
 //! Nothing that exists in the new home is overwritten (the launcher config
 //! only gains the missing key) and the old home is only read. Copying, not
 //! moving: the user's own `gentle-shell` keeps using it.
@@ -600,6 +604,16 @@ impl Run {
             Ok(entries) => entries,
             Err(error) => return self.fail(from, error),
         };
+        // A folder this creates gets the source's permission bits once its
+        // entries are in (until then its owner can write it): a private
+        // `sessions/` stays private whatever the umask.
+        let created = match to.symlink_metadata() {
+            Ok(_) => None,
+            Err(_) => match self.create_dir(to) {
+                Ok(()) => from.metadata().ok().map(|meta| meta.permissions()),
+                Err(error) => return self.fail(from, error),
+            },
+        };
         for entry in entries {
             let entry = match entry {
                 Ok(entry) => entry,
@@ -637,6 +651,24 @@ impl Run {
                 self.copy_file(&source, to, &dest, &text);
             }
         }
+        if let Some(permissions) = created {
+            keep_permissions(to, permissions);
+        }
+    }
+
+    /// Create the folder `to` (and what it lies in), writable by its owner
+    /// only until its entries are in.
+    fn create_dir(&mut self, to: &Path) -> io::Result<()> {
+        std::fs::create_dir_all(to)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o700))?;
+        }
+        if let Some(parent) = to.parent() {
+            self.dirs.insert(parent.to_path_buf());
+        }
+        Ok(())
     }
 
     fn copy_file(&mut self, source: &Path, to: &Path, dest: &Path, name: &str) {
@@ -712,6 +744,15 @@ impl Run {
             already_done: false,
         })
     }
+}
+
+/// Give a folder the source's permission bits (Unix; Windows folders have
+/// none that matter here).
+fn keep_permissions(dir: &Path, permissions: std::fs::Permissions) {
+    #[cfg(unix)]
+    let _ = std::fs::set_permissions(dir, permissions);
+    #[cfg(not(unix))]
+    let _ = (dir, permissions);
 }
 
 /// The target a link copied from `source` (under `root`) gets: unchanged

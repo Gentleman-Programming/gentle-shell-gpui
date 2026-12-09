@@ -445,6 +445,45 @@ fn a_restored_session_catches_up_with_turns_added_to_the_old_copy() {
     assert_eq!(read(&copy), diverged);
 }
 
+/// Folders keep the source's permission bits: a private `sessions/` (0700)
+/// isn't opened to the group by the umask, and a read-only folder's files
+/// still come before it turns read-only. A folder the new home already had
+/// keeps its own.
+#[cfg(unix)]
+#[test]
+fn folders_keep_their_permission_bits() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
+    let set = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    let scratch = Scratch::new("modes");
+    let (old, new) = (scratch.old(), scratch.new_home());
+    populate(&old);
+    write(&old.agent.join("prompts/frozen/base.md"), "base");
+    write(&new.config.join("mine.json"), "{}");
+    set(&new.config, 0o755);
+    set(&old.agent.join("sessions/--work-app--"), 0o700);
+    set(&old.agent.join("sessions"), 0o700);
+    set(&old.agent, 0o700);
+    set(&old.config, 0o700);
+    set(&old.agent.join("prompts/frozen"), 0o500);
+
+    migrate_home(&old, &new).unwrap();
+
+    for private in ["", "sessions", "sessions/--work-app--"] {
+        let dir = new.agent.join(private);
+        assert_eq!(mode(&dir) & 0o077, 0, "{}", dir.display());
+        assert_eq!(mode(&dir), 0o700, "{}", dir.display());
+    }
+    assert_eq!(mode(&new.agent.join("prompts/frozen")), 0o500);
+    assert_eq!(read(&new.agent.join("prompts/frozen/base.md")), "base");
+    assert_eq!(mode(&new.config), 0o755);
+    // Writable again, so the scratch folder can go.
+    set(&old.agent.join("prompts/frozen"), 0o700);
+    set(&new.agent.join("prompts/frozen"), 0o700);
+}
+
 /// Setup tells a migrated home (set up by the previous install) from a new
 /// one by the home it came from.
 #[test]
