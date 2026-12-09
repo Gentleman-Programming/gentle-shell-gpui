@@ -733,26 +733,40 @@ pub fn run_checks(words: &Words) -> Vec<Check> {
                 CheckId::Git => extras::check_git(words),
                 CheckId::Engram => extras::check_engram(words),
             };
-            let (status, fix) = if managed {
-                for_managed_install(id, status, fix, words)
-            } else {
-                (status, fix)
-            };
-            let (title, summary, need) = meta(id);
-            let need = match id {
-                CheckId::Setup => gentle::setup_need(embedded, &status),
-                _ => need,
-            };
-            Check {
-                id,
-                title,
-                summary,
-                need,
-                status,
-                fix,
-            }
+            row(id, status, fix, managed, embedded, words)
         })
         .collect()
+}
+
+/// The row onboarding reads for the check `id` that found `status` and
+/// offers `fix`, with gentle-ai's `managed` install or the `embedded`
+/// Shell.
+fn row(
+    id: CheckId,
+    status: Status,
+    fix: Fix,
+    managed: bool,
+    embedded: bool,
+    words: &Words,
+) -> Check {
+    let (status, fix) = if managed {
+        for_managed_install(id, status, fix, words)
+    } else {
+        (status, fix)
+    };
+    let (title, summary, need) = meta(id);
+    let need = match id {
+        CheckId::Setup => gentle::setup_need(embedded, &status),
+        _ => need,
+    };
+    Check {
+        id,
+        title,
+        summary,
+        need,
+        status,
+        fix,
+    }
 }
 
 /// gentle-ai's managed install brings its own Node.js and Gentle AI, and
@@ -1094,6 +1108,101 @@ mod tests {
             run_spec_refusing(&echo_spec(false), &["update"], "refused"),
             Ok("update /embedded/agent".to_string())
         );
+    }
+
+    /// S16: onboarding's Setup row for the embedded Shell, from the files a
+    /// real home migration leaves (its marker, the copied settings and
+    /// setup record) through `check_setup_in` and `row`, as `run_checks`
+    /// builds it. A home migrated from one the previous install had set up
+    /// waits like a recommended step; a new user's, whose marker names a
+    /// home that never existed (or one never set up), stays required even
+    /// when an interrupted setup already listed gentle-engram in it.
+    #[test]
+    fn onboarding_waits_only_for_a_home_migrated_from_a_set_up_one() {
+        let words = Words::english();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("gs-setup-migrated-{}-{nanos}", std::process::id()));
+        let layout = |name: &str| {
+            let home = dir.join(name);
+            pi_rpc::HomeLayout {
+                agent: home.join("agent"),
+                config: home.join("gentle-ai"),
+                launcher_config: home.join("config.json"),
+            }
+        };
+        let write = |path: &Path, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let engram = r#"{"packages":["npm:gentle-engram"]}"#;
+        let setup = |old: &pi_rpc::HomeLayout, new: &pi_rpc::HomeLayout| {
+            pi_rpc::migrate_home(old, new).unwrap();
+            let launcher = gentle::Launcher {
+                spec: test_spec(true),
+                version: Some(gentle::LauncherVersion {
+                    gentle_shell: "5.1.0".into(),
+                    pi: Some("1.6.0".into()),
+                    home_mode: Some("isolated".into()),
+                    home_dir: Some(new.agent.clone()),
+                }),
+            };
+            let migrated_from = pi_rpc::migrated_from(new);
+            let (status, fix) = gentle::check_setup_in(
+                &Ok(launcher),
+                &words,
+                &new.launcher_config,
+                migrated_from.as_deref(),
+            );
+            row(Setup, status, fix, false, true, &words)
+        };
+
+        // Set up by the previous install with `--link` (no record): its
+        // settings came along.
+        let (old, new) = (layout("linked"), layout("linked-new"));
+        write(&old.agent.join("settings.json"), engram);
+        let check = setup(&old, &new);
+        assert!(matches!(check.status, Status::Outdated(_)), "{check:?}");
+        assert_eq!((check.need, check.fix), (Need::Recommended, Fix::Auto));
+
+        // Set up by an older gentle-pi: its record came along.
+        let (old, new) = (layout("recorded"), layout("recorded-new"));
+        write(&old.agent.join("settings.json"), engram);
+        let key = dunce::canonicalize(&old.agent).unwrap();
+        write(
+            &old.launcher_config,
+            &serde_json::json!({"provisioned": {key.to_string_lossy(): {
+                "gentleAi": "1.30.0", "gentlePi": "5.0.0", "at": "2026-11-01T00:00:00Z"
+            }}})
+            .to_string(),
+        );
+        let check = setup(&old, &new);
+        assert!(matches!(check.status, Status::Outdated(_)), "{check:?}");
+        assert_eq!((check.need, check.fix), (Need::Recommended, Fix::Auto));
+
+        // A new user: no previous home, then a setup cut short after it
+        // listed gentle-engram.
+        let (old, new) = (layout("none"), layout("none-new"));
+        pi_rpc::migrate_home(&old, &new).unwrap();
+        assert_eq!(pi_rpc::migrated_from(&new), Some(old.agent.clone()));
+        write(&new.agent.join("settings.json"), engram);
+        let check = setup(&old, &new);
+        assert!(matches!(check.status, Status::Missing(_)), "{check:?}");
+        assert_eq!((check.need, check.fix), (Need::Required, Fix::Auto));
+
+        // A previous home nobody set up: the same.
+        let (old, new) = (layout("bare"), layout("bare-new"));
+        write(&old.agent.join("auth.json"), "{}");
+        pi_rpc::migrate_home(&old, &new).unwrap();
+        write(&new.agent.join("settings.json"), engram);
+        let check = setup(&old, &new);
+        assert!(matches!(check.status, Status::Missing(_)), "{check:?}");
+        assert_eq!((check.need, check.fix), (Need::Required, Fix::Auto));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

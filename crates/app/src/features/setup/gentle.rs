@@ -406,6 +406,25 @@ pub fn settings_list(settings: &Value, name: &str) -> bool {
 }
 
 pub fn check_setup(launcher: &Result<Launcher, String>, words: &Words) -> (Status, Fix) {
+    let embedded = launcher.as_ref().is_ok_and(|l| l.spec.embedded());
+    let migrated_from = embedded.then(pi_rpc::embedded_migrated_from).flatten();
+    check_setup_in(
+        launcher,
+        words,
+        &pi_rpc::launcher_config_path(),
+        migrated_from.as_deref(),
+    )
+}
+
+/// [`check_setup`] with the launcher config at `config` and, for the
+/// embedded Shell, the agent dir its home was migrated from (its marker's,
+/// `pi_rpc::embedded_migrated_from`).
+pub fn check_setup_in(
+    launcher: &Result<Launcher, String>,
+    words: &Words,
+    config: &Path,
+    migrated_from: Option<&Path>,
+) -> (Status, Fix) {
     let Some((launcher, version)) = launcher
         .as_ref()
         .ok()
@@ -436,7 +455,7 @@ pub fn check_setup(launcher: &Result<Launcher, String>, words: &Words) -> (Statu
             )
         };
     }
-    let config = read_json(&pi_rpc::launcher_config_path()).unwrap_or(Value::Null);
+    let config = read_json(config).unwrap_or(Value::Null);
     let root = pi_rpc::gentle_pi_root(&launcher.spec);
     let pin = gentle_ai_pin(root.as_deref());
     let marker = marker_state(
@@ -448,13 +467,22 @@ pub fn check_setup(launcher: &Result<Launcher, String>, words: &Words) -> (Statu
     let marker = match launcher.spec.embedded() {
         // Its home came from one the user had set up: the migration ran and
         // brought that home's packages (the `--link` setup criterion above).
-        true => embedded_marker(
-            marker,
-            pi_rpc::embedded_migrated_from().is_some() && lists_package(&home, "gentle-engram"),
-        ),
+        true => embedded_marker(marker, migrated_set_up(migrated_from, &home)),
         false => marker,
     };
     marker_row(marker, pin.as_deref(), &version.gentle_shell, words)
+}
+
+/// Whether the embedded Shell's home `home` was migrated from one the
+/// previous install had set up: `migrated_from` (the agent dir its marker
+/// names) is another folder that exists and lists gentle-engram (the
+/// `--link` setup criterion), and so does its copy. A new user's marker
+/// names a home that never existed (or one nobody set up), so their own
+/// setup, cut short after it listed gentle-engram, still counts as not done.
+pub fn migrated_set_up(migrated_from: Option<&Path>, home: &Path) -> bool {
+    migrated_from.is_some_and(|old| {
+        old.is_dir() && home_key(old) != home_key(home) && lists_package(old, "gentle-engram")
+    }) && lists_package(home, "gentle-engram")
 }
 
 /// The embedded Shell's marker: a home with no record that was migrated
