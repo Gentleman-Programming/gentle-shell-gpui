@@ -312,20 +312,60 @@ fn a_session_is_found_by_id_in_any_project() {
 fn the_shell_lists_only_its_own_folder_and_when_it_offers_both_methods() {
     let cwd = Path::new("/w/proj");
     let rpc = [ReadSupport::Rpc, ReadSupport::Rpc];
-    assert_eq!(choose_source(Some(cwd), cwd, rpc), Source::Shell);
+    assert_eq!(choose_source(Some(cwd), cwd, rpc, false), Source::Shell);
     assert_eq!(
-        choose_source(Some(Path::new("/w/other")), cwd, rpc),
+        choose_source(Some(Path::new("/w/other")), cwd, rpc, false),
         Source::Files,
         "another folder's tab would list another project"
     );
-    assert_eq!(choose_source(None, cwd, rpc), Source::Files);
+    assert_eq!(choose_source(None, cwd, rpc, false), Source::Files);
     assert_eq!(
-        choose_source(Some(cwd), cwd, [ReadSupport::Rpc, ReadSupport::Legacy]),
+        choose_source(
+            Some(cwd),
+            cwd,
+            [ReadSupport::Rpc, ReadSupport::Legacy],
+            false
+        ),
         Source::Files,
         "listing without switching by id is the files' job"
     );
     assert_eq!(
-        choose_source(Some(cwd), cwd, [ReadSupport::NotReady, ReadSupport::Rpc]),
+        choose_source(
+            Some(cwd),
+            cwd,
+            [ReadSupport::NotReady, ReadSupport::Rpc],
+            false
+        ),
+        Source::Undecided
+    );
+}
+
+/// A tab of another machine lists that machine's sessions through its
+/// Shell, whose folder there is not the tab's own (this computer's): never
+/// this computer's files, also when its Shell can't list or switch.
+#[test]
+fn a_remote_tab_never_lists_this_computers_files() {
+    let here = Path::new("/Users/me/workspace");
+    let there = Path::new("/srv/gentle-shell");
+    let rpc = [ReadSupport::Rpc, ReadSupport::Rpc];
+    assert_eq!(choose_source(Some(here), there, rpc, true), Source::Shell);
+    for support in [
+        [ReadSupport::Rpc, ReadSupport::Legacy],
+        [ReadSupport::Legacy, ReadSupport::Rpc],
+        [ReadSupport::Legacy, ReadSupport::Legacy],
+    ] {
+        assert_eq!(
+            choose_source(Some(here), there, support, true),
+            Source::Unserved
+        );
+    }
+    assert_eq!(
+        choose_source(
+            Some(here),
+            there,
+            [ReadSupport::NotReady, ReadSupport::Rpc],
+            true
+        ),
         Source::Undecided
     );
 }

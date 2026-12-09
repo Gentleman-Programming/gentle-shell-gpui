@@ -516,6 +516,11 @@ pub fn apply_theme(cx: &mut App) {
         c.selection = p.selection;
         c.muted = p.surface;
         c.muted_foreground = p.muted;
+        // Markdown table headers read their own kit tokens, which would
+        // otherwise stay at the kit's fixed dark gray and fail AA contrast
+        // in dark themes; they follow the palette like the rest of the text.
+        c.table_head = p.surface;
+        c.table_head_foreground = p.muted;
         c.accent = p.surface_hover;
         c.accent_foreground = p.fg;
         c.popover = p.popover;

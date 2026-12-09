@@ -270,7 +270,14 @@ impl Workspace {
     /// The sidebar header: pick a folder, [`Self::set_root`] to it and move
     /// the focused agent there too, so the files shown are the ones it works
     /// on. An agent with a conversation asks first (it restarts fresh).
+    /// With a pane of another machine focused, that machine's explorer
+    /// instead, to show another of its folders in the tab
+    /// ([`Self::browse_focused_machine`]).
     pub fn choose_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(fingerprint) = self.focused_machine(cx) {
+            self.browse_focused_machine(fingerprint, window, cx);
+            return;
+        }
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
