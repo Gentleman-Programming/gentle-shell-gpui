@@ -653,8 +653,12 @@ fn a_failed_copy_is_retried_a_bounded_number_of_times() {
     assert!(!new.agent.join("sessions/--work-app--/gone.jsonl").exists());
 }
 
+/// Another process holding the migration's lock (held here, for as long as
+/// the test says) makes a start wait a bounded time, and only once: after a
+/// start gave up, the restored tabs resume the old copies at once.
 #[test]
-fn a_held_lock_is_waited_for_a_bounded_time() {
+fn a_held_lock_is_waited_for_a_bounded_time_and_once() {
+    use std::time::{Duration, Instant};
     let scratch = Scratch::new("lock-wait");
     let (old, new) = (scratch.old(), scratch.new_home());
     populate(&old);
@@ -667,25 +671,35 @@ fn a_held_lock_is_waited_for_a_bounded_time() {
         .open(home.join(".migration.lock"))
         .unwrap();
     held.lock().unwrap();
-    // Another process (the server) migrating for longer than this start waits.
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(3));
-        drop(held);
-    });
 
-    let started = std::time::Instant::now();
-    let waited = migrate_home_within(&old, &new, std::time::Duration::from_millis(300));
-
-    let error = waited.expect_err("should give up while the lock is held");
+    let started = Instant::now();
+    let error = migrate_home_within(&old, &new, Duration::from_millis(300))
+        .expect_err("should give up while the lock is held");
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    assert!(started.elapsed() < Duration::from_secs(2));
     assert!(!home.join("migrated-from.json").exists());
-    assert!(!new.agent.join("auth.json").exists());
-    release.join().unwrap();
-    // Once released, the next start migrates.
-    let migration = migrate_home_within(&old, &new, std::time::Duration::from_millis(300)).unwrap();
+    assert!(!new.agent.join("models.json").exists());
+
+    // Each restored tab after that (which would wait 10 s) resumes the old
+    // copy without waiting again.
+    let saved = old.agent.join(SESSION);
+    for _ in 0..3 {
+        let started = Instant::now();
+        assert_eq!(migrated_session_from(&old, &new, &saved), saved);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    // Once released, the next start migrates, and the tabs follow.
+    held.unlock().unwrap();
+    let migration = migrate_home_within(&old, &new, Duration::from_millis(300)).unwrap();
     assert!(!migration.already_done);
-    assert!(new.agent.join("auth.json").is_file());
+    assert!(new.agent.join("models.json").is_file());
+    assert_eq!(
+        migrated_session_from(&old, &new, &saved),
+        new.agent.join(SESSION)
+    );
+    drop(held);
 }
 
 /// A restored tab resolves its `--session` only once the home was filled,

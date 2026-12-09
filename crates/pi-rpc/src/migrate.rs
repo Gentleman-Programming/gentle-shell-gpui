@@ -57,10 +57,12 @@
 //! folders are on disk, ends it for good. App and server may run it at the
 //! same time: an exclusive lock on a file in the new home (released by the
 //! system if a process dies) makes the second wait and then find the marker.
-//! That wait is bounded ([`LOCK_WAIT`]): a process that holds the lock longer
-//! (a huge sessions folder, a hung server) gets a `TimedOut` error and starts
-//! without migrating; its restored tabs then resume from the old home, which
-//! still has every conversation, and the next start finds the marker. Where
+//! That wait is bounded ([`LOCK_WAIT`]) and happens once per process: a
+//! process that holds the lock longer (a huge sessions folder, a hung
+//! server) gives the first caller a `TimedOut` error, and it starts without
+//! migrating; its restored tabs then resume from the old home at once
+//! (without waiting again), which still has every conversation, and the
+//! next start finds the marker. Where
 //! the file system can't lock files, it runs without the lock, each process
 //! under its own temporary names.
 
@@ -68,6 +70,7 @@ use std::collections::BTreeSet;
 use std::fs::{File, TryLockError};
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
@@ -221,9 +224,22 @@ fn migrate(
         .truncate(false)
         .write(true)
         .open(home.join(LOCK))?;
+    // Only the first caller in a process waits: once one gave up, the
+    // others (each restored tab) go on at once while the other process
+    // still holds it.
+    let wait = match ended || gave_up(&home) {
+        true => Duration::ZERO,
+        false => wait,
+    };
     // Held until `lock` drops, at the end of this function.
-    let locked = match acquire(&lock, if ended { Duration::ZERO } else { wait }) {
-        Err(error) if ended && error.kind() == io::ErrorKind::TimedOut => return Ok(done()),
+    let locked = match acquire(&lock, wait) {
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+            if ended {
+                return Ok(done());
+            }
+            remember_gave_up(&home);
+            return Err(error);
+        }
         locked => locked?,
     };
     if home.join(MARKER).exists() {
@@ -252,6 +268,23 @@ fn migrate(
     run.tree = SETUP_TREE;
     run.provisioned(from, to);
     run.finish(from)
+}
+
+/// The homes whose migration a caller in this process gave up waiting for.
+static GAVE_UP: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+fn gave_up(home: &Path) -> bool {
+    GAVE_UP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(home)
+}
+
+fn remember_gave_up(home: &Path) {
+    GAVE_UP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(home.to_path_buf());
 }
 
 /// What the agent dir's copy leaves out: Pi's own, only at its top.
