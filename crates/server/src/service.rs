@@ -187,7 +187,9 @@ pub fn status(paths: &Paths) -> Result<()> {
 }
 
 /// `phone-url`: how the phone reaches this machine (the `tailscale serve`
-/// command with the secret prefix, then the address to open on it), or why
+/// command with the secret prefix, then the address to open on it; with a
+/// public host set, where the proxy forwards to and `https://<host>/<prefix>/`),
+/// or why
 /// it can't. It fails when no server answers, and never starts one.
 pub fn phone_url(paths: &Paths) -> Result<()> {
     let connection = connect(paths).map_err(|error| {
@@ -205,6 +207,30 @@ pub fn phone_url(paths: &Paths) -> Result<()> {
     }
     if let Some(error) = web.error {
         bail!("phone access is not serving: {error}");
+    }
+    // Behind the owner's own proxy, which serves it under its public host.
+    if let Some(host) = &web.proxy.host {
+        let behind = web
+            .proxy
+            .bind
+            .map_or_else(|| "127.0.0.1".to_string(), |bind| bind.to_string());
+        let behind = if behind.contains(':') {
+            format!("[{behind}]")
+        } else {
+            behind
+        };
+        println!(
+            "Forward https://{host}/{prefix}/ on your reverse proxy to \
+             http://{behind}:{port}/{prefix}/",
+            prefix = web.prefix,
+            port = web.port
+        );
+        println!(
+            "Then open https://{host}/{prefix}/ on your phone, signed in through your proxy as \
+             the owner.",
+            prefix = web.prefix
+        );
+        return Ok(());
     }
     // `tailscale serve --bg` serves HTTPS on this machine's MagicDNS name.
     let open = crate::tailnet::Tailscale::find()

@@ -9,7 +9,8 @@
 //! machine, it also listens on the machine's Tailscale addresses, for its
 //! owner (`tailnet.rs`). Made host, it keeps the owner's machine list
 //! (`role.rs`), keeps those machines connected (`hub.rs`) and, with
-//! `--web`, serves the phone on loopback for `tailscale serve` (`web.rs`).
+//! `--web`, serves the phone on loopback for `tailscale serve`, or on
+//! one address for the owner's own reverse proxy (`web.rs`).
 //! From a
 //! terminal, `list` names its sessions and `rpc <id>` speaks Pi's RPC
 //! protocol for one of them (`rpc.rs`).
@@ -92,6 +93,15 @@ Options (run, start, install):
                               machine's owner in Tailscale gets in
   --web-local                 Also serve requests that don't come through
                               tailscale serve (testing on this machine)
+  --web-bind=ADDRESS          Listen on this one address (not a wildcard)
+                              instead of loopback, for your own reverse proxy
+  --web-trusted-proxy=IP|CIDR Serve this proxy besides this machine (repeat);
+                              needed with a --web-bind other than loopback
+  --web-identity-header=NAME  The header your proxy names the signed-in user
+                              with, instead of Tailscale-User-Login
+  --web-owner=LOGIN           The login that header must carry
+  --web-host=NAME             The public host name your proxy serves it as
+                              (phone-url prints https://NAME/<secret>/)
 
 Without --tailnet, the server listens on the tailnet when Gentle Shell Desktop
 on this machine switched it on (Configuration > Remote access > Reachable from
