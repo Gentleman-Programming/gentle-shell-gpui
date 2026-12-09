@@ -1565,7 +1565,10 @@ impl Server {
                 }
                 Ok(None)
             }
-            DeviceMessage::Attach { session } => self.attach(number, session).map(|()| None),
+            DeviceMessage::Attach { session, .. } => self.attach(number, session).map(|()| None),
+            DeviceMessage::PaneSplit { .. } | DeviceMessage::PaneResult { .. } => {
+                Err("this server can't split panes yet".into())
+            }
             DeviceMessage::Detach { session } => self.detach(number, &session),
             DeviceMessage::Request {
                 session,
