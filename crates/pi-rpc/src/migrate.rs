@@ -843,6 +843,22 @@ impl Run {
             true => Err(None),
             false => std::fs::rename(partial, dest).map_err(Some),
         };
+        // The folders filled under `partial` are flushed where they end up
+        // (or not at all, once it is removed).
+        let filled: Vec<PathBuf> = self
+            .dirs
+            .iter()
+            .filter(|dir| dir.starts_with(partial))
+            .cloned()
+            .collect();
+        for dir in filled {
+            self.dirs.remove(&dir);
+            if placed.is_ok()
+                && let Ok(rest) = dir.strip_prefix(partial)
+            {
+                self.dirs.insert(dest.join(rest));
+            }
+        }
         match placed {
             Ok(()) => {
                 for copied in &mut self.copied[before.0..] {
@@ -1373,6 +1389,40 @@ mod tests {
         );
         let marker = read_json(&new.launcher_config.with_file_name(MARKER)).unwrap();
         assert!(marker["skipped"].to_string().contains("mine"), "{marker}");
+    }
+
+    /// The folders a linked folder copied instead fills are flushed where
+    /// they end up, not under the temporary name they were filled under.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_folder_copied_instead_is_flushed_where_it_ends_up() {
+        let scratch = Scratch::new("refused-dirs");
+        let (old, new) = (scratch.layout("old"), scratch.layout("new"));
+        let repo = scratch.0.join("repo");
+        write(&repo.join("docs/a.md"), "a");
+        std::fs::create_dir_all(old.agent.join("skills")).unwrap();
+        std::os::unix::fs::symlink(&repo, old.agent.join("skills/mine")).unwrap();
+        let mut run = Run::new(new.launcher_config.parent().unwrap(), true);
+        run.tree = AGENT_TREE;
+        REFUSE_LINKS.set(true);
+        run.copy_tree(&old.agent, &new.agent, &agent_skip);
+        REFUSE_LINKS.set(false);
+        let mine = new.agent.join("skills/mine");
+        assert!(mine.join("docs/a.md").is_file());
+        assert!(run.dirs.contains(&mine.join("docs")), "{:?}", run.dirs);
+        assert!(run.dirs.contains(&mine), "{:?}", run.dirs);
+        assert!(
+            run.dirs.contains(&new.agent.join("skills")),
+            "{:?}",
+            run.dirs
+        );
+        assert!(
+            run.dirs
+                .iter()
+                .all(|dir| !dir.to_string_lossy().contains(PARTIAL)),
+            "{:?}",
+            run.dirs
+        );
     }
 
     /// A copy that went on by itself (it is no longer how the old file
