@@ -88,16 +88,10 @@ fn install(state: &Path, id: &str) {
 /// A stand-in worker, the `$SPAWN`th started. It lists one CPU, says
 /// `loaded` after `$LOAD_DELAY` seconds (with `$LANGUAGES`, a JSON list,
 /// as the codes a hint may name), then answers each run with
-/// `<samples> <language or auto> <style>` (and ` preferring <codes>` when
-/// the run has preferred codes, then ` identifying` when it carries the
-/// identification model; the reply's `language` is the run's) after
-/// `$RUN_DELAY` seconds; the runs of start number `$CRASH_ON` end it
-/// instead. Starts listed in `$LANGID_FAIL_ON` say in `loaded` that the
-/// identification model failed to load, and runs (`<start>-<run>`) in
-/// `$RUN_LANGID_FAIL_ON` say so in their reply. An identification model
-/// it is given (`--langid` at start, or with a run) that isn't there fails
-/// the same way, and such a run says ` identifying a missing file`
-/// instead. Started with `--list-devices`, it lists the CPU and ends.
+/// `<samples> <language or auto> <style>` (the reply's `language` is the
+/// run's) after `$RUN_DELAY` seconds; the runs of start number `$CRASH_ON`
+/// end it instead. Started with `--list-devices`, it lists the CPU and
+/// ends.
 ///
 /// With `$DIR` it signals there: `pid-<start>` (its process id) and
 /// `args-<start>` (its arguments) as it starts, `overlap` if a worker
@@ -137,13 +131,7 @@ if [ -n "${DIR:-}" ]; then
 fi
 listed "${LOAD_GATE:-}" "$SPAWN" && gate "load-$SPAWN"
 sleep "${LOAD_DELAY:-0}"
-broken=',"langidError":"the language identification model is broken"'
-missing=',"langidError":"no language identification model there"'
-news=''; listed "${LANGID_FAIL_ON:-}" "$SPAWN" && news=$broken
-given=''; previous=''
-for arg in "$@"; do [ "$previous" = --langid ] && given=$arg; previous=$arg; done
-[ -n "$given" ] && [ ! -e "$given" ] && news=$missing
-printf '%s\n' "$devices" '{"type":"loaded","backend":"cpu","device":"Test CPU","ms":5,"warmupMs":2'"${LANGUAGES:+,\"languages\":$LANGUAGES}$news"'}'
+printf '%s\n' "$devices" '{"type":"loaded","backend":"cpu","device":"Test CPU","ms":5,"warmupMs":2'"${LANGUAGES:+,\"languages\":$LANGUAGES}"'}'
 run=0
 while IFS= read -r header; do
   run=$((run + 1))
@@ -151,13 +139,6 @@ while IFS= read -r header; do
   samples=$(printf '%s' "$header" | sed -n 's/.*"samples":\([0-9]*\).*/\1/p')
   language=$(printf '%s' "$header" | sed -n 's/.*"language":"\([^"]*\)".*/\1/p')
   style=$(printf '%s' "$header" | sed -n 's/.*"style":"\([^"]*\)".*/\1/p')
-  preferred=$(printf '%s' "$header" | sed -n 's/.*"preferred":\[\([^]]*\)\].*/\1/p' | tr -d '"')
-  identifying=''; lost=''
-  carried=$(printf '%s' "$header" | sed -n 's/.*"langid":"\([^"]*\)".*/\1/p')
-  if [ -n "$carried" ]; then
-    if [ -e "$carried" ]; then identifying=' identifying'
-    else identifying=' identifying a missing file'; lost=$missing; fi
-  fi
   dd bs=1 count=$((samples * 4)) of=/dev/null 2>/dev/null
   [ "$SPAWN" = "${CRASH_ON:-}" ] && exit 3
   [ -n "${DIR:-}" ] && : > "$DIR/running-$SPAWN-$run"
@@ -175,8 +156,7 @@ while IFS= read -r header; do
   elif listed "${BACKEND_ON:-}" "$SPAWN-$run"; then
     printf '{"type":"error","id":%s,"message":"vulkan: device lost","backend":true}\n' "$id"
   else
-    news=$lost; listed "${RUN_LANGID_FAIL_ON:-}" "$SPAWN-$run" && news=$broken
-    printf '{"type":"text","id":%s,"text":"%s %s %s%s%s","ms":1%s%s}\n' "$id" "$samples" "${language:-auto}" "${style:-verbatim}" "${preferred:+ preferring $preferred}" "$identifying" "${language:+,\"language\":\"$language\"}" "$news"
+    printf '{"type":"text","id":%s,"text":"%s %s %s","ms":1%s}\n' "$id" "$samples" "${language:-auto}" "${style:-verbatim}" "${language:+,\"language\":\"$language\"}"
   fi
 done
 "#;
@@ -1740,12 +1720,11 @@ fn a_loaded_models_language_abilities_follow_its_codes_and_its_catalog_entry() {
 }
 
 /// The status says what the loaded model can do with languages: nothing
-/// while none is loaded; a hint once it loads advertising codes. The worker
-/// is never given an identification model.
+/// while none is loaded; a hint once it loads advertising codes.
 #[cfg(unix)]
 #[test]
 fn the_status_says_what_the_loaded_model_can_do_with_languages() {
-    let (_scratch, dictation, signals, _spawned) = staged(
+    let (_scratch, dictation, _signals, _spawned) = staged(
         "abilities",
         json!({}),
         &[("LANGUAGES", r#"["en","es"]"#)],
@@ -1761,8 +1740,6 @@ fn the_status_says_what_the_loaded_model_can_do_with_languages() {
         })
     };
     assert_eq!(loaded.capabilities, abilities(true, false));
-    let args = std::fs::read_to_string(signals.join("args-1")).unwrap();
-    assert!(!args.contains("--langid"), "{args}");
     dictation.unload();
     assert_eq!(dictation.status().capabilities, None);
 }

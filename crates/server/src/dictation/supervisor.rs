@@ -90,9 +90,7 @@ use serde_json::Value;
 
 use super::catalog::{self, Model, NativeBundle};
 use super::fetch::{self, FetchError, Progress};
-use super::worker::{
-    self, BackendFailure, EngineDevice, Killer, LangidNews, Loaded, WorkerProcess,
-};
+use super::worker::{self, BackendFailure, EngineDevice, Killer, Loaded, WorkerProcess};
 
 /// What the Gentle Shell voice engine answers until it exists.
 const NOT_YET: &str = "the gentle-voice engine is not available yet; choose transcribe-cpp";
@@ -481,8 +479,6 @@ enum Engine {
         model: &'static str,
         /// `None` while a transcription has it.
         worker: Option<Box<Counted>>,
-        /// As the worker said, kept up to date with what its runs say of
-        /// language identification.
         loaded: Loaded,
     },
     Failed(String),
@@ -812,15 +808,9 @@ impl Dictation {
             let ran = worker.transcribe(
                 pcm,
                 language.as_deref(),
-                &[],
-                None,
                 style,
                 self.parts.run_base + audio * 3,
             );
-            let news = ran
-                .as_ref()
-                .ok()
-                .and_then(|transcript| transcript.langid.clone());
             let backend = ran
                 .as_ref()
                 .err()
@@ -857,24 +847,10 @@ impl Dictation {
                     inner.engine = Engine::Failed(reason);
                     (Some(worker), true, false)
                 } else {
-                    let mut told = false;
-                    if let Engine::Ready {
-                        worker: slot,
-                        loaded,
-                        ..
-                    } = &mut inner.engine
-                    {
+                    if let Engine::Ready { worker: slot, .. } = &mut inner.engine {
                         *slot = Some(worker);
-                        // What the status says of identification changes.
-                        if let Some(news) = news {
-                            if let LangidNews::Ready(ms) = news {
-                                eprintln!("dictation: language identification loaded in {ms} ms");
-                            }
-                            loaded.langid = Some(news);
-                            told = true;
-                        }
                     }
-                    (None, told, false)
+                    (None, false, false)
                 };
                 self.changed.notify_all();
                 outcome
@@ -1378,7 +1354,7 @@ impl Dictation {
                             loaded.fallback = inner.cpu_fallback.clone();
                         }
                         eprintln!(
-                            "dictation: {} loaded on {} ({}) in {} ms, warm-up {} ms{}{}",
+                            "dictation: {} loaded on {} ({}) in {} ms, warm-up {} ms{}",
                             plan.model.id,
                             loaded.device,
                             loaded.backend,
@@ -1388,14 +1364,7 @@ impl Dictation {
                                 .fallback
                                 .as_ref()
                                 .map(|why| format!(", on the CPU: {why}"))
-                                .unwrap_or_default(),
-                            match &loaded.langid {
-                                Some(LangidNews::Ready(ms)) => {
-                                    format!(", language identification {ms} ms")
-                                }
-                                Some(LangidNews::Failed(why)) => format!(", {why}"),
-                                None => String::new(),
-                            }
+                                .unwrap_or_default()
                         );
                         inner.devices = worker.devices().to_vec();
                         inner.last_use = Instant::now();
@@ -1446,7 +1415,7 @@ impl Dictation {
             return Err(OVERTAKEN.into());
         }
         let launched = (self.parts.program)().and_then(|program| {
-            WorkerProcess::launch_model(program, &plan.native, &plan.path, &plan.device, None)
+            WorkerProcess::launch_model(program, &plan.native, &plan.path, &plan.device)
         });
         let process = match launched {
             Ok(process) => process,

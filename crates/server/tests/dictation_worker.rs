@@ -78,7 +78,7 @@ fn arguments_it_cannot_read_are_one_error_line_and_exit_1() {
         (
             vec!["--native", "/n"],
             "usage: gentle-shell-server dictation-worker --native <dir> --model <file> \
-             [--device <json>] [--threads <n>] [--langid <file>]"
+             [--device <json>] [--threads <n>]"
                 .to_string(),
         ),
     ] {
