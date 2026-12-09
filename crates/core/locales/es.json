@@ -1889,6 +1889,7 @@
   "explorer.filter_placeholder": "Filtrar o pegar una ruta…",
   "explorer.open_tip": "Abrir Gentle Shell en esta carpeta",
   "explorer.open_tip_remote": "Iniciar un agente en esta carpeta en {}",
+  "explorer.machine_switch": "Explorar las carpetas de otra máquina",
   "palette.activity.needs_you": "te necesita",
   "palette.activity.needs_you_other": "te necesitan",
   "palette.activity.working": "trabajando",

@@ -14,11 +14,12 @@
 //! opening a folder starts a session there.
 
 use crate::shared::button::ActionButton;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -54,6 +55,21 @@ struct RemoteMachine {
     name: String,
 }
 
+/// Where browsing `fingerprint`'s folders starts, as that machine paths it:
+/// the folder its newest session runs in, or its home while no session of
+/// its says one.
+fn start_folder(fingerprint: &str, cx: &App) -> String {
+    crate::features::remote::get(cx)
+        .and_then(|state| {
+            state
+                .machines()
+                .iter()
+                .find(|machine| machine.saved.fingerprint == fingerprint)
+                .and_then(|machine| machine.newest_folder().map(str::to_string))
+        })
+        .unwrap_or_else(|| "~".to_string())
+}
+
 pub struct ExplorerView {
     /// The folder it opened on: the recent folders show there.
     start: PathBuf,
@@ -68,6 +84,11 @@ pub struct ExplorerView {
     backend: Backend,
     /// Set when it browses another machine's folders.
     remote: Option<RemoteMachine>,
+    /// The folder each machine was left on, by its key: going back to one
+    /// returns there, not to its home.
+    browsed: HashMap<String, String>,
+    /// The machine picker in the header is open.
+    switch_open: bool,
     /// The folder the filter names as an absolute path, which ↵ goes to.
     typed: Option<PathBuf>,
     /// The folder last asked for, as asked (`~` stays `~`): a typed path
@@ -126,13 +147,15 @@ impl ExplorerView {
     }
 
     /// Browses the folders of the machine whose key is `fingerprint`, called
-    /// `name`, from its home; opening one starts a session there.
+    /// `name`, on the folder its newest session runs in (its home while none
+    /// says one); opening one starts a session there.
     pub fn remote(
         fingerprint: String,
         name: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let start = start_folder(&fingerprint, cx);
         let remote = RemoteMachine { fingerprint, name };
         let mut this = Self::empty(
             PathBuf::new(),
@@ -142,8 +165,55 @@ impl ExplorerView {
             window,
             cx,
         );
-        this.list_remote("~".into(), None, window, cx);
+        this.list_remote(start, None, window, cx);
         this
+    }
+
+    /// Browses the folders of another machine instead: the folder it was left
+    /// on, or the one its newest session runs in. What the filter typed, the
+    /// selection and the listing belong to the machine left behind, so none of
+    /// them shows here.
+    fn switch_machine(
+        &mut self,
+        fingerprint: String,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(left) = self.remote.take() else {
+            return;
+        };
+        if left.fingerprint == fingerprint {
+            self.remote = Some(left);
+            return;
+        }
+        if !self.dir.as_os_str().is_empty() {
+            self.browsed.insert(
+                left.fingerprint,
+                crate::features::explorer::remote_path(&self.dir),
+            );
+        }
+        let start = self
+            .browsed
+            .get(&fingerprint)
+            .cloned()
+            .unwrap_or_else(|| start_folder(&fingerprint, cx));
+        self.remote = Some(RemoteMachine { fingerprint, name });
+        self.start = PathBuf::new();
+        self.recent.clear();
+        self.recent_shown = 0;
+        self.typed = None;
+        self.asked = None;
+        self.keep_filter = false;
+        self.dir = PathBuf::new();
+        self.entries.clear();
+        self.repos.clear();
+        self.shown.clear();
+        self.selected = 0;
+        self.error = None;
+        self.filter
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.list_remote(start, None, window, cx);
     }
 
     /// Nothing read yet, the filter focused.
@@ -177,6 +247,8 @@ impl ExplorerView {
             recent_shown: 0,
             backend,
             remote,
+            browsed: HashMap::new(),
+            switch_open: false,
             typed: None,
             asked: None,
             keep_filter: false,
@@ -837,16 +909,109 @@ impl ExplorerView {
     /// else. On a remote machine, its name instead.
     fn render_switch(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if let Some(machine) = &self.remote {
+            // The machines it can cross to: the connected ones, this
+            // computer's own row aside. One alone is where it is already.
+            let mut machines: Vec<(String, String)> = crate::features::remote::get(cx)
+                .map(|state| {
+                    state
+                        .machines()
+                        .iter()
+                        .filter(|machine| {
+                            gentle_core::remote_machines::in_machines(&machine.saved)
+                                && machine.state == crate::features::remote::MachineState::Connected
+                        })
+                        .map(|machine| {
+                            (
+                                machine.saved.fingerprint.clone(),
+                                machine.saved.name.clone(),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if machines.len() < 2 {
+                return Some(
+                    h_flex()
+                        .flex_none()
+                        .gap_1()
+                        .px_1p5()
+                        .debug_selector(|| "explorer-machine".into())
+                        .text_xs()
+                        .text_color(ui::muted())
+                        .child(Icon::new(IconName::Server).xsmall())
+                        .child(machine.name.clone())
+                        .into_any_element(),
+                );
+            }
+            machines.sort_by_key(|machine| machine.1.to_lowercase());
+            let current = machine.fingerprint.clone();
+            let trigger = ActionButton::new("explorer-machine")
+                .ghost()
+                .xsmall()
+                .flex_none()
+                .debug_selector(|| "explorer-machine".into())
+                .icon(Icon::new(IconName::Server))
+                .label(machine.name.clone())
+                .dropdown_caret(true)
+                .tooltip(crate::shared::language::text(cx, "explorer.machine_switch"));
+            let weak = cx.entity().downgrade();
+            let changed = weak.clone();
+            let open = self.switch_open;
             return Some(
-                h_flex()
-                    .flex_none()
-                    .gap_1()
-                    .px_1p5()
-                    .debug_selector(|| "explorer-machine".into())
-                    .text_xs()
-                    .text_color(ui::muted())
-                    .child(Icon::new(IconName::Server).xsmall())
-                    .child(machine.name.clone())
+                Popover::new(SharedString::from("explorer-machine-menu"))
+                    .anchor(Anchor::TopLeft)
+                    .trigger(trigger)
+                    .open(open)
+                    .on_open_change(move |open, _, cx| {
+                        let _ = changed.update(cx, |this, cx| {
+                            this.switch_open = *open;
+                            cx.notify();
+                        });
+                    })
+                    .appearance(false)
+                    .w(rems(220. / 16.))
+                    .content(move |_, _, cx| {
+                        let rows: Vec<AnyElement> = machines
+                            .iter()
+                            .enumerate()
+                            .map(|(ix, (fingerprint, name))| {
+                                let chosen = *fingerprint == current;
+                                let weak = weak.clone();
+                                let (here, named) = (fingerprint.clone(), name.clone());
+                                ui::picker_row(
+                                    ("explorer-machine-row", ix),
+                                    false,
+                                    chosen,
+                                    Some(IconName::Server),
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(rems(13. / 16.))
+                                        .text_color(match chosen {
+                                            true => ui::accent(),
+                                            false => ui::fg(),
+                                        })
+                                        .child(name.clone()),
+                                )
+                                .on_click(move |_, window, cx| {
+                                    let (name, fingerprint) = (named.clone(), here.clone());
+                                    let _ = weak.update(cx, |this, cx| {
+                                        this.switch_open = false;
+                                        this.switch_machine(fingerprint, name, window, cx);
+                                    });
+                                })
+                                .into_any_element()
+                            })
+                            .collect();
+                        ui::island(cx)
+                            .w_full()
+                            .child(ui::popover_in(
+                                ElementId::Name("explorer-machine-in".into()),
+                                v_flex().w_full().py(rems(4. / 16.)).children(rows),
+                            ))
+                            .into_any_element()
+                    })
                     .into_any_element(),
             );
         }

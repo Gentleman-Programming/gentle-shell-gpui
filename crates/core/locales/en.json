@@ -1889,6 +1889,7 @@
   "explorer.filter_placeholder": "Filter or paste a path…",
   "explorer.open_tip": "Open Gentle Shell in this folder",
   "explorer.open_tip_remote": "Start an agent in this folder on {}",
+  "explorer.machine_switch": "Browse another machine's folders",
   "palette.activity.needs_you": "needs you",
   "palette.activity.needs_you_other": "need you",
   "palette.activity.working": "working",

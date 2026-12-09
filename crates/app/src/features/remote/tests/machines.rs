@@ -882,4 +882,49 @@ mod host_role {
         assert_eq!(sent(&from_pc, "make_host"), None);
         assert_eq!(host(cx), None);
     }
+
+    /// Browsing a machine's folders starts on the project someone works
+    /// there, not on its home: the folder of the session it worked in last.
+    #[gpui_kit::test]
+    fn browsing_a_machine_starts_where_its_newest_session_runs(cx: &mut TestAppContext) {
+        use pi_rpc::remote::relay::SessionInfo;
+
+        let scratch = Scratch::new("newest-folder");
+        start(&scratch, cx);
+        let address = remote_machines::SshAddress::parse("me@box").unwrap();
+        let saved = Saved::over_ssh(&address);
+        let (connection, _received) = recorded();
+        let hello = json!({"type": "hello", "version": 1, "os": "linux"});
+        let sessions = vec![
+            SessionInfo {
+                cwd: Some("/gone/old".into()),
+                since: Some(10),
+                ..SessionInfo::named("old", "old")
+            },
+            SessionInfo {
+                cwd: Some("/work/project".into()),
+                since: Some(20),
+                ..SessionInfo::named("new", "new")
+            },
+            // A closed one ran later: it is in no list, so it is no start.
+            SessionInfo {
+                cwd: Some("/elsewhere".into()),
+                since: Some(30),
+                closed: true,
+                ..SessionInfo::named("closed", "closed")
+            },
+        ];
+        cx.update(|cx| {
+            super::super::super::serve_machine(saved.clone(), connection, &hello, sessions, cx)
+        });
+        let folder = cx.update(|cx| {
+            get(cx)
+                .unwrap()
+                .machines()
+                .iter()
+                .find(|machine| machine.saved.fingerprint == saved.fingerprint)
+                .and_then(|machine| machine.newest_folder().map(str::to_string))
+        });
+        assert_eq!(folder.as_deref(), Some("/work/project"));
+    }
 }
