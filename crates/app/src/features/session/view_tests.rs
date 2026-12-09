@@ -2845,6 +2845,15 @@ fn user_bubble_inline_code_selection_omits_matched_delimiters(cx: &mut TestAppCo
 /// A tab holding the sent prompt "fix the parser", in a window whose text
 /// can be selected.
 fn selectable_prompt(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext) {
+    selectable_prompts(cx, &["fix the parser"])
+}
+
+/// A tab holding these sent prompts, in order, in a window whose text can
+/// be selected.
+fn selectable_prompts<'a>(
+    cx: &'a mut TestAppContext,
+    prompts: &[&str],
+) -> (Entity<SessionView>, &'a mut VisualTestContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         cx.set_reduce_motion(true);
@@ -2854,12 +2863,14 @@ fn selectable_prompt(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut Visu
         let session = cx.new(|cx| {
             let mut view = SessionView::new(std::env::temp_dir(), None, window, cx, false);
             view.backend.started = true;
-            view.transcript
-                .items
-                .push(gentle_core::transcript::Item::User {
-                    text: "fix the parser".into(),
-                    images: Vec::new(),
-                });
+            for prompt in prompts {
+                view.transcript
+                    .items
+                    .push(gentle_core::transcript::Item::User {
+                        text: (*prompt).into(),
+                        images: Vec::new(),
+                    });
+            }
             view.sync_view(cx);
             view
         });
@@ -3025,6 +3036,82 @@ fn moving_content_takes_the_quote_pill(cx: &mut TestAppContext) {
     });
     assert!(!drawn(cx, "quote-selection"), "no pill over moved content");
     assert_ne!(offset(&view, cx), before, "the list followed the new rows");
+}
+
+/// The pill sits above the selected text, centered on it, wherever the
+/// button came up: here far to the right of the text and below it. The
+/// placement is approximate, so up to a line higher.
+#[gpui::test]
+fn the_quote_pill_sits_above_the_selection(cx: &mut TestAppContext) {
+    let (_view, cx) = selectable_prompts(
+        cx,
+        &[
+            "an earlier prompt",
+            "another earlier prompt",
+            "a third one",
+            "fix the parser",
+        ],
+    );
+    let text = cx.debug_bounds("user-text-3").expect("sent prompt");
+    let start = point(text.left() + px(1.), text.center().y);
+    let end = point(text.right() + px(12.), text.bottom() + px(6.));
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    assert!(drawn(cx, "quote-selection"), "the pill follows a selection");
+    let pill = cx.debug_bounds("quote-selection").expect("the pill");
+    let line = text.size.height;
+    assert!(
+        pill.bottom() <= text.top() && pill.bottom() >= text.top() - line * 2.,
+        "the pill sits just above the text: pill {pill:?}, text {text:?}"
+    );
+    assert!(
+        pill.center().x >= text.left() && pill.center().x <= text.right(),
+        "the pill is centered over the text: pill {pill:?}, text {text:?}"
+    );
+}
+
+/// With no room above the selection (the conversation scrolled so the
+/// prompt is at the pane's top edge), the pill goes below it instead.
+#[gpui::test]
+fn the_quote_pill_goes_below_a_selection_at_the_top(cx: &mut TestAppContext) {
+    use gpui_kit::ListOffset;
+
+    let prompts: Vec<String> = (0..40).map(|n| format!("prompt {n}")).collect();
+    let prompts: Vec<&str> = prompts.iter().map(String::as_str).collect();
+    let (view, cx) = selectable_prompts(cx, &prompts);
+    let state = view.read_with(cx, |view, _| view.list.state());
+    state.scroll_to(ListOffset {
+        item_ix: 20,
+        offset_in_item: px(0.),
+    });
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    let pane = cx.debug_bounds("transcript").expect("the pane");
+    // Row 0 is the header, so row 20 is prompt 19.
+    let text = cx
+        .debug_bounds("user-text-19")
+        .expect("the prompt at the top");
+    // Less than the pill (about 32 px tall), its gap and its margin.
+    assert!(
+        text.top() >= pane.top() && text.top() - pane.top() < px(44.),
+        "no room for the pill above the prompt: text {text:?}, pane {pane:?}"
+    );
+    let start = point(text.right() - px(1.), text.center().y);
+    let end = point(text.left() + px(1.), text.center().y);
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    assert!(drawn(cx, "quote-selection"), "the pill follows a selection");
+    let pill = cx.debug_bounds("quote-selection").expect("the pill");
+    assert!(
+        pill.top() >= text.bottom() - px(1.),
+        "the pill goes below the text: pill {pill:?}, text {text:?}"
+    );
+    assert!(
+        pill.center().x >= text.left() && pill.center().x <= text.right(),
+        "the pill is centered under the text: pill {pill:?}, text {text:?}"
+    );
 }
 
 /// A plain click in the conversation selects nothing and offers nothing.

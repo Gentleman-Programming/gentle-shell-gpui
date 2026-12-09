@@ -1,5 +1,6 @@
 //! Reply to a selection: once a drag (or a double-click) selects text in the
-//! conversation, a small "Reply" pill shows where the button came up; a click
+//! conversation, a small "Reply" pill shows just above it (below it when the
+//! pane has no room above), centered on what was dragged across; a click
 //! on it adds the selection as a quote card above the composer's text, sent
 //! as a Markdown quote ahead of it (`gentle_core::quote::message`).
 //!
@@ -8,6 +9,14 @@
 //! the window still selects that text and the conversation has not moved
 //! under it (a scroll, the list following a stream): a selection cleared or
 //! changed some other way takes it away.
+//!
+//! GPUI does not say where a mouse selection's lines are, so the place is
+//! worked out from the press and the release: the line under the higher one
+//! is the first selected, and the selectable text under them (as the last
+//! frame drew it, [`QuoteTargets`]) bounds the pill's center.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TextSelection;
@@ -18,19 +27,112 @@ use gpui_kit::*;
 use super::super::SessionView;
 use crate::shared::{language, ui};
 
-/// Where the pill goes, below and to the right of the release.
-const OFFSET: Pixels = px(8.);
+/// The space between the pill and the text it quotes.
+const GAP: Pixels = px(4.);
+
+/// The space the pill keeps from the pane's (or the window's) edges.
+const MARGIN: Pixels = px(8.);
+
+/// The pill's size until it has been drawn once.
+const PILL_SIZE: Size<Pixels> = size(px(80.), px(32.));
 
 /// The press that may become a selection, and the pill once it did.
 #[derive(Default)]
 pub(in crate::features::session) struct Quote {
     pressed: Option<Point<Pixels>>,
     pill: Option<Pill>,
+    targets: QuoteTargets,
+    /// The pill's size as last drawn.
+    drawn: Rc<Cell<Option<Size<Pixels>>>>,
+}
+
+/// Where the last frame drew the conversation's pane and its selectable
+/// text: the pane's probe ([`SessionView::quote_pane_probe`]) starts the
+/// list over, each text's probe ([`QuoteTargets::probe`]) adds itself.
+#[derive(Clone, Default)]
+pub(in crate::features::session) struct QuoteTargets(Rc<RefCell<Targets>>);
+
+#[derive(Default)]
+struct Targets {
+    pane: Option<Bounds<Pixels>>,
+    texts: Vec<Target>,
+}
+
+/// Selectable text as drawn, with the height of its lines.
+struct Target {
+    bounds: Bounds<Pixels>,
+    line_height: Pixels,
+}
+
+impl QuoteTargets {
+    /// Drawn over a selectable text's container (which must be
+    /// `relative`): records its bounds and line height as it is drawn.
+    pub(in crate::features::session) fn probe(&self) -> impl IntoElement {
+        let targets = self.0.clone();
+        canvas(
+            move |bounds, window, _| {
+                targets.borrow_mut().texts.push(Target {
+                    bounds,
+                    line_height: window.line_height(),
+                })
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full()
+    }
+}
+
+/// Where the pill goes for a selection from `pressed` to `released`: its
+/// center's x and, `above`, its bottom edge over the first selected line,
+/// or else its top edge under the last one.
+fn place(
+    pressed: Point<Pixels>,
+    released: Point<Pixels>,
+    targets: &Targets,
+    window: Bounds<Pixels>,
+    pill: Size<Pixels>,
+    fallback_line: Pixels,
+) -> (Point<Pixels>, bool) {
+    let under: Vec<&Target> = targets
+        .texts
+        .iter()
+        .filter(|t| t.bounds.contains(&pressed) || t.bounds.contains(&released))
+        .collect();
+    let line = under
+        .iter()
+        .map(|t| t.line_height)
+        .reduce(Pixels::max)
+        .unwrap_or(fallback_line);
+    let pane = targets.pane.unwrap_or(window);
+    // The center stays over the text, and the whole pill in the pane.
+    let half = pill.width / 2.;
+    let (mut left, mut right) = under
+        .iter()
+        .map(|t| (t.bounds.left(), t.bounds.right()))
+        .reduce(|(l, r), (tl, tr)| (l.min(tl), r.max(tr)))
+        .unwrap_or((pane.left(), pane.right()));
+    left = left.max(pane.left() + MARGIN + half);
+    right = right.min(pane.right() - MARGIN - half);
+    let x = (pressed.x + released.x) / 2.;
+    let x = if left <= right {
+        x.clamp(left, right)
+    } else {
+        pane.center().x
+    };
+    let bottom = pressed.y.min(released.y) - line - GAP;
+    if bottom - pill.height >= pane.top() + MARGIN {
+        (point(x, bottom), true)
+    } else {
+        (point(x, pressed.y.max(released.y) + line + GAP), false)
+    }
 }
 
 struct Pill {
     text: String,
+    /// The pill's center x, and its bottom edge (`above`) or its top edge.
     position: Point<Pixels>,
+    above: bool,
     /// The conversation's scroll offset when it came up.
     scrolled: Point<Pixels>,
     /// Pressed, its click to come: the press may have cleared the selection.
@@ -51,7 +153,7 @@ impl SessionView {
     }
 
     /// A left release in the conversation: after a drag or a double-click
-    /// that selected text, the pill shows where the button came up.
+    /// that selected text, the pill shows over it ([`place`]).
     pub(super) fn on_transcript_mouse_up(
         &mut self,
         event: &MouseUpEvent,
@@ -60,6 +162,7 @@ impl SessionView {
     ) {
         let pressed = self.live.quote.pressed.take();
         let dragged = pressed.is_some_and(|at| at != event.position);
+        let pressed = pressed.unwrap_or(event.position);
         if !dragged && event.click_count < 2 {
             return;
         }
@@ -68,9 +171,18 @@ impl SessionView {
         if text.trim().is_empty() {
             return;
         }
+        let (position, above) = place(
+            pressed,
+            event.position,
+            &self.live.quote.targets.0.borrow(),
+            Bounds::new(Point::default(), window.viewport_size()),
+            self.live.quote.drawn.get().unwrap_or(PILL_SIZE),
+            window.line_height(),
+        );
         self.live.quote.pill = Some(Pill {
             text: text.to_string(),
-            position: event.position + point(OFFSET, OFFSET),
+            position,
+            above,
             scrolled: self.list.state().scroll_px_offset_for_scrollbar(),
             pressed: false,
         });
@@ -129,7 +241,28 @@ impl SessionView {
         }
     }
 
-    /// The "Reply" pill over everything, beside the selection's end; a stale
+    /// The conversation's selectable text, for its probes.
+    pub(super) fn quote_targets(&self) -> &QuoteTargets {
+        &self.live.quote.targets
+    }
+
+    /// Drawn over the conversation's pane, before its rows: records the
+    /// pane's bounds and starts the frame's list of selectable text over.
+    pub(super) fn quote_pane_probe(&self) -> impl IntoElement {
+        let targets = self.live.quote.targets.0.clone();
+        canvas(
+            move |bounds, _, _| {
+                let mut targets = targets.borrow_mut();
+                targets.pane = Some(bounds);
+                targets.texts.clear();
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full()
+    }
+
+    /// The "Reply" pill over everything, over the selection; a stale
     /// one is dropped instead. The list lays out after this render, so the
     /// check runs again once the frame is drawn: content that moved in it
     /// takes the pill with the next frame.
@@ -141,11 +274,17 @@ impl SessionView {
         self.drop_stale_quote_pill(window, cx);
         let pill = self.live.quote.pill.as_ref()?;
         cx.defer_in(window, Self::drop_stale_quote_pill);
+        let drawn = self.live.quote.drawn.clone();
         Some(
             deferred(
                 anchored()
                     .position(pill.position)
-                    .snap_to_window_with_margin(px(8.))
+                    .anchor(if pill.above {
+                        Anchor::BottomCenter
+                    } else {
+                        Anchor::TopCenter
+                    })
+                    .snap_to_window_with_margin(MARGIN)
                     // A press on the pill keeps it for its click: the
                     // conversation's press below would hide it, and the
                     // selection it may clear no longer counts. Released
@@ -154,6 +293,9 @@ impl SessionView {
                     // it is still drawn.
                     .child(
                         div()
+                            .on_children_prepainted(move |bounds, _, _| {
+                                drawn.set(bounds.first().map(|b| b.size))
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
