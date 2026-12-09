@@ -4,7 +4,8 @@
 //! workspace with a match opens. After its tabs come this machine's
 //! sessions no tab holds whose folder is in it, detached; those in no
 //! workspace's folder list after the workspaces. While Group by is
-//! Status, the groups become up to three sections (`status_groups`).
+//! Status, the groups become up to three sections across every machine
+//! (`status_groups`).
 
 use super::machines::Detached;
 use super::parts::INDENT;
@@ -73,7 +74,9 @@ impl Workspace {
             }
         }
         let elsewhere = self.other_folders_group(&detached, cx);
-        let machines = self.machines_section(cx);
+        // While grouped, each machine's sessions list in the sections
+        // above; the section keeps its machine rows and their terminals.
+        let machines = self.machines_section(grouped, cx);
         if searching && matches == 0 && elsewhere.is_none() && machines.is_none() {
             list = list.child(Self::quiet_row(
                 language::text(cx, "workspace.sidebar.no_match"),

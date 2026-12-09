@@ -45,6 +45,14 @@ type Listed = (
     Option<String>,
 );
 
+/// What a grouped section tags a remote row with: where it runs, as the
+/// Machines section shows the machine itself (its own icon and name).
+pub(super) struct RemoteTag {
+    /// The machine is a headless server, not a desktop app.
+    pub server: bool,
+    pub name: SharedString,
+}
+
 impl Workspace {
     fn relay_terminal<'a>(&self, pane: PaneId, cx: &'a App) -> Option<(&'a str, &'a TerminalView)> {
         let terminal = self.panes.get(&pane)?.terminal_view()?.read(cx);
@@ -68,8 +76,10 @@ impl Workspace {
     }
 
     /// The Machines section, while another machine is saved; while
-    /// searching, only the machines and sessions that match.
-    pub(super) fn machines_section(&self, cx: &mut Context<Self>) -> Option<Div> {
+    /// searching, only the machines and sessions that match. While the
+    /// sidebar groups by status, its sessions list in the groups instead:
+    /// only the machine rows (with their terminals) stay here.
+    pub(super) fn machines_section(&self, grouped: bool, cx: &mut Context<Self>) -> Option<Div> {
         let state = remote::get(cx)?;
         let query = self.tab_search.read(cx).value().trim().to_lowercase();
         let found = |text: &str| query.is_empty() || text.to_lowercase().contains(&query);
@@ -96,15 +106,20 @@ impl Workspace {
                 // The Workspace order setting orders a machine's sessions
                 // too (Last activity: the one that began working newest
                 // first); the search filter keeps their relative order.
-                let sessions: Vec<_> = self
-                    .machine_session_order(machine, cx)
-                    .into_iter()
-                    .filter_map(|at| {
-                        let info = &machine.sessions[at];
-                        (named || found(&info.title))
-                            .then(|| (info.id.clone(), info.title.clone(), machine.status(info)))
-                    })
-                    .collect();
+                // While grouped they list in the status sections instead.
+                let sessions: Vec<_> = if grouped {
+                    Vec::new()
+                } else {
+                    self.machine_session_order(machine, cx)
+                        .into_iter()
+                        .filter_map(|at| {
+                            let info = &machine.sessions[at];
+                            (named || found(&info.title)).then(|| {
+                                (info.id.clone(), info.title.clone(), machine.status(info))
+                            })
+                        })
+                        .collect()
+                };
                 let fingerprint = machine.saved.fingerprint.as_str();
                 let open = open_terminals
                     .get(fingerprint)
@@ -126,7 +141,12 @@ impl Workspace {
                         })
                     })
                     .collect();
-                let total = machine.sessions.len() + open.len() + detached.len();
+                let total = if grouped {
+                    // What the section lists here: the machine's terminals.
+                    open.len() + detached.len()
+                } else {
+                    machine.sessions.len() + open.len() + detached.len()
+                };
                 let has_terminals = !open.is_empty() || !detached.is_empty();
                 let matching_detached: Vec<_> = detached
                     .into_iter()
@@ -200,7 +220,11 @@ impl Workspace {
                 .border_l_1()
                 .border_color(ui::border().opacity(0.6))
                 .gap_px();
-            if sessions.is_empty() && !has_terminals && connection == MachineState::Connected {
+            if !grouped
+                && sessions.is_empty()
+                && !has_terminals
+                && connection == MachineState::Connected
+            {
                 guide = guide.child(
                     Self::quiet_row(
                         language::text(cx, "workspace.sidebar.no_sessions"),
@@ -216,8 +240,14 @@ impl Workspace {
                     session: id,
                     title,
                 };
-                guide =
-                    guide.child(self.remote_session_row(format!("{ix}-{n}"), at, status, None, cx));
+                guide = guide.child(self.remote_session_row(
+                    format!("{ix}-{n}"),
+                    at,
+                    status,
+                    None,
+                    None,
+                    cx,
+                ));
             }
             for (pane, title) in open {
                 guide = guide.child(
@@ -438,6 +468,7 @@ impl Workspace {
             d.at.clone(),
             d.status.clone(),
             Some(d.cwd.as_deref().unwrap_or_default()),
+            None,
             cx,
         )
     }
@@ -798,13 +829,16 @@ impl Workspace {
     /// follows it, with what its agent does (working, waiting for you,
     /// stopped). A click shows that tab, or opens one; its × ends the
     /// session on that machine. One of this machine's, detached (`folder`:
-    /// where it runs), shows it has no tab.
-    fn remote_session_row(
+    /// where it runs), shows it has no tab. While the sidebar groups by
+    /// status, `tag` names the machine it runs on: its own icon and
+    /// name after the title, and where it runs in the tooltip.
+    pub(super) fn remote_session_row(
         &self,
         key: String,
         at: SessionRef,
         status: Option<SessionStatus>,
         folder: Option<&str>,
+        tag: Option<RemoteTag>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let pane = self.remote_session_pane(&at.machine, &at.session, cx);
@@ -816,9 +850,16 @@ impl Workspace {
             .as_ref()
             .map(|status| format!(" · {}", status.detail))
             .unwrap_or_default();
-        let named = match folder.filter(|folder| !folder.is_empty()) {
-            Some(folder) => format!("{}{what}\n{folder}", at.title),
-            None => format!("{}{what}", at.title),
+        let where_it_runs = |cx: &App, tag: &RemoteTag| {
+            language::text(cx, "workspace.sidebar.group.on_machine").replace("{machine}", &tag.name)
+        };
+        let named = match (tag.as_ref(), folder.filter(|folder| !folder.is_empty())) {
+            (Some(tag), Some(folder)) => {
+                format!("{} · {}{what}\n{folder}", where_it_runs(cx, tag), at.title)
+            }
+            (Some(tag), None) => format!("{} · {}{what}", where_it_runs(cx, tag), at.title),
+            (None, Some(folder)) => format!("{}{what}\n{folder}", at.title),
+            (None, None) => format!("{}{what}", at.title),
         };
         let tip: SharedString = language::text(
             cx,
@@ -886,6 +927,27 @@ impl Workspace {
                     .text_color(if open { ui::fg() } else { ui::muted() })
                     .child(title),
             )
+            // Where it runs, while grouped: the machine's own icon and
+            // its name, muted, as the Machines section shows the machine.
+            .when_some(tag, |d, tag| {
+                d.child(
+                    Icon::new(if tag.server {
+                        IconName::Server
+                    } else {
+                        IconName::Monitor
+                    })
+                    .xsmall()
+                    .text_color(ui::muted()),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(rems(ui::SIDEBAR_TEXT_SIZE / 16.))
+                        .text_color(ui::muted())
+                        .child(tag.name),
+                )
+            })
             .children(indicator)
             .child(
                 div()
@@ -3097,7 +3159,7 @@ mod tests {
 
         workspace.update(&mut cx, |ws, cx| {
             // Only this machine: no Machines section.
-            assert!(ws.machines_section(cx).is_none());
+            assert!(ws.machines_section(false, cx).is_none());
             let detached: Vec<_> = ws
                 .detached_sessions(cx)
                 .into_iter()

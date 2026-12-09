@@ -1,17 +1,21 @@
 //! The Group by setting ([`WorkspaceGroupBy`], `workspaceGroupBy` in the
 //! app's `settings.json`): None, today's list, or Status, up to three
-//! sections — Needs you, Working, Idle — holding this computer's
-//! workspaces. Inside a section the rows follow the workspace order
-//! ([`gentle_core::workspaces::WorkspaceOrder`], #848): under Last activity the same activity
-//! stamp orders them newest first, otherwise the drawn order holds. A
-//! section header folds its section; the folded sections are saved in the
-//! app's `settings.json` too (`workspaceGroupFolded`). While the pointer is
+//! sections across every machine — Needs you, Working, Idle — mixing
+//! this computer's workspaces and the other machines' sessions, each
+//! remote row tagged with where it runs. Inside a section the rows follow
+//! the workspace order: under Last activity the same activity stamp
+//! merges them newest first, otherwise this computer's workspaces come
+//! first, then each machine's sessions in its order. A section header
+//! folds its section; the folded sections are saved in the app's
+//! `settings.json` too (`workspaceGroupFolded`). While the pointer is
 //! over the sidebar the sections freeze ([`GroupedView`]), as the drawn
 //! order does.
 
+use gentle_core::remote_machines;
 use gentle_core::workspace_groups::{self, GroupStatus, WorkspaceGroupBy};
 
 use super::*;
+use crate::features::remote;
 use crate::shared::themes;
 
 /// The group-by choice in force.
@@ -80,11 +84,27 @@ pub fn toggle_folded(status: workspace_groups::GroupStatus, cx: &mut App) {
     }
 }
 
+/// One of another machine's sessions, as a grouped section lists it.
+pub(super) struct GroupedSession {
+    pub at: remote::SessionRef,
+    pub status: Option<remote_machines::SessionStatus>,
+    /// When it began working (0: it isn't), for the merged order.
+    pub since: u64,
+}
+
+/// One other machine, as the grouped sections read it: its saved machine
+/// (the row tag's icon and name) and its sessions in its server's order
+/// (the merged order sorts them by their stamps).
+pub(super) struct GroupedMachine {
+    pub saved: remote::SavedMachine,
+    pub sessions: Vec<GroupedSession>,
+}
+
 impl Workspace {
     /// The sections the sidebar draws while grouped, fresh (before the
-    /// sidebar's freeze): this computer's workspaces in their drawn
-    /// order, with the status the sidebar reads, in the workspace
-    /// order.
+    /// sidebar's freeze): every workspace in its drawn order and the other
+    /// machines' sessions in theirs, with the status the sidebar reads,
+    /// merged by the workspace order.
     pub(super) fn fresh_group_sections(&self, cx: &App) -> Vec<workspace_groups::GroupedSection> {
         let stamps = self.workspace_stamps();
         let spaces: Vec<(GroupStatus, u64)> = self
@@ -98,9 +118,32 @@ impl Workspace {
                 )
             })
             .collect();
-        workspace_groups::status_sections(&spaces, &[], super::workspace_order::choice(cx))
+        let machines: Vec<Vec<(GroupStatus, u64)>> = self
+            .grouped_machines(cx)
+            .into_iter()
+            .map(|machine| {
+                machine
+                    .sessions
+                    .iter()
+                    .map(|session| {
+                        (
+                            GroupStatus::of_session(
+                                session.status.as_ref().map(|status| status.tone),
+                            ),
+                            session.since,
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        let machine_rows: Vec<&[(GroupStatus, u64)]> =
+            machines.iter().map(|rows| rows.as_slice()).collect();
+        workspace_groups::status_sections(
+            &spaces,
+            &machine_rows,
+            super::workspace_order::choice(cx),
+        )
     }
-
     /// The sections to draw: the fresh ones, frozen while the pointer is
     /// over the sidebar, so a row never jumps out from under a click
     /// when an agent's state changes elsewhere.
@@ -136,5 +179,40 @@ impl Workspace {
                 .and_then(|session| session.read(cx).served())
                 .is_some_and(|served| failed.iter().any(|id| id == served))
         })
+    }
+
+    /// The other machines the sections mix in, each with its sessions in
+    /// its server's order (the merged order sorts them by their stamps)
+    /// and their statuses. The sessions' positions are what the drawn
+    /// sections keep, stable whatever the order setting is.
+    pub(super) fn grouped_machines(&self, cx: &App) -> Vec<GroupedMachine> {
+        let Some(state) = remote::get(cx) else {
+            return Vec::new();
+        };
+        state
+            .machines()
+            .iter()
+            .filter(|machine| remote_machines::in_machines(&machine.saved))
+            .map(|machine| {
+                let sessions = machine
+                    .sessions
+                    .iter()
+                    .map(|info| GroupedSession {
+                        at: remote::SessionRef {
+                            machine: machine.saved.fingerprint.clone(),
+                            machine_name: machine.saved.name.clone(),
+                            session: info.id.clone(),
+                            title: info.title.clone(),
+                        },
+                        status: machine.status(info),
+                        since: info.since.unwrap_or(0),
+                    })
+                    .collect();
+                GroupedMachine {
+                    saved: machine.saved.clone(),
+                    sessions,
+                }
+            })
+            .collect()
     }
 }
