@@ -49,9 +49,12 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 ; No [InstallDelete] for the Gentle Shell: the previous version's shell\ (replaced
 ; whole, never merged) and the shell-<X.Y.Z>\ folders in-app updates installed
-; are removed by RemoveShellPayloads ([Code], CurStepChanged), which deletes
-; payload-shaped folders only. [InstallDelete] can't check a folder's shape,
-; and {app} may be a folder the user picked and shares (DisableDirPage=auto).
+; are removed by RemoveShellPayloads ([Code], PrepareToInstall and
+; CurStepChanged), which deletes payload-shaped folders only, and the install
+; stops before [Files] while an {app}\shell it could not remove is left.
+; [InstallDelete] can't check a folder's shape, and {app} may be a folder the
+; user picked and shares (DisableDirPage=auto).
+; Its logic runs without Windows in packaging/windows/test-installer.py.
 
 [Files]
 Source: "{#SourceExe}"; DestDir: "{app}"; Flags: ignoreversion
@@ -77,8 +80,9 @@ Filename: "{app}\gentle-shell-gpui.exe"; Description: "{cm:LaunchProgram,Gentle 
 Type: files; Name: "{app}\gentle-shell-gpui.exe.old"
 Type: files; Name: "{app}\gentle-shell-server.exe.old"
 ; The embedded Gentle Shell, the shell-<X.Y.Z>\ folders in-app updates installed
-; and a staging folder an interrupted one left go through RemoveShellPayloads
-; ([Code], CurUninstallStepChanged): payload-shaped folders only.
+; and the staging folders interrupted ones left go through RemoveShellPayloads
+; ([Code], CurUninstallStepChanged): payload-shaped folders only; every one it
+; keeps is logged with the reason.
 
 [UninstallRun]
 Filename: "{app}\gentle-shell-server.exe"; Parameters: "stop"; Flags: runhidden; RunOnceId: "StopServer"
@@ -196,45 +200,119 @@ begin
     IsDigits(Copy(Name, 16, Length(Name)));
 end;
 
-// A Gentle Shell payload (packaging/shell/build.sh): its payload.json marker
-// and its Node or gentle-pi (crates/pi-rpc/src/embedded.rs).
+// Whether anything (a file, folder, link or junction) is at Path.
+function PathExists(Path: string): Boolean;
+var
+  FindRec: TFindRec;
+begin
+  Result := FindFirst(Path, FindRec);
+  if Result then
+    FindClose(FindRec);
+end;
+
+// The payload.json packaging/shell/build.sh writes last: a regular file
+// naming gentle-pi.
+function IsMarker(Path: string): Boolean;
+var
+  Content: AnsiString;
+begin
+  Result := IsRealFile(Path) and LoadStringFromFile(Path, Content) and
+    (Pos('"gentle-pi"', Content) > 0);
+end;
+
+// A Gentle Shell payload (packaging/shell/build.sh), or what a removal cut
+// short left of one: its payload.json marker (RemovePayload deletes it last),
+// its Node or its gentle-pi (the server's looks_like_payload,
+// crates/pi-rpc/src/embedded.rs, which deletes the marker first).
 function IsPayload(Dir: string): Boolean;
 begin
-  Result := IsRealFile(Dir + '\payload.json') and
-    (IsRealDir(Dir + '\node') or IsRealDir(Dir + '\node_modules\gentle-pi'));
+  Result := IsMarker(Dir + '\payload.json') or IsRealDir(Dir + '\node') or
+    IsRealDir(Dir + '\node_modules\gentle-pi');
 end;
 
-// An unpacked release: the app's exe or a payload-shaped shell\ in it.
+// What an in-app update unpacks into .shell-staging-<pid>\ (the Windows
+// release zip: the app, the server and shell\;
+// crates/app/src/features/app_update/install.rs, staging_beside), even an
+// interrupted, empty or half-written one: every entry is one of those, real
+// files and a real folder. Anything else in it keeps the folder.
 function IsStaging(Dir: string): Boolean;
-begin
-  Result := IsRealFile(Dir + '\gentle-shell-gpui.exe') or IsPayload(Dir + '\shell');
-end;
-
-// Removes, from {app} only, the folders the app's Gentle Shell put there:
-// shell\ and shell-<X.Y.Z>\ when payload-shaped, and .shell-staging-<pid>\
-// when it holds an unpacked release. Never a link or junction, a file, or
-// any other folder. A removal that fails is logged; the rest go on.
-procedure RemoveShellPayloads;
 var
-  App, Path: string;
   FindRec: TFindRec;
-  Doomed: TArrayOfString;
-  I, N: Integer;
+  Name: string;
 begin
-  App := ExpandConstant('{app}');
-  N := 0;
-  if FindFirst(App + '\*', FindRec) then
+  Result := True;
+  if FindFirst(Dir + '\*', FindRec) then
   try
     repeat
-      Path := App + '\' + FindRec.Name;
-      if ((FindRec.Attributes and AttrDirectory) <> 0) and
-        ((FindRec.Attributes and AttrReparsePoint) = 0) and
-        ((((CompareText(FindRec.Name, 'shell') = 0) or IsVersionedShellName(FindRec.Name)) and
-          IsPayload(Path)) or
-         (IsStagingName(FindRec.Name) and IsStaging(Path))) then
+      Name := FindRec.Name;
+      if (Name <> '.') and (Name <> '..') and
+        not (((CompareText(Name, 'shell') = 0) and IsRealDir(Dir + '\' + Name)) or
+          (((CompareText(Name, 'gentle-shell-gpui.exe') = 0) or
+            (CompareText(Name, 'gentle-shell-server.exe') = 0)) and
+           IsRealFile(Dir + '\' + Name))) then
+        Result := False;
+    until not FindNext(FindRec);
+  finally
+    FindClose(FindRec);
+  end;
+end;
+
+// Whether Dir holds nothing but its payload.json.
+function OnlyMarkerLeft(Dir: string): Boolean;
+var
+  FindRec: TFindRec;
+  Name: string;
+begin
+  Result := True;
+  if FindFirst(Dir + '\*', FindRec) then
+  try
+    repeat
+      Name := FindRec.Name;
+      if (Name <> '.') and (Name <> '..') and (CompareText(Name, 'payload.json') <> 0) then
+        Result := False;
+    until not FindNext(FindRec);
+  finally
+    FindClose(FindRec);
+  end;
+end;
+
+// Removes the payload Dir (IsPayload). Its launcher goes first, so whatever
+// a removal cut short leaves never starts (crates/pi-rpc/src/embedded.rs
+// needs node_modules\gentle-pi\bin\gentle-shell.mjs); then everything but
+// payload.json (a link or junction inside is removed, never followed); and
+// payload.json and the folder last, only once nothing else is left, so a
+// folder a running program kept still carries its marker and the next run
+// recognizes it. Returns whether Dir is gone.
+function RemovePayload(Dir: string): Boolean;
+var
+  FindRec: TFindRec;
+  Names: TArrayOfString;
+  Attrs: TArrayOfString;
+  Name, Path: string;
+  I, N: Integer;
+begin
+  DeleteFile(Dir + '\node_modules\gentle-pi\bin\gentle-shell.mjs');
+  N := 0;
+  if FindFirst(Dir + '\*', FindRec) then
+  try
+    repeat
+      Name := FindRec.Name;
+      if (Name <> '.') and (Name <> '..') and (CompareText(Name, 'payload.json') <> 0) then
       begin
-        SetArrayLength(Doomed, N + 1);
-        Doomed[N] := Path;
+        SetArrayLength(Names, N + 1);
+        SetArrayLength(Attrs, N + 1);
+        Names[N] := Name;
+        if (FindRec.Attributes and AttrReparsePoint) <> 0 then
+        begin
+          if (FindRec.Attributes and AttrDirectory) <> 0 then
+            Attrs[N] := 'dirlink'
+          else
+            Attrs[N] := 'link';
+        end
+        else if (FindRec.Attributes and AttrDirectory) <> 0 then
+          Attrs[N] := 'dir'
+        else
+          Attrs[N] := 'file';
         N := N + 1;
       end;
     until not FindNext(FindRec);
@@ -243,29 +321,142 @@ begin
   end;
   for I := 0 to N - 1 do
   begin
-    // The marker first, as the app does: a removal cut short leaves a payload
-    // nothing launches.
-    DeleteFile(Doomed[I] + '\payload.json');
-    if not DelTree(Doomed[I], True, True, True) then
-      Log('Could not remove ' + Doomed[I]);
+    Path := Dir + '\' + Names[I];
+    if Attrs[I] = 'dir' then
+      DelTree(Path, True, True, True)
+    else if Attrs[I] = 'dirlink' then
+      RemoveDir(Path)
+    else
+      DeleteFile(Path);
   end;
+  if OnlyMarkerLeft(Dir) then
+  begin
+    DeleteFile(Dir + '\payload.json');
+    RemoveDir(Dir);
+  end;
+  Result := not PathExists(Dir);
+end;
+
+// Removes, from {app} only, the folders the app's Gentle Shell put there:
+// shell\ and shell-<X.Y.Z>\ when payload-shaped (IsPayload), and
+// .shell-staging-<digits>\ when it holds only what an update unpacks
+// (IsStaging). Never a link or junction, a file or any other folder; every
+// candidate kept, and every removal cut short, is logged with the reason.
+procedure RemoveShellPayloads;
+var
+  App, Name, Path: string;
+  FindRec: TFindRec;
+  Doomed: TArrayOfString;
+  Staging: TArrayOfString;
+  I, N: Integer;
+  RealDir: Boolean;
+begin
+  App := ExpandConstant('{app}');
+  N := 0;
+  if FindFirst(App + '\*', FindRec) then
+  try
+    repeat
+      Name := FindRec.Name;
+      Path := App + '\' + Name;
+      RealDir := ((FindRec.Attributes and AttrDirectory) <> 0) and
+        ((FindRec.Attributes and AttrReparsePoint) = 0);
+      if (CompareText(Name, 'shell') = 0) or IsVersionedShellName(Name) then
+      begin
+        if not RealDir then
+          Log(Path + ': kept, not a folder (a file, link or junction)')
+        else if not IsPayload(Path) then
+          Log(Path + ': kept, no payload.json, node\ or node_modules\gentle-pi\ in it')
+        else
+        begin
+          SetArrayLength(Doomed, N + 1);
+          SetArrayLength(Staging, N + 1);
+          Doomed[N] := Path;
+          Staging[N] := '';
+          N := N + 1;
+        end;
+      end
+      else if IsStagingName(Name) then
+      begin
+        if not RealDir then
+          Log(Path + ': kept, not a folder (a file, link or junction)')
+        else if not IsStaging(Path) then
+          Log(Path + ': kept, it holds something an update does not unpack')
+        else
+        begin
+          SetArrayLength(Doomed, N + 1);
+          SetArrayLength(Staging, N + 1);
+          Doomed[N] := Path;
+          Staging[N] := 'staging';
+          N := N + 1;
+        end;
+      end
+      else if (CompareText(Copy(Name, 1, 6), 'shell-') = 0) or
+        (CompareText(Copy(Name, 1, 15), '.shell-staging-') = 0) then
+        Log(Path + ': kept, not named shell-<X.Y.Z> or .shell-staging-<digits>');
+    until not FindNext(FindRec);
+  finally
+    FindClose(FindRec);
+  end;
+  for I := 0 to N - 1 do
+    if Staging[I] = 'staging' then
+    begin
+      if not DelTree(Doomed[I], True, True, True) then
+        Log(Doomed[I] + ': could not be removed (a file in it is in use)');
+    end
+    else if not RemovePayload(Doomed[I]) then
+      Log(Doomed[I] + ': removal cut short (a file in it is in use); its payload.json stays, so the next run removes it');
+end;
+
+// Why the install can't go on: an {app}\shell left after RemoveShellPayloads
+// would get the new shell\ merged into it ([Files]). Empty when none is left.
+function ShellLeftMessage: String;
+var
+  Shell: string;
+begin
+  Result := '';
+  Shell := ExpandConstant('{app}\shell');
+  if not PathExists(Shell) then
+    exit;
+  if IsRealDir(Shell) and IsPayload(Shell) then
+    Result := 'Setup could not remove the previous Gentle Shell agent files in ' + Shell +
+      ': a program is still using a file in it. Close the programs started from it ' +
+      '(or restart Windows) and run Setup again.'
+  else
+    Result := Shell + ' is not a Gentle Shell folder this Setup can replace. ' +
+      'Move it out of ' + ExpandConstant('{app}') + ' and run Setup again.';
 end;
 
 // Before the install: the server's agents run the Node in shell\ (or
-// shell-<X.Y.Z>\), whose files can't be replaced while it runs.
+// shell-<X.Y.Z>\), whose files can't be replaced while it runs. The previous
+// payloads go here, so a shell\ that can't be removed stops Setup on this
+// page with the reason, before anything changed.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   StopServer;
   StopShellProcesses;
-  Result := '';
+  RemoveShellPayloads;
+  Result := ShellLeftMessage;
 end;
 
-// Just before the files are installed (where [InstallDelete] would run): the
-// previous payloads go, so shell\ is replaced whole, never merged.
+// Just before the files are installed (where [InstallDelete] would run):
+// Setup has closed the app since PrepareToInstall (CloseApplications), so
+// whatever it started again is stopped and removed too; shell\ is replaced
+// whole, never merged, or Setup stops.
 procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Message: string;
 begin
-  if CurStep = ssInstall then
-    RemoveShellPayloads;
+  if CurStep <> ssInstall then
+    exit;
+  StopServer;
+  StopShellProcesses;
+  RemoveShellPayloads;
+  Message := ShellLeftMessage;
+  if Message <> '' then
+  begin
+    SuppressibleMsgBox(Message, mbCriticalError, MB_OK, IDOK);
+    Abort;
+  end;
 end;
 
 function PathHasEntry(Path, Entry: string): Boolean;
