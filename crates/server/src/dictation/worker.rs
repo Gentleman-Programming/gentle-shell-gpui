@@ -1396,6 +1396,42 @@ impl Drop for WorkerProcess {
 pub(super) mod tests {
     use super::*;
 
+    /// Requests and replies with fields this build doesn't know still read
+    /// (the server and its worker are one program, but a worker may outlive
+    /// an update of the file, and an older one sends `languages`, `language`
+    /// or `langid`).
+    #[test]
+    fn worker_lines_with_unknown_fields_still_read() {
+        assert!(matches!(
+            decode_request(
+                r#"{"type":"run","id":1,"samples":2,"preferred":["es"],"langid":"/x","later":{"x":1}}"#
+            ),
+            Ok(Request::Run {
+                id: 1,
+                samples: 2,
+                language: None,
+                style: Style::Verbatim,
+                ..
+            })
+        ));
+        assert!(matches!(
+            decode_reply(
+                r#"{"type":"text","id":2,"text":"x","ms":1,"language":"es","later":true}"#
+            ),
+            Ok(Reply::Text { id: 2, ms: 1, .. })
+        ));
+        assert!(matches!(
+            decode_reply(
+                r#"{"type":"loaded","backend":"b","device":"d","ms":1,"warmupMs":1,"languages":["en"],"vram":9}"#
+            ),
+            Ok(Reply::Loaded {
+                ms: 1,
+                warmup_ms: 1,
+                ..
+            })
+        ));
+    }
+
     fn device(id: &str, index: i32, device_type: DeviceType, memory_total: u64) -> EngineDevice {
         EngineDevice {
             id: id.into(),

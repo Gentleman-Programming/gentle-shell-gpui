@@ -1169,4 +1169,34 @@ mod tests {
         assert!(UnloadAfter::Min5.due(five));
         assert!(!UnloadAfter::Never.due(Duration::from_secs(365 * 24 * 3600)));
     }
+
+    /// A status, a catalog entry and a transcript from a newer (or older)
+    /// server, with fields this build doesn't know, still read; what it
+    /// knows is kept.
+    #[test]
+    fn replies_with_fields_unknown_to_this_build_still_read() {
+        let mut status = full_status().to_json();
+        status["coming"] = json!({"later": true});
+        status["settings"]["vocabulary"] = json!(["GPUI"]);
+        status["loaded"]["vram"] = json!(1);
+        status["capabilities"] = json!({"languageHint": true, "languageId": true});
+        status["langid"] = json!({"installed": true});
+        status["devices"][0]["driver"] = json!("595.0");
+        assert_eq!(DictationStatus::parse(&status), Some(full_status()));
+        let entry = json!({"id": "m", "label": "M", "bytes": 1, "werCenti": 2,
+            "languages": ["en"], "license": "mit", "languageHint": true,
+            "languageId": true, "translate": true});
+        assert_eq!(CatalogEntry::parse(&entry).unwrap().id, "m");
+        let text = json!({"id": "t", "text": "hola", "ms": 1, "audioMs": 2,
+            "language": "es", "confidence": 0.9});
+        assert_eq!(
+            DictationText::parse(&text),
+            Some(DictationText {
+                id: Some("t".into()),
+                text: "hola".into(),
+                ms: 1,
+                audio_ms: 2,
+            })
+        );
+    }
 }
