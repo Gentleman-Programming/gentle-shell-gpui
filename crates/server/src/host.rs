@@ -2088,8 +2088,9 @@ impl Server {
         // Every agent, after the launch's own instructions (Pi appends each
         // in order): a remote app's `open` carries no launch, so this file is
         // that agent's only guidance. Skipped when this run couldn't write it
-        // and the shim.
-        if let Some(guidance) = &self.pane_guidance {
+        // and the shim, or when it is gone since (Pi would read a missing
+        // path as the prompt's text).
+        if let Some(guidance) = self.pane_guidance.as_ref().filter(|path| path.is_file()) {
             spec.args.push("--append-system-prompt".into());
             spec.args.push(guidance.to_string_lossy().into_owned());
         }
