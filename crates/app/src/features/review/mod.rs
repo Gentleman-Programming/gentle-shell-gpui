@@ -35,6 +35,8 @@ pub struct ReviewView {
     /// `None` until the repository's top level is known (see
     /// [`ReviewView::new`]).
     changes: Option<Entity<ChangesView>>,
+    /// The file to show first, instead of the list's first, until it is used.
+    select: Option<PathBuf>,
     diff: Option<Entity<FileView>>,
     /// The file `diff` shows; cleared to reload it when the changes move.
     shown: Option<PathBuf>,
@@ -63,8 +65,14 @@ impl ReviewView {
     /// The review of the repository `cwd` is in, showing the first changed
     /// file's diff once its status is read. It opens at once: git names the
     /// repository's top level in the background, and the changes list comes
-    /// with it.
-    pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// with it. `select`'s diff is shown first instead of the first file's,
+    /// when given.
+    pub fn new(
+        cwd: PathBuf,
+        select: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let folder = cwd.clone();
         let root = cx.spawn_in(window, async move |this, cx| {
             let root = cx
@@ -77,6 +85,7 @@ impl ReviewView {
             root: cwd.clone(),
             opened: cwd,
             changes: None,
+            select,
             diff: None,
             shown: None,
             focus: cx.focus_handle(),
@@ -93,7 +102,13 @@ impl ReviewView {
             &changes,
             window,
             |this, changes, event: &ChangesEvent, window, cx| match event {
-                ChangesEvent::OpenDiff(path) => this.show_diff(path.clone(), window, cx),
+                ChangesEvent::OpenDiff(path) => {
+                    // The first diff the list opens by itself gives way to
+                    // the file asked for.
+                    let path = this.select.take().unwrap_or_else(|| path.clone());
+                    changes.update(cx, |changes, cx| changes.select_path(&path, cx));
+                    this.show_diff(path, window, cx)
+                }
                 ChangesEvent::OpenFile(path) => cx.emit(ReviewEvent::OpenFile(path.clone(), None)),
                 // Files came or went (a commit, a discard, an edit): show
                 // the selected file's diff afresh, else the first one's.
@@ -318,7 +333,8 @@ mod tests {
         let top = std::fs::canonicalize(&dir).unwrap();
 
         let cx = cx.add_empty_window();
-        let view = cx.update(|window, cx| cx.new(|cx| ReviewView::new(sub.clone(), window, cx)));
+        let view =
+            cx.update(|window, cx| cx.new(|cx| ReviewView::new(sub.clone(), None, window, cx)));
         view.read_with(cx, |view, _| {
             assert_eq!(view.opened(), &sub);
             assert_eq!(view.root, sub, "no git read before the UI thread returns");

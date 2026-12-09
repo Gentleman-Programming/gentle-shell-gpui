@@ -1,5 +1,6 @@
 //! Pane creation, preview placement, focus, splits, closing and swapping.
 
+use super::diff_return::{CloseReason, ReturnTo, return_after_close};
 use super::*;
 use crate::shared::language;
 
@@ -1537,6 +1538,71 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self
+            .space()
+            .is_some_and(|s| s.tabs.iter().any(|t| t.state.contains(&pane)))
+        {
+            return;
+        }
+        if let Some(back) = self.take_return(pane, CloseReason::Pane) {
+            match back {
+                // The diff takes the editor's place; the review opens over it.
+                ReturnTo::Diff(path) => {
+                    if self.swap_in_diff(pane, path, window, cx) {
+                        return;
+                    }
+                }
+                ReturnTo::Review { cwd, path } => {
+                    self.close_pane_now_without_return(pane, window, cx);
+                    self.open_review_at(cwd, Some(path), window, cx);
+                    return;
+                }
+            }
+        }
+        self.close_pane_now_without_return(pane, window, cx);
+    }
+
+    /// What closing `pane` brings back, taking its record away: a pane that
+    /// closes is gone, and its record with it.
+    fn take_return(&mut self, pane: PaneId, reason: CloseReason) -> Option<ReturnTo> {
+        let origin = self.returns.remove(&pane);
+        let shown = self.panes.get(&pane)?;
+        return_after_close(
+            origin.as_ref(),
+            shown.item.view.entity_id().as_u64(),
+            shown.path.as_deref(),
+            reason,
+        )
+    }
+
+    /// Replace the editor `pane` with `path`'s diff, loaded afresh, in the
+    /// same place. `false` when no diff can be built (nothing changed).
+    fn swap_in_diff(
+        &mut self,
+        pane: PaneId,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(new) = self.diff_pane(path, window, cx) else {
+            return false;
+        };
+        let Some(diff) = self.panes.remove(&new) else {
+            return false;
+        };
+        self.panes.insert(pane, diff);
+        self.focus_pane(pane, window, cx);
+        self.schedule_save(cx);
+        cx.notify();
+        true
+    }
+
+    fn close_pane_now_without_return(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let space = self.current;
         let Some(index) = self
             .space()
@@ -1723,6 +1789,8 @@ impl Workspace {
         self.remember_close(space, index, &leaves, cx);
         let tab = self.spaces[space].tabs.remove(index);
         for pane in tab.leaves() {
+            // The tab goes with its editors: nothing to come back to.
+            self.take_return(pane, CloseReason::Whole);
             self.drop_pane(pane, cx);
         }
         self.finish_tab_close(space, index, window, cx);
@@ -1864,6 +1932,80 @@ mod tests {
             assert_eq!(ws.tab().unwrap().leaves().len(), leaves);
             assert_eq!(ws.panes[&editor].item.view.entity_id(), original_view);
             assert_eq!(ws.focused_pane(), Some(editor));
+        });
+    }
+
+    /// A counting diff factory; the diffs it builds are titled "diff".
+    fn install_diff_factory(cx: &mut Context<Workspace>) -> Rc<std::cell::Cell<usize>> {
+        let built = Rc::new(std::cell::Cell::new(0));
+        let count = built.clone();
+        let factories = PaneFactories::get(cx);
+        cx.set_global(PaneFactories {
+            diff: Some(Rc::new(move |_, _, cx| {
+                count.set(count.get() + 1);
+                PaneItem {
+                    kind: PaneKind::File,
+                    view: cx.new(|_| Invisible).into(),
+                    focus: cx.focus_handle(),
+                    title: Rc::new(|_| "diff".into()),
+                    unsaved: Some(Rc::new(|_| false)),
+                }
+            })),
+            ..factories
+        });
+        built
+    }
+
+    fn opened_from_diff(ws: &mut Workspace, editor: PaneId, cx: &mut Context<Workspace>) {
+        let path = ws.root().join("a.txt");
+        ws.returns.insert(
+            editor,
+            super::super::diff_return::EditorOrigin {
+                target: super::ReturnTo::Diff(path),
+                view: ws.panes[&editor].item.view.entity_id().as_u64(),
+            },
+        );
+        let _ = cx;
+    }
+
+    #[gpui::test]
+    fn closing_the_only_pane_of_a_tab_that_a_diff_opened_brings_the_diff_back(
+        cx: &mut TestAppContext,
+    ) {
+        let space = Space::new("A".into(), std::env::temp_dir());
+        with_workspace(cx, vec![space], 0, |ws, window, cx| {
+            install_file_factory(cx);
+            let built = install_diff_factory(cx);
+            let editor = file_preview(ws, "a.txt", false, cx);
+            ws.push_pane_tab(editor, window, cx);
+            opened_from_diff(ws, editor, cx);
+            let tabs = ws.space().unwrap().tabs.len();
+
+            ws.close_pane_now(editor, window, cx);
+
+            assert_eq!(built.get(), 1);
+            assert_eq!(ws.space().unwrap().tabs.len(), tabs);
+            assert_eq!(ws.tab().unwrap().leaves(), vec![editor]);
+            assert_eq!((ws.panes[&editor].item.title)(cx), "diff");
+            assert!(!ws.returns.contains_key(&editor));
+        });
+    }
+
+    #[gpui::test]
+    fn closing_the_tab_of_an_editor_a_diff_opened_brings_nothing_back(cx: &mut TestAppContext) {
+        let space = Space::new("A".into(), std::env::temp_dir());
+        with_workspace(cx, vec![space], 0, |ws, window, cx| {
+            install_file_factory(cx);
+            let built = install_diff_factory(cx);
+            let editor = file_preview(ws, "a.txt", false, cx);
+            ws.push_pane_tab(editor, window, cx);
+            opened_from_diff(ws, editor, cx);
+            let index = ws.space().unwrap().active;
+
+            ws.close_tab_now(index, window, cx);
+
+            assert_eq!(built.get(), 0);
+            assert!(ws.panes.values().all(|p| (p.item.title)(cx) != "diff"));
         });
     }
 

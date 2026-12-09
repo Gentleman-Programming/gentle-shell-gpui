@@ -424,6 +424,25 @@ impl ChangesView {
         }
     }
 
+    /// Highlight `path` (relative to the work tree, or absolute) in the list,
+    /// in the first group that lists it; nothing changes when it isn't listed.
+    pub fn select_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let Some(top) = self.toplevel() else { return };
+        let rel = path.strip_prefix(&top).unwrap_or(path);
+        let Some(tree) = self.tree() else { return };
+        let found = self.lines.iter().find_map(|line| match line {
+            Line::Entry { group, entry, .. } => {
+                let e = tree.entries.get(*entry)?;
+                (Path::new(&e.path) == rel).then(|| (*group, e.path.clone()))
+            }
+            _ => None,
+        });
+        if found.is_some() {
+            self.selected = found;
+            cx.notify();
+        }
+    }
+
     /// Rebuild the flat row model: per group (Staged, Unstaged, Untracked) a
     /// header with its count, then, unless the group is folded, its entries
     /// (under folder rows of its own in the by-folder view).
@@ -2037,6 +2056,43 @@ mod tests {
                 view.apply(Some(repo(&root, "root.txt")), cx);
                 assert_eq!(files(view), ["Untracked root.txt"]);
                 assert_eq!(view.location(cx), None);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn select_path_highlights_a_listed_file_and_ignores_others(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = std::env::temp_dir();
+        let (view, cx) =
+            cx.add_window_view(|window, cx| ChangesView::new(root.clone(), window, cx));
+        let raw = "1 .M N... 100644 100644 100644 aaaa bbbb a.rs\0\
+                   1 .M N... 100644 100644 100644 aaaa bbbb src/c.txt\0";
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.apply(
+                    Some(Repo {
+                        toplevel: root.clone(),
+                        tree: parse_status_v2(raw),
+                        repository: None,
+                        stashes: 0,
+                    }),
+                    cx,
+                );
+                let c = Some((ChangeGroup::Unstaged, "src/c.txt".to_string()));
+                view.select_path(&root.join("src/c.txt"), cx);
+                assert_eq!(view.selected, c);
+                view.select_path(std::path::Path::new("a.rs"), cx);
+                assert_eq!(
+                    view.selected,
+                    Some((ChangeGroup::Unstaged, "a.rs".to_string()))
+                );
+                view.select_path(std::path::Path::new("gone.rs"), cx);
+                assert_eq!(
+                    view.selected,
+                    Some((ChangeGroup::Unstaged, "a.rs".to_string())),
+                    "an unlisted file leaves the selection alone"
+                );
             });
         });
     }
