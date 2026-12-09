@@ -74,11 +74,14 @@ pub(super) fn open(origin: Entity<FileView>, main: AnyWindowHandle, cx: &mut App
     };
     let opened = gpui_kit::open_window(options, cx, |window, cx| {
         let view = cx.new(|cx| FileView::separate_from(spec, window, cx));
-        let host = origin.downgrade();
+        // Keep the source alive for as long as this window is open. Its
+        // workspace/review subscription still routes ✎ to the main window
+        // even after the original pane is closed.
+        let host = origin;
         cx.subscribe(&view, move |_, event: &FileViewEvent, cx| {
             // Bring the main window forward, then let the pane's host act.
             let _ = main.update(cx, |_, window, _| window.activate_window());
-            let _ = host.update(cx, |_, cx| cx.emit(event.clone()));
+            host.update(cx, |_, cx| cx.emit(event.clone()));
         })
         .detach();
         cx.new(|_| DiffWindow { view })
@@ -97,6 +100,38 @@ mod tests {
     fn the_window_is_titled_with_the_file_name() {
         assert_eq!(title(Path::new("/repo/src/main.rs")), "main.rs");
         assert_eq!(title(Path::new("README.md")), "README.md");
+    }
+
+    #[gpui::test]
+    fn a_separate_window_keeps_its_source_after_the_pane_closes(cx: &mut gpui_kit::TestAppContext) {
+        use crate::features::files::FileView;
+        use crate::features::git;
+        use gpui_kit::*;
+
+        struct Main;
+        impl Render for Main {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        let Some(dir) = git::tests::stat_dirty_repo("separate-source") else {
+            return;
+        };
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (_main, window) = cx.add_window_view(|_, _| Main);
+        let origin = window.update(|window, cx| {
+            cx.new(|cx| FileView::diff(dir.path().to_path_buf(), dir.join("edit.txt"), window, cx))
+        });
+        let weak = origin.downgrade();
+        window.update(|window, cx| super::open(origin.clone(), window.window_handle(), cx));
+        assert_eq!(window.update(|_, cx| cx.windows().len()), 2);
+        drop(origin); // The workspace removed its pane; the main window remains.
+        assert!(
+            weak.upgrade().is_some(),
+            "the window must retain its pencil source"
+        );
     }
 
     #[test]
