@@ -115,6 +115,11 @@ fn embedded_mood_shell(embedded: &pi_rpc::EmbeddedLauncher) -> std::io::Result<P
     Ok(embedded.cli.clone())
 }
 
+/// Tells apart the temporary files of [`stream_launcher`]'s writes
+/// overlapping in one process.
+#[cfg(unix)]
+static LAUNCHER_TEMPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// `<dir>/gentle-shell`, a script running the embedded Gentle Shell
 /// (`launcher`): gentle-stream runs `--gentle-shell` as one program
 /// (`<it> -- -p …`) with its own environment, while the embedded one is a
@@ -122,18 +127,20 @@ fn embedded_mood_shell(embedded: &pi_rpc::EmbeddedLauncher) -> std::io::Result<P
 /// environment and runs both. It holds that whole environment, so only its
 /// owner may read or run it (0700). Written (atomically, through a
 /// temporary file of its own per call, removed when it can't be put in
-/// place) only when its text or mode changes; a variable whose name the
-/// shell can't export is left out.
+/// place; a temporary name already taken, by a crashed run whose process
+/// id this one reuses, is stepped over up to 16 times) only when its text
+/// or mode changes; a variable whose name the shell can't export is left
+/// out.
 #[cfg(unix)]
 fn stream_launcher(launcher: &pi_rpc::EmbeddedLauncher, dir: &Path) -> std::io::Result<PathBuf> {
     use std::io::Write as _;
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::Ordering;
 
-    /// Tells apart the temporary files of writes overlapping in one process.
-    static NEXT: AtomicU64 = AtomicU64::new(0);
     const MODE: u32 = 0o700;
+    /// How many taken temporary names it steps over before giving up.
+    const TEMP_ATTEMPTS: u32 = 16;
 
     fn quoted(out: &mut Vec<u8>, value: &std::ffi::OsStr) {
         out.push(b'\'');
@@ -171,16 +178,31 @@ fn stream_launcher(launcher: &pi_rpc::EmbeddedLauncher, dir: &Path) -> std::io::
         return Ok(path);
     }
     std::fs::create_dir_all(dir)?;
-    let temp = dir.join(format!(
-        ".gentle-shell.{}.{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(MODE)
-        .open(&temp)?;
+    // A name a crashed run left (its process id reused by this one) is
+    // stepped over, a bounded number of times.
+    let mut attempts = 0;
+    let (temp, mut file) = loop {
+        let temp = dir.join(format!(
+            ".gentle-shell.{}.{}.tmp",
+            std::process::id(),
+            LAUNCHER_TEMPS.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(MODE)
+            .open(&temp)
+        {
+            Ok(file) => break (temp, file),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AlreadyExists
+                    && attempts < TEMP_ATTEMPTS =>
+            {
+                attempts += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    };
     let placed = file
         .write_all(&script)
         // The umask may have narrowed it.
@@ -795,6 +817,29 @@ mod tests {
             }
         }
         assert!(temps(&launchers).is_empty());
+    }
+
+    /// T9c: a temporary name a crashed run left (its process id reused by
+    /// this one) is stepped over, never written into nor removed.
+    #[test]
+    fn a_stale_temporary_file_is_stepped_over() {
+        let dir = scratch("stale-temp");
+        let launchers = dir.0.join("launchers");
+        std::fs::create_dir_all(&launchers).unwrap();
+        let next = super::LAUNCHER_TEMPS.load(std::sync::atomic::Ordering::Relaxed);
+        let stale: Vec<PathBuf> = (next..next + 3)
+            .map(|n| launchers.join(format!(".gentle-shell.{}.{n}.tmp", std::process::id())))
+            .collect();
+        for path in &stale {
+            std::fs::write(path, "stale").unwrap();
+        }
+        let shell = stream_launcher(&launcher(&dir.0, "/home"), &launchers).unwrap();
+        let text = std::fs::read_to_string(&shell).unwrap();
+        assert!(text.contains("export GENTLE_SHELL_HOME='/home'"), "{text}");
+        for path in &stale {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "stale");
+        }
+        assert_eq!(temps(&launchers).len(), stale.len());
     }
 
     /// R3-002: a launcher that can't be put in place leaves no temporary
