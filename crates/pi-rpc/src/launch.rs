@@ -501,7 +501,11 @@ pub fn embedded_install_root() -> Option<PathBuf> {
 /// gentle-ai's managed install, when it is the launcher chosen without
 /// searching the PATH: the homes and the launcher config follow it.
 pub(crate) fn chosen_managed_install() -> Option<ManagedInstall> {
-    match chosen() {
+    managed_of(chosen())
+}
+
+fn managed_of(chosen: Option<Chosen>) -> Option<ManagedInstall> {
+    match chosen {
         Some(Chosen::Launcher(launcher)) => managed_install(&launcher),
         _ => None,
     }
@@ -511,14 +515,16 @@ pub(crate) fn chosen_managed_install() -> Option<ManagedInstall> {
 /// Gentle Shell: where the home it used before comes from
 /// ([`crate::home::previous_layout`]).
 pub(crate) fn previous_managed_install() -> Option<ManagedInstall> {
-    match choose(
-        std::env::var_os("GENTLE_SHELL_BIN"),
-        || None,
-        bundled_launcher,
-    ) {
-        Some(Chosen::Launcher(launcher)) => managed_install(&launcher),
-        _ => None,
-    }
+    previous_managed_in(std::env::var_os("GENTLE_SHELL_BIN"), bundled_launcher)
+}
+
+/// [`previous_managed_install`] for that override and own-folder launcher:
+/// the embedded Gentle Shell is never consulted.
+fn previous_managed_in(
+    bin: Option<OsString>,
+    bundled: impl FnOnce() -> Option<PathBuf>,
+) -> Option<ManagedInstall> {
+    managed_of(choose(bin, || None, bundled))
 }
 
 /// The folder of gentle-ai's managed install
@@ -2290,6 +2296,48 @@ mod managed_tests {
         assert_eq!(
             supervisor_root(r#""C:\i\supervisor.exe" shell launch "C:\i" gentle-shell %*"#),
             Some(PathBuf::from(r"C:\i"))
+        );
+    }
+
+    /// The home a migration copies from is the managed install's, exactly as
+    /// the app resolved it before the embedded Gentle Shell existed
+    /// (`chosen_managed_install` with no payload): its folders as gentle-ai
+    /// lays them out, whatever payload ships beside the app now.
+    #[test]
+    fn the_previous_home_is_the_one_chosen_without_a_payload() {
+        let layout = layout("previous");
+        let payload = || {
+            Some(crate::embedded::EmbeddedInstall::new(
+                layout.dir.join("app").join("shell"),
+                layout.dir.join("app").join("shell").join("node"),
+                layout.dir.join("data").join("shell"),
+            ))
+        };
+        let npm = layout.dir.join("npm-gentle-shell");
+        std::fs::write(&npm, "#!/usr/bin/env node\n").unwrap();
+        let cases: [(Option<OsString>, Option<PathBuf>); 5] = [
+            (None, Some(layout.shim.clone())),
+            (Some(OsString::new()), Some(layout.shim.clone())),
+            (Some(layout.shim.clone().into()), None),
+            (Some(npm.clone().into()), Some(layout.shim.clone())),
+            (None, None),
+        ];
+        for (bin, bundled) in cases {
+            let before = managed_of(choose(bin.clone(), || None, || bundled.clone()));
+            let previous = previous_managed_in(bin.clone(), || bundled.clone());
+            assert_eq!(previous, before, "{bin:?} {bundled:?}");
+            // With the payload the app runs it, yet the previous home stays.
+            if bin.as_ref().is_none_or(|b| b.is_empty()) {
+                assert_eq!(managed_of(choose(bin, payload, || bundled.clone())), None);
+            }
+        }
+        let previous = previous_managed_in(None, || Some(layout.shim.clone())).unwrap();
+        let homes = previous.homes();
+        assert_eq!(homes.agent, layout.root.join("agent"));
+        assert_eq!(homes.config, layout.root.join("config"));
+        assert_eq!(
+            previous.config_file(),
+            layout.root.join("config").join("gentle-shell.json")
         );
     }
 

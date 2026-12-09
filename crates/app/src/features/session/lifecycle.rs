@@ -483,7 +483,9 @@ impl SessionView {
                     let spec = crate::features::backend::launch_spec(&runs_on, &cwd, &env, &files)?;
                     let resolved = std::time::Instant::now();
                     // A conversation saved before the embedded Gentle
-                    // Shell's home was filled resumes from its copy there.
+                    // Shell's home was filled resumes from its copy there
+                    // (`main` filled it before any tab existed; this waits
+                    // for, or runs, a migration still pending).
                     let launched = launched.map(|path| match here {
                         true => pi_rpc::migrated_session(&path),
                         false => path,

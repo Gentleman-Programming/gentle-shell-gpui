@@ -8,7 +8,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use pi_rpc::{HomeLayout, migrate_home, migrated_session_in};
+use pi_rpc::{
+    HomeLayout, migrate_home, migrate_home_within, migrated_session_from, migrated_session_in,
+};
 use serde_json::{Value, json};
 
 /// A fresh folder of its own under the system temp folder.
@@ -410,4 +412,248 @@ fn a_new_user_gets_nothing_and_no_error() {
     assert!(!scratch.0.join("old").exists());
     // And it isn't asked again.
     assert!(migrate_home(&old, &new).unwrap().already_done);
+}
+
+/// The marker a finished migration leaves beside the new launcher config.
+fn marker(new: &HomeLayout) -> Value {
+    json_of(
+        &new.launcher_config
+            .parent()
+            .unwrap()
+            .join("migrated-from.json"),
+    )
+}
+
+#[test]
+fn lock_and_temporary_names_are_skipped_only_at_the_agent_dirs_top() {
+    let scratch = Scratch::new("lock-names");
+    let (old, new) = (scratch.old(), scratch.new_home());
+    populate(&old);
+    // An extension's own files that happen to end like a lock or a temp file.
+    write(&old.agent.join("extensions/pkg/yarn.lock"), "lockfile v1");
+    write(&old.agent.join("extensions/pkg/fixture.tmp"), "fixture");
+    write(&old.config.join("claude/state.lock"), "config lock");
+
+    migrate_home(&old, &new).unwrap();
+
+    assert_eq!(
+        read(&new.agent.join("extensions/pkg/yarn.lock")),
+        "lockfile v1"
+    );
+    assert_eq!(
+        read(&new.agent.join("extensions/pkg/fixture.tmp")),
+        "fixture"
+    );
+    assert_eq!(read(&new.config.join("claude/state.lock")), "config lock");
+    assert!(!new.agent.join("auth.json.lock").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn links_are_recreated_as_links_never_followed() {
+    use std::os::unix::fs::symlink;
+    let scratch = Scratch::new("links");
+    let (old, new) = (scratch.old(), scratch.new_home());
+    populate(&old);
+    // A skill developed in a working repository, linked into the home.
+    let repo = scratch.0.join("repo");
+    write(&repo.join("SKILL.md"), "skill");
+    write(&repo.join("node_modules/dep/index.js"), "dep");
+    write(&repo.join(".git/HEAD"), "ref: refs/heads/main");
+    std::fs::create_dir_all(old.agent.join("skills")).unwrap();
+    symlink(&repo, old.agent.join("skills/mine")).unwrap();
+    // Relative links: one inside the home, one leaving it.
+    write(&old.agent.join("prompts/base.md"), "base");
+    symlink("base.md", old.agent.join("prompts/alias.md")).unwrap();
+    symlink("../../../../repo", old.agent.join("prompts/repo")).unwrap();
+
+    let migration = migrate_home(&old, &new).unwrap();
+
+    let linked = new.agent.join("skills/mine");
+    assert!(linked.symlink_metadata().unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read_link(&linked).unwrap(), repo);
+    for inside in ["SKILL.md", "index.js", "HEAD"] {
+        assert!(
+            !migration.copied.iter().any(|p| p.ends_with(inside)),
+            "{inside} was copied: {:?}",
+            migration.copied
+        );
+    }
+    // Inside the home: still relative, so it names the copy.
+    let alias = new.agent.join("prompts/alias.md");
+    assert_eq!(
+        std::fs::read_link(&alias).unwrap(),
+        PathBuf::from("base.md")
+    );
+    assert_eq!(read(&alias), "base");
+    // Leaving the home: the place it named, so it still resolves there.
+    let outside = std::fs::read_link(new.agent.join("prompts/repo")).unwrap();
+    assert!(outside.is_absolute(), "{}", outside.display());
+    assert_eq!(read(&outside.join("SKILL.md")), "skill");
+    // The source is left alone.
+    assert_eq!(
+        std::fs::read_link(old.agent.join("skills/mine")).unwrap(),
+        repo
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_loop_ends_without_duplicates() {
+    use std::os::unix::fs::symlink;
+    let scratch = Scratch::new("loop");
+    let (old, new) = (scratch.old(), scratch.new_home());
+    populate(&old);
+    write(&old.agent.join("extensions/a/index.ts"), "a");
+    symlink("..", old.agent.join("extensions/a/up")).unwrap();
+
+    let migration = migrate_home(&old, &new).unwrap();
+
+    assert_eq!(
+        migration
+            .copied
+            .iter()
+            .filter(|p| p.ends_with("index.ts"))
+            .count(),
+        1,
+        "{:?}",
+        migration.copied
+    );
+    assert_eq!(read(&new.agent.join("extensions/a/index.ts")), "a");
+    let up = new.agent.join("extensions/a/up");
+    assert_eq!(std::fs::read_link(&up).unwrap(), PathBuf::from(".."));
+}
+
+/// A file the migration cannot read: `chmod 000`, which root reads anyway.
+#[cfg(unix)]
+fn unreadable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::read(path).is_err()
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_file_is_recorded_and_the_rest_still_comes() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new("unreadable");
+    let (old, new) = (scratch.old(), scratch.new_home());
+    populate(&old);
+    let locked = old.agent.join("sessions/--work-app--/locked.jsonl");
+    write(&locked, "{}\n");
+    if !unreadable(&locked) {
+        eprintln!("skipped: running as root, chmod 000 is readable");
+        return;
+    }
+
+    let migration = migrate_home(&old, &new).unwrap();
+
+    let dest = new.agent.join("sessions/--work-app--/locked.jsonl");
+    assert!(!dest.exists());
+    assert!(
+        migration.failed.iter().any(|(path, _)| path == &locked),
+        "{:?}",
+        migration.failed
+    );
+    // Everything else: the other files, the config folder, the setup record
+    // and the marker, which lists what failed.
+    assert_eq!(
+        read(&new.agent.join(SESSION)),
+        read(&old.agent.join(SESSION))
+    );
+    assert_eq!(
+        read(&new.config.join("profiles.json")),
+        read(&old.config.join("profiles.json"))
+    );
+    assert_eq!(
+        json_of(&new.launcher_config)["provisioned"][key(&new.agent)]["gentlePi"],
+        "5.1.0"
+    );
+    let failed = marker(&new)["failed"].to_string();
+    assert!(failed.contains("locked.jsonl"), "{failed}");
+    // No temporary file left behind.
+    assert!(
+        !new.agent
+            .join("sessions/--work-app--/locked.jsonl.migrating")
+            .exists()
+    );
+
+    // A later start neither retries it nor brings back what the user deleted.
+    std::fs::remove_file(new.agent.join("models.json")).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let again = migrate_home(&old, &new).unwrap();
+    assert!(again.already_done);
+    assert!(again.copied.is_empty(), "{:?}", again.copied);
+    assert!(!new.agent.join("models.json").exists());
+    assert!(!dest.exists());
+}
+
+#[test]
+fn a_held_lock_is_waited_for_a_bounded_time() {
+    let scratch = Scratch::new("lock-wait");
+    let (old, new) = (scratch.old(), scratch.new_home());
+    populate(&old);
+    let home = new.launcher_config.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&home).unwrap();
+    let held = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(home.join(".migration.lock"))
+        .unwrap();
+    held.lock().unwrap();
+    // Another process (the server) migrating for longer than this start waits.
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        drop(held);
+    });
+
+    let started = std::time::Instant::now();
+    let waited = migrate_home_within(&old, &new, std::time::Duration::from_millis(300));
+
+    let error = waited.expect_err("should give up while the lock is held");
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert!(!home.join("migrated-from.json").exists());
+    assert!(!new.agent.join("auth.json").exists());
+    release.join().unwrap();
+    // Once released, the next start migrates.
+    let migration = migrate_home_within(&old, &new, std::time::Duration::from_millis(300)).unwrap();
+    assert!(!migration.already_done);
+    assert!(new.agent.join("auth.json").is_file());
+}
+
+/// A restored tab resolves its `--session` only once the home was filled,
+/// whoever started the migration and whenever.
+#[test]
+fn a_restored_session_waits_for_the_migration() {
+    let scratch = Scratch::new("session-order");
+    let (old, new) = (scratch.old(), scratch.new_home());
+    populate(&old);
+    let saved = old.agent.join(SESSION);
+
+    // Nothing migrated yet: resolving it migrates first.
+    assert_eq!(
+        migrated_session_from(&old, &new, &saved),
+        new.agent.join(SESSION)
+    );
+
+    // A migration still running elsewhere: resolving waits for it.
+    let scratch = Scratch::new("session-order-busy");
+    let (old, new) = (scratch.old(), scratch.new_home());
+    populate(&old);
+    for i in 0..1500 {
+        write(
+            &old.agent.join(format!("sessions/--many--/{i}.jsonl")),
+            "{}\n",
+        );
+    }
+    let last = old.agent.join("sessions/--many--/1499.jsonl");
+    let resolved = std::thread::scope(|scope| {
+        let running = scope.spawn(|| migrate_home(&old, &new).unwrap());
+        let resolved = migrated_session_from(&old, &new, &last);
+        running.join().unwrap();
+        resolved
+    });
+    assert_eq!(resolved, new.agent.join("sessions/--many--/1499.jsonl"));
 }

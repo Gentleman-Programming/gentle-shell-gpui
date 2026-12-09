@@ -212,7 +212,8 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
     let _ = remove_old_payloads(pi_rpc::remove_stale_payloads);
     // The embedded Gentle Shell's home gets the previous one's sign-ins,
     // conversations and settings before any agent starts in it (once; the
-    // app does the same at its start, and the two wait for each other).
+    // app does the same at its start, and the two wait for each other up
+    // to a bound; entries it can't copy are printed and skipped).
     match pi_rpc::migrate_embedded_home() {
         Ok(migration) if !migration.copied.is_empty() => eprintln!(
             "copied {} files from the previous Gentle Shell home",
@@ -1598,7 +1599,8 @@ impl Server {
         }
         if let Some(file) = resume {
             // A conversation saved before the embedded Gentle Shell's home
-            // was filled resumes from its copy there.
+            // was filled resumes from its copy there (after the migration,
+            // which this waits for or runs when still pending).
             let file = pi_rpc::migrated_session(std::path::Path::new(file));
             spec.args.push("--session".into());
             spec.args.push(file.to_string_lossy().into_owned());

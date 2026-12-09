@@ -137,7 +137,11 @@ fn main() {
     // Toolchains onboarding installed into the app's own folders.
     setup::apply_toolchain_path();
     // Gentle Shell 4.7's own install moved its config folder without copying
-    // the old one: bring profiles, routing and preferences along once.
+    // the old one: bring profiles, routing and preferences along once. With
+    // the embedded Gentle Shell this fills its home from the previous one;
+    // it runs here, before `app::run` creates any window or restores a tab,
+    // so no restored tab builds its `--session` launch before it ends
+    // (`pi_rpc::migrated_session` also waits for or runs a pending one).
     match pi_rpc::adopt_standalone_config() {
         Ok(copied) if !copied.is_empty() => {
             eprintln!(
