@@ -830,10 +830,14 @@ fn layer(
                 .collect::<Vec<_>>()
         );
         slot.update(cx, |slot, cx| {
+            // Same scene code keeps the running one: by pointer (built-in
+            // themes share one Arc) or by content, so re-parsing the user's
+            // themes (any file in the folder changed) doesn't restart an
+            // untouched scene from time 0.
             let same = slot
                 .running
                 .as_ref()
-                .is_some_and(|r| Arc::ptr_eq(&r.code, code) && r.key == key);
+                .is_some_and(|r| (Arc::ptr_eq(&r.code, code) || *r.code == **code) && r.key == key);
             if !same {
                 let scene = Scene::start(
                     Setup {

@@ -114,6 +114,12 @@ impl SessionView {
         self.remote.is_none() && self.link().is_some()
     }
 
+    /// Whether the tab's backend is up: its own agent, or the other
+    /// machine's session it follows.
+    pub(crate) fn backend_up(&self) -> bool {
+        self.link().is_some()
+    }
+
     /// What the tab talks to, once its backend is up.
     pub(super) fn link(&self) -> Option<Link> {
         match &self.backend.status {
