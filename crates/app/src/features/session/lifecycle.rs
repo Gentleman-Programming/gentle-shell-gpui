@@ -418,9 +418,8 @@ impl SessionView {
         // `switch_session` after: Gentle Shell treats the launch session as
         // fresh, so it starts in the saved permission mode, while a switched
         // one starts in Normal.
-        let resume = self.backend.pending_session.take();
-        let launched = resume.clone();
-        match &resume {
+        let launched = self.backend.pending_session.take();
+        match &launched {
             Some(path) => self.preload_session(path.clone(), cx),
             None => {
                 self.backend.preload = Preload::Off;
@@ -483,19 +482,25 @@ impl SessionView {
                         .collect();
                     let spec = crate::features::backend::launch_spec(&runs_on, &cwd, &env, &files)?;
                     let resolved = std::time::Instant::now();
+                    // A conversation saved before the embedded Gentle
+                    // Shell's home was filled resumes from its copy there.
+                    let launched = launched.map(|path| match here {
+                        true => pi_rpc::migrated_session(&path),
+                        false => path,
+                    });
                     // A conversation listed from this computer's view of the
                     // backend's home reads there as the backend's path.
-                    let resume = resume.map(|path| {
+                    let resume = launched.as_ref().map(|path| {
                         let path = path.to_string_lossy();
                         runs_on.path(&path).unwrap_or_else(|| path.into_owned())
                     });
                     // What this machine's server adds to its own launch for
                     // the tab.
                     let launch = here.then(|| served_launch(&env, &files));
-                    anyhow::Ok((spec, runs_on, resume, resolved, launch))
+                    anyhow::Ok((spec, runs_on, resume, launched, resolved, launch))
                 })
                 .await;
-            let (mut spec, runs_on, resume, resolved, launch) = match built {
+            let (mut spec, runs_on, resume, launched, resolved, launch) = match built {
                 Ok(built) => built,
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {

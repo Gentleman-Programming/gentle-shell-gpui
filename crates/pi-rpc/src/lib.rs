@@ -12,6 +12,7 @@ mod home;
 mod job;
 mod launch;
 mod login;
+mod migrate;
 mod record;
 pub mod remote;
 
@@ -21,6 +22,10 @@ pub use home::{
     pi_package, resolve_homes, use_backend_homes,
 };
 pub use login::{AuthEvent, AuthPrompt, LoginHelper, LoginMessage, PromptOption, ProviderInfo};
+pub use migrate::{
+    HomeLayout, Migration, migrate_embedded_home, migrate_home, migrated_session,
+    migrated_session_in,
+};
 
 pub use job::contain;
 #[cfg(windows)]

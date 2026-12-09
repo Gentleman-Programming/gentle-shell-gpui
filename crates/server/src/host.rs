@@ -210,6 +210,17 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
     );
     // The previous server has stopped: the payloads only it ran can go.
     let _ = remove_old_payloads(pi_rpc::remove_stale_payloads);
+    // The embedded Gentle Shell's home gets the previous one's sign-ins,
+    // conversations and settings before any agent starts in it (once; the
+    // app does the same at its start, and the two wait for each other).
+    match pi_rpc::migrate_embedded_home() {
+        Ok(migration) if !migration.copied.is_empty() => eprintln!(
+            "copied {} files from the previous Gentle Shell home",
+            migration.copied.len()
+        ),
+        Ok(_) => {}
+        Err(error) => eprintln!("could not copy the previous Gentle Shell home: {error}"),
+    }
     let server = Arc::new(Server {
         paths: paths.clone(),
         state: Mutex::default(),
@@ -1586,8 +1597,11 @@ impl Server {
             );
         }
         if let Some(file) = resume {
+            // A conversation saved before the embedded Gentle Shell's home
+            // was filled resumes from its copy there.
+            let file = pi_rpc::migrated_session(std::path::Path::new(file));
             spec.args.push("--session".into());
-            spec.args.push(file.to_string());
+            spec.args.push(file.to_string_lossy().into_owned());
         }
         PiProcess::spawn(&spec).map_err(|err| format!("{err:#}"))
     }

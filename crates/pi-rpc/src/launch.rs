@@ -507,6 +507,20 @@ pub(crate) fn chosen_managed_install() -> Option<ManagedInstall> {
     }
 }
 
+/// gentle-ai's managed install the app would choose without the embedded
+/// Gentle Shell: where the home it used before comes from
+/// ([`crate::home::previous_layout`]).
+pub(crate) fn previous_managed_install() -> Option<ManagedInstall> {
+    match choose(
+        std::env::var_os("GENTLE_SHELL_BIN"),
+        || None,
+        bundled_launcher,
+    ) {
+        Some(Chosen::Launcher(launcher)) => managed_install(&launcher),
+        _ => None,
+    }
+}
+
 /// The folder of gentle-ai's managed install
 /// (`%LOCALAPPDATA%\gentle-shell\install`) when it is the chosen launcher,
 /// which its installer replaces whole on an update.
