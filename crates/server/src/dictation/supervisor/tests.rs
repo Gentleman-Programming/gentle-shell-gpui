@@ -1693,29 +1693,6 @@ fn the_catalog_lists_every_model_with_its_size_and_error_rate() {
     assert_eq!(base.license, "apache-2.0");
 }
 
-/// An invalid preferred list is refused with why, and keeps the file.
-#[test]
-fn an_invalid_preferred_list_keeps_the_settings_file() {
-    let (scratch, dictation) = setup(
-        "preferred-invalid",
-        json!({"preferredLanguages": ["es"]}),
-        no_worker(no_fetch()),
-    );
-    let kept = std::fs::read_to_string(scratch.0.join("dictation.json")).unwrap();
-    assert_eq!(
-        dictation.change(&json!({"preferredLanguages": ["es", "not a code"]})),
-        Err("preferredLanguages must be a list of at most 16 codes such as es or en-US".into())
-    );
-    assert_eq!(
-        std::fs::read_to_string(scratch.0.join("dictation.json")).unwrap(),
-        kept
-    );
-    assert_eq!(
-        dictation.status().settings.preferred_languages,
-        ["es".to_string()]
-    );
-}
-
 #[cfg(target_os = "linux")]
 use super::super::worker::tests::freeze_reaping;
 

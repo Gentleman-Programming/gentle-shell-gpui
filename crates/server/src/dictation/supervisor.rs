@@ -265,8 +265,6 @@ pub fn catalog() -> Vec<CatalogEntry> {
                 .map(|code| code.to_string())
                 .collect(),
             license: model.license.into(),
-            language_hint: false,
-            language_id: false,
         })
         .collect()
 }
@@ -694,8 +692,6 @@ impl Dictation {
                     memory_total: device.memory_total,
                 })
                 .collect(),
-            capabilities: None,
-            langid: None,
         }
     }
 
@@ -853,7 +849,6 @@ impl Dictation {
                 text: transcript.text,
                 ms: transcript.ms,
                 audio_ms: u64::try_from(audio.as_millis()).unwrap_or(u64::MAX),
-                language: None,
             });
         }
     }

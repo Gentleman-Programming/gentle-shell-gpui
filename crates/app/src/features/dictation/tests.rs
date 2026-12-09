@@ -53,8 +53,6 @@ fn every_dictation_message_is_the_whole_state_and_the_catalog_is_kept(cx: &mut T
         wer_centi: 519,
         languages: vec!["en".into()],
         license: "mit".into(),
-        language_hint: false,
-        language_id: false,
     };
     assert!(hear(
         wire::dictation_catalog(std::slice::from_ref(&entry)),
@@ -553,7 +551,6 @@ fn a_take_preloads_sends_what_it_heard_and_hands_its_text_to_its_owner(cx: &mut 
             text: "fix the login bug".into(),
             ms: 38,
             audio_ms: 100,
-            language: None,
         }),
         cx
     ));
@@ -606,7 +603,6 @@ fn a_cancelled_take_sends_nothing_and_drops_its_late_text(cx: &mut TestAppContex
             text: "too late".into(),
             ms: 1,
             audio_ms: 50,
-            language: None,
         })
     };
     // Still dictation's (not Remote access's), but not inserted.
@@ -726,7 +722,6 @@ fn the_test_keeps_its_text_and_latency(cx: &mut TestAppContext) {
         text: "hello world".into(),
         ms: 38,
         audio_ms: 1_000,
-        language: None,
     };
     assert!(hear(wire::dictation_text(&text), cx));
     cx.update(|cx| assert_eq!(get(cx).unwrap().tested(), Some(&text)));
@@ -750,7 +745,6 @@ fn text_for(id: &Value, text: &str) -> Value {
         text: text.into(),
         ms: 12,
         audio_ms: 50,
-        language: None,
     })
 }
 

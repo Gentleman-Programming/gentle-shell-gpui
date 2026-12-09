@@ -7,13 +7,7 @@
 //! Saved form:
 //! `{ "engine": "transcribe-cpp", "model": "cohere-transcribe-2-nano-q8",
 //!    "device": {"kind": "auto"}, "unloadAfter": "5m", "language": null,
-//!    "preferredLanguages": ["es", "en"], "style": "verbatim" }`
-//!
-//! `preferredLanguages` (at most [`MAX_PREFERRED`] codes, in order, no
-//! repeats; absent in older files: none) is what automatic detection
-//! (`language` null) chooses among when the model takes a language hint
-//! and language identification can run; see the server's worker for the
-//! rule.
+//!    "style": "verbatim" }`
 //!
 //! `device` is `{"kind": "auto"}` (a discrete GPU when there is one),
 //! `{"kind": "gpu", "id": "<device id>"}` or `{"kind": "cpu", "threads": 4}`
@@ -43,9 +37,6 @@ pub const MAX_AUDIO_BASE64: usize = (MAX_AUDIO_SAMPLES * 2).div_ceil(3) * 4;
 
 /// The longest request id a client may send with a transcription.
 const ID_LIMIT: usize = 256;
-
-/// The most preferred languages a setting keeps.
-pub const MAX_PREFERRED: usize = 16;
 
 /// The engine that runs the model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -99,9 +90,6 @@ pub struct DictationSettings {
     pub unload_after: UnloadAfter,
     /// A language code such as `es` or `en-US`; `None` detects it.
     pub language: Option<String>,
-    /// What detection (`language` `None`) prefers, in order, without
-    /// repeats; empty: any language the model detects.
-    pub preferred_languages: Vec<String>,
     pub style: Style,
 }
 
@@ -156,35 +144,6 @@ pub struct DeviceStatus {
     pub memory_total: u64,
 }
 
-/// What a model can do with languages (`capabilities` in a status, and in
-/// each catalog entry).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct LanguageAbilities {
-    /// A language hint (a fixed language, or one chosen among the
-    /// preferred) changes what it writes.
-    pub language_hint: bool,
-    /// Detection can prefer the preferred languages: it takes a hint and
-    /// language identification can run for it (in a status: its model is
-    /// downloaded; in the catalog: it would be, once preferred languages
-    /// are set).
-    pub language_id: bool,
-}
-
-impl LanguageAbilities {
-    fn to_json(self) -> Value {
-        json!({"languageHint": self.language_hint, "languageId": self.language_id})
-    }
-
-    /// Read from `value`'s fields; absent ones read as false.
-    fn parse(value: &Value) -> Self {
-        let flag = |key: &str| value[key].as_bool().unwrap_or_default();
-        Self {
-            language_hint: flag("languageHint"),
-            language_id: flag("languageId"),
-        }
-    }
-}
-
 /// What a server answers about dictation.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DictationStatus {
@@ -197,58 +156,12 @@ pub struct DictationStatus {
     pub loaded: Option<LoadedStatus>,
     /// As the last worker found them.
     pub devices: Vec<DeviceStatus>,
-    /// What the loaded model can do with languages, as its worker found;
-    /// `None` while no model is loaded.
-    pub capabilities: Option<LanguageAbilities>,
-    /// The language identification model; `None` from a server before it.
-    pub langid: Option<LangidStatus>,
-}
-
-/// The language identification model (`langid` in a status): not a
-/// catalog model (not in `installed` nor the catalog), fetched when
-/// preferred languages are set for a model a hint changes, and deleted
-/// with a `delete` of its `id`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct LangidStatus {
-    pub id: String,
-    /// It is downloaded whole.
-    pub installed: bool,
-    /// Its download's size.
-    pub bytes: u64,
-    /// Why the loaded model's worker can't use it (it failed to load, or
-    /// the engine can't identify languages): `capabilities.languageId` is
-    /// false then. `None` otherwise, and while no model is loaded; the next
-    /// worker tries again.
-    pub error: Option<String>,
-}
-
-impl LangidStatus {
-    fn to_json(&self) -> Value {
-        json!({
-            "id": self.id,
-            "installed": self.installed,
-            "bytes": self.bytes,
-            "error": self.error,
-        })
-    }
-
-    /// Read back; `None` without an `id`.
-    fn parse(value: &Value) -> Option<Self> {
-        Some(Self {
-            id: value["id"].as_str()?.to_string(),
-            installed: value["installed"].as_bool().unwrap_or_default(),
-            bytes: value["bytes"].as_u64().unwrap_or_default(),
-            error: value["error"].as_str().map(String::from),
-        })
-    }
 }
 
 impl DictationStatus {
     /// `{"settings": {..}, "state": "failed", "error": "..", "installed": [..],
-    /// "download": {..}|null, "loaded": {..}|null, "devices": [..],
-    /// "capabilities": {"languageHint": .., "languageId": ..}|null,
-    /// "langid": {"id": .., "installed": .., "bytes": .., "error": ..|null}|null}`;
-    /// `error` is null unless the state is `failed`.
+    /// "download": {..}|null, "loaded": {..}|null, "devices": [..]}`; `error`
+    /// is null unless the state is `failed`.
     pub fn to_json(&self) -> Value {
         let (state, error) = match &self.state {
             EngineState::Unloaded => ("unloaded", None),
@@ -284,8 +197,6 @@ impl DictationStatus {
             "download": download,
             "loaded": loaded,
             "devices": devices,
-            "capabilities": self.capabilities.map(LanguageAbilities::to_json),
-            "langid": self.langid.as_ref().map(LangidStatus::to_json),
         })
     }
 
@@ -339,14 +250,6 @@ impl DictationStatus {
                 memory_total: number(device, "memoryTotal"),
             })
             .collect();
-        let capabilities = value
-            .get("capabilities")
-            .filter(|abilities| abilities.is_object())
-            .map(LanguageAbilities::parse);
-        let langid = value
-            .get("langid")
-            .filter(|langid| langid.is_object())
-            .and_then(LangidStatus::parse);
         Some(Self {
             settings: DictationSettings::from_saved(Some(settings)),
             state,
@@ -354,8 +257,6 @@ impl DictationStatus {
             download,
             loaded,
             devices,
-            capabilities,
-            langid,
         })
     }
 }
@@ -372,10 +273,6 @@ pub struct CatalogEntry {
     /// ISO 639 codes.
     pub languages: Vec<String>,
     pub license: String,
-    /// A language hint changes what it writes (`languageHint`).
-    pub language_hint: bool,
-    /// Detection can prefer the preferred languages with it (`languageId`).
-    pub language_id: bool,
 }
 
 impl CatalogEntry {
@@ -387,27 +284,12 @@ impl CatalogEntry {
             "werCenti": self.wer_centi,
             "languages": self.languages,
             "license": self.license,
-            "languageHint": self.language_hint,
-            "languageId": self.language_id,
         })
     }
 
-    /// What it can do with languages.
-    pub fn abilities(&self) -> LanguageAbilities {
-        LanguageAbilities {
-            language_hint: self.language_hint,
-            language_id: self.language_id,
-        }
-    }
-
-    /// An entry read back; `languageHint` and `languageId`, which a server
-    /// from before them leaves out, read as false.
     pub fn parse(value: &Value) -> Option<Self> {
         let text = |key: &str| value[key].as_str().map(String::from);
-        let abilities = LanguageAbilities::parse(value);
         Some(Self {
-            language_hint: abilities.language_hint,
-            language_id: abilities.language_id,
             id: text("id")?,
             label: text("label")?,
             bytes: value["bytes"].as_u64()?,
@@ -423,28 +305,18 @@ impl CatalogEntry {
 }
 
 /// A transcription's text (`dictation_text`): `id` as the request sent it,
-/// how long the model took, how long the audio was, and its language.
+/// how long the model took and how long the audio was.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DictationText {
     pub id: Option<String>,
     pub text: String,
     pub ms: u64,
     pub audio_ms: u64,
-    /// The language the model was told (fixed, or chosen among the
-    /// preferred), else the one it reports it detected; `None` when
-    /// neither is known (absent from a server before it).
-    pub language: Option<String>,
 }
 
 impl DictationText {
     pub fn to_json(&self) -> Value {
-        json!({
-            "id": self.id,
-            "text": self.text,
-            "ms": self.ms,
-            "audioMs": self.audio_ms,
-            "language": self.language,
-        })
+        json!({"id": self.id, "text": self.text, "ms": self.ms, "audioMs": self.audio_ms})
     }
 
     pub fn parse(value: &Value) -> Option<Self> {
@@ -453,7 +325,6 @@ impl DictationText {
             text: value["text"].as_str()?.to_string(),
             ms: value["ms"].as_u64()?,
             audio_ms: value["audioMs"].as_u64()?,
-            language: value["language"].as_str().map(String::from),
         })
     }
 }
@@ -729,57 +600,26 @@ fn unload_after(value: &Value) -> Result<UnloadAfter, String> {
         .ok_or_else(|| "unloadAfter must be never, 2m, 5m, 10m, 15m or 1h".into())
 }
 
-/// Whether `code` is a language code: two or three letters, then optional
-/// `-` subtags of two to eight letters or digits (`es`, `en-US`,
-/// `zh-Hant`).
-fn is_language_code(code: &str) -> bool {
-    let mut parts = code.split('-');
-    let primary = parts.next().unwrap_or_default();
-    (2..=3).contains(&primary.len())
-        && primary.bytes().all(|byte| byte.is_ascii_alphabetic())
-        && parts.all(|part| {
-            (2..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric())
-        })
-}
-
-/// A language code (see [`is_language_code`]), or null to detect it.
+/// A language code: two or three letters, then optional `-` subtags of two
+/// to eight letters or digits (`es`, `en-US`, `zh-Hant`).
 fn language(value: &Value) -> Result<Option<String>, String> {
     if value.is_null() {
         return Ok(None);
     }
+    let valid = |code: &str| {
+        let mut parts = code.split('-');
+        let primary = parts.next().unwrap_or_default();
+        (2..=3).contains(&primary.len())
+            && primary.bytes().all(|byte| byte.is_ascii_alphabetic())
+            && parts.all(|part| {
+                (2..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+    };
     value
         .as_str()
-        .filter(|code| is_language_code(code))
+        .filter(|code| valid(code))
         .map(|code| Some(code.to_string()))
         .ok_or_else(|| "language must be a code such as es or en-US".into())
-}
-
-/// A list of language codes, each as [`language`] takes one, at most
-/// [`MAX_PREFERRED`] once repeats (told apart regardless of case) are
-/// dropped; the first spelling of each stays, in order. Null is none.
-fn preferred_languages(value: &Value) -> Result<Vec<String>, String> {
-    let refused = || {
-        format!(
-            "preferredLanguages must be a list of at most {MAX_PREFERRED} codes such as es or en-US"
-        )
-    };
-    if value.is_null() {
-        return Ok(Vec::new());
-    }
-    let mut kept: Vec<String> = Vec::new();
-    for code in value.as_array().ok_or_else(refused)? {
-        let code = code
-            .as_str()
-            .filter(|code| is_language_code(code))
-            .ok_or_else(refused)?;
-        if !kept.iter().any(|seen| seen.eq_ignore_ascii_case(code)) {
-            kept.push(code.to_string());
-        }
-    }
-    if kept.len() > MAX_PREFERRED {
-        return Err(refused());
-    }
-    Ok(kept)
 }
 
 fn style(value: &Value) -> Result<Style, String> {
@@ -803,7 +643,6 @@ fn apply(
         "device",
         "unloadAfter",
         "language",
-        "preferredLanguages",
         "style",
     ] {
         if let Some(value) = object.get(key) {
@@ -820,7 +659,6 @@ fn set(settings: &mut DictationSettings, key: &str, value: &Value) -> Result<(),
         "device" => settings.device = device(value)?,
         "unloadAfter" => settings.unload_after = unload_after(value)?,
         "language" => settings.language = language(value)?,
-        "preferredLanguages" => settings.preferred_languages = preferred_languages(value)?,
         "style" => settings.style = style(value)?,
         _ => {}
     }
@@ -866,7 +704,6 @@ impl DictationSettings {
             "device": device,
             "unloadAfter": self.unload_after.as_str(),
             "language": self.language,
-            "preferredLanguages": self.preferred_languages,
             "style": self.style.as_str(),
         })
     }
@@ -883,7 +720,6 @@ mod tests {
             "device": {"kind": "cpu", "threads": 6},
             "unloadAfter": "1h",
             "language": "es",
-            "preferredLanguages": ["es", "en"],
             "style": "clean",
         })
     }
@@ -911,7 +747,6 @@ mod tests {
                 device: Device::Cpu(Some(6)),
                 unload_after: UnloadAfter::Hour1,
                 language: Some("es".into()),
-                preferred_languages: vec!["es".into(), "en".into()],
                 style: Style::Clean,
             }
         );
@@ -950,6 +785,36 @@ mod tests {
         assert_eq!(
             DictationSettings::from_saved(Some(&json!("not an object"))),
             DictationSettings::default()
+        );
+    }
+
+    /// S16: preferred languages are gone, but a `dictation.json` written
+    /// while they existed (or an older app's change) still carries
+    /// `preferredLanguages`: it reads with every other setting kept, and
+    /// what is written back no longer has it.
+    #[test]
+    fn settings_still_carrying_preferred_languages_read_and_keep_the_rest() {
+        let mut saved = full();
+        saved["language"] = Value::Null;
+        saved["preferredLanguages"] = json!(["en", "es"]);
+        let settings = DictationSettings::from_saved(Some(&saved));
+        let mut kept = full();
+        kept["language"] = Value::Null;
+        assert_eq!(settings, DictationSettings::from_saved(Some(&kept)));
+        assert_eq!(settings.model.as_deref(), Some("parakeet-tdt-0.6b-v3-q8"));
+        assert_eq!(settings.language, None);
+        assert_eq!(settings.style, Style::Clean);
+        assert_eq!(settings.to_json(), kept);
+        let changed = DictationSettings::merged(
+            &settings,
+            &json!({"preferredLanguages": ["en", "es"], "unloadAfter": "never"}),
+        )
+        .unwrap();
+        assert_eq!(changed.unload_after, UnloadAfter::Never);
+        assert_eq!(changed.to_json().get("preferredLanguages"), None);
+        assert_eq!(
+            DictationSettings::merged(&settings, &json!({"preferredLanguages": ["en"]})),
+            Ok(settings)
         );
     }
 
@@ -1051,7 +916,7 @@ mod tests {
             json!({
                 "settings": DictationSettings::default().to_json(), "state": "loaded",
                 "error": null, "installed": [], "download": null, "loaded": null,
-                "devices": [], "capabilities": null, "langid": null,
+                "devices": [],
             })
         );
         assert_eq!(
@@ -1084,16 +949,6 @@ mod tests {
                 device_type: "gpu".into(),
                 memory_total: 8 << 30,
             }],
-            capabilities: Some(LanguageAbilities {
-                language_hint: true,
-                language_id: false,
-            }),
-            langid: Some(LangidStatus {
-                id: "lang-id-voxlingua107-ecapa-q8_0".into(),
-                installed: true,
-                bytes: 26_693_632,
-                error: Some("no language identification: struct differs".into()),
-            }),
         }
     }
 
@@ -1114,9 +969,6 @@ mod tests {
                     "id": "8f1c", "name": "Vulkan0", "description": "NVIDIA GeForce RTX 5060",
                     "kind": "vulkan", "type": "gpu", "memoryTotal": 8u64 << 30,
                 }],
-                "capabilities": {"languageHint": true, "languageId": false},
-                "langid": {"id": "lang-id-voxlingua107-ecapa-q8_0", "installed": true,
-                    "bytes": 26_693_632, "error": "no language identification: struct differs"},
             })
         );
         assert_eq!(DictationStatus::parse(&value), Some(status));
@@ -1142,14 +994,12 @@ mod tests {
             wer_centi: 519,
             languages: vec!["en".into(), "es".into()],
             license: "apache-2.0".into(),
-            language_hint: true,
-            language_id: true,
         };
         assert_eq!(
             entry.to_json(),
             json!({"id": "whisper-base-q5_k_m", "label": "Whisper base (Q5_K_M)",
                 "bytes": 63_786_048, "werCenti": 519, "languages": ["en", "es"],
-                "license": "apache-2.0", "languageHint": true, "languageId": true})
+                "license": "apache-2.0"})
         );
         assert_eq!(CatalogEntry::parse(&entry.to_json()), Some(entry));
         let text = DictationText {
@@ -1157,11 +1007,10 @@ mod tests {
             text: "hola".into(),
             ms: 80,
             audio_ms: 1500,
-            language: Some("es".into()),
         };
         assert_eq!(
             text.to_json(),
-            json!({"id": "t1", "text": "hola", "ms": 80, "audioMs": 1500, "language": "es"})
+            json!({"id": "t1", "text": "hola", "ms": 80, "audioMs": 1500})
         );
         assert_eq!(DictationText::parse(&text.to_json()), Some(text));
         let anonymous = DictationText {
@@ -1169,7 +1018,6 @@ mod tests {
             text: String::new(),
             ms: 1,
             audio_ms: 2,
-            language: None,
         };
         assert_eq!(anonymous.to_json()["id"], Value::Null);
         assert_eq!(DictationText::parse(&anonymous.to_json()), Some(anonymous));
@@ -1320,187 +1168,5 @@ mod tests {
         assert!(!UnloadAfter::Min5.due(five - Duration::from_millis(1)));
         assert!(UnloadAfter::Min5.due(five));
         assert!(!UnloadAfter::Never.due(Duration::from_secs(365 * 24 * 3600)));
-    }
-
-    const PREFERRED_RULE: &str =
-        "preferredLanguages must be a list of at most 16 codes such as es or en-US";
-
-    #[test]
-    fn preferred_languages_are_kept_in_order_without_repeats() {
-        let current = DictationSettings::default();
-        assert_eq!(current.to_json()["preferredLanguages"], json!([]));
-        let changed = DictationSettings::merged(
-            &current,
-            &json!({"preferredLanguages": ["es", "en-US", "ES", "pt-BR", "en-US"]}),
-        )
-        .unwrap();
-        assert_eq!(
-            changed.to_json()["preferredLanguages"],
-            json!(["es", "en-US", "pt-BR"])
-        );
-        // The rest stays, and leaving the list out keeps it.
-        assert_eq!(changed.to_json()["language"], Value::Null);
-        let kept = DictationSettings::merged(&changed, &json!({"style": "clean"})).unwrap();
-        assert_eq!(
-            kept.to_json()["preferredLanguages"],
-            json!(["es", "en-US", "pt-BR"])
-        );
-        // Null or an empty list clears it.
-        for cleared in [json!(null), json!([])] {
-            let none = DictationSettings::merged(&changed, &json!({"preferredLanguages": cleared}))
-                .unwrap();
-            assert_eq!(none.to_json()["preferredLanguages"], json!([]));
-        }
-        // Saved and read back.
-        let saved = changed.to_json();
-        assert_eq!(DictationSettings::from_saved(Some(&saved)), changed);
-        // Sixteen distinct codes are let in.
-        let sixteen: Vec<String> = (0..16)
-            .map(|n| format!("x{}", (b'a' + n) as char))
-            .collect();
-        let most =
-            DictationSettings::merged(&current, &json!({"preferredLanguages": sixteen})).unwrap();
-        assert_eq!(most.to_json()["preferredLanguages"], json!(sixteen));
-    }
-
-    #[test]
-    fn an_invalid_preferred_language_list_is_refused_and_keeps_the_settings() {
-        let current = DictationSettings::merged(
-            &DictationSettings::default(),
-            &json!({"preferredLanguages": ["es"]}),
-        )
-        .unwrap();
-        let seventeen: Vec<String> = (0..17)
-            .map(|n| format!("x{}", (b'a' + n) as char))
-            .collect();
-        for change in [
-            json!({"preferredLanguages": "es"}),
-            json!({"preferredLanguages": ["es", "spanish please"]}),
-            json!({"preferredLanguages": ["es", 3]}),
-            json!({"preferredLanguages": [null]}),
-            json!({"preferredLanguages": seventeen}),
-            json!({"style": "clean", "preferredLanguages": ["e"]}),
-        ] {
-            assert_eq!(
-                DictationSettings::merged(&current, &change),
-                Err(PREFERRED_RULE.to_string()),
-                "{change}"
-            );
-        }
-        assert_eq!(current.to_json()["preferredLanguages"], json!(["es"]));
-    }
-
-    /// A hand-damaged list reads as none; the other fields stand.
-    #[test]
-    fn a_damaged_saved_preferred_list_reads_as_none() {
-        let mut saved = full();
-        saved["preferredLanguages"] = json!(["es", "no good"]);
-        let settings = DictationSettings::from_saved(Some(&saved));
-        assert_eq!(settings.to_json()["preferredLanguages"], json!([]));
-        assert_eq!(settings.to_json()["language"], json!("es"));
-    }
-
-    #[test]
-    fn a_transcript_says_its_language_and_a_catalog_entry_its_language_abilities() {
-        // From a server before these fields: no language, no abilities.
-        let old = json!({"id": null, "text": "hola", "ms": 1, "audioMs": 2});
-        let text = DictationText::parse(&old).unwrap();
-        assert_eq!(text.to_json()["language"], Value::Null);
-        let said = json!({"id": null, "text": "hola", "ms": 1, "audioMs": 2, "language": "es"});
-        assert_eq!(DictationText::parse(&said).unwrap().to_json(), said);
-        let entry = json!({"id": "m", "label": "M", "bytes": 1, "werCenti": 1,
-            "languages": ["en"], "license": "mit"});
-        let parsed = CatalogEntry::parse(&entry).unwrap().to_json();
-        assert_eq!(
-            (&parsed["languageHint"], &parsed["languageId"]),
-            (&json!(false), &json!(false))
-        );
-        let mut able = entry.clone();
-        able["languageHint"] = json!(true);
-        able["languageId"] = json!(true);
-        assert_eq!(CatalogEntry::parse(&able).unwrap().to_json(), able);
-    }
-
-    #[test]
-    fn a_status_says_what_the_loaded_model_can_do_with_languages() {
-        let value = json!({"settings": {}, "state": "loaded",
-            "capabilities": {"languageHint": true, "languageId": false}});
-        let status = DictationStatus::parse(&value).unwrap();
-        assert_eq!(
-            status.to_json()["capabilities"],
-            json!({"languageHint": true, "languageId": false})
-        );
-        // Not loaded, or a server before it: null.
-        let idle = DictationStatus::parse(&json!({"settings": {}, "state": "unloaded"})).unwrap();
-        assert_eq!(idle.to_json()["capabilities"], Value::Null);
-    }
-
-    /// T9s.8: the language identification model is told apart in a
-    /// status; its fields a server leaves out read as empty, and a server
-    /// from before it gives none.
-    #[test]
-    fn a_status_lists_the_language_id_model() {
-        let value = json!({"settings": {}, "state": "unloaded",
-            "langid": {"id": "lang-id", "installed": false, "bytes": 5, "error": null}});
-        let status = DictationStatus::parse(&value).unwrap();
-        assert_eq!(
-            status.langid,
-            Some(LangidStatus {
-                id: "lang-id".into(),
-                installed: false,
-                bytes: 5,
-                error: None,
-            })
-        );
-        assert_eq!(status.to_json()["langid"], value["langid"]);
-        let bare = json!({"settings": {}, "state": "unloaded", "langid": {"id": "lang-id"}});
-        assert_eq!(
-            DictationStatus::parse(&bare).unwrap().langid,
-            Some(LangidStatus {
-                id: "lang-id".into(),
-                ..LangidStatus::default()
-            })
-        );
-        for none in [json!(null), json!({"installed": true}), json!("lang-id")] {
-            let value = json!({"settings": {}, "state": "unloaded", "langid": none});
-            assert_eq!(
-                DictationStatus::parse(&value).unwrap().langid,
-                None,
-                "{none}"
-            );
-        }
-    }
-
-    /// T9s.9: a status, a catalog entry and a transcript from a newer
-    /// server, with fields this build doesn't know, still read; what it
-    /// knows is kept.
-    #[test]
-    fn replies_with_fields_unknown_to_this_build_still_read() {
-        let mut status = full_status().to_json();
-        status["coming"] = json!({"later": true});
-        status["settings"]["vocabulary"] = json!(["GPUI"]);
-        status["loaded"]["vram"] = json!(1);
-        status["capabilities"]["translate"] = json!(true);
-        status["langid"]["state"] = json!("ready");
-        status["devices"][0]["driver"] = json!("595.0");
-        assert_eq!(DictationStatus::parse(&status), Some(full_status()));
-        let entry = json!({"id": "m", "label": "M", "bytes": 1, "werCenti": 2,
-            "languages": ["en"], "license": "mit", "languageHint": true,
-            "languageId": true, "translate": true});
-        let parsed = CatalogEntry::parse(&entry).unwrap();
-        assert_eq!(parsed.id, "m");
-        assert!(parsed.language_hint && parsed.language_id);
-        let text = json!({"id": "t", "text": "hola", "ms": 1, "audioMs": 2,
-            "language": "es", "confidence": 0.9});
-        assert_eq!(
-            DictationText::parse(&text),
-            Some(DictationText {
-                id: Some("t".into()),
-                text: "hola".into(),
-                ms: 1,
-                audio_ms: 2,
-                language: Some("es".into()),
-            })
-        );
     }
 }

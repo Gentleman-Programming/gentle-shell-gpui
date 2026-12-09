@@ -1155,8 +1155,6 @@ mod tests {
                 .map(String::from)
                 .to_vec(),
             license: "cc-by-4.0".into(),
-            language_hint: false,
-            language_id: false,
         }
     }
 
@@ -1191,7 +1189,6 @@ mod tests {
                 device_type: "gpu".into(),
                 memory_total: 8 << 30,
             }],
-            ..DictationStatus::default()
         }
     }
 

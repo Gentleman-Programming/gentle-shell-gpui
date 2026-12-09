@@ -2910,8 +2910,7 @@ fn dictation_answers_this_machines_clients_and_keeps_what_they_set() {
         status,
         json!({
             "settings": defaults, "state": "unloaded", "error": null, "installed": [],
-            "download": null, "loaded": null, "devices": [], "capabilities": null,
-            "langid": null,
+            "download": null, "loaded": null, "devices": [],
         })
     );
 
