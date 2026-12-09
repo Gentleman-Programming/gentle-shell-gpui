@@ -69,8 +69,9 @@
 //! migrating; its restored tabs then resume from the old home at once
 //! (without waiting again), which still has every conversation, and the
 //! next start finds the marker. Where
-//! the file system can't lock files, it runs without the lock, each process
-//! under its own temporary names.
+//! the file system can't lock files (unsupported, or `ENOLCK` on an NFS
+//! mount without a lock daemon), it runs without the lock, each run under
+//! its own temporary names.
 
 use std::collections::BTreeSet;
 use std::fs::{File, TryLockError};
@@ -340,12 +341,34 @@ fn acquire(lock: &File, wait: Duration) -> io::Result<bool> {
                     "another process is still copying the previous Gentle Shell home",
                 ));
             }
-            Err(TryLockError::Error(error)) if error.kind() == io::ErrorKind::Unsupported => {
-                return Ok(false);
-            }
+            Err(TryLockError::Error(error)) if locks_unsupported(&error) => return Ok(false),
             Err(TryLockError::Error(error)) => return Err(error),
         }
     }
+}
+
+/// The file system can't lock files: unsupported, `ENOLCK` (an NFS mount
+/// without a lock daemon), "operation not supported" (some network and
+/// FUSE file systems), or Windows' "invalid function" / "not supported"
+/// from a share that doesn't lock.
+fn locks_unsupported(error: &io::Error) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const CODES: &[i32] = &[37, 95];
+    #[cfg(target_vendor = "apple")]
+    const CODES: &[i32] = &[77, 45, 102];
+    #[cfg(all(
+        unix,
+        not(any(target_os = "linux", target_os = "android", target_vendor = "apple"))
+    ))]
+    const CODES: &[i32] = &[77, 45];
+    #[cfg(windows)]
+    const CODES: &[i32] = &[1, 50];
+    #[cfg(not(any(unix, windows)))]
+    const CODES: &[i32] = &[];
+    error.kind() == io::ErrorKind::Unsupported
+        || error
+            .raw_os_error()
+            .is_some_and(|code| CODES.contains(&code))
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -964,5 +987,24 @@ mod tests {
         );
         assert_ne!(a, b);
         assert!(a.to_string_lossy().ends_with(PARTIAL));
+    }
+
+    /// A file system without locks (an NFS mount without lockd: `ENOLCK`)
+    /// runs the migration without the lock, like one that says unsupported;
+    /// a real error still stops it.
+    #[test]
+    fn missing_lock_support_is_not_an_error() {
+        assert!(locks_unsupported(&io::Error::from(
+            io::ErrorKind::Unsupported
+        )));
+        #[cfg(target_os = "linux")]
+        {
+            assert!(locks_unsupported(&io::Error::from_raw_os_error(37)));
+            assert!(locks_unsupported(&io::Error::from_raw_os_error(95)));
+            assert!(!locks_unsupported(&io::Error::from_raw_os_error(13)));
+        }
+        assert!(!locks_unsupported(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
     }
 }
