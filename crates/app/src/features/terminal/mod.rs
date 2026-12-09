@@ -48,6 +48,7 @@ use rio_vt::performer::handler::Processor;
 use rio_vt::selection::{Selection, SelectionType};
 use rio_vt::teletypewriter;
 
+use crate::features::files::FileDrag;
 use crate::features::remote::{self, RelayTerminal, TerminalRecord};
 use crate::platform::shell_idle::ShellIdle;
 use crate::shared::language;
@@ -220,8 +221,9 @@ pub struct TerminalView {
     images: Rc<RefCell<ImageStore>>,
     /// Images pasted into the shell: each one's file and its picture.
     pasted: Rc<RefCell<Vec<PastedImage>>>,
-    /// The pasted image whose token the pointer is over, if any.
-    hovered: Rc<RefCell<Option<usize>>>,
+    /// The pasted image whose token the pointer is over, if any, and the
+    /// rectangle it is on: a chip, or the last one's picture.
+    hovered: Rc<RefCell<Option<Hovered>>>,
     /// Where the last frame painted each token, for the pointer.
     token_bounds: Rc<RefCell<TokenBounds>>,
     /// The cell measured for a font size and family; measured again when the
@@ -245,6 +247,10 @@ pub struct TerminalView {
     /// everywhere but this Windows computer's own shell (cmd). A backend's
     /// (`wsl.exe`, `ssh`) and another machine's are Linux or macOS shells.
     posix_shell: bool,
+    /// The shell runs on this computer (the floating one), so a dropped
+    /// path is typed as this computer writes it; a pane's shell runs where
+    /// the workspace's agents do and reads it as that backend spells it.
+    local_shell: bool,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
@@ -481,6 +487,22 @@ fn clipboard_paste(item: &ClipboardItem) -> ClipboardPaste {
     }
 }
 
+/// Whether the paste key goes to the program inside as its own Ctrl+V: on
+/// macOS, while a full-screen program runs (the alternate screen), so the
+/// ⌘V pi and Gentle Shell expect reaches them. At a plain prompt the pane
+/// pastes the clipboard itself.
+fn paste_sends_ctrl_v(full_screen: bool) -> bool {
+    cfg!(target_os = "macos") && full_screen
+}
+
+impl TerminalView {
+    /// Whether the program inside is on the alternate screen: a full-screen
+    /// program, whose own paste key the pane hands over.
+    pub(crate) fn full_screen(&self) -> bool {
+        self.term.lock().mode().contains(Mode::ALT_SCREEN)
+    }
+}
+
 /// A pasted image saved for the shell: where, and its pixels for the pane.
 struct SavedImage {
     path: String,
@@ -500,11 +522,20 @@ struct PastedImage {
     details: String,
 }
 
-/// Where a frame painted each token, with its pasted image: for the pointer.
+/// Where a frame painted each token (its chip, and the last one's picture),
+/// with its pasted image: for the pointer.
 type TokenBounds = Vec<(Bounds<Pixels>, usize)>;
+
+/// The pasted image the pointer is over a token of, and the rectangle it is
+/// on: one of its chips, or the last one's picture.
+type Hovered = (usize, Bounds<Pixels>);
 
 /// Space around a token's thumbnail, and around its card.
 const TOKEN_PADDING: f32 = 3.;
+
+/// The side of a pasted image's picture, in px at 100 % interface size:
+/// like the pane's font, it follows the interface size.
+const PREVIEW_SIDE: f32 = 100.;
 
 /// Saves each pasted image as a PNG in `dir`, for the shell to open. A PNG
 /// is written as it came; anything else is decoded and encoded as PNG.
@@ -628,15 +659,16 @@ fn token_spans(rows: &[Row<Square>], pasted: &[PastedImage]) -> Vec<TokenSpan> {
     spans
 }
 
-/// The pasted image whose token contains `position`, if any.
+/// The pasted image whose token contains `position`, if any, and the
+/// rectangle the pointer is on: its chip, or the last one's picture.
 fn hovered_token(
     token_bounds: &[(Bounds<Pixels>, usize)],
     position: Point<Pixels>,
-) -> Option<usize> {
+) -> Option<Hovered> {
     token_bounds
         .iter()
         .find(|(bounds, _)| bounds.contains(&position))
-        .map(|(_, index)| *index)
+        .map(|(bounds, index)| (*index, *bounds))
 }
 
 /// The size of a picture in the hover card: its own, until the pane's width
@@ -671,6 +703,34 @@ fn preview_bounds(
         point(origin.x.max(pane.origin.x), origin.y.max(pane.origin.y)),
         card,
     )
+}
+
+/// Where the pictures of the images pasted on the cursor's `row` go, from
+/// the right of its last chip: each a `side` square a token's padding
+/// apart, side by side from the oldest, from the top of the row or over the
+/// rows above it when the pane ends first, as many as the pane's width
+/// holds.
+fn preview_strip(
+    right_of: Pixels,
+    row: Bounds<Pixels>,
+    pane: Bounds<Pixels>,
+    side: Pixels,
+) -> Vec<Bounds<Pixels>> {
+    let pane_end = pane.origin + pane.size.into();
+    let mut y = row.origin.y;
+    if y + side > pane_end.y {
+        y = row.origin.y + row.size.height - side;
+    }
+    if y < pane.origin.y {
+        return Vec::new();
+    }
+    let mut squares = Vec::new();
+    let mut x = right_of + px(TOKEN_PADDING);
+    while x + side <= pane_end.x {
+        squares.push(Bounds::new(point(x, y), size(side, side)));
+        x += side + px(TOKEN_PADDING);
+    }
+    squares
 }
 
 fn mono_font() -> Font {
@@ -754,14 +814,17 @@ impl TerminalView {
         // One cell per code point, as the pane always laid text out; the
         // engine clusters graphemes until told otherwise.
         term.lock().set_grapheme_clustering(false);
+        // A shell of this computer (the login shell, no backend) gets paths
+        // typed into it; a backend's or another machine's doesn't.
+        let local_shell = matches!(&launch, Launch::Pty(_, None, _));
         let (cwd, relay, pty, shell_idle, error, shell) = match launch {
-            Launch::Pty(cwd, backend, local_shell) => match spawn_pty(
+            Launch::Pty(cwd, backend, local_shell_fn) => match spawn_pty(
                 &cwd,
                 term.clone(),
                 listener,
                 geometry.window_size(),
                 backend,
-                local_shell,
+                local_shell_fn,
             ) {
                 Ok((sender, shell_idle, shell)) => {
                     (Some(cwd), None, Some(sender), shell_idle, None, shell)
@@ -841,6 +904,7 @@ impl TerminalView {
             close_hints: 0,
             stream_pace: Default::default(),
             posix_shell,
+            local_shell,
         }
     }
 
@@ -1279,8 +1343,14 @@ impl TerminalView {
     /// Windows): the clipboard's text to the shell, bracketed when the
     /// program asked for it; an image and no text is saved for the shell and
     /// typed as its path, which the pane shows as a token with its picture.
+    /// On macOS, while a full-screen program runs (the alternate screen), ⌘V is
+    /// that program's own Ctrl+V instead.
     fn paste(&mut self, _: &keys::Paste, _: &mut Window, cx: &mut Context<Self>) {
         self.drop_first_interrupt(cx);
+        if paste_sends_ctrl_v(self.full_screen()) {
+            self.shell_key(keys::CTRL_V, cx);
+            return;
+        }
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
@@ -1360,6 +1430,28 @@ impl TerminalView {
         if self.double_interrupt.reset() {
             cx.notify();
         }
+    }
+
+    /// A row dragged from the Files panel onto the pane: its path typed at
+    /// the prompt like a paste (bracketed when the shell asked), quoted so
+    /// the shell reads it as one word, and the pane takes the focus for
+    /// what the user types next. The tree took it when the drag began.
+    fn drop_file(&mut self, drag: &FileDrag, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_first_interrupt(cx);
+        window.focus(&self.focus_handle, cx);
+        let path = match (self.local_shell, self.cwd.as_deref()) {
+            // This computer's shell reads the path as it is.
+            (true, _) => drag.path.to_string_lossy().into_owned(),
+            // A backend's shell, as the backend reads it.
+            (false, Some(cwd)) => crate::features::backend::there(cwd, &drag.path),
+            // Another machine's shell has no folder here, so no backend
+            // applies: the path as it is.
+            (false, None) => drag.path.to_string_lossy().into_owned(),
+        };
+        // A backend's shell is a POSIX one, wherever it runs.
+        let windows = self.local_shell && cfg!(windows);
+        let text = gentle_core::paths::shell_path(&path, windows);
+        self.paste_text(&text, cx);
     }
 
     /// Plain Tab is the shell's completion. The window's Root binds Tab to
@@ -1709,8 +1801,9 @@ struct Frame {
     freed: Vec<Arc<RenderImage>>,
     /// A pasted image's path, as a token with its picture.
     tokens: Vec<TokenPaint>,
-    /// The pasted image whose token the pointer is over, for its card.
-    hovered: Option<usize>,
+    /// The pasted image whose token the pointer is over, and the rectangle
+    /// it is on, for its card.
+    hovered: Option<Hovered>,
 }
 
 impl Frame {
@@ -1813,8 +1906,9 @@ impl Batch {
 }
 
 /// An `[Image#N]` token painted over the cells that hold a pasted image's
-/// path: the picture's thumbnail and its name, and the whole picture in a
-/// card while the pointer rests on it.
+/// path: the picture's thumbnail and its name, the last one's picture as a
+/// square right of it, and the whole picture in a card while the pointer
+/// rests on either.
 struct TokenPaint {
     index: usize,
     label: String,
@@ -1825,6 +1919,9 @@ struct TokenPaint {
     natural: (usize, usize),
     /// The token's cells, from where its path starts.
     bounds: Bounds<Pixels>,
+    /// The last pasted image's picture, a square right of its chip while
+    /// the chip sits on the cursor's row and the pane has room for it.
+    preview: Option<Bounds<Pixels>>,
     background: Hsla,
     edge: Hsla,
     style: RunStyle,
@@ -1840,15 +1937,24 @@ struct ShapePaint {
     color: Hsla,
 }
 
+/// The pane a frame is painted in: its bounds, whose origin is the grid's,
+/// and the side of the last pasted image's picture.
+#[derive(Clone, Copy)]
+struct Pane {
+    bounds: Bounds<Pixels>,
+    preview_side: Pixels,
+}
+
 fn build_frame(
     term: &mut Crosswords<Listener>,
     images: &mut ImageStore,
     pasted: &[PastedImage],
-    hovered: Option<usize>,
-    origin: Point<Pixels>,
+    hovered: Option<Hovered>,
+    pane: Pane,
     metrics: CellMetrics,
     focused: bool,
 ) -> Frame {
+    let origin = pane.bounds.origin;
     let cell = metrics.size;
     // The whole grid, every time: the frame is rebuilt on each repaint.
     let overrides = *term.colors();
@@ -1924,6 +2030,7 @@ fn build_frame(
                     cell.height,
                 ),
             ),
+            preview: None,
             background: selection_bg,
             edge: ui::petal(),
             style: RunStyle {
@@ -2105,6 +2212,41 @@ fn build_frame(
             .map_or_else(Vec::new, |extra| extra.zerowidth.clone())
     };
     frame.images = image_paints(term, images, &rows, &row_styles, combining, &viewport);
+    // The images pasted on the cursor's row, the prompt row while its path
+    // is still the input line, show their pictures side by side from the
+    // oldest, right of the row's last chip and as many as the pane holds.
+    if let Some(row) = frame.cursor.as_ref().map(|cursor| cursor.bounds) {
+        let on_row = |token: &TokenPaint| token.bounds.origin.y == row.origin.y;
+        let mut images: Vec<usize> = frame
+            .tokens
+            .iter()
+            .filter(|t| on_row(t))
+            .map(|t| t.index)
+            .collect();
+        images.sort_unstable();
+        images.dedup();
+        let mut right_of: Option<Pixels> = None;
+        for token in frame.tokens.iter().filter(|token| on_row(token)) {
+            let end = token.bounds.origin.x + token.bounds.size.width;
+            if right_of.is_none_or(|right| end > right) {
+                right_of = Some(end);
+            }
+        }
+        if let Some(right_of) = right_of {
+            let squares = preview_strip(right_of, row, pane.bounds, pane.preview_side);
+            let plan: Vec<(usize, Bounds<Pixels>)> = images.into_iter().zip(squares).collect();
+            let mut worn: Vec<usize> = Vec::new();
+            for token in frame.tokens.iter_mut().filter(|token| on_row(token)) {
+                if let Some((_, square)) = plan.iter().find(|(index, _)| *index == token.index)
+                    && !worn.contains(&token.index)
+                {
+                    // The first chip of an image on the row wears its picture.
+                    worn.push(token.index);
+                    token.preview = Some(*square);
+                }
+            }
+        }
+    }
     frame
 }
 
@@ -2479,7 +2621,8 @@ fn paint_frame(
 }
 
 /// The tokens: each a chip with its thumbnail and name over its path's
-/// cells, and a card with the whole picture while the pointer rests on it.
+/// cells, the last one's picture as a square right of its chip, and a card
+/// with the whole picture while the pointer rests on a chip or the square.
 fn paint_tokens(
     frame: &Frame,
     pane: Bounds<Pixels>,
@@ -2487,8 +2630,9 @@ fn paint_tokens(
     window: &mut Window,
     cx: &mut App,
 ) {
+    let hovered = frame.hovered.map(|(index, _)| index);
     for token in &frame.tokens {
-        let edge = if Some(token.index) == frame.hovered {
+        let edge = if Some(token.index) == hovered {
             ui::petal_active()
         } else {
             token.edge
@@ -2525,10 +2669,52 @@ fn paint_tokens(
             cx,
         );
     }
+    // The last pasted image's picture: its square, which the picture fills
+    // as far as its shape allows.
+    for (token, square) in frame
+        .tokens
+        .iter()
+        .filter_map(|token| token.preview.map(|square| (token, square)))
+    {
+        let edge = if Some(token.index) == hovered {
+            ui::petal_active()
+        } else {
+            ui::petal()
+        };
+        window.paint_quad(quad(
+            square,
+            px(4.),
+            colors::hsla(colors::background_default()),
+            px(1.),
+            edge,
+            BorderStyle::default(),
+        ));
+        let inner = f32::from(square.size.width) - 2. * TOKEN_PADDING;
+        let (width, height) = (token.natural.0.max(1) as f32, token.natural.1.max(1) as f32);
+        let scale = (inner / width).min(inner / height);
+        let picture = size(px(width * scale), px(height * scale));
+        let at = square.origin
+            + gpui_kit::point(
+                px((f32::from(square.size.width) - f32::from(picture.width)) / 2.),
+                px((f32::from(square.size.height) - f32::from(picture.height)) / 2.),
+            );
+        let _ = window.paint_image(
+            square,
+            Bounds::new(at, picture),
+            Corners::default(),
+            token.image.clone(),
+            0,
+            false,
+        );
+    }
+    // The card hangs on the rectangle the pointer is on.
+    let Some((_, over)) = frame.hovered else {
+        return;
+    };
     let Some(token) = frame
         .tokens
         .iter()
-        .find(|token| Some(token.index) == frame.hovered)
+        .find(|token| Some(token.index) == hovered)
     else {
         return;
     };
@@ -2536,7 +2722,7 @@ fn paint_tokens(
     let header = format!("{} {}", token.label, token.details);
     let header_width = px(header.chars().count() as f32 * f32::from(frame.cell.width));
     let card = preview_bounds(
-        token.bounds,
+        over,
         size(
             picture.width.max(header_width),
             frame.cell.height + picture.height,
@@ -2675,7 +2861,7 @@ impl Render for TerminalView {
         let entity = cx.entity();
 
         let grid = canvas(
-            move |bounds, _window, _cx| {
+            move |bounds, window, _cx| {
                 let columns = ((bounds.size.width / cell.width).floor() as usize).max(2);
                 let lines = ((bounds.size.height / cell.height).floor() as usize).max(1);
                 let mut geometry = geometry.borrow_mut();
@@ -2701,14 +2887,19 @@ impl Render for TerminalView {
                     &mut images,
                     &pasted.borrow(),
                     *hovered.borrow(),
-                    bounds.origin,
+                    Pane {
+                        bounds,
+                        preview_side: ui::terminal_px(PREVIEW_SIDE, window.rem_size()),
+                    },
                     metrics,
                     focused,
                 );
+                // The last one's picture first: it is painted over the chips.
                 *token_bounds.borrow_mut() = frame
                     .tokens
                     .iter()
-                    .map(|token| (token.bounds, token.index))
+                    .filter_map(|token| token.preview.map(|square| (square, token.index)))
+                    .chain(frame.tokens.iter().map(|token| (token.bounds, token.index)))
                     .collect();
                 frame
             },
@@ -2739,11 +2930,6 @@ impl Render for TerminalView {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.drop_paths(paths.paths(), window, cx);
             }))
-            .on_drop(cx.listener(
-                |this, drag: &crate::features::files::FileDrag, window, cx| {
-                    this.drop_paths(std::slice::from_ref(&drag.path), window, cx);
-                },
-            ))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
@@ -2751,6 +2937,8 @@ impl Render for TerminalView {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_scroll(cx.listener(Self::on_scroll_event))
             .on_hover(cx.listener(Self::on_hover))
+            .drag_over::<FileDrag>(|style, _, _, _| style.bg(ui::surface_hover()))
+            .on_drop(cx.listener(Self::drop_file))
             .child(grid)
             .when_some(self.error.clone(), |this, error| {
                 this.child(
@@ -2826,9 +3014,10 @@ impl Render for TerminalView {
 mod tests {
     use super::{
         BACKSLASH, CellMetrics, ClipboardPaste, DEFAULT_CURSOR, DecodedImage, Geometry, ImageLayer,
-        ImagePaint, ImageStore, Listener, PastedImage, SCROLLBACK_LINES, TokenSpan, bgra_pixels,
-        build_frame, clipboard_paste, hovered_token, picture_size, preview_bounds, render_image,
-        same_advance, save_images, token_spans, windows_argv,
+        ImagePaint, ImageStore, Listener, PREVIEW_SIDE, Pane, PastedImage, SCROLLBACK_LINES,
+        TokenSpan, bgra_pixels, build_frame, clipboard_paste, hovered_token, picture_size,
+        preview_bounds, preview_strip, render_image, same_advance, save_images, token_spans,
+        windows_argv,
     };
     use gpui_kit::{Bounds, ClipboardEntry, ClipboardItem, point, px, size};
     use rio_vt::ansi::CursorShape;
@@ -3507,6 +3696,15 @@ mod tests {
         }
     }
 
+    /// The pane a test's 20 x 4 grid of 8 x 16 px cells fills, with the
+    /// preview square at its side for a 100 % interface size.
+    fn grid_pane() -> Pane {
+        Pane {
+            bounds: Bounds::new(point(px(0.), px(0.)), size(px(160.), px(64.))),
+            preview_side: px(PREVIEW_SIDE),
+        }
+    }
+
     #[test]
     fn frame_batches_keep_glyphs_on_the_grid() {
         let mut term = term_with("\x1b[4mab\x1b[0m  cd 日x\r\n\x1b[41m  \x1b[0m".as_bytes());
@@ -3515,7 +3713,7 @@ mod tests {
             &mut ImageStore::default(),
             &[],
             None,
-            point(px(0.), px(0.)),
+            grid_pane(),
             cell(true),
             true,
         );
@@ -3546,7 +3744,7 @@ mod tests {
             &mut ImageStore::default(),
             &[],
             None,
-            point(px(0.), px(0.)),
+            grid_pane(),
             cell(false),
             true,
         );
@@ -3586,7 +3784,7 @@ mod tests {
             &mut ImageStore::default(),
             &[],
             None,
-            point(px(0.), px(0.)),
+            grid_pane(),
             cell(true),
             true,
         );
@@ -3718,7 +3916,7 @@ mod tests {
             &mut images,
             &[],
             None,
-            point(px(0.), px(0.)),
+            grid_pane(),
             cell(true),
             true,
         );
@@ -3814,7 +4012,7 @@ mod tests {
             &mut images,
             &[],
             None,
-            point(px(0.), px(0.)),
+            grid_pane(),
             cell(true),
             true,
         );
@@ -3836,7 +4034,7 @@ mod tests {
             &mut images,
             &[],
             None,
-            point(px(0.), px(0.)),
+            grid_pane(),
             cell(true),
             true,
         );
@@ -3855,7 +4053,7 @@ mod tests {
             &mut images,
             &[],
             None,
-            point(px(0.), px(0.)),
+            grid_pane(),
             cell(true),
             true,
         );
@@ -3991,8 +4189,8 @@ mod tests {
             &mut term,
             &mut images,
             &[pasted(path)],
-            Some(0),
-            point(px(0.), px(0.)),
+            None,
+            grid_pane(),
             cell(true),
             true,
         );
@@ -4018,8 +4216,23 @@ mod tests {
             Bounds::new(point(px(10.), px(0.)), size(px(80.), px(16.))),
             0,
         );
-        assert_eq!(hovered_token(&[token], point(px(50.), px(8.))), Some(0));
+        assert_eq!(
+            hovered_token(&[token], point(px(50.), px(8.))),
+            Some((0, token.0))
+        );
         assert_eq!(hovered_token(&[token], point(px(95.), px(8.))), None);
+        // The last image's picture is hit by its square, a chip by its own
+        // rectangle: either hands back the image and the rectangle.
+        let square = Bounds::new(point(px(93.), px(19.)), size(px(100.), px(100.)));
+        let hits = [(square, 0), token];
+        assert_eq!(
+            hovered_token(&hits, point(px(120.), px(60.))),
+            Some((0, square))
+        );
+        assert_eq!(
+            hovered_token(&hits, point(px(50.), px(8.))),
+            Some((0, token.0))
+        );
         // The whole picture goes under the token as a card with a header
         // line, or above it when the pane ends first; one larger than the
         // pane is scaled to fit.
@@ -4044,6 +4257,106 @@ mod tests {
             preview_bounds(token.0, size(px(400.), px(36.)), pane),
             Bounds::new(point(px(0.), px(19.)), size(px(400.), px(36.)))
         );
+    }
+
+    /// The pictures of the images pasted on the prompt row stand side by
+    /// side from the oldest, a token's padding right of its last chip and of
+    /// each other, from the top of the row: over the rows above it when the
+    /// pane ends first, as many as the pane's width holds and no more.
+    #[test]
+    fn the_pictures_stand_side_by_side_right_of_the_last_chip() {
+        let pane = Bounds::new(point(px(0.), px(0.)), size(px(400.), px(200.)));
+        let row = Bounds::new(point(px(80.), px(32.)), size(px(80.), px(16.)));
+        let square =
+            |x: f32, y: f32, side: f32| Bounds::new(point(px(x), px(y)), size(px(side), px(side)));
+        // Right of the row, a token's padding away; the side is the one given,
+        // as at another interface size.
+        assert_eq!(
+            preview_strip(px(80.), row, pane, px(100.)),
+            [
+                square(83., 32., 100.),
+                square(186., 32., 100.),
+                square(289., 32., 100.)
+            ]
+        );
+        assert_eq!(
+            preview_strip(px(80.), row, pane, px(150.)),
+            [square(83., 32., 150.), square(236., 32., 150.)]
+        );
+        // A narrower pane holds fewer: one, then none at all.
+        let narrow = Bounds::new(point(px(0.), px(0.)), size(px(250.), px(200.)));
+        assert_eq!(
+            preview_strip(px(80.), row, narrow, px(100.)),
+            [square(83., 32., 100.)]
+        );
+        let slot = Bounds::new(point(px(0.), px(0.)), size(px(100.), px(200.)));
+        assert!(preview_strip(px(80.), row, slot, px(100.)).is_empty());
+        // The cursor's row at the pane's bottom: over the rows above it,
+        // ending level with the row.
+        let last = Bounds::new(point(px(80.), px(184.)), size(px(80.), px(16.)));
+        assert_eq!(
+            preview_strip(px(80.), last, pane, px(100.))[0],
+            square(83., 100., 100.)
+        );
+        // A pane too short for the pictures under or over the row: none.
+        let short = Bounds::new(point(px(0.), px(0.)), size(px(400.), px(90.)));
+        assert!(preview_strip(px(80.), row, short, px(100.)).is_empty());
+    }
+
+    /// The images pasted on the cursor's row, the prompt row while its path is
+    /// still the input line, show their pictures side by side from the oldest, as
+    /// many as the pane holds; one whose path the shell echoes twice on the row
+    /// still shows one; and all go once the cursor is on another row or hidden.
+    #[test]
+    fn the_images_on_the_prompt_row_show_their_pictures_side_by_side() {
+        let pane = |width: f32| Pane {
+            bounds: Bounds::new(point(px(0.), px(0.)), size(px(width), px(200.))),
+            preview_side: px(PREVIEW_SIDE),
+        };
+        let (a, b, c) = ("/a.png", "/b.png", "/c.png");
+        let pictures = [pasted(a), pasted(b), pasted(c)];
+        let previews = |width: f32, bytes: &[u8]| {
+            let mut term = term_with(bytes);
+            build_frame(
+                &mut term,
+                &mut ImageStore::default(),
+                &pictures,
+                None,
+                pane(width),
+                cell(true),
+                true,
+            )
+            .tokens
+            .into_iter()
+            .map(|token| token.preview)
+            .collect::<Vec<_>>()
+        };
+        let square = |x: f32| Bounds::new(point(px(x), px(0.)), size(px(100.), px(100.)));
+        let (cr, lf) = (char::from(13), char::from(10));
+        // Three chips on the prompt row, a token's padding apart: the pictures
+        // stand from the oldest, right of the last chip.
+        let three = format!("{a} {b} {c}");
+        assert_eq!(
+            previews(600., three.as_bytes()),
+            [Some(square(163.)), Some(square(266.)), Some(square(369.))]
+        );
+        // A pane that holds two: the third image keeps its chip and no picture.
+        assert_eq!(
+            previews(400., three.as_bytes()),
+            [Some(square(163.)), Some(square(266.)), None]
+        );
+        // The cursor on the next row: the paths are no longer its input line.
+        assert_eq!(
+            previews(600., format!("{three}{cr}{lf}").as_bytes()),
+            [None, None, None]
+        );
+        // A hidden cursor, as a full-screen program leaves it.
+        let mut hidden = three.clone().into_bytes();
+        hidden.extend([char::from(27) as u8, b'[', b'?', b'2', b'5', b'l']);
+        assert_eq!(previews(600., &hidden), [None, None, None]);
+        // The same path twice on the row: one image, one picture.
+        let twice = format!("{a} {a}");
+        assert_eq!(previews(400., twice.as_bytes()), [Some(square(107.)), None]);
     }
 
     #[test]
@@ -4102,7 +4415,7 @@ mod tests {
             &mut images,
             &[],
             None,
-            point(px(0.), px(0.)),
+            grid_pane(),
             cell(true),
             true,
         );
@@ -4144,7 +4457,7 @@ mod tests {
             &mut images,
             &[],
             None,
-            point(px(0.), px(0.)),
+            grid_pane(),
             cell(true),
             true,
         );
@@ -4192,5 +4505,222 @@ mod tests {
             geometry.cell_at(point(px(0.), px(0.))),
             (0, 0, Side::Left)
         ));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod pane_tests {
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    use gpui_kit::AppContext as _;
+    use gpui_kit::{
+        Entity, Focusable as _, IntoElement, Modifiers, MouseButton, ParentElement as _, Render,
+        Styled as _, TestAppContext, VisualTestContext, Window, component::h_flex, div, point, px,
+    };
+
+    use super::TerminalView;
+    use crate::features::files::FileTreeView;
+
+    /// Where the shell says the helper is ready, and what the helper got.
+    const READY: &str = "dropped-ready";
+    const DROPPED: &str = "dropped-path";
+
+    /// A scratch folder holding `my report.pdf` and a `notes` folder: the
+    /// tree's root and the pane's, as in a workspace.
+    fn folder() -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("gs-terminal-drop-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(dir.join("notes")).unwrap();
+        std::fs::write(dir.join("my report.pdf"), b"%PDF-1.7").unwrap();
+        dir
+    }
+
+    /// The pane beside the tree its rows are dragged from.
+    struct Host {
+        tree: Entity<FileTreeView>,
+        terminal: Entity<TerminalView>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut gpui_kit::Context<Self>) -> impl IntoElement {
+            h_flex()
+                .size_full()
+                .child(div().w(px(240.)).h_full().child(self.tree.clone()))
+                .child(div().flex_1().h_full().child(self.terminal.clone()))
+        }
+    }
+
+    fn host(cx: &mut TestAppContext, root: PathBuf) -> (Entity<Host>, &mut VisualTestContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            crate::features::files::init(cx);
+        });
+        cx.add_window_view(|window, cx| {
+            let tree = cx.new(|cx| FileTreeView::new(root.clone(), window, cx));
+            let terminal = cx.new(|cx| TerminalView::new(root, window, cx));
+            Host { tree, terminal }
+        })
+    }
+
+    fn bounds(
+        cx: &mut VisualTestContext,
+        selector: &'static str,
+    ) -> gpui_kit::Bounds<gpui_kit::Pixels> {
+        cx.run_until_parked();
+        cx.debug_bounds(selector)
+            .unwrap_or_else(|| panic!("nothing drawn as {selector}"))
+    }
+
+    /// Drag the row drawn as `from` onto the pane, in steps, and let go there.
+    fn drag(cx: &mut VisualTestContext, from: &'static str) {
+        let start = bounds(cx, from).center();
+        let to = bounds(cx, "terminal-input").center();
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        for step in 1..=6 {
+            let t = step as f32 / 6.;
+            let at = point(
+                start.x + (to.x - start.x) * t,
+                start.y + (to.y - start.y) * t,
+            );
+            cx.simulate_mouse_move(at, Some(MouseButton::Left), Modifiers::none());
+            cx.run_until_parked();
+        }
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    /// Waits for the shell to write `expected` into the marker file of the
+    /// scratch folder, `$TMPDIR` for the shell too.
+    fn wait_for(marker: &str, expected: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let actual = std::fs::read_to_string(std::env::temp_dir().join(marker));
+            if actual.as_deref().ok() == Some(expected) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{marker}: expected {expected:?}, got {actual:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A row dragged from the Files panel onto the pane types its path at
+    /// the prompt, quoted so the shell reads it as one word (the name has a
+    /// space), a folder's like a file's, and gives the pane the focus. In
+    /// its own process with a plain bash, since the pane spawns the login
+    /// shell.
+    #[gpui::test]
+    fn a_row_dropped_on_the_pane_types_its_path(cx: &mut TestAppContext) {
+        use crate::features::workspace::isolated_with_shell;
+        if isolated_with_shell(
+            "features::terminal::pane_tests::a_row_dropped_on_the_pane_types_its_path",
+            true,
+        ) {
+            return;
+        }
+        cx.executor().allow_parking();
+        let dir = folder();
+        let (host, cx) = host(cx, dir.clone());
+        // `record` writes how many words it got and the first one; it says
+        // when it is defined.
+        std::fs::write(
+            std::env::temp_dir().join("record.sh"),
+            r#"record() { printf '%s|%s' "$#" "$1" > "$TMPDIR/dropped-path"; }
+printf ok > "$TMPDIR/dropped-ready"
+"#,
+        )
+        .unwrap();
+        let at = bounds(cx, "terminal-input").center();
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_input("source $TMPDIR/record.sh");
+        cx.simulate_keystrokes("enter");
+        wait_for(READY, "ok");
+
+        cx.simulate_input("record ");
+        drag(cx, "file-tree-row-my report.pdf");
+        let focus = host.read_with(cx, |host, cx| host.terminal.read(cx).focus_handle(cx));
+        assert!(
+            cx.update(|window, _| focus.is_focused(window)),
+            "the drop gives the pane the focus"
+        );
+        cx.simulate_keystrokes("enter");
+        wait_for(
+            DROPPED,
+            &format!("1|{}", dir.join("my report.pdf").display()),
+        );
+
+        cx.simulate_input("record ");
+        drag(cx, "file-tree-row-notes");
+        cx.simulate_keystrokes("enter");
+        wait_for(DROPPED, &format!("1|{}", dir.join("notes").display()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// ⌘V is the program’s own Ctrl+V while a full-screen program runs (the
+    /// alternate screen), and the pane’s own paste at a plain prompt.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cmd_v_is_ctrl_v_only_in_a_full_screen_program() {
+        use super::paste_sends_ctrl_v;
+
+        assert!(paste_sends_ctrl_v(true));
+        assert!(!paste_sends_ctrl_v(false));
+    }
+
+    /// A program on the alternate screen gets ^V from ⌘V: the scratch shell
+    /// binds it to write a marker, so only a forwarded Ctrl+V reaches it.
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn cmd_v_reaches_a_full_screen_program_as_ctrl_v(cx: &mut TestAppContext) {
+        use crate::features::workspace::isolated_with_shell;
+        if isolated_with_shell(
+            "features::terminal::pane_tests::cmd_v_reaches_a_full_screen_program_as_ctrl_v",
+            true,
+        ) {
+            return;
+        }
+        cx.executor().allow_parking();
+        let dir = folder();
+        let (host, cx) = host(cx, dir.clone());
+        std::fs::write(
+            std::env::temp_dir().join("cmd-v.sh"),
+            r#"handed() { printf ok > "$TMPDIR/cmd-v-handed"; }
+bind '"\C-v": "handed\n"'
+"#,
+        )
+        .unwrap();
+        let at = bounds(cx, "terminal-input").center();
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+        // A full-screen program: the alternate screen tells the pane so.
+        cx.simulate_input(
+            r#"source $TMPDIR/cmd-v.sh && printf '\033[?1049h' && printf ready > "$TMPDIR/cmd-v-ready""#,
+        );
+        cx.simulate_keystrokes("enter");
+        wait_for("cmd-v-ready", "ready");
+        // The pane reads the program's screen from the PTY, a loop turn later.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if host.read_with(cx, |host, cx| host.terminal.read(cx).full_screen()) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the program never took the alternate screen"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // ⌘V is the pane's Paste action; the key test pins that binding, so the
+        // action is dispatched here.
+        cx.update(|window, cx| window.dispatch_action(Box::new(super::keys::Paste), cx));
+        wait_for("cmd-v-handed", "ok");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
