@@ -639,14 +639,19 @@ pub fn remove_stale_payloads() {
 /// over [`STALE_STAGING`] (a running update's is fresh); on macOS, the
 /// previous bundles an update kept beside this one (`.<name>.app.old-<pid>`,
 /// with a real `Contents/MacOS`), swapped out over [`STALE_STAGING`] ago. Never the payload this version runs,
-/// links, files, or other folders. Returns what it removed.
+/// links, files, or other folders, and nothing at all when it runs no
+/// payload. Returns what it removed.
 fn remove_stale_payloads_at(exe: &Path, version: &str, windows: bool, macos: bool) -> Vec<PathBuf> {
     let Some(dir) = exe.parent() else {
         return Vec::new();
     };
-    let in_use = payload_root(exe, version, windows, macos).map(|(root, _)| root);
+    // A program that ships no payload (the standalone server in
+    // `~/.local/bin`) owns none of the folders beside it.
+    let Some(in_use) = payload_root(exe, version, windows, macos).map(|(root, _)| root) else {
+        return Vec::new();
+    };
     let own = dir.join(versioned(version));
-    let own_in_use = in_use.as_deref() == Some(own.as_path());
+    let own_in_use = in_use == own;
     let running = version_core(version);
     let stale_here = folders_in(dir).filter(|(name, path)| {
         if name == "shell" {
@@ -684,7 +689,7 @@ fn remove_stale_payloads_at(exe: &Path, version: &str, windows: bool, macos: boo
     stale_here
         .chain(old_bundles)
         .map(|(_, path)| path)
-        .filter(|path| Some(path) != in_use.as_ref() && remove_payload(path))
+        .filter(|path| *path != in_use && remove_payload(path))
         .collect()
 }
 
@@ -1048,6 +1053,7 @@ mod tests {
     fn only_stale_staging_folders_are_removed() {
         let dir = scratch("staging");
         let exe = dir.0.join("gentle-shell-gpui");
+        payload(&dir.0.join("shell-2.0.0"), false);
         let fresh = dir.0.join(".shell-staging-1");
         let old = dir.0.join(".shell-staging-2");
         let empty = dir.0.join(".shell-staging-3");
@@ -1065,7 +1071,10 @@ mod tests {
         age(&old, 2 * HOUR);
         age(&empty, 2 * HOUR);
         remove_stale_payloads_at(&exe, "2.0.0", false, false);
-        assert_eq!(names_in(&dir.0), [".shell-staging-1", ".shell-staging-3"]);
+        assert_eq!(
+            names_in(&dir.0),
+            [".shell-staging-1", ".shell-staging-3", "shell-2.0.0"]
+        );
     }
 
     /// D2: links named like payloads are never followed into what they
@@ -1119,6 +1128,33 @@ mod tests {
                 .is_empty()
         );
         assert!(remove_stale_payloads_at(Path::new("/"), "2.0.0", false, false).is_empty());
+    }
+
+    /// S25: a program that ships no payload (the standalone server in
+    /// `~/.local/bin`) removes nothing beside it, however payload-shaped:
+    /// those folders are not its own.
+    #[test]
+    fn a_program_without_a_payload_removes_nothing() {
+        let dir = scratch("no-payload");
+        let exe = dir.0.join("gentle-shell-server");
+        touch(&exe);
+        payload(&dir.0.join("shell"), false);
+        std::fs::remove_file(dir.0.join("shell").join("payload.json")).unwrap();
+        payload(&dir.0.join("shell-1.0.0"), false);
+        let staging = dir.0.join(".shell-staging-42");
+        payload(&staging, false);
+        age(&staging, 2 * HOUR);
+        assert_eq!(payload_root(&exe, "2.0.0", false, false), None);
+        assert!(remove_stale_payloads_at(&exe, "2.0.0", false, false).is_empty());
+        assert_eq!(
+            names_in(&dir.0),
+            [
+                ".shell-staging-42",
+                "gentle-shell-server",
+                "shell",
+                "shell-1.0.0"
+            ]
+        );
     }
 
     /// S11: on macOS the bundle an update replaced stays beside the new one
