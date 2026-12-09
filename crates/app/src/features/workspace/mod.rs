@@ -921,6 +921,7 @@ impl Workspace {
             space.active = active.min(tabs.len().saturating_sub(1));
             space.tabs = tabs;
         }
+        this.connect_wsl_servers(cx);
         this.show_launch(folder, prompt, window, cx);
         if let Some(url) = url {
             this.open_agent_page(url, None, false, window, cx);

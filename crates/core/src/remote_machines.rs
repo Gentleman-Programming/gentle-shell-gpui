@@ -136,8 +136,8 @@ pub const THIS_MACHINE: &str = "local://this-machine";
 pub const WSL_SCHEME: &str = "wsl://";
 
 /// Whether `machine` lists under the sidebar's Machines: every machine but
-/// this one, whose sessions list under Workspaces ([`place_sessions`]), and
-/// a WSL distro's server, whose sessions are its tabs'. With no other
+/// this one and a WSL distro's server, whose sessions list under Workspaces
+/// ([`place_sessions`], [`host_folder`]). With no other
 /// machine, Machines isn't shown.
 pub fn in_machines(machine: &Machine) -> bool {
     !machine.is_implicit()
@@ -189,6 +189,21 @@ pub fn place_sessions(
                 })
         })
         .collect()
+}
+
+/// The folder a session of `machine` runs in (`cwd`, as its server says),
+/// as this computer reads it: for a WSL distro's server, `/home/a` is
+/// `\\wsl.localhost\<distro>\home\a` and `/mnt/c/a` is `C:\a`; any other
+/// machine's as it is. Its sessions list under the workspace holding it
+/// ([`place_sessions`]).
+pub fn host_folder(machine: &Machine, cwd: &str) -> String {
+    match machine.wsl() {
+        Some(distro) => crate::backend::Backend::Wsl {
+            distro: distro.to_string(),
+        }
+        .host_path(cwd),
+        None => cwd.to_string(),
+    }
 }
 
 /// Whether a machine's row offers Make host: making it the machine that
@@ -758,6 +773,36 @@ mod tests {
         assert_eq!(
             place_sessions(&[("x", Some("/code"))], &[], &["/code", "/code/"], false),
             [Placement::Workspace(0)]
+        );
+    }
+
+    #[test]
+    fn a_wsl_distro_s_session_lists_under_the_workspace_holding_its_folder_here() {
+        let wsl = Machine::in_wsl("Ubuntu");
+        // Its server says where it runs as the distro reads it.
+        assert_eq!(
+            host_folder(&wsl, "/home/ana/api/src"),
+            r"\\wsl.localhost\Ubuntu\home\ana\api\src"
+        );
+        assert_eq!(host_folder(&wsl, "/mnt/c/Work/site"), r"C:\Work\site");
+        // Any other machine's folder is as it says.
+        let here = Machine::this_machine();
+        assert_eq!(host_folder(&here, "/home/ana/api"), "/home/ana/api");
+        let roots = [r"\\wsl.localhost\Ubuntu\home\ana\api", r"C:\Work"];
+        let folders = [
+            host_folder(&wsl, "/home/ana/api/src"),
+            host_folder(&wsl, "/mnt/c/Work/site"),
+            host_folder(&wsl, "/srv/other"),
+        ];
+        let sessions: Vec<(&str, Option<&str>)> =
+            folders.iter().map(|f| ("s", Some(f.as_str()))).collect();
+        assert_eq!(
+            place_sessions(&sessions, &[], &roots, true),
+            [
+                Placement::Workspace(0),
+                Placement::Workspace(1),
+                Placement::Elsewhere
+            ]
         );
     }
 

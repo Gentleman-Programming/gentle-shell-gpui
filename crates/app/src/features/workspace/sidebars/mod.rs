@@ -300,8 +300,15 @@ impl Workspace {
                                 self.panes
                                     .get(pane)
                                     .and_then(|p| p.session.as_ref())
-                                    .and_then(|session| session.read(cx).served())
-                                    .is_some_and(|served| failed.iter().any(|id| id == served))
+                                    .is_some_and(|session| {
+                                        let session = session.read(cx);
+                                        session.served().is_some_and(|served| {
+                                            let machine = session.served_machine();
+                                            failed
+                                                .iter()
+                                                .any(|(m, id)| *m == machine && id == served)
+                                        })
+                                    })
                             }),
                             panes: leaves.len(),
                             todo: self.tab_todo(tab),

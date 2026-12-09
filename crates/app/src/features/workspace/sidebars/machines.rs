@@ -4,11 +4,13 @@
 //! already following it; a machine's `+` launches an agent or a relay shell.
 //! With no other machine the section isn't drawn.
 //!
-//! This machine's sessions list under Workspaces instead, each once: as
-//! the tab that holds it, or, held by none (left running in background;
-//! a closed tab's runs on hidden), detached under the workspace
-//! whose folder holds its own (`remote_machines::place_sessions`), where
-//! opening it gives a tab attached to it and its × stops it.
+//! This machine's sessions, and a WSL distro's server's, list under
+//! Workspaces instead, each once: as the tab that holds it, or, held by
+//! none (left running in background; a closed tab's runs on hidden;
+//! started from the phone), detached under the workspace whose folder
+//! holds its own as this computer reads it
+//! (`remote_machines::place_sessions`), where opening it gives a tab
+//! attached to it and its × stops it.
 
 use super::parts::{INDENT, ROW};
 use super::*;
@@ -22,11 +24,13 @@ use gentle_core::remote_machines::{self as machines, Placement, SessionStatus, T
 /// `Repo` from `repo` apart.
 const IGNORE_CASE: bool = cfg!(any(windows, target_os = "macos"));
 
-/// One of this machine's sessions no tab holds, as the sidebar lists it.
+/// One of this machine's or a WSL distro's server's sessions no tab
+/// holds, as the sidebar lists it.
 pub(super) struct Detached {
     pub at: SessionRef,
     pub status: Option<SessionStatus>,
-    /// Where its agent runs, as its server says.
+    /// Where its agent runs, as its server says, read as this computer's
+    /// path (`remote_machines::host_folder`).
     pub cwd: Option<String>,
     /// Under which workspace it lists; never [`Placement::Tab`].
     pub placement: Placement,
@@ -275,42 +279,70 @@ impl Workspace {
         Some(section)
     }
 
-    /// This machine's sessions no tab holds, each with where it lists, in
-    /// its server's order.
+    /// The sessions no tab holds of this machine's server, then of each WSL
+    /// distro's, each with where it lists (its folder as this computer
+    /// reads it), in its server's order.
     pub(super) fn detached_sessions(&self, cx: &App) -> Vec<Detached> {
-        let Some(here) = remote::get(cx).and_then(|state| {
-            state
-                .machines()
-                .iter()
-                .find(|machine| machine.saved.is_this_machine())
-        }) else {
+        let Some(state) = remote::get(cx) else {
             return Vec::new();
         };
-        let open = self.served_here(cx);
-        let open: Vec<&str> = open.iter().map(String::as_str).collect();
+        let served = self.served_here(cx);
         let roots = self.space_roots();
         let roots: Vec<&str> = roots.iter().map(String::as_str).collect();
-        let listed: Vec<(&str, Option<&str>)> = here
-            .sessions
-            .iter()
-            .map(|info| (info.id.as_str(), info.cwd.as_deref()))
-            .collect();
-        machines::place_sessions(&listed, &open, &roots, IGNORE_CASE)
-            .into_iter()
-            .zip(&here.sessions)
-            .filter(|(placement, _)| *placement != Placement::Tab)
-            .map(|(placement, info)| Detached {
-                at: SessionRef {
-                    machine: here.saved.fingerprint.clone(),
-                    machine_name: here.saved.name.clone(),
-                    session: info.id.clone(),
-                    title: info.title.clone(),
-                },
-                status: here.status(info),
-                cwd: info.cwd.clone(),
-                placement,
-            })
-            .collect()
+        let mut detached = Vec::new();
+        for here in state.machines().iter().filter(|m| m.saved.is_implicit()) {
+            let fingerprint = &here.saved.fingerprint;
+            let open: Vec<&str> = served
+                .iter()
+                .filter(|(machine, _)| machine == fingerprint)
+                .map(|(_, id)| id.as_str())
+                .collect();
+            let folders: Vec<Option<String>> = here
+                .sessions
+                .iter()
+                .map(|info| {
+                    let cwd = info.cwd.as_deref()?;
+                    Some(machines::host_folder(&here.saved, cwd))
+                })
+                .collect();
+            let listed: Vec<(&str, Option<&str>)> = here
+                .sessions
+                .iter()
+                .zip(&folders)
+                .map(|(info, folder)| (info.id.as_str(), folder.as_deref()))
+                .collect();
+            let placed = machines::place_sessions(&listed, &open, &roots, IGNORE_CASE);
+            detached.extend(
+                placed
+                    .into_iter()
+                    .zip(here.sessions.iter().zip(folders))
+                    .filter(|(placement, _)| *placement != Placement::Tab)
+                    .map(|(placement, (info, cwd))| Detached {
+                        at: SessionRef {
+                            machine: fingerprint.clone(),
+                            machine_name: here.saved.name.clone(),
+                            session: info.id.clone(),
+                            title: info.title.clone(),
+                        },
+                        status: here.status(info),
+                        cwd,
+                        placement,
+                    }),
+            );
+        }
+        detached
+    }
+
+    /// Connect the server of each WSL distro in use (the saved backend's,
+    /// a workspace's under `\\wsl.localhost\<distro>\`), so the sessions it
+    /// runs without a tab list under Workspaces.
+    pub(in super::super) fn connect_wsl_servers(&self, cx: &mut App) {
+        let roots = self.space_roots();
+        let roots: Vec<&str> = roots.iter().map(String::as_str).collect();
+        let saved = crate::features::backend::saved();
+        for distro in gentle_core::backend::distros_in_use(&saved, &roots) {
+            remote::ensure_wsl(&distro, cx);
+        }
     }
 
     /// Where a session of this machine running in `cwd` lists once no tab
@@ -331,16 +363,18 @@ impl Workspace {
             .collect()
     }
 
-    /// The ids of this machine's sessions a tab holds: the agents of built
-    /// tabs (a canvas's floating one too), and the sessions tabs not built
-    /// yet follow once shown.
-    fn served_here(&self, cx: &App) -> Vec<String> {
+    /// The sessions a tab holds in this machine's or a WSL distro's server,
+    /// as that machine's key and the session's id: the agents of built tabs
+    /// (a canvas's floating one too), and the sessions tabs not built yet
+    /// follow once shown.
+    fn served_here(&self, cx: &App) -> Vec<(String, String)> {
         let built = self.panes.iter().filter_map(|(id, pane)| {
             let agent = pane
                 .session
                 .clone()
                 .or_else(|| self.canvas_view(*id)?.read(cx).agent_session())?;
-            agent.read(cx).served().map(str::to_string)
+            let agent = agent.read(cx);
+            Some((agent.served_machine(), agent.served()?.to_string()))
         });
         let unbuilt = self
             .spaces
@@ -348,28 +382,31 @@ impl Workspace {
             .flat_map(|space| &space.tabs)
             .filter_map(|tab| tab.state.unbuilt())
             .flat_map(|saved| saved.layout.leaves())
-            .filter_map(|pane| pane.served.clone());
+            .filter_map(|pane| {
+                let backend = crate::features::backend::for_tab(&pane.cwd);
+                let machine = crate::features::session::served_on(&backend);
+                Some((machine, pane.served.clone()?))
+            });
         built.chain(unbuilt).collect()
     }
 
-    /// The ids of this machine's sessions its server lists as stopped,
-    /// failing.
-    pub(super) fn failed_here(&self, cx: &App) -> Vec<String> {
-        remote::get(cx)
-            .and_then(|state| {
-                state
-                    .machines()
-                    .iter()
-                    .find(|machine| machine.saved.is_this_machine())
-            })
-            .map(|here| {
+    /// The sessions this machine's or a WSL distro's server lists as
+    /// stopped, failing, as that machine's key and the session's id.
+    pub(super) fn failed_here(&self, cx: &App) -> Vec<(String, String)> {
+        let Some(state) = remote::get(cx) else {
+            return Vec::new();
+        };
+        state
+            .machines()
+            .iter()
+            .filter(|machine| machine.saved.is_implicit())
+            .flat_map(|here| {
                 here.sessions
                     .iter()
                     .filter(|info| here.status(info).is_some_and(|s| s.tone == Tone::Error))
-                    .map(|info| info.id.clone())
-                    .collect()
+                    .map(|info| (here.saved.fingerprint.clone(), info.id.clone()))
             })
-            .unwrap_or_default()
+            .collect()
     }
 
     /// This machine's detached sessions no workspace holds: a group of
@@ -428,7 +465,7 @@ impl Workspace {
     /// One of this machine's detached sessions as a row.
     pub(super) fn detached_row(&self, d: &Detached, cx: &mut Context<Self>) -> Stateful<Div> {
         self.remote_session_row(
-            format!("here-{}", d.at.session),
+            format!("here-{}-{}", d.at.machine, d.at.session),
             d.at.clone(),
             d.status.clone(),
             Some(d.cwd.as_deref().unwrap_or_default()),
@@ -3120,6 +3157,164 @@ mod tests {
                 ]
             );
         });
+    }
+
+    /// A WSL distro's server, connected with `sessions`, its `close` with
+    /// undo; a workspace rooted in its share at `/home/ana/api`, holding
+    /// `tabs`.
+    fn wsl_sessions(
+        cx: &mut TestAppContext,
+        scratch: &Scratch,
+        tabs: Vec<Tab>,
+        sessions: Vec<SessionInfo>,
+    ) -> (
+        gpui::Entity<super::super::super::Workspace>,
+        gpui_kit::VisualTestContext,
+        std::path::PathBuf,
+    ) {
+        let root = std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu\home\ana\api");
+        let mut space = Space::new("api".into(), root.clone());
+        space.tabs = tabs;
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        cx.update(|_, cx| remote::load(Some(store), Some(dir), false, cx));
+        let (connection, _) = recorded();
+        let hello = serde_json::json!({"type": "hello", "version": 1, "closeUndo": true});
+        let wsl = SavedMachine::in_wsl("Ubuntu");
+        cx.update(|_, cx| remote::serve_machine(wsl, connection, &hello, sessions, cx));
+        (workspace, cx, root)
+    }
+
+    /// A WSL distro's sessions no tab holds (started from the phone) list
+    /// as this machine's do: under the workspace whose folder holds theirs,
+    /// as this computer reads it, else in the group after the workspaces.
+    /// One a tab there holds lists only as that tab; Machines stays hidden.
+    #[gpui_kit::test]
+    fn a_wsl_distro_s_sessions_list_once_under_the_workspace_holding_their_folder(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-wsl-detached-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let root = std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu\home\ana\api");
+        let sessions = vec![
+            listed("held", std::path::Path::new("/home/ana/api")),
+            listed("loose", std::path::Path::new("/home/ana/api/src")),
+            listed("stray", std::path::Path::new("/srv/other")),
+        ];
+        let tabs = vec![served_tab(1, "held", &root)];
+        let (workspace, mut cx, _) = wsl_sessions(cx, &scratch, tabs, sessions);
+        workspace.update(&mut cx, |ws, cx| {
+            assert!(ws.machines_section(cx).is_none());
+            let detached: Vec<_> = ws
+                .detached_sessions(cx)
+                .into_iter()
+                .map(|d| (d.at.machine, d.at.session, d.placement, d.cwd))
+                .collect();
+            assert_eq!(
+                detached,
+                [
+                    (
+                        "wsl://Ubuntu".to_string(),
+                        "loose".to_string(),
+                        Placement::Workspace(0),
+                        Some(r"\\wsl.localhost\Ubuntu\home\ana\api\src".to_string()),
+                    ),
+                    (
+                        "wsl://Ubuntu".to_string(),
+                        "stray".to_string(),
+                        Placement::Elsewhere,
+                        Some(r"\\wsl.localhost\Ubuntu\srv\other".to_string()),
+                    ),
+                ]
+            );
+        });
+    }
+
+    /// Opening a WSL distro's detached session gives a tab like the ones
+    /// started there: its agent stays the distro's server's (served, not a
+    /// remote follower, so Files, Git and Terminal work from its folder),
+    /// in the workspace that lists it.
+    #[gpui_kit::test]
+    fn opening_a_wsl_distro_s_detached_session_gives_a_served_tab_there(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-wsl-open-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        cx.update(|cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ))
+        });
+        let sessions = vec![
+            listed("loose", std::path::Path::new("/home/ana/api/src")),
+            listed("drive", std::path::Path::new("/mnt/c/Work")),
+        ];
+        let (workspace, mut cx, _) = wsl_sessions(cx, &scratch, Vec::new(), sessions);
+        let at = |session: &str| SessionRef {
+            machine: "wsl://Ubuntu".into(),
+            machine_name: "Ubuntu (WSL)".into(),
+            session: session.into(),
+            title: session.into(),
+        };
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&remote::OpenSession(at("loose")), window, cx);
+                assert_eq!((ws.spaces.len(), ws.current), (1, 0));
+                let pane = ws.focused_pane().unwrap();
+                assert_eq!(
+                    ws.panes[&pane].cwd,
+                    std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu\home\ana\api\src")
+                );
+                let session = ws.panes[&pane].session.clone().unwrap();
+                let session = session.read(cx);
+                assert_eq!(session.served(), Some("loose"));
+                assert_eq!(session.served_machine(), "wsl://Ubuntu");
+                assert!(session.remote_session().is_none());
+                // Held by its tab now: no longer detached.
+                let detached: Vec<_> = ws
+                    .detached_sessions(cx)
+                    .into_iter()
+                    .map(|d| d.at.session)
+                    .collect();
+                assert_eq!(detached, ["drive"]);
+                // One on a Windows drive opens a workspace on its folder
+                // there, still the distro's whatever backend new tabs use.
+                ws.on_open_remote_session(&remote::OpenSession(at("drive")), window, cx);
+                let pane = ws.focused_pane().unwrap();
+                assert_eq!(ws.panes[&pane].cwd, std::path::PathBuf::from(r"C:\Work"));
+                let session = ws.panes[&pane].session.clone().unwrap();
+                assert_eq!(session.read(cx).served_machine(), "wsl://Ubuntu");
+                assert!(ws.detached_sessions(cx).is_empty());
+            })
+        });
+    }
+
+    /// With a workspace in a WSL distro's share, the app connects that
+    /// distro's server, so its sessions list without a tab started there.
+    #[gpui_kit::test]
+    fn a_workspace_in_a_wsl_share_connects_its_distro_s_server(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-wsl-connect-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let root = std::path::PathBuf::from(r"\\wsl.localhost\Debian\home\ana");
+        let (workspace, mut cx) = drawn_workspace(cx, Space::new("ana".into(), root), 1280., 1.);
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        cx.update(|_, cx| remote::load(Some(store), Some(dir), false, cx));
+        cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.connect_wsl_servers(cx)));
+        let listed = cx.update(|_, cx| {
+            remote::get(cx)
+                .unwrap()
+                .machines()
+                .iter()
+                .any(|machine| machine.saved.fingerprint == "wsl://Debian")
+        });
+        assert!(listed, "the distro's server is followed");
     }
 
     /// A diff of another machine's repository (a remote tab's change or

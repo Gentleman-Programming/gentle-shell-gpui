@@ -786,7 +786,8 @@ impl SessionView {
             .unwrap_or_else(|| crate::features::backend::for_tab(&self.cwd))
     }
 
-    /// A restored fork origin must run on the same backend as its source.
+    /// A restored fork origin must run on the same backend as its source; a
+    /// WSL distro's session opened from the sidebar, in that distro.
     pub(crate) fn set_fork_backend(&mut self, backend: gentle_core::backend::Backend) {
         if !self.backend.started {
             self.runs_on = Some(backend);
