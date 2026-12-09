@@ -510,16 +510,33 @@ fn a_folder_with_a_failure_stays_writable_for_the_retry() {
     set(&frozen, 0o500);
     let copy = new.agent.join("prompts").join("frozen");
 
+    set(&old.agent.join("prompts"), 0o750);
+    set(&old.agent, 0o710);
+
     let first = migrate_home(&old, &new).unwrap();
     let first_mode = mode(&copy);
+    let first_parents = (mode(&new.agent.join("prompts")), mode(&new.agent));
     set(&locked, 0o600);
     let again = migrate_home(&old, &new).unwrap();
+    // R3-005: once everything under them is in, they get the source's.
+    let final_mode = mode(&copy);
+    let final_parents = (mode(&new.agent.join("prompts")), mode(&new.agent));
     // Writable again, so the scratch folder can go.
     set(&frozen, 0o700);
     set(&copy, 0o700);
 
     assert!(first.failed.iter().any(|(path, _)| path == &locked));
     assert_eq!(first_mode, 0o700);
+    assert_eq!(first_parents, (0o700, 0o700));
+    assert_eq!(final_mode, 0o500);
+    assert_eq!(final_parents, (0o750, 0o710));
+    // Nothing left to retry: they keep it.
+    let third = migrate_home(&old, &new).unwrap();
+    assert!(third.copied.is_empty(), "{:?}", third.copied);
+    assert_eq!(
+        (mode(&new.agent.join("prompts")), mode(&new.agent)),
+        (0o750, 0o710)
+    );
     assert!(again.failed.is_empty(), "{:?}", again.failed);
     assert_eq!(read(&copy.join("locked.md")), "locked");
     assert_eq!(read(&copy.join("base.md")), "base");

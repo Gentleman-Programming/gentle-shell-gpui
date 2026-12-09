@@ -43,7 +43,9 @@
 //! creates (a private `sessions/` stays private whatever the umask); a
 //! folder the new home already had keeps its own. A folder an entry under
 //! which failed stays its owner's only (`0700`), so a later start can still
-//! copy that entry into it, even from a read-only source folder.
+//! copy that entry into it, even from a read-only source folder; the marker
+//! lists it (`private`), and it gets the source's bits once nothing under
+//! it is retried any more (copied, gone, or given up).
 //!
 //! Nothing that exists in the new home is overwritten (the launcher config
 //! only gains the missing key) and the old home is only read. Copying, not
@@ -546,6 +548,10 @@ struct Run {
     /// Whether the home copied was set up ([`set_up`]), as it was then;
     /// `None` while unknown (its files could not be read).
     set_up: Option<bool>,
+    /// Folders it created that an entry under failed, kept their owner's
+    /// only (`0700`) for the retry, and the source folder whose permission
+    /// bits they get once nothing under it is retried any more.
+    private: Vec<(PathBuf, PathBuf)>,
 }
 
 impl Run {
@@ -566,6 +572,7 @@ impl Run {
             },
             dirs: BTreeSet::new(),
             set_up: None,
+            private: Vec::new(),
         }
     }
 
@@ -608,6 +615,12 @@ impl Run {
         let skip_config = config_skip(&from);
         let legacy = from.agent.parent().map(|parent| parent.join("gentle-ai"));
         self.skipped_before = marker["skipped"].as_array().cloned().unwrap_or_default();
+        self.private = (marker["private"].as_array().into_iter().flatten())
+            .filter_map(|dir| {
+                let path = |key: &str| dir[key].as_str().map(PathBuf::from);
+                Some((path("path")?, path("source")?))
+            })
+            .collect();
         // Once read, what that home was then; else (unknown, or a marker
         // from before it was recorded) read now, while it is there.
         self.set_up = match marker["setUp"].as_bool() {
@@ -811,10 +824,11 @@ impl Run {
                 self.skip(&source, "not a file, folder or link (a socket or a pipe)");
             }
         }
-        if let Some(permissions) = created
-            && self.failed.len() == failures
-        {
-            keep_permissions(to, permissions);
+        if let Some(permissions) = created {
+            match self.failed.len() == failures {
+                true => keep_permissions(to, permissions),
+                false => self.private.push((to.to_path_buf(), from.to_path_buf())),
+            }
         }
     }
 
@@ -942,6 +956,15 @@ impl Run {
                 self.dirs.insert(dest.join(rest));
             }
         }
+        self.private
+            .retain_mut(|(dir, _)| match dir.strip_prefix(partial) {
+                Ok(rest) if placed.is_ok() => {
+                    *dir = dest.join(rest);
+                    true
+                }
+                Ok(_) => false,
+                Err(_) => true,
+            });
         match placed {
             Ok(()) => {
                 for copied in &mut self.copied[before.0..] {
@@ -976,12 +999,30 @@ impl Run {
         }
     }
 
-    /// Flush the folders that changed, then write the marker (last) and
-    /// report.
-    fn finish(self, from: &HomeLayout) -> io::Result<Migration> {
+    /// Flush the folders that changed, give the folders kept private the
+    /// source's permission bits once nothing under them is retried any
+    /// more, then write the marker (last) and report.
+    fn finish(mut self, from: &HomeLayout) -> io::Result<Migration> {
         for dir in &self.dirs {
             sync_dir(dir);
         }
+        let failed = &self.failed;
+        self.private.retain(|(dir, source)| {
+            if failed
+                .iter()
+                .any(|f| f.retried() && f.path.starts_with(source))
+            {
+                return true;
+            }
+            // Gone from the old home: it stays private.
+            if let Ok(meta) = source.metadata() {
+                keep_permissions(dir, meta.permissions());
+            }
+            false
+        });
+        let private: Vec<Value> = (self.private.iter())
+            .map(|(dir, source)| json!({"path": text_of(dir), "source": text_of(source)}))
+            .collect();
         let failed: Vec<Value> = self
             .given_up
             .iter()
@@ -1005,6 +1046,7 @@ impl Run {
             "failed": failed,
             "skipped": skipped,
             "setUp": self.set_up,
+            "private": private,
         });
         write_atomically(&self.home.join(MARKER), marker.to_string().as_bytes())?;
         sync_dir(&self.home);
