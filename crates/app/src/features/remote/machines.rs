@@ -94,6 +94,9 @@ pub struct Machine {
     /// hidden for a while, so reopening the tab follows them again: listed
     /// `closed`, never shown.
     closed: Vec<String>,
+    /// The sessions (and their `undo`) a tab closed while it wasn't
+    /// connected, closed once it is ([`close_once_connected`]).
+    closing: Vec<(String, Option<u64>)>,
     /// Its server said in its `hello` that a `close` with `undo` keeps the
     /// agent running that long; one that didn't stops it at once.
     close_undo: bool,
@@ -384,6 +387,7 @@ impl Machine {
             state,
             sessions: Vec::new(),
             closed: Vec::new(),
+            closing: Vec::new(),
             close_undo: false,
             terminal_sessions: false,
             terminals: None,
@@ -836,7 +840,11 @@ fn attached(
     if cx.has_global::<Remote>() {
         let machines = &mut cx.global_mut::<Remote>().machines;
         // Made host from another computer: this one shares its list too.
-        if machines.host.is_none() && plain::is_host(hello) {
+        // Never a WSL distro's server: only this computer reaches it.
+        if machines.host.is_none()
+            && plain::is_host(hello)
+            && !fingerprint.starts_with(remote_machines::WSL_SCHEME)
+        {
             machines.set_host(Some(fingerprint.to_string()));
         }
         if machines.host.as_deref() == Some(fingerprint) {
@@ -863,6 +871,10 @@ fn attached(
     machine.terminal_sessions = terminal_capability(&machine.saved, hello);
     machine.state = State::Connected;
     machine.last_seen = None;
+    let closing = std::mem::take(&mut machine.closing);
+    for (session, undo) in closing {
+        let _ = close(fingerprint, &session, undo, cx);
+    }
     refresh_terminals(fingerprint, cx);
     cx.refresh_windows();
     execs
@@ -1351,6 +1363,23 @@ pub fn close(
     Ok(())
 }
 
+/// [`close`], or, while the machine whose key is `fingerprint` isn't
+/// connected yet, once it is: a tab closed before its server connected
+/// still ends its agent there.
+pub fn close_once_connected(
+    fingerprint: &str,
+    session: &str,
+    undo: Option<u64>,
+    cx: &mut App,
+) -> Result<(), String> {
+    let machine = machine(fingerprint, cx).ok_or(GONE)?;
+    if machine.connection.is_none() {
+        machine.closing.push((session.to_string(), undo));
+        return Ok(());
+    }
+    close(fingerprint, session, undo, cx)
+}
+
 /// Whether the machine whose key is `fingerprint` runs
 /// `gentle-shell-server` (this machine's, or one reached over SSH or the
 /// tailnet), whose closed sessions can be brought back.
@@ -1497,6 +1526,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         state,
         sessions: Vec::new(),
         closed: Vec::new(),
+        closing: Vec::new(),
         close_undo: false,
         terminal_sessions: false,
         terminals: None,

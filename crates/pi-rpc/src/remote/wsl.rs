@@ -26,7 +26,7 @@ const BRIDGE: &str = "command -v gentle-shell-server >/dev/null 2>&1 && exec gen
                       stdio || exec \"$HOME/.local/bin/gentle-shell-server\" stdio";
 
 /// How long starting the distro, the server and its `hello` may take.
-const HELLO_DEADLINE: Duration = Duration::from_secs(30);
+pub const HELLO_DEADLINE: Duration = Duration::from_secs(30);
 
 /// The most of the bridge's stderr kept to say why it failed.
 const STDERR_LIMIT: usize = 8 * 1024;

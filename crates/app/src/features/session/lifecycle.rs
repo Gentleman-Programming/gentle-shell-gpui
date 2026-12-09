@@ -836,15 +836,15 @@ impl SessionView {
 
 /// Wait while the tab's `server` (this machine's, a WSL distro's) is still
 /// being reached (the app just started; the bridge starts the server when
-/// none runs), within [`THIS_MACHINE_WAIT`]: up, or what the tab says
-/// instead.
+/// none runs), within [`server_wait`]: up, or what the tab says instead.
 async fn server_up(
     this: &WeakEntity<SessionView>,
     server: &gentle_core::remote_machines::Machine,
     cx: &mut AsyncWindowContext,
 ) -> Result<(), String> {
     use crate::features::remote::MachineState;
-    let deadline = std::time::Instant::now() + THIS_MACHINE_WAIT;
+    let wait = server_wait(server);
+    let deadline = std::time::Instant::now() + wait;
     let fail = |trouble: ServerTrouble<'_>, cx: &mut AsyncWindowContext| {
         this.update(cx, |_, cx| agent_error(server, trouble, cx))
             .unwrap_or_default()
@@ -865,7 +865,7 @@ async fn server_up(
                 continue;
             }
             Some(MachineState::Connecting) => ServerTrouble::NoAnswer {
-                secs: THIS_MACHINE_WAIT.as_secs(),
+                secs: wait.as_secs(),
             },
             Some(MachineState::Unreachable(why) | MachineState::Refused(why)) => {
                 return Err(fail(ServerTrouble::Down(&why), cx));
@@ -882,6 +882,17 @@ async fn server_up(
 /// How long a tab waits for its server before it says the server didn't
 /// answer.
 const THIS_MACHINE_WAIT: Duration = Duration::from_secs(15);
+
+/// How long a tab waits for its `server`: a WSL distro's past its
+/// transport's `hello` deadline (a cold distro starts slowly), so the
+/// transport's own reason comes first; this machine's [`THIS_MACHINE_WAIT`].
+fn server_wait(server: &gentle_core::remote_machines::Machine) -> Duration {
+    if server.wsl().is_some() {
+        pi_rpc::remote::wsl::HELLO_DEADLINE + THIS_MACHINE_WAIT
+    } else {
+        THIS_MACHINE_WAIT
+    }
+}
 
 /// What a tab whose agent its `server` didn't start says, over its Try
 /// again: this machine's server in its words (`local_agent_error`), a WSL
@@ -1963,6 +1974,20 @@ mod tests {
             );
         });
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A WSL tab waits for its distro's server at least as long as that
+    /// server's transport waits for its `hello` (a cold distro starts
+    /// slowly), so it doesn't say the server didn't answer before the
+    /// transport gave up; a local tab still waits 15 s.
+    #[test]
+    fn a_wsl_tab_waits_for_its_server_at_least_the_transport_s_hello_deadline() {
+        use gentle_core::remote_machines::Machine as Saved;
+        assert!(super::server_wait(&Saved::in_wsl("Ubuntu")) > pi_rpc::remote::wsl::HELLO_DEADLINE);
+        assert_eq!(
+            super::server_wait(&Saved::this_machine()),
+            std::time::Duration::from_secs(15)
+        );
     }
 
     /// With the distro's server out of reach, a WSL tab fails naming the

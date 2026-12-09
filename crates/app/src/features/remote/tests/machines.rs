@@ -866,6 +866,29 @@ mod host_role {
         assert_eq!(saved(&scratch), [home]);
     }
 
+    /// A WSL distro's server saying in its `hello` that it is the host is
+    /// never taken as this computer's host: it isn't remembered nor saved,
+    /// and isn't asked for the machine list.
+    #[gpui_kit::test]
+    fn a_wsl_distro_s_server_saying_it_is_host_is_not_taken_as_host(cx: &mut TestAppContext) {
+        let scratch = Scratch::new("machines-wsl-host");
+        start(&scratch, cx);
+        let wsl = Saved::in_wsl("Ubuntu");
+        let (first, _) = recorded();
+        let plain_hello = json!({"type": "hello", "version": 1, "os": "linux"});
+        cx.update(|cx| {
+            super::super::super::serve_machine(wsl.clone(), first, &plain_hello, Vec::new(), cx)
+        });
+        let (connection, from_wsl) = recorded();
+        let hello = json!({"type": "hello", "version": 1, "os": "linux", "host": true});
+        cx.update(|cx| {
+            super::super::super::machines::reconnect(&wsl.fingerprint, Some(connection), &hello, cx)
+        });
+        assert_eq!(host(cx), None);
+        assert!(!scratch.0.join("remote/machines-host").exists());
+        assert_eq!(sent(&from_wsl, "machines"), None);
+    }
+
     #[gpui_kit::test]
     fn a_windows_machine_is_not_offered_as_host(cx: &mut TestAppContext) {
         let scratch = Scratch::new("machines-windows-host");
