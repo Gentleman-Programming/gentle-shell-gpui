@@ -434,7 +434,7 @@ impl SessionView {
                 };
                 self.note(text, cx);
             }
-            builtins::Builtin::Name(name) => self.rename(name, cx),
+            builtins::Builtin::Name(name) => self.name_by_person(name, cx),
             builtins::Builtin::Copy => self.copy_last_answer(cx),
             builtins::Builtin::Export(path) => self.export_html(path, cx),
             builtins::Builtin::Reload => self.reload(cx),

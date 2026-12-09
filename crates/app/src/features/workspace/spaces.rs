@@ -919,6 +919,7 @@ mod tests {
     #[gpui::test]
     fn agent_tabs_are_the_ones_showing_an_agent(cx: &mut TestAppContext) {
         let pane = |kind| SavedPane {
+            label: None,
             kind,
             cwd: std::env::temp_dir(),
             path: None,

@@ -323,6 +323,58 @@ impl TabOrder {
     }
 }
 
+/// What an agent's tab is called. The user's choice in Configuration, saved
+/// in the app's `settings.json` ([`Self::SETTINGS_KEY`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AgentNames {
+    /// What the conversation is about: the session's name, else its first
+    /// prompt; the folder until there is one.
+    #[default]
+    Conversation,
+    /// The folder the agent started in, unless a person named its tab.
+    Folder,
+}
+
+impl AgentNames {
+    /// Key of the app's `settings.json`.
+    pub const SETTINGS_KEY: &'static str = "agentNames";
+    pub const ALL: [Self; 2] = [Self::Conversation, Self::Folder];
+
+    /// What the settings file calls it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Conversation => "conversation",
+            Self::Folder => "folder",
+        }
+    }
+
+    /// The saved value; anything unreadable is the default.
+    pub fn from_json(value: &Value) -> Self {
+        value
+            .as_str()
+            .and_then(|id| Self::ALL.into_iter().find(|names| names.id() == id))
+            .unwrap_or_default()
+    }
+
+    pub fn to_json(self) -> Value {
+        Value::from(self.id())
+    }
+
+    /// The agent's name: `label` is the one a person gave its tab (rename,
+    /// `/name`), `conversation` what its conversation is called, `folder`
+    /// the name of the folder it started in.
+    pub fn title(self, label: Option<&str>, conversation: Option<String>, folder: &str) -> String {
+        match self {
+            Self::Conversation => conversation,
+            Self::Folder => label
+                .map(str::trim)
+                .filter(|label| !label.is_empty())
+                .map(str::to_string),
+        }
+        .unwrap_or_else(|| folder.to_string())
+    }
+}
+
 /// When a tab was opened and when it last had activity (a message sent or
 /// a reply finished), as increasing stamps. Zero: unknown (a tab saved
 /// before they existed), which keeps its saved place among equals.
@@ -905,5 +957,53 @@ mod tab_order_tests {
         );
         let back: TabStamps = serde_json::from_value(serde_json::json!({"opened": 3})).unwrap();
         assert_eq!(back, stamps(3, 0));
+    }
+}
+
+#[cfg(test)]
+mod agent_names_tests {
+    use super::*;
+
+    #[test]
+    fn names_round_trip_and_default_to_conversation() {
+        for names in AgentNames::ALL {
+            assert_eq!(AgentNames::from_json(&names.to_json()), names);
+        }
+        assert_eq!(
+            AgentNames::from_json(&Value::from("nope")),
+            AgentNames::Conversation
+        );
+        assert_eq!(
+            AgentNames::from_json(&Value::Null),
+            AgentNames::Conversation
+        );
+    }
+
+    /// Conversation: what the conversation is called, else the folder; the
+    /// tab's own label adds nothing (renaming also names the session).
+    #[test]
+    fn conversation_names_by_the_conversation_then_the_folder() {
+        let names = AgentNames::Conversation;
+        assert_eq!(
+            names.title(Some("mine"), Some("Fix the build".into()), "issue-871"),
+            "Fix the build"
+        );
+        assert_eq!(names.title(None, None, "issue-871"), "issue-871");
+    }
+
+    /// Folder: the label a person gave the tab, else the folder; what the
+    /// conversation is called (a task's name, a model's title) never wins.
+    #[test]
+    fn folder_names_by_the_label_then_the_folder() {
+        let names = AgentNames::Folder;
+        assert_eq!(
+            names.title(None, Some("Fix the build".into()), "issue-871"),
+            "issue-871"
+        );
+        assert_eq!(
+            names.title(Some("reviewer"), Some("Fix the build".into()), "issue-871"),
+            "reviewer"
+        );
+        assert_eq!(names.title(Some("  "), None, "issue-871"), "issue-871");
     }
 }

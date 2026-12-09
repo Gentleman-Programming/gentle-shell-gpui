@@ -1360,8 +1360,8 @@ impl SessionView {
         });
     }
 
-    /// The first prompt of a conversation without a name: ask the tab's
-    /// model, once, for a short title (as Tern names its tabs), and name the
+    /// The first prompt of a conversation without a name, while agents are
+    /// named after their conversation: ask the tab's model, once, for a short title (as Tern names its tabs), and name the
     /// session with it, unless a name arrived meanwhile or the conversation
     /// changed. Commands and `!shell` lines are not prompts to title.
     fn ask_title(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -1377,6 +1377,8 @@ impl SessionView {
             || !first
             || self.session_name.is_some()
             || self.remote.is_some()
+            || crate::features::workspace::agent_names::choice(cx)
+                == gentle_core::workspaces::AgentNames::Folder
             || self.title_asked == Some(self.conversation)
         {
             return;
@@ -1469,7 +1471,7 @@ impl SessionView {
         let directory = dirs::download_dir()
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| self.cwd.clone());
-        let name = format!("{}.html", export_file_stem(&self.title()));
+        let name = format!("{}.html", export_file_stem(&self.title(cx)));
         let chosen = cx.prompt_for_new_path(&directory, Some(&name));
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(path))) = chosen.await else {

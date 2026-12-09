@@ -151,6 +151,7 @@ pub fn run(
         crate::features::backend::init(cx);
         workspace::last_tab::init(cx);
         workspace::tab_order::init(cx);
+        workspace::agent_names::init(cx);
         crate::features::diagnostics::start(cx);
 
         let key_messages = bind_keys(cx);

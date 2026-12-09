@@ -50,6 +50,7 @@ use crate::shared::ui;
 use gentle_core::commands::Screen;
 
 mod actions;
+pub(crate) mod agent_names;
 mod badge;
 mod browser_pane;
 mod closed;
@@ -771,6 +772,8 @@ impl Workspace {
             cx.observe_global::<crate::features::hydration::Hydration>(|_, cx| cx.notify()),
             // The tab order chosen in Configuration redraws the tab lists.
             cx.observe_global::<tab_order::Choice>(|_, cx| cx.notify()),
+            // The agent names chosen in Configuration rename every tab.
+            cx.observe_global::<agent_names::Choice>(|this, cx| this.refresh_titles(cx)),
             // A language chosen later is read again where the tab bar kept what
             // it last read (a title, a brief, the tab search's prompt): the
             // title poll would get to the titles a second later, and the

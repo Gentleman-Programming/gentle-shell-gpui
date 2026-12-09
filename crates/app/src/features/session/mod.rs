@@ -291,6 +291,11 @@ pub struct SessionView {
     /// first frame of a restored tab, so it doesn't step through the folder
     /// and the first prompt while the conversation loads.
     restored_title: Option<String>,
+    /// The name a person gave the tab (renaming it, `/name`): with
+    /// [`AgentNames::Folder`](gentle_core::workspaces::AgentNames) it is the
+    /// only thing that names the tab instead of its folder. It belongs to
+    /// the tab, so another conversation in it keeps it.
+    label: Option<String>,
     /// The conversation a model was asked to title ([`Self::conversation`]),
     /// so each one is asked once.
     title_asked: Option<u64>,
@@ -572,6 +577,7 @@ impl SessionView {
             conversation: 0,
             title: None,
             restored_title: None,
+            label: None,
             title_asked: None,
             _title_task: Task::ready(()),
             active_shell: None,
@@ -727,13 +733,64 @@ impl SessionView {
     }
 
     /// What the tab is called: "<session> · <machine>" for another
-    /// machine's session, else [`Self::named_title`], else the folder.
-    pub fn title(&self) -> String {
+    /// machine's session; else, as the agent names chosen in Configuration
+    /// say, [`Self::named_title`] or the tab's own label, else the folder.
+    pub fn title(&self, cx: &App) -> String {
+        let names = crate::features::workspace::agent_names::choice(cx);
         if let Some(at) = &self.remote {
-            return format!("{} · {}", at.title, at.machine_name);
+            // Named after its folder, it follows what its machine lists.
+            let name = match names {
+                gentle_core::workspaces::AgentNames::Folder => {
+                    crate::features::remote::listed_title(at, cx)
+                        .unwrap_or_else(|| at.title.clone())
+                }
+                gentle_core::workspaces::AgentNames::Conversation => at.title.clone(),
+            };
+            return format!("{name} · {}", at.machine_name);
         }
-        self.named_title()
-            .unwrap_or_else(|| ui::split_path(&self.cwd).1)
+        names.title(
+            self.label.as_deref(),
+            self.named_title(),
+            &ui::split_path(&self.cwd).1,
+        )
+    }
+
+    /// The name a person gave the tab, kept with the workspace.
+    pub fn label(&self) -> Option<&str> {
+        self.label.as_deref()
+    }
+
+    /// The name a restored tab had been given.
+    pub fn set_label(&mut self, label: Option<String>, cx: &mut Context<Self>) {
+        self.label = label;
+        self.sync_chrome(cx);
+    }
+
+    /// A person names the tab (renaming it, `/name`): its label, and its
+    /// session's name as [`Self::rename`] gives it.
+    pub fn name_by_person(&mut self, name: String, cx: &mut Context<Self>) {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        self.label = Some(name.clone());
+        self.send_label(cx);
+        self.rename(name, cx);
+        self.sync_chrome(cx);
+    }
+
+    /// The server running the tab's session (another machine's, or this
+    /// machine's own) keeps its label, so its rows under Machines say it.
+    fn send_label(&self, cx: &mut Context<Self>) {
+        let (machine, session) = match (&self.remote, &self.served) {
+            (Some(at), _) => (at.machine.clone(), at.session.clone()),
+            (None, Some(served)) => (
+                gentle_core::remote_machines::THIS_MACHINE.to_string(),
+                served.clone(),
+            ),
+            (None, None) => return,
+        };
+        crate::features::remote::label_session(&machine, &session, self.label.as_deref(), cx);
     }
 
     /// What the conversation is about, when something says so: the session's
@@ -1045,7 +1102,7 @@ impl SessionView {
     /// Tell the window when something it shows changed.
     fn sync_chrome(&mut self, cx: &mut Context<Self>) {
         let chrome = Chrome {
-            title: self.title(),
+            title: self.title(cx),
             running: self.is_running(),
             needs_you: self.needs_you(),
             session_file: self.session_file(),

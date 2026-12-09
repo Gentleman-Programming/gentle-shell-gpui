@@ -103,6 +103,17 @@ impl Machine {
 /// This machine's key in the machine list ([`Machine::this_machine`]).
 pub const THIS_MACHINE: &str = "local://this-machine";
 
+/// The name of folder `cwd` on another machine, whichever separator its
+/// system uses; the path itself when it has no last component.
+pub fn folder_name(cwd: &str) -> String {
+    cwd.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(cwd)
+        .to_string()
+}
+
 /// Whether `machine` lists under the sidebar's Machines: every machine but
 /// this one, whose sessions list under Workspaces ([`place_sessions`]).
 /// With no other machine, Machines isn't shown.
@@ -1170,5 +1181,18 @@ mod tests {
             "This machine's gentle-shell-server didn't answer within 15 s. It starts when none \
              runs; Try again asks it again."
         );
+    }
+}
+
+#[cfg(test)]
+mod folder_name_tests {
+    use super::folder_name;
+
+    #[test]
+    fn the_last_component_under_either_separator() {
+        assert_eq!(folder_name("/home/me/issue-871"), "issue-871");
+        assert_eq!(folder_name("/home/me/issue-871/"), "issue-871");
+        assert_eq!(folder_name("C:\\dev\\gsg-issue-871"), "gsg-issue-871");
+        assert_eq!(folder_name("/"), "/");
     }
 }

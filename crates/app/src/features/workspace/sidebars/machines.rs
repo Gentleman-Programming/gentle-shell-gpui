@@ -97,7 +97,13 @@ impl Workspace {
                     .sessions
                     .iter()
                     .filter(|info| named || found(&info.title))
-                    .map(|info| (info.id.clone(), info.title.clone(), machine.status(info)))
+                    .map(|info| {
+                        (
+                            info.id.clone(),
+                            remote::shown_title(info, cx),
+                            machine.status(info),
+                        )
+                    })
                     .collect();
                 let fingerprint = machine.saved.fingerprint.as_str();
                 let open = open_terminals
@@ -2687,6 +2693,7 @@ mod tests {
             pinned: false,
             state: TabState::Unbuilt(SavedTab {
                 layout: PaneTree::Leaf(SavedPane {
+                    label: None,
                     kind: PaneKind::Agent,
                     cwd: root.to_path_buf(),
                     path: None,
@@ -3063,6 +3070,7 @@ mod tests {
             pinned: false,
             state: TabState::Unbuilt(SavedTab {
                 layout: PaneTree::Leaf(SavedPane {
+                    label: None,
                     kind: PaneKind::Agent,
                     cwd: root.clone(),
                     path: None,
@@ -3763,6 +3771,7 @@ mod tests {
             pinned: false,
             state: TabState::Unbuilt(SavedTab {
                 layout: PaneTree::Leaf(SavedPane {
+                    label: None,
                     kind: PaneKind::Agent,
                     cwd: root.clone(),
                     path: None,
@@ -4159,6 +4168,7 @@ mod tests {
             pinned: false,
             state: TabState::Unbuilt(SavedTab {
                 layout: PaneTree::Leaf(SavedPane {
+                    label: None,
                     kind: PaneKind::Agent,
                     cwd: root.clone(),
                     path: None,
@@ -4267,6 +4277,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let agent = || {
             PaneTree::Leaf(SavedPane {
+                label: None,
                 kind: PaneKind::Agent,
                 cwd: root.clone(),
                 path: None,
@@ -4571,6 +4582,7 @@ mod tests {
             pinned: false,
             state: TabState::Unbuilt(SavedTab {
                 layout: PaneTree::Leaf(SavedPane {
+                    label: None,
                     kind: PaneKind::Agent,
                     cwd: root.clone(),
                     path: None,
