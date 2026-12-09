@@ -49,9 +49,12 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 ; No [InstallDelete] for the Gentle Shell: the previous version's shell\ (replaced
 ; whole, never merged) and the shell-<X.Y.Z>\ folders in-app updates installed
-; are removed by RemoveShellPayloads ([Code], PrepareToInstall and
-; CurStepChanged), which deletes payload-shaped folders only, and the install
-; stops before [Files] while an {app}\shell it could not remove is left.
+; are removed by RemoveShellPayloads ([Code], CurStepChanged(ssInstall)),
+; which deletes payload-shaped folders only, and the install stops before
+; [Files] while an {app}\shell it could not remove is left. PrepareToInstall
+; deletes nothing (Setup may still be cancelled after it, and Inno can't roll
+; back what [Code] deleted): it only stops what runs from the payloads and
+; stops Setup early on an {app}\shell that is not one.
 ; [InstallDelete] can't check a folder's shape, and {app} may be a folder the
 ; user picked and shares (DisableDirPage=auto).
 ; Its logic runs without Windows in packaging/windows/test-installer.py.
@@ -221,20 +224,41 @@ begin
 end;
 
 // A Gentle Shell payload (packaging/shell/build.sh), or what a removal cut
-// short left of one: its payload.json marker (RemovePayload deletes it last),
-// its Node or its gentle-pi (the server's looks_like_payload,
-// crates/pi-rpc/src/embedded.rs, which deletes the marker first).
+// short left of one, by a file only a payload holds: its payload.json marker
+// (RemovePayload deletes it last), its Node (node\node.exe) or gentle-pi's
+// package.json (the server's cleanup, crates/pi-rpc/src/embedded.rs, deletes
+// the marker first), each a real file. A node\ or node_modules\gentle-pi\
+// folder alone is not enough: {app} may be a folder the user picked and
+// shares, and its shell\ theirs.
 function IsPayload(Dir: string): Boolean;
 begin
-  Result := IsMarker(Dir + '\payload.json') or IsRealDir(Dir + '\node') or
-    IsRealDir(Dir + '\node_modules\gentle-pi');
+  Result := IsMarker(Dir + '\payload.json') or IsRealFile(Dir + '\node\node.exe') or
+    IsRealFile(Dir + '\node_modules\gentle-pi\package.json');
+end;
+
+// Whether Dir holds nothing at all.
+function IsEmptyDir(Dir: string): Boolean;
+var
+  FindRec: TFindRec;
+begin
+  Result := True;
+  if FindFirst(Dir + '\*', FindRec) then
+  try
+    repeat
+      if (FindRec.Name <> '.') and (FindRec.Name <> '..') then
+        Result := False;
+    until not FindNext(FindRec);
+  finally
+    FindClose(FindRec);
+  end;
 end;
 
 // What an in-app update unpacks into .shell-staging-<pid>\ (the Windows
 // release zip: the app, the server and shell\;
 // crates/app/src/features/app_update/install.rs, staging_beside), even an
 // interrupted, empty or half-written one: every entry is one of those, real
-// files and a real folder. Anything else in it keeps the folder.
+// files and a real folder, and that shell\ a payload (IsPayload) or empty.
+// Anything else in it keeps the folder.
 function IsStaging(Dir: string): Boolean;
 var
   FindRec: TFindRec;
@@ -246,7 +270,8 @@ begin
     repeat
       Name := FindRec.Name;
       if (Name <> '.') and (Name <> '..') and
-        not (((CompareText(Name, 'shell') = 0) and IsRealDir(Dir + '\' + Name)) or
+        not (((CompareText(Name, 'shell') = 0) and IsRealDir(Dir + '\' + Name) and
+            (IsPayload(Dir + '\' + Name) or IsEmptyDir(Dir + '\' + Name))) or
           (((CompareText(Name, 'gentle-shell-gpui.exe') = 0) or
             (CompareText(Name, 'gentle-shell-server.exe') = 0)) and
            IsRealFile(Dir + '\' + Name))) then
@@ -365,7 +390,7 @@ begin
         if not RealDir then
           Log(Path + ': kept, not a folder (a file, link or junction)')
         else if not IsPayload(Path) then
-          Log(Path + ': kept, no payload.json, node\ or node_modules\gentle-pi\ in it')
+          Log(Path + ': kept, no payload.json, node\node.exe or node_modules\gentle-pi\package.json in it')
         else
         begin
           SetArrayLength(Doomed, N + 1);
@@ -380,7 +405,7 @@ begin
         if not RealDir then
           Log(Path + ': kept, not a folder (a file, link or junction)')
         else if not IsStaging(Path) then
-          Log(Path + ': kept, it holds something an update does not unpack')
+          Log(Path + ': kept, it holds something an update does not unpack (or a shell\ that is not a payload)')
         else
         begin
           SetArrayLength(Doomed, N + 1);
@@ -407,41 +432,56 @@ begin
       Log(Doomed[I] + ': removal cut short (a file in it is in use); its payload.json stays, so the next run removes it');
 end;
 
+// Why the install can't go on with the {app}\shell there: one that is not a
+// payload (a file, link, junction or someone else's folder) is never removed
+// and would get the new shell\ merged into it ([Files]). Empty when there is
+// none or it is a payload.
+function ForeignShellMessage: String;
+var
+  Shell: string;
+begin
+  Result := '';
+  Shell := ExpandConstant('{app}\shell');
+  if PathExists(Shell) and not (IsRealDir(Shell) and IsPayload(Shell)) then
+    Result := Shell + ' is not a Gentle Shell folder this Setup can replace. ' +
+      'Move it out of ' + ExpandConstant('{app}') + ' and run Setup again.';
+end;
+
 // Why the install can't go on: an {app}\shell left after RemoveShellPayloads
 // would get the new shell\ merged into it ([Files]). Empty when none is left.
 function ShellLeftMessage: String;
 var
   Shell: string;
 begin
-  Result := '';
+  Result := ForeignShellMessage;
   Shell := ExpandConstant('{app}\shell');
-  if not PathExists(Shell) then
-    exit;
-  if IsRealDir(Shell) and IsPayload(Shell) then
+  if (Result = '') and PathExists(Shell) then
     Result := 'Setup could not remove the previous Gentle Shell agent files in ' + Shell +
       ': a program is still using a file in it. Close the programs started from it ' +
-      '(or restart Windows) and run Setup again.'
-  else
-    Result := Shell + ' is not a Gentle Shell folder this Setup can replace. ' +
-      'Move it out of ' + ExpandConstant('{app}') + ' and run Setup again.';
+      '(or restart Windows) and run Setup again.';
 end;
 
 // Before the install: the server's agents run the Node in shell\ (or
-// shell-<X.Y.Z>\), whose files can't be replaced while it runs. The previous
-// payloads go here, so a shell\ that can't be removed stops Setup on this
-// page with the reason, before anything changed.
+// shell-<X.Y.Z>\), whose files can't be replaced while it runs, so they are
+// stopped here. Nothing is deleted yet: the user may still cancel (on the
+// in-use page) or Setup fail before ssInstall, and Inno can't restore what
+// [Code] deleted, which would leave the installed app without its payload.
+// An {app}\shell Setup would never remove stops it on this page, before
+// anything changed.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   StopServer;
   StopShellProcesses;
-  RemoveShellPayloads;
-  Result := ShellLeftMessage;
+  Result := ForeignShellMessage;
+  if Result <> '' then
+    Log(ExpandConstant('{app}\shell') + ': kept, not a folder with payload.json, ' +
+      'node\node.exe or node_modules\gentle-pi\package.json in it (or a file, link or junction)');
 end;
 
 // Just before the files are installed (where [InstallDelete] would run):
 // Setup has closed the app since PrepareToInstall (CloseApplications), so
-// whatever it started again is stopped and removed too; shell\ is replaced
-// whole, never merged, or Setup stops.
+// whatever it started again is stopped, then the previous payloads are
+// removed; shell\ is replaced whole, never merged, or Setup stops.
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Message: string;

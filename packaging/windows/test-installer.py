@@ -24,11 +24,14 @@ real disk.
   and a sibling folder sharing the prefix don't.
 - Install (PrepareToInstall, then CurStepChanged(ssInstall)) and uninstall
   (CurUninstallStepChanged(usUninstall)): which folders go, which stay
-  (links, junctions, files, other names, user folders), that a removal cut
-  short by a locked file leaves a folder the next run still recognizes and
-  removes, that an install never goes on with an {app}\\shell it could not
-  remove (so [Files] never merges into it), and that every candidate it
-  keeps is logged with the reason.
+  (links, junctions, files, other names, user folders, a shell\\ whose only
+  likeness is a node\\ or node_modules\\gentle-pi\\ folder, a staging
+  folder whose shell\\ is not a payload), that a removal cut short by a
+  locked file leaves a folder the next run still recognizes and removes,
+  that an install never goes on with an {app}\\shell it could not remove (so
+  [Files] never merges into it), that a Setup cancelled after
+  PrepareToInstall (on its in-use page) has deleted nothing, and that every
+  candidate it keeps is logged with the reason.
 
 Not covered (needs Windows): Inno's real DelTree/FindFirst/RemoveDir on NTFS
 (junctions, read-only and locked files), PowerShell's Get-Process paths,
@@ -946,6 +949,70 @@ def test_install(parser):
     check(inno.install() is None, "an unrelated shell-1.0.0\\ doesn't stop the install")
     check(fake.exists(app + r"\shell-1.0.0\data.txt"), "and stays")
 
+    # R1-001/R3-002 of T8b: only payload.json naming gentle-pi, a real
+    # node\node.exe or a real node_modules\gentle-pi\package.json makes a
+    # folder a payload. A shell\ holding just a node\ or a gentle-pi\ folder
+    # of something else (a user's, in a folder they picked and share) stays.
+    fake, inno = fresh(parser)
+    fake.put(app + r"\shell\node\mine.txt", content="user data")
+    stopped = inno.install()
+    check(stopped is not None, "a user's shell\\node\\ stops the install")
+    check(fake.exists(app + r"\shell\node\mine.txt"), "and its node\\ is left untouched")
+    check(logged(fake, app + r"\shell:"), "keeping it is logged with a reason")
+    fake, inno = fresh(parser)
+    fake.put(app + r"\shell-1.0.1\node\mine.txt")
+    fake.put(app + r"\shell-1.0.2\node_modules\gentle-pi\README.md")
+    fake.mkdir(app + r"\shell-1.0.3\node\node.exe")
+    fake.put(app + r"\shell-1.0.4\node\node.exe", kind="filelink")
+    fake.mkdir(app + r"\shell-1.0.5\node_modules\gentle-pi\package.json")
+    fake.put(app + r"\shell-1.0.6\node_modules\gentle-pi\package.json")
+    fake.put(app + r"\shell-1.0.6\node_modules\gentle-pi\lib\x.js")
+    fake.put(app + r"\shell-1.0.7\node\node.exe")
+    check(inno.install() is None, "folders that only resemble a payload don't stop the install")
+    for kept, why in [("shell-1.0.1", "a node\\ without node.exe"),
+                      ("shell-1.0.2", "a gentle-pi\\ without package.json"),
+                      ("shell-1.0.3", "a node.exe that is a folder"),
+                      ("shell-1.0.4", "a node.exe that is a link"),
+                      ("shell-1.0.5", "a package.json that is a folder")]:
+        check(fake.exists(app + "\\" + kept), f"install: {kept} ({why}) stays")
+        check(logged(fake, app + "\\" + kept + ":"), f"install: keeping {kept} is logged with a reason")
+    check(not fake.exists(app + r"\shell-1.0.6"),
+          "install: a removal cut short after node\\ and payload.json (gentle-pi's package.json left) is removed")
+    check(not fake.exists(app + r"\shell-1.0.7"),
+          "install: a removal cut short with only node\\node.exe left is removed")
+
+    # R3-001 of T8b: PrepareToInstall deletes nothing. Setup may still stop
+    # after it (Cancel on its in-use page, a later failure) and Inno can't
+    # restore what [Code] deleted, so the previous payloads stay until
+    # CurStepChanged(ssInstall).
+    fake, inno = fresh(parser)
+    fake.put(app + r"\gentle-shell-gpui.exe")
+    fake.put(app + r"\gentle-shell-server.exe")
+    fake.payload("shell")
+    fake.payload("shell-1.2.3")
+    fake.payload("shell-1.2.4", marker=False)
+    fake.put(app + r"\.shell-staging-7\gentle-shell-gpui.exe")
+    before = fake.listing(app)
+    message = inno.call("PrepareToInstall", False)
+    check(message == "", "PrepareToInstall lets a clean upgrade go on")
+    check(fake.listing(app) == before,
+          "cancelled after PrepareToInstall: every payload and staging folder is still whole")
+    check(any(p.endswith("gentle-shell-server.exe") and a == "stop" for p, a in fake.execs),
+          "PrepareToInstall stops the server")
+    check(any(p.endswith("powershell.exe") for p, _ in fake.execs),
+          "PrepareToInstall stops what runs from the payloads")
+    fake, inno = fresh(parser)
+    fake.put(app + r"\shell\mine.txt", content="user data")
+    fake.payload("shell-1.2.3")
+    before = fake.listing(app)
+    message = inno.call("PrepareToInstall", False)
+    check(message != "" and app + r"\shell" in message,
+          "PrepareToInstall stops on a shell\\ this Setup can't replace, naming it")
+    check(fake.listing(app) == before, "and has deleted nothing")
+    fake, inno = fresh(parser)
+    fake.put(app + r"\shell", kind="dirlink")
+    check(inno.call("PrepareToInstall", False) != "", "PrepareToInstall stops on a shell junction")
+
     # `.` and `..` are never deleted (FindFirst lists them).
     fake, inno = fresh(parser)
     fake.put(app + r"\gentle-shell-gpui.exe")
@@ -981,14 +1048,29 @@ def test_uninstall(parser):
     fake.put(app + r"\.shell-staging-16", kind="dirlink")
     fake.put(app + r"\.shell-staging-17\shell", kind="dirlink")
     fake.put(app + r"\shell-3.0.0\mine.txt")
+    # R1-002/R3-003 of T8b: a staging folder's shell\ must be a payload (or
+    # empty: an unpack cut short before it wrote anything there).
+    fake.mkdir(app + r"\.shell-staging-18\shell")
+    fake.put(app + r"\.shell-staging-18\gentle-shell-gpui.exe")
+    fake.put(app + r"\.shell-staging-19\shell\mine.txt", content="user data")
+    fake.put(app + r"\.shell-staging-20\shell\node\mine.txt", content="user data")
+    fake.put(app + r"\.shell-staging-21\gentle-shell-gpui.exe")
+    fake.put(app + r"\.shell-staging-21\shell\docs\notes.txt")
+    fake.put(app + r"\.shell-staging-22\shell\node_modules\gentle-pi\package.json")
     inno.uninstall()
     for gone in ["shell", "shell-2.0.0", ".shell-staging-11", ".shell-staging-12",
-                 ".shell-staging-13", ".shell-staging-14", "shell-2.0.1"]:
+                 ".shell-staging-13", ".shell-staging-14", "shell-2.0.1",
+                 ".shell-staging-18", ".shell-staging-22"]:
         check(not fake.exists(app + "\\" + gone), f"uninstall: {gone} is removed")
     for kept in [".shell-staging-12a", ".shell-staging-", ".shell-staging-15",
-                 ".shell-staging-16", ".shell-staging-17", "shell-3.0.0"]:
+                 ".shell-staging-16", ".shell-staging-17", "shell-3.0.0",
+                 ".shell-staging-19", ".shell-staging-20", ".shell-staging-21"]:
         check(fake.exists(app + "\\" + kept), f"uninstall: {kept} stays")
         check(logged(fake, app + "\\" + kept + ":"), f"uninstall: keeping {kept} is logged with a reason")
+    check(fake.exists(app + r"\.shell-staging-19\shell\mine.txt")
+          and fake.exists(app + r"\.shell-staging-20\shell\node\mine.txt")
+          and fake.exists(app + r"\.shell-staging-21\shell\docs\notes.txt"),
+          "uninstall: what a kept staging folder's shell\\ holds is untouched")
     check(fake.exists(app + r"\gentle-shell-gpui.exe"), "uninstall: the app's exe is Inno's to remove")
 
     # A removal cut short on uninstall is logged and leaves a recognizable
