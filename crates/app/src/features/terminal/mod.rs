@@ -2,7 +2,6 @@
 //! `tty` + `EventLoop` + `Term`), painted cell-accurately with GPUI.
 
 mod colors;
-pub(crate) mod copy_on_select;
 mod keys;
 
 pub(crate) use keys::{CONTEXT as KEY_CONTEXT, SendKeystroke, shortcut_catalog};
@@ -707,7 +706,7 @@ impl TerminalView {
         let copied = finish_selection(
             &mut self.term.lock(),
             selecting,
-            copy_on_select::enabled(cx),
+            crate::shared::copy_on_select::enabled(cx),
         );
         if let Some(text) = copied {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -1364,7 +1363,7 @@ impl Render for TerminalView {
 }
 
 /// The button went up: an empty selection (a click without a drag) is
-/// dropped. Returns the text to copy when this pane was `selecting` and
+/// dropped. Returns the text to copy (never one of only blanks) when this pane was `selecting` and
 /// copy on select is on; a button released over another pane reaches
 /// every terminal, and only the one that was selecting copies.
 fn finish_selection(
@@ -1376,7 +1375,8 @@ fn finish_selection(
         term.selection = None;
     }
     if selecting && copy_on_select {
-        term.selection_to_string().filter(|text| !text.is_empty())
+        term.selection_to_string()
+            .filter(|text| !text.trim().is_empty())
     } else {
         None
     }
@@ -1568,6 +1568,24 @@ mod tests {
         drag(&mut term, at(0, 0), at(0, 4));
         assert_eq!(finish_selection(&mut term, false, true), None);
         assert!(term.selection.is_some());
+    }
+
+    /// A selection of only blanks (a double click on an empty part of a row,
+    /// a drag over spaces) never replaces the clipboard.
+    #[test]
+    fn a_blank_selection_copies_nothing() {
+        let mut term = term_with(b"hi        ");
+        term.selection = Some(Selection::new(
+            SelectionType::Semantic,
+            at(0, 6),
+            Side::Left,
+        ));
+        assert_eq!(finish_selection(&mut term, true, true), None);
+        drag(&mut term, at(0, 3), at(0, 7));
+        assert_eq!(finish_selection(&mut term, true, true), None);
+        let mut term = term_with(b"a\r\n\r\nb");
+        term.selection = Some(Selection::new(SelectionType::Lines, at(1, 0), Side::Left));
+        assert_eq!(finish_selection(&mut term, true, true), None);
     }
 
     #[test]

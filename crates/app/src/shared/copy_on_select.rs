@@ -1,28 +1,28 @@
-//! Whether selecting text in a terminal pane copies it to the clipboard as
-//! soon as the mouse button goes up, saved in the app's `settings.json`
-//! ([`SETTINGS_KEY`]). Off by default.
+//! Whether selecting text copies it to the clipboard as soon as the mouse
+//! button goes up (app-wide), saved in the app's `settings.json`
+//! ([`SETTINGS_KEY`]). On by default.
 
 use gpui_kit::{App, Global};
 
-/// `true` turns copy on select on; missing (the default) leaves it off.
-const SETTINGS_KEY: &str = "terminalCopyOnSelect";
+/// `false` turns copy on select off; missing (the default) leaves it on.
+const SETTINGS_KEY: &str = "copyOnSelect";
 
 struct CopyOnSelect(bool);
 
 impl Global for CopyOnSelect {}
 
-/// Read the saved choice.
+/// Read the saved choice (on when nothing is saved).
 pub fn init(cx: &mut App) {
     let on = crate::shared::themes::store_path()
         .and_then(|path| crate::shared::themes::read_key(&path, SETTINGS_KEY))
         .and_then(|value| value.as_bool())
-        .unwrap_or(false);
+        .unwrap_or(true);
     cx.set_global(CopyOnSelect(on));
 }
 
 /// Whether a finished selection is copied.
 pub fn enabled(cx: &App) -> bool {
-    cx.try_global::<CopyOnSelect>().is_some_and(|c| c.0)
+    cx.try_global::<CopyOnSelect>().is_none_or(|c| c.0)
 }
 
 /// Turn copy on select on or off, and save it. Written at once (a click, a
