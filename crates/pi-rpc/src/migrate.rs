@@ -290,6 +290,7 @@ fn migrate(
     if same_dir(&from.agent, &to.agent) {
         return run.finish(from);
     }
+    run.set_up = set_up(from);
     run.tree = AGENT_TREE;
     run.copy_tree(&from.agent, &to.agent, &agent_skip);
     let skip_config = config_skip(from);
@@ -306,6 +307,29 @@ fn migrate(
     run.tree = SETUP_TREE;
     run.provisioned(from, to);
     run.finish(from)
+}
+
+/// Whether `from` was set up: its settings list gentle-engram (all a
+/// `--link` setup leaves) or its launcher config has its setup record.
+fn set_up(from: &HomeLayout) -> bool {
+    let engram = |source: &str| {
+        let name = source.strip_prefix("npm:").unwrap_or_default();
+        name == "gentle-engram" || name.starts_with("gentle-engram@")
+    };
+    let keys = [
+        home_key(&from.agent),
+        text_of(dunce::simplified(&from.agent)),
+    ];
+    read_json(&from.agent.join("settings.json")).is_some_and(|settings| {
+        settings["packages"].as_array().is_some_and(|packages| {
+            (packages.iter())
+                .filter_map(|p| p.as_str().or(p["source"].as_str()))
+                .any(engram)
+        })
+    }) || read_json(&from.launcher_config).is_some_and(|config| {
+        keys.iter()
+            .any(|key| config["provisioned"][key].is_object())
+    })
 }
 
 /// The homes whose migration a caller in this process gave up waiting for.
@@ -478,6 +502,8 @@ struct Run {
     partial: String,
     /// Folders that gained an entry, flushed before the marker.
     dirs: BTreeSet<PathBuf>,
+    /// Whether the home copied was set up ([`set_up`]), as it was then.
+    set_up: bool,
 }
 
 impl Run {
@@ -497,6 +523,7 @@ impl Run {
                 false => unique_suffix(),
             },
             dirs: BTreeSet::new(),
+            set_up: false,
         }
     }
 
@@ -539,6 +566,7 @@ impl Run {
         let skip_config = config_skip(&from);
         let legacy = from.agent.parent().map(|parent| parent.join("gentle-ai"));
         self.skipped_before = marker["skipped"].as_array().cloned().unwrap_or_default();
+        self.set_up = marker["setUp"] == true;
         let failed = marker["failed"].as_array().cloned().unwrap_or_default();
         for mut failure in failed.iter().filter_map(Failure::of) {
             if !failure.retried() {
@@ -928,6 +956,7 @@ impl Run {
             "launcherConfig": text_of(&from.launcher_config),
             "failed": failed,
             "skipped": skipped,
+            "setUp": self.set_up,
         });
         write_atomically(&self.home.join(MARKER), marker.to_string().as_bytes())?;
         sync_dir(&self.home);
@@ -1169,10 +1198,21 @@ pub fn migrated_from(to: &HomeLayout) -> Option<PathBuf> {
     Some(PathBuf::from(marker.get("agent")?.as_str()?))
 }
 
-/// [`migrated_from`] for the embedded Gentle Shell's home, when it is the
-/// one chosen.
-pub fn embedded_migrated_from() -> Option<PathBuf> {
-    migrated_from(&embedded_layout()?)
+/// Whether the home `to` was filled from one set up then (its settings
+/// listed gentle-engram, or it had a setup record), as its migration
+/// recorded it: the previous home is never read again (it may be gone or
+/// changed since). A marker written before that was recorded says no.
+pub fn migrated_set_up(to: &HomeLayout) -> bool {
+    let marker = to.launcher_config.parent().map(|home| home.join(MARKER));
+    marker
+        .and_then(|marker| read_json(&marker))
+        .is_some_and(|m| m["setUp"] == true)
+}
+
+/// [`migrated_set_up`] for the embedded Gentle Shell's home, when it is
+/// the one chosen.
+pub fn embedded_migrated_set_up() -> bool {
+    embedded_layout().is_some_and(|to| migrated_set_up(&to))
 }
 
 /// Append to `copy`, a conversation's copy, the complete lines its source

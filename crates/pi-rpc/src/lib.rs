@@ -27,9 +27,9 @@ pub use home::{
 };
 pub use login::{AuthEvent, AuthPrompt, LoginHelper, LoginMessage, PromptOption, ProviderInfo};
 pub use migrate::{
-    HomeLayout, Migration, embedded_migrated_from, migrate_embedded_home, migrate_home,
+    HomeLayout, Migration, embedded_migrated_set_up, migrate_embedded_home, migrate_home,
     migrate_home_within, migrated_from, migrated_session, migrated_session_from,
-    migrated_session_in,
+    migrated_session_in, migrated_set_up,
 };
 
 pub use job::contain;

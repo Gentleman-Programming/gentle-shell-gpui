@@ -1150,12 +1150,11 @@ mod tests {
                     home_dir: Some(new.agent.clone()),
                 }),
             };
-            let migrated_from = pi_rpc::migrated_from(new);
             let (status, fix) = gentle::check_setup_in(
                 &Ok(launcher),
                 &words,
                 &new.launcher_config,
-                migrated_from.as_deref(),
+                pi_rpc::migrated_set_up(new),
             );
             row(Setup, status, fix, false, true, &words)
         };
@@ -1164,6 +1163,17 @@ mod tests {
         // settings came along.
         let (old, new) = (layout("linked"), layout("linked-new"));
         write(&old.agent.join("settings.json"), engram);
+        let check = setup(&old, &new);
+        assert!(matches!(check.status, Status::Outdated(_)), "{check:?}");
+        assert_eq!((check.need, check.fix), (Need::Recommended, Fix::Auto));
+        // That home is later removed, or drops gentle-engram: the new one
+        // is unchanged, so it still counts as set up.
+        std::fs::remove_dir_all(dir.join("linked")).unwrap();
+        assert_eq!(setup(&old, &new).need, Need::Recommended);
+        let (old, new) = (layout("dropped"), layout("dropped-new"));
+        write(&old.agent.join("settings.json"), engram);
+        pi_rpc::migrate_home(&old, &new).unwrap();
+        write(&old.agent.join("settings.json"), r#"{"packages":[]}"#);
         let check = setup(&old, &new);
         assert!(matches!(check.status, Status::Outdated(_)), "{check:?}");
         assert_eq!((check.need, check.fix), (Need::Recommended, Fix::Auto));

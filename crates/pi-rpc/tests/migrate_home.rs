@@ -10,7 +10,7 @@ use std::time::SystemTime;
 
 use pi_rpc::{
     HomeLayout, migrate_home, migrate_home_within, migrated_from, migrated_session_from,
-    migrated_session_in,
+    migrated_session_in, migrated_set_up,
 };
 use serde_json::{Value, json};
 
@@ -588,6 +588,9 @@ fn the_home_it_came_from_is_known_once_migrated() {
     migrate_home(&old, &new).unwrap();
 
     assert_eq!(migrated_from(&new), Some(old.agent.clone()));
+    // Recorded then: the old home may go away later.
+    std::fs::remove_dir_all(&old.agent).unwrap();
+    assert!(migrated_set_up(&new));
 }
 
 #[test]
