@@ -256,8 +256,13 @@ const walk = (dir, rel) => {
 walk(process.argv[1], "");
 process.stdout.write(lines.sort().join("\n") + "\n");' "$(native "$1")"
 }
-if [[ "$pack_status" == 0 && "$status" == 0 && "$stdout" == "$(cd "$scratch/round-trip/out" && pwd)/shell" ]] \
-  && diff <(tree_of "$scratch/src/shell") <(tree_of "$scratch/round-trip/out/shell") >&2; then
+# Each tree into a file, its exit checked and payload.json required, so a
+# walker that fails on both sides can't pass as two equal empty trees.
+tree_ok=0
+tree_of "$scratch/src/shell" >"$scratch/tree-src" && tree_of "$scratch/round-trip/out/shell" >"$scratch/tree-out" \
+  && grep -qx 'payload.json: .*' "$scratch/tree-src" && tree_ok=1
+if [[ "$pack_status" == 0 && "$status" == 0 && "$tree_ok" == 1 && "$stdout" == "$(cd "$scratch/round-trip/out" && pwd)/shell" ]] \
+  && diff "$scratch/tree-src" "$scratch/tree-out" >&2; then
   pass "pack and unpack round trip"
 else
   fail "pack and unpack round trip: pack exit $pack_status, unpack exit $status, printed '$stdout'"
