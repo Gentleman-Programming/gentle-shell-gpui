@@ -11,7 +11,10 @@
 //! the folder it opens on while nothing is typed.
 //! On a machine running `gentle-shell-server` ([`ExplorerView::remote`]) it
 //! browses that machine's folders through its connection instead, and
-//! opening a folder starts a session there.
+//! opening a folder starts a session there. Opened for a tab working on
+//! that machine, it starts in the tab's folder there and also offers to
+//! show another folder in the tab's Files and Git
+//! ([`ExplorerEvent::ShowInTab`]).
 
 use crate::shared::button::ActionButton;
 use std::collections::HashSet;
@@ -26,7 +29,7 @@ use gpui_kit::*;
 
 use gentle_core::backend::Backend;
 use gentle_core::explorer::{
-    Entry, distro_crumbs, typed_parent, typed_path, typed_remote_path, visible,
+    Entry, distro_crumbs, local_crumbs, typed_parent, typed_path, typed_remote_path, visible,
 };
 
 use crate::shared::ui;
@@ -43,6 +46,8 @@ pub enum ExplorerEvent {
     /// Open a terminal tab in this folder's workspace.
     OpenTerminal(PathBuf),
     OpenFile(PathBuf),
+    /// Show this folder of the remote machine in the tab's Files and Git.
+    ShowInTab(PathBuf),
     Close,
 }
 
@@ -52,6 +57,8 @@ impl EventEmitter<ExplorerEvent> for ExplorerView {}
 struct RemoteMachine {
     fingerprint: String,
     name: String,
+    /// Opened for a tab working there: it offers to show a folder in it.
+    for_tab: bool,
 }
 
 pub struct ExplorerView {
@@ -126,14 +133,21 @@ impl ExplorerView {
     }
 
     /// Browses the folders of the machine whose key is `fingerprint`, called
-    /// `name`, from its home; opening one starts a session there.
+    /// `name`, from its home; opening one starts a session there. With
+    /// `tab`, the folder there a tab shows, from that folder instead, also
+    /// offering to show the folder shown in that tab.
     pub fn remote(
         fingerprint: String,
         name: String,
+        tab: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let remote = RemoteMachine { fingerprint, name };
+        let remote = RemoteMachine {
+            fingerprint,
+            name,
+            for_tab: tab.is_some(),
+        };
         let mut this = Self::empty(
             PathBuf::new(),
             Vec::new(),
@@ -142,7 +156,7 @@ impl ExplorerView {
             window,
             cx,
         );
-        this.list_remote("~".into(), None, window, cx);
+        this.list_remote(tab.unwrap_or_else(|| "~".into()), None, window, cx);
         this
     }
 
@@ -612,17 +626,10 @@ impl ExplorerView {
                     .into_iter()
                     .map(|crumb| (crumb.label, PathBuf::from(crumb.path)))
                     .collect(),
-                None => {
-                    let mut path = PathBuf::new();
-                    self.dir
-                        .components()
-                        .map(|component| {
-                            path.push(component);
-                            let label = component.as_os_str().to_string_lossy().into_owned();
-                            (label, path.clone())
-                        })
-                        .collect()
-                }
+                None => local_crumbs(&self.dir)
+                    .into_iter()
+                    .map(|crumb| (crumb.label, PathBuf::from(crumb.path)))
+                    .collect(),
             };
         let full = SharedString::from(self.display_path(&self.dir).display().to_string());
         let current = crumbs.pop().map(|(label, path)| {
@@ -984,6 +991,32 @@ impl Render for ExplorerView {
             ("Ctrl", "Alt")
         };
         let remote = self.remote.as_ref().map(|machine| machine.name.clone());
+        let for_tab = self.remote.as_ref().is_some_and(|machine| machine.for_tab);
+        let show_in_tab = remote.as_ref().filter(|_| for_tab).map(|name| {
+            ActionButton::new("explorer-show-in-tab")
+                .primary()
+                .xsmall()
+                .flex_none()
+                .debug_selector(|| "explorer-show-in-tab".into())
+                .icon(Icon::new(IconName::Folder))
+                .label(crate::shared::language::text(cx, "explorer.show_in_tab"))
+                .tooltip(
+                    crate::shared::language::text(cx, "explorer.show_in_tab_tip")
+                        .replace("{}", name),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if !this.dir.as_os_str().is_empty() {
+                        cx.emit(ExplorerEvent::ShowInTab(this.dir.clone()))
+                    }
+                }))
+        });
+        let open_here = ActionButton::new("explorer-open-agent");
+        // One primary action: showing the folder in the tab, when offered.
+        let open_here = if for_tab {
+            open_here.ghost()
+        } else {
+            open_here.primary()
+        };
         let open_tip = match &remote {
             Some(name) => {
                 crate::shared::language::text(cx, "explorer.open_tip_remote").replace("{}", name)
@@ -1023,9 +1056,9 @@ impl Render for ExplorerView {
                     )
                     .child(self.render_crumbs(cx))
                     .children(self.render_switch(cx))
+                    .children(show_in_tab)
                     .child(
-                        ActionButton::new("explorer-open-agent")
-                            .primary()
+                        open_here
                             .xsmall()
                             .flex_none()
                             .debug_selector(|| "explorer-open-agent".into())

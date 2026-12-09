@@ -1,5 +1,7 @@
-//! Engram's HTTP protocol, pure side: the observation model, decoding API
-//! answers and percent-encoding query values. The app does the requests.
+//! Engram's HTTP protocol, pure side: the observation model and decoding API
+//! answers. The app does the requests (their paths are
+//! `pi_rpc::remote::relay::EngramRead`'s, the same here and on another
+//! machine).
 //! Also what gentle-engram's session status points at ([`status_target`]).
 
 use serde::Deserialize;
@@ -26,18 +28,6 @@ pub struct Observation {
     pub updated_at: String,
 }
 
-pub fn encode(value: &str) -> String {
-    value
-        .bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (b as char).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
-}
-
 pub fn parse_observations(value: serde_json::Value) -> Vec<Observation> {
     match value {
         serde_json::Value::Array(items) => items
@@ -46,6 +36,38 @@ pub fn parse_observations(value: serde_json::Value) -> Vec<Observation> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// One of Engram's projects as `/projects` lists it: its name and how many
+/// memories (observations) it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectSummary {
+    pub name: String,
+    pub memories: u64,
+}
+
+/// `/projects`' answer (`{"projects":[{"name":…,"observation_count":…}]}`):
+/// the projects with a name, most memories first, then by name. A project
+/// without a count has none; an answer without the list lists none.
+pub fn parse_projects(value: serde_json::Value) -> Vec<ProjectSummary> {
+    let mut projects: Vec<ProjectSummary> = value["projects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|project| {
+            let name = project["name"].as_str().filter(|name| !name.is_empty())?;
+            Some(ProjectSummary {
+                name: name.to_string(),
+                memories: project["observation_count"].as_u64().unwrap_or(0),
+            })
+        })
+        .collect();
+    projects.sort_by(|a, b| {
+        b.memories
+            .cmp(&a.memories)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    projects
 }
 
 /// Observations the Memory screen adds per step while browsing with an
@@ -264,9 +286,40 @@ pub fn state_text(state: &str) -> Option<(&'static str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ContentSection, MemoryTarget, SectionKind, encode, parse_observations, parse_sections,
-        recent_page, state_text, status_target,
+        ContentSection, MemoryTarget, ProjectSummary, SectionKind, parse_observations,
+        parse_projects, parse_sections, recent_page, state_text, status_target,
     };
+
+    /// `/projects` lists each project with its memory count, most memories
+    /// first (ties by name); a project without a name is left out, one
+    /// without a count has none, and an answer without the list lists none.
+    #[test]
+    fn projects_parse_most_memories_first() {
+        let value = serde_json::json!({"count": 5, "projects": [
+            {"name": "shop", "observation_count": 3, "session_count": 1,
+             "prompt_count": 2, "directories": ["/w/shop"]},
+            {"name": "gentle-ai", "observation_count": 14092},
+            {"name": "api", "observation_count": 3},
+            {"name": "empty"},
+            {"observation_count": 9},
+            {"name": "", "observation_count": 9},
+        ]});
+        let project = |name: &str, memories| ProjectSummary {
+            name: name.into(),
+            memories,
+        };
+        assert_eq!(
+            parse_projects(value),
+            [
+                project("gentle-ai", 14092),
+                project("api", 3),
+                project("shop", 3),
+                project("empty", 0),
+            ]
+        );
+        assert!(parse_projects(serde_json::json!({"error": "x"})).is_empty());
+        assert!(parse_projects(serde_json::json!([{"name": "shop"}])).is_empty());
+    }
 
     #[test]
     fn known_states_map_to_text_keys_with_what_follows_the_word() {
@@ -355,11 +408,6 @@ mod tests {
         // Exactly a page, or less, is the end.
         assert_eq!(ids(recent_page(rows(2), 2)), (vec![1, 2], false));
         assert_eq!(ids(recent_page(rows(1), 2)), (vec![1], false));
-    }
-
-    #[test]
-    fn query_values_are_percent_encoded() {
-        assert_eq!(encode("/Users/a b/c&d"), "%2FUsers%2Fa%20b%2Fc%26d");
     }
 
     #[test]

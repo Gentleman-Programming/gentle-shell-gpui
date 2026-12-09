@@ -30,9 +30,13 @@
 
 mod bridge;
 mod dictation;
+mod engram;
+mod exec;
+mod files;
 mod host;
 mod hub;
 mod local;
+mod login;
 mod notify;
 mod pairing;
 mod paths;
@@ -42,6 +46,8 @@ mod rpc;
 mod saved;
 mod service;
 mod tailnet;
+#[cfg(unix)]
+mod terminal;
 mod web;
 
 use std::process::ExitCode;

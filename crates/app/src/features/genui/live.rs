@@ -177,7 +177,8 @@ pub fn todo_records(tasks: &[TodoTask]) -> Value {
 fn read(source: Source, live: &Live, workspace: &Path) -> Result<Value, String> {
     match source {
         Source::GitStatus => {
-            let snapshot = git::snapshot(workspace).ok_or("not a git repository")?;
+            let snapshot =
+                git::snapshot(&git::Folder::here(workspace)).ok_or("not a git repository")?;
             Ok(Value::Array(
                 snapshot
                     .files
@@ -195,7 +196,7 @@ fn read(source: Source, live: &Live, workspace: &Path) -> Result<Value, String> 
             ))
         }
         Source::GitLog => {
-            let top = git::toplevel(workspace).ok_or("not a git repository")?;
+            let top = git::toplevel(&git::Folder::here(workspace)).ok_or("not a git repository")?;
             let history = git::history(&top, &git::Scope::Head, 50).ok_or("git log failed")?;
             Ok(Value::Array(
                 history
