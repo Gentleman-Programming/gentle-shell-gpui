@@ -552,6 +552,7 @@ mod tests {
                     pane_mode_focus: cx.focus_handle(),
                     leader: None,
                     selected_machine: None,
+                    tab_remote_roots: HashMap::new(),
                     which_key: None,
                     tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                     closed: vec![closed],

@@ -134,7 +134,7 @@ mod tests {
     /// folder, and says when that folder is gone.
     #[test]
     fn branches_in_other_worktrees_against_temp_repo() {
-        use crate::features::git::{add_worktree, run, toplevel};
+        use crate::features::git::{Folder, add_worktree, run, toplevel};
         if pi_rpc::command("git").arg("--version").output().is_err() {
             return;
         }
@@ -147,14 +147,14 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let sh = |args: &[&str]| run(&dir, args).unwrap();
+        let sh = |args: &[&str]| run(&Folder::here(&dir), args).unwrap();
         sh(&["init", "-q", "-b", "main"]);
         sh(&["config", "user.email", "t@example.com"]);
         sh(&["config", "user.name", "T"]);
         sh(&["config", "commit.gpgsign", "false"]);
         sh(&["commit", "-q", "--allow-empty", "-m", "first"]);
         sh(&["branch", "plain"]);
-        let top = toplevel(&dir).unwrap();
+        let top = toplevel(&Folder::here(&dir)).unwrap();
         let login = add_worktree(&top, "login", true).unwrap();
         let gone = add_worktree(&top, "gone", true).unwrap();
         std::fs::remove_dir_all(&gone).unwrap();
@@ -170,7 +170,7 @@ mod tests {
         // From the linked worktree, the main one's branch is the one elsewhere.
         let from_login = list_branches(&login);
         let main = from_login.iter().find(|b| b.name == "main").unwrap();
-        assert_eq!(main.worktree.as_deref(), Some(top.as_path()));
+        assert_eq!(main.worktree.as_deref(), Some(top.path()));
 
         let _ = std::fs::remove_dir_all(login.parent().unwrap());
         let _ = std::fs::remove_dir_all(&dir);
