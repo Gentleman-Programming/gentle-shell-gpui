@@ -462,6 +462,16 @@ function problems(noun: string) {
 	};
 }
 
+/**
+ * An option's value: what the answer carries back, so it is cut like an answer
+ * (MAX.text, the app's MAX_VALUE), not like an id. Options given as plain
+ * strings are their own label too, and cutting them cuts what people read.
+ */
+function optionValue(value: unknown): string | undefined {
+	const text = typeof value === "number" ? String(value) : typeof value === "string" ? value.trim() : "";
+	return text === "" ? undefined : Array.from(text).slice(0, MAX.text).join("");
+}
+
 /** A trimmed non-empty string or a number, cut to MAX.id. */
 function idText(value: unknown): string | undefined {
 	const id = typeof value === "number" ? String(value) : typeof value === "string" ? value.trim() : "";
@@ -686,7 +696,7 @@ function normalizeForm(raw: unknown): Json {
 		const type = f.type === undefined || f.type === null ? "text" : lower(f.type);
 		if (!FIELD_TYPES.includes(type)) return fail(`field "${id}": unknown type ${JSON.stringify(f.type)} (one of ${FIELD_TYPES.join(", ")})`);
 		const options = list(f.options).slice(0, LIMITS.options).flatMap((o) => {
-			const value = isObject(o) ? idText(o.value) : idText(o);
+			const value = isObject(o) ? optionValue(o.value) : optionValue(o);
 			// Labels are questions and answers people read whole (the app's limit too).
 			return value === undefined ? [] : [{ value, label: (isObject(o) && optionalText(o.label, MAX.text)) || value }];
 		});

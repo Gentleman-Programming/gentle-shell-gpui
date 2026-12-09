@@ -419,7 +419,9 @@ fn a_deep_path_shows_the_whole_current_folder_dropping_the_first_crumbs(cx: &mut
     }
     deep.push("the-current-folder");
     std::fs::create_dir_all(&deep).unwrap();
-    let last = deep.components().count() - 1;
+    // One crumb less than components on Windows: the drive prefix and the
+    // root merge into a single `C:\` crumb.
+    let last = gentle_core::explorer::local_crumbs(&deep).len() - 1;
     let current: &'static str = Box::leak(format!("explorer-crumb-{last}").into_boxed_str());
     let (view, cx) = open(cx, deep);
 

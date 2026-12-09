@@ -3,13 +3,15 @@
 //! send, driven by simulated clicks.
 
 mod conversation_only;
+mod remote_profiles;
+mod remote_resume;
 
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use gentle_core::commands::Screen;
-use gpui_kit::component::input::Position;
+use gpui_kit::component::input::{BufferPoint, DisplayPoint, Position, RopeExt as _};
 use gpui_kit::{
     AppContext as _, Context, Entity, FileDropEvent, InteractiveElement as _, IntoElement,
     Modifiers, MouseButton, ParentElement as _, Render, StatefulInteractiveElement as _,
@@ -4201,6 +4203,175 @@ fn arrows_recall_sent_prompts_and_return_to_the_draft(cx: &mut TestAppContext) {
     assert_eq!(composer(cx), "second\nline two");
     cx.simulate_keystrokes("down");
     assert_eq!(composer(cx), "draft");
+}
+
+/// The visual row the caret sits on, as the composer's width-aware display
+/// map reports it: a wrapped draft has more rows than logical lines.
+fn caret_visual_row(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> usize {
+    view.read_with(cx, |view, cx| {
+        let composer = view.composer.read(cx);
+        let point = composer.text().offset_to_point(composer.cursor());
+        composer
+            .display_map()
+            .buffer_pos_to_display_pos(BufferPoint::new(point.row, point.column))
+            .row
+    })
+}
+
+/// #599: a draft that wraps by width onto several visual rows keeps ↑/↓ for
+/// the caret: only the first visual row recalls an older prompt, only the
+/// last walks back toward the draft. The logical line stays 0 throughout.
+#[gpui::test]
+fn arrows_move_the_caret_through_a_wrapped_draft(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, _| view.prompt_history.record("previous prompt"));
+    let draft = "word ".repeat(120);
+    cx.update(|window, cx| {
+        let composer = view.read(cx).composer.clone();
+        composer.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.set_value(draft.clone(), window, cx);
+        });
+    });
+    cx.run_until_parked();
+    let rows = view.read_with(cx, |view, cx| {
+        view.composer.read(cx).display_map().display_row_count()
+    });
+    assert!(rows >= 3, "the draft must wrap onto several rows: {rows}");
+
+    // The caret a few characters into the last visual row, as the issue's
+    // repro puts it in the middle of the last visible line.
+    let position = view.read_with(cx, |view, cx| {
+        let composer = view.composer.read(cx);
+        let start = composer
+            .display_map()
+            .display_pos_to_buffer_pos(DisplayPoint::new(rows - 1, 0));
+        let offset = composer.text().line_start_offset(start.line) + start.col + 3;
+        composer.text().offset_to_position(offset)
+    });
+    cx.update(|window, cx| {
+        let composer = view.read(cx).composer.clone();
+        composer.update(cx, |state, cx| {
+            state.set_cursor_position(position, window, cx)
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(caret_visual_row(&view, cx), rows - 1);
+
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    assert_eq!(
+        composer_text(&view, cx),
+        draft,
+        "↑ on a wrapped row moves the caret, it does not recall"
+    );
+    assert_eq!(caret_visual_row(&view, cx), rows - 2);
+
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), draft, "↓ moves the caret back");
+    assert_eq!(caret_visual_row(&view, cx), rows - 1);
+
+    // Up to the first visual row, then ↑ recalls; ↓ returns to the draft.
+    for _ in 1..rows {
+        cx.simulate_keystrokes("up");
+        cx.run_until_parked();
+    }
+    assert_eq!(caret_visual_row(&view, cx), 0);
+    assert_eq!(composer_text(&view, cx), draft);
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "previous prompt");
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), draft);
+    assert_eq!(sent_prompts(&view, cx), 0);
+}
+
+/// #599 mirror: while browsing a recalled prompt that wraps, ↓ on a row
+/// that is not the last moves the caret; only the last visual row walks
+/// back toward the draft.
+#[gpui::test]
+fn down_keeps_editing_a_wrapped_recalled_prompt(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let recalled = "echo ".repeat(120);
+    view.update(cx, |view, _| view.prompt_history.record(&recalled));
+    type_in_composer(&view, cx, "draft");
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), recalled.trim());
+    let rows = view.read_with(cx, |view, cx| {
+        view.composer.read(cx).display_map().display_row_count()
+    });
+    assert!(rows >= 3, "the recalled prompt must wrap: {rows}");
+
+    // Caret on the first visual row of the recalled prompt.
+    cx.update(|window, cx| {
+        let composer = view.read(cx).composer.clone();
+        composer.update(cx, |state, cx| {
+            state.set_cursor_position(Position::new(0, 0), window, cx)
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(caret_visual_row(&view, cx), 0);
+
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert_eq!(
+        composer_text(&view, cx),
+        recalled.trim(),
+        "↓ on a wrapped row moves the caret, it does not recall"
+    );
+    assert_eq!(caret_visual_row(&view, cx), 1);
+
+    // To the last row, then ↓ returns to the draft.
+    for _ in 2..rows {
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+    }
+    assert_eq!(caret_visual_row(&view, cx), rows - 1);
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "draft");
+    assert_eq!(sent_prompts(&view, cx), 0);
+}
+
+/// #599: a caret walked up to the end of the first visual row — a soft-wrap
+/// boundary, drawn on the first row — still recalls with ↑.
+#[gpui::test]
+fn up_recalls_from_the_end_of_the_first_wrapped_row(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, _| view.prompt_history.record("previous prompt"));
+    let draft = "word ".repeat(120);
+    type_in_composer(&view, cx, &draft);
+    let rows = view.read_with(cx, |view, cx| {
+        view.composer.read(cx).display_map().display_row_count()
+    });
+    assert!(rows >= 3, "the draft must wrap onto several rows: {rows}");
+
+    // Walk up from the end of the draft: the remembered column is the far
+    // right, so each press lands at the end of the row above.
+    for _ in 1..rows {
+        cx.simulate_keystrokes("up");
+        cx.run_until_parked();
+    }
+    let painted = view.read_with(cx, |view, cx| {
+        let composer = view.composer.read(cx);
+        let (caret, line_height) = composer.cursor_layout().expect("the composer was drawn");
+        let text = composer.text_bounds().expect("the composer was drawn");
+        gentle_core::composer_rows::row_from_bounds(
+            f32::from(caret.top()),
+            f32::from(text.top()),
+            f32::from(line_height),
+        )
+    });
+    assert_eq!(painted, Some(0), "the caret is drawn on the first row");
+    assert_eq!(composer_text(&view, cx), draft);
+
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "previous prompt");
+    assert_eq!(sent_prompts(&view, cx), 0);
 }
 
 /// The tab with the app's Esc binding (`session::Abort`), the composer

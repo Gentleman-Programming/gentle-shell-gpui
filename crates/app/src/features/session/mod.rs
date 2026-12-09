@@ -995,6 +995,15 @@ impl SessionView {
             .collect()
     }
 
+    /// The session's model as its agent last reported it: provider, id and
+    /// name.
+    pub fn current_model(&self) -> Option<(String, String, String)> {
+        self.models
+            .current
+            .as_ref()
+            .map(|m| (m.provider.clone(), m.id.clone(), m.name.clone()))
+    }
+
     /// Whether the session's Agents window is open.
     pub fn agents_panel_open(&self) -> bool {
         self.agents_panel.open

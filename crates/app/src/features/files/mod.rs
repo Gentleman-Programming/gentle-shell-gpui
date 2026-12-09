@@ -31,7 +31,13 @@ use gpui_kit::{
     Context, Hsla, IntoElement, ParentElement as _, Render, SharedString, Styled as _, Window,
 };
 
+use crate::features::git::Folder;
 use crate::shared::ui;
+
+/// Changes or Branches finished a Git action of its own in the work tree at
+/// this folder (here or on another machine), which may have moved its
+/// history or HEAD; emitted whether or not the action succeeded.
+pub struct GitRan(pub Folder);
 
 /// A row dragged out of the file tree, the payload the agent tab takes
 /// (S12): dropped on one it attaches like a path dropped from Finder, so a

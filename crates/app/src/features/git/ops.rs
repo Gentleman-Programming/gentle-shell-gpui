@@ -3,25 +3,28 @@
 //! remotes, Git LFS, and finishing or abandoning a command git stopped in.
 //! Each returns git's own message on failure.
 
-use std::path::Path;
-
 use gentle_core::git::ops::{
     CommitFile, InProgress, PullMode, ResetMode, diff_tree_args, parse_commit_files,
 };
 
-use super::{git, run};
+use super::{Folder, git, run};
 
 /// Fetch every remote, dropping remote branches deleted there.
-pub fn fetch_all(toplevel: &Path) -> Result<(), String> {
+pub fn fetch_all(toplevel: &Folder) -> Result<(), String> {
     run(toplevel, &["fetch", "--all", "--prune"]).map(drop)
 }
 
-pub fn pull(toplevel: &Path, mode: PullMode) -> Result<(), String> {
+pub fn pull(toplevel: &Folder, mode: PullMode) -> Result<(), String> {
     run(toplevel, mode.args()).map(drop)
 }
 
 /// A new branch at `at`; `checkout` switches to it as well.
-pub fn create_branch(toplevel: &Path, name: &str, at: &str, checkout: bool) -> Result<(), String> {
+pub fn create_branch(
+    toplevel: &Folder,
+    name: &str,
+    at: &str,
+    checkout: bool,
+) -> Result<(), String> {
     let name = valid_name(toplevel, name, true)?;
     if checkout {
         run(toplevel, &["switch", "-c", &name, at]).map(drop)
@@ -31,7 +34,7 @@ pub fn create_branch(toplevel: &Path, name: &str, at: &str, checkout: bool) -> R
 }
 
 /// A lightweight tag at `at`, or an annotated one when `message` isn't blank.
-pub fn create_tag(toplevel: &Path, name: &str, at: &str, message: &str) -> Result<(), String> {
+pub fn create_tag(toplevel: &Folder, name: &str, at: &str, message: &str) -> Result<(), String> {
     let name = valid_name(toplevel, name, false)?;
     let message = message.trim();
     if message.is_empty() {
@@ -42,7 +45,7 @@ pub fn create_tag(toplevel: &Path, name: &str, at: &str, message: &str) -> Resul
 }
 
 /// `name` trimmed, once git accepts it as a branch (or tag) name.
-fn valid_name(toplevel: &Path, name: &str, branch: bool) -> Result<String, String> {
+fn valid_name(toplevel: &Folder, name: &str, branch: bool) -> Result<String, String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("Write a name first".into());
@@ -64,18 +67,18 @@ fn valid_name(toplevel: &Path, name: &str, branch: bool) -> Result<String, Strin
 }
 
 /// Switch to a local branch.
-pub fn switch(toplevel: &Path, branch: &str) -> Result<(), String> {
+pub fn switch(toplevel: &Folder, branch: &str) -> Result<(), String> {
     run(toplevel, &["switch", branch]).map(drop)
 }
 
 /// Check out a commit on a detached HEAD.
-pub fn checkout_detached(toplevel: &Path, hash: &str) -> Result<(), String> {
+pub fn checkout_detached(toplevel: &Folder, hash: &str) -> Result<(), String> {
     run(toplevel, &["switch", "--detach", hash]).map(drop)
 }
 
 /// Apply `hash`'s changes as a new commit on HEAD; a merge takes its first
 /// parent's side.
-pub fn cherry_pick(toplevel: &Path, hash: &str, merge: bool) -> Result<(), String> {
+pub fn cherry_pick(toplevel: &Folder, hash: &str, merge: bool) -> Result<(), String> {
     let mut args = vec!["cherry-pick"];
     if merge {
         args.extend(["-m", "1"]);
@@ -85,7 +88,7 @@ pub fn cherry_pick(toplevel: &Path, hash: &str, merge: bool) -> Result<(), Strin
 }
 
 /// A new commit undoing `hash`; a merge is undone against its first parent.
-pub fn revert(toplevel: &Path, hash: &str, merge: bool) -> Result<(), String> {
+pub fn revert(toplevel: &Folder, hash: &str, merge: bool) -> Result<(), String> {
     let mut args = vec!["revert", "--no-edit"];
     if merge {
         args.extend(["-m", "1"]);
@@ -95,12 +98,12 @@ pub fn revert(toplevel: &Path, hash: &str, merge: bool) -> Result<(), String> {
 }
 
 /// Move the current branch to `hash`.
-pub fn reset(toplevel: &Path, hash: &str, mode: ResetMode) -> Result<(), String> {
+pub fn reset(toplevel: &Folder, hash: &str, mode: ResetMode) -> Result<(), String> {
     run(toplevel, &["reset", mode.flag(), hash]).map(drop)
 }
 
 /// Replace HEAD's message, leaving its changes (and the index) alone.
-pub fn reword_head(toplevel: &Path, message: &str) -> Result<(), String> {
+pub fn reword_head(toplevel: &Folder, message: &str) -> Result<(), String> {
     let message = message.trim();
     if message.is_empty() {
         return Err("Write a message first".into());
@@ -109,17 +112,17 @@ pub fn reword_head(toplevel: &Path, message: &str) -> Result<(), String> {
 }
 
 /// A commit's full message.
-pub fn message(toplevel: &Path, hash: &str) -> Option<String> {
+pub fn message(toplevel: &Folder, hash: &str) -> Option<String> {
     git(toplevel, &["log", "-1", "--format=%B", hash]).map(|m| m.trim_end().to_string())
 }
 
 /// The files `hash` changed against its first parent.
-pub fn commit_files(toplevel: &Path, hash: &str, parent: Option<&str>) -> Vec<CommitFile> {
+pub fn commit_files(toplevel: &Folder, hash: &str, parent: Option<&str>) -> Vec<CommitFile> {
     let read = |kind| git(toplevel, &diff_tree_args(kind, hash, parent)).unwrap_or_default();
     parse_commit_files(&read("--name-status"), &read("--numstat"))
 }
 
-pub fn add_remote(toplevel: &Path, name: &str, url: &str) -> Result<(), String> {
+pub fn add_remote(toplevel: &Folder, name: &str, url: &str) -> Result<(), String> {
     let (name, url) = (name.trim(), url.trim());
     if name.is_empty() || url.is_empty() {
         return Err("Write the remote's name and URL".into());
@@ -128,16 +131,16 @@ pub fn add_remote(toplevel: &Path, name: &str, url: &str) -> Result<(), String> 
 }
 
 /// Push one tag to `remote`.
-pub fn push_tag(toplevel: &Path, remote: &str, tag: &str) -> Result<(), String> {
+pub fn push_tag(toplevel: &Folder, remote: &str, tag: &str) -> Result<(), String> {
     run(toplevel, &["push", remote, &format!("refs/tags/{tag}")]).map(drop)
 }
 
-pub fn delete_tag(toplevel: &Path, tag: &str) -> Result<(), String> {
+pub fn delete_tag(toplevel: &Folder, tag: &str) -> Result<(), String> {
     run(toplevel, &["tag", "-d", "--", tag]).map(drop)
 }
 
 /// Git LFS is installed for this repository's git.
-pub fn lfs_available(toplevel: &Path) -> bool {
+pub fn lfs_available(toplevel: &Folder) -> bool {
     git(toplevel, &["lfs", "version"]).is_some()
 }
 
@@ -165,7 +168,7 @@ impl Lfs {
     }
 }
 
-pub fn lfs(toplevel: &Path, op: Lfs, remote: Option<&str>) -> Result<(), String> {
+pub fn lfs(toplevel: &Folder, op: Lfs, remote: Option<&str>) -> Result<(), String> {
     match op {
         Lfs::Checkout => run(toplevel, &["lfs", "checkout"]),
         Lfs::Pull => run(toplevel, &["lfs", "pull"]),
@@ -178,11 +181,11 @@ pub fn lfs(toplevel: &Path, op: Lfs, remote: Option<&str>) -> Result<(), String>
     .map(drop)
 }
 
-pub fn continue_in_progress(toplevel: &Path, op: InProgress) -> Result<(), String> {
+pub fn continue_in_progress(toplevel: &Folder, op: InProgress) -> Result<(), String> {
     run(toplevel, &op.continue_args()).map(drop)
 }
 
-pub fn abort_in_progress(toplevel: &Path, op: InProgress) -> Result<(), String> {
+pub fn abort_in_progress(toplevel: &Folder, op: InProgress) -> Result<(), String> {
     run(toplevel, &op.abort_args()).map(drop)
 }
 
@@ -190,17 +193,17 @@ pub fn abort_in_progress(toplevel: &Path, op: InProgress) -> Result<(), String> 
 mod tests {
     use super::*;
 
-    fn repo() -> Option<std::path::PathBuf> {
+    fn repo() -> Option<Folder> {
         pi_rpc::command("git").arg("--version").output().ok()?;
-        let dir = std::env::temp_dir().join(format!(
+        let dir = Folder::here(std::env::temp_dir().join(format!(
             "gentle-git-ops-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        )));
+        std::fs::create_dir_all(dir.path()).unwrap();
         let git = |args: &[&str]| run(&dir, args).unwrap();
         git(&["init", "-q", "-b", "main"]);
         git(&["config", "user.email", "t@example.com"]);
@@ -209,7 +212,7 @@ mod tests {
         Some(dir)
     }
 
-    fn commit(dir: &Path, file: &str, text: &str, subject: &str) -> String {
+    fn commit(dir: &Folder, file: &str, text: &str, subject: &str) -> String {
         std::fs::write(dir.join(file), text).unwrap();
         run(dir, &["add", "--", file]).unwrap();
         run(dir, &["commit", "-q", "-m", subject]).unwrap();
@@ -266,6 +269,6 @@ mod tests {
         // The root commit compares with nothing.
         assert_eq!(commit_files(&dir, &base, None)[0].status, 'A');
 
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir.path());
     }
 }
