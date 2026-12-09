@@ -338,12 +338,31 @@ impl SessionView {
         })
     }
 
-    /// The strip's tiles: numbered image thumbnails, then the files in the
-    /// same tile, each with its ×.
+    /// What waits beside the text: the quote cards, then the strip's tiles
+    /// (numbered image thumbnails, then the files in the same tile), each
+    /// with its ×.
     fn render_attachments(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if self.attachments.is_empty() && self.files.is_empty() && self.pasted.is_empty() {
+        if self.attachments.is_empty()
+            && self.files.is_empty()
+            && self.pasted.is_empty()
+            && self.quotes.is_empty()
+        {
             return None;
         }
+        let quotes = self.quotes.iter().enumerate().map(|(ix, text)| {
+            quote_card(text)
+                .debug_selector(move || format!("composer-quote-{ix}"))
+                .child(
+                    remove_button(
+                        ("quote-remove", ix),
+                        "session.composer.remove_quote",
+                        cx.listener(move |this, _, _, cx| this.remove_quote(ix, cx)),
+                    )
+                    .debug_selector(move || format!("quote-remove-{ix}")),
+                )
+        });
+        let tiles =
+            !(self.attachments.is_empty() && self.files.is_empty() && self.pasted.is_empty());
         let images: Vec<_> = self
             .attachments
             .iter()
@@ -359,6 +378,7 @@ impl SessionView {
                 .child(
                     remove_button(
                         ("attachment-remove", ix),
+                        "session.composer.remove",
                         cx.listener(move |this, _, window, cx| {
                             this.remove_attachment(ix, window, cx)
                         }),
@@ -379,6 +399,7 @@ impl SessionView {
                 .child(
                     remove_button(
                         ("file-remove", ix),
+                        "session.composer.remove",
                         cx.listener(move |this, _, _, cx| this.remove_file(ix, cx)),
                     )
                     .debug_selector(move || format!("file-remove-{ix}")),
@@ -392,17 +413,27 @@ impl SessionView {
             };
             pasted_card(ix + 1, paste, &unit).child(remove_button(
                 ("pasted-remove", ix),
+                "session.composer.remove",
                 cx.listener(move |this, _, window, cx| this.remove_pasted(ix, window, cx)),
             ))
         });
         Some(
-            h_flex()
+            v_flex()
                 .w_full()
-                .flex_wrap()
+                .min_w_0()
                 .gap_2()
-                .children(images)
-                .children(files)
-                .children(pastes),
+                .children(quotes)
+                .when(tiles, |this| {
+                    this.child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .gap_2()
+                            .children(images)
+                            .children(files)
+                            .children(pastes),
+                    )
+                }),
         )
     }
 
@@ -1156,9 +1187,11 @@ fn on_text_line(element: impl IntoElement) -> Div {
     )
 }
 
-/// The × in an attachment's top-right corner.
+/// The × in an attachment's top-right corner, `tip` (a catalog key) in its
+/// tooltip.
 fn remove_button(
     id: impl Into<ElementId>,
+    tip: &'static str,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     h_flex()
@@ -1173,11 +1206,42 @@ fn remove_button(
         .bg(ui::well())
         .cursor_pointer()
         .hover(|s| s.bg(ui::danger()))
-        .tooltip(|window, cx| {
-            Tooltip::new(language::text(cx, "session.composer.remove")).build(window, cx)
-        })
+        .tooltip(move |window, cx| Tooltip::new(language::text(cx, tip)).build(window, cx))
         .on_click(on_click)
         .child(Icon::new(IconName::X).xsmall().text_color(ui::fg()))
+}
+
+/// Text quoted from the conversation, waiting to go ahead of the typed text:
+/// set apart from it as the transcript sets a thought apart (italic, muted)
+/// behind the petal line an answer is written along; at most three lines,
+/// the rest cut with an ellipsis. Room on the right for its ×.
+fn quote_card(text: &str) -> Div {
+    h_flex()
+        .relative()
+        .w_full()
+        .min_w_0()
+        .items_stretch()
+        .gap_2p5()
+        .pr(rems(26. / 16.))
+        .child(
+            div()
+                .flex_none()
+                .w(px(2.))
+                .rounded_full()
+                .bg(ui::petal().opacity(0.75)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .py_0p5()
+                .text_size(rems(13. / 16.))
+                .italic()
+                .text_color(ui::muted())
+                .line_clamp(3)
+                .text_ellipsis()
+                .child(SharedString::from(text.trim().to_string())),
+        )
 }
 
 /// Pasted text `n` waiting to be sent: a page with its first lines in tiny

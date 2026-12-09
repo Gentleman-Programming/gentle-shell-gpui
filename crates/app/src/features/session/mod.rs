@@ -250,6 +250,10 @@ pub struct SessionView {
     /// Long pastes waiting to go with the next prompt, each sent in place
     /// of its `[Pasted text #N]` token: the N-th is `pasted[N - 1]`.
     pasted: Vec<attachments::PastedText>,
+    /// Text quoted from the conversation (its Reply pill), waiting as cards
+    /// above the composer's text, in order: the prompt carries each as a
+    /// Markdown quote ahead of the typed text (`gentle_core::quote::message`).
+    quotes: Vec<String>,
     /// Decoded conversation images, by data hash.
     image_cache: attachments::ImageCache,
     extension: state::ExtensionUi,
@@ -544,6 +548,7 @@ impl SessionView {
             files: Vec::new(),
             checking_files: false,
             pasted: Vec::new(),
+            quotes: Vec::new(),
             image_cache: attachments::ImageCache::default(),
             extension: state::ExtensionUi::default(),
             dialog_input,

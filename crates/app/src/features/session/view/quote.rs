@@ -1,6 +1,7 @@
 //! Reply to a selection: once a drag (or a double-click) selects text in the
 //! conversation, a small "Reply" pill shows where the button came up; a click
-//! on it quotes the selection in the composer (`gentle_core::quote`).
+//! on it adds the selection as a quote card above the composer's text, sent
+//! as a Markdown quote ahead of it (`gentle_core::quote::message`).
 //!
 //! The text is kept when the button comes up: pressing the pill may clear
 //! the window's selection before its click arrives. The pill lasts only while
@@ -100,8 +101,9 @@ impl SessionView {
         }
     }
 
-    /// The selection, quoted at the composer's caret on a line of its own;
-    /// the composer takes the focus, the selection and the pill go away.
+    /// The selection, quoted: it waits as a card above the composer's text
+    /// (after any already there) and goes with the next prompt; the composer
+    /// takes the focus, the selection and the pill go away.
     fn quote_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.quote_pill_stale(window, cx) {
             self.hide_quote_pill(cx);
@@ -110,17 +112,21 @@ impl SessionView {
         let Some(pill) = self.live.quote.pill.take() else {
             return;
         };
-        self.composer.update(cx, |state, cx| {
-            let value = state.value();
-            let before = &value[..state.cursor().min(value.len())];
-            let quoted = gentle_core::quote::insertion(before, &pill.text);
-            if !quoted.is_empty() {
-                state.insert(quoted, window, cx);
-            }
-            state.focus(window, cx);
-        });
+        if !gentle_core::quote::quote(&pill.text).is_empty() {
+            self.quotes.push(pill.text);
+        }
+        self.composer
+            .update(cx, |state, cx| state.focus(window, cx));
         TextSelection::clear(window, cx);
         cx.notify();
+    }
+
+    /// Drop quote `index` (0-based); later ones move up.
+    pub(super) fn remove_quote(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.quotes.len() {
+            self.quotes.remove(index);
+            cx.notify();
+        }
     }
 
     /// The "Reply" pill over everything, beside the selection's end; a stale

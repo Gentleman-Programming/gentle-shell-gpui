@@ -169,7 +169,7 @@ Streaming Markdown, collapsible thinking, and tool cards (`Edit path +12 −3`, 
 
 - **A composer that steers**: Enter sends, or steers the agent while it runs; Esc twice or `⌘.` stops it; `!cmd` runs a shell command; `@` finds files; `/` lists commands and skills.
 - **Attachments**: files and images by 📎, paste or drag and drop; long pastes fold into a chip.
-- **Reply to a selection**: select text in an answer or a message you sent and a Reply pill quotes it in the composer.
+- **Reply to a selection**: select text in an answer or a message you sent and a Reply pill adds it as a quote card above the composer, sent ahead of your message.
 - **What the session tracks**: helpers, jobs, the context ring, cost and the files this session changed sit in chips above the composer; the task list floats as a Dynamic-Island-style pill (or six other looks).
 - **Effort with a show**: each thinking level plays its own surge over the window, up to Gentle Shell's rose bursting out at max.
 

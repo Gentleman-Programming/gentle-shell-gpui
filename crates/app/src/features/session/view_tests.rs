@@ -2870,14 +2870,17 @@ fn selectable_prompt(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut Visu
     (built.expect("the tab was built"), cx)
 }
 
-/// Selecting text in the conversation offers to quote it; the quote goes in
-/// the composer and the offer goes away.
+/// Selecting text in the conversation offers to quote it; the quote waits
+/// as a card above the composer's text (which stays as it was), the
+/// composer takes the focus and the offer goes away.
 #[gpui::test]
 fn a_selection_can_be_quoted_into_the_composer(cx: &mut TestAppContext) {
+    use gpui_kit::Focusable as _;
     use gpui_kit::base::TextSelection;
 
     let (view, cx) = selectable_prompt(cx);
     assert!(!drawn(cx, "quote-selection"), "no pill before a selection");
+    assert!(!drawn(cx, "composer-quote-0"), "no card before a reply");
     let bounds = cx.debug_bounds("user-text-0").expect("sent prompt");
     let start = point(bounds.left() + px(1.), bounds.center().y);
     let end = point(bounds.right() - px(1.), bounds.center().y);
@@ -2887,9 +2890,81 @@ fn a_selection_can_be_quoted_into_the_composer(cx: &mut TestAppContext) {
     assert!(drawn(cx, "quote-selection"), "the pill follows a selection");
 
     click(cx, "quote-selection");
-    assert_eq!(composer_text(&view, cx), "> fix the parser\n\n");
+    assert_eq!(composer_text(&view, cx), "", "no `>` text is typed");
+    assert!(drawn(cx, "composer-quote-0"), "the quote waits as a card");
+    assert_eq!(quotes(&view, cx), ["fix the parser"]);
     assert!(!drawn(cx, "quote-selection"), "quoting hides the pill");
     cx.update(|window, cx| assert_eq!(TextSelection::selected_text(window, cx), ""));
+    let focused = view.update_in(cx, |view, window, cx| {
+        view.composer.focus_handle(cx).is_focused(window)
+    });
+    assert!(focused, "the composer takes the focus");
+}
+
+/// The quotes waiting above the composer's text, in order.
+fn quotes(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> Vec<String> {
+    view.read_with(cx, |view, _| view.quotes.clone())
+}
+
+/// Each Reply adds its own card, after the ones already there.
+#[gpui::test]
+fn two_replies_make_two_quote_cards(cx: &mut TestAppContext) {
+    let (view, cx) = selectable_prompt(cx);
+    select_prompt(cx);
+    click(cx, "quote-selection");
+    select_prompt(cx);
+    click(cx, "quote-selection");
+    assert!(drawn(cx, "composer-quote-0"));
+    assert!(drawn(cx, "composer-quote-1"));
+    assert_eq!(quotes(&view, cx), ["fix the parser", "fix the parser"]);
+}
+
+/// The card's ✕ takes the quote away; the text stays as it was.
+#[gpui::test]
+fn a_quote_card_can_be_removed(cx: &mut TestAppContext) {
+    let (view, cx) = selectable_prompt(cx);
+    select_prompt(cx);
+    click(cx, "quote-selection");
+    type_text(&view, cx, "why?");
+    click(cx, "quote-remove-0");
+    assert!(!drawn(cx, "composer-quote-0"), "the card is gone");
+    assert!(quotes(&view, cx).is_empty());
+    assert_eq!(composer_text(&view, cx), "why?");
+}
+
+/// The prompt carries the quotes as Markdown quotes ahead of the typed text,
+/// and the cards go with it. Quotes with nothing typed send nothing: a quote
+/// is what a reply answers, not the reply.
+#[cfg(unix)]
+#[gpui::test]
+fn a_quote_is_sent_before_the_typed_text(cx: &mut TestAppContext) {
+    let (view, cx) = selectable_prompt(cx);
+    let backend = Backend::start(&view, cx);
+    select_prompt(cx);
+    click(cx, "quote-selection");
+
+    press_enter(&view, cx);
+    let read = backend.settle(&view, cx, |_| true);
+    assert!(
+        !read.iter().any(|c| c == "prompt"),
+        "a quote alone sends nothing"
+    );
+    assert!(drawn(cx, "composer-quote-0"), "and stays");
+
+    type_text(&view, cx, "why?");
+    press_enter(&view, cx);
+    backend.settle(&view, cx, |read| read.iter().any(|c| c == "prompt"));
+    let prompt = std::fs::read_to_string(&backend.log)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|command| command["type"] == "prompt")
+        .expect("a prompt was sent");
+    assert_eq!(prompt["message"], "> fix the parser\n\nwhy?");
+    assert_eq!(composer_text(&view, cx), "");
+    assert!(quotes(&view, cx).is_empty(), "the cards went with it");
+    assert!(!drawn(cx, "composer-quote-0"));
+    backend.stop(&view, cx);
 }
 
 /// Drag across the sent prompt: the pill comes up; where it was drawn.

@@ -3550,6 +3550,14 @@ fn user_bubble(
                                 .selectable(true)
                                 .style(ui::prose_style())
                                 .list_style(ui::prose_list_style())
+                                // What the message replies to (the Reply
+                                // pill's quotes) reads as the composer's
+                                // quote card did: the petal line, italic.
+                                .blockquote_style(
+                                    StyleRefinement::default()
+                                        .border_color(ui::petal().opacity(0.75))
+                                        .italic(),
+                                )
                                 .image_source({
                                     let embedded = embedded.clone();
                                     move |uri| {

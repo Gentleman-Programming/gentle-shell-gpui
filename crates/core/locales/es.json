@@ -856,6 +856,7 @@
   "session.composer.pasted_lines.one": "línea",
   "session.composer.pasted_lines.other": "líneas",
   "session.composer.remove": "Quitar",
+  "session.composer.remove_quote": "Quitar la cita",
   "session.composer.send": "Enviar",
   "session.composer.session_info": "Información de la sesión",
   "session.composer.session_info_unavailable": "La información de la sesión está disponible cuando el agente está listo y no está compactando.",

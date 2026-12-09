@@ -1,6 +1,7 @@
 //! Quoting a selection into a message: the conversation's Reply pill puts
-//! the selected text in the composer as a Markdown quote ([`quote`]), on a
-//! line of its own ([`insertion`]).
+//! the selected text beside the composer as a quote card, and the prompt
+//! carries each card as a Markdown quote ([`quote`]) ahead of the typed text
+//! ([`message`]).
 
 /// `text` as a Markdown quote: each line behind `> ` (a blank one as `>`),
 /// then a blank line, so what follows starts a fresh paragraph below it.
@@ -30,16 +31,18 @@ pub fn quote(text: &str) -> String {
     quoted
 }
 
-/// What to insert at the composer's caret, `before` being the text ahead of
-/// it: the [`quote`] of `text`, on a new line when the caret isn't at the
-/// start of one.
-pub fn insertion(before: &str, text: &str) -> String {
-    let quoted = quote(text);
-    if quoted.is_empty() || before.is_empty() || before.ends_with('\n') {
-        quoted
+/// The message a prompt sends: each of `quotes` as a [`quote`], in order
+/// (a blank line after each), then `text`. A quote with nothing in it adds
+/// nothing; with no text the last quote ends the message, without the blank
+/// line after it.
+pub fn message(quotes: &[String], text: &str) -> String {
+    let mut message: String = quotes.iter().map(|text| quote(text)).collect();
+    if text.is_empty() {
+        message.truncate(message.trim_end().len());
     } else {
-        format!("\n{quoted}")
+        message.push_str(text);
     }
+    message
 }
 
 #[cfg(test)]
@@ -76,13 +79,38 @@ mod tests {
     fn nothing_to_quote_gives_nothing() {
         assert_eq!(quote(""), "");
         assert_eq!(quote(" \n\r\n "), "");
-        assert_eq!(insertion("hello", "  \n"), "");
     }
 
     #[test]
-    fn insertion_starts_a_line_of_its_own() {
-        assert_eq!(insertion("", "x"), "> x\n\n");
-        assert_eq!(insertion("see:\n", "x"), "> x\n\n");
-        assert_eq!(insertion("see:", "x"), "\n> x\n\n");
+    fn one_quote_goes_before_the_text() {
+        assert_eq!(
+            message(&["fix the parser".into()], "why?"),
+            "> fix the parser\n\nwhy?"
+        );
+    }
+
+    #[test]
+    fn several_quotes_go_in_order_each_with_a_blank_line() {
+        assert_eq!(
+            message(&["first".into(), "second".into()], "both?"),
+            "> first\n\n> second\n\nboth?"
+        );
+    }
+
+    #[test]
+    fn a_multi_line_quote_quotes_every_line() {
+        assert_eq!(
+            message(&["one\r\n\ntwo\n".into()], "ok"),
+            "> one\n>\n> two\n\nok"
+        );
+    }
+
+    #[test]
+    fn without_text_the_quotes_end_the_message() {
+        assert_eq!(message(&["x".into(), "y".into()], ""), "> x\n\n> y");
+        assert_eq!(message(&[], "plain"), "plain");
+        assert_eq!(message(&[], ""), "");
+        // A quote with nothing in it adds nothing.
+        assert_eq!(message(&[" \n".into()], "hi"), "hi");
     }
 }

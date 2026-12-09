@@ -856,6 +856,7 @@
   "session.composer.pasted_lines.one": "line",
   "session.composer.pasted_lines.other": "lines",
   "session.composer.remove": "Remove",
+  "session.composer.remove_quote": "Remove quote",
   "session.composer.send": "Send",
   "session.composer.session_info": "Session information",
   "session.composer.session_info_unavailable": "Session information is available when the agent is ready and not compacting.",
