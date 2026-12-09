@@ -2027,9 +2027,9 @@ fn a_program_an_agent_started_never_takes_or_answers_a_secret() {
 /// tab for the session, its dialog dropped) answers it with an `{"error"}`:
 /// that client declining, not the answer. It hears the request is gone,
 /// the asker keeps waiting and the others still show it, whose answer
-/// counts; with nobody left showing it, it waits for the next client that
-/// takes secrets. A `bad_request` (the request itself is wrong, by the
-/// rules every client checks) is the answer.
+/// counts; when the last client showing it declines, that answer ends it.
+/// A `bad_request` (the request itself is wrong, by the rules every client
+/// checks) is the answer.
 #[test]
 fn a_clients_error_answer_declines_and_the_request_waits_for_another() {
     let (scratch, client, session, endpoint, token, request) = ready_to_ask("secret-decline");
@@ -2074,39 +2074,33 @@ fn a_clients_error_answer_declines_and_the_request_waits_for_another() {
         (&json!("1"), &answer)
     );
 
-    // The only client showing it declines: it waits for the next one.
+    // The only client showing it declines: that answer ends it, or the
+    // command would wait for a dialog nobody will show.
     busy.send(&relay::detach(&session)).unwrap();
     next(&busy, "detached");
+    other.send(&relay::detach(&session)).unwrap();
+    next(&other, "detached");
+    let next_one = scratch.client();
+    attach(&next_one, &session, true);
     asking
         .send(&relay::secret_ask(&session, &token, "2", &request))
         .unwrap();
-    let id = next(&other, "secret")["id"].as_str().unwrap().to_string();
+    let id = next(&next_one, "secret")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let closed = json!({"error": {"kind": "closed", "message": "the dialog was dropped"}});
-    other
-        .send(&relay::secret_answer(&session, &id, &closed))
-        .unwrap();
-    assert_eq!(next(&other, "secret_gone")["id"], id.as_str());
-    let after = until_listed(&asking);
-    assert!(
-        after.iter().all(|m| m["type"] != "secret_answer"),
-        "{after:?}"
-    );
-    asking.send(&json!({"type": "list"})).unwrap();
-    assert_eq!(next(&asking, "sessions")["sessions"][0]["state"], "waiting");
-    let next_one = scratch.client();
-    attach(&next_one, &session, true);
-    assert_eq!(next(&next_one, "secret")["id"], id.as_str());
-    let cancelled = json!({"ok": {"cancelled": true}});
     next_one
-        .send(&relay::secret_answer(&session, &id, &cancelled))
+        .send(&relay::secret_answer(&session, &id, &closed))
         .unwrap();
     let answered = next(&asking, "secret_answer");
     assert_eq!(
         (&answered["id"], &answered["answer"]),
-        (&json!("2"), &cancelled)
+        (&json!("2"), &closed)
     );
 
     // A malformed request is everyone's `bad_request`: that is the answer.
+    attach(&other, &session, true);
     asking
         .send(&relay::secret_ask(&session, &token, "3", &request))
         .unwrap();
@@ -4498,6 +4492,26 @@ fn a_secret_is_never_shown_to_its_own_asker() {
 /// An answer from a client the request wasn't shown to (one not
 /// taking secrets, attached before or after the ask), or naming another
 /// session, is dropped.
+/// The only client shown a request can't take it (a tab already showing a
+/// dialog says `busy`): its answer ends the request, so the command isn't
+/// left waiting for a dialog nobody will show.
+#[test]
+fn the_last_client_declining_a_secret_ends_it_with_that_answer() {
+    let (scratch, _client, session, endpoint, token, request) = ready_to_ask("secret-busy");
+    let shower = scratch.client();
+    attach(&shower, &session, true);
+    let asking = asker(&endpoint);
+    asking
+        .send(&relay::secret_ask(&session, &token, "1", &request))
+        .unwrap();
+    let id = next(&shower, "secret")["id"].as_str().unwrap().to_string();
+    let busy = json!({"error": {"kind": "busy", "message": "a secret dialog is already open"}});
+    shower
+        .send(&relay::secret_answer(&session, &id, &busy))
+        .unwrap();
+    assert_eq!(next(&asking, "secret_answer")["answer"], busy);
+}
+
 #[test]
 fn a_secret_takes_an_answer_only_from_a_client_it_was_shown_to() {
     let (scratch, client, session, endpoint, token, request) = ready_to_ask("secret-shown");
