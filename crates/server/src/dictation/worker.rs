@@ -46,28 +46,10 @@
 //! `TRANSCRIBE_FEATURE_TRANSCRIPT_STYLE`); elsewhere the model's own is
 //! kept.
 //!
-//! A run with no `language` and some `preferred` codes may have one chosen
-//! for it ([`choose_preferred`]): with the language identification model
-//! (`--langid <file>`, or a run's `langid` for a worker started without
-//! one; loaded once its file is there, at start or at the first run that
-//! needs it, and warmed up) and audio at least as long as that model
-//! needs, the worker identifies the language among the preferred codes the
-//! model takes as a hint, and tells the model the most likely one, unless
-//! the speech seems to be in none of them ([`MIN_PREFERRED_MASS`]).
-//! Otherwise, and when anything in that fails, the model detects the
-//! language as with no preference. The `text` reply says the language the
-//! model was told, else the one it reports it detected.
-//!
-//! How loading the identification model went is said once: in `loaded`
-//! when it loaded at start (`langidMs`, its load and warm-up, apart from
-//! `ms`), else in the `text` of the run that loaded it, the run's `ms`
-//! including it (a one-time cost: about 40 ms warm, a few seconds on a
-//! cold GPU driver cache, well within a run's time). One that
-//! failed to load, or an engine that can't identify languages
-//! ([`ffi::Engine::langid_unavailable`], said in `loaded` whatever the
-//! arguments), is told with `langidError`; the worker doesn't try it again
-//! (the next worker does). A failed identification of one run is only
-//! logged.
+//! A run with no `language` leaves it to the model: its `preferred` codes
+//! and `langid` (and `--langid`) are read and left unused, since nothing
+//! identifies the language before the model. The `text` reply says the
+//! language the model was told, else the one it reports it detected.
 //!
 //! `dictation-worker --list-devices --native <dir>` loads no model: it
 //! tells the devices and ends.
@@ -106,15 +88,6 @@ const REAP_WAIT: Duration = Duration::from_secs(2);
 
 const USAGE: &str = "usage: gentle-shell-server dictation-worker --native <dir> --model <file> \
                      [--device <json>] [--threads <n>] [--langid <file>]";
-
-/// The least share of the probability the preferred languages must hold
-/// together for language identification's choice among them to be used:
-/// below it the speech is probably in another language, which the model
-/// then detects itself. Low on purpose: identification is restricted to the
-/// preferred codes, and synthetic or noisy speech spreads its probability
-/// thin (an English test clip gave English 0.30 of the whole, against 0.005
-/// for Spanish and French together).
-pub const MIN_PREFERRED_MASS: f32 = 0.05;
 
 const LIST_USAGE: &str =
     "usage: gentle-shell-server dictation-worker --list-devices --native <dir>";
@@ -216,8 +189,6 @@ pub enum Next {
         id: u64,
         language: Option<String>,
         style: Style,
-        preferred: Vec<String>,
-        langid: Option<PathBuf>,
         pcm: Vec<f32>,
     },
     Devices,
@@ -466,13 +437,13 @@ pub fn read_request(input: &mut impl BufRead) -> io::Result<Next> {
             io::ErrorKind::InvalidData,
             format!("a run carries at most {MAX_SAMPLES} samples"),
         )),
+        // Its preferred codes and identification model go unused.
         Ok(Request::Run {
             id,
             samples,
             language,
             style,
-            preferred,
-            langid,
+            ..
         }) => {
             // Grown as it arrives: a header alone doesn't get the most
             // audio a run may carry set aside.
@@ -495,8 +466,6 @@ pub fn read_request(input: &mut impl BufRead) -> io::Result<Next> {
                 id,
                 language,
                 style,
-                preferred,
-                langid,
                 pcm,
             })
         }
@@ -697,85 +666,6 @@ pub fn choose_device<'a>(
     }
 }
 
-/// The primary subtag of a language code (`en` of `en-US`).
-fn primary(code: &str) -> &str {
-    code.split('-').next().unwrap_or(code)
-}
-
-/// Whether a model advertising `languages` takes `code` as a hint: listed,
-/// or its primary subtag is (transcribe.cpp takes a region form of an
-/// advertised code).
-fn takes(languages: &[String], code: &str) -> bool {
-    languages.iter().any(|listed| {
-        listed.eq_ignore_ascii_case(code) || listed.eq_ignore_ascii_case(primary(code))
-    })
-}
-
-/// A preferred code language identification may choose.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Choice {
-    /// As the settings have it: what the model is told when chosen.
-    pub code: String,
-    /// What the identification model knows it by: the code, else its
-    /// primary subtag (it has no region forms).
-    pub asked: String,
-    /// Its label in the identification model.
-    pub index: i32,
-}
-
-/// What language identification chooses among for a run: each `preferred`
-/// code, in order, that the model takes as a hint (`languages`) and the
-/// identification model has a label for (`label`, tried with the code and
-/// then its primary subtag); a code whose label an earlier one has is left
-/// out. Empty: nothing to choose among.
-pub fn langid_choices(
-    preferred: &[String],
-    languages: &[String],
-    label: impl Fn(&str) -> Option<i32>,
-) -> Vec<Choice> {
-    let mut choices: Vec<Choice> = Vec::new();
-    for code in preferred {
-        if !takes(languages, code) {
-            continue;
-        }
-        let Some((asked, index)) = [code.as_str(), primary(code)]
-            .into_iter()
-            .find_map(|asked| label(asked).map(|index| (asked, index)))
-        else {
-            continue;
-        };
-        if choices.iter().all(|seen| seen.index != index) {
-            choices.push(Choice {
-                code: code.clone(),
-                asked: asked.to_string(),
-                index,
-            });
-        }
-    }
-    choices
-}
-
-/// The preferred code to tell the model, from what language identification
-/// found among `choices` (ranked labels, most likely first, and the share
-/// of the whole probability they hold together): the most likely one's
-/// code, unless that share is below [`MIN_PREFERRED_MASS`] (the speech is
-/// probably in another language) or nothing was ranked.
-pub fn choose_preferred(choices: &[Choice], found: &ffi::Identified) -> Option<String> {
-    // NaN, which compares as nothing, is no share at all.
-    let enough = found
-        .allowed_mass
-        .partial_cmp(&MIN_PREFERRED_MASS)
-        .is_some_and(|order| order.is_ge());
-    if !enough {
-        return None;
-    }
-    let best = found.ranked.first()?;
-    choices
-        .iter()
-        .find(|choice| choice.index == *best)
-        .map(|choice| choice.code.clone())
-}
-
 /// What the worker is started with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WorkerArgs {
@@ -968,31 +858,6 @@ fn serve(args: &WorkerArgs, input: &mut impl BufRead, output: &mut impl Write) -
         eprintln!("dictation worker: {error:#}; no language hints");
         Vec::new()
     });
-    // Where the model runs, the identification model runs too.
-    let langid_gpu = gpu.filter(|_| ready.fallback.is_none());
-    let load_langid = |file: &Path| {
-        let mut langid = engine
-            .load_langid(file, langid_gpu, args.threads)
-            .map_err(|failed| format!("{:#}", failed.error))?;
-        // A first run on a GPU pays for its setup.
-        if let Err(error) = langid.run(&silence, &[]) {
-            eprintln!("dictation worker: language identification's warm-up failed: {error:#}");
-        }
-        Ok(langid)
-    };
-    let (mut identifier, mut news) = match engine.langid_unavailable() {
-        Some(why) => (
-            Identifier::Failed,
-            Some(LangidNews::Failed(format!(
-                "no language identification: {why}"
-            ))),
-        ),
-        None => (Identifier::Waiting(args.langid.clone()), None),
-    };
-    // A model that takes no hint has no use for it.
-    if news.is_none() && !languages.is_empty() {
-        news = identifier.get(None, load_langid).1;
-    }
     send(
         output,
         &Reply::Loaded {
@@ -1001,128 +866,19 @@ fn serve(args: &WorkerArgs, input: &mut impl BufRead, output: &mut impl Write) -
             ms: ready.ms,
             warmup_ms: ready.warmup_ms,
             fallback: ready.fallback,
-            languages: languages.clone(),
-            langid: news,
+            languages,
+            langid: None,
         },
     )?;
-    // How loading it for a run went, until a run is answered with it.
-    let mut pending = None;
-    answer(input, output, &devices, |asked| {
-        let ran = run_in_language(
-            asked.language,
-            asked.preferred,
-            &languages,
-            || {
-                let (langid, loaded) = identifier.get(asked.langid, load_langid);
-                pending = loaded.or(pending.take());
-                pick_preferred(langid?, asked.pcm, asked.preferred, &languages)
-            },
-            |hint| {
-                let text = session.run(asked.pcm, hint, asked.style)?;
-                Ok((text, session.detected_language()))
-            },
-        );
-        let (text, language) = ran?;
-        Ok(Said {
-            text,
-            language,
-            langid: pending.take(),
-        })
+    answer(input, output, &devices, |pcm, language, style| {
+        let text = session.run(pcm, language, style)?;
+        // The language the model was told, else the one it detected.
+        let language = language
+            .map(String::from)
+            .or_else(|| session.detected_language());
+        Ok(Said { text, language })
     })?;
     Ok(())
-}
-
-/// One run's text and its language: `language` when asked; else, with
-/// `preferred` codes and a model that takes a hint (one advertising
-/// `languages`), the one `identify` chooses among them, if any; else none,
-/// and the model detects it. `run` transcribes with that hint and says the
-/// language the model detected; the language said is the hint, else that.
-fn run_in_language(
-    language: Option<&str>,
-    preferred: &[String],
-    languages: &[String],
-    identify: impl FnOnce() -> Option<String>,
-    run: impl FnOnce(Option<&str>) -> Result<(String, Option<String>), ffi::Failure>,
-) -> Result<(String, Option<String>), ffi::Failure> {
-    let hint = match language {
-        Some(language) => Some(language.to_string()),
-        // A model that advertises no codes takes no hint.
-        None if preferred.is_empty() || languages.is_empty() => None,
-        None => identify(),
-    };
-    let (text, detected) = run(hint.as_deref())?;
-    Ok((text, hint.or(detected)))
-}
-
-/// The language identification model of a worker: loaded once its file
-/// is known and there, then kept. One that failed to load, or an engine
-/// that can't identify languages, isn't tried again by this worker.
-enum Identifier<L> {
-    /// Not loaded yet: its file, once known.
-    Waiting(Option<PathBuf>),
-    Ready(L),
-    Failed,
-}
-
-impl<L> Identifier<L> {
-    /// The model, loaded with `load` (which warms it up) if it wasn't and
-    /// its file is known (from the start, else `file`, a run's) and there
-    /// now; with how loading went, when it was tried just now.
-    fn get(
-        &mut self,
-        file: Option<&Path>,
-        load: impl FnOnce(&Path) -> Result<L, String>,
-    ) -> (Option<&mut L>, Option<LangidNews>) {
-        let mut news = None;
-        if let Self::Waiting(known) = self {
-            if known.is_none() {
-                *known = file.map(Path::to_path_buf);
-            }
-            if let Some(path) = known.clone().filter(|path| path.is_file()) {
-                let started = Instant::now();
-                *self = match load(&path) {
-                    Ok(langid) => {
-                        news = Some(LangidNews::Ready(millis(started)));
-                        Self::Ready(langid)
-                    }
-                    Err(why) => {
-                        eprintln!("dictation worker: no language identification: {why}");
-                        news = Some(LangidNews::Failed(why));
-                        Self::Failed
-                    }
-                };
-            }
-        }
-        let langid = match self {
-            Self::Ready(langid) => Some(langid),
-            Self::Waiting(_) | Self::Failed => None,
-        };
-        (langid, news)
-    }
-}
-
-/// The preferred code `langid` chooses for `pcm` among those the model
-/// takes (`languages`), by [`langid_choices`] and [`choose_preferred`];
-/// `None` (logged when it failed) leaves the language to the model.
-fn pick_preferred(
-    langid: &mut ffi::LangId,
-    pcm: &[f32],
-    preferred: &[String],
-    languages: &[String],
-) -> Option<String> {
-    let choices = langid_choices(preferred, languages, |code| langid.label(code));
-    let shortest = usize::try_from(langid.min_audio_ms).unwrap_or_default() * 16;
-    if choices.is_empty() || pcm.len() < shortest {
-        return None;
-    }
-    let allowed: Vec<&str> = choices.iter().map(|choice| choice.asked.as_str()).collect();
-    match langid.run(pcm, &allowed) {
-        Ok(found) => choose_preferred(&choices, &found),
-        Err(error) => {
-            eprintln!("dictation worker: {error:#}; the model detects the language");
-            None
-        }
-    }
 }
 
 /// How a model got ready.
@@ -1190,24 +946,11 @@ fn get_ready<S>(
     Ok((session, ready))
 }
 
-/// One run, as the worker read it.
-struct Asked<'a> {
-    pcm: &'a [f32],
-    language: Option<&'a str>,
-    style: Style,
-    preferred: &'a [String],
-    /// The language identification model's file, sent with the run.
-    langid: Option<&'a Path>,
-}
-
-/// What a run gave: its text, its language when known, and how loading
-/// language identification went when that was tried for it (or for a run
-/// before it that failed).
+/// What a run gave: its text, and its language when known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Said {
     text: String,
     language: Option<String>,
-    langid: Option<LangidNews>,
 }
 
 type Ran = Result<Said, ffi::Failure>;
@@ -1218,7 +961,7 @@ fn answer(
     input: &mut impl BufRead,
     output: &mut impl Write,
     devices: &[EngineDevice],
-    mut transcribe: impl FnMut(Asked<'_>) -> Ran,
+    mut transcribe: impl FnMut(&[f32], Option<&str>, Style) -> Ran,
 ) -> io::Result<()> {
     loop {
         let reply = match read_request(input)? {
@@ -1229,25 +972,16 @@ fn answer(
                 id,
                 language,
                 style,
-                preferred,
-                langid,
                 pcm,
             } => {
                 let started = Instant::now();
-                let asked = Asked {
-                    pcm: &pcm,
-                    language: language.as_deref(),
-                    style,
-                    preferred: &preferred,
-                    langid: langid.as_deref(),
-                };
-                match transcribe(asked) {
+                match transcribe(&pcm, language.as_deref(), style) {
                     Ok(said) => Reply::Text {
                         id,
                         text: said.text,
                         ms: millis(started),
                         language: said.language,
-                        langid: said.langid,
+                        langid: None,
                     },
                     Err(failed) => Reply::Error {
                         id: Some(id),
@@ -1905,9 +1639,7 @@ pub(super) mod tests {
                 id: 7,
                 language: Some("es".into()),
                 style: Style::Verbatim,
-                preferred: Vec::new(),
                 pcm: vec![0.5, -1.0],
-                langid: None,
             }
         );
         assert_eq!(read_request(&mut input).unwrap(), Next::End);
@@ -1930,9 +1662,7 @@ pub(super) mod tests {
                 id: 2,
                 language: None,
                 style: Style::Clean,
-                preferred: Vec::new(),
                 pcm: vec![0.25],
-                langid: None,
             }
         );
         let verbatim = encode_run(3, None, &[], None, Style::Verbatim, &[0.5]);
@@ -1973,9 +1703,7 @@ pub(super) mod tests {
                 id: 1,
                 language: None,
                 style: Style::Verbatim,
-                preferred: Vec::new(),
                 pcm: vec![0.25],
-                langid: None,
             }
         );
         assert_eq!(read_request(&mut input).unwrap(), Next::Devices);
@@ -1985,9 +1713,7 @@ pub(super) mod tests {
                 id: 2,
                 language: None,
                 style: Style::Verbatim,
-                preferred: Vec::new(),
                 pcm: vec![0.0, 0.0, 1.0],
-                langid: None,
             }
         );
         assert_eq!(read_request(&mut input).unwrap(), Next::End);
@@ -2397,8 +2123,7 @@ pub(super) mod tests {
             &mut io::Cursor::new(stream),
             &mut output,
             &devices,
-            |asked| {
-                let (pcm, language) = (asked.pcm, asked.language);
+            |pcm, language, _style| {
                 heard.push((pcm.to_vec(), language.map(String::from)));
                 match language {
                     Some(language) => {
@@ -2451,7 +2176,7 @@ pub(super) mod tests {
         stream.extend_from_slice(&encode_run(2, None, &[], None, Style::Verbatim, &[0.5]));
         let mut output = Vec::new();
         let mut runs = 0;
-        answer(&mut io::Cursor::new(stream), &mut output, &[], |_| {
+        answer(&mut io::Cursor::new(stream), &mut output, &[], |_, _, _| {
             runs += 1;
             Err(ffi::Failure {
                 backend: runs == 1,
@@ -2477,9 +2202,12 @@ pub(super) mod tests {
     fn a_broken_stream_stops_the_worker() {
         let mut stream = encode_run(1, None, &[], None, Style::Verbatim, &[0.5, 0.5]);
         stream.truncate(stream.len() - 1);
-        let error = answer(&mut io::Cursor::new(stream), &mut Vec::new(), &[], |_| {
-            Ok(said("", None))
-        })
+        let error = answer(
+            &mut io::Cursor::new(stream),
+            &mut Vec::new(),
+            &[],
+            |_, _, _| Ok(said("", None)),
+        )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
@@ -2822,9 +2550,12 @@ printf '%s\n' '{"type":"text","id":1,"text":"hola","ms":3}'"#,
             assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{header}");
             assert_eq!(error.to_string(), message, "{header}");
             let mut output = Vec::new();
-            let error = answer(&mut io::Cursor::new(stream), &mut output, &[], |_| -> Ran {
-                panic!("nothing to transcribe")
-            })
+            let error = answer(
+                &mut io::Cursor::new(stream),
+                &mut output,
+                &[],
+                |_, _, _| -> Ran { panic!("nothing to transcribe") },
+            )
             .unwrap_err();
             assert_eq!(error.to_string(), message, "{header}");
             assert!(output.is_empty(), "{header}");
@@ -3465,13 +3196,11 @@ exec cat >/dev/null"#
         codes.iter().map(|code| code.to_string()).collect()
     }
 
-    /// What a run gave: `text` in `language`, nothing said of
-    /// identification.
+    /// What a run gave: `text` in `language`.
     fn said(text: &str, language: Option<&str>) -> Said {
         Said {
             text: text.into(),
             language: language.map(String::from),
-            langid: None,
         }
     }
 
@@ -3500,9 +3229,7 @@ exec cat >/dev/null"#
                 id: 5,
                 language: None,
                 style: Style::Verbatim,
-                preferred: codes(&["es", "en-US"]),
                 pcm: vec![0.5],
-                langid: None,
             }
         );
         let none = encode_run(6, None, &[], None, Style::Verbatim, &[0.5]);
@@ -3588,129 +3315,6 @@ exec cat >/dev/null"#
         );
     }
 
-    /// Each run is handed its preferred codes, and its reply says the
-    /// language the run gave.
-    #[test]
-    fn the_worker_hands_each_run_its_preferred_codes_and_says_its_language() {
-        let mut stream = encode_run(
-            1,
-            None,
-            &codes(&["es", "en"]),
-            None,
-            Style::Verbatim,
-            &[0.5],
-        );
-        stream.extend_from_slice(&encode_run(
-            2,
-            Some("fr"),
-            &[],
-            None,
-            Style::Verbatim,
-            &[0.5],
-        ));
-        let mut output = Vec::new();
-        let mut heard = Vec::new();
-        answer(&mut io::Cursor::new(stream), &mut output, &[], |asked| {
-            let (language, preferred) = (asked.language, asked.preferred);
-            heard.push((language.map(String::from), preferred.to_vec()));
-            let chosen = language.map_or_else(|| preferred[1].clone(), String::from);
-            Ok(said("hello", Some(&chosen)))
-        })
-        .unwrap();
-        assert_eq!(
-            heard,
-            vec![
-                (None, codes(&["es", "en"])),
-                (Some("fr".into()), Vec::new())
-            ]
-        );
-        let lines: Vec<Value> = String::from_utf8(output)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(lines[0]["language"], "en");
-        assert_eq!(lines[1]["language"], "fr");
-    }
-
-    /// What identification chooses among: preferred codes the model takes
-    /// (listed, or by their primary subtag), with a label of the
-    /// identification model (by the code, else its primary subtag), in
-    /// order, one per label.
-    #[test]
-    fn identification_chooses_among_the_preferred_codes_the_model_takes() {
-        let labels = |code: &str| match code {
-            "en" => Some(20),
-            "es" => Some(21),
-            "he" | "iw" => Some(40),
-            "pt" => Some(60),
-            _ => None,
-        };
-        let choice = |code: &str, asked: &str, index| Choice {
-            code: code.into(),
-            asked: asked.into(),
-            index,
-        };
-        let whisper = codes(&["en", "es", "he", "pt", "yue"]);
-        assert_eq!(
-            langid_choices(
-                &codes(&["es", "en-US", "yue", "fr", "en", "iw", "pt-BR"]),
-                &whisper,
-                labels
-            ),
-            vec![
-                choice("es", "es", 21),
-                choice("en-US", "en", 20),
-                choice("pt-BR", "pt", 60),
-            ]
-        );
-        // `iw` isn't a code the model takes (it lists `he`); `he` is.
-        assert_eq!(
-            langid_choices(&codes(&["he"]), &whisper, labels),
-            vec![choice("he", "he", 40)]
-        );
-        // A model that advertises no codes takes no hint: nothing to choose.
-        assert!(langid_choices(&codes(&["es", "en"]), &[], labels).is_empty());
-        assert!(langid_choices(&[], &whisper, labels).is_empty());
-    }
-
-    /// The most likely preferred code is told to the model, unless the
-    /// preferred codes together hold less than [`MIN_PREFERRED_MASS`] of
-    /// the probability (the speech is in another language) or nothing was
-    /// ranked.
-    #[test]
-    fn the_most_likely_preferred_code_is_chosen_unless_the_speech_is_in_none() {
-        let choices = vec![
-            Choice {
-                code: "es".into(),
-                asked: "es".into(),
-                index: 21,
-            },
-            Choice {
-                code: "en-US".into(),
-                asked: "en".into(),
-                index: 20,
-            },
-        ];
-        let found = |allowed_mass, ranked: &[i32]| ffi::Identified {
-            allowed_mass,
-            ranked: ranked.to_vec(),
-        };
-        assert_eq!(
-            choose_preferred(&choices, &found(0.30, &[20, 21])),
-            Some("en-US".to_string())
-        );
-        assert_eq!(
-            choose_preferred(&choices, &found(MIN_PREFERRED_MASS, &[21, 20])),
-            Some("es".to_string())
-        );
-        assert_eq!(choose_preferred(&choices, &found(0.0045, &[21, 20])), None);
-        assert_eq!(choose_preferred(&choices, &found(f32::NAN, &[21])), None);
-        assert_eq!(choose_preferred(&choices, &found(1.0, &[])), None);
-        assert_eq!(choose_preferred(&choices, &found(1.0, &[99])), None);
-        assert_eq!(MIN_PREFERRED_MASS, 0.05);
-    }
-
     #[test]
     fn the_identification_model_is_passed_to_the_worker() {
         let args = WorkerArgs {
@@ -3765,8 +3369,6 @@ exec cat >/dev/null"#
                 id: 7,
                 language: None,
                 style: Style::Verbatim,
-                preferred: codes(&["es"]),
-                langid: Some(file.to_path_buf()),
                 pcm: vec![0.5],
             }
         );
@@ -3867,138 +3469,6 @@ exec cat >/dev/null"#
         ));
     }
 
-    /// T9s.7 (R3-002): the glue that decides a run's language hint. A
-    /// language asked for wins and nothing is identified; with no
-    /// preferred codes, or a model that advertises no codes, nothing is
-    /// identified and the model detects; otherwise identification's choice
-    /// is the hint, else the model detects. The language said is the hint,
-    /// else the one detected; a failed run is the answer.
-    #[test]
-    fn a_runs_language_is_the_one_asked_else_identified_else_detected() {
-        let whisper = codes(&["en", "es"]);
-        let preferred = codes(&["es", "en"]);
-        let decide = |language: Option<&str>,
-                      preferred: &[String],
-                      languages: &[String],
-                      identified: Option<&str>| {
-            let mut asked_identify = false;
-            let mut told = None;
-            let ran = run_in_language(
-                language,
-                preferred,
-                languages,
-                || {
-                    asked_identify = true;
-                    identified.map(String::from)
-                },
-                |hint| {
-                    told = Some(hint.map(String::from));
-                    Ok(("text".into(), Some("de".into())))
-                },
-            )
-            .unwrap();
-            (asked_identify, told.unwrap(), ran.1)
-        };
-        let some = |code: &str| Some(code.to_string());
-        // Asked: used alone, nothing identified.
-        assert_eq!(
-            decide(Some("fr"), &preferred, &whisper, Some("en")),
-            (false, some("fr"), some("fr"))
-        );
-        // Nothing preferred, or a model that takes no hint: detected.
-        assert_eq!(
-            decide(None, &[], &whisper, Some("en")),
-            (false, None, some("de"))
-        );
-        assert_eq!(
-            decide(None, &preferred, &[], Some("en")),
-            (false, None, some("de"))
-        );
-        // Identified: told and said.
-        assert_eq!(
-            decide(None, &preferred, &whisper, Some("en")),
-            (true, some("en"), some("en"))
-        );
-        // Nothing identified (none of them, too short, it failed): detected.
-        assert_eq!(
-            decide(None, &preferred, &whisper, None),
-            (true, None, some("de"))
-        );
-        // A failed run is the answer, its backend kept.
-        let failed = run_in_language(
-            None,
-            &[],
-            &whisper,
-            || None,
-            |_| {
-                Err(ffi::Failure {
-                    backend: true,
-                    error: anyhow!("device lost"),
-                })
-            },
-        )
-        .unwrap_err();
-        assert!(failed.backend);
-    }
-
-    /// T9s.4/T9s.5: the identification model is loaded once its file is
-    /// known (at start, or from a run) and there; how it went is said once;
-    /// one that failed isn't tried again by this worker.
-    #[test]
-    fn the_identification_model_loads_once_its_file_is_known_and_there() {
-        let dir = std::env::temp_dir().join(format!("gss-worker-langid-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("lang-id.gguf");
-        let mut loads = 0;
-        let mut identifier: Identifier<&str> = Identifier::Waiting(None);
-        // Started without it, and a run without it: nothing to load.
-        let (langid, news) = identifier.get(None, |_| {
-            loads += 1;
-            Ok("ready")
-        });
-        assert_eq!((langid.is_none(), news), (true, None));
-        // A run brings it, not downloaded yet: still waiting.
-        let (langid, news) = identifier.get(Some(&file), |_| {
-            loads += 1;
-            Ok("ready")
-        });
-        assert_eq!((langid.is_none(), news), (true, None));
-        // Downloaded: the next run loads it, once.
-        std::fs::write(&file, b"gguf").unwrap();
-        let (langid, news) = identifier.get(None, |path| {
-            assert_eq!(path, file);
-            loads += 1;
-            Ok("ready")
-        });
-        assert_eq!(langid.as_deref(), Some(&"ready"));
-        assert!(matches!(news, Some(LangidNews::Ready(_))), "{news:?}");
-        let (langid, news) = identifier.get(Some(&file), |_| {
-            loads += 1;
-            Ok("again")
-        });
-        assert_eq!((langid.as_deref(), news), (Some(&"ready"), None));
-        assert_eq!(loads, 1);
-        // One that fails says why once, and isn't tried again.
-        let mut broken: Identifier<&str> = Identifier::Waiting(Some(file.clone()));
-        let (langid, news) =
-            broken.get(None, |_| Err("not a language identification model".into()));
-        assert_eq!(
-            (langid.is_none(), news),
-            (
-                true,
-                Some(LangidNews::Failed(
-                    "not a language identification model".into()
-                ))
-            )
-        );
-        let (langid, news) = broken.get(Some(&file), |_| -> Result<&str, String> {
-            panic!("tried again")
-        });
-        assert_eq!((langid.is_none(), news), (true, None));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
     /// The client sends a run's preferred codes and reads the language it
     /// was given back.
     #[cfg(unix)]
@@ -4034,222 +3504,6 @@ printf '{"type":"text","id":1,"text":"hello","ms":3,"language":"%s"}\n' "$said""
                 langid: None,
             }
         );
-    }
-
-    /// Language identification with the real engine: an English clip,
-    /// detecting with Spanish and English preferred, is told English, which
-    /// identification chose; with Spanish and French preferred the speech is
-    /// in neither, so the model detects it (English) itself. Needs
-    /// `GSS_TRANSCRIBE_NATIVE`, `GSS_TRANSCRIBE_MODEL` (a multilingual
-    /// model), `GSS_TRANSCRIBE_LANGID` (lang-id-voxlingua107-ecapa-Q8_0.gguf)
-    /// and `GSS_TRANSCRIBE_AUDIO` (16 kHz mono 16-bit English speech).
-    #[test]
-    #[ignore = "needs GSS_TRANSCRIBE_NATIVE, _MODEL, _LANGID and _AUDIO"]
-    fn the_real_engine_prefers_among_the_preferred_languages() {
-        let vars = ["NATIVE", "MODEL", "LANGID", "AUDIO"]
-            .map(|name| std::env::var_os(format!("GSS_TRANSCRIBE_{name}")));
-        let [Some(native), Some(model), Some(langid), Some(audio)] = vars else {
-            eprintln!("skipped: GSS_TRANSCRIBE_NATIVE, _MODEL, _LANGID and _AUDIO are not all set");
-            return;
-        };
-        let pcm = wav(Path::new(&audio));
-        let device = std::env::var("GSS_TRANSCRIBE_DEVICE")
-            .map(|device| parse_device(&device).unwrap())
-            .unwrap_or_default();
-        // Identification alone: it chooses English among Spanish and
-        // English, and nothing among Spanish and French.
-        let engine = ffi::Engine::open(Path::new(&native)).unwrap();
-        let mut identifier = engine
-            .load_langid(Path::new(&langid), None, 0)
-            .map_err(|failed| failed.error)
-            .unwrap();
-        assert_eq!(identifier.min_audio_ms, 500);
-        let whisper = codes(&["en", "es", "fr"]);
-        assert_eq!(
-            pick_preferred(&mut identifier, &pcm, &codes(&["es", "en"]), &whisper),
-            Some("en".to_string())
-        );
-        assert_eq!(
-            pick_preferred(&mut identifier, &pcm, &codes(&["es", "fr"]), &whisper),
-            None
-        );
-        // A region form is identified by its language, and told as it is.
-        assert_eq!(
-            pick_preferred(&mut identifier, &pcm, &codes(&["es-MX", "en-US"]), &whisper),
-            Some("en-US".to_string())
-        );
-        // Too short to identify: left to the model.
-        assert_eq!(
-            pick_preferred(
-                &mut identifier,
-                &pcm[..4_000],
-                &codes(&["es", "en"]),
-                &whisper
-            ),
-            None
-        );
-        // Long takes (verify mxez4u1j): the clip repeated to a minute, and
-        // to almost the five minutes a take may last.
-        for seconds in [60, 296] {
-            let long: Vec<f32> = pcm.iter().copied().cycle().take(seconds * 16_000).collect();
-            assert_eq!(
-                pick_preferred(&mut identifier, &long, &codes(&["es", "en"]), &whisper),
-                Some("en".to_string()),
-                "{seconds} s"
-            );
-        }
-        drop(identifier);
-        // Through the worker loop.
-        let args = WorkerArgs {
-            native: native.into(),
-            model: model.into(),
-            device,
-            threads: 0,
-            langid: Some(PathBuf::from(&langid)),
-        };
-        let mut input = encode_run(1, None, &codes(&["es", "en"]), None, Style::Verbatim, &pcm);
-        input.extend_from_slice(&encode_run(
-            2,
-            None,
-            &codes(&["es", "fr"]),
-            None,
-            Style::Verbatim,
-            &pcm,
-        ));
-        input.extend_from_slice(&encode_run(3, Some("en"), &[], None, Style::Verbatim, &pcm));
-        let replies = served(&args, input);
-        let [
-            Reply::Devices(_),
-            Reply::Loaded {
-                languages,
-                langid: Some(LangidNews::Ready(_)),
-                ..
-            },
-            Reply::Text {
-                id: 1,
-                text,
-                language: chosen,
-                ..
-            },
-            Reply::Text {
-                id: 2,
-                language: detected,
-                ..
-            },
-            Reply::Text {
-                id: 3,
-                language: told,
-                ..
-            },
-        ] = replies.as_slice()
-        else {
-            panic!("unexpected replies: {replies:?}");
-        };
-        assert!(languages.iter().any(|code| code == "en"), "{languages:?}");
-        assert!(!text.is_empty());
-        assert_eq!(chosen.as_deref(), Some("en"), "chosen among es, en");
-        assert_eq!(detected.as_deref(), Some("en"), "detected by the model");
-        assert_eq!(told.as_deref(), Some("en"), "told");
-
-        // T9s.2/T9s.5: started with nothing preferred, it doesn't load the
-        // identification model; a run that brings it loads it, once.
-        let langid_file = PathBuf::from(&langid);
-        let plain = WorkerArgs {
-            langid: None,
-            ..args.clone()
-        };
-        let mut input = encode_run(1, None, &[], None, Style::Verbatim, &pcm);
-        for id in [2, 3] {
-            input.extend_from_slice(&encode_run(
-                id,
-                None,
-                &codes(&["es", "en"]),
-                Some(&langid_file),
-                Style::Verbatim,
-                &pcm,
-            ));
-        }
-        let replies = served(&plain, input);
-        let [
-            Reply::Devices(_),
-            Reply::Loaded { langid: None, .. },
-            Reply::Text {
-                id: 1,
-                langid: None,
-                ..
-            },
-            Reply::Text {
-                id: 2,
-                language: chosen,
-                langid: Some(LangidNews::Ready(_)),
-                ..
-            },
-            Reply::Text {
-                id: 3,
-                language: again,
-                langid: None,
-                ..
-            },
-        ] = replies.as_slice()
-        else {
-            panic!("unexpected replies: {replies:?}");
-        };
-        assert_eq!(chosen.as_deref(), Some("en"));
-        assert_eq!(again.as_deref(), Some("en"));
-
-        // T9s.4: an identification model that can't be loaded is said in
-        // `loaded`, once; the runs go on, the model detecting.
-        let dir = std::env::temp_dir().join(format!("gss-langid-corrupt-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let corrupt = dir.join("lang-id.gguf");
-        std::fs::write(&corrupt, vec![7u8; 4096]).unwrap();
-        let broken = WorkerArgs {
-            langid: Some(corrupt.clone()),
-            ..args.clone()
-        };
-        let input = encode_run(
-            1,
-            None,
-            &codes(&["es", "en"]),
-            Some(&corrupt),
-            Style::Verbatim,
-            &pcm,
-        );
-        let replies = served(&broken, input);
-        std::fs::remove_dir_all(&dir).unwrap();
-        let [
-            Reply::Devices(_),
-            Reply::Loaded {
-                langid: Some(LangidNews::Failed(why)),
-                ..
-            },
-            Reply::Text {
-                id: 1,
-                language: detected,
-                langid: None,
-                ..
-            },
-        ] = replies.as_slice()
-        else {
-            panic!("unexpected replies: {replies:?}");
-        };
-        assert!(why.contains("could not load the model"), "{why}");
-        assert_eq!(detected.as_deref(), Some("en"));
-    }
-
-    /// The replies of a worker loop with `args` answering `input`.
-    fn served(args: &WorkerArgs, input: Vec<u8>) -> Vec<Reply> {
-        let mut output = Vec::new();
-        serve(args, &mut io::Cursor::new(input), &mut output).unwrap();
-        let replies: Vec<Reply> = String::from_utf8(output)
-            .unwrap()
-            .lines()
-            .map(|line| decode_reply(line).unwrap())
-            .collect();
-        for reply in &replies {
-            eprintln!("{reply:?}");
-        }
-        replies
     }
 
     /// 16 kHz mono 16-bit PCM from a WAV file.

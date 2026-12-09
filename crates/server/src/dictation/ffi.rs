@@ -10,10 +10,6 @@
 //! size differs from ours, before it builds one. Every params struct is
 //! filled by the library's own `_init` function, then changed field by
 //! field.
-//!
-//! Language identification (`include/transcribe/langid.h` of v0.6.0, the
-//! LANGID role) runs on a model of its own ([`Engine::load_langid`]): the
-//! dictation models serve only the ASR role.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::io::Write as _;
@@ -54,13 +50,6 @@ const ABI_RUN_PARAMS: c_int = 2;
 const ABI_CAPABILITIES: c_int = 4;
 const ABI_DEVICE_INFO: c_int = 13;
 const ABI_BACKEND_INIT_PARAMS: c_int = 15;
-const ABI_LANGID_INFO: c_int = 19;
-const ABI_LANGID_SESSION_PARAMS: c_int = 20;
-const ABI_LANGID_PARAMS: c_int = 21;
-const ABI_LANGID_RESULT: c_int = 22;
-const ABI_LANGID_CANDIDATE: c_int = 23;
-/// `TRANSCRIBE_ROLE_LANGID = 1u << 2`.
-const ROLE_LANGID: u32 = 1 << 2;
 const LOG_WARN: c_int = 2;
 const LOG_ERROR: c_int = 3;
 const BACKEND_AUTO: c_int = 0;
@@ -140,57 +129,13 @@ struct Capabilities {
     translate_target_languages: *const *const c_char,
 }
 
-/// `struct transcribe_langid_info`.
-#[repr(C)]
-struct LangidInfo {
-    struct_size: u64,
-    sample_rate: i32,
-    n_labels: i32,
-    min_audio_ms: i32,
-    max_audio_ms: i32,
-}
-
-/// `struct transcribe_langid_session_params`.
-#[repr(C)]
-struct LangidSessionParams {
-    struct_size: u64,
-    n_threads: i32,
-}
-
-/// `struct transcribe_langid_params`.
-#[repr(C)]
-struct LangidParams {
-    struct_size: u64,
-    allowed: *const *const c_char,
-    n_allowed: i32,
-}
-
-/// `struct transcribe_langid_result`.
-#[repr(C)]
-struct LangidResult {
-    struct_size: u64,
-    n_candidates: i32,
-    allowed_mass: f32,
-}
-
-/// `struct transcribe_langid_candidate`.
-#[repr(C)]
-struct LangidCandidate {
-    struct_size: u64,
-    index: i32,
-    code: *const c_char,
-    name: *const c_char,
-    p: f32,
-    logit: f32,
-}
-
 type LogCallback = extern "C" fn(c_int, *const c_char, *mut c_void);
 
 /// The library's functions this module calls, copied out of it once. They
 /// stay valid because the library is never unloaded (see [`Engine::open`]).
-/// Those about languages come in parts of their own, each left out (with
-/// why) when the library lacks one of its functions or its structs differ
-/// from ours: dictation then works without it.
+/// Those about languages come in a part of their own, left out (with why)
+/// when the library lacks one of its functions or its structs differ from
+/// ours: dictation then works without it.
 struct Api {
     version: unsafe extern "C" fn() -> *const c_char,
     abi_struct_size: unsafe extern "C" fn(c_int) -> usize,
@@ -221,8 +166,6 @@ struct Api {
     /// The codes a model takes as a hint, and the language it detected;
     /// else why not.
     languages: Result<LanguageApi, String>,
-    /// Language identification; else why not.
-    langid: Result<LangidApi, String>,
 }
 
 /// What a model can do with languages (`transcribe_capabilities`) and the
@@ -231,27 +174,6 @@ struct LanguageApi {
     capabilities_init: unsafe extern "C" fn(*mut Capabilities),
     model_get_capabilities: unsafe extern "C" fn(*const c_void, *mut Capabilities) -> c_int,
     detected_language: unsafe extern "C" fn(*const c_void) -> *const c_char,
-}
-
-/// Language identification (include/transcribe/langid.h).
-struct LangidApi {
-    model_load_file:
-        unsafe extern "C" fn(*const c_char, *const ModelLoadParams, *mut *mut c_void) -> c_int,
-    model_free: unsafe extern "C" fn(*mut c_void),
-    model_roles: unsafe extern "C" fn(*const c_void) -> u32,
-    langid_info_init: unsafe extern "C" fn(*mut LangidInfo),
-    langid_session_params_init: unsafe extern "C" fn(*mut LangidSessionParams),
-    langid_params_init: unsafe extern "C" fn(*mut LangidParams),
-    langid_result_init: unsafe extern "C" fn(*mut LangidResult),
-    langid_candidate_init: unsafe extern "C" fn(*mut LangidCandidate),
-    langid_get_info: unsafe extern "C" fn(*const c_void, *mut LangidInfo) -> c_int,
-    langid_label_index: unsafe extern "C" fn(*const c_void, *const c_char) -> i32,
-    langid_session_init:
-        unsafe extern "C" fn(*mut c_void, *const LangidSessionParams, *mut *mut c_void) -> c_int,
-    langid_run: unsafe extern "C" fn(*mut c_void, *const f32, c_int, *const LangidParams) -> c_int,
-    langid_get_result: unsafe extern "C" fn(*const c_void, *mut LangidResult) -> c_int,
-    langid_get_candidate: unsafe extern "C" fn(*const c_void, c_int, *mut LangidCandidate) -> c_int,
-    langid_session_free: unsafe extern "C" fn(*mut c_void),
 }
 
 /// transcribe.cpp, loaded from one bundle folder with its backends
@@ -295,32 +217,16 @@ impl Engine {
         let mut engine = Engine { api, dir };
         engine.check()?;
         // Said once: the engine is opened once per worker.
-        for (part, missing) in [
-            ("language hints", engine.api.languages.as_ref().err()),
-            ("language identification", engine.api.langid.as_ref().err()),
-        ] {
-            if let Some(why) = missing {
-                let _ = writeln!(std::io::stderr(), "dictation worker: no {part}: {why}");
-            }
+        if let Err(why) = &engine.api.languages {
+            let _ = writeln!(
+                std::io::stderr(),
+                "dictation worker: no language hints: {why}"
+            );
         }
         let engine: &'static Engine = Box::leak(Box::new(engine));
         engine.start()?;
         *opened = Some(engine);
         Ok(engine)
-    }
-
-    /// Why this library can't identify languages, if it can't (a function
-    /// or a struct of langid.h that isn't as this build knows it).
-    pub fn langid_unavailable(&self) -> Option<&str> {
-        self.api.langid.as_ref().err().map(String::as_str)
-    }
-
-    /// Language identification's functions, or why there are none.
-    fn langid_api(&self) -> Result<&LangidApi> {
-        self.api
-            .langid
-            .as_ref()
-            .map_err(|why| anyhow!("no language identification: {why}"))
     }
 
     /// Refuse a library that isn't [`VERSION`] or whose structs differ in
@@ -353,9 +259,6 @@ impl Engine {
         }
         if let (Ok(_), Some(why)) = (&self.api.languages, differs(&LANGUAGE_LAYOUTS)) {
             self.api.languages = Err(why);
-        }
-        if let (Ok(_), Some(why)) = (&self.api.langid, differs(&LANGID_LAYOUTS)) {
-            self.api.langid = Err(why);
         }
         Ok(())
     }
@@ -490,98 +393,6 @@ impl Engine {
             engine: self,
             handle,
         })
-    }
-
-    /// Load the language identification model at `model` where
-    /// [`Engine::load`] would put a model (`gpu`, or the CPU), with a
-    /// session of the LANGID role; a model that doesn't serve that role is
-    /// refused.
-    pub fn load_langid(
-        &'static self,
-        model: &Path,
-        gpu: Option<i32>,
-        threads: u16,
-    ) -> Result<LangId, Failure> {
-        let api = &self.api;
-        let ids = self.langid_api()?;
-        let path = c_path(model)?;
-        let device = match gpu {
-            // SAFETY: the library returns NULL for an index out of range.
-            Some(index) => match unsafe { (api.device_get)(index) } {
-                device if device.is_null() => {
-                    return Err(anyhow!("device {index} is gone").into());
-                }
-                device => device,
-            },
-            None => std::ptr::null_mut(),
-        };
-        // SAFETY: both structs' sizes were checked against the library's;
-        // their `_init` functions fill every field before we change one.
-        let (mut load, mut session) = unsafe {
-            let mut load = std::mem::MaybeUninit::<ModelLoadParams>::zeroed();
-            (api.model_load_params_init)(load.as_mut_ptr());
-            let mut session = std::mem::MaybeUninit::<LangidSessionParams>::zeroed();
-            (ids.langid_session_params_init)(session.as_mut_ptr());
-            (load.assume_init(), session.assume_init())
-        };
-        load.backend = if gpu.is_some() {
-            BACKEND_AUTO
-        } else {
-            BACKEND_CPU
-        };
-        load.device = device;
-        session.n_threads = i32::from(threads);
-        let mut handle = std::ptr::null_mut();
-        take_error();
-        // SAFETY: the path and params outlive the call; `handle` is only
-        // read when the library says it succeeded.
-        let status = unsafe { (ids.model_load_file)(path.as_ptr(), &load, &mut handle) };
-        self.ok(
-            status,
-            &format!("could not load the model {}", model.display()),
-        )
-        .map_err(|error| failure(status, error))?;
-        let model_handle =
-            NonNull::new(handle).ok_or_else(|| anyhow!("transcribe.cpp gave no model"))?;
-        // Freed with what follows if any of it fails.
-        let mut langid = LangId {
-            engine: self,
-            api: ids,
-            model: model_handle,
-            session: None,
-            min_audio_ms: 0,
-        };
-        // SAFETY: the model is live; the call only reads it.
-        let roles = unsafe { (ids.model_roles)(model_handle.as_ptr()) };
-        if roles & ROLE_LANGID == 0 {
-            return Err(
-                anyhow!("{} is not a language identification model", model.display()).into(),
-            );
-        }
-        // SAFETY: the struct's size was checked against the library's; its
-        // `_init` fills every field, then the library fills it from the
-        // live model.
-        let (status, info) = unsafe {
-            let mut info = std::mem::MaybeUninit::<LangidInfo>::zeroed();
-            (ids.langid_info_init)(info.as_mut_ptr());
-            let status = (ids.langid_get_info)(model_handle.as_ptr(), info.as_mut_ptr());
-            (status, info.assume_init())
-        };
-        self.ok(status, "could not read the language identification model")?;
-        langid.min_audio_ms = info.min_audio_ms.max(0);
-        let mut session_handle = std::ptr::null_mut();
-        // SAFETY: the model is live and outlives the session (freed first
-        // on drop); `session` outlives the call.
-        let status = unsafe {
-            (ids.langid_session_init)(model_handle.as_ptr(), &session, &mut session_handle)
-        };
-        self.ok(status, "could not start language identification")
-            .map_err(|error| failure(status, error))?;
-        langid.session = Some(
-            NonNull::new(session_handle)
-                .ok_or_else(|| anyhow!("transcribe.cpp gave no language identification"))?,
-        );
-        Ok(langid)
     }
 
     /// `status` as a result, with the library's own words and its last
@@ -797,114 +608,6 @@ impl Session {
     }
 }
 
-/// A language identification model with its session, freed on drop.
-pub struct LangId {
-    engine: &'static Engine,
-    api: &'static LangidApi,
-    model: NonNull<c_void>,
-    /// `None` only while it is being made.
-    session: Option<NonNull<c_void>>,
-    /// Shorter audio can't be identified.
-    pub min_audio_ms: i32,
-}
-
-/// What language identification found among the codes it was allowed.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Identified {
-    /// The share of the probability over every language its allowed codes
-    /// hold: low means the speech is probably in none of them.
-    pub allowed_mass: f32,
-    /// The allowed labels' indexes, most likely first.
-    pub ranked: Vec<i32>,
-}
-
-impl LangId {
-    /// The model's label for `code` (or an alias it knows), if it has one.
-    pub fn label(&self, code: &str) -> Option<i32> {
-        let code = CString::new(code).ok()?;
-        // SAFETY: the model is live; `code` outlives the call.
-        let index = unsafe { (self.api.langid_label_index)(self.model.as_ptr(), code.as_ptr()) };
-        (index >= 0).then_some(index)
-    }
-
-    /// Identify the language of `pcm` (16 kHz mono) among `allowed`
-    /// (codes the model knows).
-    pub fn run(&mut self, pcm: &[f32], allowed: &[&str]) -> Result<Identified> {
-        let api = self.api;
-        let session = self.session.context("no language identification session")?;
-        let samples = c_int::try_from(pcm.len())
-            .ok()
-            .filter(|&samples| samples > 0)
-            .context("no audio to identify")?;
-        let codes = allowed
-            .iter()
-            .map(|code| CString::new(*code))
-            .collect::<Result<Vec<_>, _>>()
-            .context("a language has a NUL byte")?;
-        let pointers: Vec<*const c_char> = codes.iter().map(|code| code.as_ptr()).collect();
-        // SAFETY: the struct's size was checked against the library's; its
-        // `_init` fills every field before we change one.
-        let mut params = unsafe {
-            let mut params = std::mem::MaybeUninit::<LangidParams>::zeroed();
-            (api.langid_params_init)(params.as_mut_ptr());
-            params.assume_init()
-        };
-        if !pointers.is_empty() {
-            params.allowed = pointers.as_ptr();
-            params.n_allowed = i32::try_from(pointers.len()).context("too many languages")?;
-        }
-        take_error();
-        // SAFETY: the session is live and used by this thread only; `pcm`,
-        // `params` and the codes it points to outlive the call, which
-        // borrows them only for its length.
-        let status = unsafe { (api.langid_run)(session.as_ptr(), pcm.as_ptr(), samples, &params) };
-        self.engine.ok(status, "language identification failed")?;
-        // SAFETY: as above; the library fills the initialized struct.
-        let (status, result) = unsafe {
-            let mut result = std::mem::MaybeUninit::<LangidResult>::zeroed();
-            (api.langid_result_init)(result.as_mut_ptr());
-            let status = (api.langid_get_result)(session.as_ptr(), result.as_mut_ptr());
-            (status, result.assume_init())
-        };
-        self.engine
-            .ok(status, "could not read the language found")?;
-        let mut ranked = Vec::new();
-        for index in 0..result.n_candidates.max(0) {
-            // SAFETY: as above; an index out of range is a zeroed row.
-            let (status, candidate) = unsafe {
-                let mut candidate = std::mem::MaybeUninit::<LangidCandidate>::zeroed();
-                (api.langid_candidate_init)(candidate.as_mut_ptr());
-                let status =
-                    (api.langid_get_candidate)(session.as_ptr(), index, candidate.as_mut_ptr());
-                (status, candidate.assume_init())
-            };
-            self.engine
-                .ok(status, "could not read the language found")?;
-            if !candidate.code.is_null() {
-                ranked.push(candidate.index);
-            }
-        }
-        Ok(Identified {
-            allowed_mass: result.allowed_mass,
-            ranked,
-        })
-    }
-}
-
-impl Drop for LangId {
-    fn drop(&mut self) {
-        let api = self.api;
-        // SAFETY: the session (if made) borrows the model, so it goes
-        // first; neither is used again.
-        unsafe {
-            if let Some(session) = self.session.take() {
-                (api.langid_session_free)(session.as_ptr());
-            }
-            (api.model_free)(self.model.as_ptr());
-        }
-    }
-}
-
 impl Drop for Session {
     fn drop(&mut self) {
         // SAFETY: the session came from `transcribe_open`, so freeing it also
@@ -935,8 +638,8 @@ impl Api {
         Self::find(&lookup)
     }
 
-    /// The functions `lookup` finds: those about languages, by part, may be
-    /// missing; any other is needed.
+    /// The functions `lookup` finds: those about languages may be missing;
+    /// any other is needed.
     fn find(lookup: Lookup<'_>) -> Result<Self> {
         let f = |name: &[u8]| function_address(lookup, name);
         // SAFETY (each `function`): the type asked for is the field's, the
@@ -966,7 +669,6 @@ impl Api {
                 full_text: function(f(b"transcribe_full_text\0")?),
                 session_free: function(f(b"transcribe_session_free\0")?),
                 languages: LanguageApi::find(lookup).map_err(|why| format!("{why:#}")),
-                langid: LangidApi::find(lookup).map_err(|why| format!("{why:#}")),
             })
         }
     }
@@ -981,34 +683,6 @@ impl LanguageApi {
                 capabilities_init: function(f(b"transcribe_capabilities_init\0")?),
                 model_get_capabilities: function(f(b"transcribe_model_get_capabilities\0")?),
                 detected_language: function(f(b"transcribe_detected_language\0")?),
-            })
-        }
-    }
-}
-
-impl LangidApi {
-    fn find(lookup: Lookup<'_>) -> Result<Self> {
-        let f = |name: &[u8]| function_address(lookup, name);
-        // SAFETY: as in `Api::find`.
-        unsafe {
-            Ok(Self {
-                model_load_file: function(f(b"transcribe_model_load_file\0")?),
-                model_free: function(f(b"transcribe_model_free\0")?),
-                model_roles: function(f(b"transcribe_model_roles\0")?),
-                langid_info_init: function(f(b"transcribe_langid_info_init\0")?),
-                langid_session_params_init: function(f(
-                    b"transcribe_langid_session_params_init\0",
-                )?),
-                langid_params_init: function(f(b"transcribe_langid_params_init\0")?),
-                langid_result_init: function(f(b"transcribe_langid_result_init\0")?),
-                langid_candidate_init: function(f(b"transcribe_langid_candidate_init\0")?),
-                langid_get_info: function(f(b"transcribe_langid_get_info\0")?),
-                langid_label_index: function(f(b"transcribe_langid_label_index\0")?),
-                langid_session_init: function(f(b"transcribe_langid_session_init\0")?),
-                langid_run: function(f(b"transcribe_langid_run\0")?),
-                langid_get_result: function(f(b"transcribe_langid_get_result\0")?),
-                langid_get_candidate: function(f(b"transcribe_langid_get_candidate\0")?),
-                langid_session_free: function(f(b"transcribe_langid_session_free\0")?),
             })
         }
     }
@@ -1078,35 +752,6 @@ const LANGUAGE_LAYOUTS: [Layout; 1] = [(
     "transcribe_capabilities",
     size_of::<Capabilities>(),
 )];
-
-/// The structs of [`LangidApi`] (with [`REQUIRED`]'s load params).
-const LANGID_LAYOUTS: [Layout; 5] = [
-    (
-        ABI_LANGID_INFO,
-        "transcribe_langid_info",
-        size_of::<LangidInfo>(),
-    ),
-    (
-        ABI_LANGID_SESSION_PARAMS,
-        "transcribe_langid_session_params",
-        size_of::<LangidSessionParams>(),
-    ),
-    (
-        ABI_LANGID_PARAMS,
-        "transcribe_langid_params",
-        size_of::<LangidParams>(),
-    ),
-    (
-        ABI_LANGID_RESULT,
-        "transcribe_langid_result",
-        size_of::<LangidResult>(),
-    ),
-    (
-        ABI_LANGID_CANDIDATE,
-        "transcribe_langid_candidate",
-        size_of::<LangidCandidate>(),
-    ),
-];
 
 /// The first of `layouts` whose size the library reports (`theirs`)
 /// differs from ours, told.
@@ -1255,36 +900,15 @@ mod tests {
         );
     }
 
-    /// Our views of the structs added for languages have the sizes
-    /// transcribe.cpp 0.6.0 reports for them on 64-bit targets (its
+    /// Our view of the struct added for languages has the size
+    /// transcribe.cpp 0.6.0 reports for it on 64-bit targets (its
     /// `transcribe_abi_struct_size`, read from the v0.6.0 bundle), and the
-    /// ids and role bit its headers give.
+    /// id its headers give.
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn the_language_structs_match_transcribe_cpp_0_6_0() {
-        assert_eq!(
-            [
-                size_of::<Capabilities>(),
-                size_of::<LangidInfo>(),
-                size_of::<LangidSessionParams>(),
-                size_of::<LangidParams>(),
-                size_of::<LangidResult>(),
-                size_of::<LangidCandidate>(),
-            ],
-            [56, 24, 16, 24, 16, 40]
-        );
-        assert_eq!(
-            [
-                ABI_CAPABILITIES,
-                ABI_LANGID_INFO,
-                ABI_LANGID_SESSION_PARAMS,
-                ABI_LANGID_PARAMS,
-                ABI_LANGID_RESULT,
-                ABI_LANGID_CANDIDATE,
-            ],
-            [4, 19, 20, 21, 22, 23]
-        );
-        assert_eq!(ROLE_LANGID, 4);
+        assert_eq!(size_of::<Capabilities>(), 56);
+        assert_eq!(ABI_CAPABILITIES, 4);
     }
 
     #[test]
@@ -1355,22 +979,12 @@ mod tests {
         REQUIRED
             .iter()
             .chain(&LANGUAGE_LAYOUTS)
-            .chain(&LANGID_LAYOUTS)
             .find(|layout| layout.0 == which)
             .map_or(0, |layout| layout.2)
     }
 
     extern "C" fn sizes_as_ours(which: c_int) -> usize {
         ours(which)
-    }
-
-    /// A library whose `transcribe_langid_result` grew.
-    extern "C" fn langid_result_grew(which: c_int) -> usize {
-        if which == ABI_LANGID_RESULT {
-            20
-        } else {
-            ours(which)
-        }
     }
 
     /// A library whose `transcribe_run_params` grew.
@@ -1417,13 +1031,12 @@ mod tests {
     }
 
     /// T9t.5 (verify mxf1ani9): a `transcribe_capabilities` of another size
-    /// leaves language hints out; identification stays.
+    /// leaves language hints out.
     #[test]
     fn a_capabilities_struct_of_another_size_leaves_language_hints_out() {
         let engine = checked(api(|_| false, capabilities_grew).unwrap()).unwrap();
         let why = engine.api.languages.as_ref().err().unwrap();
         assert!(why.contains("struct transcribe_capabilities is"), "{why}");
-        assert_eq!(engine.langid_unavailable(), None);
     }
 
     /// The functions of a library that has them all, the one named `skip`
@@ -1444,12 +1057,11 @@ mod tests {
     /// its part out; a needed one at NULL refuses the library.
     #[test]
     fn a_null_language_function_leaves_its_part_out_and_a_null_needed_one_refuses() {
-        let engine = checked(Api::find(&null_at("transcribe_langid_run")).unwrap()).unwrap();
+        let engine = checked(Api::find(&null_at("transcribe_detected_language")).unwrap()).unwrap();
         assert_eq!(
-            engine.langid_unavailable(),
-            Some("the library's function transcribe_langid_run is NULL")
+            engine.api.languages.as_ref().err().map(String::as_str),
+            Some("the library's function transcribe_detected_language is NULL")
         );
-        assert!(engine.api.languages.is_ok());
         let Err(error) = Api::find(&null_at("transcribe_run")) else {
             panic!("transcribe_run at NULL is refused");
         };
@@ -1459,18 +1071,11 @@ mod tests {
         );
     }
 
-    /// T9s.1 (R3-001): a library without language identification, or
-    /// without what a model can do with languages, still opens; only that
-    /// part is left out, saying why. Any other function is needed.
+    /// T9s.1 (R3-001): a library without what a model can do with
+    /// languages still opens; only that part is left out, saying why. Any
+    /// other function is needed.
     #[test]
     fn a_library_missing_a_language_function_still_opens_without_that_part() {
-        let engine =
-            checked(api(|name| name == "transcribe_langid_run", sizes_as_ours).unwrap()).unwrap();
-        assert!(engine.api.languages.is_ok());
-        assert_eq!(
-            engine.langid_unavailable(),
-            Some("/bundle/libtranscribe.so has no function transcribe_langid_run")
-        );
         let engine =
             checked(api(|name| name == "transcribe_detected_language", sizes_as_ours).unwrap())
                 .unwrap();
@@ -1478,7 +1083,6 @@ mod tests {
             engine.api.languages.as_ref().err().map(String::as_str),
             Some("/bundle/libtranscribe.so has no function transcribe_detected_language")
         );
-        assert_eq!(engine.langid_unavailable(), None);
         let Err(error) = api(|name| name == "transcribe_run", sizes_as_ours) else {
             panic!("transcribe_run is needed");
         };
@@ -1488,25 +1092,12 @@ mod tests {
         );
     }
 
-    /// T9s.1 (R3-001): a language struct of another size leaves its part
-    /// out; one dictation needs refuses the library.
+    /// T9s.1 (R3-001): structs of the sizes ours have keep every part; one
+    /// dictation needs of another size refuses the library.
     #[test]
     fn a_language_struct_of_another_size_leaves_its_part_out() {
-        let engine = checked(api(|_| false, langid_result_grew).unwrap()).unwrap();
-        assert!(engine.api.languages.is_ok());
-        assert_eq!(
-            engine.langid_unavailable(),
-            Some(
-                format!(
-                    "transcribe.cpp 0.6.0 in /bundle does not match this build: \
-                     struct transcribe_langid_result is 20 bytes there and {} here",
-                    size_of::<LangidResult>()
-                )
-                .as_str()
-            )
-        );
         let all = checked(api(|_| false, sizes_as_ours).unwrap()).unwrap();
-        assert!(all.api.languages.is_ok() && all.langid_unavailable().is_none());
+        assert!(all.api.languages.is_ok());
         let Err(error) = checked(api(|_| false, run_params_grew).unwrap()) else {
             panic!("run params of another size are refused");
         };
