@@ -54,6 +54,8 @@ struct Pressed(Option<Down>);
 struct Down {
     at: (f32, f32),
     selectable: bool,
+    /// The window `TextSelection`'s text when the button went down.
+    text: String,
     /// The focused input and its selected range when the button went down
     /// (before anything handled the press).
     input: Option<(EntityId, Range<usize>)>,
@@ -87,10 +89,12 @@ pub fn layer() -> impl IntoElement {
                     return;
                 }
                 let selectable = TextSelection::is_selectable_at(event.position, window, cx);
+                let text = TextSelection::selected_text(window, cx);
                 let input = focused_input_state(window, cx).map(|input| (input.id, input.range));
                 cx.default_global::<Pressed>().0 = Some(Down {
                     at: position(event.position),
                     selectable,
+                    text,
                     input,
                 });
             });
@@ -101,7 +105,6 @@ pub fn layer() -> impl IntoElement {
                 let Some(down) = cx.default_global::<Pressed>().0.take() else {
                     return;
                 };
-                let selectable = down.selectable;
                 let press = Press {
                     down: down.at,
                     up: position(event.position),
@@ -112,13 +115,17 @@ pub fn layer() -> impl IntoElement {
                     return;
                 }
                 window.defer(cx, move |window, cx| {
-                    if selectable {
-                        let text = TextSelection::selected_text(window, cx);
+                    // Read-only text first: a press on selectable text, or a
+                    // gesture that changed the window selection (a drag that
+                    // starts in the margin around text), copies it. Otherwise
+                    // the focused input gets its turn; the two never both fire.
+                    let text = TextSelection::selected_text(window, cx);
+                    if (down.selectable || text != down.text) && !text.trim().is_empty() {
                         let text = text.trim();
                         if should_copy(true, &press, text) {
                             cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
                         }
-                    } else {
+                    } else if !down.selectable {
                         copy_focused_input(&press, down.input, window, cx);
                     }
                 });
@@ -250,6 +257,7 @@ mod tests {
     };
 
     const TEXT: &str = "hello selectable world";
+    const MARGIN_TEXT: &str = "margin paragraph text";
     /// What the pane's Copy handler finds when a field has no selection.
     const STALE: &str = "old conversation selection";
 
@@ -295,6 +303,19 @@ mod tests {
                         .debug_selector(|| "text".into())
                         .w(px(200.))
                         .child(gpui_kit::base::SelectableText::new("run", TEXT)),
+                )
+                .child(
+                    // Like a bubble or the preview: read-only text inside a
+                    // padded block; the padding is in the view, not on text.
+                    div()
+                        .id("margin")
+                        .debug_selector(|| "margin".into())
+                        .w(px(224.))
+                        .pl(px(24.))
+                        .child(gpui_kit::base::SelectableText::new(
+                            "margin-run",
+                            MARGIN_TEXT,
+                        )),
                 )
                 .child(
                     div()
@@ -448,6 +469,68 @@ mod tests {
         let cx = mount(cx);
         drag_across(cx, "plain");
         assert_eq!(clipboard(cx), TEXT);
+    }
+
+    /// Press `from_left` px right of the element's left edge (in its
+    /// padding when small), drag to `to_left` px and release.
+    fn drag_between(cx: &mut VisualTestContext, name: &'static str, from_left: f32, to_left: f32) {
+        let b = bounds(cx, name);
+        let y = b.center().y;
+        cx.simulate_mouse_down(
+            point(b.left() + px(from_left), y),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_move(
+            point(b.left() + px(to_left), y),
+            Some(MouseButton::Left),
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_up(
+            point(b.left() + px(to_left), y),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+    }
+
+    #[gpui::test]
+    fn a_drag_starting_in_the_margin_of_read_only_text_copies_the_selection(
+        cx: &mut TestAppContext,
+    ) {
+        let cx = mount(cx);
+        drag_between(cx, "margin", 6., 200.);
+        let copied = clipboard(cx);
+        assert!(
+            copied.starts_with("margin") && MARGIN_TEXT.starts_with(&copied),
+            "{copied:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn an_unchanged_read_only_selection_is_not_copied_by_a_drag_in_empty_space(
+        cx: &mut TestAppContext,
+    ) {
+        let cx = mount(cx);
+        drag_across(cx, "text");
+        assert_eq!(clipboard(cx), TEXT);
+        sentinel(cx);
+        drag_across(cx, "other");
+        assert_eq!(clipboard(cx), "sentinel");
+        // A margin gesture that selects nothing new copies nothing either.
+        drag_between(cx, "margin", 4., 10.);
+        assert_eq!(clipboard(cx), "sentinel");
+    }
+
+    #[gpui::test]
+    fn double_clicking_an_already_selected_read_only_word_copies_it_again(cx: &mut TestAppContext) {
+        let cx = mount(cx);
+        let at = bounds(cx, "text").origin + point(px(6.), px(8.));
+        double_click(cx, at);
+        let first = clipboard(cx);
+        assert!(!first.is_empty() && first != "sentinel", "{first:?}");
+        sentinel(cx);
+        double_click(cx, at);
+        assert_eq!(clipboard(cx), first);
     }
 
     /// Double click at `at`: two presses with their click counts.
