@@ -935,6 +935,7 @@ fn a_restored_session_waits_for_the_migration() {
 }
 
 /// The failures of the marker's `failed` whose path ends with `name`.
+#[cfg(unix)]
 fn failed_named(new: &HomeLayout, name: &str) -> Vec<Value> {
     marker(new)["failed"]
         .as_array()
