@@ -5,6 +5,7 @@
 use gentle_core::copy_on_select::{Press, should_copy};
 #[cfg(test)]
 use gpui_kit::Entity;
+use gpui_kit::EntityId;
 use gpui_kit::base::TextSelection;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{
@@ -12,6 +13,7 @@ use gpui_kit::{
     MouseUpEvent, ParentElement as _, Pixels, Point, Render, SharedString, Styled as _, Window,
     canvas, div,
 };
+use std::ops::Range;
 
 /// `false` turns copy on select off; missing (the default) leaves it on.
 const SETTINGS_KEY: &str = "copyOnSelect";
@@ -47,7 +49,15 @@ pub fn set(on: bool, cx: &mut App) {
 
 /// Where and how the left button last went down: the press a release ends.
 #[derive(Default)]
-struct Pressed(Option<((f32, f32), bool)>);
+struct Pressed(Option<Down>);
+
+struct Down {
+    at: (f32, f32),
+    selectable: bool,
+    /// The focused input and its selected range when the button went down
+    /// (before anything handled the press).
+    input: Option<(EntityId, Range<usize>)>,
+}
 
 impl Global for Pressed {}
 
@@ -62,10 +72,11 @@ impl Global for Pressed {}
 /// - a press that began on read-only text reads the window-wide
 ///   `TextSelection` (conversation, previews, memory, the diff viewer…);
 /// - otherwise, if an input holds focus (composer, searches, the file editor),
-///   its own selected text is copied, but only when the press began inside that
-///   input's bounds (a drag that starts on a scrollbar, a divider or empty
-///   space never re-copies the input's old selection); a masked input refuses
-///   it, as it does for ⌘C;
+///   its own selected text is copied, but only when the gesture changed that
+///   input's selection (or focus moved to it), or the press began inside its
+///   bounds (a double click on an already selected word); a drag that starts on
+///   a scrollbar, a divider or empty space never re-copies the input's old
+///   selection; a masked input refuses it, as it does for ⌘C;
 /// - terminals copy their own selection and are neither of those.
 pub fn layer() -> impl IntoElement {
     canvas(
@@ -76,17 +87,23 @@ pub fn layer() -> impl IntoElement {
                     return;
                 }
                 let selectable = TextSelection::is_selectable_at(event.position, window, cx);
-                cx.default_global::<Pressed>().0 = Some((position(event.position), selectable));
+                let input = focused_input_state(window, cx).map(|input| (input.id, input.range));
+                cx.default_global::<Pressed>().0 = Some(Down {
+                    at: position(event.position),
+                    selectable,
+                    input,
+                });
             });
             window.on_mouse_event(|event: &MouseUpEvent, phase, window, cx| {
                 if !phase.capture() || event.button != MouseButton::Left {
                     return;
                 }
-                let Some((start, selectable)) = cx.default_global::<Pressed>().0.take() else {
+                let Some(down) = cx.default_global::<Pressed>().0.take() else {
                     return;
                 };
+                let selectable = down.selectable;
                 let press = Press {
-                    down: start,
+                    down: down.at,
                     up: position(event.position),
                     click_count: event.click_count,
                     shift: event.modifiers.shift,
@@ -102,7 +119,7 @@ pub fn layer() -> impl IntoElement {
                             cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
                         }
                     } else {
-                        copy_focused_input(&press, window, cx);
+                        copy_focused_input(&press, down.input, window, cx);
                     }
                 });
             });
@@ -131,48 +148,80 @@ fn position(point: Point<Pixels>) -> (f32, f32) {
     (point.x.into(), point.y.into())
 }
 
-/// Copy what the focused input has selected, straight from its state (no
-/// `Copy` action, so a pane's own Copy handler can never answer with an old
-/// conversation selection or a toast). Nothing is written for a blank
-/// selection, a masked input (as for ⌘C), or a press that began outside the
-/// input's bounds.
-fn copy_focused_input(press: &Press, window: &mut Window, cx: &mut App) {
+/// The focused input as the hook sees it.
+struct FocusedInput {
+    id: EntityId,
+    range: Range<usize>,
+    bounds: gpui_kit::Bounds<Pixels>,
+    /// The selected text, when it may be copied out (not masked, not empty).
+    text: Option<String>,
+}
+
+/// The focused text input (single line, multi line or editor), if any, read
+/// straight from its state. Reading has no side effects.
+fn focused_input_state(window: &mut Window, cx: &mut App) -> Option<FocusedInput> {
     let in_input = window
         .context_stack()
         .last()
         .is_some_and(|context| context.contains("Input"));
     if !in_input {
-        return;
+        return None;
     }
-    let Some(state) = window.focused_input(cx) else {
-        return;
-    };
-    let (bounds, text) = if let Some(input) = state.as_input() {
-        let input = input.read(cx);
-        (
-            input.input_bounds(),
-            selected(input.is_copyable(), || input.selected_value()),
-        )
+    let state = window.focused_input(cx)?;
+    if let Some(input) = state.as_input() {
+        let (id, input) = (input.entity_id(), input.read(cx));
+        Some(FocusedInput {
+            id,
+            range: input.selected_range(),
+            bounds: input.input_bounds(),
+            text: selected(input.is_copyable(), || input.selected_value()),
+        })
     } else if let Some(textarea) = state.as_textarea() {
-        let input = textarea.read(cx);
-        (
-            input.input_bounds(),
-            selected(input.is_copyable(), || input.selected_value()),
-        )
+        let (id, input) = (textarea.entity_id(), textarea.read(cx));
+        Some(FocusedInput {
+            id,
+            range: input.selected_range(),
+            bounds: input.input_bounds(),
+            text: selected(input.is_copyable(), || input.selected_value()),
+        })
     } else if let Some(editor) = state.as_editor() {
-        let input = editor.read(cx);
-        (
-            input.input_bounds(),
-            selected(input.is_copyable(), || input.selected_value()),
-        )
+        let (id, input) = (editor.entity_id(), editor.read(cx));
+        Some(FocusedInput {
+            id,
+            range: input.selected_range(),
+            bounds: input.input_bounds(),
+            text: selected(input.is_copyable(), || input.selected_value()),
+        })
     } else {
+        None
+    }
+}
+
+/// Copy what the focused input has selected, straight from its state (no
+/// `Copy` action, so a pane's own Copy handler can never answer with an old
+/// conversation selection or a toast). `before` is the focused input and its
+/// selected range at mouse down. Copies only when the gesture changed things
+/// (another input is focused now, or its selected range moved, as a drag that
+/// starts in the input's padding does) or the press began inside the input's
+/// bounds. Nothing is written for a blank selection or a masked input (as for
+/// ⌘C); an input with no bounds (one-time-code fields) never copies.
+fn copy_focused_input(
+    press: &Press,
+    before: Option<(EntityId, Range<usize>)>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(input) = focused_input_state(window, cx) else {
         return;
     };
-    // An input with no bounds (one-time-code fields) never copies.
-    if !bounds.contains(&Point::new(press.down.0.into(), press.down.1.into())) {
+    let changed = before.is_none_or(|(id, range)| id != input.id || range != input.range);
+    let pressed_inside = input
+        .bounds
+        .contains(&Point::new(press.down.0.into(), press.down.1.into()));
+    if !changed && !pressed_inside {
         return;
     }
-    if let Some(text) = text
+    if let Some(text) = input.text
         && should_copy(true, press, &text)
     {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -193,7 +242,7 @@ fn set_for_test(on: bool, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::component::input::{Input, InputState};
+    use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
     use gpui_kit::{AppContext as _, Bounds, InteractiveElement as _};
     use gpui_kit::{
         ClipboardItem, Context, IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
@@ -208,6 +257,7 @@ mod tests {
         masked: Entity<InputState>,
         spaces: Entity<InputState>,
         plain: Entity<InputState>,
+        padded: Entity<TextareaState>,
         empty: Entity<InputState>,
     }
 
@@ -223,6 +273,7 @@ mod tests {
                         if [&this.plain, &this.spaces, &this.masked, &this.empty]
                             .iter()
                             .any(|input| input.read(cx).is_copyable())
+                            || this.padded.read(cx).is_copyable()
                         {
                             return;
                         }
@@ -276,6 +327,15 @@ mod tests {
                         .child(Input::new(&self.plain)),
                 )
                 .child(
+                    // A multi-line field like the composer: its text element
+                    // holds the press, and its padding (left of the text)
+                    // is outside `input_bounds()`.
+                    div()
+                        .debug_selector(|| "padded".into())
+                        .w(px(200.))
+                        .child(Textarea::new(&self.padded)),
+                )
+                .child(
                     div()
                         .debug_selector(|| "empty".into())
                         .w(px(200.))
@@ -301,6 +361,7 @@ mod tests {
         let (_, cx) = cx.add_window_view(|window, cx| {
             let fixture = cx.new(|cx| Fixture {
                 plain: cx.new(|cx| InputState::new(window, cx).default_value(TEXT)),
+                padded: cx.new(|cx| TextareaState::new(window, cx).default_value(TEXT)),
                 empty: cx.new(|cx| InputState::new(window, cx)),
                 spaces: cx.new(|cx| InputState::new(window, cx).default_value("        ")),
                 masked: cx.new(|cx| InputState::new(window, cx).masked(true).default_value(TEXT)),
@@ -456,6 +517,76 @@ mod tests {
         sentinel(cx);
         drag_across(cx, "button");
         assert_eq!(clipboard(cx), "sentinel");
+        double_click(cx, at);
+        assert_eq!(clipboard(cx), "hello");
+    }
+
+    /// Press 4 px into the padded field (inside its element, left of
+    /// `input_bounds()`), drag across the text and release.
+    fn drag_from_the_padding(cx: &mut VisualTestContext) {
+        let b = bounds(cx, "padded");
+        let y = b.center().y;
+        cx.simulate_mouse_down(
+            point(b.left() + px(4.), y),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_move(
+            point(b.right() - px(12.), y),
+            Some(MouseButton::Left),
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_up(
+            point(b.right() - px(12.), y),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+    }
+
+    /// The drag selected the text from its start up to where it ended.
+    fn assert_padding_drag_copied(cx: &mut VisualTestContext) {
+        let copied = clipboard(cx);
+        assert!(
+            copied.starts_with("hello") && TEXT.starts_with(&copied),
+            "{copied:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn a_drag_starting_in_the_inputs_padding_copies_the_selection(cx: &mut TestAppContext) {
+        let cx = mount(cx);
+        // Focus it first, as a person would have.
+        click(cx, "padded");
+        sentinel(cx);
+        let b = bounds(cx, "padded");
+        let inside = cx.update(|window, cx| {
+            let state = window.focused_input(cx).unwrap();
+            state.as_textarea().unwrap().read(cx).input_bounds()
+        });
+        assert!(
+            b.left() + px(4.) < inside.left(),
+            "the press must start outside input_bounds()"
+        );
+        drag_from_the_padding(cx);
+        assert_padding_drag_copied(cx);
+    }
+
+    #[gpui::test]
+    fn a_drag_starting_in_the_padding_of_an_unfocused_input_copies_the_selection(
+        cx: &mut TestAppContext,
+    ) {
+        let cx = mount(cx);
+        drag_from_the_padding(cx);
+        assert_padding_drag_copied(cx);
+    }
+
+    #[gpui::test]
+    fn double_clicking_the_already_selected_word_copies_it_again(cx: &mut TestAppContext) {
+        let cx = mount(cx);
+        let at = bounds(cx, "plain").origin + point(px(14.), px(16.));
+        double_click(cx, at);
+        assert_eq!(clipboard(cx), "hello");
+        sentinel(cx);
         double_click(cx, at);
         assert_eq!(clipboard(cx), "hello");
     }
