@@ -2202,6 +2202,7 @@
   "music.mood.placeholder": "Describe a mood…",
   "music.now_playing.prefix": "Now playing",
   "music.install_first": "Install Gentle Shell first: it reads the mood.",
+  "music.launcher_failed": "Couldn't prepare Gentle Shell to read the mood:",
   "tower.starting": "Starting Gentle Tower…",
   "tower.building": "Building Gentle Tower (a few minutes, once)…",
   "tower.build.status": "Starting…",

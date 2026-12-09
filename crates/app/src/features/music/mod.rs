@@ -59,22 +59,89 @@ enum MoodShell {
     /// A backend's own `gentle-shell`, on its login PATH.
     InBackend,
     /// This computer's, found off the UI thread ([`local_mood_shell`]);
-    /// `missing` is the note when there is none.
-    Here { missing: String },
+    /// `missing` is the note when there is none, `unwritable` the start of
+    /// the one when its launcher can't be written.
+    Here { missing: String, unwritable: String },
 }
 
 /// This computer's Gentle Shell for gentle-stream's `--gentle-shell`: the
-/// embedded one without asking Engram its version
-/// ([`pi_rpc::embedded_launcher`]), else the launcher
+/// embedded one as a launcher it can run ([`stream_launcher`], in
+/// `<app data dir>/launchers`), never asking Engram its version
+/// ([`pi_rpc::embedded_launcher`]); else the launcher
 /// [`pi_rpc::resolve_backend`] finds. Blocking (the login PATH may be read):
 /// off the UI thread.
-fn local_mood_shell() -> Option<PathBuf> {
+fn local_mood_shell(missing: String, unwritable: String) -> Result<PathBuf, String> {
     if let Some(embedded) = pi_rpc::embedded_launcher() {
-        return Some(embedded.cli);
+        return embedded_mood_shell(&embedded).map_err(|e| format!("{unwritable} {e}"));
     }
     pi_rpc::resolve_backend(&std::env::temp_dir())
-        .ok()
         .map(|spec| spec.launcher)
+        .map_err(|_| missing)
+}
+
+#[cfg(unix)]
+fn embedded_mood_shell(embedded: &pi_rpc::EmbeddedLauncher) -> std::io::Result<PathBuf> {
+    let dir = crate::shared::data_dir::app()
+        .ok_or_else(|| std::io::Error::other("no data folder"))?
+        .join("launchers");
+    stream_launcher(embedded, &dir)
+}
+
+/// gentle-stream (POSIX only) never plays here off Unix.
+#[cfg(not(unix))]
+fn embedded_mood_shell(embedded: &pi_rpc::EmbeddedLauncher) -> std::io::Result<PathBuf> {
+    Ok(embedded.cli.clone())
+}
+
+/// `<dir>/gentle-shell`, a script running the embedded Gentle Shell
+/// (`launcher`): gentle-stream runs `--gentle-shell` as one program
+/// (`<it> -- -p …`) with its own environment, while the embedded one is a
+/// Node and a script with homes of its own (S3), so the script sets its
+/// environment and runs both. Written (atomically) only when it changes;
+/// a variable whose name the shell can't export is left out.
+#[cfg(unix)]
+fn stream_launcher(launcher: &pi_rpc::EmbeddedLauncher, dir: &Path) -> std::io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn quoted(out: &mut Vec<u8>, value: &std::ffi::OsStr) {
+        out.push(b'\'');
+        for &byte in value.as_bytes() {
+            if byte == b'\'' {
+                out.extend_from_slice(b"'\\''");
+            } else {
+                out.push(byte);
+            }
+        }
+        out.push(b'\'');
+    }
+    let name = |key: &str| {
+        key.bytes()
+            .next()
+            .is_some_and(|b| b == b'_' || b.is_ascii_alphabetic())
+            && key.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric())
+    };
+    let mut script = b"#!/bin/sh\n# The Gentle Shell inside Gentle Shell GPUI, for gentle-stream. Written by the app.\n".to_vec();
+    for (key, value) in launcher.env.iter().filter(|(key, _)| name(key)) {
+        script.extend_from_slice(format!("export {key}=").as_bytes());
+        quoted(&mut script, value);
+        script.push(b'\n');
+    }
+    script.extend_from_slice(b"exec ");
+    quoted(&mut script, launcher.node.as_os_str());
+    script.push(b' ');
+    quoted(&mut script, launcher.cli.as_os_str());
+    script.extend_from_slice(b" \"$@\"\n");
+    let path = dir.join("gentle-shell");
+    if std::fs::read(&path).is_ok_and(|current| current == script) {
+        return Ok(path);
+    }
+    std::fs::create_dir_all(dir)?;
+    let temp = dir.join(format!(".gentle-shell.{}.tmp", std::process::id()));
+    std::fs::write(&temp, &script)?;
+    std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::rename(&temp, &path)?;
+    Ok(path)
 }
 
 /// Run one ctl request against the resolved player. `Ok(None)` means nothing
@@ -410,6 +477,7 @@ impl Music {
         } else {
             MoodShell::Here {
                 missing: language::text(cx, "music.install_first"),
+                unwritable: language::text(cx, "music.launcher_failed"),
             }
         };
         let mut requests = Vec::new();
@@ -456,9 +524,12 @@ impl Music {
                     let shell = match shell {
                         None => None,
                         Some(MoodShell::InBackend) => Some(PathBuf::from("gentle-shell")),
-                        Some(MoodShell::Here { missing }) => match local_mood_shell() {
-                            Some(shell) => Some(shell),
-                            None => return (Err(missing), false),
+                        Some(MoodShell::Here {
+                            missing,
+                            unwritable,
+                        }) => match local_mood_shell(missing, unwritable) {
+                            Ok(shell) => Some(shell),
+                            Err(note) => return (Err(note), false),
                         },
                     };
                     let mut last: Result<Option<MusicState>, String> = Ok(None);
@@ -503,5 +574,78 @@ impl Music {
                 cx.notify();
             });
         });
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::stream_launcher;
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch(name: &str) -> Scratch {
+        let dir = std::env::temp_dir().join(format!("music-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+
+    fn executable(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// S23: gentle-stream runs `--gentle-shell` as one program with its own
+    /// environment (`<it> -- -p …`); the embedded Gentle Shell gets a script
+    /// that runs its Node with its `gentle-shell.mjs`, in its homes.
+    #[test]
+    fn gentle_stream_gets_a_launcher_it_can_run() {
+        let dir = scratch("launcher");
+        let node = dir.0.join("node");
+        // Prints the script it was given, its arguments and the home it got.
+        executable(
+            &node,
+            r#"printf '%s\n' "$@"; printf 'home=%s\n' "$GENTLE_SHELL_HOME""#,
+        );
+        let cli = dir.0.join("shell dir").join("gentle-shell.mjs");
+        let home = dir.0.join("it's home").join("agent");
+        let launcher = pi_rpc::EmbeddedLauncher {
+            node: node.clone(),
+            cli: cli.clone(),
+            env: vec![
+                ("GENTLE_SHELL_HOME".into(), home.clone().into_os_string()),
+                ("NOT A NAME".into(), OsString::from("x")),
+            ],
+        };
+        let launchers = dir.0.join("launchers");
+        let shell = stream_launcher(&launcher, &launchers).unwrap();
+        assert_eq!(shell, launchers.join("gentle-shell"));
+        let mut command = std::process::Command::new(&shell);
+        command.args(["--", "-p", "a mood"]);
+        std::process::Command::env_remove(&mut command, "GENTLE_SHELL_HOME");
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            format!(
+                "{}\n--\n-p\na mood\nhome={}\n",
+                cli.display(),
+                home.display()
+            )
+        );
+        // Written again only when it changes.
+        let written = std::fs::read(&shell).unwrap();
+        assert_eq!(stream_launcher(&launcher, &launchers).unwrap(), shell);
+        assert_eq!(std::fs::read(&shell).unwrap(), written);
+        assert!(!String::from_utf8_lossy(&written).contains("NOT A NAME"));
     }
 }

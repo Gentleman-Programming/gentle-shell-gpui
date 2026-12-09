@@ -2202,6 +2202,7 @@
   "music.mood.placeholder": "Describe un clima…",
   "music.now_playing.prefix": "Ahora suena",
   "music.install_first": "Instala Gentle Shell primero: es quien lee el clima.",
+  "music.launcher_failed": "No se pudo preparar Gentle Shell para leer el clima:",
   "tower.starting": "Iniciando Gentle Tower…",
   "tower.building": "Compilando Gentle Tower (unos minutos, una sola vez)…",
   "tower.build.status": "Iniciando…",
