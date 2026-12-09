@@ -28,7 +28,8 @@ real disk.
   likeness is a node\\ or node_modules\\gentle-pi\\ folder, a staging
   folder whose shell\\ is not a payload, nor the start of one after both
   programs (foreign content under a payload's own names, such as a file of
-  the user's in shell\\node\\, included), or one it can't list), that an unpack cut short half way through
+  the user's in shell\\node\\ or a folder of theirs in shell\\node_modules\\
+  without a package.json, included), or one it can't list), that an unpack cut short half way through
   a staging folder's shell\\ is still removed, that a removal cut short by a
   locked file leaves a folder the next run still recognizes and removes,
   that an install never goes on with an {app}\\shell it could not remove (so
@@ -1073,6 +1074,7 @@ def test_uninstall(parser):
     fake.put(app + r"\.shell-staging-23\shell\node\corepack.cmd")
     fake.put(app + r"\.shell-staging-24\shell\package.json")
     fake.put(app + r"\.shell-staging-24\shell\package-lock.json")
+    fake.put(app + r"\.shell-staging-24\shell\node_modules\npm\package.json")
     fake.put(app + r"\.shell-staging-24\shell\node_modules\npm\index.js")
     # Not one: something a payload never has at its top, a kind it never
     # has there (a link, a folder named like its files), only one of the
@@ -1094,7 +1096,8 @@ def test_uninstall(parser):
     # R3-006 of review-0abead7432c9bb68: under a name a payload has, what an
     # unpack cut short leaves must look like the payload too: node\ only
     # Node's own files and its node_modules\ (npm, corepack), engram\ only
-    # engram.exe, node_modules\ only folders and npm's .package-lock.json.
+    # engram.exe, node_modules\ only packages (below) and npm's
+    # .package-lock.json.
     for n in range(31, 37):
         fake.put(app + rf"\.shell-staging-{n}\gentle-shell-gpui.exe")
         fake.put(app + rf"\.shell-staging-{n}\gentle-shell-server.exe")
@@ -1107,13 +1110,29 @@ def test_uninstall(parser):
     fake.put(app + r"\.shell-staging-36\shell\node\LICENSE")
     fake.put(app + r"\.shell-staging-36\shell\node\node_modules\npm\index.js")
     fake.put(app + r"\.shell-staging-36\shell\node_modules\.package-lock.json")
+    fake.put(app + r"\.shell-staging-36\shell\node_modules\@scope\pkg\package.json")
     fake.put(app + r"\.shell-staging-36\shell\node_modules\@scope\pkg\index.js")
     fake.mkdir(app + r"\.shell-staging-36\shell\engram")
+    # R3-002 of review-db9350f4dcab4e0e: a folder under node_modules\ must
+    # itself look like a package (a real package.json), a scope of them
+    # (@name\) or npm's .bin\ of real files: a folder of the user's there
+    # keeps the staging folder (neither has gentle-pi's package.json, which
+    # alone makes shell\ a payload removed whole).
+    for n in (37, 38):
+        fake.put(app + rf"\.shell-staging-{n}\gentle-shell-gpui.exe")
+        fake.put(app + rf"\.shell-staging-{n}\gentle-shell-server.exe")
+    fake.put(app + r"\.shell-staging-37\shell\node_modules\undici\package.json")
+    fake.put(app + r"\.shell-staging-37\shell\node_modules\mine\notes.txt", content="user data")
+    fake.put(app + r"\.shell-staging-38\shell\node_modules\undici\package.json")
+    fake.put(app + r"\.shell-staging-38\shell\node_modules\undici\index.js")
+    fake.put(app + r"\.shell-staging-38\shell\node_modules\@scope\pkg\package.json")
+    fake.put(app + r"\.shell-staging-38\shell\node_modules\.bin\pi.cmd")
+    fake.put(app + r"\.shell-staging-38\shell\node_modules\.package-lock.json")
     inno.uninstall()
     for gone in ["shell", "shell-2.0.0", ".shell-staging-11", ".shell-staging-12",
                  ".shell-staging-13", ".shell-staging-14", "shell-2.0.1",
                  ".shell-staging-18", ".shell-staging-22", ".shell-staging-23",
-                 ".shell-staging-24", ".shell-staging-36"]:
+                 ".shell-staging-24", ".shell-staging-36", ".shell-staging-38"]:
         check(not fake.exists(app + "\\" + gone), f"uninstall: {gone} is removed")
     for kept in [".shell-staging-12a", ".shell-staging-", ".shell-staging-15",
                  ".shell-staging-16", ".shell-staging-17", "shell-3.0.0",
@@ -1121,7 +1140,7 @@ def test_uninstall(parser):
                  ".shell-staging-25", ".shell-staging-26", ".shell-staging-27",
                  ".shell-staging-28", ".shell-staging-29", ".shell-staging-30",
                  ".shell-staging-31", ".shell-staging-32", ".shell-staging-33",
-                 ".shell-staging-34", ".shell-staging-35"]:
+                 ".shell-staging-34", ".shell-staging-35", ".shell-staging-37"]:
         check(fake.exists(app + "\\" + kept), f"uninstall: {kept} stays")
         check(logged(fake, app + "\\" + kept + ":"), f"uninstall: keeping {kept} is logged with a reason")
     check(fake.exists(app + r"\.shell-staging-19\shell\mine.txt")
@@ -1134,7 +1153,8 @@ def test_uninstall(parser):
           and fake.exists(app + r"\.shell-staging-31\shell\node\mine.txt")
           and fake.exists(app + r"\.shell-staging-32\shell\engram\mine.txt")
           and fake.exists(app + r"\.shell-staging-33\shell\node_modules\notes.txt")
-          and fake.exists(app + r"\.shell-staging-34\shell\node\node_modules\mine\x.js"),
+          and fake.exists(app + r"\.shell-staging-34\shell\node\node_modules\mine\x.js")
+          and fake.exists(app + r"\.shell-staging-37\shell\node_modules\mine\notes.txt"),
           "uninstall: what a kept staging folder's shell\\ holds is untouched")
     check(fake.exists(app + r"\gentle-shell-gpui.exe"), "uninstall: the app's exe is Inno's to remove")
 

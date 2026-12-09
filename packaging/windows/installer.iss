@@ -268,12 +268,20 @@ begin
     (CompareText(Name, 'corepack') = 0) or (CompareText(Name, 'corepack.cmd') = 0);
 end;
 
-// Whether the folder Dir, a payload's Part (node, node\node_modules, engram or
-// node_modules), holds only what that part of a payload holds, each real:
-// node\ Node's own files and its node_modules\ (itself only npm\ and
-// corepack\), engram\ only engram.exe, node_modules\ only folders (packages,
-// scopes, .bin) and npm's .package-lock.json. Empty counts; a folder it
-// can't list doesn't.
+// A package folder: real, with a real package.json.
+function IsPackageDir(Path: string): Boolean;
+begin
+  Result := IsRealDir(Path) and IsRealFile(Path + '\package.json');
+end;
+
+// Whether the folder Dir, a payload's Part (node, node\node_modules, engram,
+// node_modules, or inside that a scope, node_modules\@, or npm's
+// node_modules\.bin), holds only what that part of a payload holds, each
+// real: node\ Node's own files and its node_modules\ (itself only npm\ and
+// corepack\), engram\ only engram.exe, node_modules\ only packages (folders
+// with a package.json; a package cut short before its package.json keeps the
+// folder), scopes of packages (@name\), .bin\ of files and npm's
+// .package-lock.json. Empty counts; a folder it can't list doesn't.
 function IsPayloadPart(Dir, Part: string): Boolean;
 var
   FindRec: TFindRec;
@@ -306,7 +314,21 @@ begin
           if not ((CompareText(Name, 'engram.exe') = 0) and IsRealFile(Path)) then
             Result := False;
         end
-        else if not (IsRealDir(Path) or
+        else if CompareText(Part, 'node_modules\@') = 0 then
+        begin
+          if not IsPackageDir(Path) then
+            Result := False;
+        end
+        else if CompareText(Part, 'node_modules\.bin') = 0 then
+        begin
+          if not IsRealFile(Path) then
+            Result := False;
+        end
+        else if not (IsPackageDir(Path) or
+          ((Copy(Name, 1, 1) = '@') and IsRealDir(Path) and
+            IsPayloadPart(Path, 'node_modules\@')) or
+          ((CompareText(Name, '.bin') = 0) and IsRealDir(Path) and
+            IsPayloadPart(Path, 'node_modules\.bin')) or
           ((CompareText(Name, '.package-lock.json') = 0) and IsRealFile(Path))) then
           Result := False;
       end;
