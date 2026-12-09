@@ -20,7 +20,9 @@
 # when a hard link's target is not an earlier regular-file member, when a
 # name holds a control character or a backslash, when a header is one
 # tar-members.mjs does not read or the headers list other members than tar
-# does, or when there is no shell/payload.json. Names, types and link targets
+# does (byte for byte, but one UTF-8 name in two Unicode normalizations is
+# one member: bsdtar on macOS lists names in NFD), or when there is no
+# shell/payload.json. Names, types and link targets
 # come from the tar headers (tar-members.mjs, run by the `node` on PATH),
 # never from `tar -tv`'s text, and a symlink member is recognized under the
 # spellings macOS or Windows would most often open as the same path (letter

@@ -6,7 +6,9 @@
 //
 // It reads the gzip'd tar itself (ustar, pax `x` headers with path, linkpath
 // and size, GNU `L`/`K` long names), checks that its members are, in order,
-// the ones the system's tar listed on stdin, and applies archive.sh's rule:
+// the ones the system's tar listed on stdin (byte for byte, but for the
+// Unicode normalization of a UTF-8 name: see same()), and applies
+// archive.sh's rule:
 // no path the archive creates, or a link names, goes on through a symlink
 // member. So no member is listed twice or under a symlink member; a symlink's
 // target is relative and, read from the link's folder one step at a time,
@@ -357,6 +359,39 @@ function check(found) {
   return bad;
 }
 
+// ---- headers against tar's listing ----
+
+// A name's text when its bytes are valid UTF-8, else null.
+function utf8(name) {
+  const bytes = Buffer.from(name, "latin1");
+  const decoded = bytes.toString("utf8");
+  return Buffer.from(decoded, "utf8").equals(bytes) ? decoded : null;
+}
+
+// Whether the headers' name and tar's listed one name the same member: the
+// same bytes, or two valid UTF-8 spellings that are canonically equivalent
+// (the same NFC). bsdtar on macOS lists a name in another normalization than
+// its header holds: libarchive's string conversions there turn the UTF-8 it
+// reads from an archive into NFD (archive_string.c, the __APPLE__ branch of
+// its conversion setup), whatever the header says. Canonical equivalence
+// never turns a `/` or a `.` into anything else, nor anything else into
+// them, so the listing archive.sh checks for shell/ and `..` stays the one
+// the headers hold; names that are not UTF-8 are compared as bytes.
+function same(header, listed) {
+  if (header === listed) return true;
+  const a = utf8(header);
+  const b = utf8(listed);
+  return a !== null && b !== null && a.normalize("NFC") === b.normalize("NFC");
+}
+
+// A name for the mismatch message: JSON, every character past ASCII as a
+// \u escape (of its UTF-8 text, or of each byte when it is not UTF-8), so
+// that two normalizations of one name never print alike.
+function shown(name) {
+  const json = JSON.stringify(utf8(name) ?? name);
+  return json.replace(/[\u007f-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
 // ---- main ----
 
 const out = (lines) => process.stdout.write(Buffer.from(lines.map((line) => `${line}\n`).join(""), "latin1"));
@@ -375,10 +410,10 @@ async function main() {
   const listed = listing();
   const strip = (name) => name.replace(/\/+$/, "");
   for (let i = 0; i < Math.max(found.length, listed.length); i++) {
-    if (i >= found.length || i >= listed.length || strip(found[i].name) !== strip(listed[i])) {
-      const ours = i < found.length ? found[i].name : "(nothing)";
-      const tars = i < listed.length ? listed[i] : "(nothing)";
-      out([`member ${i + 1}: the headers say ${JSON.stringify(ours)}, tar listed ${JSON.stringify(tars)}`]);
+    if (i >= found.length || i >= listed.length || !same(strip(found[i].name), strip(listed[i]))) {
+      const ours = i < found.length ? shown(found[i].name) : '"(nothing)"';
+      const tars = i < listed.length ? shown(listed[i]) : '"(nothing)"';
+      out([`member ${i + 1}: the headers say ${ours}, tar listed ${tars}`]);
       return MISMATCH;
     }
   }

@@ -14,11 +14,15 @@
 #   spells a fake link target), a member listed twice or under a symlink, a
 #   hard link to an absent, later, folder or link member, a member that is
 #   not a file, folder or link, a shell that is not a folder, a header
-#   tar-members.mjs does not read, headers that differ from tar's listing, a
+#   tar-members.mjs does not read, headers that differ from tar's listing (a
+#   name in NFC listed in NFD and the reverse are the same member, a
+#   different accent is not), a
 #   checker that crashes or exits with one of Node's own codes (10, 12), no
 #   payload.json and an existing shell/ in <out-dir> each fail with exit 1
 #   and their message, extracting nothing; a NODE_OPTIONS in the caller's
-#   environment never reaches the checker.
+#   environment never reaches the checker; a pack and unpack round trip with
+#   this OS's tar gives back the same tree (names compared NFC-normalized on
+#   macOS, where bsdtar extracts them in NFD).
 # - tar-members.mjs itself, on tarballs no tar may read the same way: a bad
 #   header checksum, data after the end-of-archive blocks, GNU.sparse pax
 #   keys, a malformed pax record, a pax path and a GNU long name on one
@@ -230,12 +234,33 @@ echo accents >"$scratch/src/shell/node/caf$(printf '\303\251').txt"
 ln -s ../lib.js "$scratch/src/shell/node/bin/npm"
 status=0
 packed_sha="$("$archive" pack "$scratch/src/shell" "$scratch/archives/packed.tar.gz" 2>"$scratch/pack.err")" || status=$?
+pack_status=$status
 unpack_case round-trip "$scratch/archives/packed.tar.gz" "$packed_sha"
-if [[ "$status" == 0 && "$stdout" == "$(cd "$scratch/round-trip/out" && pwd)/shell" ]] \
-  && diff -r "$scratch/src/shell" "$scratch/round-trip/out/shell" >&2; then
+# tree_of <dir>: each path under <dir>, its type and its content or link
+# target, sorted. On macOS the names are compared NFC-normalized: bsdtar
+# extracts a name in NFD there whatever spelling the source folder holds,
+# and APFS opens either as the same file. Elsewhere they are compared as
+# bytes.
+tree_of() {
+  TREE_NFC="$([[ "$(uname -s)" != Darwin ]] || echo 1)" "$node" -e 'const fs = require("fs"), path = require("path");
+const lines = [];
+const walk = (dir, rel) => {
+  for (const name of fs.readdirSync(dir)) {
+    const full = path.join(dir, name), at = rel ? `${rel}/${name}` : name, stat = fs.lstatSync(full);
+    const shown = process.env.TREE_NFC ? at.normalize("NFC") : at;
+    if (stat.isSymbolicLink()) lines.push(`${shown} -> ${fs.readlinkSync(full)}`);
+    else if (stat.isDirectory()) { lines.push(`${shown}/`); walk(full, at); }
+    else lines.push(`${shown}: ${JSON.stringify(fs.readFileSync(full, "latin1"))}`);
+  }
+};
+walk(process.argv[1], "");
+process.stdout.write(lines.sort().join("\n") + "\n");' "$(native "$1")"
+}
+if [[ "$pack_status" == 0 && "$status" == 0 && "$stdout" == "$(cd "$scratch/round-trip/out" && pwd)/shell" ]] \
+  && diff <(tree_of "$scratch/src/shell") <(tree_of "$scratch/round-trip/out/shell") >&2; then
   pass "pack and unpack round trip"
 else
-  fail "pack and unpack round trip: pack exit $status, unpack printed '$stdout'"
+  fail "pack and unpack round trip: pack exit $pack_status, unpack exit $status, printed '$stdout'"
   cat "$scratch/pack.err" "$scratch/round-trip/stderr" >&2
 fi
 
@@ -321,6 +346,34 @@ chmod +x "$scratch/fake-tar/tar" "$scratch/fake-node/node"
 PATH="$scratch/fake-tar:$PATH" expect_refused listing-mismatch "$scratch/archives/good.tar.gz" "$good_sha" \
   "good.tar.gz: its headers do not list the members tar lists:" \
   'member 9: the headers say "(nothing)", tar listed "shell/extra"'
+# bsdtar on macOS lists a non-ASCII name in another Unicode normalization
+# than its header holds (libarchive turns names it reads from an archive
+# into NFD there): one name in NFC and NFD is the same member, in either
+# direction; another name is still a mismatch (T7f).
+# listing_shim <dir> <member>...: a fake tar in <dir> whose `-tzf` prints
+# exactly <member>s, one per line, as bytes (the real tar's text would
+# depend on the locale: GNU tar escapes non-ASCII under LC_ALL=C), and which
+# runs the real tar for anything else.
+listing_shim() {
+  local dir="$1"
+  shift
+  mkdir -p "$dir"
+  printf '%s\n' "$@" >"$dir/listing"
+  printf '#!/usr/bin/env bash\n[[ "$1" == -tzf ]] || exec "%s" "$@"\ncat "%s"\n' "$real_tar" "$dir/listing" >"$dir/tar"
+  chmod +x "$dir/tar"
+}
+cafe_nfc="shell/caf$(printf '\303\251').txt" cafe_nfd="shell/cafe$(printf '\314\201').txt"
+cafe_grave="shell/caf$(printf '\303\250').txt"
+listing_shim "$scratch/tar-nfd" shell/ shell/payload.json "$cafe_nfd"
+listing_shim "$scratch/tar-nfc" shell/ shell/payload.json "$cafe_nfc"
+listing_shim "$scratch/tar-grave" shell/ shell/payload.json "$cafe_grave"
+PATH="$scratch/tar-nfd:$PATH" expect_unpacked listing-nfd-of-nfc-header d:shell/ f:shell/payload.json "f:$cafe_nfc"
+PATH="$scratch/tar-nfc:$PATH" expect_unpacked listing-nfc-of-nfd-header d:shell/ f:shell/payload.json "f:$cafe_nfd"
+file="$scratch/archives/listing-other-name.tar.gz"
+mktar "$file" d:shell/ f:shell/payload.json "f:$cafe_nfc"
+PATH="$scratch/tar-grave:$PATH" expect_refused listing-other-name "$file" "$(sha256_of "$file")" \
+  "listing-other-name.tar.gz: its headers do not list the members tar lists:" \
+  'member 3: the headers say "shell/caf\u00e9.txt", tar listed "shell/caf\u00e8.txt"'
 PATH="$scratch/fake-node:$PATH" expect_refused checker-crash "$scratch/archives/good.tar.gz" "$good_sha" \
   "good.tar.gz: could not check its members (tar-members.mjs exited 1)"
 # Node itself exits 10 (an internal JavaScript failure) and 12 (a bad debug
