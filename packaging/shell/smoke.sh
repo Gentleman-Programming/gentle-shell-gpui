@@ -9,9 +9,9 @@
 # versions packaging/shell pins (build.sh, package.json), payload.json names
 # those same versions, the gentle-ai gentle-pi published is the pinned one, and
 # the launcher answers `--version` from a scratch HOME without writing into
-# <shell-dir>, and its npm takes its global prefix and cache from the
-# variables the app sets (GENTLE_SHELL_NPM_PREFIX, GENTLE_SHELL_NPM_CACHE;
-# build.sh's builtin npmrc). Every program from <shell-dir> runs under `env -i` with only
+# <shell-dir>, and its npm takes its global prefix and cache from the folder
+# the app sets (GENTLE_SHELL_NPM_DIR; build.sh's builtin npmrc), or the home
+# folder when it is unset. Every program from <shell-dir> runs under `env -i` with only
 # sandbox.sh's allow-list, so none of the caller's other variables (on CI:
 # GITHUB_ENV, GITHUB_PATH, ACTIONS_*) reach it. Offline.
 set -euo pipefail
@@ -90,10 +90,20 @@ grep -qxF "gentle-shell $carried" <<<"$version" \
 npm_env=()
 for entry in "${sandbox[@]}"; do [[ "$entry" == npm_config_cache=* ]] || npm_env+=("$entry"); done
 npm_prefix="$(native "$work/npm-global")" npm_cache="$(native "$work/npm-cache")"
-npm_says="$(env -i "${npm_env[@]}" GENTLE_SHELL_NPM_PREFIX="$npm_prefix" GENTLE_SHELL_NPM_CACHE="$npm_cache" \
+npm_says="$(env -i "${npm_env[@]}" GENTLE_SHELL_NPM_DIR="$(native "$work")/" \
   "$node" "$(native "$npm_cli")" config get prefix cache | tr -d '\r')" || npm_says=""
 [[ "$npm_says" == "prefix=$npm_prefix"$'\n'"cache=$npm_cache" ]] \
-  || { echo "the embedded npm does not take its prefix and cache from GENTLE_SHELL_NPM_*: $npm_says" >&2; exit 1; }
+  || { echo "the embedded npm does not take its prefix and cache from GENTLE_SHELL_NPM_DIR: $npm_says" >&2; exit 1; }
+# Run without the app (the variables unset, e.g. by hand), from a project
+# folder: its prefix and cache fall back to the user's home folder, never to
+# the project (a literal `${...}` folder there) nor inside <shell-dir>.
+mkdir "$work/project"
+npm_unset="$(cd "$work/project" && env -i "${npm_env[@]}" \
+  "$node" "$(native "$npm_cli")" config get prefix cache | tr -d '\r')" || npm_unset=""
+npm_home="$(native "$work/home")"
+[[ "$npm_unset" == "prefix=$(native "$work/home/npm-global")"$'\n'"cache=$(native "$work/home/npm-cache")" ]] \
+  || { echo "without GENTLE_SHELL_NPM_DIR the embedded npm's prefix and cache are not in $npm_home: $npm_unset" >&2; exit 1; }
+[[ -z "$(ls -A "$work/project")" ]] || { echo "the embedded npm wrote into its working folder" >&2; exit 1; }
 listing "$shell" >"$work/after.txt"
 diff "$work/before.txt" "$work/after.txt" >&2 \
   || { echo "launching wrote into $shell" >&2; exit 1; }

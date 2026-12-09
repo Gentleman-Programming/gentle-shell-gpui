@@ -13,9 +13,9 @@
 #                                Windows engram\engram.exe), for gentle-ai and
 #                                gentle-engram, so setup installs none
 #   shell/node/.../npm/npmrc     npm's builtin config: its global prefix and cache
-#                                from GENTLE_SHELL_NPM_PREFIX / GENTLE_SHELL_NPM_CACHE,
-#                                which the app sets to folders in the embedded
-#                                Shell's home (EmbeddedInstall::env)
+#                                in GENTLE_SHELL_NPM_DIR, which the app sets to
+#                                the embedded Shell's home (EmbeddedInstall::env);
+#                                in the user's home folder when it is unset
 #   shell/payload.json           the versions inside ({"node","gentle-pi","pi",
 #                                "engram"}), written last, once every check
 #                                passed: the app ignores a shell/ without it
@@ -295,7 +295,7 @@ rpc_start() {
       GENTLE_PI_AGENT_HOME="$(native "$home/agent")" GENTLE_PI_CONFIG_HOME="$(native "$home/gentle-ai")" \
       GENTLE_SHELL_CONFIG="$(native "$home/config.json")" GENTLE_AI_HOME="$(native "$home/gentle-ai-state")" \
       GENTLE_AI_PI_CONFIG_DIR="$(native "$home/gentle-ai")" GENTLE_AI_NO_SELF_UPDATE=1 \
-      GENTLE_SHELL_NPM_PREFIX="$(native "$home/npm-global")" GENTLE_SHELL_NPM_CACHE="$(native "$home/npm-cache")" \
+      GENTLE_SHELL_NPM_DIR="$(native "$home")/" \
       GENTLE_TOWER_HOME="$(native "$home/tower/sessions")" \
       GENTLE_AI_ENGRAM_BIN="$(native "$engram")" ENGRAM_BIN="$(native "$engram")" \
       ENGRAM_STARTUP_POLICY=disabled PATH="$sandbox_path:$global" \
@@ -477,11 +477,18 @@ check_gentle_ai
 # ~/.npm, without npm_config_* in the environment every agent command
 # inherits: npm reads this builtin config (<npm package>/npmrc, below the
 # user's and the global npmrc, npm_config_* and the command line, so Pi's
-# `--prefix` still wins) and expands the variables, which only the app sets
-# (EmbeddedInstall::env); another npm on PATH never reads it. It replaces the one Node's Windows zip ships
-# (prefix=${APPDATA}\npm). Written after npm ci, which runs without them.
+# `--prefix` still wins) and expands GENTLE_SHELL_NPM_DIR, which only the app
+# sets (EmbeddedInstall::env: the embedded Shell's home, ending in a
+# separator); another npm on PATH never reads it. `~/` and `?` keep the case
+# where it is unset (the payload's npm run by hand) out of the working folder
+# and the payload: npm expands an unset `${X?}` to nothing and resolves
+# `~/<path>` against the user's home folder, an absolute <path> as itself, so
+# set it gives <home>/npm-global and <home>/npm-cache, unset ~/npm-global and
+# ~/npm-cache (a plain `${X}` would stay literal, a folder named so in the
+# working folder). It replaces the one Node's Windows zip ships
+# (prefix=${APPDATA}\npm). Written after npm ci, which runs without it.
 printf '%s\n' "# Gentle Shell GPUI's embedded npm: its prefix and cache are set by the app." \
-  'prefix=${GENTLE_SHELL_NPM_PREFIX}' 'cache=${GENTLE_SHELL_NPM_CACHE}' >"$npm_dir/npmrc"
+  'prefix=~/${GENTLE_SHELL_NPM_DIR?}npm-global' 'cache=~/${GENTLE_SHELL_NPM_DIR?}npm-cache' >"$npm_dir/npmrc"
 # It starts: the launcher answers with the pinned version, from a scratch HOME,
 # and writes nothing inside the payload while doing so (with --rpc-check also
 # once in `--mode rpc`, as the app starts it).

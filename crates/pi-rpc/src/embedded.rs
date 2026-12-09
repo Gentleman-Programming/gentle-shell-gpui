@@ -11,7 +11,7 @@
 //! under it is moved to that home through its own variable
 //! ([`EmbeddedInstall::env`]). npm keeps the user's settings: agents' commands
 //! inherit that environment. The payload's own npm finds its prefix and cache
-//! in its home through a builtin npmrc naming two variables of its own.
+//! in its home through a builtin npmrc naming a variable of its own.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -90,8 +90,8 @@ impl EmbeddedInstall {
         self.home.join("config.json")
     }
 
-    /// The payload's npm global prefix, in its home (its builtin npmrc reads
-    /// it from `GENTLE_SHELL_NPM_PREFIX`): tools a session installs with its
+    /// The payload's npm global prefix, in its home (its builtin npmrc puts
+    /// it in `GENTLE_SHELL_NPM_DIR`): tools a session installs with its
     /// `npm install -g` stay on its PATH.
     fn npm_global(&self) -> PathBuf {
         self.home.join("npm-global")
@@ -123,11 +123,12 @@ impl EmbeddedInstall {
     /// No `npm_config_*`: Pi's bash tool passes this environment to every
     /// command agents run, so `node`, `npm` and their prefix and cache in
     /// the user's projects stay the user's (S22). The payload's own npm (on a
-    /// computer without one) reads its prefix and cache from
-    /// `GENTLE_SHELL_NPM_PREFIX` and `GENTLE_SHELL_NPM_CACHE` through the
-    /// builtin npmrc `packaging/shell/build.sh` writes, so it never installs
-    /// into `shell/` nor caches in `~/.npm`; another npm ignores them. Pi's
-    /// own package installs pass `--prefix` themselves.
+    /// computer without one) keeps its prefix and cache (`npm-global`,
+    /// `npm-cache`) in `GENTLE_SHELL_NPM_DIR`, its home ending in a
+    /// separator, through the builtin npmrc `packaging/shell/build.sh`
+    /// writes, so it never installs into `shell/` nor caches in `~/.npm`;
+    /// another npm ignores it. Pi's own package installs pass `--prefix`
+    /// themselves.
     pub(crate) fn env(&self, path: &OsStr) -> Vec<(String, OsString)> {
         self.env_with(path, self.engram_for_launch(path).as_deref())
     }
@@ -161,14 +162,8 @@ impl EmbeddedInstall {
             ),
             ("GENTLE_AI_PI_CONFIG_DIR", homes.config.into_os_string()),
             ("GENTLE_AI_NO_SELF_UPDATE", "1".into()),
-            (
-                "GENTLE_SHELL_NPM_PREFIX",
-                self.npm_global().into_os_string(),
-            ),
-            (
-                "GENTLE_SHELL_NPM_CACHE",
-                self.home.join("npm-cache").into_os_string(),
-            ),
+            // `<home>/`: the npmrc appends `npm-global` and `npm-cache`.
+            ("GENTLE_SHELL_NPM_DIR", self.home.join("").into_os_string()),
             (
                 "GENTLE_TOWER_HOME",
                 self.home.join("tower").join("sessions").into_os_string(),
@@ -1416,14 +1411,24 @@ mod tests {
             ("GENTLE_AI_HOME", home.join("gentle-ai-state")),
             ("GENTLE_AI_PI_CONFIG_DIR", home.join("gentle-ai")),
             ("GENTLE_TOWER_HOME", home.join("tower").join("sessions")),
-            // S22: what the payload's npm reads through its builtin npmrc
-            // (packaging/shell/build.sh), so its global installs and cache
-            // stay in its home, never inside `shell/` or in `~/.npm`.
-            ("GENTLE_SHELL_NPM_PREFIX", home.join("npm-global")),
-            ("GENTLE_SHELL_NPM_CACHE", home.join("npm-cache")),
         ] {
             assert_eq!(env_of(&env, key), Some(path), "{key}");
         }
+        // S22: what the payload's npm reads through its builtin npmrc
+        // (packaging/shell/build.sh: `~/${GENTLE_SHELL_NPM_DIR?}npm-global`,
+        // likewise `npm-cache`), so its global installs and cache stay in its
+        // home, never inside `shell/` or in `~/.npm`: the home, ending in a
+        // separator.
+        let npm_dir = env_of(&env, "GENTLE_SHELL_NPM_DIR").unwrap();
+        assert_eq!(npm_dir, home);
+        let text = npm_dir.to_string_lossy();
+        assert!(text.ends_with(std::path::MAIN_SEPARATOR), "{text}");
+        assert_eq!(
+            PathBuf::from(format!("{text}npm-global")),
+            home.join("npm-global")
+        );
+        assert_eq!(env_of(&env, "GENTLE_SHELL_NPM_PREFIX"), None);
+        assert_eq!(env_of(&env, "GENTLE_SHELL_NPM_CACHE"), None);
         // S22: npm's settings would reach every command agents run (Pi's
         // bash tool passes its environment on): the user's npm keeps the
         // user's prefix and cache.

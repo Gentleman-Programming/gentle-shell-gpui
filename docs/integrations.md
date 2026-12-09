@@ -104,8 +104,7 @@ A folder without that Node, `gentle-shell.mjs` or `payload.json` is ignored (`bu
 | `GENTLE_AI_HOME` | `<home>/gentle-ai-state` | `~/.gentle-ai` (gentle-ai's `state.json`, `telemetry.json`, `backups/`) |
 | `GENTLE_AI_PI_CONFIG_DIR` | `<home>/gentle-ai` (the config home) | `~/.pi/gentle-ai` (gentle-ai writes gentle-pi's `persona.json` there) |
 | `GENTLE_AI_NO_SELF_UPDATE` | `1` | gentle-ai updating itself |
-| `npm_config_prefix` | `<home>/npm-global` | npm's default global prefix, its Node's folder inside `shell/` (read-only, sealed or replaced on update) |
-| `npm_config_cache` | `<home>/npm-cache` | `~/.npm` (the packages setup installs) |
+| `GENTLE_SHELL_NPM_DIR` | `<home>/` (ending in a separator), read only by the payload's own npm: its builtin npmrc (`<npm package>/npmrc`, written by `build.sh`) is `prefix=~/${GENTLE_SHELL_NPM_DIR?}npm-global` and `cache=~/${GENTLE_SHELL_NPM_DIR?}npm-cache`, so its global prefix is `<home>/npm-global` and its cache `<home>/npm-cache`. No `npm_config_*` is set: Pi's bash tool passes this environment to every command agents run, and the user's own npm keeps the user's settings. Unset (the payload's npm run by hand), npm expands it to nothing and resolves `~/` against the home folder: `~/npm-global`, `~/npm-cache`, never the working folder or `shell/` (`smoke.sh` checks both) | npm's default global prefix, its Node's folder inside `shell/` (read-only, sealed or replaced on update); `~/.npm` (the packages setup installs) |
 | `GENTLE_TOWER_HOME` | `<home>/tower/sessions` | `~/.gentle-shell/tower/sessions` (Gentle Tower's hub) |
 | `GENTLE_AI_ENGRAM_BIN`, `ENGRAM_BIN` | Only when `shell/engram/engram[.exe]` is there: the newer of it and the user's `engram` (below) | gentle-ai installing an Engram (`~/.local/bin`, `go install`, Homebrew); gentle-engram running the one on the `PATH` |
 
