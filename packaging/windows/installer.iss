@@ -255,10 +255,72 @@ begin
   end;
 end;
 
+// One of the files the official Node archive for Windows keeps in a
+// payload's node\ (packaging/shell/build.sh drops CHANGELOG.md, README.md and
+// install_tools.bat).
+function IsNodeFileName(Name: string): Boolean;
+begin
+  Result := (CompareText(Name, 'node.exe') = 0) or (CompareText(Name, 'LICENSE') = 0) or
+    (CompareText(Name, 'nodevars.bat') = 0) or (CompareText(Name, 'node_etw_provider.man') = 0) or
+    (CompareText(Name, 'npm') = 0) or (CompareText(Name, 'npm.cmd') = 0) or
+    (CompareText(Name, 'npm.ps1') = 0) or (CompareText(Name, 'npx') = 0) or
+    (CompareText(Name, 'npx.cmd') = 0) or (CompareText(Name, 'npx.ps1') = 0) or
+    (CompareText(Name, 'corepack') = 0) or (CompareText(Name, 'corepack.cmd') = 0);
+end;
+
+// Whether the folder Dir, a payload's Part (node, node\node_modules, engram or
+// node_modules), holds only what that part of a payload holds, each real:
+// node\ Node's own files and its node_modules\ (itself only npm\ and
+// corepack\), engram\ only engram.exe, node_modules\ only folders (packages,
+// scopes, .bin) and npm's .package-lock.json. Empty counts; a folder it
+// can't list doesn't.
+function IsPayloadPart(Dir, Part: string): Boolean;
+var
+  FindRec: TFindRec;
+  Name, Path: string;
+begin
+  Result := False;
+  if FindFirst(Dir + '\*', FindRec) then
+  try
+    Result := True;
+    repeat
+      Name := FindRec.Name;
+      Path := Dir + '\' + Name;
+      if (Name <> '.') and (Name <> '..') then
+      begin
+        if CompareText(Part, 'node') = 0 then
+        begin
+          if not ((IsNodeFileName(Name) and IsRealFile(Path)) or
+            ((CompareText(Name, 'node_modules') = 0) and IsRealDir(Path) and
+              IsPayloadPart(Path, 'node\node_modules'))) then
+            Result := False;
+        end
+        else if CompareText(Part, 'node\node_modules') = 0 then
+        begin
+          if not (((CompareText(Name, 'npm') = 0) or (CompareText(Name, 'corepack') = 0)) and
+            IsRealDir(Path)) then
+            Result := False;
+        end
+        else if CompareText(Part, 'engram') = 0 then
+        begin
+          if not ((CompareText(Name, 'engram.exe') = 0) and IsRealFile(Path)) then
+            Result := False;
+        end
+        else if not (IsRealDir(Path) or
+          ((CompareText(Name, '.package-lock.json') = 0) and IsRealFile(Path))) then
+          Result := False;
+      end;
+    until not FindNext(FindRec);
+  finally
+    FindClose(FindRec);
+  end;
+end;
+
 // What an unpack cut short leaves of a release's shell\: every entry is one
 // a payload has at its top (packaging/shell/build.sh), of its kind and real:
-// the node\, node_modules\ and engram\ folders, the package.json,
-// package-lock.json and payload.json files. Not when it can't be listed.
+// the node\, node_modules\ and engram\ folders, each holding only what a
+// payload's does (IsPayloadPart), the package.json, package-lock.json and
+// payload.json files. Not when it can't be listed.
 function IsPartialPayload(Dir: string): Boolean;
 var
   FindRec: TFindRec;
@@ -272,7 +334,8 @@ begin
       Name := FindRec.Name;
       if (Name <> '.') and (Name <> '..') and
         not ((((CompareText(Name, 'node') = 0) or (CompareText(Name, 'node_modules') = 0) or
-              (CompareText(Name, 'engram') = 0)) and IsRealDir(Dir + '\' + Name)) or
+              (CompareText(Name, 'engram') = 0)) and IsRealDir(Dir + '\' + Name) and
+              IsPayloadPart(Dir + '\' + Name, Name)) or
           (((CompareText(Name, 'package.json') = 0) or
             (CompareText(Name, 'package-lock.json') = 0) or
             (CompareText(Name, 'payload.json') = 0)) and IsRealFile(Dir + '\' + Name))) then
