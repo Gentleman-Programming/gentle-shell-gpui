@@ -284,6 +284,51 @@ impl LastTabClose {
     }
 }
 
+/// How the workspaces themselves are drawn in the sidebar and the
+/// switcher. The user's choice in Configuration, saved in the app's
+/// `settings.json` ([`Self::SETTINGS_KEY`]). Only what is drawn follows
+/// it: the saved workspace list keeps its own order, so a drag switches
+/// back to [`Self::Manual`] first ([`drag_while_sorted`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WorkspaceOrder {
+    /// The saved order, as drag leaves it.
+    #[default]
+    Manual,
+    /// The workspace whose agent most recently took a prompt or finished
+    /// a reply comes first.
+    Activity,
+    /// The workspace created most recently comes first; going back to a
+    /// workspace doesn't move it.
+    Opened,
+}
+
+impl WorkspaceOrder {
+    /// Key of the app's `settings.json`.
+    pub const SETTINGS_KEY: &'static str = "workspaceOrder";
+    pub const ALL: [Self; 3] = [Self::Manual, Self::Activity, Self::Opened];
+
+    /// What the settings file calls it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Activity => "activity",
+            Self::Opened => "opened",
+        }
+    }
+
+    /// The saved value; anything unreadable is the default.
+    pub fn from_json(value: &Value) -> Self {
+        value
+            .as_str()
+            .and_then(|id| Self::ALL.into_iter().find(|order| order.id() == id))
+            .unwrap_or_default()
+    }
+
+    pub fn to_json(self) -> Value {
+        Value::from(self.id())
+    }
+}
+
 /// How the tabs inside each workspace are ordered: pinned tabs first, in
 /// the order they were pinned, then the rest newest first. The user's
 /// choice in Configuration, saved in the app's `settings.json`
@@ -320,6 +365,145 @@ impl TabOrder {
 
     pub fn to_json(self) -> Value {
         Value::from(self.id())
+    }
+}
+
+/// A workspace's stamps, as the workspace order reads them: the newest
+/// activity stamp of its tabs, when it was last opened (shown) and when it
+/// was created, as increasing stamps. Zero: unknown, which keeps its
+/// saved place among equals.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkspaceStamps {
+    /// The newest activity stamp among the workspace's tabs (a tab opened
+    /// after its last activity counts as active since it opened); zero
+    /// when none of its tabs has one.
+    pub activity: u64,
+    /// When the workspace was last opened, for the activity fallback.
+    pub last_opened: u64,
+    /// When the workspace was created; zero in files saved before the
+    /// stamp existed.
+    pub opened: u64,
+}
+
+impl WorkspaceStamps {
+    /// What [`WorkspaceOrder::Activity`] sorts by: the newest tab activity,
+    /// falling back to when the workspace was last opened when none of its
+    /// tabs ever had one.
+    pub fn activity_key(self) -> u64 {
+        if self.activity == 0 {
+            self.last_opened
+        } else {
+            self.activity
+        }
+    }
+}
+
+/// The order rows are drawn in by one optional stamp (0: none), newest
+/// first: rows without a stamp come after the stamped ones, ties keep the
+/// order they were given in. What [`WorkspaceOrder::Activity`] draws a
+/// machine's remote sessions in ([`remote_session_display_order`]), and
+/// what both sorted workspace orders draw through their keys.
+pub fn stamped_display_order(stamps: &[u64]) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..stamps.len()).collect();
+    indices.sort_by(|&a, &b| {
+        let unstamped = |key: u64| key == 0;
+        unstamped(stamps[a])
+            .cmp(&unstamped(stamps[b]))
+            .then_with(|| stamps[b].cmp(&stamps[a]))
+            .then(a.cmp(&b))
+    });
+    indices
+}
+
+/// The order a machine's remote sessions are drawn in, as indices into
+/// `since` (in its server's order): Last activity draws the session that
+/// began working newest first, sessions without a `since` (0) after them
+/// in the server's order; Manual and Recently opened keep the server's
+/// order (a remote session has no opening stamp).
+pub fn remote_session_display_order(since: &[u64], order: WorkspaceOrder) -> Vec<usize> {
+    match order {
+        WorkspaceOrder::Activity => stamped_display_order(since),
+        WorkspaceOrder::Manual | WorkspaceOrder::Opened => (0..since.len()).collect(),
+    }
+}
+
+/// The order the workspaces are drawn in, as indices into `stamps` (in
+/// their saved order). Manual keeps the saved order; Activity draws the
+/// newest tab activity first (falling back to when a workspace was last
+/// opened); Opened the newest workspace first. Ties and unknown stamps
+/// keep the saved order; under Opened, workspaces without a creation
+/// stamp (files saved before it existed) come after the stamped ones.
+pub fn workspace_display_order(stamps: &[WorkspaceStamps], order: WorkspaceOrder) -> Vec<usize> {
+    match order {
+        WorkspaceOrder::Manual => (0..stamps.len()).collect(),
+        WorkspaceOrder::Activity => stamped_display_order(
+            &stamps
+                .iter()
+                .map(|stamp| stamp.activity_key())
+                .collect::<Vec<_>>(),
+        ),
+        WorkspaceOrder::Opened => {
+            stamped_display_order(&stamps.iter().map(|stamp| stamp.opened).collect::<Vec<_>>())
+        }
+    }
+}
+
+/// A workspace dragged while the list is sorted: the order shown becomes
+/// the manual order and the move applies to it, so a drag never silently
+/// does nothing. `drawn` is the order the workspaces are shown in (indices
+/// into the saved list); `from` and `to` are positions in it. The result
+/// is the new saved order, as old indices.
+pub fn drag_while_sorted(drawn: &[usize], from: usize, to: usize) -> Vec<usize> {
+    let mut order = drawn.to_vec();
+    if from != to && from < order.len() && to < order.len() {
+        let moved = order.remove(from);
+        order.insert(to, moved);
+    }
+    order
+}
+
+/// The workspace order the sidebar draws, frozen while the pointer is
+/// over it: a row never jumps out from under a click, so an agent
+/// finishing a reply in a background workspace doesn't reorder the list
+/// under the pointer. The fresh order applies again when the pointer
+/// leaves, and at once when the order setting changes.
+#[derive(Clone, Debug, Default)]
+pub struct WorkspaceOrderView {
+    pointer_over: bool,
+    frozen: Option<Vec<usize>>,
+}
+
+impl WorkspaceOrderView {
+    /// The order to draw now, from the fresh order the stamps give: the
+    /// frozen one while the pointer is over the list, else the fresh one.
+    /// A frozen order that no longer matches the fresh length (a workspace
+    /// came or went) never applies.
+    pub fn drawn<'a>(&'a self, fresh: &'a [usize]) -> &'a [usize] {
+        match &self.frozen {
+            Some(frozen) if self.pointer_over && frozen.len() == fresh.len() => frozen,
+            _ => fresh,
+        }
+    }
+
+    /// The pointer entered or left the list: entering freezes the rows as
+    /// they are drawn, leaving applies the fresh order again. Whether what
+    /// is drawn changed.
+    pub fn pointer(&mut self, over: bool, fresh: &[usize]) -> bool {
+        let before = self.drawn(fresh).to_vec();
+        self.pointer_over = over;
+        self.frozen = over.then(|| fresh.to_vec());
+        before != self.drawn(fresh)
+    }
+
+    /// The order setting changed, or the list itself moved: the fresh order
+    /// applies at once, even under the pointer, and stays frozen there.
+    /// Whether what is drawn changed.
+    pub fn changed(&mut self, fresh: &[usize]) -> bool {
+        let before = self.drawn(fresh).to_vec();
+        if self.pointer_over {
+            self.frozen = Some(fresh.to_vec());
+        }
+        before != self.drawn(fresh)
     }
 }
 
@@ -905,5 +1089,236 @@ mod tab_order_tests {
         );
         let back: TabStamps = serde_json::from_value(serde_json::json!({"opened": 3})).unwrap();
         assert_eq!(back, stamps(3, 0));
+    }
+}
+
+#[cfg(test)]
+mod workspace_order_tests {
+    use super::*;
+
+    fn stamps(activity: u64, last_opened: u64, opened: u64) -> WorkspaceStamps {
+        WorkspaceStamps {
+            activity,
+            last_opened,
+            opened,
+        }
+    }
+
+    #[test]
+    fn the_workspace_order_round_trips_and_unknown_values_are_manual() {
+        for order in WorkspaceOrder::ALL {
+            assert_eq!(WorkspaceOrder::from_json(&order.to_json()), order);
+        }
+        for unknown in [
+            Value::from("Manual"),
+            Value::from("created"),
+            Value::from(true),
+            Value::Null,
+        ] {
+            assert_eq!(WorkspaceOrder::from_json(&unknown), WorkspaceOrder::Manual);
+        }
+        assert_eq!(WorkspaceOrder::SETTINGS_KEY, "workspaceOrder");
+    }
+
+    /// Manual draws the saved order, whatever the stamps say.
+    #[test]
+    fn manual_keeps_the_saved_order() {
+        let workspaces = [stamps(1, 9, 1), stamps(90, 2, 2), stamps(5, 5, 5)];
+        assert_eq!(
+            workspace_display_order(&workspaces, WorkspaceOrder::Manual),
+            vec![0, 1, 2]
+        );
+    }
+
+    /// The workspace whose agent most recently took a prompt or finished a
+    /// reply comes first.
+    #[test]
+    fn activity_draws_the_newest_tab_activity_first() {
+        let workspaces = [
+            stamps(10, 0, 1), // oldest activity
+            stamps(90, 0, 2), // newest activity
+            stamps(40, 0, 3),
+        ];
+        assert_eq!(
+            workspace_display_order(&workspaces, WorkspaceOrder::Activity),
+            vec![1, 2, 0]
+        );
+        // A tab opened after its last activity counts as active since it
+        // opened, as it does inside a workspace.
+        let workspaces = [stamps(0, 0, 1), stamps(30, 0, 60)];
+        assert_eq!(
+            workspace_display_order(&workspaces, WorkspaceOrder::Activity),
+            vec![1, 0]
+        );
+    }
+
+    /// A workspace none of whose tabs ever had activity falls back to when
+    /// it was last opened; one with activity keeps its own place.
+    #[test]
+    fn activity_falls_back_to_when_the_workspace_was_last_opened() {
+        // No tab activity anywhere: the last-opened time decides.
+        let workspaces = [stamps(0, 10, 1), stamps(0, 90, 2)];
+        assert_eq!(
+            workspace_display_order(&workspaces, WorkspaceOrder::Activity),
+            vec![1, 0]
+        );
+        // Tab activity wins over a newer visit of another workspace.
+        let workspaces = [stamps(50, 0, 1), stamps(0, 90, 2)];
+        assert_eq!(
+            workspace_display_order(&workspaces, WorkspaceOrder::Activity),
+            vec![1, 0]
+        );
+        // And never moves for a newer visit of its own: B's fallback (90)
+        // beats A's activity (50), wherever A was visited.
+        let workspaces = [stamps(50, 900, 1), stamps(0, 90, 2)];
+        assert_eq!(
+            workspace_display_order(&workspaces, WorkspaceOrder::Activity),
+            vec![1, 0]
+        );
+    }
+
+    /// Equal stamps keep the saved order.
+    #[test]
+    fn activity_keeps_ties_in_saved_order() {
+        let workspaces = [
+            stamps(7, 0, 1),
+            stamps(7, 0, 2),
+            stamps(7, 99, 3),
+            stamps(0, 4, 4),
+        ];
+        assert_eq!(
+            workspace_display_order(&workspaces, WorkspaceOrder::Activity),
+            vec![0, 1, 2, 3]
+        );
+    }
+
+    /// The workspace created most recently comes first; visiting or chatting
+    /// in an older one doesn't move it.
+    #[test]
+    fn opened_draws_the_newest_workspace_first() {
+        // Created B after A; A was visited and active later.
+        let a = stamps(99, 900, 10);
+        let b = stamps(0, 0, 20);
+        assert_eq!(
+            workspace_display_order(&[a, b], WorkspaceOrder::Opened),
+            vec![1, 0]
+        );
+    }
+
+    /// Workspaces without a creation stamp (files saved before it existed)
+    /// come after the stamped ones, in their saved order.
+    #[test]
+    fn opened_puts_unstamped_workspaces_after_in_saved_order() {
+        let workspaces = [
+            stamps(0, 0, 0), // no stamp
+            stamps(0, 0, 30),
+            stamps(0, 0, 0), // no stamp
+            stamps(0, 0, 10),
+        ];
+        assert_eq!(
+            workspace_display_order(&workspaces, WorkspaceOrder::Opened),
+            vec![1, 3, 0, 2]
+        );
+    }
+
+    /// A workspace dragged while the list is sorted: the order shown becomes
+    /// the manual order, then the move applies to it.
+    #[test]
+    fn a_drag_while_sorted_makes_the_shown_order_manual_then_moves() {
+        // Shown 2, 0, 1; dragging the first shown row onto the last gives
+        // 0, 1, 2 as the new manual order.
+        assert_eq!(drag_while_sorted(&[2, 0, 1], 0, 2), vec![0, 1, 2]);
+        assert_eq!(drag_while_sorted(&[2, 0, 1], 2, 0), vec![1, 2, 0]);
+        // A drop on its own row keeps the shown order as the manual one.
+        assert_eq!(drag_while_sorted(&[2, 0, 1], 1, 1), vec![2, 0, 1]);
+        // Out of range changes nothing.
+        assert_eq!(drag_while_sorted(&[2, 0, 1], 9, 0), vec![2, 0, 1]);
+    }
+
+    /// The drawn order freezes while the pointer is over the sidebar, so a
+    /// row never jumps out from under a click.
+    #[test]
+    fn the_drawn_order_freezes_while_the_pointer_is_over_the_list() {
+        let mut view = WorkspaceOrderView::default();
+        // No pointer yet: the fresh order draws.
+        assert_eq!(view.drawn(&[0, 1]), &[0, 1]);
+        // Entering freezes the order as drawn; nothing moves yet.
+        assert!(!view.pointer(true, &[0, 1]));
+        // A later change doesn't move the rows under the pointer.
+        assert_eq!(view.drawn(&[1, 0]), &[0, 1]);
+        // Leaving applies the fresh order again.
+        assert!(view.pointer(false, &[1, 0]));
+        assert_eq!(view.drawn(&[1, 0]), &[1, 0]);
+        assert!(!view.pointer(false, &[1, 0]));
+    }
+
+    /// A change of the order setting applies at once, even under the
+    /// pointer, and stays frozen there.
+    #[test]
+    fn a_setting_change_applies_at_once_under_the_pointer() {
+        let mut view = WorkspaceOrderView::default();
+        view.pointer(true, &[0, 1]);
+        assert_eq!(view.drawn(&[1, 0]), &[0, 1]);
+        assert!(view.changed(&[1, 0]));
+        assert_eq!(view.drawn(&[0, 1]), &[1, 0]);
+        // Without the pointer a change draws the fresh order anyway.
+        let mut loose = WorkspaceOrderView::default();
+        assert!(!loose.changed(&[1, 0]));
+        assert_eq!(loose.drawn(&[0, 1]), &[0, 1]);
+    }
+
+    /// A frozen order that no longer fits the list (a workspace came or
+    /// went) never applies.
+    #[test]
+    fn a_frozen_order_that_no_longer_fits_does_not_draw() {
+        let mut view = WorkspaceOrderView::default();
+        view.pointer(true, &[0, 1]);
+        assert_eq!(view.drawn(&[0]), &[0]);
+        assert_eq!(view.drawn(&[0, 1, 2]), &[0, 1, 2]);
+    }
+}
+
+#[cfg(test)]
+mod remote_order_tests {
+    use super::*;
+
+    fn sessions(since: &[u64]) -> Vec<usize> {
+        stamped_display_order(since)
+    }
+
+    /// One optional stamp orders rows newest first; rows without one (0)
+    /// come after the stamped ones, ties keep the order they were given in.
+    #[test]
+    fn one_stamp_orders_newest_first_and_missing_last() {
+        // A machine's sessions in its server's order: idle, working since
+        // 900, working since 50.
+        assert_eq!(sessions(&[0, 900, 50]), vec![1, 2, 0]);
+        // All idle: the server's order stays.
+        assert_eq!(sessions(&[0, 0, 0]), vec![0, 1, 2]);
+        // Ties keep the server's order.
+        assert_eq!(sessions(&[70, 70, 900]), vec![2, 0, 1]);
+        assert_eq!(sessions(&[]), Vec::<usize>::new());
+    }
+
+    /// A machine's remote sessions: Last activity draws the session that
+    /// began working newest first, sessions without a `since` after them in
+    /// the server's order; Manual and Recently opened keep the server's
+    /// order (a remote session has no opening stamp).
+    #[test]
+    fn remote_sessions_follow_the_workspace_order() {
+        let since = [0, 900, 50];
+        assert_eq!(
+            remote_session_display_order(&since, WorkspaceOrder::Manual),
+            vec![0, 1, 2]
+        );
+        assert_eq!(
+            remote_session_display_order(&since, WorkspaceOrder::Activity),
+            vec![1, 2, 0]
+        );
+        assert_eq!(
+            remote_session_display_order(&since, WorkspaceOrder::Opened),
+            vec![0, 1, 2],
+            "no opening stamp exists for a remote session"
+        );
     }
 }
