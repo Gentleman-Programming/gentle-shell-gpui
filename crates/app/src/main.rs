@@ -38,6 +38,9 @@ impl Drop for TestDir {
 }
 
 fn main() {
+    // First, while this is the only thread: it may set `XAUTHORITY`.
+    #[cfg(target_os = "linux")]
+    platform::display::ensure_x11_authority();
     // Before anything can panic: a crash leaves its trace in `crash.log`.
     features::diagnostics::crash::install();
     // What the diagnostics' startup steps count from.
