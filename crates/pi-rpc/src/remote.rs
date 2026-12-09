@@ -46,6 +46,7 @@ mod identity;
 pub mod local;
 mod pairing;
 pub mod plain;
+pub mod proxy;
 pub mod relay;
 mod session;
 pub mod ssh;
