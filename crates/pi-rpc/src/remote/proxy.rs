@@ -41,16 +41,18 @@ pub struct Net {
 
 impl Net {
     /// Whether `ip` is in this range; an IPv4-mapped IPv6 address counts as
-    /// its IPv4 one.
+    /// its IPv4 one. The range itself is canonical ([`FromStr`]).
     pub fn contains(&self, ip: IpAddr) -> bool {
-        match (self.address.to_canonical(), ip.to_canonical()) {
+        match (self.address, ip.to_canonical()) {
             (IpAddr::V4(net), IpAddr::V4(ip)) => {
-                let mask = u32::MAX.checked_shl(32 - u32::from(self.bits)).unwrap_or(0);
+                let mask = u32::MAX
+                    .checked_shl(32u32.saturating_sub(u32::from(self.bits)))
+                    .unwrap_or(0);
                 u32::from(net) & mask == u32::from(ip) & mask
             }
             (IpAddr::V6(net), IpAddr::V6(ip)) => {
                 let mask = u128::MAX
-                    .checked_shl(128 - u32::from(self.bits))
+                    .checked_shl(128u32.saturating_sub(u32::from(self.bits)))
                     .unwrap_or(0);
                 u128::from(net) & mask == u128::from(ip) & mask
             }
@@ -62,7 +64,8 @@ impl Net {
 impl FromStr for Net {
     type Err = String;
 
-    /// `192.168.1.10`, `192.168.1.0/24`, `fd00::/8`.
+    /// `192.168.1.10`, `192.168.1.0/24`, `fd00::/8`; an IPv4-mapped IPv6
+    /// range (`::ffff:192.168.1.0/120`) is its IPv4 one.
     fn from_str(text: &str) -> Result<Self, String> {
         let wrong = || format!("{text}: not an IP address or CIDR range");
         let (address, bits) = match text.trim().split_once('/') {
@@ -80,7 +83,16 @@ impl FromStr for Net {
                 .ok_or_else(wrong)?,
             Some(_) => return Err(wrong()),
         };
-        Ok(Self { address, bits })
+        match address.to_canonical() {
+            IpAddr::V4(v4) if address.is_ipv6() => {
+                let bits = bits.checked_sub(96).ok_or_else(wrong)?;
+                Ok(Self {
+                    address: IpAddr::V4(v4),
+                    bits,
+                })
+            }
+            _ => Ok(Self { address, bits }),
+        }
     }
 }
 
@@ -99,7 +111,7 @@ impl WebProxy {
     /// Why these settings can't be used together; none when they can.
     pub fn validate(&self) -> Result<(), String> {
         if let Some(bind) = self.bind {
-            if bind.is_unspecified() {
+            if bind.to_canonical().is_unspecified() {
                 return Err(
                     "the bind address can't be a wildcard (0.0.0.0 or ::); name one address".into(),
                 );
@@ -262,6 +274,30 @@ mod tests {
     }
 
     #[test]
+    fn a_range_written_as_ipv4_mapped_ipv6_is_its_ipv4_range() {
+        let one = net("::ffff:192.168.1.5");
+        assert!(one.contains("192.168.1.5".parse().unwrap()));
+        assert!(one.contains("::ffff:192.168.1.5".parse().unwrap()));
+        assert!(!one.contains("8.8.8.8".parse().unwrap()));
+        assert!(!one.contains("192.168.1.6".parse().unwrap()));
+        assert_eq!(one.to_string(), "192.168.1.5");
+        assert_eq!(net(&one.to_string()), one);
+        let all = net("::ffff:0:0/96");
+        assert!(all.contains("8.8.8.8".parse().unwrap()));
+        assert!(all.contains("::ffff:10.0.0.1".parse().unwrap()));
+        assert!(!all.contains("fd12::1".parse().unwrap()));
+        assert_eq!(all.to_string(), "0.0.0.0/0");
+        assert_eq!(net(&all.to_string()), all);
+        let lan = net("::ffff:192.168.1.0/120");
+        assert_eq!(lan, net("192.168.1.0/24"));
+        assert!(!lan.contains("192.168.2.1".parse().unwrap()));
+        assert_eq!(
+            "::ffff:0:0/95".parse::<Net>(),
+            Err("::ffff:0:0/95: not an IP address or CIDR range".to_string())
+        );
+    }
+
+    #[test]
     fn only_settings_that_keep_the_owner_alone_go_together() {
         assert_eq!(WebProxy::default().validate(), Ok(()));
         assert_eq!(behind_proxy().validate(), Ok(()));
@@ -283,6 +319,10 @@ mod tests {
         );
         assert_eq!(
             wrong(|proxy| proxy.bind = Some("::".parse().unwrap())),
+            "the bind address can't be a wildcard (0.0.0.0 or ::); name one address"
+        );
+        assert_eq!(
+            wrong(|proxy| proxy.bind = Some("::ffff:0.0.0.0".parse().unwrap())),
             "the bind address can't be a wildcard (0.0.0.0 or ::); name one address"
         );
         assert_eq!(
