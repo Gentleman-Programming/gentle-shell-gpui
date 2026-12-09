@@ -372,7 +372,7 @@ sequenceDiagram
 - **Which app.** Only a desktop app attached with `"panes": true` and allowed to run programs there (the same rule as terminals: never phone access, never someone let in only by `--tailnet-allow-identified`). With several, the one that last attached, sent a request or answered a question in that session. Every window of that app is asked; the one showing the session answers.
 - **The wait.** The server waits 10 seconds for `pane_result`; `gentle-pane` waits that long plus a margin for the server to say so.
 
-**What it prints.** One line on success (`Opened a terminal pane (right) in /home/me/app`), exit 0. A usage mistake exits 2 (`Error: … Run gentle-pane --help.`). Anything else exits 1 with the reason on stderr:
+**What it prints.** One line on success (`Opened a terminal pane (right) in /home/me/app`; `… pane in a tab of its own in …` when there was no room beside the conversation), exit 0. A usage mistake exits 2 (`Error: … Run gentle-pane --help.`). Anything else exits 1 with the reason on stderr:
 
 | Message | Why |
 | --- | --- |
@@ -383,8 +383,12 @@ sequenceDiagram
 | `no Gentle Shell Desktop is showing this session` | No app attached to it can split panes: none open, only phones, or an app too old to send `panes`. |
 | `no pane in Gentle Shell Desktop shows this session` | The app is attached but no window shows the session in a pane. |
 | `this machine's server doesn't offer terminals` | A terminal for another machine whose server has none (Windows, or an older server). |
+| `the pane showing this session isn't open` | Its tab isn't open yet, so the pane couldn't go beside it. |
+| `the pane took too long to open` | The terminal or agent on another machine started after the 10 seconds; it is ended there, never shown late. |
 | `the app didn't answer within 10 seconds` | No `pane_result` in time. |
 | `the app showing this session went away` / `gentle-shell-server stopped before answering` | A connection closed mid-wait. |
+
+The request reaches the window through its focused element, as the app's other remote messages do: while a dialog has the focus, it may answer that no pane shows the session.
 
 Not done: agents of the WSL and command backends (they run outside the server, so they have no `gentle-pane`), and running a command in a pane that is already open.
 

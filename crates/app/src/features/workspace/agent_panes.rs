@@ -10,6 +10,12 @@ use pi_rpc::remote::pane::{self, Direction, PaneSplit};
 use super::*;
 use crate::features::remote::{self, PaneAnswer};
 
+/// Why a built pane couldn't be placed beside the session's pane: its tab
+/// isn't open as panes any more.
+const NOT_OPEN: &str = "the pane showing this session isn't open";
+/// Why a pane that started after its server stopped waiting was not shown.
+const TOO_LATE: &str = "the pane took too long to open";
+
 impl Workspace {
     pub(super) fn on_split_pane(
         &mut self,
@@ -30,8 +36,9 @@ impl Workspace {
     /// Split the pane that shows the session `session` of the machine whose
     /// key is `machine` as `split` asks, with a terminal or an agent on that
     /// machine; `answer` gets where it opened, or why not. With no pane of
-    /// this window showing it, nothing is answered here: another window may
-    /// show it, and the answer dropped by all says none does.
+    /// this workspace showing it, nothing is answered here: another window
+    /// may show it, and the answer dropped by all says none does. Only the
+    /// first workspace showing it splits it ([`PaneAnswer::claim`]).
     pub(super) fn split_for_agent(
         &mut self,
         machine: &str,
@@ -44,6 +51,9 @@ impl Workspace {
         let Some(target) = self.remote_session_pane(machine, session, cx) else {
             return;
         };
+        if !answer.claim() {
+            return;
+        }
         let Some(cwd) = split.cwd.clone() else {
             answer.send(Err(remote::NO_FOLDER.into()));
             return;
@@ -56,8 +66,11 @@ impl Workspace {
                     answer.send(Err("Gentle Shell Desktop can't open a terminal here".into()));
                     return;
                 };
-                self.run_in(new, command, cx);
-                answer.send(self.place_for_agent(target, new, split.direction, window, cx));
+                let placed = self.place_for_agent(target, new, split.direction, window, cx);
+                if placed.is_ok() {
+                    self.run_in(new, command, cx);
+                }
+                answer.send(placed);
             }
             (pane::PaneKind::Agent, true) => {
                 let new = self.new_agent_pane(cwd, None, None, false, window, cx);
@@ -78,7 +91,9 @@ impl Workspace {
 
     /// A terminal on the machine whose key is `machine`, in `cwd` there,
     /// running `command`, placed beside `target` once that machine opened
-    /// it.
+    /// it. One that can't be shown (its pane closed meanwhile, the window
+    /// is gone, or it opened after its server stopped waiting) is ended
+    /// there before the answer.
     #[allow(clippy::too_many_arguments)]
     fn relay_terminal_for_agent(
         &mut self,
@@ -107,28 +122,56 @@ impl Workspace {
         let start = StartTerminal::Open { cwd, rows, cols };
         let (machine, direction) = (machine.to_string(), split.direction);
         cx.spawn_in(window, async move |this, cx| {
-            let started = remote::start_terminal(there, start, unavailable, cx).await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                let connection = match started {
-                    Ok(connection) => connection,
-                    Err(why) => return answer.send(Err(format!("{why:#}"))),
-                };
-                remote::refresh_terminals(&machine, cx);
-                // Its pane closed meanwhile: no shell left running there.
-                if this.pane_location(target).is_none() {
-                    let _ = connection.end();
-                    return answer.send(Err(remote::NO_PANE.into()));
-                }
-                let new = this.relay_terminal_item(machine, title, connection, None, window, cx);
-                this.run_in(new, command, cx);
-                answer.send(this.place_for_agent(target, new, direction, window, cx));
-            });
+            let connection = match remote::start_terminal(there, start, unavailable, cx).await {
+                Ok(connection) => connection,
+                Err(why) => return answer.send(Err(format!("{why:#}"))),
+            };
+            let terminal = connection.id().to_string();
+            let late = answer.late(cx.background_executor().now());
+            let placed = this
+                .update_in(cx, |this, window, cx| {
+                    remote::refresh_terminals(&machine, cx);
+                    if late {
+                        return Err(TOO_LATE.to_string());
+                    }
+                    if this.pane_location(target).is_none() {
+                        return Err(remote::NO_PANE.to_string());
+                    }
+                    let new = this.relay_terminal_item(
+                        machine.clone(),
+                        title,
+                        connection,
+                        None,
+                        window,
+                        cx,
+                    );
+                    let placed = this.place_for_agent(target, new, direction, window, cx);
+                    if placed.is_ok() {
+                        this.run_in(new, command, cx);
+                    }
+                    placed
+                })
+                .unwrap_or_else(|_| Err(remote::NO_PANE.into()));
+            // No pane shows it: no shell left running there. Its own
+            // connection is gone with it, so a fresh one ends it.
+            if placed.is_err() {
+                let app: &gpui_kit::AsyncApp = cx;
+                app.update(|cx| {
+                    if let Ok(closing) = remote::close_detached_terminal(&machine, &terminal, cx) {
+                        closing.detach();
+                    }
+                });
+            }
+            answer.send(placed);
         })
         .detach();
     }
 
     /// A new agent session on the machine whose key is `machine`, in `cwd`
-    /// there, placed beside `target` once that machine started it.
+    /// there, placed beside `target` once that machine started it. One that
+    /// can't be shown (its pane closed meanwhile, the machine isn't listed,
+    /// the window is gone, or it started after its server stopped waiting)
+    /// is closed there before the answer.
     #[allow(clippy::too_many_arguments)]
     fn remote_agent_for_agent(
         &mut self,
@@ -150,23 +193,37 @@ impl Workspace {
                 .recv()
                 .await
                 .unwrap_or_else(|_| Err("the machine's connection closed".into()));
-            let _ = this.update_in(cx, |this, window, cx| {
-                let session = match started {
-                    Ok(session) => session,
-                    Err(why) => return answer.send(Err(why)),
-                };
-                let (Some((space, _)), Some(at)) = (
-                    this.pane_location(target),
-                    remote::session_ref(&machine, &session, cx),
-                ) else {
-                    return answer.send(Err(remote::NO_PANE.into()));
-                };
-                // Its tab's workspace folder, as a remote tab's.
-                let root = this.spaces[space].root.clone();
-                let view = cx.new(|cx| SessionView::new_remote(root.clone(), at, window, cx));
-                let new = this.agent_pane(view, root, None, window, cx);
-                answer.send(this.place_for_agent(target, new, direction, window, cx));
-            });
+            let session = match started {
+                Ok(session) => session,
+                Err(why) => return answer.send(Err(why)),
+            };
+            let late = answer.late(cx.background_executor().now());
+            let placed = this
+                .update_in(cx, |this, window, cx| {
+                    if late {
+                        return Err(TOO_LATE.to_string());
+                    }
+                    let (Some((space, _)), Some(at)) = (
+                        this.pane_location(target),
+                        remote::session_ref(&machine, &session, cx),
+                    ) else {
+                        return Err(remote::NO_PANE.to_string());
+                    };
+                    // Its tab's workspace folder, as a remote tab's.
+                    let root = this.spaces[space].root.clone();
+                    let view = cx.new(|cx| SessionView::new_remote(root.clone(), at, window, cx));
+                    let new = this.agent_pane(view, root, None, window, cx);
+                    this.place_for_agent(target, new, direction, window, cx)
+                })
+                .unwrap_or_else(|_| Err(remote::NO_PANE.into()));
+            // No pane follows it: no agent left running there unseen.
+            if placed.is_err() {
+                let app: &gpui_kit::AsyncApp = cx;
+                app.update(|cx| {
+                    let _ = remote::close_session(&machine, &session, None, cx);
+                });
+            }
+            answer.send(placed);
         })
         .detach();
     }
@@ -183,8 +240,9 @@ impl Workspace {
     /// Put built pane `new` beside `target`, in whichever tab holds it, as
     /// an agent asked (`direction`, else where it fits); with no room for
     /// both, a tab of its own in the same workspace. The shown tab and the
-    /// focus stay as they are. The side tried, or why not (`target` is gone:
-    /// `new` goes too).
+    /// focus stay as they are. Where it went, or why not: `target` is gone
+    /// or its tab can't take it, and `new` goes too (the caller ends what
+    /// it runs elsewhere).
     fn place_for_agent(
         &mut self,
         target: PaneId,
@@ -203,10 +261,11 @@ impl Workspace {
             .and_then(|sizes| sizes.into_iter().find(|(id, ..)| *id == target))
             .map(|(_, w, h)| (w, h));
         let (axis, fits) = agent_split(direction, size);
-        if fits {
-            if let Some(tree) = self.spaces[space].tabs[tab].built_tree_mut() {
-                tree.insert(&target, new, axis, false);
-            }
+        let placed = if fits {
+            self.spaces[space].tabs[tab]
+                .built_tree_mut()
+                .is_some_and(|tree| tree.insert(&target, new, axis, false))
+                .then(|| direction_of(axis))
         } else {
             let id = self.alloc_id();
             self.spaces[space].tabs.push(Tab {
@@ -218,10 +277,15 @@ impl Workspace {
                     focused: new,
                 },
             });
-        }
+            Some(Direction::Tab)
+        };
+        let Some(placed) = placed else {
+            self.panes.remove(&new);
+            return Err(NOT_OPEN.into());
+        };
         self.schedule_save(cx);
         cx.notify();
-        Ok(direction_of(axis))
+        Ok(placed)
     }
 }
 
@@ -348,6 +412,8 @@ mod tests {
             next_of(&mut cx, &list, "terminal_list");
             list.send(&json!({"type":"terminals", "id":"list", "terminals":[]}))
                 .unwrap();
+            // Dropped, a connection cuts what it hasn't written yet.
+            list.finish();
         }
         (workspace, cx, server)
     }
@@ -363,12 +429,17 @@ mod tests {
         relay
     }
 
-    /// A tab following `studio`'s session `s1`; its pane.
-    fn studio_tab(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> super::PaneId {
+    /// A tab following `studio`'s session `session`, shown and focused;
+    /// its pane.
+    fn studio_tab(
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+        session: &str,
+    ) -> super::PaneId {
         let at = SessionRef {
             machine: studio().fingerprint,
             machine_name: "studio".into(),
-            session: "s1".into(),
+            session: session.into(),
             title: "app".into(),
         };
         cx.update(|window, cx| {
@@ -400,15 +471,13 @@ mod tests {
         let dir = Scratch::new("remote-terminal");
         let hello = json!({"type":"hello", "version":1, "terminalSessions":true});
         let (workspace, mut cx, server) = with_studio(cx, &dir, &hello);
-        let agent = studio_tab(&workspace, &mut cx);
-        let (shown, focused) = cx.update(|window, cx| {
-            workspace.update(cx, |ws, cx| {
-                let root = ws.root();
-                ws.open_tab(PaneKind::Terminal, root, None, None, window, cx);
-                (ws.space().unwrap().active, ws.focused_pane())
-            })
-        });
-        assert_ne!(focused, Some(agent));
+        let agent = studio_tab(&workspace, &mut cx, "s1");
+        // Another tab shown and focused (one whose focus is drawn, as a
+        // real pane's is: the request reaches the workspace from there).
+        let other = studio_tab(&workspace, &mut cx, "s2");
+        let (shown, focused) =
+            workspace.read_with(&cx, |ws, _| (ws.space().unwrap().active, ws.focused_pane()));
+        assert_eq!(focused, Some(other));
 
         let shell = queue_terminal(&mut cx, &hello);
         let asked = split(
@@ -468,7 +537,7 @@ mod tests {
         let dir = Scratch::new("refused");
         let hello = json!({"type":"hello", "version":1});
         let (workspace, mut cx, server) = with_studio(cx, &dir, &hello);
-        studio_tab(&workspace, &mut cx);
+        studio_tab(&workspace, &mut cx, "s1");
         let panes = workspace.read_with(&cx, |ws, _| ws.panes.len());
         let cases = [
             (
@@ -505,20 +574,23 @@ mod tests {
         workspace.read_with(&cx, |ws, _| assert_eq!(ws.panes.len(), panes));
     }
 
-    /// This machine's agent gets a terminal and another agent here, in the
-    /// folder asked: beside it where it has room when no side is asked,
-    /// below when asked; with no room below, a tab of its own that isn't
-    /// shown. The shown tab and the focus stay on the agent.
-    #[gpui_kit::test]
-    fn this_machines_agent_gets_panes_here_beside_below_or_in_a_tab_of_their_own(
+    /// A drawn workspace whose agents start nothing, showing a tab with
+    /// this machine's session `s1`; that pane, the app's end of its server's
+    /// connection and the server's.
+    fn with_served_agent(
         cx: &mut TestAppContext,
+        dir: &Scratch,
+    ) -> (
+        Entity<Workspace>,
+        VisualTestContext,
+        super::PaneId,
+        Arc<Connection>,
+        Connection,
     ) {
-        let dir = Scratch::new("here");
         cx.update(|cx| cx.set_global(InertTestBackend(Default::default())));
         let (workspace, mut cx) =
             drawn_workspace(cx, Space::new("app".into(), dir.0.clone()), 1280., 1.);
         let (desktop, server) = relay_pair();
-        let desktop = Arc::new(desktop);
         let agent = cx.update(|window, cx| {
             workspace.update(cx, |ws, cx| {
                 let view =
@@ -528,9 +600,23 @@ mod tests {
                 agent
             })
         });
+        (workspace, cx, agent, Arc::new(desktop), server)
+    }
+
+    /// This machine's agent gets a terminal and another agent here, in the
+    /// folder asked: beside it where it has room when no side is asked,
+    /// below when asked; with no room below, a tab of its own that isn't
+    /// shown, and the agent hears so. The shown tab and the focus stay on
+    /// the agent.
+    #[gpui_kit::test]
+    fn this_machines_agent_gets_panes_here_beside_below_or_in_a_tab_of_their_own(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = Scratch::new("here");
+        let (workspace, mut cx, agent, desktop, server) = with_served_agent(cx, &dir);
         let folder = dir.0.join("sub");
         let ask = |id: &str, asked: PaneSplit, cx: &mut VisualTestContext| {
-            let answer = PaneAnswer::new(desktop.clone(), id);
+            let answer = PaneAnswer::new(desktop.clone(), id, cx.executor().now());
             cx.update(|window, cx| {
                 workspace.update(cx, |ws, cx| {
                     ws.split_for_agent(THIS_MACHINE, "s1", &asked, answer, window, cx)
@@ -559,7 +645,7 @@ mod tests {
                 split(Kind::Terminal, Some(Direction::Down), cwd, &[]),
                 &mut cx
             ),
-            "down"
+            "tab"
         );
         workspace.read_with(&cx, |ws, cx| {
             let space = ws.space().unwrap();
@@ -594,6 +680,147 @@ mod tests {
             };
             assert_eq!(ws.panes[&own].item.kind, PaneKind::Terminal);
             assert_eq!(ws.panes[&own].cwd, folder);
+        });
+    }
+
+    /// Every workspace showing the session hears the request (one per
+    /// window): the first splits its pane, the others leave theirs, and the
+    /// agent hears once.
+    #[gpui_kit::test]
+    fn only_the_first_workspace_showing_the_session_splits_it(cx: &mut TestAppContext) {
+        let dir = Scratch::new("claimed");
+        let (workspace, mut cx, _agent, desktop, server) = with_served_agent(cx, &dir);
+        let panes = workspace.read_with(&cx, |ws, _| ws.panes.len());
+        // Kept to the end: a dropped connection cuts what it hasn't written.
+        let answer = PaneAnswer::new(desktop.clone(), "p1", cx.executor().now());
+        let asked = split(Kind::Agent, None, dir.0.to_str().unwrap(), &[]);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                for _ in 0..2 {
+                    ws.split_for_agent(THIS_MACHINE, "s1", &asked, answer.clone(), window, cx);
+                }
+            })
+        });
+        assert_eq!(next_of(&mut cx, &server, "pane_result")["id"], "p1");
+        assert_eq!(answers_after(&mut cx, &server), Vec::<Value>::new());
+        workspace.read_with(&cx, |ws, _| assert_eq!(ws.panes.len(), panes + 1));
+    }
+
+    /// Ask `studio`'s server end `server` for an agent beside the pane
+    /// showing its session `session`, as request `id`; the `open` the app
+    /// sends there for it.
+    fn ask_agent(
+        cx: &mut VisualTestContext,
+        server: &Connection,
+        id: &str,
+        session: &str,
+    ) -> Value {
+        let asked = split(Kind::Agent, Some(Direction::Right), "/home/me/app", &[]);
+        server
+            .send(&wire::pane_request(id, session, &asked))
+            .unwrap();
+        next_of(cx, server, "open")
+    }
+
+    /// What the app sends `peer` up to its next `pane_result`, that one
+    /// last, while its clock runs.
+    fn up_to_answer(cx: &mut VisualTestContext, peer: &Connection) -> Vec<Value> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let incoming = peer.incoming();
+        let mut sent = Vec::new();
+        loop {
+            cx.run_until_parked();
+            while let Ok(record) = incoming.try_recv() {
+                let answer = record["type"] == "pane_result";
+                sent.push(record);
+                if answer {
+                    return sent;
+                }
+            }
+            assert!(Instant::now() < deadline, "the app sent no pane_result");
+            cx.executor().advance_clock(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Another machine's agent asks for another agent beside it: a session
+    /// starts on that machine in the folder asked, and a pane following it
+    /// opens beside the agent's. One that starts once the asking pane
+    /// closed, or after its server stopped waiting, is closed on that
+    /// machine before the agent hears why, and no pane follows it.
+    #[gpui_kit::test]
+    fn a_remote_agent_gets_an_agent_there_and_one_it_cant_show_is_closed_there(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = Scratch::new("remote-agent");
+        let hello = json!({"type":"hello", "version":1});
+        let (workspace, mut cx, server) = with_studio(cx, &dir, &hello);
+        let fingerprint = studio().fingerprint;
+        let agent = studio_tab(&workspace, &mut cx, "s1");
+
+        let open = ask_agent(&mut cx, &server, "p1", "s1");
+        assert_eq!(open["cwd"], "/home/me/app");
+        server
+            .send(&json!({"type":"opened", "id":open["id"].clone(), "session":"s2"}))
+            .unwrap();
+        assert_eq!(
+            up_to_answer(&mut cx, &server).last(),
+            Some(&json!({"type":"pane_result", "id":"p1", "direction":"right"}))
+        );
+        let beside = workspace.read_with(&cx, |ws, cx| {
+            let beside = ws.remote_session_pane(&fingerprint, "s2", cx).unwrap();
+            let (space, tab) = ws.pane_location(agent).unwrap();
+            assert_eq!(
+                ws.spaces[space].tabs[tab].built_tree(),
+                Some(&PaneTree::Split {
+                    axis: SplitAxis::Horizontal,
+                    ratio: 0.5,
+                    first: Box::new(PaneTree::Leaf(agent)),
+                    second: Box::new(PaneTree::Leaf(beside)),
+                })
+            );
+            beside
+        });
+
+        // The asking pane closes while the session starts.
+        let open = ask_agent(&mut cx, &server, "p2", "s2");
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.close_pane_now(beside, window, cx))
+        });
+        server
+            .send(&json!({"type":"opened", "id":open["id"].clone(), "session":"s3"}))
+            .unwrap();
+        let sent = up_to_answer(&mut cx, &server);
+        assert!(sent.contains(&wire::close("s3")), "{sent:?}");
+        assert_eq!(
+            sent.last(),
+            Some(&json!({"type":"pane_result", "id":"p2", "error":remote::NO_PANE}))
+        );
+
+        // The session starts after the server stopped waiting.
+        let open = ask_agent(&mut cx, &server, "p3", "s1");
+        cx.executor()
+            .advance_clock(Duration::from_millis(wire::PANE_TIMEOUT_MS));
+        server
+            .send(&json!({"type":"opened", "id":open["id"].clone(), "session":"s4"}))
+            .unwrap();
+        let sent = up_to_answer(&mut cx, &server);
+        assert!(sent.contains(&wire::close("s4")), "{sent:?}");
+        assert_eq!(
+            sent.last(),
+            Some(&json!({"type":"pane_result", "id":"p3", "error":super::TOO_LATE}))
+        );
+
+        assert_eq!(answers_after(&mut cx, &server), Vec::<Value>::new());
+        workspace.read_with(&cx, |ws, cx| {
+            for session in ["s3", "s4"] {
+                assert_eq!(ws.remote_session_pane(&fingerprint, session, cx), None);
+            }
+            let (space, tab) = ws.pane_location(agent).unwrap();
+            assert_eq!(
+                ws.spaces[space].tabs[tab].built_tree(),
+                Some(&PaneTree::Leaf(agent))
+            );
         });
     }
 }

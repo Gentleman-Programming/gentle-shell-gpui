@@ -116,14 +116,25 @@ struct PendingPane {
     connection: std::sync::Arc<pi_rpc::remote::Connection>,
     id: String,
     answered: bool,
+    /// A workspace showing the session took the request: no other splits.
+    claimed: bool,
+    /// When it arrived, on the app's clock.
+    asked: std::time::Instant,
 }
 
 impl PaneAnswer {
-    pub(crate) fn new(connection: std::sync::Arc<pi_rpc::remote::Connection>, id: &str) -> Self {
+    /// The answer to request `id`, which arrived `asked` (the app's clock).
+    pub(crate) fn new(
+        connection: std::sync::Arc<pi_rpc::remote::Connection>,
+        id: &str,
+        asked: std::time::Instant,
+    ) -> Self {
         Self(std::sync::Arc::new(std::sync::Mutex::new(PendingPane {
             connection,
             id: id.to_string(),
             answered: false,
+            claimed: false,
+            asked,
         })))
     }
 
@@ -131,6 +142,20 @@ impl PaneAnswer {
     /// is sent.
     pub fn send(&self, outcome: Result<pi_rpc::remote::pane::Direction, String>) {
         self.0.lock().unwrap().send(&outcome);
+    }
+
+    /// Take the request for the workspace that shows the session: `true`
+    /// for the first to ask only, so one pane opens with several windows.
+    pub fn claim(&self) -> bool {
+        !std::mem::replace(&mut self.0.lock().unwrap().claimed, true)
+    }
+
+    /// Whether at `now` (the app's clock) its server stopped waiting for
+    /// the answer ([`wire::PANE_TIMEOUT_MS`]): a pane opened then would
+    /// show up long after its agent heard it failed.
+    pub fn late(&self, now: std::time::Instant) -> bool {
+        let waited = now.saturating_duration_since(self.0.lock().unwrap().asked);
+        waited >= std::time::Duration::from_millis(wire::PANE_TIMEOUT_MS)
     }
 }
 

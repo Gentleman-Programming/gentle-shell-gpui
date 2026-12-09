@@ -958,10 +958,11 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
             if let (Some(connection), Some(id)) =
                 (machine.connection.clone(), message["id"].as_str())
             {
+                let asked = cx.background_executor().now();
                 pane_request(
                     fingerprint,
                     message,
-                    super::PaneAnswer::new(connection, id),
+                    super::PaneAnswer::new(connection, id, asked),
                     cx,
                 );
             }
@@ -1012,8 +1013,9 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
 
 /// `message`, the machine whose key is `fingerprint` asking for one of its
 /// agents to split the pane that shows the agent's session: every window
-/// is asked ([`super::SplitPane`]), and the one showing it splits it and
-/// `answer`s. A request that can't be read is answered why.
+/// is asked ([`super::SplitPane`]), and the first one showing it claims it
+/// ([`super::PaneAnswer::claim`]), splits it and `answer`s. A request that
+/// can't be read is answered why.
 fn pane_request(fingerprint: &str, message: &Value, answer: super::PaneAnswer, cx: &mut App) {
     let split = serde_json::from_value::<pi_rpc::remote::pane::PaneSplit>(message["split"].clone());
     let (Some(session), Ok(split)) = (message["session"].as_str(), split) else {

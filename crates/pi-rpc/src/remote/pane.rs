@@ -30,6 +30,9 @@ pub enum PaneKind {
 pub enum Direction {
     Right,
     Down,
+    /// No room beside or below: a tab of its own. Only the app answers it;
+    /// never asked for (`parse` gives `Right` or `Down` only).
+    Tab,
 }
 
 /// What the agent asked for. `cwd` is as typed; the caller resolves it
@@ -51,7 +54,7 @@ pub enum Parsed {
     Split(PaneSplit),
 }
 
-/// Parses the words after `gentle-pane` (or after `gsd pane`).
+/// Parses the words after `gentle-pane`.
 pub fn parse(args: &[String]) -> Result<Parsed, String> {
     let mut words = args.iter().map(String::as_str);
     match words.next() {
@@ -145,10 +148,11 @@ pub fn success_line(split: &PaneSplit, direction: Direction, cwd: &std::path::Pa
         PaneKind::Agent => "agent",
     };
     let side = match direction {
-        Direction::Right => "right",
-        Direction::Down => "below",
+        Direction::Right => "(right)",
+        Direction::Down => "(below)",
+        Direction::Tab => "in a tab of its own",
     };
-    format!("Opened a {what} pane ({side}) in {}", cwd.display())
+    format!("Opened a {what} pane {side} in {}", cwd.display())
 }
 
 #[cfg(test)]
@@ -312,6 +316,10 @@ mod tests {
         assert_eq!(
             success_line(&split, Direction::Down, std::path::Path::new("/w/app")),
             "Opened a terminal pane (below) in /w/app"
+        );
+        assert_eq!(
+            success_line(&split, Direction::Tab, std::path::Path::new("/w/app")),
+            "Opened a terminal pane in a tab of its own in /w/app"
         );
     }
 

@@ -162,7 +162,8 @@
 //!   [`PANE_TIMEOUT_MS`].
 //! - `{"type":"pane_result","id":"…","direction":"down"}` (or
 //!   `"error":"…"`): a client's answer to `pane_request` `id`: where the
-//!   pane opened, or why it didn't.
+//!   pane opened (`right`, `down`, or `tab` when it had no room there and
+//!   got a tab of its own), or why it didn't.
 //!
 //! The host sends:
 //!
@@ -218,7 +219,8 @@
 //! - `{"type":"pane_request","id":"…","session":"…","split":{…}}`: to the
 //!   one client chosen for a `pane_split`; it answers `pane_result`.
 //! - `{"type":"pane_opened","id":"…","direction":"right"}`: the pane
-//!   `pane_split` `id` asked for opened there.
+//!   `pane_split` `id` asked for opened there (`right`, `down` or `tab`,
+//!   as the client answered).
 //! - `{"type":"error","message":"…"}`, with the `session` and `id` of the
 //!   message it refuses when it has them; nothing changed.
 //! - `{"type":"machines","host":true,"hostMoved":null,"machines":[…]}`:
@@ -1429,7 +1431,7 @@ impl DeviceMessage {
                 outcome: match (message.get("direction"), message["error"].as_str()) {
                     (None, Some(error)) => Err(error.to_string()),
                     (Some(direction), None) => Ok(serde_json::from_value(direction.clone())
-                        .map_err(|_| "direction must be right or down")?),
+                        .map_err(|_| "direction must be right, down or tab")?),
                     _ => return Err("pane_result needs a direction or an error".into()),
                 },
             },
@@ -1634,9 +1636,14 @@ impl DeviceMessage {
 /// A `pane_split`'s `split`: a known kind and direction, an absolute `cwd`,
 /// and a command of at most [`PANE_COMMAND_LIMIT`] bytes, for a terminal.
 fn pane_split_of(split: &Value) -> Result<super::pane::PaneSplit, String> {
-    use super::pane::{PaneKind, PaneSplit};
-    let parsed: PaneSplit = serde_json::from_value(split.clone())
-        .map_err(|_| "split must have a kind (terminal or agent), a cwd, and maybe a direction (right or down) and a command (words)")?;
+    use super::pane::{Direction, PaneKind, PaneSplit};
+    const SHAPE: &str = "split must have a kind (terminal or agent), a cwd, and maybe a direction (right or down) and a command (words)";
+    let parsed: PaneSplit = serde_json::from_value(split.clone()).map_err(|_| SHAPE)?;
+    // A tab of its own is the app's answer when there is no room, not a
+    // side to ask for.
+    if parsed.direction == Some(Direction::Tab) {
+        return Err(SHAPE.into());
+    }
     match &parsed.cwd {
         Some(cwd) if cwd.is_absolute() => {}
         _ => return Err("split's cwd must be an absolute folder".into()),
@@ -2897,6 +2904,7 @@ mod tests {
         for bad in [
             json!({"kind": "window", "cwd": "/w"}),
             json!({"kind": "terminal", "cwd": "/w", "direction": "left"}),
+            json!({"kind": "terminal", "cwd": "/w", "direction": "tab"}),
             json!(null),
         ] {
             assert!(
@@ -2910,7 +2918,11 @@ mod tests {
     #[test]
     fn pane_result_carries_a_direction_or_an_error() {
         use super::super::pane::Direction;
-        for outcome in [Ok(Direction::Right), Err("no room".to_string())] {
+        for outcome in [
+            Ok(Direction::Right),
+            Ok(Direction::Tab),
+            Err("no room".to_string()),
+        ] {
             match DeviceMessage::parse(&pane_result("p-1", &outcome)) {
                 Ok(DeviceMessage::PaneResult {
                     id,

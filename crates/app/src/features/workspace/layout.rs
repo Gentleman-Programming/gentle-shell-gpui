@@ -37,7 +37,8 @@ pub(super) fn tile_axis(w: f32, h: f32) -> Option<SplitAxis> {
 /// How a pane an agent asked for splits a `w`×`h` pane (`size`, `None` when
 /// unknown): along `direction` when the agent named one, else the side
 /// tiling picks (beside when nothing fits or the size is unknown); and
-/// whether both halves fit there, else the new pane gets a tab of its own.
+/// whether both halves fit there, else the new pane gets a tab of its own
+/// (as it does when a tab is what was asked).
 pub(super) fn agent_split(
     direction: Option<Direction>,
     size: Option<(f32, f32)>,
@@ -45,6 +46,7 @@ pub(super) fn agent_split(
     let axis = match direction {
         Some(Direction::Right) => SplitAxis::Horizontal,
         Some(Direction::Down) => SplitAxis::Vertical,
+        Some(Direction::Tab) => return (SplitAxis::Horizontal, false),
         None => size
             .and_then(|(w, h)| tile_axis(w, h))
             .unwrap_or(SplitAxis::Horizontal),
@@ -159,7 +161,7 @@ mod tests {
 
     #[test]
     fn an_agents_split_goes_where_it_asked_else_where_tiling_would() {
-        use Direction::{Down, Right};
+        use Direction::{Down, Right, Tab};
         use SplitAxis::{Horizontal, Vertical};
         let wide = Some((1200., 800.));
         let cases = [
@@ -177,6 +179,8 @@ mod tests {
             // Size unknown: as asked, else beside.
             ((None, None), (Horizontal, true)),
             ((Some(Down), None), (Vertical, true)),
+            // A tab asked for: a tab of its own, whatever the room.
+            ((Some(Tab), wide), (Horizontal, false)),
         ];
         for ((direction, size), expected) in cases {
             assert_eq!(
