@@ -77,6 +77,7 @@ use std::fs::{File, TryLockError};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
@@ -404,7 +405,8 @@ struct Run {
     tree: &'static str,
     attempts: u64,
     /// Suffix of the temporary names: plain under the lock, with the
-    /// process id without one, so two processes never write the same file.
+    /// process id and a per-process count without one, so two runs (in two
+    /// processes, or two in one) never write the same file.
     partial: String,
     /// Folders that gained an entry, flushed before the marker.
     dirs: BTreeSet<PathBuf>,
@@ -421,7 +423,7 @@ impl Run {
             attempts: 1,
             partial: match locked {
                 true => PARTIAL.to_string(),
-                false => format!(".{}{PARTIAL}", std::process::id()),
+                false => unique_suffix(),
             },
             dirs: BTreeSet::new(),
         }
@@ -829,13 +831,26 @@ fn copy_provisioned(from: &HomeLayout, to: &HomeLayout) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Write `path` through a temporary file, flushed and renamed over it.
-fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// A temporary-name suffix no other run uses: this process's id and a
+/// count, ending in [`PARTIAL`] (which every copy skips).
+fn unique_suffix() -> String {
+    static RUNS: AtomicU64 = AtomicU64::new(0);
+    let run = RUNS.fetch_add(1, Ordering::Relaxed);
+    format!(".{}-{run}{PARTIAL}", std::process::id())
+}
+
+/// The temporary file [`write_atomically`] writes `path` through.
+fn partial_name(path: &Path) -> PathBuf {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let partial = path.with_file_name(format!("{name}.{}{PARTIAL}", std::process::id()));
+    path.with_file_name(format!("{name}{}", unique_suffix()))
+}
+
+/// Write `path` through a temporary file, flushed and renamed over it.
+fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let partial = partial_name(path);
     std::fs::write(&partial, bytes)?;
     sync_file(&partial)?;
     std::fs::rename(&partial, path)
@@ -928,4 +943,26 @@ pub fn migrated_session_in(to: &HomeLayout, path: &Path) -> PathBuf {
         }
     }
     path.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two runs in one process without the lock (a file system that can't
+    /// lock) never write the same temporary file, and the copy skips both.
+    #[test]
+    fn unlocked_runs_in_one_process_get_their_own_temporary_names() {
+        let home = Path::new("home");
+        let (a, b) = (Run::new(home, false), Run::new(home, false));
+        assert_ne!(a.partial, b.partial);
+        assert!(a.partial.ends_with(PARTIAL) && b.partial.ends_with(PARTIAL));
+        assert!(a.partial.contains(&std::process::id().to_string()));
+        let (a, b) = (
+            partial_name(Path::new("config.json")),
+            partial_name(Path::new("config.json")),
+        );
+        assert_ne!(a, b);
+        assert!(a.to_string_lossy().ends_with(PARTIAL));
+    }
 }
