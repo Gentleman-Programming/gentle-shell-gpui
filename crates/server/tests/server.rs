@@ -2314,11 +2314,14 @@ fn phone_access_lets_in_only_the_owner_through_tailscale_serve() {
 #[test]
 fn phone_access_refuses_what_a_page_elsewhere_sends_and_reads_a_body_only_once_let_in() {
     let scratch = Scratch::new("webcsrf");
+    let tailscale = stand_in_tailscale(&scratch);
+    tailnet_status(&scratch, json!(null));
     let port = free_port();
     let started = scratch
         .command("start")
         .arg(format!("--web={port}"))
         .arg("--web-local")
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
         .output()
         .unwrap();
     assert!(started.status.success(), "{started:?}");
