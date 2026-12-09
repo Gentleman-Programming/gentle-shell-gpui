@@ -15,28 +15,38 @@
 // member that is not a symlink member under another spelling. Each link's
 // path on disk is then the one read here.
 //
-// Whether a path is a symlink member is decided on its spelling as macOS
-// (APFS, HFS+) and Windows (NTFS) compare names, on every OS: each component
-// NFC-normalized and case-folded, and on top trailing dots and spaces dropped
-// as Windows does. A link named `UP` or `up.` is then the link `up`. Linux
-// compares bytes, so this only refuses more there.
+// Whether a path is a symlink member is decided on its spelling folded the
+// way macOS (APFS, HFS+) and Windows (NTFS) roughly compare names, on every
+// OS: each component NFC-normalized and case-folded (Unicode's default
+// folding, an approximation of APFS's and of NTFS's upcase table), and on top
+// trailing dots and spaces dropped as Windows does. A link named `UP` or `up.`
+// is then the link `up`. Linux compares bytes, so this only refuses more
+// there. Out of scope: Windows 8.3 short names (`PROGRA~1`) and NTFS
+// alternate data streams (`name:stream`). That is acceptable because this is
+// a defence in depth on our own artifact, which the job that built it records
+// by SHA-256 and archive.sh checks before reading anything in it, and because
+// on Windows Git Bash's tar copies a symlink's target instead of making a
+// link, so no path is written through one there.
 //
-// Exit codes, each its own so that a crash (Node's 1) or a usage error (2) is
-// never read as a verdict:
+// Exit codes, each its own and none of Node's (1 an uncaught error, 2 usage,
+// 9 a bad option, 10 an internal JavaScript failure, 12 a bad debug option,
+// 13 an unsettled top-level await, over 128 a signal), so that neither a crash
+// nor a usage error is ever read as a verdict. archive.sh also runs this
+// without NODE_OPTIONS.
 //   0   every member is fine
-//   10  members that break the rule: one per line on stdout, as before
-//   11  the headers do not list the members tar listed: the first difference
-//   12  a header this script does not read (sparse, global or Solaris pax,
-//       v7, a volume label, data on a link or folder, a bad checksum, ...):
-//       the reason on stdout
+//   64  members that break the rule: one per line on stdout, as before
+//   65  the headers do not list the members tar listed: the first difference
+//   66  a header this script does not read (sparse, global or Solaris pax,
+//       v7, a volume label, data on a link or folder, a bad checksum, ...)
+//       or a damaged gzip stream: the reason on stdout
 //
 // One pass, streaming: a payload holds about 30,000 members.
 import { createReadStream, readFileSync } from "node:fs";
 import { createGunzip } from "node:zlib";
 
-const BAD = 10;
-const MISMATCH = 11;
-const UNREADABLE = 12;
+const BAD = 64;
+const MISMATCH = 65;
+const UNREADABLE = 66;
 
 class Unreadable extends Error {}
 

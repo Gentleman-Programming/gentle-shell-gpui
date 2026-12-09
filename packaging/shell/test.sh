@@ -15,8 +15,15 @@
 #   hard link to an absent, later, folder or link member, a member that is
 #   not a file, folder or link, a shell that is not a folder, a header
 #   tar-members.mjs does not read, headers that differ from tar's listing, a
-#   checker that crashes, no payload.json and an existing shell/ in
-#   <out-dir> each fail with exit 1 and their message, extracting nothing.
+#   checker that crashes or exits with one of Node's own codes (10, 12), no
+#   payload.json and an existing shell/ in <out-dir> each fail with exit 1
+#   and their message, extracting nothing; a NODE_OPTIONS in the caller's
+#   environment never reaches the checker.
+# - tar-members.mjs itself, on tarballs no tar may read the same way: a bad
+#   header checksum, data after the end-of-archive blocks, GNU.sparse pax
+#   keys, a malformed pax record, a pax path and a GNU long name on one
+#   member, a pax size on a link and a truncated gzip stream each exit 66
+#   with the reason, and archive.sh unpack refuses them extracting nothing.
 # - sandbox.sh: `sandboxed` passes exactly its allow-list (none of GITHUB_ENV,
 #   GITHUB_PATH, GITHUB_OUTPUT, GITHUB_STEP_SUMMARY, ACTIONS_*, tokens or npm
 #   and Node settings), and `same_fields` accepts the same fields in any order
@@ -50,8 +57,13 @@ sha256_of() {
 # mktar <archive> <entry>...: a .tar.gz (ustar) holding exactly <entry>s, in
 # order: f:<name> (a small file), d:<name>/ (a folder), l:<name>=<target> (a
 # symlink), h:<name>=<target> (a hard link), p:<name> (a FIFO), x:<key>=<value>
-# (a pax header for the next entry). Names are UTF-8. MKTAR_UNAME sets every
-# header's owner name; MKTAR_MAGIC=v7 writes v7 headers (no magic). The
+# (a pax header for the next entry), X:<text> (a pax header whose data is
+# <text> and a newline, as is), L:<name> (a GNU long name for the next
+# entry). Names are UTF-8. MKTAR_UNAME sets every header's owner name;
+# MKTAR_MAGIC=v7 writes v7 headers (no magic); MKTAR_BADSUM=<name> stores a
+# wrong checksum in <name>'s header; MKTAR_TRAILER=1 writes a block of data
+# after the end-of-archive blocks; MKTAR_TRUNCATE=<n> drops the gzip
+# stream's last <n> bytes. The
 # entries go on stdin, never as arguments: Git Bash rewrites an argument such
 # as `l:shell/a=/etc/passwd` into a Windows path for a Windows program.
 mktar() {
@@ -67,6 +79,8 @@ for (const entry of entries) {
   const name = linked ? rest.slice(0, rest.indexOf("=")) : rest;
   const link = linked ? rest.slice(rest.indexOf("=") + 1) : "";
   let data = type === "f" ? Buffer.from("{}\n") : Buffer.alloc(0);
+  if (type === "X") data = Buffer.from(`${rest}\n`);
+  if (type === "L") data = Buffer.from(`${rest}\u0000`);
   if (type === "x") {
     const body = ` ${name}=${link}\n`;
     let length = Buffer.byteLength(body) + 1;
@@ -76,24 +90,27 @@ for (const entry of entries) {
   const header = Buffer.alloc(512);
   const put = (text, at, size, encoding = "latin1") => header.write(text, at, size, encoding);
   const octal = (n, size) => n.toString(8).padStart(size - 1, "0");
-  put(type === "x" ? "PaxHeader" : name, 0, 100, "utf8");
+  put(type === "x" || type === "X" ? "PaxHeader" : type === "L" ? "././@LongLink" : name, 0, 100, "utf8");
   put(octal(type === "d" ? 0o755 : 0o644, 8), 100, 8);
   put(octal(0, 8), 108, 8);
   put(octal(0, 8), 116, 8);
   put(octal(data.length, 12), 124, 12);
   put(octal(1700000000, 12), 136, 12);
   header.fill(0x20, 148, 156);
-  put({ f: "0", d: "5", l: "2", h: "1", p: "6", x: "x" }[type], 156, 1);
+  put({ f: "0", d: "5", l: "2", h: "1", p: "6", x: "x", X: "x", L: "L" }[type], 156, 1);
   if (type !== "x") put(link, 157, 100, "utf8");
   if (!v7) put("ustar\u000000", 257, 8);
   if (process.env.MKTAR_UNAME) put(process.env.MKTAR_UNAME, 265, 32, "utf8");
   let sum = 0;
   for (const byte of header) sum += byte;
+  if (process.env.MKTAR_BADSUM === name) sum += 1;
   put(sum.toString(8).padStart(6, "0") + "\u0000 ", 148, 8);
   blocks.push(header, data, Buffer.alloc((512 - (data.length % 512)) % 512));
 }
 blocks.push(Buffer.alloc(1024));
-fs.writeFileSync(out, zlib.gzipSync(Buffer.concat(blocks)));' "$(native "$out")"
+if (process.env.MKTAR_TRAILER) blocks.push(Buffer.alloc(512, "x"));
+const gz = zlib.gzipSync(Buffer.concat(blocks));
+fs.writeFileSync(out, gz.subarray(0, gz.length - Number(process.env.MKTAR_TRUNCATE || 0)));' "$(native "$out")"
 }
 
 # ---- archive.sh unpack ----
@@ -306,6 +323,61 @@ PATH="$scratch/fake-tar:$PATH" expect_refused listing-mismatch "$scratch/archive
   'member 9: the headers say "(nothing)", tar listed "shell/extra"'
 PATH="$scratch/fake-node:$PATH" expect_refused checker-crash "$scratch/archives/good.tar.gz" "$good_sha" \
   "good.tar.gz: could not check its members (tar-members.mjs exited 1)"
+# Node itself exits 10 (an internal JavaScript failure) and 12 (a bad debug
+# option, e.g. from NODE_OPTIONS): never a verdict on the members (R3-001 of
+# T7d's review).
+for code in 10 12; do
+  mkdir -p "$scratch/fake-node-$code"
+  printf '#!/usr/bin/env bash\nexit %s\n' "$code" >"$scratch/fake-node-$code/node"
+  chmod +x "$scratch/fake-node-$code/node"
+  PATH="$scratch/fake-node-$code:$PATH" expect_refused "node-exit-$code" "$scratch/archives/good.tar.gz" "$good_sha" \
+    "good.tar.gz: could not check its members (tar-members.mjs exited $code)"
+done
+# A NODE_OPTIONS of the caller's never reaches the checker: with it, Node
+# would refuse to start (exit 9) or exit 12.
+status=0
+mkdir -p "$scratch/node-options"
+stdout="$(NODE_OPTIONS=--no-such-option-for-test "$archive" unpack "$scratch/archives/good.tar.gz" "$good_sha" \
+  "$scratch/node-options/out" 2>"$scratch/node-options/stderr")" || status=$?
+if [[ "$status" == 0 && "$stdout" == "$(cd "$scratch/node-options/out" && pwd)/shell" ]]; then
+  pass "unpack with NODE_OPTIONS set"
+else
+  fail "unpack with NODE_OPTIONS set: exit $status, printed '$stdout'"; cat "$scratch/node-options/stderr" >&2
+fi
+# unread_case <case> <reason> <entry>...: tar-members.mjs refuses a tarball
+# of <entry>s (after shell/ and shell/payload.json) with exit 66 and <reason>
+# as its stdout, and archive.sh unpack refuses it, extracting nothing. The
+# system's tar may refuse some of them first, each tar its own way (GNU tar,
+# bsdtar), so for unpack only the refusal is checked, not its message.
+unread_case() {
+  local name="$1" reason="$2" file="$scratch/archives/$1.tar.gz" code=0 said
+  shift 2
+  mktar "$file" d:shell/ f:shell/payload.json "$@"
+  said="$("$node" "$(native "$here/tar-members.mjs")" "$(native "$file")" </dev/null 2>"$scratch/$name.checker.err")" \
+    || code=$?
+  if [[ "$code" != 66 || "$said" != "$reason" ]]; then
+    fail "tar-members $name: exit $code, said '$said', expected 66 and '$reason'"; cat "$scratch/$name.checker.err" >&2
+    return
+  fi
+  unpack_case "$name" "$file" "$(sha256_of "$file")"
+  if [[ "$status" == 0 || -n "$stdout" ]]; then
+    fail "unpack $name: exit $status, printed '$stdout'"
+  elif [[ -e "$scratch/$name/out" && -n "$(ls -A "$scratch/$name/out")" ]]; then
+    fail "unpack $name: extracted $(ls -A "$scratch/$name/out")"
+  else
+    pass "tar-members and unpack $name"
+  fi
+}
+# R3-003 of T7d's review.
+MKTAR_BADSUM=shell/x unread_case bad-checksum "a header with a bad checksum after 2 members" f:shell/x
+MKTAR_TRAILER=1 unread_case data-after-end "data after the end-of-archive block" f:shell/x
+unread_case gnu-sparse "a sparse member" x:GNU.sparse.major=1 f:shell/x
+unread_case pax-malformed "a malformed pax record" "X:99 path=shell/x" f:shell/x
+unread_case pax-and-long-name "a member named by both a pax header and a GNU long name" \
+  x:path=shell/a L:shell/b f:shell/c
+unread_case pax-size-on-link "shell/a carries data but is not a regular file" x:size=5 l:shell/a=payload.json
+MKTAR_TRUNCATE=12 unread_case truncated-gzip "unexpected end of file" f:shell/x
+
 mktar "$scratch/archives/shell-link.tar.gz" l:shell=. f:shell/payload.json
 expect_refused shell-link "$scratch/archives/shell-link.tar.gz" "$(sha256_of "$scratch/archives/shell-link.tar.gz")" \
   "shell-link.tar.gz $links" "shell (type l)"

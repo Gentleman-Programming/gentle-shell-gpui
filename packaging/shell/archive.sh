@@ -22,10 +22,13 @@
 # tar-members.mjs does not read or the headers list other members than tar
 # does, or when there is no shell/payload.json. Names, types and link targets
 # come from the tar headers (tar-members.mjs, run by the `node` on PATH),
-# never from `tar -tv`'s text, and a symlink member is recognized under any
-# spelling macOS or Windows would open as the same path (letter case, Unicode
-# normalization, trailing dots and spaces). packaging/shell/test.sh checks
-# these.
+# never from `tar -tv`'s text, and a symlink member is recognized under the
+# spellings macOS or Windows would most often open as the same path (letter
+# case, Unicode normalization, trailing dots and spaces; an approximation, see
+# tar-members.mjs for what it leaves out and why). The checker runs without
+# the caller's NODE_OPTIONS, and its verdicts have exit codes Node never uses
+# (64-66), so anything else is reported as a failure to check.
+# packaging/shell/test.sh checks these.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -76,13 +79,14 @@ case "${1:-}" in
     # (tar-members.mjs, which also checks they list the members tar listed).
     command -v node >/dev/null 2>&1 || { echo "archive.sh unpack needs node on PATH" >&2; exit 2; }
     status=0
-    bad="$(printf '%s\n' "$members" | node "$(native "$here/tar-members.mjs")" "$(native "$archive")")" || status=$?
+    bad="$(printf '%s\n' "$members" | env -u NODE_OPTIONS node "$(native "$here/tar-members.mjs")" "$(native "$archive")")" \
+      || status=$?
     case "$status" in
       0) ;;
-      10) echo "$name holds links leading outside shell/ or entries that are not files, folders or links:" >&2
+      64) echo "$name holds links leading outside shell/ or entries that are not files, folders or links:" >&2
         echo "$bad" >&2; exit 1 ;;
-      11) echo "$name: its headers do not list the members tar lists:" >&2; echo "$bad" >&2; exit 1 ;;
-      12) echo "$name holds a tar header archive.sh does not read:" >&2; echo "$bad" >&2; exit 1 ;;
+      65) echo "$name: its headers do not list the members tar lists:" >&2; echo "$bad" >&2; exit 1 ;;
+      66) echo "$name holds a tar header archive.sh does not read:" >&2; echo "$bad" >&2; exit 1 ;;
       *) echo "$name: could not check its members (tar-members.mjs exited $status)" >&2
         [[ -z "$bad" ]] || echo "$bad" >&2
         exit 1 ;;
