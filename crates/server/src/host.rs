@@ -119,7 +119,8 @@ impl Options {
                         proxy.identity_header = Some(given.to_string());
                         proxied = true;
                     } else if let Some(given) = other.strip_prefix("--web-owner=") {
-                        // The service files the options go to don't quote them.
+                        // `install` and `start` keep it in web.json, but a
+                        // unit written by hand may pass it to `run`, unquoted.
                         if !given
                             .bytes()
                             .all(|byte| byte.is_ascii_alphanumeric() || b"@._+-".contains(&byte))
@@ -5847,8 +5848,8 @@ mod tests {
             assert_eq!(error.to_string(), why, "{wrong:?}");
         }
         assert!(Options::parse(&args(&["--web-bind=phone"])).is_err());
-        // The owner reaches the service files unquoted: an e-mail or a
-        // login, nothing a shell or systemd reads as more.
+        // A hand-written unit may pass the owner to `run` unquoted: an
+        // e-mail or a login, nothing a shell or systemd reads as more.
         for owner in [
             "a b",
             "me@x.com;rm",
@@ -5937,7 +5938,7 @@ mod tests {
             let error = Options::parse(&args(wrong)).unwrap_err();
             assert_eq!(error.to_string(), why, "{wrong:?}");
         }
-        // The path reaches the service files unquoted.
+        // A hand-written unit may pass the path to `run` unquoted.
         for path in ["/run/my phone.sock", "/run/$HOME", "/run/a;b", "/run/ñ"] {
             let error = Options::parse(&args(&[
                 &format!("--web-socket={path}"),
