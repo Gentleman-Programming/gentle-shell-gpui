@@ -86,12 +86,28 @@ pub(super) fn now_ms() -> u64 {
         .map_or(0, |since| since.as_millis() as u64)
 }
 
+/// Numbers the temporary files, so that two writes in the same millisecond
+/// never share one.
+static TEMPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The name of the temporary file a write to `target` goes through: never
+/// another write's.
+fn temp_name(target: &Path) -> std::ffi::OsString {
+    let mut temp = target.as_os_str().to_owned();
+    temp.push(format!(
+        ".tmp-{}-{}-{}",
+        std::process::id(),
+        now_ms(),
+        TEMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+    ));
+    temp
+}
+
 /// Replace a file's content whole, for this user alone: the new content
 /// goes to a temporary file next to it and takes its place by a rename,
 /// so a reader sees the old content or the new one, never a half.
 pub(super) fn replace_private(target: &Path, text: &str) -> io::Result<()> {
-    let mut temp = target.as_os_str().to_owned();
-    temp.push(format!(".tmp-{}-{}", std::process::id(), now_ms()));
+    let temp = temp_name(target);
     let result = write_new_private(Path::new(&temp), text.as_bytes())
         .and_then(|()| std::fs::rename(&temp, target));
     if result.is_err() {

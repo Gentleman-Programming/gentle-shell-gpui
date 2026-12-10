@@ -67,8 +67,10 @@ fn migrate(root: &Path, agent: &Path) -> io::Result<usize> {
 }
 
 fn migrate_locked(seed: &Path, agent: &Path) -> io::Result<usize> {
+    // A seed that cannot be read stops the migration here: rewriting it
+    // without the prompts it holds would lose them for good.
     let existing: Vec<record::Record> = if seed.exists() {
-        store::read_records(seed)
+        store::records_of(&String::from_utf8_lossy(&fs::read(seed)?))
     } else {
         Vec::new()
     };
@@ -482,6 +484,33 @@ mod tests {
             "{\"v\":1,\"text\":\"keep\",\"ts\":10}\n"
         );
         for dir in [root, project, sessions] {
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_seed_that_cannot_be_read_stops_the_migration_before_anything_moves() {
+        let root = temp("stop-root");
+        let agent = temp("stop-agent");
+        fs::create_dir_all(&agent).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            agent.join(LEGACY_LINES),
+            [
+                serde_json::json!({ "v": 1, "text": "waiting" }).to_string(),
+                String::from("\n"),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        // A seed that is not a file cannot be read as one.
+        fs::create_dir_all(root.join(GLOBAL_SEED)).unwrap();
+
+        assert!(migrate(&root, &agent).is_err());
+
+        assert!(root.join(GLOBAL_SEED).is_dir(), "the seed is left as it is");
+        assert!(!root.join("history-global.jsonl.migration-lock").exists());
+        for dir in [root, agent] {
             fs::remove_dir_all(dir).unwrap();
         }
     }
