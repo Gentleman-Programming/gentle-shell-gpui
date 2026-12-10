@@ -296,6 +296,7 @@ impl SessionView {
         let draft = Message::new(written, attached);
         // What the prompt says: the text, then where the agent reads the files.
         let message = self.prompt_message(&text, &draft.attached.files);
+        crate::features::prompt_history::capture(self.cwd.clone(), text, cx);
         self.send_prompt_with(message, draft, cx);
         cx.notify();
     }
