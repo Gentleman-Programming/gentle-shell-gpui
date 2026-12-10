@@ -1179,15 +1179,6 @@ pub(super) mod tests {
     use crate::features::workspaces::{SavedPane, SavedTab};
     use crate::shared::pane::{PaneKind, PaneTree};
 
-    /// S1/S3: only a maximized Review leaves the rails' inset.
-    #[test]
-    fn a_maximized_review_covers_the_rails_and_others_keep_them() {
-        let rail = crate::features::workspace::right_sidebar::ACTIVITY_BAR_WIDTH + 6.;
-        assert_eq!(overlay_side_insets(false, true, true), (rail, rail));
-        assert_eq!(overlay_side_insets(false, false, true), (0., rail));
-        assert_eq!(overlay_side_insets(true, true, true), (0., 0.));
-    }
-
     /// A workspace drawn as its window's root, `width` px wide at `scale`
     /// times the interface size.
     pub(in crate::features::workspace) fn drawn_workspace(
@@ -1589,5 +1580,14 @@ pub(super) mod tests {
         cx.simulate_click(at, Modifiers::none());
         cx.run_until_parked();
         assert_workspaces(&workspace, &mut cx);
+    }
+
+    /// S1/S3: only a maximized Review leaves the rails' inset.
+    #[test]
+    fn a_maximized_review_covers_the_rails_and_others_keep_them() {
+        let rail = crate::features::workspace::right_sidebar::ACTIVITY_BAR_WIDTH + 6.;
+        assert_eq!(overlay_side_insets(false, true, true), (rail, rail));
+        assert_eq!(overlay_side_insets(false, false, true), (0., rail));
+        assert_eq!(overlay_side_insets(true, true, true), (0., 0.));
     }
 }
