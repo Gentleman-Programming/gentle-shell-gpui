@@ -2,7 +2,8 @@
 //! loopback (`127.0.0.1`, and `::1` when the machine has it), for
 //! `tailscale serve --bg http://127.0.0.1:<port>/<prefix>` to put HTTPS in
 //! front of on the owner's tailnet, or on the one address `--web-bind`
-//! names, for the owner's own HTTPS reverse proxy ([`WebProxy`]). One
+//! names, for the owner's own HTTPS reverse proxy ([`WebProxy`]), or on the
+//! Unix socket `--web-socket` names instead of any TCP port. One
 //! request per connection; the event streams stay open. Every path below
 //! is served only under `/<prefix>` ([`prefix`]); anything else is 404.
 //!
@@ -68,8 +69,8 @@
 //! only with a `Content-Length` (411).
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::{Read as _, Write as _};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -275,8 +276,131 @@ impl Running {
 pub struct Bound {
     port: u16,
     prefix: String,
-    listeners: Vec<TcpListener>,
+    listeners: Vec<Listener>,
     state: std::path::PathBuf,
+}
+
+/// Where phone access listens: a TCP address, or the Unix socket
+/// `--web-socket` names, whose file is removed once it is dropped.
+enum Listener {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixListener, std::path::PathBuf),
+}
+
+impl Listener {
+    /// The next connection, and who it comes from.
+    fn accept(&self) -> std::io::Result<(Stream, Peer)> {
+        match self {
+            Self::Tcp(listener) => listener
+                .accept()
+                .map(|(stream, peer)| (Stream::Tcp(stream), Peer::Ip(peer.ip()))),
+            #[cfg(unix)]
+            Self::Unix(listener, _) => listener
+                .accept()
+                .map(|(stream, _)| (Stream::Unix(stream), Peer::Socket)),
+        }
+    }
+
+    fn set_nonblocking(&self, nonblocking: bool) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(listener) => listener.set_nonblocking(nonblocking),
+            #[cfg(unix)]
+            Self::Unix(listener, _) => listener.set_nonblocking(nonblocking),
+        }
+    }
+
+    /// Where it listens, for the log: its address, or its socket's path.
+    fn describe(&self) -> Option<String> {
+        match self {
+            Self::Tcp(listener) => listener
+                .local_addr()
+                .ok()
+                .map(|address| address.ip().to_string()),
+            #[cfg(unix)]
+            Self::Unix(_, path) => Some(path.display().to_string()),
+        }
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Self::Unix(_, path) = self {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// A connection served: over TCP, or on the Unix socket.
+enum Stream {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixStream),
+}
+
+impl Stream {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.set_read_timeout(timeout),
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.set_read_timeout(timeout),
+        }
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.set_write_timeout(timeout),
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.set_write_timeout(timeout),
+        }
+    }
+
+    fn set_nonblocking(&self, nonblocking: bool) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.set_nonblocking(nonblocking),
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.set_nonblocking(nonblocking),
+        }
+    }
+}
+
+impl Read for Stream {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(stream) => stream.read(buffer),
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.read(buffer),
+        }
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(stream) => stream.write(buffer),
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.write(buffer),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.flush(),
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.flush(),
+        }
+    }
+}
+
+/// Who a connection comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Peer {
+    /// An address: this machine's, a trusted proxy's or another.
+    Ip(IpAddr),
+    /// The Unix socket (`--web-socket`): a trusted proxy, never this
+    /// machine.
+    Socket,
 }
 
 /// What `web.json` in `file` keeps: whether phone access is on and its port
@@ -317,23 +441,28 @@ pub fn write_settings(file: &Path, switch: crate::tailnet::Switch, proxy: &WebPr
     crate::saved::write_private(file, &text.to_string())
 }
 
-/// Take `port` for the phone, with the prefix kept in `state`: on the one
-/// address `proxy` names, else on loopback (`127.0.0.1` and `::1`).
+/// Take `port` for the phone, with the prefix kept in `state`: on the Unix
+/// socket `proxy` names (no TCP port then), on the one address it names,
+/// else on loopback (`127.0.0.1` and `::1`).
 pub fn bind(port: u16, state: &Path, proxy: &WebProxy) -> Result<Bound> {
     let prefix = prefix(state)?;
     let mut listeners = Vec::new();
-    match proxy.bind {
-        Some(address) => listeners.push(
+    match (&proxy.socket, proxy.bind) {
+        #[cfg(unix)]
+        (Some(socket), _) => listeners.push(listen_on_socket(socket)?),
+        #[cfg(not(unix))]
+        (Some(_), _) => anyhow::bail!("a socket is not available on Windows"),
+        (None, Some(address)) => listeners.push(Listener::Tcp(
             TcpListener::bind((address, port))
                 .with_context(|| format!("could not listen on {address} port {port}"))?,
-        ),
-        None => {
-            listeners.push(
+        )),
+        (None, None) => {
+            listeners.push(Listener::Tcp(
                 TcpListener::bind((Ipv4Addr::LOCALHOST, port))
                     .with_context(|| format!("could not listen on 127.0.0.1 port {port}"))?,
-            );
+            ));
             match TcpListener::bind((Ipv6Addr::LOCALHOST, port)) {
-                Ok(listener) => listeners.push(listener),
+                Ok(listener) => listeners.push(Listener::Tcp(listener)),
                 Err(error) => eprintln!("phone access: not on [::1]:{port}: {error}"),
             }
         }
@@ -348,6 +477,33 @@ pub fn bind(port: u16, state: &Path, proxy: &WebProxy) -> Result<Bound> {
         listeners,
         state: state.to_path_buf(),
     })
+}
+
+/// Listen on the Unix socket at `path`, owner only, replacing a socket
+/// file nobody answers on; refused while a program answers there, or when
+/// something else is there.
+#[cfg(unix)]
+fn listen_on_socket(path: &Path) -> Result<Listener> {
+    use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    match std::fs::symlink_metadata(path) {
+        Ok(found) if !found.file_type().is_socket() => {
+            anyhow::bail!("{}: exists and is not a socket", path.display())
+        }
+        Ok(_) if UnixStream::connect(path).is_ok() => {
+            anyhow::bail!("{}: another program is listening there", path.display())
+        }
+        Ok(_) => std::fs::remove_file(path)
+            .with_context(|| format!("could not remove the stale socket {}", path.display()))?,
+        Err(_) => {}
+    }
+    let listener = UnixListener::bind(path)
+        .with_context(|| format!("could not listen on {}", path.display()))?;
+    // Held first, so the file goes if it can't be made owner only.
+    let listener = Listener::Unix(listener, path.to_path_buf());
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("could not make {} owner only", path.display()))?;
+    Ok(listener)
 }
 
 impl Bound {
@@ -377,8 +533,7 @@ impl Bound {
         let addresses: Vec<String> = self
             .listeners
             .iter()
-            .filter_map(|listener| listener.local_addr().ok())
-            .map(|address| address.ip().to_string())
+            .filter_map(Listener::describe)
             .collect();
         for listener in self.listeners {
             let (hub, auth, stop, open) = (
@@ -398,11 +553,15 @@ impl Bound {
                 }
             }
         }
-        eprintln!(
-            "phone access: listening on {} port {}",
-            addresses.join(" and "),
-            running.port
-        );
+        if proxy.socket.is_some() {
+            eprintln!("phone access: listening on {}", addresses.join(" and "));
+        } else {
+            eprintln!(
+                "phone access: listening on {} port {}",
+                addresses.join(" and "),
+                running.port
+            );
+        }
         Ok(running)
     }
 }
@@ -417,7 +576,7 @@ impl Drop for Slot {
 }
 
 fn accept(
-    listener: &TcpListener,
+    listener: &Listener,
     hub: &Arc<Hub>,
     auth: &Arc<Auth>,
     stop: &Arc<AtomicBool>,
@@ -526,17 +685,23 @@ fn under<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
 /// Whether a request from `peer` naming `host`, whose headers `header`
 /// reads (every value of one), is served; why not. A login header sent
 /// twice names nobody. `machine` reads this machine as Tailscale says it,
-/// and is not asked when `proxy` names the owner's login header.
+/// and is not asked when `proxy` names the owner's login header. A
+/// connection on the Unix socket is a trusted proxy's, never this
+/// machine's: `local` never lets a request without the header in there.
 fn admit<'a>(
-    peer: IpAddr,
+    peer: Peer,
     host: Option<&str>,
     header: impl Fn(&str) -> Vec<&'a str>,
     local: bool,
     proxy: &WebProxy,
     machine: impl Fn() -> Result<Machine, String>,
 ) -> Result<(), String> {
-    let here = peer.to_canonical().is_loopback();
-    if !here && !proxy.trusts(peer) {
+    let here = matches!(peer, Peer::Ip(ip) if ip.to_canonical().is_loopback());
+    let trusted = match peer {
+        Peer::Ip(ip) => proxy.trusts(ip),
+        Peer::Socket => true,
+    };
+    if !here && !trusted {
         return Err(if proxy.trusted.is_empty() {
             "phone access answers only on this machine"
         } else {
@@ -699,7 +864,7 @@ fn parse_head(buffer: &[u8]) -> Result<Option<(usize, Request)>, (u16, String)> 
 
 /// Read what comes next on `stream` into `chunk`, by `deadline`.
 fn receive(
-    stream: &mut TcpStream,
+    stream: &mut Stream,
     chunk: &mut [u8],
     deadline: Instant,
 ) -> Result<usize, (u16, String)> {
@@ -726,10 +891,7 @@ fn receive(
 
 /// Read one request's head from `stream` by `deadline`: the request, and
 /// what came after its head; the status and why, when it can't be.
-fn read_head(
-    stream: &mut TcpStream,
-    deadline: Instant,
-) -> Result<(Request, Vec<u8>), (u16, String)> {
+fn read_head(stream: &mut Stream, deadline: Instant) -> Result<(Request, Vec<u8>), (u16, String)> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
@@ -744,7 +906,7 @@ fn read_head(
 /// Read `request`'s body, which starts with `body`, from `stream` by
 /// `deadline`.
 fn read_body(
-    stream: &mut TcpStream,
+    stream: &mut Stream,
     deadline: Instant,
     request: &Request,
     mut body: Vec<u8>,
@@ -844,10 +1006,10 @@ fn decode(text: &str) -> Option<String> {
 }
 
 /// Answer one request on `stream`.
-fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: &AtomicBool) {
+fn serve(mut stream: Stream, peer: Peer, hub: &Hub, auth: &Auth, stop: &AtomicBool) {
     let _ = stream.set_write_timeout(Some(WRITE_DEADLINE));
     let deadline = Instant::now() + READ_DEADLINE;
-    let failed = |stream: &mut TcpStream, (status, why): (u16, String)| {
+    let failed = |stream: &mut Stream, (status, why): (u16, String)| {
         let _ = reply(stream, status, &json!({"error": why}));
     };
     let (mut request, rest) = match read_head(&mut stream, deadline) {
@@ -860,7 +1022,7 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
     let path = path.as_str();
     // Let in from the head, before its body is read.
     let admitted = admit(
-        peer.ip(),
+        peer,
         request.header("host"),
         |name| request.header_values(name),
         auth.local,
@@ -1306,7 +1468,7 @@ fn open(hub: &Hub, request: &Request) -> Answer {
 }
 
 /// `GET /api/events`: the machines now, then again on every change.
-fn events(mut stream: TcpStream, hub: &Hub, stop: &AtomicBool) {
+fn events(mut stream: Stream, hub: &Hub, stop: &AtomicBool) {
     let changes = hub.watch();
     if open_stream(&mut stream).is_err() {
         return;
@@ -1338,7 +1500,7 @@ fn events(mut stream: TcpStream, hub: &Hub, stop: &AtomicBool) {
 
 /// `GET /api/session`: one session's snapshot, then its records, until it
 /// ends, the phone leaves or phone access stops.
-fn session(mut stream: TcpStream, hub: &Hub, request: &Request, stop: &AtomicBool) {
+fn session(mut stream: Stream, hub: &Hub, request: &Request, stop: &AtomicBool) {
     let (Some(machine), Some(session)) = (request.query("machine"), request.query("session"))
     else {
         let _ = reply(
@@ -1351,7 +1513,7 @@ fn session(mut stream: TcpStream, hub: &Hub, request: &Request, stop: &AtomicBoo
     if open_stream(&mut stream).is_err() {
         return;
     }
-    let ended = |stream: &mut TcpStream, reason: &str| {
+    let ended = |stream: &mut Stream, reason: &str| {
         let _ = event(stream, "ended", &json!({"reason": reason}));
     };
     let watching = match hub.view(machine, session) {
@@ -1411,7 +1573,7 @@ fn session(mut stream: TcpStream, hub: &Hub, request: &Request, stop: &AtomicBoo
     }
 }
 
-fn open_stream(stream: &mut TcpStream) -> std::io::Result<()> {
+fn open_stream(stream: &mut Stream) -> std::io::Result<()> {
     stream.write_all(
         b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\
           Connection: close\r\n\r\n",
@@ -1420,18 +1582,18 @@ fn open_stream(stream: &mut TcpStream) -> std::io::Result<()> {
 }
 
 /// One Server-Sent Event: `name` with `data` as one line of JSON.
-fn event(stream: &mut TcpStream, name: &str, data: &Value) -> std::io::Result<()> {
+fn event(stream: &mut Stream, name: &str, data: &Value) -> std::io::Result<()> {
     stream.write_all(format!("event: {name}\ndata: {data}\n\n").as_bytes())?;
     stream.flush()
 }
 
-fn keep_alive(stream: &mut TcpStream) -> std::io::Result<()> {
+fn keep_alive(stream: &mut Stream) -> std::io::Result<()> {
     stream.write_all(b": keep-alive\n\n")?;
     stream.flush()
 }
 
 /// Answer with `body` as JSON, never cached.
-fn reply(stream: &mut TcpStream, status: u16, body: &Value) -> std::io::Result<()> {
+fn reply(stream: &mut Stream, status: u16, body: &Value) -> std::io::Result<()> {
     send(
         stream,
         status,
@@ -1442,7 +1604,7 @@ fn reply(stream: &mut TcpStream, status: u16, body: &Value) -> std::io::Result<(
 }
 
 fn send(
-    stream: &mut TcpStream,
+    stream: &mut Stream,
     status: u16,
     kind: &str,
     body: &[u8],
@@ -1504,9 +1666,21 @@ mod tests {
         ask(peer, host, &headers, local, &WebProxy::default(), machine)
     }
 
-    /// `admit` for a request with `headers`.
+    /// `admit` for a request from `peer` with `headers`.
     fn ask(
         peer: IpAddr,
+        host: Option<&str>,
+        headers: &[(&str, &str)],
+        local: bool,
+        proxy: &WebProxy,
+        machine: impl Fn() -> Result<Machine, String>,
+    ) -> Result<(), String> {
+        ask_from(Peer::Ip(peer), host, headers, local, proxy, machine)
+    }
+
+    /// `admit` for a request with `headers`, on any kind of connection.
+    fn ask_from(
+        peer: Peer,
         host: Option<&str>,
         headers: &[(&str, &str)],
         local: bool,
@@ -1588,6 +1762,7 @@ mod tests {
             identity_header: Some(HEADER.into()),
             owner: Some("me@example.com".into()),
             host: Some("phone.example.com".into()),
+            socket: None,
         }
     }
 
@@ -1887,6 +2062,68 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_on_the_socket_is_a_trusted_proxy_and_never_this_machine() {
+        let proxy = WebProxy {
+            bind: None,
+            trusted: Vec::new(),
+            socket: Some("/run/gentle/phone.sock".into()),
+            ..behind_proxy()
+        };
+        let host = Some("phone.example.com");
+        // The owner, through the proxy.
+        assert_eq!(
+            ask_from(
+                Peer::Socket,
+                host,
+                &[(HEADER, "me@example.com")],
+                false,
+                &proxy,
+                silent
+            ),
+            Ok(())
+        );
+        // No header: refused, even with --web-local.
+        let nobody = Err("phone access answers through your proxy, to its owner".to_string());
+        assert_eq!(
+            ask_from(Peer::Socket, host, &[], false, &proxy, silent),
+            nobody
+        );
+        assert_eq!(
+            ask_from(Peer::Socket, host, &[], true, &proxy, silent),
+            nobody
+        );
+        assert_eq!(
+            ask_from(Peer::Socket, Some("localhost"), &[], true, &proxy, silent),
+            nobody
+        );
+        // Another login.
+        assert_eq!(
+            ask_from(
+                Peer::Socket,
+                host,
+                &[(HEADER, "you@example.com")],
+                false,
+                &proxy,
+                silent
+            ),
+            Err("you@example.com is not phone access's owner".into())
+        );
+        // The host rules apply unchanged.
+        let own = || machine("me@example.com");
+        assert_eq!(
+            ask_from(
+                Peer::Socket,
+                Some("evil.example"),
+                &[(HEADER, "me@example.com")],
+                false,
+                &proxy,
+                own
+            ),
+            Err("phone access answers only as this machine or its own tailnet name".into())
+        );
+    }
+
+    #[test]
     fn with_tailscale_web_local_lets_a_request_without_a_login_in_only_from_this_machine() {
         let own = || machine("me@example.com");
         // Settings that can't be saved (trusted proxies, no header) still
@@ -2015,12 +2252,8 @@ mod tests {
             ..WebProxy::default()
         };
         let bound = bind_free(&named).unwrap();
-        let addresses: Vec<_> = bound
-            .listeners
-            .iter()
-            .map(|listener| listener.local_addr().unwrap().ip())
-            .collect();
-        assert_eq!(addresses, ["127.0.0.1".parse::<IpAddr>().unwrap()]);
+        let addresses: Vec<_> = bound.listeners.iter().map(Listener::describe).collect();
+        assert_eq!(addresses, [Some("127.0.0.1".to_string())]);
         drop(bound);
         // Another address of this machine is not there: it says which.
         let elsewhere = WebProxy {
@@ -2029,6 +2262,7 @@ mod tests {
             identity_header: Some(HEADER.into()),
             owner: Some("me@example.com".into()),
             host: None,
+            socket: None,
         };
         let error = bind_free(&elsewhere).err().unwrap();
         assert!(
@@ -2037,13 +2271,10 @@ mod tests {
         );
         // Without one, loopback as ever.
         let bound = bind_free(&WebProxy::default()).unwrap();
-        assert!(
-            bound.listeners.iter().all(|listener| listener
-                .local_addr()
-                .unwrap()
-                .ip()
-                .is_loopback())
-        );
+        assert!(bound.listeners.iter().all(|listener| {
+            matches!(listener, Listener::Tcp(listener)
+                if listener.local_addr().unwrap().ip().is_loopback())
+        }));
         drop(bound);
         let _ = std::fs::remove_dir_all(&dir);
     }

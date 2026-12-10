@@ -76,9 +76,9 @@ pub struct Options {
     pub web_local: bool,
     /// Phone access behind the owner's own proxy (`--web-bind`,
     /// `--web-trusted-proxy`, `--web-identity-header`, `--web-owner`,
-    /// `--web-host`); given, it replaces the saved settings once saved.
-    /// `install` saves it in `web.json` instead of passing it on; `start`
-    /// passes it to the server it starts.
+    /// `--web-host`, `--web-socket`); given, it replaces the saved settings
+    /// once saved. `install` saves it in `web.json` instead of passing it on;
+    /// `start` passes it to the server it starts.
     pub proxy: Option<WebProxy>,
 }
 
@@ -131,6 +131,16 @@ impl Options {
                     } else if let Some(given) = other.strip_prefix("--web-host=") {
                         proxy.host = Some(given.to_ascii_lowercase());
                         proxied = true;
+                    } else if let Some(given) = other.strip_prefix("--web-socket=") {
+                        // The service files the options go to don't quote them.
+                        if !given
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte))
+                        {
+                            bail!("--web-socket: a path has only letters, digits and / . _ -");
+                        }
+                        proxy.socket = Some(PathBuf::from(given));
+                        proxied = true;
                     } else {
                         bail!("unknown option {other:?}; see gentle-shell-server help");
                     }
@@ -177,6 +187,9 @@ impl Options {
             }
             if let Some(host) = &proxy.host {
                 args.push(format!("--web-host={host}"));
+            }
+            if let Some(socket) = &proxy.socket {
+                args.push(format!("--web-socket={}", socket.display()));
             }
         }
         args
@@ -1919,10 +1932,12 @@ impl Server {
                 None
             } else {
                 let mut stale = web.running.take();
-                // The same port, with other settings: it is free for the
-                // new listener only once the old one stops.
-                if stale.as_ref().is_some_and(|stale| stale.port == port)
-                    && let Some(stale) = stale.take()
+                // The same port or socket, with other settings: it is free
+                // for the new listener only once the old one stops.
+                if stale.as_ref().is_some_and(|stale| {
+                    stale.port == port
+                        || (proxy.socket.is_some() && stale.proxy.socket == proxy.socket)
+                }) && let Some(stale) = stale.take()
                 {
                     stale.stop();
                     eprintln!("phone access: stopped");
@@ -5781,6 +5796,72 @@ mod tests {
             &["--listen"],
         ] {
             assert!(Options::parse(&args(wrong)).is_err(), "{wrong:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_web_socket_option_parses_and_gives_back_the_same_arguments() {
+        let args = |list: &[&str]| list.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        let socket = Options::parse(&args(&[
+            "--web-socket=/run/gentle/phone.sock",
+            "--web-identity-header=X-Auth-Request-Email",
+            "--web-owner=me@example.com",
+        ]))
+        .unwrap();
+        let proxy = socket.proxy.clone().unwrap();
+        assert_eq!(
+            proxy.socket.as_deref(),
+            Some(std::path::Path::new("/run/gentle/phone.sock"))
+        );
+        assert_eq!(
+            socket.args(),
+            args(&[
+                "--web-identity-header=X-Auth-Request-Email",
+                "--web-owner=me@example.com",
+                "--web-socket=/run/gentle/phone.sock",
+            ])
+        );
+        assert_eq!(Options::parse(&socket.args()).unwrap(), socket);
+        for (wrong, why) in [
+            (
+                &["--web-socket=/run/gentle/phone.sock"][..],
+                "a socket needs an identity header and an owner",
+            ),
+            (
+                &[
+                    "--web-socket=phone.sock",
+                    "--web-identity-header=X-Email",
+                    "--web-owner=me@example.com",
+                ],
+                "the socket path must be absolute",
+            ),
+            (
+                &[
+                    "--web-socket=/run/phone.sock",
+                    "--web-bind=127.0.0.1",
+                    "--web-identity-header=X-Email",
+                    "--web-owner=me@example.com",
+                ],
+                "a socket and a bind address can't go together; choose one",
+            ),
+        ] {
+            let error = Options::parse(&args(wrong)).unwrap_err();
+            assert_eq!(error.to_string(), why, "{wrong:?}");
+        }
+        // The path reaches the service files unquoted.
+        for path in ["/run/my phone.sock", "/run/$HOME", "/run/a;b", "/run/ñ"] {
+            let error = Options::parse(&args(&[
+                &format!("--web-socket={path}"),
+                "--web-identity-header=X-Email",
+                "--web-owner=me@example.com",
+            ]))
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "--web-socket: a path has only letters, digits and / . _ -",
+                "{path:?}"
+            );
         }
     }
 }
