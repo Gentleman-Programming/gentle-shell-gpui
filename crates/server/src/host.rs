@@ -2422,6 +2422,10 @@ impl Server {
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     format!("the app didn't answer within {said} seconds")
                 }
+                // The server stopping closes the app's connection too.
+                Err(mpsc::RecvTimeoutError::Disconnected) if server.stopping() => {
+                    "gentle-shell-server stopped before answering".into()
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     "the app showing this session went away".into()
                 }
