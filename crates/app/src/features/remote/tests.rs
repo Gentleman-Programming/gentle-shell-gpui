@@ -26,11 +26,24 @@ fn a_pane_is_late_before_its_server_stops_waiting() {
     let connection =
         pi_rpc::remote::Connection::plain(pi_rpc::remote::Stream::Tcp(stream), "relay".into())
             .unwrap();
+    let connection = std::sync::Arc::new(connection);
     let asked = std::time::Instant::now();
-    let answer = super::PaneAnswer::new(std::sync::Arc::new(connection), "p1", asked);
-    let gives_up = std::time::Duration::from_millis(wire::PANE_TIMEOUT_MS - super::PANE_MARGIN_MS);
-    assert!(!answer.late(asked + gives_up - std::time::Duration::from_millis(1)));
-    assert!(answer.late(asked + gives_up));
+    let margin = std::time::Duration::from_millis(super::PANE_MARGIN_MS);
+    let ops = [
+        pi_rpc::remote::pane::PaneOp::List,
+        pi_rpc::remote::pane::PaneOp::Wait {
+            pane: "p1".into(),
+            text: "ready".into(),
+            timeout_secs: 60,
+        },
+    ];
+    for op in ops {
+        let waits = wire::pane_wait(&op);
+        let answer = super::PaneAnswer::new(connection.clone(), "r1", asked, waits);
+        let gives_up = waits - margin;
+        assert!(!answer.late(asked + gives_up - std::time::Duration::from_millis(1)));
+        assert!(answer.late(asked + gives_up));
+    }
 }
 
 /// A fresh folder for one test's settings and host files, removed after.

@@ -325,6 +325,20 @@ fn spawn_pty(
     Ok((sender, shell_idle, shell))
 }
 
+/// The last `lines` lines of `text`, blank lines at its end left out,
+/// each ending in `\n`; empty when it is all blank.
+fn last_lines(text: &str, lines: usize) -> String {
+    let all: Vec<&str> = text.split('\n').collect();
+    let shown = all
+        .iter()
+        .rposition(|line| !line.trim().is_empty())
+        .map_or(0, |last| last + 1);
+    all[shown.saturating_sub(lines)..shown]
+        .iter()
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
 fn mono_font() -> Font {
     font(ui::terminal_mono())
 }
@@ -828,8 +842,26 @@ impl TerminalView {
         self.type_when_ready(format!("{line}\r"), cx);
     }
 
-    /// User input: jump back to the live screen, drop the selection, send.
-    fn input(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+    /// The last `lines` lines of the screen and its scrollback as plain
+    /// text, blank lines at the end left out, each ending in `\n`
+    /// (`gentle-pane read`). A line the terminal wrapped counts as the
+    /// rows it takes.
+    pub(crate) fn last_lines(&self, lines: usize) -> String {
+        let term = self.term.lock();
+        // The screen's blank rows below the prompt are left out after.
+        let rows = lines.saturating_add(term.screen_lines());
+        let (top, bottom) = (term.topmost_line(), term.bottommost_line());
+        let start = Line((bottom.0 + 1).saturating_sub(rows as i32).max(top.0));
+        let text = term.bounds_to_string(
+            GridPoint::new(start, Column(0)),
+            GridPoint::new(bottom, term.last_column()),
+        );
+        last_lines(&text, lines)
+    }
+
+    /// User input (or an agent's: `gentle-pane run`, `keys`): jump back to
+    /// the live screen, drop the selection, send.
+    pub(crate) fn input(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
         if self.exited {
             return;
         }
@@ -2004,6 +2036,31 @@ mod tests {
         let mut parser: Processor<StdSyncHandler> = Processor::new();
         parser.advance(&mut term, bytes);
         term
+    }
+
+    /// `gentle-pane read`: the last lines asked, scrollback included, blank
+    /// rows below the prompt left out.
+    #[test]
+    fn the_last_lines_are_read_from_the_scrollback_and_screen() {
+        use alacritty_terminal::grid::Dimensions as _;
+        use alacritty_terminal::index::{Column, Point};
+
+        let all = |term: &Term<Listener>| {
+            term.bounds_to_string(
+                Point::new(term.topmost_line(), Column(0)),
+                Point::new(term.bottommost_line(), term.last_column()),
+            )
+        };
+        // Five rows on a screen of four: the first went to the scrollback.
+        let text = all(&term_with(b"one\r\ntwo\r\nthree\r\nfour\r\nfive $ "));
+        assert_eq!(super::last_lines(&text, 2), "four\nfive $\n");
+        assert_eq!(
+            super::last_lines(&text, 50),
+            "one\ntwo\nthree\nfour\nfive $\n"
+        );
+        let text = all(&term_with(b"$ \r\n"));
+        assert_eq!(super::last_lines(&text, 5), "$\n");
+        assert_eq!(super::last_lines("\n  \n", 5), "");
     }
 
     #[test]

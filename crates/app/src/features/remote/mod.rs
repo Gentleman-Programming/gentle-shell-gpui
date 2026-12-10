@@ -56,8 +56,8 @@ pub use machines::{
     start_session, terminal_folder, this_machine,
 };
 pub(crate) use machines::{
-    close_detached_terminal, follow_shell_folders, login_target, refresh_terminals, shell_focused,
-    shell_wrote, terminal_ended, terminal_machine, terminal_target,
+    close_detached_terminal, follow_shell_folders, login_target, machine_name, refresh_terminals,
+    shell_focused, shell_wrote, terminal_ended, terminal_machine, terminal_target,
 };
 #[cfg(test)]
 pub(crate) use machines::{reconnect, serve_machine};
@@ -86,16 +86,16 @@ pub struct SessionRef {
 #[action(namespace = remote, no_json)]
 pub struct OpenSession(pub SessionRef);
 
-/// An agent of the machine whose key is `machine` asked its server to split
-/// the pane that shows its session `session` (`gentle-pane split`, the
-/// server's `pane_request`): the workspace showing it splits it as `split`
-/// says and answers on `answer`.
+/// An agent of the machine whose key is `machine` asked its server for
+/// `op` on the panes of the tab that shows its session `session`
+/// (`gentle-pane`, the server's `pane_request`): the workspace showing it
+/// does it and answers on `answer`.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = remote, no_json)]
-pub struct SplitPane {
+pub struct PaneRequest {
     pub machine: String,
     pub session: String,
-    pub split: pi_rpc::remote::pane::PaneSplit,
+    pub op: pi_rpc::remote::pane::PaneOp,
     pub answer: PaneAnswer,
 }
 
@@ -124,14 +124,18 @@ struct PendingPane {
     claimed: bool,
     /// When it arrived, on the app's clock.
     asked: std::time::Instant,
+    /// How long its server waits for the answer ([`wire::pane_wait`]).
+    waits: std::time::Duration,
 }
 
 impl PaneAnswer {
-    /// The answer to request `id`, which arrived `asked` (the app's clock).
+    /// The answer to request `id`, which arrived `asked` (the app's clock)
+    /// and its server waits `waits` for ([`wire::pane_wait`]).
     pub(crate) fn new(
         connection: std::sync::Arc<pi_rpc::remote::Connection>,
         id: &str,
         asked: std::time::Instant,
+        waits: std::time::Duration,
     ) -> Self {
         Self(std::sync::Arc::new(std::sync::Mutex::new(PendingPane {
             connection,
@@ -139,12 +143,13 @@ impl PaneAnswer {
             answered: false,
             claimed: false,
             asked,
+            waits,
         })))
     }
 
-    /// Answer where the pane opened, or why not; only the first answer
-    /// is sent.
-    pub fn send(&self, outcome: Result<pi_rpc::remote::pane::Direction, String>) {
+    /// Answer what the op did (`pane_result`'s `ok`), or why it didn't;
+    /// only the first answer is sent.
+    pub fn send(&self, outcome: Result<Value, String>) {
         self.0.lock().unwrap().send(&outcome);
     }
 
@@ -155,16 +160,20 @@ impl PaneAnswer {
     }
 
     /// Whether at `now` (the app's clock) its server stopped waiting for
-    /// the answer ([`wire::PANE_TIMEOUT_MS`], less [`PANE_MARGIN_MS`]): a
-    /// pane opened then would show up long after its agent heard it failed.
+    /// the answer (its wait, less [`PANE_MARGIN_MS`]): a pane opened then
+    /// would show up long after its agent heard it failed.
     pub fn late(&self, now: std::time::Instant) -> bool {
-        let waited = now.saturating_duration_since(self.0.lock().unwrap().asked);
-        waited >= std::time::Duration::from_millis(wire::PANE_TIMEOUT_MS - PANE_MARGIN_MS)
+        let pending = self.0.lock().unwrap();
+        let waited = now.saturating_duration_since(pending.asked);
+        waited
+            >= pending
+                .waits
+                .saturating_sub(std::time::Duration::from_millis(PANE_MARGIN_MS))
     }
 }
 
 impl PendingPane {
-    fn send(&mut self, outcome: &Result<pi_rpc::remote::pane::Direction, String>) {
+    fn send(&mut self, outcome: &Result<Value, String>) {
         if !std::mem::replace(&mut self.answered, true) {
             let _ = self.connection.send(&wire::pane_result(&self.id, outcome));
         }

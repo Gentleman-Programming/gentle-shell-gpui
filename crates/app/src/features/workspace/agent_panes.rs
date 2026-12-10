@@ -1,59 +1,290 @@
-//! An agent splits the pane that shows its session (`gentle-pane split`,
-//! issue #874): a terminal or another agent on the agent's own machine,
-//! beside or below that pane wherever it is, without switching tabs or
-//! moving focus. Its machine's server asks (`pane_request`, see
-//! [`crate::features::remote::SplitPane`]); the answer says where the pane
-//! opened, or why not.
+//! An agent works the panes of the tab that shows its session
+//! (`gentle-pane`, issue #874): splits its pane with a terminal or another
+//! agent on the agent's own machine, beside or below that pane wherever it
+//! is, without switching tabs or moving focus; lists the tab's panes;
+//! reads a terminal of it, waits for text there, types a command or keys
+//! into it; closes a pane. Its machine's server asks (`pane_request`, see
+//! [`crate::features::remote::PaneRequest`]); the answer says what was
+//! done, or why not. Panes are named by their [`PaneId`] (`p7`).
 
-use pi_rpc::remote::pane::{self, Direction, PaneSplit};
+use pi_rpc::remote::pane::{self, Direction, Key, PaneOp, PaneSplit};
+use serde_json::{Value, json};
 
 use super::*;
 use crate::features::remote::{self, PaneAnswer};
+use crate::features::terminal::TerminalView;
 
 /// Why a built pane couldn't be placed beside the session's pane: its tab
 /// isn't open as panes any more.
 const NOT_OPEN: &str = "the pane showing this session isn't open";
 /// Why a pane that started after its server stopped waiting was not shown.
 const TOO_LATE: &str = "the pane took too long to open";
+/// Why an agent's `close` of its own pane is refused.
+const OWN_PANE: &str = "an agent can't close its own pane";
+/// The machine of a pane of this computer, as `list` names it.
+const THIS_COMPUTER: &str = "this computer";
+/// How often `wait` looks at the terminal again.
+const WAIT_EVERY: Duration = Duration::from_millis(200);
+
+/// The id an agent names pane `pane` by.
+fn pane_name(pane: PaneId) -> String {
+    format!("p{pane}")
+}
+
+/// What a terminal receives for `key`.
+fn key_bytes(key: Key) -> Vec<u8> {
+    match key {
+        Key::Enter => b"\r".to_vec(),
+        Key::Tab => b"\t".to_vec(),
+        Key::Esc => b"\x1b".to_vec(),
+        Key::Backspace => b"\x7f".to_vec(),
+        Key::Up => b"\x1b[A".to_vec(),
+        Key::Down => b"\x1b[B".to_vec(),
+        Key::Right => b"\x1b[C".to_vec(),
+        Key::Left => b"\x1b[D".to_vec(),
+        Key::Ctrl(letter) => vec![letter as u8 & 0x1f],
+    }
+}
 
 impl Workspace {
-    pub(super) fn on_split_pane(
+    pub(super) fn on_pane_request(
         &mut self,
-        action: &remote::SplitPane,
+        action: &remote::PaneRequest,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.split_for_agent(
+        self.pane_op_for_agent(
             &action.machine,
             &action.session,
-            &action.split,
+            &action.op,
             action.answer.clone(),
             window,
             cx,
         );
     }
 
-    /// Split the pane that shows the session `session` of the machine whose
-    /// key is `machine` as `split` asks, with a terminal or an agent on that
-    /// machine; `answer` gets where it opened, or why not. With no pane of
-    /// this workspace showing it, nothing is answered here: another window
-    /// may show it, and the answer dropped by all says none does. Only the
-    /// first workspace showing it splits it ([`PaneAnswer::claim`]).
-    pub(super) fn split_for_agent(
+    /// Do `op` on the panes of the tab holding the pane that shows the
+    /// session `session` of the machine whose key is `machine`; `answer`
+    /// gets what it did, or why not. With no pane of this workspace showing
+    /// it, nothing is answered here: another window may show it, and the
+    /// answer dropped by all says none does. Only the first workspace
+    /// showing it does it ([`PaneAnswer::claim`]).
+    pub(super) fn pane_op_for_agent(
         &mut self,
         machine: &str,
         session: &str,
-        split: &PaneSplit,
+        op: &PaneOp,
         answer: PaneAnswer,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(target) = self.remote_session_pane(machine, session, cx) else {
+        let Some(asking) = self.remote_session_pane(machine, session, cx) else {
             return;
         };
         if !answer.claim() {
             return;
         }
+        let done = match op {
+            PaneOp::Split(split) => {
+                return self.split_for_agent(machine, asking, split, answer, window, cx);
+            }
+            PaneOp::Wait {
+                pane: id,
+                text,
+                timeout_secs,
+            } => return self.wait_for_agent(asking, id, text, *timeout_secs, answer, cx),
+            PaneOp::List => self.list_for_agent(asking, cx),
+            PaneOp::Read { pane: id, lines } => self
+                .tab_terminal(asking, id)
+                .map(|terminal| json!({"text": terminal.read(cx).last_lines(*lines as usize)})),
+            PaneOp::Run { pane: id, command } => {
+                let line = format!("{}\r", pane::command_line(command));
+                self.type_for_agent(asking, id, line.into_bytes(), cx)
+            }
+            PaneOp::Keys {
+                pane: id,
+                keys,
+                text,
+            } => {
+                let bytes = match text {
+                    Some(text) => text.clone().into_bytes(),
+                    None => keys.iter().flat_map(|key| key_bytes(*key)).collect(),
+                };
+                self.type_for_agent(asking, id, bytes, cx)
+            }
+            PaneOp::Close { pane: id } => self.close_for_agent(asking, id, window, cx),
+        };
+        answer.send(done);
+    }
+
+    /// The pane named `id` (`p7`) in the tab holding `asking`.
+    fn tab_pane(&self, asking: PaneId, id: &str) -> Result<PaneId, String> {
+        self.pane_location(asking)
+            .and_then(|(space, tab)| {
+                let leaves = self.spaces[space].tabs[tab].leaves();
+                leaves.into_iter().find(|pane| pane_name(*pane) == id)
+            })
+            .ok_or_else(|| format!("no pane {id} in this tab"))
+    }
+
+    /// The terminal of the pane named `id` in the tab holding `asking`.
+    fn tab_terminal(&self, asking: PaneId, id: &str) -> Result<Entity<TerminalView>, String> {
+        let pane = self.tab_pane(asking, id)?;
+        self.panes
+            .get(&pane)
+            .and_then(Pane::terminal_view)
+            .ok_or_else(|| format!("{id} is not a terminal"))
+    }
+
+    /// The terminal and agent panes of the tab holding `asking`, in its
+    /// order: id, kind, machine, folder, and whether it is `asking`.
+    fn list_for_agent(&self, asking: PaneId, cx: &App) -> Result<Value, String> {
+        let (space, tab) = self
+            .pane_location(asking)
+            .ok_or_else(|| remote::NO_PANE.to_string())?;
+        let panes: Vec<Value> = self.spaces[space].tabs[tab]
+            .leaves()
+            .into_iter()
+            .filter_map(|id| {
+                let pane = self.panes.get(&id)?;
+                let (kind, machine, cwd) = match pane.item.kind {
+                    PaneKind::Terminal => {
+                        let terminal = pane.terminal_view()?;
+                        let terminal = terminal.read(cx);
+                        match terminal.relay_terminal() {
+                            Some((machine, shell)) => (
+                                "terminal",
+                                remote::machine_name(machine, cx)
+                                    .unwrap_or_else(|| machine.to_string()),
+                                remote::terminal_folder(machine, shell, cx)
+                                    .map(|folder| folder.path().to_path_buf())
+                                    .unwrap_or_default(),
+                            ),
+                            None => (
+                                "terminal",
+                                THIS_COMPUTER.to_string(),
+                                terminal.shell_cwd().unwrap_or_else(|| pane.cwd.clone()),
+                            ),
+                        }
+                    }
+                    PaneKind::Agent => {
+                        let session = pane.session.as_ref()?.read(cx);
+                        match session.remote_session() {
+                            Some(at) => (
+                                "agent",
+                                at.machine_name.clone(),
+                                remote::session_cwd(at, cx).unwrap_or_default(),
+                            ),
+                            None => ("agent", THIS_COMPUTER.to_string(), session.cwd().clone()),
+                        }
+                    }
+                    _ => return None,
+                };
+                Some(json!({
+                    "id": pane_name(id),
+                    "kind": kind,
+                    "machine": machine,
+                    "cwd": cwd.to_string_lossy(),
+                    "self": id == asking,
+                }))
+            })
+            .collect();
+        Ok(json!({"panes": panes}))
+    }
+
+    /// Type `bytes` into the terminal named `id` in the tab holding
+    /// `asking`, now.
+    fn type_for_agent(
+        &self,
+        asking: PaneId,
+        id: &str,
+        bytes: Vec<u8>,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        let terminal = self.tab_terminal(asking, id)?;
+        terminal.update(cx, |terminal, cx| terminal.input(bytes, cx));
+        Ok(json!({}))
+    }
+
+    /// Answer `answer` once the terminal named `id` in the tab holding
+    /// `asking` shows `text` (looked for every [`WAIT_EVERY`] in its last
+    /// [`pane::MAX_READ_LINES`] lines), or why not: `timeout_secs` passed
+    /// (the app's clock), or the pane isn't there or went away.
+    fn wait_for_agent(
+        &self,
+        asking: PaneId,
+        id: &str,
+        text: &str,
+        timeout_secs: u64,
+        answer: PaneAnswer,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(why) = self.tab_terminal(asking, id) {
+            return answer.send(Err(why));
+        }
+        let (id, text) = (id.to_string(), text.to_string());
+        let timeout = Duration::from_secs(timeout_secs);
+        cx.spawn(async move |this, cx| {
+            let started = cx.background_executor().now();
+            loop {
+                let shown = this.update(cx, |this, cx| {
+                    this.tab_terminal(asking, &id).map(|terminal| {
+                        let lines = pane::MAX_READ_LINES as usize;
+                        terminal.read(cx).last_lines(lines).contains(&text)
+                    })
+                });
+                match shown {
+                    Ok(Ok(true)) => return answer.send(Ok(json!({"found": true}))),
+                    Ok(Ok(false)) => {}
+                    Ok(Err(why)) => return answer.send(Err(why)),
+                    Err(_) => return answer.send(Err(remote::NO_PANE.into())),
+                }
+                let waited = cx
+                    .background_executor()
+                    .now()
+                    .saturating_duration_since(started);
+                if waited >= timeout {
+                    return answer.send(Err(format!(
+                        "{text} didn't appear in {id} within {timeout_secs} seconds"
+                    )));
+                }
+                cx.background_executor().timer(WAIT_EVERY).await;
+            }
+        })
+        .detach();
+    }
+
+    /// Close the pane named `id` in the tab holding `asking` as its × does
+    /// ([`Workspace::close_pane`]: it asks first for unsaved edits or an
+    /// agent at work); never `asking` itself.
+    fn close_for_agent(
+        &mut self,
+        asking: PaneId,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        let pane = self.tab_pane(asking, id)?;
+        if pane == asking {
+            return Err(OWN_PANE.into());
+        }
+        self.close_pane(pane, window, cx);
+        Ok(json!({}))
+    }
+
+    /// Split pane `target`, which shows a session of the machine whose key
+    /// is `machine`, as `split` asks, with a terminal or an agent on that
+    /// machine; `answer` gets the new pane's id and where it opened, or why
+    /// not.
+    fn split_for_agent(
+        &mut self,
+        machine: &str,
+        target: PaneId,
+        split: &PaneSplit,
+        answer: PaneAnswer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(cwd) = split.cwd.clone() else {
             answer.send(Err(remote::NO_FOLDER.into()));
             return;
@@ -243,9 +474,9 @@ impl Workspace {
     /// Put built pane `new` beside `target`, in whichever tab holds it, as
     /// an agent asked (`direction`, else where it fits); with no room for
     /// both, a tab of its own in the same workspace. The shown tab and the
-    /// focus stay as they are. Where it went, or why not: `target` is gone
-    /// or its tab can't take it, and `new` goes too (the caller ends what
-    /// it runs elsewhere).
+    /// focus stay as they are. Its id and where it went (`split`'s answer),
+    /// or why not: `target` is gone or its tab can't take it, and `new`
+    /// goes too (the caller ends what it runs elsewhere).
     fn place_for_agent(
         &mut self,
         target: PaneId,
@@ -253,7 +484,7 @@ impl Workspace {
         direction: Option<Direction>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<Direction, String> {
+    ) -> Result<Value, String> {
         let Some((space, tab)) = self.pane_location(target) else {
             self.panes.remove(&new);
             return Err(remote::NO_PANE.into());
@@ -288,7 +519,7 @@ impl Workspace {
         };
         self.schedule_save(cx);
         cx.notify();
-        Ok(placed)
+        Ok(json!({"pane": pane_name(new), "direction": placed}))
     }
 }
 
@@ -337,7 +568,7 @@ mod tests {
 
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
-    use pi_rpc::remote::pane::{Direction, PaneKind as Kind, PaneSplit};
+    use pi_rpc::remote::pane::{Direction, Key, PaneKind as Kind, PaneOp, PaneSplit};
     use pi_rpc::remote::relay::{self as wire, SessionInfo};
     use pi_rpc::remote::{Connection, Stream};
     use serde_json::{Value, json};
@@ -490,13 +721,13 @@ mod tests {
         })
     }
 
-    fn split(kind: Kind, direction: Option<Direction>, cwd: &str, command: &[&str]) -> PaneSplit {
-        PaneSplit {
+    fn split(kind: Kind, direction: Option<Direction>, cwd: &str, command: &[&str]) -> PaneOp {
+        PaneOp::Split(PaneSplit {
             kind,
             direction,
             cwd: Some(cwd.into()),
             command: command.iter().map(|word| word.to_string()).collect(),
-        }
+        })
     }
 
     /// Another machine's agent whose tab isn't the one shown asks for a
@@ -536,14 +767,16 @@ mod tests {
         shell
             .send(&json!({"type":"terminal_opened", "id":"open", "terminal":"t1"}))
             .unwrap();
-        assert_eq!(
-            up_to_answer(&mut cx, &server).last(),
-            Some(&json!({"type":"pane_result", "id":"p1", "direction":"down"}))
-        );
+        let answered = up_to_answer(&mut cx, &server).pop();
         workspace.read_with(&cx, |ws, cx| {
             let (new, _) = ws
                 .relay_terminal_pane(&studio().fingerprint, "t1", cx)
                 .unwrap();
+            assert_eq!(
+                answered,
+                Some(json!({"type":"pane_result", "id":"p1",
+                    "ok":{"pane":format!("p{new}"), "direction":"down"}}))
+            );
             let (space, tab) = ws.pane_location(agent).unwrap();
             assert_eq!(
                 ws.spaces[space].tabs[tab].built_tree(),
@@ -637,9 +870,10 @@ mod tests {
                 remote::NO_TERMINALS,
             ),
         ];
-        for (id, session, split, why) in cases {
+        for (id, session, mut op, why) in cases {
+            op["op"] = json!("split");
             server
-                .send(&json!({"type":"pane_request", "id":id, "session":session, "split":split}))
+                .send(&json!({"type":"pane_request", "id":id, "session":session, "op":op}))
                 .unwrap();
             assert_eq!(
                 next_of(&mut cx, &server, "pane_result"),
@@ -680,6 +914,29 @@ mod tests {
         (workspace, cx, agent, Arc::new(desktop), server)
     }
 
+    /// Ask, as this machine's agent of session `s1` (its server's end of
+    /// the app's connection `desktop`, `server`), for `op` as request `id`;
+    /// the app's answer.
+    fn ask_here(
+        workspace: &Entity<Workspace>,
+        desktop: &Arc<Connection>,
+        server: &Connection,
+        id: &str,
+        op: PaneOp,
+        cx: &mut VisualTestContext,
+    ) -> Value {
+        let waits = wire::pane_wait(&op);
+        let answer = PaneAnswer::new(desktop.clone(), id, cx.executor().now(), waits);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.pane_op_for_agent(THIS_MACHINE, "s1", &op, answer, window, cx)
+            })
+        });
+        let answered = next_of(cx, server, "pane_result");
+        assert_eq!(answered["id"], id);
+        answered
+    }
+
     /// This machine's agent gets a terminal and another agent here, in the
     /// folder asked: beside it where it has room when no side is asked,
     /// below when asked; with no room below, a tab of its own that isn't
@@ -692,16 +949,9 @@ mod tests {
         let dir = Scratch::new("here");
         let (workspace, mut cx, agent, desktop, server) = with_served_agent(cx, &dir);
         let folder = dir.0.join("sub");
-        let ask = |id: &str, asked: PaneSplit, cx: &mut VisualTestContext| {
-            let answer = PaneAnswer::new(desktop.clone(), id, cx.executor().now());
-            cx.update(|window, cx| {
-                workspace.update(cx, |ws, cx| {
-                    ws.split_for_agent(THIS_MACHINE, "s1", &asked, answer, window, cx)
-                })
-            });
-            let answered = next_of(cx, &server, "pane_result");
-            assert_eq!(answered["id"], id);
-            answered["direction"].clone()
+        let ask = |id: &str, asked: PaneOp, cx: &mut VisualTestContext| {
+            let answered = ask_here(&workspace, &desktop, &server, id, asked, cx);
+            answered["ok"]["direction"].clone()
         };
         let cwd = folder.to_str().unwrap();
         assert_eq!(
@@ -769,12 +1019,17 @@ mod tests {
         let (workspace, mut cx, _agent, desktop, server) = with_served_agent(cx, &dir);
         let panes = workspace.read_with(&cx, |ws, _| ws.panes.len());
         // Kept to the end: a dropped connection cuts what it hasn't written.
-        let answer = PaneAnswer::new(desktop.clone(), "p1", cx.executor().now());
         let asked = split(Kind::Agent, None, dir.0.to_str().unwrap(), &[]);
+        let answer = PaneAnswer::new(
+            desktop.clone(),
+            "p1",
+            cx.executor().now(),
+            wire::pane_wait(&asked),
+        );
         cx.update(|window, cx| {
             workspace.update(cx, |ws, cx| {
                 for _ in 0..2 {
-                    ws.split_for_agent(THIS_MACHINE, "s1", &asked, answer.clone(), window, cx);
+                    ws.pane_op_for_agent(THIS_MACHINE, "s1", &asked, answer.clone(), window, cx);
                 }
             })
         });
@@ -840,12 +1095,14 @@ mod tests {
         server
             .send(&json!({"type":"opened", "id":open["id"].clone(), "session":"s2"}))
             .unwrap();
-        assert_eq!(
-            up_to_answer(&mut cx, &server).last(),
-            Some(&json!({"type":"pane_result", "id":"p1", "direction":"right"}))
-        );
+        let answered = up_to_answer(&mut cx, &server).pop();
         let beside = workspace.read_with(&cx, |ws, cx| {
             let beside = ws.remote_session_pane(&fingerprint, "s2", cx).unwrap();
+            assert_eq!(
+                answered,
+                Some(json!({"type":"pane_result", "id":"p1",
+                    "ok":{"pane":format!("p{beside}"), "direction":"right"}}))
+            );
             let (space, tab) = ws.pane_location(agent).unwrap();
             assert_eq!(
                 ws.spaces[space].tabs[tab].built_tree(),
@@ -899,5 +1156,241 @@ mod tests {
                 Some(&PaneTree::Leaf(agent))
             );
         });
+    }
+
+    /// Each key `gentle-pane keys` names is the bytes a terminal reads for
+    /// it.
+    #[test]
+    fn keys_are_the_bytes_a_terminal_reads() {
+        let cases: Vec<(Key, &[u8])> = vec![
+            (Key::Enter, &b"\r"[..]),
+            (Key::Tab, &b"\t"[..]),
+            (Key::Esc, &b"\x1b"[..]),
+            (Key::Backspace, &b"\x7f"[..]),
+            (Key::Up, &b"\x1b[A"[..]),
+            (Key::Down, &b"\x1b[B"[..]),
+            (Key::Right, &b"\x1b[C"[..]),
+            (Key::Left, &b"\x1b[D"[..]),
+            (Key::Ctrl('a'), &b"\x01"[..]),
+            (Key::Ctrl('c'), &b"\x03"[..]),
+            (Key::Ctrl('d'), &b"\x04"[..]),
+            (Key::Ctrl('z'), &b"\x1a"[..]),
+        ];
+        for (key, bytes) in cases {
+            assert_eq!(super::key_bytes(key), bytes, "{key:?}");
+        }
+    }
+
+    /// Another machine's agent works the terminal it opened beside it: its
+    /// tab's panes are listed (ids, kinds, machine, which one is itself);
+    /// the terminal's text is waited for and read; a command and keys typed
+    /// there reach that machine's shell; waiting for text that never comes
+    /// ends after its timeout; a pane of another tab, an unknown one, one
+    /// that isn't a terminal and its own (to close) are refused why; and
+    /// closing the terminal ends it there and takes its pane away.
+    #[gpui_kit::test]
+    fn a_remote_agent_lists_reads_waits_on_types_into_and_closes_the_terminal_beside_it(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = Scratch::new("remote-ops");
+        let hello = json!({"type":"hello", "version":1, "terminalSessions":true});
+        let (workspace, mut cx, server) = with_studio(cx, &dir, &hello);
+        let agent = studio_tab(&workspace, &mut cx, "s1");
+        let other = studio_tab(&workspace, &mut cx, "s2");
+        let (agent_id, other_id) = (format!("p{agent}"), format!("p{other}"));
+
+        let shell = queue_terminal(&mut cx, &hello);
+        let asked = split(Kind::Terminal, Some(Direction::Right), "/home/me/app", &[]);
+        server
+            .send(&wire::pane_request("r1", "s1", &asked))
+            .unwrap();
+        next_of(&mut cx, &shell, "terminal_open");
+        shell
+            .send(&json!({"type":"terminal_opened", "id":"open", "terminal":"t1"}))
+            .unwrap();
+        let opened = up_to_answer(&mut cx, &server).pop().unwrap();
+        assert_eq!(opened["ok"]["direction"], "right", "{opened}");
+        let terminal = opened["ok"]["pane"].as_str().unwrap().to_string();
+        let pane: super::PaneId = terminal[1..].parse().unwrap();
+
+        let ask = |id: &str, op: PaneOp, cx: &mut VisualTestContext| {
+            server.send(&wire::pane_request(id, "s1", &op)).unwrap();
+            let answered = next_of(cx, &server, "pane_result");
+            assert_eq!(answered["id"], id);
+            answered
+        };
+        assert_eq!(
+            ask("r2", PaneOp::List, &mut cx)["ok"],
+            json!({"panes":[
+                {"id":agent_id, "kind":"agent", "machine":"studio", "cwd":"", "self":true},
+                {"id":terminal, "kind":"terminal", "machine":"studio", "cwd":"", "self":false},
+            ]})
+        );
+
+        shell
+            .send(&json!({"type":"terminal_output", "terminal":"t1",
+                "data": STANDARD.encode(b"building\r\nready> ")}))
+            .unwrap();
+        let wait = |text: &str, timeout_secs| PaneOp::Wait {
+            pane: terminal.clone(),
+            text: text.into(),
+            timeout_secs,
+        };
+        assert_eq!(
+            ask("r3", wait("ready>", 5), &mut cx)["ok"],
+            json!({"found":true})
+        );
+        let read = |lines| PaneOp::Read {
+            pane: terminal.clone(),
+            lines,
+        };
+        assert_eq!(
+            ask("r4", read(1), &mut cx)["ok"],
+            json!({"text":"ready>\n"})
+        );
+        assert_eq!(
+            ask("r5", read(50), &mut cx)["ok"],
+            json!({"text":"building\nready>\n"})
+        );
+        assert_eq!(
+            ask("r6", wait("never", 1), &mut cx)["error"],
+            format!("never didn't appear in {terminal} within 1 seconds")
+        );
+
+        let typed = [
+            (
+                PaneOp::Run {
+                    pane: terminal.clone(),
+                    command: vec!["ls".into(), "-la".into()],
+                },
+                &b"ls -la\r"[..],
+            ),
+            (
+                PaneOp::Keys {
+                    pane: terminal.clone(),
+                    keys: vec![Key::Ctrl('c'), Key::Up, Key::Enter],
+                    text: None,
+                },
+                &b"\x03\x1b[A\r"[..],
+            ),
+            (
+                PaneOp::Keys {
+                    pane: terminal.clone(),
+                    keys: vec![],
+                    text: Some("y".into()),
+                },
+                &b"y"[..],
+            ),
+        ];
+        for (op, bytes) in typed {
+            assert_eq!(ask("r7", op, &mut cx)["ok"], json!({}));
+            let input = next_of(&mut cx, &shell, "terminal_input");
+            assert_eq!(input["terminal"], "t1");
+            assert_eq!(input["data"], STANDARD.encode(bytes));
+        }
+
+        let refused = [
+            (
+                PaneOp::Read {
+                    pane: "p999".into(),
+                    lines: 5,
+                },
+                "no pane p999 in this tab".to_string(),
+            ),
+            (
+                PaneOp::Read {
+                    pane: other_id.clone(),
+                    lines: 5,
+                },
+                format!("no pane {other_id} in this tab"),
+            ),
+            (
+                PaneOp::Run {
+                    pane: agent_id.clone(),
+                    command: vec!["ls".into()],
+                },
+                format!("{agent_id} is not a terminal"),
+            ),
+            (
+                PaneOp::Close {
+                    pane: agent_id.clone(),
+                },
+                super::OWN_PANE.to_string(),
+            ),
+        ];
+        for (op, why) in refused {
+            assert_eq!(ask("r8", op, &mut cx)["error"], why);
+        }
+
+        let close = PaneOp::Close {
+            pane: terminal.clone(),
+        };
+        assert_eq!(ask("r9", close, &mut cx)["ok"], json!({}));
+        let closing = next_of(&mut cx, &shell, "terminal_close");
+        assert_eq!(closing["terminal"], "t1");
+        shell
+            .send(&json!({"type":"terminal_closed", "terminal":"t1", "id":closing["id"]}))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while workspace.read_with(&cx, |ws, _| ws.panes.contains_key(&pane)) {
+            assert!(
+                Instant::now() < deadline,
+                "the closed terminal's pane stayed"
+            );
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        workspace.read_with(&cx, |ws, _| {
+            let (space, tab) = ws.pane_location(agent).unwrap();
+            assert_eq!(
+                ws.spaces[space].tabs[tab].built_tree(),
+                Some(&PaneTree::Leaf(agent))
+            );
+        });
+        assert_eq!(answers_after(&mut cx, &server), Vec::<Value>::new());
+    }
+
+    /// This machine's agent lists the panes of its tab in their order:
+    /// itself, marked, then the agent and the terminal it opened, each on
+    /// this computer in its folder.
+    #[gpui_kit::test]
+    fn this_machines_agent_lists_the_panes_of_its_tab(cx: &mut TestAppContext) {
+        let dir = Scratch::new("list-here");
+        let (workspace, mut cx, agent, desktop, server) = with_served_agent(cx, &dir);
+        let folder = dir.0.join("sub");
+        std::fs::create_dir_all(&folder).unwrap();
+        let cwd = folder.to_str().unwrap();
+        let ask = |id: &str, op: PaneOp, cx: &mut VisualTestContext| {
+            ask_here(&workspace, &desktop, &server, id, op, cx)
+        };
+        let terminal = ask(
+            "r1",
+            split(Kind::Terminal, Some(Direction::Right), cwd, &[]),
+            &mut cx,
+        );
+        let below = ask(
+            "r2",
+            split(Kind::Agent, Some(Direction::Down), cwd, &[]),
+            &mut cx,
+        );
+        let listed = ask("r3", PaneOp::List, &mut cx)["ok"]["panes"].clone();
+        // The shell's folder as its process tells it, once it wrote.
+        let shell_folder = listed[2]["cwd"].clone();
+        let canonical = folder.canonicalize().unwrap();
+        assert!(
+            shell_folder == cwd || shell_folder == canonical.to_str().unwrap(),
+            "{shell_folder}"
+        );
+        assert_eq!(
+            listed,
+            json!([
+                {"id":format!("p{agent}"), "kind":"agent", "machine":"this computer",
+                    "cwd":dir.0.to_str().unwrap(), "self":true},
+                {"id":below["ok"]["pane"], "kind":"agent", "machine":"this computer",
+                    "cwd":cwd, "self":false},
+                {"id":terminal["ok"]["pane"], "kind":"terminal", "machine":"this computer",
+                    "cwd":shell_folder, "self":false},
+            ])
+        );
     }
 }

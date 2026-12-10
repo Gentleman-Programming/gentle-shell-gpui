@@ -473,6 +473,16 @@ pub(crate) fn terminal_target(fingerprint: &str, cx: &App) -> Option<(Saved, Opt
         .map(|machine| (machine.saved.clone(), machines.identity.clone()))
 }
 
+/// The name of the machine whose key is `fingerprint`, while it is listed.
+pub(crate) fn machine_name(fingerprint: &str, cx: &App) -> Option<String> {
+    cx.try_global::<Remote>()?
+        .machines
+        .list
+        .iter()
+        .find(|machine| machine.saved.fingerprint == fingerprint)
+        .map(|machine| machine.saved.name.clone())
+}
+
 /// Where a tab following a session of the machine whose key is
 /// `fingerprint` signs in: that machine, and this computer's key for a
 /// paired one, when its server signs in there; else why not, by its name
@@ -959,12 +969,14 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
                 (machine.connection.clone(), message["id"].as_str())
             {
                 let asked = cx.background_executor().now();
-                pane_request(
-                    fingerprint,
-                    message,
-                    super::PaneAnswer::new(connection, id, asked),
-                    cx,
+                let op =
+                    serde_json::from_value::<pi_rpc::remote::pane::PaneOp>(message["op"].clone());
+                let waits = op.as_ref().map_or(
+                    Duration::from_millis(wire::PANE_TIMEOUT_MS),
+                    wire::pane_wait,
                 );
+                let answer = super::PaneAnswer::new(connection, id, asked, waits);
+                pane_request(fingerprint, message, op.ok(), answer, cx);
             }
             return;
         }
@@ -1011,21 +1023,26 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
     }
 }
 
-/// `message`, the machine whose key is `fingerprint` asking for one of its
-/// agents to split the pane that shows the agent's session: every window
-/// is asked ([`super::SplitPane`]), and the first one showing it claims it
-/// ([`super::PaneAnswer::claim`]), splits it and `answer`s. A request that
-/// can't be read is answered why.
-fn pane_request(fingerprint: &str, message: &Value, answer: super::PaneAnswer, cx: &mut App) {
-    let split = serde_json::from_value::<pi_rpc::remote::pane::PaneSplit>(message["split"].clone());
-    let (Some(session), Ok(split)) = (message["session"].as_str(), split) else {
+/// `message`, the machine whose key is `fingerprint` asking for `op` (read
+/// from it) on the panes of the tab that shows one of its agents' session:
+/// every window is asked ([`super::PaneRequest`]), and the first one
+/// showing it claims it ([`super::PaneAnswer::claim`]), does it and
+/// `answer`s. A request that can't be read is answered why.
+fn pane_request(
+    fingerprint: &str,
+    message: &Value,
+    op: Option<pi_rpc::remote::pane::PaneOp>,
+    answer: super::PaneAnswer,
+    cx: &mut App,
+) {
+    let (Some(session), Some(op)) = (message["session"].as_str(), op) else {
         answer.send(Err("the pane request couldn't be read".into()));
         return;
     };
-    let action = super::SplitPane {
+    let action = super::PaneRequest {
         machine: fingerprint.to_string(),
         session: session.to_string(),
-        split,
+        op,
         answer,
     };
     // Not the window in front: the session may show in any of them. With
