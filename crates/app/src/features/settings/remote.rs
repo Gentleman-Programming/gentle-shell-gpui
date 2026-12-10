@@ -381,6 +381,7 @@ pub(super) struct RemoteUi {
 #[derive(Clone, Copy)]
 enum ProxyField {
     Bind,
+    Socket,
     Trusted,
     Header,
     Owner,
@@ -388,8 +389,9 @@ enum ProxyField {
 }
 
 impl ProxyField {
-    const ALL: [ProxyField; 5] = [
+    const ALL: [ProxyField; 6] = [
         ProxyField::Bind,
+        ProxyField::Socket,
         ProxyField::Trusted,
         ProxyField::Header,
         ProxyField::Owner,
@@ -402,6 +404,10 @@ impl ProxyField {
             ProxyField::Bind => (
                 "settings.remote.web.proxy.bind",
                 "settings.remote.web.proxy.bind_placeholder",
+            ),
+            ProxyField::Socket => (
+                "settings.remote.web.proxy.socket",
+                "settings.remote.web.proxy.socket_placeholder",
             ),
             ProxyField::Trusted => (
                 "settings.remote.web.proxy.trusted",
@@ -426,6 +432,11 @@ impl ProxyField {
     fn text(self, proxy: &WebProxy) -> String {
         match self {
             ProxyField::Bind => proxy.bind.map(|bind| bind.to_string()).unwrap_or_default(),
+            ProxyField::Socket => proxy
+                .socket
+                .as_ref()
+                .map(|socket| socket.display().to_string())
+                .unwrap_or_default(),
             ProxyField::Trusted => proxy
                 .trusted
                 .iter()
@@ -659,13 +670,13 @@ impl SettingsView {
     /// Send the proxy settings as typed. What the model refuses is shown
     /// under the fields and sends nothing.
     fn apply_web_proxy(&mut self, cx: &mut Context<Self>) {
-        let [bind, trusted, header, owner, host] = ProxyField::ALL.map(|field| {
+        let [bind, socket, trusted, header, owner, host] = ProxyField::ALL.map(|field| {
             self.remote.proxy[field as usize]
                 .read(cx)
                 .value()
                 .to_string()
         });
-        match remote::web_proxy_from_text(&bind, &trusted, &header, &owner, &host) {
+        match remote::web_proxy_from_text(&bind, &socket, &trusted, &header, &owner, &host) {
             Ok(proxy) => {
                 self.remote.proxy_refused = None;
                 remote::set_web_proxy(proxy, cx);
@@ -1214,11 +1225,13 @@ impl SettingsView {
     }
 
     /// "Behind your own proxy": the fields of phone access's proxy
-    /// settings, prefilled from what the server says, and Save.
+    /// settings, prefilled from what the server says, and Save. Windows has
+    /// no Unix socket field.
     fn remote_web_proxy_block(&self, cx: &mut Context<Self>) -> Div {
         let fields = ProxyField::ALL
             .iter()
             .zip(&self.remote.proxy)
+            .filter(|(which, _)| !(cfg!(windows) && matches!(which, ProxyField::Socket)))
             .map(|(which, input)| {
                 v_flex()
                     .gap_1()

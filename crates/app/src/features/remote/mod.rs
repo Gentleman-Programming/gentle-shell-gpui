@@ -576,6 +576,7 @@ pub fn set_web_proxy(proxy: WebProxy, cx: &mut App) {
 /// model's own message.
 pub fn web_proxy_from_text(
     bind: &str,
+    socket: &str,
     trusted: &str,
     identity_header: &str,
     owner: &str,
@@ -599,7 +600,7 @@ pub fn web_proxy_from_text(
         identity_header: text(identity_header),
         owner: text(owner),
         host: text(host).map(|host| host.to_ascii_lowercase()),
-        socket: None,
+        socket: text(socket).map(PathBuf::from),
     };
     proxy.validate()?;
     Ok(proxy)
@@ -607,8 +608,13 @@ pub fn web_proxy_from_text(
 
 /// Where phone access listens while it serves, for `tailscale serve`: the
 /// bind address (`127.0.0.1` by default, IPv6 bracketed) and port, then
-/// the secret path, without a trailing slash.
+/// the secret path, without a trailing slash; `unix:` and the socket file
+/// when it listens on one (it then needs an identity header, so the page
+/// shows the forward address, never the Serve command).
 pub fn web_serve_target(web: &wire::WebStatus) -> String {
+    if let Some(socket) = &web.proxy.socket {
+        return format!("unix:{}", socket.display());
+    }
     let address = match web.proxy.bind {
         None => "127.0.0.1".to_string(),
         Some(std::net::IpAddr::V6(bind)) => format!("[{bind}]"),
@@ -618,9 +624,15 @@ pub fn web_serve_target(web: &wire::WebStatus) -> String {
 }
 
 /// The address the proxy must forward to while phone access serves:
-/// [`web_serve_target`] with a trailing slash.
+/// [`web_serve_target`] with a trailing slash, or as it is on a socket
+/// (`unix:<path>`, no port and no path).
 pub fn web_forward_url(web: &wire::WebStatus) -> String {
-    format!("{}/", web_serve_target(web))
+    let target = web_serve_target(web);
+    if web.proxy.socket.is_some() {
+        target
+    } else {
+        format!("{target}/")
+    }
 }
 
 /// The address the proxy serves it at, when it has a public host.
