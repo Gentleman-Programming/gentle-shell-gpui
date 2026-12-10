@@ -564,7 +564,7 @@ fn a_local_server_starts_answers_and_stops() {
 #[test]
 fn phone_access_serves_on_ipv4_loopback_and_stops_when_disabled() {
     use pi_rpc::remote::relay;
-    use std::io::{Read as _, Write as _};
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
     use std::net::{TcpListener, TcpStream};
 
     let state = State::new("phone-access");
@@ -606,10 +606,43 @@ fn phone_access_serves_on_ipv4_loopback_and_stops_when_disabled() {
     let mut response = String::new();
     socket.read_to_string(&mut response).unwrap();
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    for path in ["/wrong/", "/"] {
+        let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        socket.set_read_timeout(Some(DEADLINE)).unwrap();
+        write!(
+            socket,
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 404"), "{path}: {response}");
+    }
     assert!(
         TcpStream::connect(("127.0.0.2", port)).is_err(),
         "listener must not bind all IPv4 addresses"
     );
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(DEADLINE)).unwrap();
+    write!(
+        stream,
+        "GET /{prefix}/api/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+    )
+    .unwrap();
+    let mut stream = BufReader::new(stream);
+    let mut line = String::new();
+    assert!(stream.read_line(&mut line).unwrap() > 0);
+    assert!(line.starts_with("HTTP/1.1 200"), "{line}");
+    let mut is_event_stream = false;
+    loop {
+        line.clear();
+        assert!(stream.read_line(&mut line).unwrap() > 0);
+        if line == "\r\n" {
+            break;
+        }
+        is_event_stream |= line.trim_end() == "Content-Type: text/event-stream";
+    }
+    assert!(is_event_stream);
     client.send(&relay::web(Some(false))).unwrap();
     loop {
         if let Some(web) = relay::WebStatus::parse(&receive(&client))
@@ -619,6 +652,19 @@ fn phone_access_serves_on_ipv4_loopback_and_stops_when_disabled() {
         }
     }
     assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+    let deadline = std::time::Instant::now() + DEADLINE;
+    let mut pending = [0; 1024];
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "event stream stayed open after disable"
+        );
+        stream.get_ref().set_read_timeout(Some(remaining)).unwrap();
+        if stream.read(&mut pending).expect("event stream must close") == 0 {
+            break;
+        }
+    }
 }
 
 /// Windows: another account can reach the loopback port, but without the
