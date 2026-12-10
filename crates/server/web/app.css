@@ -243,6 +243,9 @@ button.shead:hover .eyebrow { color: var(--fg) }
 [aria-checked=true] > .radio { border-color: var(--petal) }
 [aria-checked=true] > .radio::after { content: ""; width: 10px; height: 10px; border-radius: 50%; background: var(--petal) }
 .where-row { display: flex; align-items: center; gap: var(--gap); padding: 0 0 var(--gutter) var(--inset) }
+/* The chosen folder in the new-bot form: its path, and the way to change it. */
+.folderrow { display: flex; align-items: center; gap: var(--gap); min-height: 52px; padding: 4px var(--inset) 4px var(--gap); border-radius: var(--row-radius); background: var(--surface); border: 1px solid var(--edge); color: var(--muted) }
+.folderrow .path { font: var(--tab-size) var(--mono); color: var(--fg) }
 /* A folder or a path, the leaf strong and the rest quiet; a long one is cut at its start. */
 .path { flex: 1; min-width: 0; font: var(--tab-size)/1.5 var(--mono); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left }
 .path b { color: var(--fg); font-weight: 600 }

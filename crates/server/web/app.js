@@ -1,7 +1,7 @@
 // Gentle Shell on the phone: the host's sessions across every machine, by
 // state; a session's conversation; and new sessions. It speaks the host
 // server's HTTP API: Server-Sent Events in (api/events, api/session) and JSON
-// POSTs out (api/command, api/answer, api/open), plus api/browse.
+// POSTs out (api/command, api/answer, api/open, api/bot-create), plus api/browse.
 // Agent text is untrusted: it only ever reaches the page as text nodes.
 
 import { h, append, icon } from './dom.js';
@@ -304,7 +304,7 @@ async function desktop(machine, session, method, params = {}) {
 // the sheet. It answers its close function.
 let sheetOpen = null;
 const FOCUSABLE = 'button, [href], input, textarea, select, [tabindex]:not([tabindex="-1"])';
-export function openSheet(title, content, { full = false } = {}) {
+export function openSheet(title, content, { full = false, footer = null } = {}) {
   sheetOpen?.();
   const back = h('div', { class: `sheet-back${full ? ' full' : ''}` });
   const body = h('div', { class: 'sheet-body' });
@@ -336,10 +336,14 @@ export function openSheet(title, content, { full = false } = {}) {
   };
   const opener = document.activeElement;
   const heading = h('h2', { tabindex: '-1' }, title);
-  back.append(h('section', { class: 'sheet', role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
+  const shell = h('section', { class: 'sheet', role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
     h('span', { class: 'grab', 'aria-hidden': 'true' }),
     h('header', {}, heading, h('button', { class: 'iconbtn', type: 'button', 'aria-label': 'Close', onclick: close }, icon('x'))),
-    body));
+    body);
+  // A sheet with a footer keeps its one action out of the scroll, as the
+  // screen's own footer does.
+  if (footer) shell.append(footer);
+  back.append(shell);
   back.addEventListener('click', (e) => {
     if (e.target === back) close();
   });
@@ -2770,16 +2774,239 @@ export function botDeleteControl(t, target, deleted) {
   };
 }
 
+// The Bots tab's own form: a folder as the reader knows it, and the sheet
+// that makes a private bot.
+
+// A folder as the reader knows it: `~` for the machine's home, the rest after
+// it; anything else stays whole.
+function fromHome(path, home) {
+  const base = String(home || '').replace(/[\\/]+$/, '');
+  const full = String(path || '');
+  if (!base || !full.startsWith(base)) return full;
+  const rest = full.slice(base.length);
+  if (!rest) return '~';
+  return /^[\\/]/.test(rest) ? `~${rest}` : full;
+}
+
+// The form that makes a private bot, from the Bots tab: the machine it lives
+// on, a folder picked from that machine's own list, its name and what it is
+// for. The machine's own rule decides what a valid bot is (`BotSpec::parse`),
+// so all four are required and Create waits until they are there. A refusal
+// says why above the buttons and keeps everything the reader typed.
+function newBotSheet(texts, machines) {
+  const t = (name) => texts[`phone.bots.${name}`] ?? name;
+  const bytes = (text) => new TextEncoder().encode(text).length;
+  const connected = (machines || []).filter((machine) => machine.status === 'connected');
+  const pick = {
+    machine: (connected.find((machine) => machine.host) || connected[0])?.id ?? null, // the host if it is here
+    home: '', // where an empty browse lands: that machine's home
+    folder: '',
+    path: null,
+    entries: null,
+    browsing: false,
+    loading: false,
+    folderError: '',
+    name: '',
+    instructions: '',
+    sending: false,
+    error: '',
+    seq: 0, // the last browse asked for: an older answer is dropped
+  };
+  const selected = () => connected.find((machine) => machine.id === pick.machine) || null;
+  // The machine's rules: words and bytes under its limits, no control
+  // characters in a name and no NUL in instructions.
+  const nameOk = () => pick.name.trim() !== '' && bytes(pick.name) <= 128 && !/[\u0000-\u001f\u007f]/.test(pick.name);
+  const instructionsOk = () => pick.instructions.trim() !== '' &&
+    bytes(pick.instructions) <= 8192 && !pick.instructions.includes('\0');
+  const ready = () => !!selected() && !!pick.folder && nameOk() && instructionsOk();
+
+  const machineList = h('div', {});
+  const folderText = h('bdi', {}); // `bdi`: the path keeps its own reading order inside a cut-at-the-start span
+  const folderPath = h('span', { class: 'path' }, folderText);
+  const changeFolder = h('button', { class: 'btn sec small', type: 'button', onclick: () => browse('') }, t('new_folder_change'));
+  const nameInput = h('input', { type: 'text', autocomplete: 'off', oninput: () => {
+    pick.name = nameInput.value;
+    drawFoot();
+  } });
+  const instructionsInput = h('textarea', { rows: '4', oninput: () => {
+    pick.instructions = instructionsInput.value;
+    drawFoot();
+  } });
+  const form = h('div', { class: 'gform' },
+    h('div', { class: 'field' }, h('span', { class: 'eyebrow', id: 'new-bot-machine' }, t('new_machine')), machineList),
+    h('div', { class: 'field' }, h('span', { class: 'flabel' }, t('folder')),
+      h('span', { class: 'folderrow' }, icon('folder'), folderPath, changeFolder)),
+    h('label', { class: 'field' }, h('span', { class: 'flabel' }, t('new_name')), nameInput),
+    h('label', { class: 'field' }, h('span', { class: 'flabel' }, t('new_instructions')), instructionsInput),
+    h('p', { class: 'hint' }, t('new_hint')));
+  const browseView = h('div', { class: 'gform' });
+  const content = h('div', {});
+
+  const errorLine = h('p', { class: 'err', role: 'alert' });
+  const createLabel = h('span', {}, t('new_create'));
+  const createButton = h('button', { class: 'btn primary', type: 'button', onclick: create }, icon('check'), createLabel);
+  const footer = h('div', { class: 'foot' }, errorLine, createButton,
+    h('button', { class: 'btn sec', type: 'button', onclick: () => shut() }, t('new_cancel')));
+  const { close: shut } = openSheet(t('new_title'), content, { full: true, footer });
+
+  function drawMachines() {
+    const rows = (machines || []).map((machine) => {
+      const status = machineStatus(machine);
+      const checked = machine.id === pick.machine;
+      const selectable = machine.status === 'connected';
+      return h('li', {}, h('button', {
+        class: 'opt', type: 'button', role: 'radio', 'aria-checked': String(checked), disabled: !selectable,
+        onclick: () => choose(machine),
+      },
+      h('span', { class: 'oi' }, icon(machine.status === 'unreachable' ? 'off' : osIcon(machine.os))),
+      h('span', { class: 'ol' },
+        h('b', {}, machine.name, machine.host ? h('span', { class: 'tag' }, 'Host') : null),
+        h('span', {}, [osName(machine.os), status.text, machine.status === 'connected' ? sessionCounts(machine) : null].filter(Boolean).join(' · '))),
+      h('span', { class: 'radio' })));
+    });
+    refill(machineList, machines?.length
+      ? h('ul', { class: 'opts', role: 'radiogroup', 'aria-labelledby': 'new-bot-machine' }, rows)
+      : h('p', { class: 'hint' }, t('new_no_machines')));
+  }
+
+  function drawFolder() {
+    folderText.textContent = pick.folder ? fromHome(pick.folder, pick.home) : texts['bots.new.no_folder'];
+    changeFolder.disabled = !selected();
+  }
+
+  // The same folder browser the Machines screen uses: the machine's folders,
+  // the parent above them, and the folder the reader is in as the choice.
+  function drawBrowse() {
+    const machine = selected();
+    const parent = parentPath(pick.path);
+    const dirs = (pick.entries || [])
+      .filter((entry) => entry?.dir && entry.name && !entry.name.startsWith('.'))
+      .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+    const on = t('new_folder_on').replace('{machine}', machine?.name || '');
+    const children = [
+      h('h2', { class: 'label eyebrow' }, on),
+      h('div', { class: 'where-row' },
+        h('span', { class: 'path' }, h('bdi', {}, pick.path ? fromHome(pick.path, pick.home) : '~')),
+        h('button', { class: 'btn sec small', type: 'button', disabled: !parent || pick.loading, onclick: () => browse(parent) },
+          icon('up'), t('new_folder_up'))),
+    ];
+    if (pick.loading) {
+      children.push(h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), t('new_folder_loading')));
+    } else if (pick.folderError) {
+      children.push(h('p', { class: 'err', role: 'alert' }, [t('new_folder_failed'), pick.folderError].filter(Boolean).join(' ')),
+        h('button', { class: 'btn sec small', type: 'button', onclick: () => browse(pick.path || '') }, t('new_folder_retry')));
+    } else if (pick.entries) {
+      children.push(dirs.length
+        ? h('ul', { class: 'opts', 'aria-label': on }, dirs.map((entry) => h('li', {}, h('button', {
+          class: 'opt compact', type: 'button', onclick: () => browse(joinPath(pick.path || '', entry.name)),
+        }, h('span', { class: 'oi' }, icon('folder')),
+        h('span', { class: 'ol' }, h('b', {}, entry.name, entry.repo ? h('span', { class: 'tag' }, 'Repo') : null)), icon('chev', 'go')))))
+        : h('p', { class: 'hint' }, t('new_folder_empty')));
+    }
+    children.push(h('button', {
+      class: 'btn primary', type: 'button', disabled: pick.loading || !pick.folder,
+      onclick: () => {
+        pick.browsing = false;
+        draw();
+      },
+    }, t('new_folder_use')));
+    refill(browseView, children);
+  }
+
+  function drawFoot() {
+    createButton.disabled = pick.sending || !ready();
+    createLabel.textContent = pick.sending ? t('new_creating') : t('new_create');
+    errorLine.textContent = pick.error;
+  }
+
+  function draw() {
+    footer.hidden = pick.browsing;
+    if (pick.browsing) {
+      refill(content, browseView);
+      drawBrowse();
+    } else {
+      refill(content, form);
+      drawMachines();
+      drawFolder();
+    }
+    drawFoot();
+  }
+
+  function choose(machine) {
+    if (machine.status !== 'connected' || machine.id === pick.machine) return;
+    pick.machine = machine.id;
+    // A folder is on one machine: another machine starts without one.
+    pick.folder = '';
+    pick.home = '';
+    pick.path = null;
+    pick.entries = null;
+    pick.folderError = '';
+    pick.seq++;
+    drawFolder();
+    drawFoot();
+  }
+
+  async function browse(path) {
+    if (!pick.machine) return;
+    const seq = ++pick.seq;
+    pick.browsing = true;
+    pick.loading = true;
+    pick.folderError = '';
+    draw();
+    try {
+      const data = await request(`api/browse?machine=${encodeURIComponent(pick.machine)}&path=${encodeURIComponent(path)}`);
+      if (seq !== pick.seq) return;
+      if (typeof data?.path !== 'string') throw new Error();
+      pick.path = data.path;
+      // Browsing picks the folder, as on the Machines screen; an empty path
+      // asks for the home, which is what the form shows as `~`.
+      if (!path) pick.home = data.path;
+      pick.folder = data.path;
+      pick.entries = Array.isArray(data.entries) ? data.entries : [];
+    } catch (error) {
+      if (seq !== pick.seq) return;
+      pick.folderError = error.message;
+    }
+    pick.loading = false;
+    draw();
+  }
+
+  async function create() {
+    const machine = selected();
+    if (!machine || !ready() || pick.sending) return;
+    pick.sending = true;
+    pick.error = '';
+    drawFoot();
+    let bot;
+    try {
+      const data = await request('api/bot-create', { machine: machine.id, name: pick.name, cwd: pick.folder, instructions: pick.instructions });
+      if (data?.machine !== machine.id || typeof data.bot?.id !== 'string' || !/^[0-9a-f]{16}$/.test(data.bot.id)) throw new Error();
+      bot = data.bot;
+    } catch (error) {
+      pick.error = error.refused || [400, 404, 501].includes(error.status) ? error.message : t('new_failed');
+      pick.sending = false;
+      drawFoot();
+      return;
+    }
+    shut();
+    location.hash = `#/bots/${encodeURIComponent(machine.id)}/${bot.id}`;
+  }
+
+  draw();
+}
+
 // The Bots tab: each connected machine's bots and what their latest
 // assignment is doing, as Inbox cards. It only reads; a card opens that
-// bot's screen.
+// bot's screen, and its one action makes a new one.
 export function botsOverview(root, texts) {
   const t = (name) => texts[`phone.bots.${name}`];
   const asked = new Map(); // connected machine id -> {bots: null while reading, failed}
   let machines = null;
   let left = false;
   const body = h('div', { class: 'scroll' });
-  root.replaceChildren(navbar(texts['bots.title']), h('main', {}, body));
+  const newBot = h('button', { class: 'btn primary', type: 'button', onclick: () => newBotSheet(texts, machines) },
+    icon('plus'), t('new_title') || 'New bot');
+  root.replaceChildren(navbar(texts['bots.title']), h('main', {}, body), h('div', { class: 'foot' }, newBot));
 
   async function read(machine) {
     const entry = { bots: null, failed: false };
@@ -2821,6 +3048,7 @@ export function botsOverview(root, texts) {
   }
 
   function draw() {
+    newBot.disabled = !machines;
     if (!machines) {
       refill(body, h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), texts['bots.loading']));
       return;

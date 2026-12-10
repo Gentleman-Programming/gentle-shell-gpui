@@ -721,6 +721,145 @@ test('leaving the Bots tab ignores late replies and asks nothing more', async (t
   assert.match(root.textContent, /Loading bots…/);
 });
 
+// Making a private bot from the Bots tab: its one action, and the sheet's form.
+function openCreate(t, route, machines = machinesForBots) {
+  const env = page(t, machines, route);
+  const view = app.botsOverview(env.root, botCatalog);
+  env.leaves.push(() => view.leave());
+  view.machines(machines);
+  return { ...env, view };
+}
+const sheetOf = (env) => ofClass(env.appEl, 'sheet-back')[0];
+// `route` answers the tab's lists, the folder browser and api/bot-create.
+const createRoute = (create = () => assert.fail('no create expected')) => async (path, request) => {
+  const url = new URL(path, 'https://phone.invalid/');
+  if (url.pathname === '/api/bots') return answer({ machine: url.searchParams.get('machine'), bots: [] });
+  if (url.pathname === '/api/browse') {
+    assert.equal(url.searchParams.get('machine'), 'one');
+    const at = url.searchParams.get('path');
+    if (at === '/Users/me/work') return answer({ path: at, entries: [] });
+    return answer({ path: '/Users/me', entries: [{ name: 'work', dir: true }, { name: 'notes.txt', dir: false }] });
+  }
+  assert.equal(url.pathname, '/api/bot-create');
+  assert.equal(request.method, 'POST');
+  return create(JSON.parse(request.body));
+};
+
+// The folder is the machine's own list: Change, the row to descend, and the way back.
+async function chooseWork(env) {
+  await buttonNamed(sheetOf(env), 'Change').click();
+  await settle();
+  await buttonNamed(sheetOf(env), 'work').click();
+  await settle();
+  await buttonNamed(sheetOf(env), 'Use this folder').click();
+}
+
+// The sheet's name field and instructions, filled as a reader would.
+async function fillText(env, name = 'Notes', instructions = 'Keep the notes tidy.') {
+  const [field] = byTag(sheetOf(env), 'INPUT').filter((el) => el.getAttribute('type') === 'text');
+  const [instructionsField] = byTag(sheetOf(env), 'TEXTAREA');
+  field.value = name;
+  await field.fire('input');
+  instructionsField.value = instructions;
+  await instructionsField.fire('input');
+  return { field, instructionsField };
+}
+
+test('New bot is the Bots tab’s one action, and its empty tab no longer sends the reader to a computer', async (t) => {
+  const env = openCreate(t, createRoute());
+  await settle();
+  assert.doesNotMatch(textOf(env.root), /computer/i, 'the empty tab points at the action, not at a desktop');
+  const action = buttonNamed(env.root, 'New bot');
+  assert.equal(action.className, 'btn primary');
+  assert.equal(byTag(env.root, 'BUTTON').filter((b) => hasClass(b, 'primary')).length, 1, 'one primary on the screen');
+  assert.ok(ofClass(env.root, 'foot').some((foot) => all(foot).includes(action)), 'in the footer, in thumb reach');
+  await action.click();
+  const sheet = sheetOf(env);
+  assert.ok(sheet, 'the create sheet opens');
+  assert.equal(sheet.className, 'sheet-back full');
+  assert.equal(textOf(byTag(sheet, 'H2')[0]), 'New bot');
+  // Only a connected machine can hold the bot; an offline one stays, disabled, with why.
+  const rows = () => ofClass(sheetOf(env), 'opt');
+  assert.deepEqual(rows().map((row) => ofClass(row, 'ol')[0].childNodes[0].textContent), ['One', 'Two', 'Off', 'Legacy']);
+  assert.deepEqual(rows().map((row) => row.getAttribute('aria-checked')), ['true', 'false', 'false', 'false']);
+  assert.deepEqual(rows().map((row) => row.getAttribute('disabled') === ''), [false, false, true, false]);
+  assert.match(textOf(rows()[2]), /Not reachable/, 'the offline one says why it cannot be picked');
+  // The host machine wins when it is here; another list starts on the first that answers.
+  const hosted = machinesForBots.map((machine) => machine.id === two ? { ...machine, host: true } : machine);
+  env.view.machines(hosted);
+  await settle();
+  await buttonNamed(env.root, 'New bot').click();
+  assert.deepEqual(rows().map((row) => row.getAttribute('aria-checked')), ['false', 'true', 'false', 'false']);
+});
+
+test('the create sheet asks for a folder it cannot type, and Create waits for all four fields', async (t) => {
+  const env = openCreate(t, createRoute());
+  await settle();
+  await buttonNamed(env.root, 'New bot').click();
+  const create = () => buttonNamed(sheetOf(env), 'Create bot');
+  assert.equal(create().disabled, true, 'nothing chosen yet');
+  assert.match(textOf(sheetOf(env)), /No folder chosen/);
+  assert.match(textOf(sheetOf(env)), /Instructions \(required\)/, 'the machine refuses blank instructions');
+  assert.equal(byTag(sheetOf(env), 'INPUT').filter((el) => el.getAttribute('type') === 'text').length, 1, 'only the name is typed');
+  // The folder comes from the machine's own list: folders only, and the parent row above.
+  await buttonNamed(sheetOf(env), 'Change').click();
+  await settle();
+  assert.match(textOf(sheetOf(env)), /Folders on One/);
+  assert.deepEqual(ofClass(sheetOf(env), 'opt').map(textOf), ['work'], 'folders, never a file');
+  assert.equal(buttonNamed(sheetOf(env), 'Up').getAttribute('disabled') === '', false, 'the parent is there');
+  await buttonNamed(sheetOf(env), 'work').click();
+  await settle();
+  assert.match(textOf(sheetOf(env)), /~\/work/, 'the path reads from the reader’s home');
+  await buttonNamed(sheetOf(env), 'Use this folder').click();
+  assert.match(textOf(sheetOf(env)), /~\/work/, 'the chosen folder stays on the form');
+  assert.equal(create().disabled, true, 'a folder alone is not enough');
+  const { field, instructionsField } = await fillText(env);
+  assert.equal(field.value, 'Notes');
+  assert.equal(instructionsField.value, 'Keep the notes tidy.');
+  assert.equal(create().disabled, false, 'machine, folder, name and instructions are there');
+});
+
+test('a valid create posts exactly machine, name, cwd and instructions, then opens the new bot', async (t) => {
+  let sent = null;
+  let finish;
+  const env = openCreate(t, createRoute((body) => { sent = body; return new Promise((resolve) => { finish = resolve; }); }));
+  await settle();
+  await buttonNamed(env.root, 'New bot').click();
+  await chooseWork(env);
+  await fillText(env);
+  const create = buttonNamed(sheetOf(env), 'Create bot');
+  const making = create.click();
+  assert.equal(create.disabled, true, 'one create at a time');
+  assert.equal(textOf(create), 'Creating…');
+  finish(answer({ machine: 'one', bot: { id: '0123456789abcdef', name: 'Notes', cwd: '/Users/me/work', instructions: 'Keep the notes tidy.' } }));
+  await making;
+  await settle();
+  assert.deepEqual(sent, { machine: 'one', name: 'Notes', cwd: '/Users/me/work', instructions: 'Keep the notes tidy.' });
+  assert.equal(globalThis.location.hash, '#/bots/one/0123456789abcdef', 'the new bot’s own screen is next');
+  assert.equal(sheetOf(env), undefined, 'the sheet closes on the bot it made');
+});
+
+test('a refusal keeps what the reader typed, says why, and stays on the sheet', async (t) => {
+  const refusal = 'name must be nonblank text of up to 128 bytes without control characters';
+  const env = openCreate(t, createRoute(() => answer({ error: refusal }, 400)));
+  await settle();
+  await buttonNamed(env.root, 'New bot').click();
+  await chooseWork(env);
+  const { field, instructionsField } = await fillText(env);
+  const create = buttonNamed(sheetOf(env), 'Create bot');
+  await create.click();
+  await settle();
+  assert.equal(sheetOf(env) !== undefined, true, 'the sheet stays open');
+  assert.ok(textOf(sheetOf(env)).includes(refusal), 'the machine’s own reason is shown');
+  assert.equal(field.value, 'Notes', 'the name stays');
+  assert.equal(instructionsField.value, 'Keep the notes tidy.', 'the instructions stay');
+  assert.match(textOf(sheetOf(env)), /~\/work/, 'the folder stays');
+  assert.equal(buttonNamed(sheetOf(env), 'Create bot').disabled, false, 'it can be tried again');
+  // The line sits above the buttons, in the sheet’s footer.
+  const footer = ofClass(sheetOf(env), 'foot')[0];
+  assert.ok(footer.childNodes.indexOf(ofClass(footer, 'err')[0]) < footer.childNodes.indexOf(buttonNamed(sheetOf(env), 'Create bot')));
+});
+
 const dailyPath = 'api/bot-daily';
 // Whether the time and weekdays are hidden, as for a server that has none.
 const hiddenSchedule = (root) => {
@@ -1113,7 +1252,7 @@ const hasClass = (n, cls) => String(n.className || n.getAttribute?.('class') || 
 const textOf = (el) => el.textContent.replace(/\s+/g, ' ').trim();
 
 // Mounts a screen in a page of its own; `t` undoes the globals.
-function page(t, machines = []) {
+function page(t, machines = [], route) {
   const root = new Dom('div');
   root.isRoot = true;
   const appEl = new Dom('div');
@@ -1146,7 +1285,7 @@ function page(t, machines = []) {
   app.useShell(root, bar);
   app.useTexts(botCatalog);
   Object.assign(app.state, { machines, linked: true, tried: true, filter: null, latest: new Map(), openShown: false });
-  t.mock.method(globalThis, 'fetch', async (path, request) => answer({ ok: true, success: true, data: {}, session: 's9', _path: path, _body: request?.body }));
+  t.mock.method(globalThis, 'fetch', route ?? (async (path, request) => answer({ ok: true, success: true, data: {}, session: 's9', _path: path, _body: request?.body })));
   t.after(() => {
     for (const leave of leaves) leave();
     for (const name of ['document', 'Node', 'location', 'ResizeObserver', 'requestAnimationFrame', 'cancelAnimationFrame', 'EventSource']) delete globalThis[name];
