@@ -106,6 +106,10 @@ pub const NO_FOLDER: &str = "the pane request named no folder";
 /// The agent's machine opens no terminals for this computer.
 pub const NO_TERMINALS: &str = "this machine's server doesn't offer terminals";
 
+/// How much sooner than its server an app gives up on a pane: the server's
+/// wait started before the request reached the app.
+const PANE_MARGIN_MS: u64 = 2_000;
+
 /// The one `pane_result` a `pane_request` gets, on the connection of the
 /// machine that sent it. Dropped unanswered (nothing showed the session,
 /// the window or the pane went away first), it says [`NO_PANE`].
@@ -151,11 +155,11 @@ impl PaneAnswer {
     }
 
     /// Whether at `now` (the app's clock) its server stopped waiting for
-    /// the answer ([`wire::PANE_TIMEOUT_MS`]): a pane opened then would
-    /// show up long after its agent heard it failed.
+    /// the answer ([`wire::PANE_TIMEOUT_MS`], less [`PANE_MARGIN_MS`]): a
+    /// pane opened then would show up long after its agent heard it failed.
     pub fn late(&self, now: std::time::Instant) -> bool {
         let waited = now.saturating_duration_since(self.0.lock().unwrap().asked);
-        waited >= std::time::Duration::from_millis(wire::PANE_TIMEOUT_MS)
+        waited >= std::time::Duration::from_millis(wire::PANE_TIMEOUT_MS - PANE_MARGIN_MS)
     }
 }
 

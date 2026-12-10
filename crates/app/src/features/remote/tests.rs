@@ -17,6 +17,22 @@ use crate::shared::themes;
 mod machines;
 mod remote_tabs;
 
+/// An app gives up on a pane before its server stops waiting, whose wait
+/// started before the request reached the app.
+#[test]
+fn a_pane_is_late_before_its_server_stops_waiting() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let connection =
+        pi_rpc::remote::Connection::plain(pi_rpc::remote::Stream::Tcp(stream), "relay".into())
+            .unwrap();
+    let asked = std::time::Instant::now();
+    let answer = super::PaneAnswer::new(std::sync::Arc::new(connection), "p1", asked);
+    let gives_up = std::time::Duration::from_millis(wire::PANE_TIMEOUT_MS - super::PANE_MARGIN_MS);
+    assert!(!answer.late(asked + gives_up - std::time::Duration::from_millis(1)));
+    assert!(answer.late(asked + gives_up));
+}
+
 /// A fresh folder for one test's settings and host files, removed after.
 struct Scratch(PathBuf);
 

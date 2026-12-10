@@ -93,7 +93,7 @@ impl Workspace {
     /// running `command`, placed beside `target` once that machine opened
     /// it. One that can't be shown (its pane closed meanwhile, the window
     /// is gone, or it opened after its server stopped waiting) is ended
-    /// there before the answer.
+    /// there before the answer ([`end_unshown_terminal`]).
     #[allow(clippy::too_many_arguments)]
     fn relay_terminal_for_agent(
         &mut self,
@@ -128,6 +128,8 @@ impl Workspace {
             };
             let terminal = connection.id().to_string();
             let late = answer.late(cx.background_executor().now());
+            // Taken by the pane that shows it; else still here to end it.
+            let mut connection = Some(connection);
             let placed = this
                 .update_in(cx, |this, window, cx| {
                     remote::refresh_terminals(&machine, cx);
@@ -137,6 +139,9 @@ impl Workspace {
                     if this.pane_location(target).is_none() {
                         return Err(remote::NO_PANE.to_string());
                     }
+                    let Some(connection) = connection.take() else {
+                        return Err(remote::NO_PANE.to_string());
+                    };
                     let new = this.relay_terminal_item(
                         machine.clone(),
                         title,
@@ -152,15 +157,9 @@ impl Workspace {
                     placed
                 })
                 .unwrap_or_else(|_| Err(remote::NO_PANE.into()));
-            // No pane shows it: no shell left running there. Its own
-            // connection is gone with it, so a fresh one ends it.
             if placed.is_err() {
                 let app: &gpui_kit::AsyncApp = cx;
-                app.update(|cx| {
-                    if let Ok(closing) = remote::close_detached_terminal(&machine, &terminal, cx) {
-                        closing.detach();
-                    }
-                });
+                app.update(|cx| end_unshown_terminal(&machine, &terminal, connection, cx));
             }
             answer.send(placed);
         })
@@ -220,7 +219,11 @@ impl Workspace {
             if placed.is_err() {
                 let app: &gpui_kit::AsyncApp = cx;
                 app.update(|cx| {
-                    let _ = remote::close_session(&machine, &session, None, cx);
+                    if let Err(why) = remote::close_session(&machine, &session, None, cx) {
+                        eprintln!(
+                            "gentle-shell-gpui: could not close the agent no pane shows ({session}): {why}"
+                        );
+                    }
                 });
             }
             answer.send(placed);
@@ -286,6 +289,43 @@ impl Workspace {
         self.schedule_save(cx);
         cx.notify();
         Ok(placed)
+    }
+}
+
+/// End shell `terminal` of the machine whose key is `machine`, which no pane
+/// shows: on its own connection `live` while it still has it, so its
+/// `terminal_close` goes out before that connection closes; else (its pane
+/// took it and went, or it's gone) on a fresh one. A failure is logged: the
+/// shell may be left running there.
+fn end_unshown_terminal(
+    machine: &str,
+    terminal: &str,
+    live: Option<remote::RelayTerminal>,
+    cx: &mut App,
+) {
+    if let Some(live) = live {
+        match live.end_and_finish() {
+            Ok(()) => return,
+            Err(why) => eprintln!(
+                "gentle-shell-gpui: could not end the terminal no pane shows ({terminal}) on its connection: {why:#}"
+            ),
+        }
+    }
+    match remote::close_detached_terminal(machine, terminal, cx) {
+        Ok(closing) => {
+            let terminal = terminal.to_string();
+            cx.spawn(async move |_cx| {
+                if let Err(why) = closing.await {
+                    eprintln!(
+                        "gentle-shell-gpui: could not close the terminal no pane shows ({terminal}): {why:#}"
+                    );
+                }
+            })
+            .detach();
+        }
+        Err(why) => eprintln!(
+            "gentle-shell-gpui: could not close the terminal no pane shows ({terminal}): {why:#}"
+        ),
     }
 }
 
@@ -497,8 +537,8 @@ mod tests {
             .send(&json!({"type":"terminal_opened", "id":"open", "terminal":"t1"}))
             .unwrap();
         assert_eq!(
-            next_of(&mut cx, &server, "pane_result"),
-            json!({"type":"pane_result", "id":"p1", "direction":"down"})
+            up_to_answer(&mut cx, &server).last(),
+            Some(&json!({"type":"pane_result", "id":"p1", "direction":"down"}))
         );
         workspace.read_with(&cx, |ws, cx| {
             let (new, _) = ws
@@ -527,6 +567,43 @@ mod tests {
         assert_eq!(typed["terminal"], "t1");
         assert_eq!(typed["data"], STANDARD.encode(b"cargo test\r"));
         assert_eq!(answers_after(&mut cx, &server), Vec::<Value>::new());
+    }
+
+    /// Another machine's agent asks for a terminal and its pane closes
+    /// before that machine opened it: the shell is ended there on its own
+    /// connection, the agent hears no pane shows its session, and no pane
+    /// shows the shell.
+    #[gpui_kit::test]
+    fn a_remote_terminal_whose_pane_closed_meanwhile_is_ended_there(cx: &mut TestAppContext) {
+        let dir = Scratch::new("remote-terminal-unshown");
+        let hello = json!({"type":"hello", "version":1, "terminalSessions":true});
+        let (workspace, mut cx, server) = with_studio(cx, &dir, &hello);
+        let agent = studio_tab(&workspace, &mut cx, "s1");
+        studio_tab(&workspace, &mut cx, "s2");
+
+        let shell = queue_terminal(&mut cx, &hello);
+        let asked = split(Kind::Terminal, None, "/home/me/app", &["cargo", "test"]);
+        server
+            .send(&wire::pane_request("p1", "s1", &asked))
+            .unwrap();
+        next_of(&mut cx, &shell, "terminal_open");
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_pane_now(agent, window, cx)));
+        shell
+            .send(&json!({"type":"terminal_opened", "id":"open", "terminal":"t1"}))
+            .unwrap();
+        assert_eq!(
+            up_to_answer(&mut cx, &server).last(),
+            Some(&json!({"type":"pane_result", "id":"p1", "error":remote::NO_PANE}))
+        );
+        let ended = next_of(&mut cx, &shell, "terminal_close");
+        assert_eq!(ended["terminal"], "t1");
+        assert_eq!(answers_after(&mut cx, &server), Vec::<Value>::new());
+        workspace.read_with(&cx, |ws, cx| {
+            assert!(
+                ws.relay_terminal_pane(&studio().fingerprint, "t1", cx)
+                    .is_none()
+            );
+        });
     }
 
     /// A request no pane shows, one that can't be read, one without a
@@ -723,7 +800,8 @@ mod tests {
     }
 
     /// What the app sends `peer` up to its next `pane_result`, that one
-    /// last, while its clock runs.
+    /// last. The app's clock stays put: waiting here never makes a pane
+    /// late ([`PaneAnswer::late`]).
     fn up_to_answer(cx: &mut VisualTestContext, peer: &Connection) -> Vec<Value> {
         let deadline = Instant::now() + Duration::from_secs(10);
         let incoming = peer.incoming();
@@ -738,7 +816,6 @@ mod tests {
                 }
             }
             assert!(Instant::now() < deadline, "the app sent no pane_result");
-            cx.executor().advance_clock(Duration::from_millis(100));
             std::thread::sleep(Duration::from_millis(5));
         }
     }

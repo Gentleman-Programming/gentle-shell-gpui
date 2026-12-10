@@ -370,7 +370,7 @@ sequenceDiagram
 
 - **Who may ask.** The server gives each agent it starts `GENTLE_SHELL_SESSION` (its session id) and `GENTLE_SHELL_PANE_TOKEN` (a random 256-bit token), puts `<server state>/bin`, with `gentle-pane` in it, first on the agent's PATH, and appends `<server state>/pane-instructions.md` (how to use it) to the agent's system prompt, after any instructions its launch brings. `pane_split` is accepted only from the server's local endpoint and only with that session's token.
 - **Which app.** Only a desktop app attached with `"panes": true` and allowed to run programs there (the same rule as terminals: never phone access, never someone let in only by `--tailnet-allow-identified`). With several, the one that last attached, sent a request or answered a question in that session. Every window of that app is asked; the one showing the session answers.
-- **The wait.** The server waits 10 seconds for `pane_result`; `gentle-pane` waits that long plus a margin for the server to say so.
+- **The wait.** The server waits 10 seconds for `pane_result`; `gentle-pane` waits that long plus a margin for the server to say so. A terminal or agent on another machine that can't be shown (too late, or its pane closed meanwhile) is ended or closed there before the answer: a terminal on its own connection, its `terminal_close` written before that connection closes, else on a fresh one; a failure is logged and may leave it running there, where it is listed and can be ended.
 
 **What it prints.** One line on success (`Opened a terminal pane (right) in /home/me/app`; `… pane in a tab of its own in …` when there was no room beside the conversation), exit 0. A usage mistake exits 2 (`Error: … Run gentle-pane --help.`). Anything else exits 1 with the reason on stderr:
 
@@ -384,7 +384,7 @@ sequenceDiagram
 | `no pane in Gentle Shell Desktop shows this session` | The app is attached but no window shows the session in a pane. |
 | `this machine's server doesn't offer terminals` | A terminal for another machine whose server has none (Windows, or an older server). |
 | `the pane showing this session isn't open` | Its tab isn't open yet, so the pane couldn't go beside it. |
-| `the pane took too long to open` | The terminal or agent on another machine started after the 10 seconds; it is ended there, never shown late. |
+| `the pane took too long to open` | The terminal or agent on another machine started too close to the 10 seconds (the app gives up 2 seconds sooner, as the server's wait started first); it is ended or closed there, never shown late, and a failure to end it is logged. |
 | `the app didn't answer within 10 seconds` | No `pane_result` in time. |
 | `the app showing this session went away` / `gentle-shell-server stopped before answering` | A connection closed mid-wait. |
 
