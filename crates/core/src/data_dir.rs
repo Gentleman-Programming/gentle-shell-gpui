@@ -77,6 +77,15 @@ mod tests {
     }
 
     #[test]
+    fn a_whitespace_override_still_wins() {
+        // resolve and is_override agree on the boundary: whitespace is set.
+        assert_eq!(
+            resolve(Some(OsStr::new(" ")), Some(PathBuf::from("/data"))),
+            Some(PathBuf::from(" "))
+        );
+    }
+
+    #[test]
     fn the_override_predicate_is_set_and_non_empty() {
         assert!(is_override(Some(OsStr::new("/tmp/isolated"))));
         // Whitespace is still an override: only the empty string is not set.
