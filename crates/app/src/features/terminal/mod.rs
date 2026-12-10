@@ -222,6 +222,8 @@ pub struct TerminalView {
     /// The images pasted in this pane, for the card while the pointer rests
     /// on one of their paths.
     pasted: Rc<RefCell<Vec<PastedImage>>>,
+    /// The PNGs a paste wrote to the temp folder: they go with the pane.
+    temp_images: TempImages,
     /// The pasted image whose path the pointer is on, if any, and the
     /// rectangle it is on: for its card.
     hovered: Rc<RefCell<Option<Hovered>>>,
@@ -701,6 +703,36 @@ fn write_image(dir: &Path, bytes: &[u8], serial: u64) -> Option<String> {
     Some(path.display().to_string())
 }
 
+/// The paths of the images a paste saved, typed as one word each and
+/// separated by single spaces: quoted as the shell that reads them needs,
+/// like a dropped file's path, since the temp folder may have a space.
+fn pasted_paths_text(paths: &[String], windows: bool) -> String {
+    paths
+        .iter()
+        .map(|path| gentle_core::paths::shell_path(path, windows))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The PNGs a paste wrote to the temp folder. They live as long as the pane
+/// that wrote them, so the shell may still open one, and go with it.
+#[derive(Default)]
+struct TempImages(Vec<PathBuf>);
+
+impl TempImages {
+    /// `path` goes with the pane.
+    fn keep(&mut self, path: impl Into<PathBuf>) {
+        self.0.push(path.into());
+    }
+}
+
+impl Drop for TempImages {
+    fn drop(&mut self) {
+        for path in self.0.drain(..) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
 fn mono_font() -> Font {
     font(ui::terminal_mono())
 }
@@ -861,6 +893,7 @@ impl TerminalView {
             geometry: Rc::new(RefCell::new(geometry)),
             images: Rc::new(RefCell::new(ImageStore::default())),
             pasted: Rc::new(RefCell::new(Vec::new())),
+            temp_images: TempImages::default(),
             hovered: Rc::new(RefCell::new(None)),
             path_bounds: Rc::new(RefCell::new(Vec::new())),
             cell: Some((font_size, ui::terminal_mono(), metrics)),
@@ -1372,10 +1405,14 @@ impl TerminalView {
         .detach();
     }
 
-    /// Types the saved images' paths, as a text paste, and keeps each picture
-    /// for the card while the pointer rests on its path.
+    /// Types the saved images' paths as a text paste, each as one word, and
+    /// keeps each picture for the card while the pointer rests on its path.
+    /// The PNGs are the pane's from here on: they go with it.
     fn images_saved(&mut self, saved: Vec<SavedImage>, cx: &mut Context<Self>) {
         let paths: Vec<String> = saved.iter().map(|image| image.path.clone()).collect();
+        for path in &paths {
+            self.temp_images.keep(path);
+        }
         self.pasted
             .borrow_mut()
             .extend(saved.into_iter().filter_map(|image| {
@@ -1389,7 +1426,9 @@ impl TerminalView {
                 })
             }));
         if !paths.is_empty() {
-            self.paste_text(&paths.join(" "), cx);
+            // A backend's shell is a POSIX one, wherever it runs.
+            let windows = self.local_shell && cfg!(windows);
+            self.paste_text(&pasted_paths_text(&paths, windows), cx);
         }
     }
 
@@ -2820,8 +2859,9 @@ mod tests {
     use super::{
         BACKSLASH, CellMetrics, ClipboardPaste, DEFAULT_CURSOR, DecodedImage, Frame, Geometry,
         ImageLayer, ImagePaint, ImageStore, Listener, PastedImage, PathSpan, SCROLLBACK_LINES,
-        bgra_pixels, build_frame, card_bounds, clipboard_paste, hovered_path, path_spans,
-        picture_size, render_image, same_advance, save_images, windows_argv,
+        TempImages, bgra_pixels, build_frame, card_bounds, clipboard_paste, hovered_path,
+        pasted_paths_text, path_spans, picture_size, render_image, same_advance, save_images,
+        windows_argv,
     };
     use gpui_kit::{Bounds, ClipboardEntry, ClipboardItem, point, px, size};
     use rio_vt::ansi::CursorShape;
@@ -4271,6 +4311,61 @@ mod tests {
         assert!(!super::needs_utf8_locale(utf8, None, None));
         assert!(!super::needs_utf8_locale(None, utf8, None));
         assert!(!super::needs_utf8_locale(None, None, utf8));
+    }
+
+    /// A pasted image's path is typed as one word, quoted as the shell that
+    /// reads it needs (the temp folder may have a space in its name), and
+    /// several are separated by single spaces: as a dropped file's path is.
+    #[test]
+    fn pasted_paths_are_quoted_as_a_dropped_path_is() {
+        let plain = ["/tmp/gentle-shell-image-1.png".to_string()];
+        assert_eq!(
+            pasted_paths_text(&plain, false),
+            "/tmp/gentle-shell-image-1.png"
+        );
+        let spaced = [
+            "/tmp/with space/gentle-shell-image-1.png".to_string(),
+            "/tmp/with space/gentle-shell-image-2.png".to_string(),
+        ];
+        assert_eq!(
+            pasted_paths_text(&spaced, false),
+            "'/tmp/with space/gentle-shell-image-1.png' '/tmp/with space/gentle-shell-image-2.png'"
+        );
+        let windows = [r"C:\Temp gs827\gentle-shell-image-1.png".to_string()];
+        assert_eq!(
+            pasted_paths_text(&windows, true),
+            r#""C:\Temp gs827\gentle-shell-image-1.png""#
+        );
+    }
+
+    /// The PNGs a paste wrote go away with the pane that wrote them, and
+    /// nothing else does; a file gone already, or never written, is no
+    /// complaint.
+    #[test]
+    fn the_pngs_a_paste_wrote_go_away_with_the_pane() {
+        let dir = std::env::temp_dir().join(format!(
+            "gs-terminal-temp-images-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let kept = dir.join("gentle-shell-image-1.png");
+        let other = dir.join("not-the-panes.png");
+        std::fs::write(&kept, b"png").unwrap();
+        std::fs::write(&other, b"png").unwrap();
+        let mut images = TempImages::default();
+        images.keep(&kept);
+        assert!(kept.exists(), "the file stays while the pane lives");
+        drop(images);
+        assert!(!kept.exists(), "the pane's PNG goes with it");
+        assert!(other.exists(), "nothing else is touched");
+        let mut images = TempImages::default();
+        images.keep(dir.join("never-written.png"));
+        drop(images);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
