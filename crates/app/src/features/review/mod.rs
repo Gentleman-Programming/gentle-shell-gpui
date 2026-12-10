@@ -86,6 +86,7 @@ pub struct ReviewView {
     rail_editor: Option<RailEditor>,
     /// Whether an agent session is open to send to (the workspace says).
     agent_open: bool,
+    _agent: Option<Subscription>,
     /// What the last send did, shown in the rail until the next one.
     sent_note: Option<String>,
     focus: FocusHandle,
@@ -162,6 +163,7 @@ impl ReviewView {
             notes: None,
             rail_editor: None,
             agent_open: false,
+            _agent: None,
             sent_note: None,
             focus: cx.focus_handle(),
             _changes: None,
@@ -193,6 +195,39 @@ impl ReviewView {
             self.agent_open = open;
             cx.notify();
         }
+    }
+
+    /// Follow whether `source` (the workspace) has an agent open: `probe`
+    /// says so now and again each time `source` changes, so closing the
+    /// agent's tab while reviewing turns Send and Insert off at once.
+    pub fn follow_agent<T: 'static>(
+        &mut self,
+        source: &Entity<T>,
+        open_now: bool,
+        probe: impl Fn(&T) -> bool + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_agent_open(open_now, cx);
+        self._agent = Some(cx.observe(source, move |this, source, cx| {
+            let open = probe(source.read(cx));
+            this.set_agent_open(open, cx);
+        }));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn send_blocker_for_test(&self, cx: &App) -> Option<&'static str> {
+        self.send_blocker(cx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn said(&self) -> Option<&str> {
+        self.sent_note.as_deref()
+    }
+
+    /// Tell the reviewer something about the last send, in the rail.
+    pub fn say(&mut self, text: String, cx: &mut Context<Self>) {
+        self.sent_note = Some(text);
+        cx.notify();
     }
 
     /// The prompt of the waiting notes; `None` when none waits.
@@ -239,11 +274,29 @@ impl ReviewView {
 
     /// Ask the workspace to hand the waiting notes to an agent.
     fn start_send(&mut self, mode: SendMode, cx: &mut Context<Self>) {
+        self.start_send_within(mode, gentle_core::review_notes::PROMPT_CAP, cx);
+    }
+
+    /// [`Self::start_send`] cutting the prompt at `cap` bytes. When even the
+    /// first waiting note does not fit, nothing is sent and the rail names it.
+    fn start_send_within(&mut self, mode: SendMode, cap: usize, cx: &mut Context<Self>) {
         if self.send_blocker(cx).is_some() {
             return;
         }
-        if let Some(send) = self.prepare_send(mode, cx) {
+        if let Some(send) = self.prepare_send_within(mode, cap, cx) {
             cx.emit(ReviewEvent::SendNotes(send));
+            return;
+        }
+        let Some(notes) = self.notes.as_ref() else {
+            return;
+        };
+        let first = gentle_core::review_notes::sendable(notes.read(cx).notes())
+            .first()
+            .map(|note| gentle_core::review_notes::location(note));
+        if let Some(location) = first {
+            let text =
+                language::text(cx, "review_notes.send.too_long").replace("{note}", &location);
+            self.say(text, cx);
         }
     }
 
@@ -1356,6 +1409,27 @@ mod tests {
                 "Sent 2 notes to the agent (batch 1). Only 2 of 3 notes fit in one message. \
 Those go now; the rest (1) stay as drafts."
             )
+        );
+        clean(rig);
+    }
+
+    /// S7: when even the first waiting note is over the cap, nothing is sent
+    /// and the rail names the note; the notes are unchanged.
+    #[gpui::test]
+    fn a_first_note_over_the_cap_is_named_instead_of_failing_silently(cx: &mut TestAppContext) {
+        use gentle_core::review_notes::Status;
+        let (rig, cx) = send_rig(cx, "send-too-long");
+        note(&rig, cx, "far too long for the cap");
+        rig.view.update(cx, |v, cx| {
+            v.set_agent_open(true, cx);
+            v.start_send_within(super::SendMode::Send, 10, cx)
+        });
+        assert_eq!(statuses(&rig, cx), [Status::Draft]);
+        assert_eq!(
+            rig.view
+                .read_with(cx, |v, _| v.sent_note.clone())
+                .as_deref(),
+            Some("The note (review) is too long to send in one message, so nothing was sent.")
         );
         clean(rig);
     }

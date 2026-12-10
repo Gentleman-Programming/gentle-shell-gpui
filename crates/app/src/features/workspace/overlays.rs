@@ -913,8 +913,16 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let view = cx.new(|cx| ReviewView::new(cwd, select, window, cx));
-        let agent_open = self.active_session().is_some();
-        view.update(cx, |review, cx| review.set_agent_open(agent_open, cx));
+        // Live: closing the agent's tab while reviewing turns Send off.
+        let (workspace, agent_open) = (cx.entity(), self.active_session().is_some());
+        view.update(cx, |review, cx| {
+            review.follow_agent(
+                &workspace,
+                agent_open,
+                |ws: &Workspace| ws.active_session().is_some(),
+                cx,
+            )
+        });
         let subscription = cx.subscribe_in(
             &view,
             window,
@@ -955,7 +963,41 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(title) = Self::partial_send_title(&send, cx) else {
+            self.route_review_notes(review, send, window, cx);
+            return;
+        };
+        // The cap left notes out: say so before anything goes.
+        let ok = language::text(cx, "review_notes.send.partial_ok");
+        let cancel = language::text(cx, "review_notes.send.cancel");
+        let this = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (this, review, send) = (this.clone(), review.clone(), send.clone());
+            alert
+                .title(title.clone())
+                .ok_text(ok.clone())
+                .cancel_text(cancel.clone())
+                .show_cancel(true)
+                .on_ok(move |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.route_review_notes(review.clone(), send.clone(), window, cx)
+                    });
+                    true
+                })
+        });
+    }
+
+    /// Pick the agent for `send` (asking when it is not clear) and hand over.
+    fn route_review_notes(
+        &mut self,
+        review: Entity<ReviewView>,
+        send: NotesToSend,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(active) = self.active_session() else {
+            let text = language::text(cx, "review_notes.send.no_agent");
+            review.update(cx, |review, cx| review.say(text, cx));
             return;
         };
         let cwd = active.read(cx).cwd().clone();
@@ -1011,6 +1053,16 @@ impl Workspace {
         });
     }
 
+    /// "Only {fit} of {total} notes fit in one message. Send those {fit}?",
+    /// when the cap left notes out of `send`.
+    fn partial_send_title(send: &NotesToSend, cx: &App) -> Option<String> {
+        (send.ids.len() < send.total).then(|| {
+            language::text(cx, "review_notes.send.partial")
+                .replace("{fit}", &send.ids.len().to_string())
+                .replace("{total}", &send.total.to_string())
+        })
+    }
+
     /// Give `session` the notes' prompt (typed into its composer for Insert)
     /// and, once it has it, mark the notes sent.
     fn hand_over_notes(
@@ -1021,13 +1073,19 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match send.mode {
+        let handed = match send.mode {
             SendMode::Send => {
                 session.update(cx, |session, cx| session.run_prompt(send.text.clone(), cx))
             }
-            SendMode::Insert => self.insert_into_session(session, &send.text, window, cx),
+            SendMode::Insert => {
+                self.insert_into_session(session, &send.text, window, cx);
+                true
+            }
+        };
+        if !review::deliver(review, send, handed, cx) {
+            let text = language::text(cx, "review_notes.send.refused");
+            review.update(cx, |review, cx| review.say(text, cx));
         }
-        review::deliver(review, send, true, cx);
     }
 
     /// The window's active agent tab (`active_session`) is the one the
@@ -1840,6 +1898,159 @@ mod tests {
         for dir in [&agent_dir, &repo, &data] {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    /// S6: a session that refuses the prompt (a fork is pending) did not take
+    /// the notes: they stay drafts and the rail says so.
+    #[gpui::test]
+    fn a_refusing_agent_leaves_the_notes_unsent_and_says_so(cx: &mut TestAppContext) {
+        use crate::features::review::SendMode;
+        use gentle_core::review_notes::Status;
+        let (root, data) = (temp("send-refuse"), temp("send-refuse-data"));
+        let space = Space::new("A".into(), root.clone());
+        let (r, d) = (root.clone(), data.clone());
+        with_workspace(cx, vec![space], 0, move |ws, window, cx| {
+            ws.open_workspace_tab(0, PaneKind::Agent, window, cx);
+            let session = ws.active_session().expect("an agent tab");
+            session.update(cx, |s, _| s.set_fork_pending_for_test(true));
+            let (review, notes) = review_with_notes(&r, &d, window, cx);
+            let send = review
+                .read(cx)
+                .prepare_send(SendMode::Send, cx)
+                .expect("two notes wait");
+            ws.send_review_notes(review.clone(), send.clone(), window, cx);
+            assert_eq!(statuses(&notes, cx), [Status::Draft, Status::Draft]);
+            assert_eq!(
+                review.read(cx).said(),
+                Some("The agent did not take the notes; they stay as drafts.")
+            );
+            // Once it takes prompts again, the same notes go.
+            session.update(cx, |s, _| s.set_fork_pending_for_test(false));
+            ws.send_review_notes(review.clone(), send, window, cx);
+            assert_eq!(
+                statuses(&notes, cx),
+                [Status::Sent { batch: 1 }, Status::Sent { batch: 1 }]
+            );
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// S7: when the cap leaves notes out, the reviewer is asked before
+    /// anything goes; Cancel sends nothing, Send sends the fitted ones.
+    #[gpui::test]
+    fn a_partial_send_asks_first_then_sends_only_the_fitted_notes(cx: &mut TestAppContext) {
+        use crate::features::review::{NotesToSend, SendMode};
+        use gentle_core::review_notes::Status;
+        let (root, data) = (temp("send-partial"), temp("send-partial-data"));
+        let space = Space::new("A".into(), root.clone());
+        let (r, d) = (root.clone(), data.clone());
+        with_workspace(cx, vec![space], 0, move |ws, window, cx| {
+            ws.open_workspace_tab(0, PaneKind::Agent, window, cx);
+            let (review, notes) = review_with_notes(&r, &d, window, cx);
+            let all = review
+                .read(cx)
+                .prepare_send(SendMode::Send, cx)
+                .expect("two notes wait");
+            let partial = NotesToSend {
+                ids: all.ids[..1].to_vec(),
+                ..all
+            };
+            assert_eq!(
+                Workspace::partial_send_title(&partial, cx).as_deref(),
+                Some("Only 1 of 2 notes fit in one message. Send those 1?")
+            );
+            ws.send_review_notes(review.clone(), partial.clone(), window, cx);
+            assert!(window.has_active_dialog(cx), "the reviewer is asked first");
+            assert_eq!(statuses(&notes, cx), [Status::Draft, Status::Draft]);
+            // Cancel: nothing was sent.
+            window.close_dialog(cx);
+            assert_eq!(statuses(&notes, cx), [Status::Draft, Status::Draft]);
+            // Send: the fitted note goes, the rest stays a draft.
+            ws.route_review_notes(review.clone(), partial, window, cx);
+            assert_eq!(
+                statuses(&notes, cx),
+                [Status::Sent { batch: 1 }, Status::Draft]
+            );
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// S6: closing the agent tab while the review is open turns Send and
+    /// Insert off; a send attempt with no agent says so instead of nothing.
+    #[gpui::test]
+    fn closing_the_agent_while_reviewing_turns_send_off(cx: &mut TestAppContext) {
+        use crate::features::review::SendMode;
+        use gentle_core::review_notes::Status;
+        let (root, data) = (temp("send-close"), temp("send-close-data"));
+        let space = Space::new("A".into(), root.clone());
+        let (r, d) = (root.clone(), data.clone());
+        let kept = Rc::new(RefCell::new(None));
+        let out = kept.clone();
+        with_workspace(cx, vec![space], 0, move |ws, window, cx| {
+            ws.open_workspace_tab(0, PaneKind::Agent, window, cx);
+            let (review, notes) = review_with_notes(&r, &d, window, cx);
+            let workspace = cx.entity();
+            review.update(cx, |review, cx| {
+                review.follow_agent(
+                    &workspace,
+                    true,
+                    |ws: &Workspace| ws.active_session().is_some(),
+                    cx,
+                )
+            });
+            assert_eq!(review.read(cx).send_blocker_for_test(cx), None);
+            let index = ws.space().expect("space").tabs.len() - 1;
+            ws.close_tab_now(index, window, cx);
+            assert!(ws.active_session().is_none());
+            let send = review
+                .read(cx)
+                .prepare_send(SendMode::Send, cx)
+                .expect("two notes wait");
+            ws.send_review_notes(review.clone(), send, window, cx);
+            assert_eq!(statuses(&notes, cx), [Status::Draft, Status::Draft]);
+            assert_eq!(
+                review.read(cx).said(),
+                Some("Open an agent tab to send notes to it")
+            );
+            *out.borrow_mut() = Some((review, workspace));
+        });
+        // (The workspace is kept alive here: the harness drops it otherwise.)
+        let (review, _workspace) = kept.borrow().clone().expect("the review");
+        // The workspace tells its observers on its next change or frame.
+        cx.update(|cx| _workspace.update(cx, |_, cx| cx.notify()));
+        cx.update(|cx| {
+            assert_eq!(
+                review.read(cx).send_blocker_for_test(cx),
+                Some("review_notes.send.no_agent")
+            );
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// ⌥↵ Insert Path: no agent, nothing is inserted; with one, the text
+    /// goes into its composer followed by a space, and the composer is focused.
+    #[gpui::test]
+    fn insert_into_composer_needs_an_agent_and_types_the_text_with_a_space(
+        cx: &mut TestAppContext,
+    ) {
+        let root = temp("insert-composer");
+        let space = Space::new("A".into(), root.clone());
+        with_workspace(cx, vec![space], 0, move |ws, window, cx| {
+            assert!(!ws.insert_into_composer("src/a.rs", window, cx));
+            ws.open_workspace_tab(0, PaneKind::Agent, window, cx);
+            let session = ws.active_session().expect("an agent tab");
+            let composer = session.read(cx).composer();
+            assert!(ws.insert_into_composer("src/a.rs", window, cx));
+            assert_eq!(composer.read(cx).value().to_string(), "src/a.rs ");
+            assert!(gpui_kit::Focusable::focus_handle(composer.read(cx), cx).is_focused(window));
+            // After text already typed it is spaced from it.
+            assert!(ws.insert_into_composer("b.rs", window, cx));
+            assert_eq!(composer.read(cx).value().to_string(), "src/a.rs b.rs ");
+        });
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// S24: `/resume` picked in the palette (or routed from an agent's

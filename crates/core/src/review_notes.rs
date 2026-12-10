@@ -471,14 +471,19 @@ pub fn prompt(repo: &str, batch: u32, notes: &[Note], cap: usize) -> Prompt {
     Prompt { text, fitted }
 }
 
-fn item(number: usize, note: &Note) -> String {
-    let location = match (&note.path, note.lines) {
+/// Where a note points, as the prompt names it: `path:line`,
+/// `path:start-end`, `path`, or `(review)`.
+pub fn location(note: &Note) -> String {
+    match (&note.path, note.lines) {
         (None, _) => "(review)".to_string(),
         (Some(path), None) => path.clone(),
         (Some(path), Some(r)) if r.start == r.end => format!("{path}:{}", r.start),
         (Some(path), Some(r)) => format!("{path}:{}-{}", r.start, r.end),
-    };
-    let mut out = format!("{number}. [{}] {location} — ", note.kind);
+    }
+}
+
+fn item(number: usize, note: &Note) -> String {
+    let mut out = format!("{number}. [{}] {} — ", note.kind, location(note));
     out.push_str(&indent_rest(&note.text));
     if !note.anchor.lines.is_empty() {
         out.push_str("\n   ```");
