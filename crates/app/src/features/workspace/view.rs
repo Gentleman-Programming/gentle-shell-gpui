@@ -60,10 +60,13 @@ impl Workspace {
             .unwrap_or_default()
     }
 
-    /// The shown workspace's chip; none while no workspace is open.
-    pub(super) fn render_workspace_chip(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let space = self.space()?;
-        let name = space.name.clone();
+    /// The workspace and machine selector stays available with no workspace open.
+    pub(super) fn render_workspace_chip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let space = self.space();
+        let name = space.map_or_else(
+            || language::text(cx, "workspace.chip.empty"),
+            |space| space.name.clone(),
+        );
         // Agents in the other workspaces: a dot here, details in the switcher.
         let elsewhere = self.elsewhere_activity();
         let (tip, dot) = if elsewhere.needs_you > 0 {
@@ -79,38 +82,43 @@ impl Workspace {
         } else {
             (language::text(cx, "workspace.chip.switch"), None)
         };
-        let tip = ui::with_action_keys(&tip, &OpenWorkspaces, None, cx);
-        Some(
-            h_flex()
-                .id("workspace-chip")
-                .h(rems(TITLE_ITEM / 16.))
-                .pl(rems(5. / 16.))
-                .pr(rems(6. / 16.))
-                .gap(rems(7. / 16.))
-                .flex_none()
-                // Same shape and hover as a tab, with a lighter backing than the
-                // active tab's: it labels the workspace (as in Tern) without
-                // competing with it, and stays readable over a see-through
-                // window or a busy backdrop.
-                .rounded(rems(8. / 16.))
-                .border_1()
-                .border_color(ui::border().opacity(0.6))
-                .bg(ui::popover_bg().opacity(0.55))
-                .text_size(rems(12.5 / 16.))
-                .cursor_pointer()
-                .hover(|s| s.bg(ui::popover_bg().opacity(0.8)))
-                .when(!self.popups_open(), |chip| {
-                    chip.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                })
-                // Keep clicks on the chip from turning into window drags: `occlude`
-                // hides the title bar's drag area from Windows' hit test, and
-                // stopping the mouse-down keeps TitleBar from starting a move.
-                .occlude()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                    this.open_workspace_selector(event.position(), window, cx)
-                }))
-                .on_mouse_down(
+        let tip = if space.is_some() {
+            ui::with_action_keys(&tip, &OpenWorkspaces, None, cx)
+        } else {
+            name.clone().into()
+        };
+        h_flex()
+            .id("workspace-chip")
+            .debug_selector(|| "workspace-chip".into())
+            .h(rems(TITLE_ITEM / 16.))
+            .pl(rems(5. / 16.))
+            .pr(rems(6. / 16.))
+            .gap(rems(7. / 16.))
+            .flex_none()
+            // Same shape and hover as a tab, with a lighter backing than the
+            // active tab's: it labels the workspace (as in Tern) without
+            // competing with it, and stays readable over a see-through
+            // window or a busy backdrop.
+            .rounded(rems(8. / 16.))
+            .border_1()
+            .border_color(ui::border().opacity(0.6))
+            .bg(ui::popover_bg().opacity(0.55))
+            .text_size(rems(12.5 / 16.))
+            .cursor_pointer()
+            .hover(|s| s.bg(ui::popover_bg().opacity(0.8)))
+            .when(!self.popups_open(), |chip| {
+                chip.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            })
+            // Keep clicks on the chip from turning into window drags: `occlude`
+            // hides the title bar's drag area from Windows' hit test, and
+            // stopping the mouse-down keeps TitleBar from starting a move.
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                this.open_workspace_selector(event.position(), window, cx)
+            }))
+            .when_some(space, |chip, space| {
+                chip.on_mouse_down(
                     MouseButton::Right,
                     cx.listener(|this, event: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
@@ -124,41 +132,46 @@ impl Workspace {
                     }),
                 )
                 .child(workspace_avatar(&Mark::of(space)))
-                .map(|chip| {
-                    if self.renaming_workspace(self.current, WorkspaceMenuSource::Chip) {
-                        chip.child(
-                            div()
-                                .w(rems(160. / 16.))
-                                .child(self.workspace_rename_input(cx)),
-                        )
-                    } else {
-                        chip.child(
-                            div()
-                                .max_w(rems(160. / 16.))
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ui::fg())
-                                .child(name),
-                        )
-                    }
-                })
-                .when_some(dot, |d, color| {
-                    d.child(
+            })
+            .when(space.is_none(), |chip| {
+                chip.child(Icon::new(IconName::Folder).xsmall().text_color(ui::muted()))
+            })
+            .map(|chip| {
+                if space.is_some()
+                    && self.renaming_workspace(self.current, WorkspaceMenuSource::Chip)
+                {
+                    chip.child(
                         div()
-                            .size(rems(6. / 16.))
-                            .flex_none()
-                            .rounded_full()
-                            .bg(color),
+                            .w(rems(160. / 16.))
+                            .child(self.workspace_rename_input(cx)),
                     )
-                })
-                .child(
-                    Icon::new(IconName::ChevronDown)
-                        .xsmall()
-                        .text_color(ui::faint()),
-                ),
-        )
+                } else {
+                    chip.child(
+                        div()
+                            .max_w(rems(160. / 16.))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ui::fg())
+                            .child(name),
+                    )
+                }
+            })
+            .when_some(dot, |d, color| {
+                d.child(
+                    div()
+                        .size(rems(6. / 16.))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(color),
+                )
+            })
+            .child(
+                Icon::new(IconName::ChevronDown)
+                    .xsmall()
+                    .text_color(ui::faint()),
+            )
     }
 
     pub(super) fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1309,6 +1322,7 @@ pub(super) mod tests {
                         tabs_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
                         files_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
                         badge_picker: None,
+                        bots: Default::default(),
                         open_menu: None,
                         workspace_rename: None,
                         tab_selection: None,
@@ -2253,6 +2267,7 @@ exec /bin/cat >/dev/null
                             sidebar_compact: false,
                             tabs_sidebar_hidden: false,
                             badge_picker: None,
+                            bots: Default::default(),
                             open_menu: None,
                             workspace_rename: None,
                             tab_selection: None,

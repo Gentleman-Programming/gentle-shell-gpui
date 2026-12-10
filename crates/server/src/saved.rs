@@ -24,18 +24,24 @@ pub struct Saved {
     pub launch: Option<Launch>,
     /// The name a person gave its tab (`label`).
     pub label: Option<String>,
+    /// A bot session resumes only its own conversation, including after a restart.
+    pub bot_id: Option<String>,
 }
 
 impl Saved {
     fn to_json(&self) -> Value {
-        json!({
+        let mut value = json!({
             "id": self.id,
             "title": self.title,
             "cwd": self.cwd,
             "sessionFile": self.session_file,
             "launch": self.launch.as_ref().map(Launch::to_json),
             "label": self.label,
-        })
+        });
+        if let Some(bot_id) = &self.bot_id {
+            value["botId"] = json!(bot_id);
+        }
+        value
     }
 
     fn from_json(value: &Value) -> Option<Self> {
@@ -45,6 +51,14 @@ impl Saved {
             // One that can't be read starts as the server chooses.
             Some(launch) => Launch::parse(launch).ok(),
         };
+        let bot_id = match value.get("botId") {
+            None => None,
+            Some(id) => Some(
+                id.as_str()
+                    .filter(|id| pi_rpc::remote::relay::saved_id(id))?
+                    .to_owned(),
+            ),
+        };
         Some(Self {
             id: text("id").filter(|id| !id.is_empty())?,
             title: text("title")?,
@@ -52,6 +66,7 @@ impl Saved {
             session_file: text("sessionFile"),
             launch,
             label: text("label"),
+            bot_id,
         })
     }
 }
@@ -84,28 +99,45 @@ pub fn write(path: &Path, list: &[Saved]) -> Result<()> {
     )
 }
 
-/// Replace the file at `path` (a `.json`) with `text`: written beside it
-/// and renamed over it, so a crash leaves the old text or the new one,
-/// owner only.
+/// Replace the file at `path` with `text` through a fresh, owner-only
+/// sibling. An interrupted save may leave its staging file, but later
+/// saves neither reuse nor remove it.
 pub fn write_private(path: &Path, text: &str) -> Result<()> {
-    let temporary = path.with_extension("json.tmp");
+    let temporary = path.with_extension(format!("{}.tmp", crate::local::token()?));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
     {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        use std::io::Write as _;
-        let mut file = options
-            .open(&temporary)
-            .with_context(|| format!("could not write {}", temporary.display()))?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
     }
-    std::fs::rename(&temporary, path)
-        .with_context(|| format!("could not replace {}", path.display()))
+    use std::io::Write as _;
+    let mut file = options
+        .open(&temporary)
+        .with_context(|| format!("could not write {}", temporary.display()))?;
+
+    let written = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    let result = written.map_err(anyhow::Error::from).and_then(|()| {
+        std::fs::rename(&temporary, path)
+            .with_context(|| format!("could not replace {}", path.display()))
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+/// Sync the directory entry after an atomic save that must precede an
+/// external effect, not just the temporary file's contents.
+pub fn sync_parent(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(path.parent().context("missing state directory")?)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 /// A new session id: 64 random bits in hex. Never reused, so a client
@@ -148,6 +180,7 @@ mod tests {
                     path: vec!["/app/toolchain/bin".into()],
                 }),
                 label: Some("reviewer".into()),
+                bot_id: None,
             },
             Saved {
                 id: "b2".into(),
@@ -156,6 +189,7 @@ mod tests {
                 session_file: None,
                 launch: None,
                 label: None,
+                bot_id: Some("0123456789abcdef".into()),
             },
         ];
         write(&path, &list).unwrap();
@@ -186,6 +220,32 @@ mod tests {
         std::fs::write(&path, "{not json").unwrap();
         assert!(read(&path).is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn private_bots_and_other_stores_keep_the_destination_on_failed_rename() {
+        let dir = scratch("rename");
+        let target = dir.join("store.json");
+        std::fs::create_dir(&target).unwrap();
+        let sentinel = target.join("sentinel");
+        std::fs::write(&sentinel, b"existing data").unwrap();
+
+        // A regular file cannot replace a nonempty directory. The failure
+        // occurs at publication, after the temporary file was written.
+        let result = write_private(&target, "{}");
+        let kept = std::fs::read(&sentinel);
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!("could not replace {}", target.display())
+        );
+        assert_eq!(kept.unwrap(), b"existing data");
+        assert_eq!(entries, [target]);
     }
 
     #[test]

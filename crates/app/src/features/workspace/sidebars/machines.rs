@@ -139,7 +139,13 @@ impl Workspace {
                 (named
                     || !sessions.is_empty()
                     || !matching_open.is_empty()
-                    || !matching_detached.is_empty())
+                    || !matching_detached.is_empty()
+                    || machine
+                        .bots
+                        .listed
+                        .iter()
+                        .flatten()
+                        .any(|bot| found(&bot.spec.name)))
                 .then(|| {
                     (
                         machine.saved.clone(),
@@ -279,7 +285,9 @@ impl Workspace {
                         .debug_selector(|| "machine-terminals-error".into()),
                 );
             }
-            section = section.child(guide);
+            let bot_query = if found(&saved.name) { "" } else { &query };
+            section =
+                section.child(guide.children(self.bots_sidebar(&saved.fingerprint, bot_query, cx)));
         }
         Some(section)
     }
@@ -456,12 +464,10 @@ impl Workspace {
         let here = machine == gentle_core::remote_machines::THIS_MACHINE;
         self.panes.iter().find_map(|(id, pane)| {
             let view = pane.session.as_ref()?.read(cx);
-            let found = if here {
-                view.served() == Some(session)
-            } else {
-                view.remote_session()
-                    .is_some_and(|at| at.machine == machine && at.session == session)
-            };
+            let found = (here && view.served() == Some(session))
+                || view
+                    .remote_session()
+                    .is_some_and(|at| at.machine == machine && at.session == session);
             found.then_some(*id)
         })
     }
@@ -933,7 +939,7 @@ impl Drop for Scratch {
 }
 
 #[cfg(test)]
-mod launcher_tests {
+pub(super) mod launcher_tests {
     use super::super::super::{Overlay, Space, TabLayout, render::tests::drawn_workspace};
     use super::{PaneKind, SavedMachine, Scratch, TerminalInfo, remote};
     use gentle_core::remote_machines::{SshAddress, TailnetAddress};
@@ -2527,7 +2533,7 @@ mod launcher_tests {
         assert_eq!(count(&mut cx), before + 1);
     }
 
-    fn relay_pair() -> (Connection, Connection) {
+    pub(in crate::features::workspace::sidebars) fn relay_pair() -> (Connection, Connection) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let desktop = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (relay, _) = listener.accept().unwrap();
@@ -2537,7 +2543,10 @@ mod launcher_tests {
         )
     }
 
-    fn next_record(cx: &mut VisualTestContext, relay: &Connection) -> serde_json::Value {
+    pub(in crate::features::workspace::sidebars) fn next_record(
+        cx: &mut VisualTestContext,
+        relay: &Connection,
+    ) -> serde_json::Value {
         let deadline = Instant::now() + Duration::from_secs(5);
         let incoming = relay.incoming();
         loop {
@@ -2550,7 +2559,7 @@ mod launcher_tests {
         }
     }
 
-    fn redraw_until(
+    pub(in crate::features::workspace::sidebars) fn redraw_until(
         cx: &mut VisualTestContext,
         mut ready: impl FnMut(&mut VisualTestContext) -> bool,
     ) {

@@ -9,6 +9,7 @@ use crate::shared::button::ActionButton;
 use crate::shared::language;
 
 mod accordion;
+mod bots;
 mod compact;
 mod keys;
 mod machines;
