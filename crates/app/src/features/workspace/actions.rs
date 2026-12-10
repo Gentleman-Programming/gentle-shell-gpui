@@ -77,14 +77,23 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_relay_session(action.0.clone(), false, window, cx);
+    }
+
+    pub(super) fn open_relay_session(
+        &mut self,
+        at: crate::features::remote::SessionRef,
+        attach_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // A session already followed by a tab shows that tab: a second one
         // would be refused by its machine.
-        if let Some(pane) = self.remote_session_pane(&action.0.machine, &action.0.session, cx) {
+        if let Some(pane) = self.remote_session_pane(&at.machine, &at.session, cx) {
             self.close_overlay(window, cx);
             self.reveal_pane(pane, window, cx);
             return;
         }
-        let at = action.0.clone();
         let implicit = crate::features::remote::get(cx).and_then(|remote| {
             remote
                 .machines()
@@ -113,10 +122,9 @@ impl Workspace {
         if self.ask_for_workspace(window, cx) {
             return;
         }
-        let root = self.root();
-        let (session, cwd) = if here {
-            let cwd = listed_cwd.map_or(root, PathBuf::from);
-            let session = cx.new(|cx| {
+        let cwd = listed_cwd.map_or_else(|| self.root(), PathBuf::from);
+        let session = if here && !attach_only {
+            cx.new(|cx| {
                 let mut session = SessionView::new_served(cwd.clone(), at.session, window, cx);
                 // Its agent stays the distro's server's whatever backend
                 // new tabs use (a session in `/mnt/c/…`).
@@ -124,11 +132,12 @@ impl Workspace {
                     session.set_fork_backend(gentle_core::backend::Backend::Wsl { distro });
                 }
                 session
-            });
-            (session, cwd)
+            })
         } else {
-            let session = cx.new(|cx| SessionView::new_remote(root.clone(), at, window, cx));
-            (session, root)
+            // An assignment is already bound to this exact server session.
+            // Use the ordinary attach path even on this machine: a local
+            // launch tab can start a different agent if its listing is stale.
+            cx.new(|cx| SessionView::new_remote(cwd.clone(), at, window, cx))
         };
         let pane = self.agent_pane(session, cwd, None, window, cx);
         self.close_overlay(window, cx);

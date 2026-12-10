@@ -280,18 +280,15 @@ impl SessionView {
                     if let Some(capture) = &mut self.capture {
                         capture.offer(level, &message, Instant::now());
                     }
-                    // Info goes to the notification center only; warnings and
-                    // errors also toast.
-                    if level != NoticeLevel::Info && (error || self.extension.first_toast(&message))
-                    {
-                        let note = if error {
-                            Notification::error(message.clone())
-                        } else {
-                            Notification::warning(message.clone())
-                        };
+                    // Only a failure the extension cannot get past reaches
+                    // the user unasked: a toast, and a row behind the bell.
+                    // Info and warnings interrupt nothing: a running
+                    // command's result card and the usage chip carry them.
+                    if error {
+                        let note = Notification::error(message.clone());
                         window.push_notification(Self::revealing(note, |_, _| {}, cx), cx);
+                        cx.emit(SessionEvent::Notice { level, message });
                     }
-                    cx.emit(SessionEvent::Notice { level, message });
                 }
             }
             UiMethod::SetStatus { key, text } => match text.filter(|t| !t.trim().is_empty()) {

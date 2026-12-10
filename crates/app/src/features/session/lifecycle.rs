@@ -1937,7 +1937,7 @@ mod tests {
                     continue;
                 };
                 let kind = message["type"].as_str().unwrap_or_default();
-                if ["attach", "restart", "open"].contains(&kind) {
+                if ["attach", "restart", "open", "close"].contains(&kind) {
                     let session = message["session"].as_str().unwrap_or_default();
                     let _ = sent.send(format!("{kind} {session}").trim_end().to_string());
                 }
@@ -1947,7 +1947,7 @@ mod tests {
             crate::features::remote::serve_machine(
                 wsl.clone(),
                 connection,
-                &serde_json::json!({"type": "hello"}),
+                &serde_json::json!({"type": "hello", "closeUndo": true}),
                 vec![SessionInfo::named("running", "running")],
                 cx,
             )
@@ -1973,6 +1973,15 @@ mod tests {
                 Some(("wsl://Ubuntu".to_string(), "running".to_string()))
             );
         });
+        // Closing the tab ends its agent in the distro's server.
+        view.update(cx, |view, cx| view.close_agent(cx));
+        let mut closed = Vec::new();
+        within(|| {
+            cx.run_until_parked();
+            closed.extend(received.try_iter());
+            !closed.is_empty()
+        });
+        assert_eq!(closed, ["close running"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
