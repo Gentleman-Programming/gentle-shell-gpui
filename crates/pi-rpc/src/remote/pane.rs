@@ -9,12 +9,12 @@ use serde::{Deserialize, Serialize};
 pub const HELP: &str = "Usage: gentle-pane split --terminal [--right|--down] [--cwd <dir>] [-- <command…>]\n\
 \x20      gentle-pane split --agent    [--right|--down] [--cwd <dir>]\n\
 Splits the pane that shows this agent's session, on the agent's machine.\n\
-  --terminal          Open a shell\n\
-  --agent             Start another Gentle Shell agent\n\
-  --right, --down     Where the new pane goes (default: where it fits)\n\
-  --cwd <dir>         Folder it starts in (default: the current folder)\n\
-  -- <command…>       Run this command in the new terminal\n\
-  --help              Show this help";
+\x20 --terminal          Open a shell\n\
+\x20 --agent             Start another Gentle Shell agent\n\
+\x20 --right, --down     Where the new pane goes (default: where it fits)\n\
+\x20 --cwd <dir>         Folder it starts in (default: the current folder)\n\
+\x20 -- <command…>       Run this command in the new terminal\n\
+\x20 --help              Show this help";
 
 const USAGE: &str = "Run gentle-pane --help.";
 
@@ -168,6 +168,15 @@ mod tests {
             Ok(Parsed::Split(split)) => split,
             other => panic!("{words:?} → {other:?}"),
         }
+    }
+
+    #[test]
+    fn help_options_keep_their_indent() {
+        assert!(
+            HELP.lines()
+                .any(|line| line == "  --help              Show this help")
+        );
+        assert!(HELP.lines().any(|line| line.starts_with("  --terminal ")));
     }
 
     #[test]
