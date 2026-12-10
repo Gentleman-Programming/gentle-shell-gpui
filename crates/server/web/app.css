@@ -645,6 +645,21 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 .sheet .acts { display: flex; gap: var(--gap); flex-wrap: wrap }
 .sheet .acts .btn { flex: 1 }
 .sheet .msg { color: var(--muted); overflow-wrap: anywhere }
+/* The search row a list sheet opens with: it stays under the sheet header while
+   the list moves, and its field is 16 px so iOS does not zoom when it opens. */
+.find { position: sticky; top: calc(var(--gap) * -1); z-index: 2; display: flex; align-items: center; gap: var(--gap); margin: calc(var(--gap) * -1) calc(var(--section) * -1) 0; padding: var(--gap) var(--section); background: var(--panel); border-radius: var(--panel-radius) var(--panel-radius) 0 0 }
+.find label { flex: 1; min-width: 0; display: flex; align-items: center; gap: var(--gap); height: 44px; padding: 0 var(--inset) 0 12px; border-radius: var(--row-radius); background: var(--well); border: 1px solid var(--line); color: var(--muted) }
+.find label:focus-within { border-color: var(--petal); color: var(--fg) }
+.find input { flex: 1; min-width: 0; height: 42px; border: 0; background: none; outline: 0; color: var(--fg); font-size: var(--title-size) }
+.find input::placeholder { color: var(--muted) }
+.find input::-webkit-search-cancel-button { display: none }
+.count { font-size: var(--meta-size); color: var(--muted); padding: 0 var(--gutter) 2px }
+.grp { display: grid; gap: 2px }
+/* Nothing matches: the sheet says what did not match and offers the way back. */
+.no-match { display: grid; gap: var(--gap); justify-items: center; text-align: center; padding: calc(var(--section) * 2) var(--section) }
+.no-match h3 { font-size: var(--title-size); font-weight: 650 }
+.no-match p { color: var(--muted); font-size: var(--tab-size); max-width: 28ch; overflow-wrap: anywhere }
+.no-match .btn { width: auto }
 /* Effort: one word each, so one row of choices. */
 .levels { display: flex; flex-wrap: wrap; gap: 2px; padding: 3px; background: var(--surface); border: 1px solid var(--edge); border-radius: var(--panel-radius) }
 .levels button { flex: 1 0 auto; min-width: 4.5rem; min-height: 44px; display: flex; align-items: center; justify-content: center; border-radius: var(--row-radius); color: var(--muted); font-weight: 550; text-align: center }

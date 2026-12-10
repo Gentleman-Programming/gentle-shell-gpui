@@ -4,7 +4,7 @@
 // POSTs out (api/command, api/answer, api/open, api/bot-create), plus api/browse.
 // Agent text is untrusted: it only ever reaches the page as text nodes.
 
-import { h, append, icon } from './dom.js';
+import { h, append, icon, s } from './dom.js';
 import { markdown, setCopyLabels } from './rich.js';
 import { surface, snapshotOf, eventMessage, kindName, diffBlock } from './surfaces.js';
 
@@ -353,6 +353,65 @@ export function openSheet(title, content, { full = false, footer = null } = {}) 
   heading.focus();
   sheetOpen = close;
   return { close, body };
+}
+
+// The magnifier a search row shows: the page's sprite has no search icon.
+function magnifier() {
+  return s('svg', { class: 'i', 'aria-hidden': 'true', viewBox: '0 0 24 24' },
+    s('circle', { cx: '11', cy: '11', r: '7' }), s('path', { d: 'm16.5 16.5 4 4' }));
+}
+
+// A sheet's list with the search row on top: the reader types, the rows narrow
+// as they go, and the count says how many are left in words. `groups` is
+// [{label, rows}] where a row is {text, node}: a group keeps its header while
+// one of its rows is shown, and a query that matches nothing is its own state.
+function searchable({ search, noun, headline, every, groups }) {
+  const input = h('input', { type: 'search', placeholder: search, 'aria-label': search, autocomplete: 'off' });
+  const clear = h('button', { class: 'iconbtn', type: 'button', 'aria-label': 'Clear the search', hidden: true, onclick: reset }, icon('x'));
+  const count = h('p', { class: 'count', role: 'status', 'aria-live': 'polite' });
+  const asked = h('p', {});
+  const empty = h('div', { class: 'no-match', hidden: true }, h('h3', {}, headline), asked,
+    h('button', { class: 'btn', type: 'button', onclick: reset }, every));
+  const blocks = groups.map((group) => {
+    const list = h('ul', { class: 'opts' }, group.rows.map((row) => row.node));
+    return { rows: group.rows, block: group.label ? h('div', { class: 'grp' }, h('h3', { class: 'eyebrow' }, group.label), list) : list };
+  });
+  const total = groups.reduce((sum, group) => sum + group.rows.length, 0);
+
+  function draw() {
+    const text = input.value.trim();
+    const needle = text.toLowerCase();
+    let shown = 0;
+    for (const { block, rows } of blocks) {
+      let here = 0;
+      for (const row of rows) {
+        const hit = !needle || row.text.toLowerCase().includes(needle);
+        row.node.hidden = !hit;
+        if (hit) here += 1;
+      }
+      shown += here;
+      block.hidden = !here;
+    }
+    empty.hidden = !(needle && !shown);
+    clear.hidden = !text;
+    asked.textContent = `Nothing here is called “${text}”.`;
+    count.textContent = needle ? `${shown} of ${total} ${noun} · matching “${text}”` : `${total} ${noun}`;
+  }
+
+  function reset() {
+    input.value = '';
+    draw();
+    input.focus();
+  }
+
+  input.addEventListener('input', draw);
+  draw();
+  return [
+    h('div', { class: 'find', role: 'search' }, h('label', {}, magnifier(), input), clear),
+    count,
+    blocks.map(({ block }) => block),
+    empty,
+  ];
 }
 
 // A picked or pasted image as a prompt's `images` carry it, base64. One
@@ -1958,24 +2017,35 @@ export function conversation(machineId, sessionId) {
       const models = (await command({ type: 'get_available_models' }))?.data?.models || [];
       const current = bar.model || c.state?.model;
       const providers = [...new Set(models.map((m) => m.provider))];
-      refill(sheet.body, providers.map((provider) => [
-        h('h3', { class: 'eyebrow' }, PROVIDER_NAMES[provider] || models.find((m) => m.provider === provider)?.providerName || provider),
-        h('ul', { class: 'opts' }, models.filter((m) => m.provider === provider).map((m) => h('li', {}, h('button', {
-          class: `opt compact${current?.id === m.id && current?.provider === m.provider ? ' on' : ''}`, type: 'button',
-          onclick: async (e) => {
-            e.currentTarget.disabled = true;
-            try {
-              await command({ type: 'set_model', provider: m.provider, modelId: m.id });
-              bar.model = m;
-              sheet.close();
-              refreshAgent();
-            } catch (error) {
-              refill(sheet.body, h('p', { class: 'err' }, error.message));
-            }
-          },
-        }, h('span', { class: 'ol' }, h('b', {}, m.name || m.id), h('span', { class: 'd' }, [m.contextWindow ? `${Math.round(m.contextWindow / 1000)}k context` : '', m.reasoning ? 'reasoning' : '', Array.isArray(m.input) && m.input.includes('image') ? 'images' : ''].filter(Boolean).join(' · '))),
-        current?.id === m.id && current?.provider === m.provider ? icon('check', 'go') : null)))),
-      ]));
+      const row = (m) => {
+        const on = current?.id === m.id && current?.provider === m.provider;
+        return {
+          // The search reads all three: what it is called, its id and its provider.
+          text: [m.name, m.id, m.provider].filter(Boolean).join(' '),
+          node: h('li', {}, h('button', {
+            class: `opt compact${on ? ' on' : ''}`, type: 'button',
+            onclick: async (e) => {
+              e.currentTarget.disabled = true;
+              try {
+                await command({ type: 'set_model', provider: m.provider, modelId: m.id });
+                bar.model = m;
+                sheet.close();
+                refreshAgent();
+              } catch (error) {
+                refill(sheet.body, h('p', { class: 'err' }, error.message));
+              }
+            },
+          }, h('span', { class: 'ol' }, h('b', {}, m.name || m.id), h('span', { class: 'd' }, [m.contextWindow ? `${Math.round(m.contextWindow / 1000)}k context` : '', m.reasoning ? 'reasoning' : '', Array.isArray(m.input) && m.input.includes('image') ? 'images' : ''].filter(Boolean).join(' · '))),
+          on ? icon('check', 'go') : null)),
+        };
+      };
+      refill(sheet.body, models.length ? searchable({
+        search: 'Search models', noun: 'models', headline: 'No model matches', every: 'Show every model',
+        groups: providers.map((provider) => ({
+          label: PROVIDER_NAMES[provider] || models.find((m) => m.provider === provider)?.providerName || provider,
+          rows: models.filter((m) => m.provider === provider).map(row),
+        })),
+      }) : []);
     } catch (error) {
       refill(sheet.body, h('p', { class: 'err' }, error.message));
     }
@@ -2066,11 +2136,19 @@ export function conversation(machineId, sessionId) {
         refreshAgent();
         drawBar();
       };
-      refill(sheet.body, list.names.length
-        ? h('ul', { class: 'opts' }, list.names.map((name) => h('li', {}, h('button', {
+      const row = (name) => ({
+        // The search reads the name and the summary the row already shows.
+        text: `${name} ${list.summary(name)}`,
+        node: h('li', {}, h('button', {
           class: `opt compact${name === list.active ? ' on' : ''}`, type: 'button',
           onclick: () => apply(name).catch((error) => sheet.body.append(failed(error))),
-        }, h('span', { class: 'ol' }, h('b', {}, name), h('span', { class: 'd' }, list.summary(name))), name === list.active ? icon('check', 'go') : null))))
+        }, h('span', { class: 'ol' }, h('b', {}, name), h('span', { class: 'd' }, list.summary(name))), name === list.active ? icon('check', 'go') : null)),
+      });
+      refill(sheet.body, list.names.length
+        ? searchable({
+          search: 'Search profiles', noun: 'profiles', headline: 'No profile matches', every: 'Show every profile',
+          groups: [{ rows: list.names.map(row) }],
+        })
         : h('p', { class: 'hint' }, of.empty));
     } catch (error) {
       refill(sheet.body, failed(error));

@@ -1583,6 +1583,151 @@ test('a sheet has a grabber, makes the page inert, keeps Tab inside and gives fo
   void sheet;
 });
 
+// The search row the model and the profile sheets open with. The models and
+// profiles are the ones those sheets already list, and `route` answers them.
+const modelList = [
+  { id: 'opus-5.5', name: 'Opus 5.5', provider: 'anthropic', contextWindow: 200000, reasoning: true },
+  { id: 'sonnet-5.5', name: 'Sonnet 5.5', provider: 'anthropic', contextWindow: 200000, reasoning: true, input: ['text', 'image'] },
+  { id: 'gemini-3-flash', name: 'Gemini 3 Flash', provider: 'google', contextWindow: 1000000, input: ['text', 'image'] },
+  { id: 'gemini-3-pro', name: 'Gemini 3 Pro', provider: 'google', contextWindow: 1000000, reasoning: true },
+  { id: 'gpt-5.2', name: 'GPT-5.2', provider: 'openai', contextWindow: 400000, reasoning: true },
+];
+const profileSet = {
+  balanced: { orchestrator: { model: 'Opus 5.5', thinking: 'medium' } },
+  'deep-review': { orchestrator: { model: 'Opus 5.5', thinking: 'high' } },
+  'fast-triage': { orchestrator: { model: 'Haiku 4.5', thinking: 'low' } },
+  reviewer: { orchestrator: { model: 'Sonnet 5.5', thinking: 'medium' } },
+};
+function listSheet(t, route) {
+  const env = page(t, [studio([{ id: 's1', state: 'idle', title: 'Work', cwd: '/work/x' }])], route);
+  const view = app.conversation('m', 's1');
+  env.leaves.push(() => view.leave());
+  const stream = env.sources.find((s) => s.url.startsWith('api/session'));
+  return { ...env, view, stream };
+}
+const sheetBodyOf = (env) => ofClass(env.appEl, 'sheet-body')[0];
+const listRows = (body) => byTag(body, 'LI').filter((li) => all(li).some((n) => n.tagName === 'BUTTON'));
+const rowName = (li) => byTag(li, 'B')[0].textContent;
+const shownRows = (body) => listRows(body).filter((li) => !li.hidden).map(rowName);
+const shownHeads = (body) => ofClass(body, 'grp').filter((grp) => !grp.hidden).map((grp) => textOf(ofClass(grp, 'eyebrow')[0]));
+const countLine = (body) => textOf(ofClass(body, 'count')[0]);
+const searchField = (body) => byTag(body, 'INPUT')[0];
+const clearField = (body) => byTag(ofClass(body, 'find')[0], 'BUTTON')[0];
+const noMatch = (body) => ofClass(body, 'no-match')[0];
+const typed = async (body, text) => {
+  const input = searchField(body());
+  input.value = text;
+  await input.fire('input');
+  return input;
+};
+
+test('the model sheet filters as the reader types, keeps only the provider headers with rows, and counts what is left', async (t) => {
+  const sent = [];
+  const env = listSheet(t, async (path, request) => {
+    if (path === 'api/command' && request?.method === 'POST') {
+      const { command } = JSON.parse(request.body);
+      sent.push(command);
+      if (command.type === 'get_available_models') return answer({ data: { models: modelList } });
+    }
+    return answer({ ok: true, success: true, data: {} });
+  });
+  env.stream.fire('snapshot', { messages: [], state: { model: { id: 'opus-5.5', name: 'Opus 5.5', provider: 'anthropic' }, isStreaming: false }, questions: [] });
+  await settle();
+  await buttonNamed(env.root, 'Model: Opus 5.5. Change it').click();
+  await settle();
+  const body = () => sheetBodyOf(env);
+  assert.equal(textOf(byTag(ofClass(env.appEl, 'sheet-back')[0], 'H2')[0]), 'Model');
+  // The row is a search: a field of its own, the count in words, and the clear control.
+  assert.equal(ofClass(body(), 'find')[0].getAttribute('role'), 'search');
+  assert.equal(searchField(body()).getAttribute('type'), 'search');
+  assert.equal(searchField(body()).getAttribute('aria-label'), 'Search models');
+  assert.equal(ofClass(body(), 'count')[0].getAttribute('role'), 'status');
+  assert.equal(ofClass(body(), 'count')[0].getAttribute('aria-live'), 'polite');
+  assert.equal(countLine(body()), '5 models');
+  assert.deepEqual(shownHeads(body()), ['Claude', 'Gemini', 'OpenAI']);
+  assert.equal(clearField(body()).hidden, true, 'nothing to clear yet');
+  // The row stays under the sheet header, its field is 44 px and its text 16 px.
+  assert.match(rule('.find'), /position: sticky/);
+  assert.match(rule('.find label'), /height: 44px/);
+  assert.match(rule('.find input'), /font-size: var\(--title-size\)/);
+  // A name narrows the rows and takes the empty provider headers with it.
+  await typed(body, 'gem');
+  assert.deepEqual(shownRows(body()), ['Gemini 3 Flash', 'Gemini 3 Pro']);
+  assert.deepEqual(shownHeads(body()), ['Gemini'], 'only the provider with rows is left');
+  assert.equal(countLine(body()), '2 of 5 models · matching “gem”');
+  assert.equal(clearField(body()).hidden, false);
+  // A provider and an id are searched as well as the name.
+  await typed(body, 'openai');
+  assert.deepEqual(shownRows(body()), ['GPT-5.2']);
+  assert.equal(countLine(body()), '1 of 5 models · matching “openai”');
+  await typed(body, 'Gemini-3-Flash'.toLowerCase());
+  assert.deepEqual(shownRows(body()), ['Gemini 3 Flash'], 'the id matches, in any case');
+  // Clear puts every row back and gives the caret to the field.
+  await clearField(body()).click();
+  assert.deepEqual(shownRows(body()).length, 5);
+  assert.deepEqual(shownHeads(body()), ['Claude', 'Gemini', 'OpenAI']);
+  assert.equal(countLine(body()), '5 models');
+  assert.equal(searchField(body()).value, '');
+  assert.equal(document.activeElement, searchField(body()));
+  // Nothing matches: the sheet says so and offers the way back.
+  await typed(body, 'gpt-6');
+  assert.deepEqual(shownRows(body()), []);
+  assert.deepEqual(shownHeads(body()), []);
+  assert.equal(countLine(body()), '0 of 5 models · matching “gpt-6”');
+  assert.equal(noMatch(body()).hidden, false);
+  assert.equal(textOf(byTag(noMatch(body()), 'H3')[0]), 'No model matches');
+  assert.match(textOf(byTag(noMatch(body()), 'P')[0]), /“gpt-6”/);
+  await buttonNamed(noMatch(body()), 'Show every model').click();
+  assert.equal(noMatch(body()).hidden, true);
+  assert.deepEqual(shownRows(body()).length, 5);
+  // Applying one still works exactly as before, from the filtered list.
+  await typed(body, 'gpt-5');
+  await byTag(listRows(body()).find((li) => rowName(li) === 'GPT-5.2'), 'BUTTON')[0].click();
+  await settle();
+  assert.deepEqual(sent.filter((command) => command.type === 'set_model'), [{ type: 'set_model', provider: 'openai', modelId: 'gpt-5.2' }]);
+  assert.equal(ofClass(env.appEl, 'sheet-back').length, 0, 'the sheet closes on the model it applied');
+});
+
+test('the profile sheet searches the names and the summary each profile already shows', async (t) => {
+  const asked = [];
+  const env = listSheet(t, async (path, request) => {
+    if (path === 'api/desktop' && request?.method === 'POST') {
+      const { method, params } = JSON.parse(request.body);
+      asked.push([method, params]);
+      if (method === 'get_config') return answer({ data: { value: { profiles: profileSet, active: 'balanced' } } });
+      if (method === 'apply_profile') return answer({ data: { status: 'applied' } });
+    }
+    return answer({ ok: true, success: true, data: {} });
+  });
+  await settle();
+  await buttonNamed(env.root, 'Profiles').click();
+  await settle();
+  const body = () => sheetBodyOf(env);
+  assert.equal(textOf(byTag(ofClass(env.appEl, 'sheet-back')[0], 'H2')[0]), 'Profiles');
+  assert.equal(searchField(body()).getAttribute('aria-label'), 'Search profiles');
+  assert.equal(countLine(body()), '4 profiles');
+  assert.deepEqual(shownRows(body()), ['balanced', 'deep-review', 'fast-triage', 'reviewer']);
+  await typed(body, 'rev');
+  assert.deepEqual(shownRows(body()), ['deep-review', 'reviewer']);
+  assert.equal(countLine(body()), '2 of 4 profiles · matching “rev”');
+  // What the profile sets is searched too, not only its name.
+  await typed(body, 'sonnet');
+  assert.deepEqual(shownRows(body()), ['reviewer']);
+  assert.equal(countLine(body()), '1 of 4 profiles · matching “sonnet”');
+  await typed(body, 'zzz');
+  assert.equal(noMatch(body()).hidden, false);
+  assert.equal(textOf(byTag(noMatch(body()), 'H3')[0]), 'No profile matches');
+  assert.match(textOf(byTag(noMatch(body()), 'P')[0]), /“zzz”/);
+  await buttonNamed(noMatch(body()), 'Show every profile').click();
+  assert.deepEqual(shownRows(body()).length, 4);
+  assert.equal(countLine(body()), '4 profiles');
+  // Applying one still works exactly as before, from the list the search drew.
+  await byTag(listRows(body()).find((li) => rowName(li) === 'reviewer'), 'BUTTON')[0].click();
+  await settle();
+  assert.deepEqual(asked.filter(([method]) => method === 'apply_profile'), [['apply_profile', { profile: 'reviewer', mode: 'session' }]]);
+  assert.match(textOf(body()), /Using “reviewer” in this session\./);
+});
+
 // The stylesheet.
 const sheetCss = readFileSync(new URL('../app.css', import.meta.url), 'utf8');
 test('icons are boxes, not text: a wrapper can never lift one off its centre', () => {
