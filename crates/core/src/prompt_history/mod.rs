@@ -1,6 +1,15 @@
 //! The composer's prompt history, as in Gentle Shell's terminal: ↑ recalls
 //! the prompts sent before, newest first, and ↓ walks back toward the
 //! newest, then to the draft that was being written. Recalling never sends.
+//!
+//! The store that the Gentle Shell TUI's prompt-history extension reads and
+//! writes keeps its pure rules here as well: `record` (one line of a store
+//! file), `identity` (when two prompts are the same one) and `policy`
+//! (whether prompts are captured at all).
+
+pub mod identity;
+pub mod policy;
+pub mod record;
 
 /// The most prompts a tab remembers.
 pub const LIMIT: usize = 200;
