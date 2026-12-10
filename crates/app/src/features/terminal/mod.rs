@@ -1839,6 +1839,7 @@ struct ShapePaint {
     at: Point<Pixels>,
     color: Hsla,
 }
+
 fn build_frame(
     term: &mut Crosswords<Listener>,
     images: &mut ImageStore,
@@ -3900,6 +3901,11 @@ mod tests {
             ),
             [format!("{escape}_Gi=31;OK{escape}{backslash}")]
         );
+        // The terminal's capabilities, as timg asks for them: kitty's.
+        assert_eq!(
+            replies_to(format!("{escape}P+q544b{escape}{backslash}").as_bytes()),
+            [format!("{escape}P1+r544B=796573{escape}{backslash}")]
+        );
         // The version names Rio, which yazi reads to pick its protocol; the
         // number is the engine's, so only the shape is pinned.
         let version = replies_to(format!("{escape}[>q").as_bytes());
@@ -3923,99 +3929,6 @@ mod tests {
             },
             details: "png · 2×2 · 0 KB".to_string(),
         }
-    }
-
-    /// The wheel scrolls back through history and input returns to the
-    /// prompt, as the pane always did with its 10 000 lines of scrollback.
-    #[test]
-    fn the_wheel_scrolls_back_through_history() {
-        let (cr, lf) = (char::from(13), char::from(10));
-        let mut lines = String::new();
-        for n in 0..10 {
-            lines.push_str(&n.to_string());
-            lines.push(cr);
-            lines.push(lf);
-        }
-        let mut term = term_with(lines.as_bytes());
-        assert_eq!(term.display_offset(), 0);
-        assert_eq!(
-            term.history_size(),
-            7,
-            "the ten lines and the blank one after them leave seven above the screen"
-        );
-        // Three rows up: the last three lines of history come into view, so
-        // the first row shows the line before the screen's.
-        term.scroll_display(Scroll::Delta(3));
-        assert_eq!(term.display_offset(), 3);
-        let mut images = ImageStore::default();
-        let frame = build_frame(
-            &mut term,
-            &mut images,
-            &[],
-            None,
-            point(px(0.), px(0.)),
-            cell(true),
-            true,
-        );
-        let first = frame
-            .batches
-            .iter()
-            .find(|batch| batch.row == 0)
-            .expect("the first row has text");
-        assert_eq!(first.text, "4");
-        // Input jumps back to the prompt; below the screen it stays put.
-        term.scroll_display(Scroll::Bottom);
-        assert_eq!(term.display_offset(), 0);
-        term.scroll_display(Scroll::Delta(-2));
-        assert_eq!(term.display_offset(), 0);
-    }
-
-    /// The pane's cursor is a thin line by default, as the user asked; a
-    /// program's own choice still applies.
-    #[test]
-    fn the_default_cursor_is_a_thin_line() {
-        assert_eq!(term_with(b"").cursor().content, CursorShape::Beam);
-        assert_eq!(
-            term_with(&[char::from(27) as u8, b'[', b'2', b' ', b'q'])
-                .cursor()
-                .content,
-            CursorShape::Block
-        );
-    }
-
-    /// The box-drawing lines #680 leaves to the font (dashed, double and
-    /// diagonal) and the Block Elements are drawn as shapes too, never as
-    /// the font's short glyphs: a TUI's quote bar (`▎`) joins like its borders.
-    #[test]
-    fn the_lines_left_to_the_font_and_block_elements_are_drawn_as_shapes() {
-        let mut term = term_with("┄═╱▎x".as_bytes());
-        let mut images = ImageStore::default();
-        let frame = build_frame(
-            &mut term,
-            &mut images,
-            &[],
-            None,
-            point(px(0.), px(0.)),
-            cell(true),
-            true,
-        );
-        assert_eq!(frame.shapes.len(), 4);
-        assert!(frame.boxes.is_empty(), "none of these is #680's");
-        assert!(
-            frame.batches.iter().all(|batch| batch.text == "x"),
-            "only the letter is text"
-        );
-    }
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn utf8_locale_fallback_only_when_no_locale_is_set() {
-        let empty = Some(std::ffi::OsStr::new(""));
-        let utf8 = Some(std::ffi::OsStr::new("es_ES.UTF-8"));
-        assert!(super::needs_utf8_locale(None, None, None));
-        assert!(super::needs_utf8_locale(empty, None, empty));
-        assert!(!super::needs_utf8_locale(utf8, None, None));
-        assert!(!super::needs_utf8_locale(None, utf8, None));
-        assert!(!super::needs_utf8_locale(None, None, utf8));
     }
 
     #[test]
@@ -4159,6 +4072,100 @@ mod tests {
             }),
             ClipboardPaste::Nothing
         );
+    }
+
+    /// The wheel scrolls back through history and input returns to the
+    /// prompt, as the pane always did with its 10 000 lines of scrollback.
+    #[test]
+    fn the_wheel_scrolls_back_through_history() {
+        let (cr, lf) = (char::from(13), char::from(10));
+        let mut lines = String::new();
+        for n in 0..10 {
+            lines.push_str(&n.to_string());
+            lines.push(cr);
+            lines.push(lf);
+        }
+        let mut term = term_with(lines.as_bytes());
+        assert_eq!(term.display_offset(), 0);
+        assert_eq!(
+            term.history_size(),
+            7,
+            "the ten lines and the blank one after them leave seven above the screen"
+        );
+        // Three rows up: the last three lines of history come into view, so
+        // the first row shows the line before the screen's.
+        term.scroll_display(Scroll::Delta(3));
+        assert_eq!(term.display_offset(), 3);
+        let mut images = ImageStore::default();
+        let frame = build_frame(
+            &mut term,
+            &mut images,
+            &[],
+            None,
+            point(px(0.), px(0.)),
+            cell(true),
+            true,
+        );
+        let first = frame
+            .batches
+            .iter()
+            .find(|batch| batch.row == 0)
+            .expect("the first row has text");
+        assert_eq!(first.text, "4");
+        // Input jumps back to the prompt; below the screen it stays put.
+        term.scroll_display(Scroll::Bottom);
+        assert_eq!(term.display_offset(), 0);
+        term.scroll_display(Scroll::Delta(-2));
+        assert_eq!(term.display_offset(), 0);
+    }
+
+    /// The pane's cursor is a thin line by default, as the user asked; a
+    /// program's own choice still applies.
+    #[test]
+    fn the_default_cursor_is_a_thin_line() {
+        assert_eq!(term_with(b"").cursor().content, CursorShape::Beam);
+        assert_eq!(
+            term_with(&[char::from(27) as u8, b'[', b'2', b' ', b'q'])
+                .cursor()
+                .content,
+            CursorShape::Block
+        );
+    }
+
+    /// The box-drawing lines #680 leaves to the font (dashed, double and
+    /// diagonal) and the Block Elements are drawn as shapes too, never as
+    /// the font's short glyphs: a TUI's quote bar (`▎`) joins like its borders.
+    #[test]
+    fn the_lines_left_to_the_font_and_block_elements_are_drawn_as_shapes() {
+        let mut term = term_with("┄═╱▎x".as_bytes());
+        let mut images = ImageStore::default();
+        let frame = build_frame(
+            &mut term,
+            &mut images,
+            &[],
+            None,
+            point(px(0.), px(0.)),
+            cell(true),
+            true,
+        );
+        assert_eq!(frame.shapes.len(), 4);
+        assert!(frame.boxes.is_empty(), "none of these is #680's");
+        assert!(
+            frame.batches.iter().all(|batch| batch.text == "x"),
+            "only the letter is text"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn utf8_locale_fallback_only_when_no_locale_is_set() {
+        let empty = Some(std::ffi::OsStr::new(""));
+        let utf8 = Some(std::ffi::OsStr::new("es_ES.UTF-8"));
+        assert!(super::needs_utf8_locale(None, None, None));
+        assert!(super::needs_utf8_locale(empty, None, empty));
+        assert!(!super::needs_utf8_locale(utf8, None, None));
+        assert!(!super::needs_utf8_locale(None, utf8, None));
+        assert!(!super::needs_utf8_locale(None, None, utf8));
     }
 
     #[test]
