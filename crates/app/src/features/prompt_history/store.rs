@@ -203,13 +203,17 @@ pub(super) fn entry_line(v: f64, text: &str, ts: Option<f64>) -> String {
 }
 
 /// The valid lines of a store file, oldest first; a file that cannot be
-/// read holds none.
+/// read holds none, and a byte that is not UTF-8 spoils only its line, as
+/// in the extension.
 pub(super) fn read_records(path: &Path) -> Vec<record::Record> {
-    fs::read_to_string(path)
-        .unwrap_or_default()
-        .split('\n')
-        .filter_map(record::parse_line)
-        .collect()
+    records_of(&String::from_utf8_lossy(
+        &fs::read(path).unwrap_or_default(),
+    ))
+}
+
+/// The valid lines of a store file's text, oldest first.
+pub(super) fn records_of(text: &str) -> Vec<record::Record> {
+    text.split('\n').filter_map(record::parse_line).collect()
 }
 
 /// One store file as the readers see it.
@@ -287,19 +291,19 @@ pub(super) fn in_drain_order(files: Vec<StoreFile>) -> Vec<StoreFile> {
     )
 }
 
-/// The files of every project folder. One that cannot be read makes the
-/// whole answer fail; a missing list of projects is simply none.
-fn project_files(root: &Path) -> io::Result<Vec<PathBuf>> {
+/// The files of every project folder; a folder that cannot be read, or a
+/// missing list of projects, holds none.
+fn project_files(root: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(root.join(PROJECTS)) else {
-        return Ok(Vec::new());
+        return Vec::new();
     };
     let mut paths = Vec::new();
     for entry in entries.flatten() {
         if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            paths.extend(jsonl_files(&entry.path())?);
+            paths.extend(jsonl_files(&entry.path()).unwrap_or_default());
         }
     }
-    Ok(paths)
+    paths
 }
 
 /// The carry files beside the global seed (`history-global.jsonl.carry-*`),
@@ -330,7 +334,15 @@ pub(super) fn global_files(root: &Path) -> Vec<StoreFile> {
                 .collect()
         })
         .unwrap_or_default();
-    let mut files = in_drain_order(projects.into_iter().map(|path| read_file(&path)).collect());
+    let mut project_files: Vec<StoreFile> =
+        projects.into_iter().map(|path| read_file(&path)).collect();
+    // Files with the same newest prompt keep the order of their age.
+    project_files.sort_by(|a, b| {
+        b.mtime_ms
+            .partial_cmp(&a.mtime_ms)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut files = in_drain_order(project_files);
     files.extend(in_drain_order(
         carry_paths(root)
             .into_iter()
@@ -357,15 +369,14 @@ pub(super) struct Sweep {
     pub failed: usize,
 }
 
-/// Remove every copy of the prompt with the identity of `text` from the
-/// files of the scope, one rewrite per file. A file that cannot be
-/// listed fails the whole sweep; one that cannot be read or rewritten is
+/// A folder that cannot
+/// be listed holds nothing, a file that cannot be read or rewritten is
 /// counted, and one that is gone is skipped.
-pub(super) fn sweep(root: &Path, scope: Scope, cwd: &Path, text: &str) -> io::Result<Sweep> {
+pub(super) fn sweep(root: &Path, scope: Scope, cwd: &Path, text: &str) -> Sweep {
     let files = match scope {
-        Scope::Project => jsonl_files(&project_dir(root, cwd))?,
+        Scope::Project => jsonl_files(&project_dir(root, cwd)).unwrap_or_default(),
         Scope::Global => {
-            let mut files = project_files(root)?;
+            let mut files = project_files(root);
             files.extend(carry_paths(root));
             let seed = root.join(init::GLOBAL_SEED);
             if seed.is_file() {
@@ -374,7 +385,7 @@ pub(super) fn sweep(root: &Path, scope: Scope, cwd: &Path, text: &str) -> io::Re
             files
         }
     };
-    Ok(sweep_paths(files, &identity::identity(text)))
+    sweep_paths(files, &identity::identity(text))
 }
 
 /// Sweep each file; a missing one is skipped and any other failure counted.
@@ -886,7 +897,7 @@ mod tests {
         fs::write(&untouched, entry_line(1.0, "stay", Some(5.0))).unwrap();
         let before = fs::read(&untouched).unwrap();
 
-        let swept = sweep(&root, Scope::Project, &cwd, "Go").unwrap();
+        let swept = sweep(&root, Scope::Project, &cwd, "Go");
 
         assert_eq!(
             swept,
@@ -1160,5 +1171,60 @@ mod tests {
             [head.as_str(), late.as_str(), "\n"].concat()
         );
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_file_with_an_invalid_byte_still_lists_its_other_lines() {
+        let root = temp("utf8-root");
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("capture.jsonl");
+        let mut bytes = entry_line(1.0, "first", Some(1.0)).into_bytes();
+        bytes.extend_from_slice(b"\"v\":1,\"text\":\"t\xFForn\"\n");
+        bytes.extend_from_slice(entry_line(1.0, "last", Some(2.0)).as_bytes());
+        fs::write(&file, bytes).unwrap();
+
+        let texts: Vec<String> = read_records(&file)
+            .into_iter()
+            .map(|record| record.text)
+            .collect();
+
+        assert_eq!(texts, ["first", "last"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn files_with_the_same_newest_prompt_keep_the_order_of_their_age() {
+        let root = temp("tie-root");
+        for (folder, file, text, age) in [
+            ("a", "one.jsonl", "older file", 10),
+            ("b", "two.jsonl", "newer file", 20),
+        ] {
+            let path = root.join(PROJECTS).join(folder).join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, entry_line(1.0, text, Some(5.0))).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(age))
+                .unwrap();
+        }
+
+        let texts: Vec<String> = global_files(&root)
+            .iter()
+            .map(|file| file.entries[0].text.clone())
+            .collect();
+
+        assert_eq!(texts, ["newer file", "older file"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn two_temporary_names_never_match() {
+        let target = Path::new("/store/registry.json");
+        assert_ne!(
+            crate::features::prompt_history::temp_name(target),
+            crate::features::prompt_history::temp_name(target)
+        );
     }
 }

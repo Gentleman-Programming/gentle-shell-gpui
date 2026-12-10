@@ -398,7 +398,6 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) {
         let notice = match deleted {
-            Deleted::Failed => Some("session.history_panel.delete_failed"),
             Deleted::Absent => None,
             Deleted::Removed { failed, hidden } => match (failed, hidden) {
                 (0, true) => None,
