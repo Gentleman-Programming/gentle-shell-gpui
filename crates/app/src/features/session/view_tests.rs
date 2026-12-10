@@ -6546,7 +6546,10 @@ fn loaded_tool_and_shell_cards_show_their_title_subject_and_line_count(cx: &mut 
         ]);
         cx.notify();
     });
-    // The finished step shows its quiet line; the shell its card.
+    // The turn folds its steps behind one line: unfolding it shows the
+    // finished step's quiet row; the shell keeps its card.
+    assert!(!drawn(cx, "step-row:Run the tests:cargo test"));
+    click(cx, "turn-line-0");
     assert!(drawn(cx, "step-row:Run the tests:cargo test"));
     assert!(drawn(cx, "step-row:Shell:"));
     assert!(drawn(cx, "fold:4 earlier lines"));
@@ -6943,6 +6946,10 @@ fn a_path_the_agent_just_wrote_shows_in_its_answer(cx: &mut TestAppContext) {
         ],
     );
     assert!(drawn(cx, "answer-path-8"), "the answer names the new file");
+    // The finished step folds into the turn's line: unfolding it shows the
+    // card that links its file.
+    assert!(!drawn(cx, "tool-path:./My Folder/upper.txt"));
+    click(cx, "turn-line-0");
     assert!(
         drawn(cx, "tool-path:./My Folder/upper.txt"),
         "the finished write's card links its file"
@@ -7125,6 +7132,9 @@ fn hidden_thinking_leaves_only_the_answer(cx: &mut TestAppContext) {
         });
     };
     redraw(cx);
+    // The turn shows one line over its thoughts: unfolding it shows them.
+    assert!(!drawn(cx, "thinking-0-0"));
+    click(cx, "turn-line-0");
     assert!(drawn(cx, "thinking-0-0") && drawn(cx, "thinking-1-0"));
 
     cx.update(|_, cx| super::thinking_view::set_test_shown(false, cx));
@@ -7605,4 +7615,119 @@ fn an_extension_notify_toasts_and_lights_the_bell_only_when_it_failed(cx: &mut T
         vec![NoticeLevel::Error],
         "and leaves one row behind the bell"
     );
+}
+
+/// A turn's steps and thoughts fold into one quiet line at its foot: the
+/// rows show again on a click, with the line still there.
+#[gpui::test]
+fn a_turn_folds_its_steps_and_thoughts_behind_one_line(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Block, Item, ToolStatus};
+
+    let (view, cx) = rooted_tab(cx);
+    view.update_in(cx, |view, _, cx| {
+        view.transcript.items.push(Item::User {
+            text: "run them".into(),
+            images: Vec::new(),
+        });
+        view.transcript.items.push(Item::Assistant {
+            blocks: vec![Block::Thinking("plan it".into()), Block::ToolCall],
+            streaming: false,
+            error: None,
+        });
+        view.transcript.items.push(Item::Tool {
+            call_id: "t1".into(),
+            name: "bash".into(),
+            args: json!({"command": "cargo test", "description": "Run the tests"}),
+            status: ToolStatus::Done,
+            output: lines(3),
+            images: Vec::new(),
+            details: json!({}),
+            duration_ms: Some(41_000),
+        });
+        view.transcript.items.push(Item::Assistant {
+            blocks: vec![Block::Text("all green".into())],
+            streaming: false,
+            error: None,
+        });
+        view.transcript.touch_all();
+        view.sync_view(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    // Folded, the turn is its line: the thought row and the step's card are
+    // not drawn, and the answer is.
+    assert!(drawn(cx, "turn-line-0"));
+    assert!(!drawn(cx, "thinking-1-0"), "the thought row shows folded");
+    assert!(
+        !drawn(cx, "step-row:Run the tests:cargo test"),
+        "the step's card shows folded"
+    );
+    assert!(drawn(cx, "answer-3-0"), "the answer stays");
+
+    click(cx, "turn-line-0");
+    assert!(drawn(cx, "thinking-1-0"), "the thought row comes back");
+    assert!(
+        drawn(cx, "step-row:Run the tests:cargo test"),
+        "the step's card comes back"
+    );
+    assert!(drawn(cx, "turn-line-0"), "the line stays");
+
+    click(cx, "turn-line-0");
+    assert!(!drawn(cx, "thinking-1-0"));
+    assert!(!drawn(cx, "step-row:Run the tests:cargo test"));
+}
+
+/// The turn's line is the outer layer: a run of steps inside a turn keeps
+/// its own fold, and unfolding the turn alone shows the run's line.
+#[gpui::test]
+fn a_run_inside_a_turn_unfolds_on_its_own(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Block, Item, ToolStatus};
+
+    let (view, cx) = rooted_tab(cx);
+    let step = |call: &str, description: &str, command: &str| Item::Tool {
+        call_id: call.into(),
+        name: "bash".into(),
+        args: json!({"command": command, "description": description}),
+        status: ToolStatus::Done,
+        output: lines(2),
+        images: Vec::new(),
+        details: json!({}),
+        duration_ms: None,
+    };
+    view.update_in(cx, |view, _, cx| {
+        view.transcript.items.push(Item::User {
+            text: "run them".into(),
+            images: Vec::new(),
+        });
+        view.transcript
+            .items
+            .push(step("t1", "Run the tests", "cargo test"));
+        view.transcript.items.push(step("t2", "List files", "ls -la"));
+        view.transcript.items.push(Item::Assistant {
+            blocks: vec![Block::Text("done".into())],
+            streaming: false,
+            error: None,
+        });
+        view.transcript.touch_all();
+        view.sync_view(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(drawn(cx, "turn-line-0"));
+    assert!(!drawn(cx, "step-row:Run the tests:cargo test"));
+
+    // The turn opens: its run still shows its own line, folded.
+    click(cx, "turn-line-0");
+    assert!(drawn(cx, "run-line-1"));
+    assert!(!drawn(cx, "step-row:Run the tests:cargo test"));
+
+    // The run opens: the steps show.
+    click(cx, "run-line-1");
+    assert!(drawn(cx, "step-row:Run the tests:cargo test"));
+    assert!(drawn(cx, "step-row:List files:ls -la"));
 }

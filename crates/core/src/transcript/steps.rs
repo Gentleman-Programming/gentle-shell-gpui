@@ -1,10 +1,11 @@
-//! Runs of finished steps: consecutive tool steps that finished quietly
-//! fold into one summary line ("Read 2 files · Ran 1 command") until a
-//! click shows them.
+//! What a turn did, in the words its one line uses: consecutive tool steps
+//! that finished quietly fold into a summary line ("Read 2 files · Ran 1
+//! command"), and a whole turn folds into one line at its foot until a
+//! click shows the steps and thoughts again.
 
 use std::ops::Range;
 
-use super::{Item, ToolStatus, assistant_visible};
+use super::{Block, Item, ToolStatus, assistant_visible};
 
 /// What a tool step did, for a run's summary line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +48,26 @@ impl StepKind {
             Self::Other => ("session.steps.tool.one", "session.steps.tool.other"),
         };
         if count == 1 { one } else { other }
+    }
+}
+
+/// One part of a turn's line: a kind of step, or the thoughts (one count
+/// for every thinking block of the turn).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnPart {
+    Steps(StepKind),
+    Thoughts,
+}
+
+impl TurnPart {
+    /// The catalog key naming `count` parts of this kind: the singular text
+    /// for one, the plural otherwise.
+    pub fn label_key(self, count: usize) -> &'static str {
+        match self {
+            Self::Steps(kind) => kind.label_key(count),
+            Self::Thoughts if count == 1 => "session.steps.thought.one",
+            Self::Thoughts => "session.steps.thought.other",
+        }
     }
 }
 
@@ -94,6 +115,58 @@ pub fn step_run(items: &[Item], ix: usize, thinking: bool) -> Option<Range<usize
     let end = lo + members.iter().rposition(groupable)? + 1;
     let count = items[start..end].iter().filter(|i| groupable(i)).count();
     (count >= 2 && (start..end).contains(&ix)).then_some(start..end)
+}
+
+/// The turn that holds item `ix`: from the message of yours it answers to
+/// the next one, or to the end of the conversation. What came before the
+/// first message of yours is a turn too.
+pub fn turn_range(items: &[Item], ix: usize) -> Range<usize> {
+    let start = items[..ix.saturating_add(1).min(items.len())]
+        .iter()
+        .rposition(|item| matches!(item, Item::User { .. }))
+        .unwrap_or(0);
+    let end = items[start..]
+        .iter()
+        .skip(1)
+        .position(|item| matches!(item, Item::User { .. }))
+        .map_or(items.len(), |i| start + 1 + i);
+    start..end
+}
+
+/// What the turn did, in first-seen order: each kind of step counted, and
+/// its thinking blocks gathered into one [`TurnPart::Thoughts`]. A thought
+/// counts only while thinking shows ([`assistant_visible`]): one hidden or
+/// empty shows no row to fold, and counts for nothing.
+pub fn turn_summary(items: &[Item], turn: Range<usize>, thinking: bool) -> Vec<(TurnPart, usize)> {
+    let mut counts: Vec<(TurnPart, usize)> = Vec::new();
+    let mut count = |part: TurnPart| match counts.iter_mut().find(|(seen, _)| *seen == part) {
+        Some((_, n)) => *n += 1,
+        None => counts.push((part, 1)),
+    };
+    for item in items.get(turn).unwrap_or_default() {
+        match item {
+            Item::Tool { name, .. } => count(TurnPart::Steps(StepKind::of(name))),
+            Item::Assistant { blocks, .. } => {
+                for block in blocks {
+                    if thinking && matches!(block, Block::Thinking(text) if !text.trim().is_empty())
+                    {
+                        count(TurnPart::Thoughts);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    counts
+}
+
+/// Whether `item` keeps a row of its own inside a turn folded over its steps
+/// and thoughts: everything but the quiet finished steps that fold into the
+/// turn's line (a running, failed or picture-carrying step is what you
+/// watch, the generative-UI card is content) and an assistant message that
+/// shows nothing once its thoughts fold.
+pub fn turn_visible(item: &Item) -> bool {
+    !groupable(item) && assistant_visible(item, false)
 }
 
 /// What the steps in `run` did, counted by kind in first-seen order.
@@ -147,6 +220,32 @@ mod tests {
     fn answer(text: &str) -> Item {
         Item::Assistant {
             blocks: vec![Block::Text(text.into())],
+            streaming: false,
+            error: None,
+        }
+    }
+
+    fn user(text: &str) -> Item {
+        Item::User {
+            text: text.into(),
+            images: Vec::new(),
+        }
+    }
+
+    /// A finished message that only thought: shows nothing once its thoughts
+    /// fold.
+    fn thinks(text: &str) -> Item {
+        Item::Assistant {
+            blocks: vec![Block::Thinking(text.into()), Block::ToolCall],
+            streaming: false,
+            error: None,
+        }
+    }
+
+    /// A finished message that thought and then answered.
+    fn thought_then_answer(text: &str) -> Item {
+        Item::Assistant {
+            blocks: vec![Block::Thinking(text.into()), Block::Text(text.into())],
             streaming: false,
             error: None,
         }
@@ -285,19 +384,20 @@ mod tests {
     fn label_in(
         catalog: &crate::locale::Catalog,
         code: &str,
-        kind: StepKind,
+        part: TurnPart,
         count: usize,
     ) -> String {
         catalog
-            .text(code, kind.label_key(count))
+            .text(code, part.label_key(count))
             .replace("{}", &count.to_string())
     }
 
     #[test]
     fn labels_read_as_sentences() {
         let catalog = crate::locale::Catalog::builtin();
-        let label =
-            |kind: StepKind, count: usize| label_in(&catalog, crate::locale::DEFAULT, kind, count);
+        let label = |kind: StepKind, count: usize| {
+            label_in(&catalog, crate::locale::DEFAULT, TurnPart::Steps(kind), count)
+        };
         assert_eq!(label(StepKind::Read, 2), "Read 2 files");
         assert_eq!(label(StepKind::Read, 1), "Read 1 file");
         assert_eq!(label(StepKind::Search, 3), "Searched 3 times");
@@ -311,12 +411,26 @@ mod tests {
     }
 
     #[test]
+    fn a_turns_thoughts_read_as_a_count() {
+        let catalog = crate::locale::Catalog::builtin();
+        let label = |count: usize| {
+            label_in(&catalog, crate::locale::DEFAULT, TurnPart::Thoughts, count)
+        };
+        assert_eq!(label(1), "1 thought");
+        assert_eq!(label(12), "12 thoughts");
+    }
+
+    #[test]
     fn every_step_kind_counts_in_every_language_instead_of_showing_its_key() {
         let catalog = crate::locale::Catalog::builtin();
+        let parts = KINDS
+            .map(TurnPart::Steps)
+            .into_iter()
+            .chain([TurnPart::Thoughts]);
         for language in crate::locale::LANGUAGES {
-            for kind in KINDS {
+            for part in parts.clone() {
                 for count in [1, 2] {
-                    let key = kind.label_key(count);
+                    let key = part.label_key(count);
                     assert_ne!(
                         catalog.text(language.code(), key),
                         key,
@@ -326,6 +440,93 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_turn_runs_from_a_message_of_yours_to_the_next() {
+        let items = [
+            answer("before"),
+            user("one"),
+            done("read"),
+            calls(),
+            user("two"),
+            done("bash"),
+        ];
+        assert_eq!(turn_range(&items, 1), 1..4);
+        assert_eq!(turn_range(&items, 2), 1..4);
+        assert_eq!(turn_range(&items, 3), 1..4);
+        assert_eq!(turn_range(&items, 4), 4..6);
+        assert_eq!(turn_range(&items, 5), 4..6);
+        // What came before the first message of yours is the first turn.
+        assert_eq!(turn_range(&items, 0), 0..1);
+    }
+
+    #[test]
+    fn a_turn_counts_its_steps_and_thoughts_in_first_seen_order() {
+        let items = [
+            user("go"),
+            thinks("first"),
+            done("bash"),
+            done("read"),
+            done("bash"),
+            thinks("second"),
+            answer("done"),
+        ];
+        assert_eq!(
+            turn_summary(&items, 0..items.len(), true),
+            vec![
+                (TurnPart::Thoughts, 2),
+                (TurnPart::Steps(StepKind::Command), 2),
+                (TurnPart::Steps(StepKind::Read), 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_turn_with_no_activity_has_no_line() {
+        let items = [user("hi"), answer("hello"), user("again"), calls()];
+        assert!(turn_summary(&items, 0..2, true).is_empty());
+        assert!(turn_summary(&items, 2..4, true).is_empty());
+    }
+
+    #[test]
+    fn a_thought_that_shows_nothing_is_not_counted() {
+        let items = [user("go"), thinks("hidden"), thinks("   "), done("bash")];
+        // Hidden, thinking shows no row and counts for nothing.
+        assert_eq!(
+            turn_summary(&items, 0..items.len(), false),
+            vec![(TurnPart::Steps(StepKind::Command), 1)]
+        );
+        // An empty thought has no row to fold either.
+        assert_eq!(
+            turn_summary(&items, 0..items.len(), true),
+            vec![
+                (TurnPart::Thoughts, 1),
+                (TurnPart::Steps(StepKind::Command), 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_folded_turn_keeps_every_row_but_the_quiet_steps_and_the_thoughts() {
+        assert!(!turn_visible(&done("read")));
+        // What you watch, and what is content, keeps its row.
+        assert!(turn_visible(&tool("bash", ToolStatus::Running)));
+        assert!(turn_visible(&tool("bash", ToolStatus::Failed)));
+        assert!(turn_visible(&done(crate::genui::TOOL)));
+        let mut shot = done("browser");
+        if let Item::Tool { images, .. } = &mut shot {
+            images.push(crate::transcript::UserImage::new(
+                "image/png",
+                "AA==".into(),
+            ));
+        }
+        assert!(turn_visible(&shot));
+        assert!(turn_visible(&user("hi")));
+        assert!(turn_visible(&answer("done")));
+        // A message that shows nothing once its thoughts fold keeps no row.
+        assert!(!turn_visible(&thinks("hmm")));
+        assert!(turn_visible(&thought_then_answer("hmm")));
     }
 
     #[test]

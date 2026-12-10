@@ -132,6 +132,9 @@ pub(in crate::features::session) struct TranscriptList {
     /// Each item's size from its content (`gentle_core::scroll::item_weight`),
     /// by transcript index: how the rail sizes rows it hasn't seen.
     weights: Vec<f32>,
+    /// The same, with the item's thoughts taken out: what a row of a turn
+    /// folded over its own thoughts weighs.
+    weights_no_thoughts: Vec<f32>,
     /// Items folded to their quiet one-line step row, by transcript index:
     /// they estimate as [`STEP_LINE_WEIGHT`] instead of their full weight.
     step_collapsed: HashSet<usize>,
@@ -176,7 +179,8 @@ const STEP_LINE_WEIGHT: f32 = 2.;
 /// steps only).
 const ROW_PAD_WEIGHT: f32 = 24. / 17.;
 
-/// How an item inside a run of finished steps renders.
+/// How an item's row renders, inside the layers that fold rows away: a run
+/// of finished steps and, around it, the turn it belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GroupRow {
     /// The run's first step, folded: its row is the run's summary line.
@@ -185,13 +189,27 @@ pub(super) enum GroupRow {
     Open,
     /// Any other item of a folded run: no row at all.
     Hidden,
+    /// Any other item of a turn folded over its steps and thoughts: no row
+    /// at all.
+    TurnHidden,
+    /// Inside a folded turn, the item's own row with its thoughts folded.
+    TurnFolded,
+    /// A folded turn's last row: the item's own row, its thoughts folded,
+    /// and the turn's line under it.
+    TurnFoot,
+    /// The same row with the turn unfolded: its own row and the line.
+    TurnOpen,
+    /// The turn's line alone, on an item whose own row shows nothing.
+    TurnOnly,
 }
 
 /// An item's estimate weight: its content weight, folded to the step-line
 /// weight when its quiet line shows, minus the top padding a step row
-/// that follows another step row drops. Inside a run of finished steps
-/// (`group`), a hidden item weighs nothing and the first step's row is,
-/// or adds, the summary line.
+/// that follows another step row drops. Inside a run of finished steps or
+/// a folded turn (`group`), a hidden item weighs nothing, the run's first
+/// step's row is (or adds) the summary line, and the turn's last row adds
+/// the turn's line. `weight` is the item's own with whatever its turn folds
+/// (its thoughts) already taken out.
 fn item_row_weight(
     weight: Option<f32>,
     step_collapsed: bool,
@@ -206,10 +224,14 @@ fn item_row_weight(
         }
     };
     let base = match group {
-        Some(GroupRow::Hidden) => return 0.,
-        Some(GroupRow::Summary) => STEP_LINE_WEIGHT,
-        Some(GroupRow::Open) => STEP_LINE_WEIGHT + own(),
-        None => own(),
+        Some(GroupRow::Hidden | GroupRow::TurnHidden) => return 0.,
+        // A line of its own: the run's, the turn's, or the turn's over the
+        // step's quiet row.
+        Some(GroupRow::Summary | GroupRow::TurnOnly) => STEP_LINE_WEIGHT,
+        Some(GroupRow::Open | GroupRow::TurnFoot | GroupRow::TurnOpen) => {
+            STEP_LINE_WEIGHT + own()
+        }
+        Some(GroupRow::TurnFolded) | None => own(),
     };
     if tight { base - ROW_PAD_WEIGHT } else { base }
 }
@@ -231,6 +253,7 @@ impl TranscriptList {
             born: HashMap::new(),
             heights: HashMap::new(),
             weights: Vec::new(),
+            weights_no_thoughts: Vec::new(),
             step_collapsed: HashSet::new(),
             step_tight: HashSet::new(),
             groups: HashMap::new(),
@@ -263,6 +286,7 @@ impl TranscriptList {
         self.born.clear();
         self.heights.clear();
         self.weights.clear();
+        self.weights_no_thoughts.clear();
         self.step_collapsed.clear();
         self.step_tight.clear();
         self.groups.clear();
@@ -317,11 +341,18 @@ impl TranscriptList {
             self.row_weights.clear();
             self.row_weights.push(HEADER_WEIGHT);
             self.row_weights.extend((0..self.shape.items).map(|ix| {
+                let group = self.groups.get(&ix).copied();
+                // A turn folded over its thoughts leaves rows without their
+                // room: they weigh what they show.
+                let weights = match group {
+                    Some(GroupRow::TurnFolded | GroupRow::TurnFoot) => &self.weights_no_thoughts,
+                    _ => &self.weights,
+                };
                 item_row_weight(
-                    self.weights.get(ix).copied(),
+                    weights.get(ix).copied(),
                     self.step_collapsed.contains(&ix),
                     self.step_tight.contains(&ix),
-                    self.groups.get(&ix).copied(),
+                    group,
                 )
             }));
             self.row_weights
@@ -376,6 +407,8 @@ impl TranscriptList {
     pub(super) fn prepare(&mut self, items: &[Item], from: usize) {
         self.stale = true;
         self.weights.resize(from.min(items.len()), TAIL_WEIGHT);
+        self.weights_no_thoughts
+            .resize(from.min(items.len()), TAIL_WEIGHT);
         // Items from `from` on are re-derived; the view re-states their fold.
         self.step_collapsed.retain(|&ix| ix < from);
         self.step_tight.retain(|&ix| ix < from);
@@ -385,6 +418,8 @@ impl TranscriptList {
         let changed = items.get(from..).unwrap_or_default();
         for (ix, item) in (from..).zip(changed) {
             self.weights.push(scroll::item_weight(item, self.thinking));
+            self.weights_no_thoughts
+                .push(scroll::item_weight(item, false));
             if follows_step(items, ix, self.thinking) {
                 self.step_tight.insert(ix);
             } else {
@@ -483,6 +518,10 @@ impl TranscriptList {
     pub(super) fn confirm_skill(&mut self, ix: usize, item: &Item, command: &str) {
         if let Some(weight) = self.weights.get_mut(ix) {
             *weight = scroll::item_weight_confirmed(item, Some(command), self.thinking);
+            self.stale = true;
+        }
+        if let Some(weight) = self.weights_no_thoughts.get_mut(ix) {
+            *weight = scroll::item_weight_confirmed(item, Some(command), false);
             self.stale = true;
         }
     }
@@ -602,6 +641,35 @@ mod tests {
         assert_eq!(
             item_row_weight(Some(13.), true, true, Some(GroupRow::Open)),
             2. * STEP_LINE_WEIGHT - ROW_PAD_WEIGHT
+        );
+    }
+
+    #[test]
+    fn a_folded_turn_estimates_as_its_line_and_the_rows_it_leaves() {
+        // The rows a folded turn hides take no room at all.
+        assert_eq!(
+            item_row_weight(Some(13.), false, false, Some(GroupRow::TurnHidden)),
+            0.
+        );
+        // The line alone, on an item whose own row shows nothing.
+        assert_eq!(
+            item_row_weight(Some(13.), false, false, Some(GroupRow::TurnOnly)),
+            STEP_LINE_WEIGHT
+        );
+        // A row the folded turn keeps, weighed with its thoughts already
+        // taken out (the list weighs it with `weights_no_thoughts`).
+        assert_eq!(
+            item_row_weight(Some(4.), false, false, Some(GroupRow::TurnFolded)),
+            4.
+        );
+        // The line sits under the turn's last row, folded or open.
+        assert_eq!(
+            item_row_weight(Some(4.), false, false, Some(GroupRow::TurnFoot)),
+            STEP_LINE_WEIGHT + 4.
+        );
+        assert_eq!(
+            item_row_weight(Some(13.), false, false, Some(GroupRow::TurnOpen)),
+            STEP_LINE_WEIGHT + 13.
         );
     }
 

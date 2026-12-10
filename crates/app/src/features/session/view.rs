@@ -75,9 +75,25 @@ const INPUT: usize = 1;
 const THINKING: usize = 2;
 /// The whole step: a finished tool (or helper) row folds to its quiet line.
 const STEP: usize = 3;
+/// The whole turn: its steps and thoughts fold to one line at its foot.
+const TURN: usize = 4;
+/// The bits a fold key gives its slot, and the shift that lands the item
+/// index above the slot and its sub-key.
+const SLOT_BITS: usize = 3;
+const ITEM_SHIFT: usize = SLOT_BITS + 16;
 
 fn fold_key(ix: usize, sub: usize, slot: usize) -> usize {
-    (ix << 16) | (sub << 2) | slot
+    (ix << ITEM_SHIFT) | (sub << SLOT_BITS) | slot
+}
+
+/// The item index a fold key carries.
+fn fold_item(key: usize) -> usize {
+    key >> ITEM_SHIFT
+}
+
+/// The region a fold key names ([`OUTPUT`], [`STEP`], [`TURN`]…).
+fn fold_slot(key: usize) -> usize {
+    key & ((1 << SLOT_BITS) - 1)
 }
 
 /// The fold key of the skill row of the message you sent at item `ix`: sub 1
@@ -91,6 +107,11 @@ pub(in crate::features::session) fn skill_key(ix: usize) -> usize {
 /// (sub 1 keeps it apart from the step's own fold).
 fn group_key(start: usize) -> usize {
     fold_key(start, 1, STEP)
+}
+
+/// The fold key of the turn that starts at item `start`.
+fn turn_key(start: usize) -> usize {
+    fold_key(start, 0, TURN)
 }
 
 /// Lines of a collapsed tool input and output.
@@ -928,9 +949,9 @@ impl SessionView {
             self.expanded.insert(key);
         }
         // Fold keys carry their item index.
-        let ix = key >> 16;
+        let ix = fold_item(key);
         // A whole-step fold changes the row's estimate too.
-        if key & 3 == STEP
+        if fold_slot(key) == STEP
             && let Some(item) = self.transcript.items.get(ix)
         {
             let collapsed = self.step_collapsed(ix, item);
@@ -952,13 +973,28 @@ impl SessionView {
         cx.notify();
     }
 
-    /// Tell the list how the items of every run of finished steps that
-    /// touches `range` render: a folded run shows only its summary line
-    /// (at its first step), an unfolded one the line above its steps; items
-    /// outside runs render as themselves. Returns the items whose rows
-    /// changed, each touched run whole.
+    /// Fold or unfold the turn that starts at `start`: a folded turn keeps
+    /// one line at its foot, unfolded its steps and thoughts show under it.
+    fn toggle_turn(&mut self, start: usize, cx: &mut Context<Self>) {
+        let key = turn_key(start);
+        if !self.expanded.remove(&key) {
+            self.expanded.insert(key);
+        }
+        if let Some(changed) = self.sync_groups(start..start + 1) {
+            self.list.remeasure_items(changed);
+        }
+        cx.notify();
+    }
+
+    /// Tell the list how the items of every turn, and of every run of
+    /// finished steps inside an unfolded turn, that touches `range` render:
+    /// a folded turn keeps one line at its foot and a folded run one line at
+    /// its first step, everything else inside them renders nothing, and
+    /// everything outside them renders as itself. Returns the items whose
+    /// rows changed, each touched turn whole.
     fn sync_groups(&mut self, range: Range<usize>) -> Option<Range<usize>> {
         let items = &self.transcript.items;
+        let thinking = self.list.thinking();
         let mut changed: Option<Range<usize>> = None;
         let mut mark = |span: Range<usize>| {
             changed = Some(match changed.take() {
@@ -968,28 +1004,48 @@ impl SessionView {
         };
         let mut ix = range.start;
         while ix < range.end {
-            let Some(run) = steps::step_run(items, ix, self.list.thinking()) else {
-                if self.list.set_group(ix, None) {
-                    mark(ix..ix + 1);
-                }
-                ix += 1;
-                continue;
-            };
-            let open = self.expanded.contains(&group_key(run.start));
+            let turn = steps::turn_range(items, ix);
+            // Only a turn with steps or thoughts to say has a line: every
+            // other shows its rows as they always did.
+            let line = !steps::turn_summary(items, turn.clone(), thinking).is_empty();
+            let folded = line && !self.expanded.contains(&turn_key(turn.start));
+            // The turn's line hangs under its last row: the last step or
+            // thought it leaves, or — its own rows all folded — the turn's
+            // last item.
+            let anchor = turn
+                .clone()
+                .rev()
+                .find(|&member| steps::turn_visible(&items[member]))
+                .unwrap_or(turn.end - 1);
             let mut touched = false;
-            for member in run.clone() {
-                let group = match (member == run.start, open) {
-                    (true, false) => Some(GroupRow::Summary),
-                    (true, true) => Some(GroupRow::Open),
-                    (false, false) => Some(GroupRow::Hidden),
-                    (false, true) => None,
-                };
-                touched |= self.list.set_group(member, group);
+            let mut member = turn.start;
+            while member < turn.end {
+                match steps::step_run(items, member, thinking).filter(|_| !folded) {
+                    Some(run) => {
+                        let open = self.expanded.contains(&group_key(run.start));
+                        for step in run.clone() {
+                            let row = match (step == run.start, open) {
+                                (true, false) => Some(GroupRow::Summary),
+                                (true, true) => Some(GroupRow::Open),
+                                (false, false) => Some(GroupRow::Hidden),
+                                (false, true) => None,
+                            };
+                            let row = turn_row(items, line, folded, anchor, step, row);
+                            touched |= self.list.set_group(step, row);
+                        }
+                        member = run.end;
+                    }
+                    None => {
+                        let row = turn_row(items, line, folded, anchor, member, None);
+                        touched |= self.list.set_group(member, row);
+                        member += 1;
+                    }
+                }
             }
             if touched {
-                mark(run.clone());
+                mark(turn.clone());
             }
-            ix = run.end;
+            ix = turn.end.max(ix + 1);
         }
         changed
     }
@@ -999,6 +1055,16 @@ impl SessionView {
     /// a click flips whichever it was (the key inverts the default).
     fn step_collapsed(&self, ix: usize, item: &Item) -> bool {
         gentle_core::transcript::step_folded(item, self.expanded.contains(&fold_key(ix, 0, STEP)))
+    }
+
+    /// Whether item `ix`'s thinking rows show: thinking is on, and the turn
+    /// it belongs to is not folded over its own thoughts.
+    fn shows_thoughts(&self, ix: usize) -> bool {
+        self.list.thinking()
+            && !matches!(
+                self.list.group(ix),
+                Some(GroupRow::TurnFolded | GroupRow::TurnFoot)
+            )
     }
 
     // ── Empty and error states ─────────────────────────────────────────────
@@ -1340,7 +1406,8 @@ impl SessionView {
                 let text_alpha = settle.map_or(1., |k| k * k * (3. - 2. * k));
                 let mut thinking_live = false;
                 // Hidden thinking takes no room; "Working…" shows meanwhile.
-                let show_thinking = self.list.thinking();
+                // A turn folded over its thoughts folds them here too.
+                let show_thinking = self.shows_thoughts(ix);
                 // The answer starts a step away from the thought before it,
                 // so the eye finds where to begin reading.
                 let mut after_thought = false;
@@ -2335,6 +2402,7 @@ impl SessionView {
             .collect();
         h_flex()
             .id(("run", start))
+            .debug_selector(move || format!("run-line-{start}"))
             .w_full()
             .px_3()
             .py_2()
@@ -2374,6 +2442,96 @@ impl SessionView {
             )
     }
 
+    /// The turn's line: one quiet row at the foot of the turn, like a run's,
+    /// saying what its steps and thoughts did (`+ Ran 3 commands, 2
+    /// thoughts, Read 1 file`) and how long they took. A click folds or
+    /// unfolds the turn's rows.
+    fn turn_line(&self, start: usize, open: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let items = &self.transcript.items;
+        let turn = steps::turn_range(items, start);
+        let said: Vec<String> = steps::turn_summary(items, turn.clone(), self.list.thinking())
+            .into_iter()
+            .map(|(part, count)| {
+                language::text(cx, part.label_key(count)).replace("{}", &count.to_string())
+            })
+            .collect();
+        let took = self.turn_took(&turn);
+        h_flex()
+            .id(("turn", start))
+            .debug_selector(move || format!("turn-line-{start}"))
+            .w_full()
+            .px_3()
+            .py_2()
+            .gap_2()
+            .min_w_0()
+            .cursor_pointer()
+            .rounded_lg()
+            .hover(|s| s.bg(ui::surface_hover()))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_turn(start, cx)))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .gap_2()
+                    .whitespace_nowrap()
+                    .text_size(rems(13. / 16.))
+                    .child(div().text_color(ui::faint()).child("+"))
+                    .child(div().text_color(ui::muted()).child(said.join(", "))),
+            )
+            .when_some(took, |this, took| {
+                this.child(div().text_color(ui::faint()).child("·"))
+                    .child(
+                        div()
+                            .font_family(ui::mono())
+                            .text_size(ui::code_rems(11.))
+                            .text_color(ui::faint())
+                            .child(ui::format_duration(took.as_millis() as u64)),
+                    )
+            })
+            .child(
+                Icon::new(if open {
+                    IconName::ChevronUp
+                } else {
+                    IconName::ChevronDown
+                })
+                .xsmall()
+                .text_color(ui::faint()),
+            )
+    }
+
+    /// How long the turn spent working: its tools' and its thoughts' times
+    /// added up, as many as are known. `None` when none is — a conversation
+    /// loaded from a file carries no times, and the line then shows none
+    /// instead of a `0s`.
+    fn turn_took(&self, turn: &Range<usize>) -> Option<Duration> {
+        let items = &self.transcript.items;
+        let mut took = Duration::ZERO;
+        for ix in turn.clone() {
+            match &items[ix] {
+                Item::Tool {
+                    status,
+                    duration_ms,
+                    ..
+                } => took += self.tool_duration(ix, *status, *duration_ms).unwrap_or_default(),
+                Item::Assistant { blocks, .. } => {
+                    for (block_ix, block) in blocks.iter().enumerate() {
+                        if matches!(block, Block::Thinking(_)) {
+                            took += self
+                                .live
+                                .thinking
+                                .get(&(ix, block_ix))
+                                .map(Span::elapsed)
+                                .unwrap_or_default();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        (!took.is_zero()).then_some(took)
+    }
+
     /// One row of the transcript list; `cx.processor` calls it for the
     /// rows on screen (and in the overdraw) only.
     fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -2400,9 +2558,10 @@ impl SessionView {
             }
             Row::Item(i) => {
                 // A folded run of finished steps shows only its summary
-                // line, at its first step: the others render no row.
+                // line, at its first step, and a folded turn only its line
+                // at its foot: the items they hide render no row.
                 let group = self.list.group(i);
-                if group == Some(GroupRow::Hidden) {
+                if matches!(group, Some(GroupRow::Hidden | GroupRow::TurnHidden)) {
                     return div().into_any_element();
                 }
                 self.ensure_markdown(i, cx);
@@ -2412,24 +2571,40 @@ impl SessionView {
                 // A finished assistant message with nothing to show (it only
                 // announced tool calls, or only thought while thinking is
                 // hidden) renders no row at all: no padding, no gap, and a
-                // run of steps flows across it.
-                if !assistant_visible(item, self.list.thinking()) {
-                    return div().into_any_element();
-                }
-                let element = match group {
-                    Some(GroupRow::Summary) => self.run_line(i, false, cx).into_any_element(),
-                    // Unfolded: the summary line above the first step.
-                    Some(GroupRow::Open) => v_flex()
-                        .w_full()
-                        .when(!self.step_collapsed(i, item), |d| d.gap(rems(8. / 16.)))
-                        .child(self.run_line(i, true, cx))
-                        .child(self.render_item(i, item, narrow, cx))
-                        .into_any_element(),
-                    _ => self.render_item(i, item, narrow, cx),
+                // run of steps flows across it. Inside a turn that keeps the
+                // item, its own row is what the turn leaves showing.
+                let own_row = match group {
+                    Some(GroupRow::TurnOnly) => false,
+                    Some(GroupRow::TurnFolded | GroupRow::TurnFoot | GroupRow::TurnOpen) => true,
+                    _ => assistant_visible(item, self.list.thinking()),
                 };
+                let mut column = v_flex().w_full();
+                if own_row {
+                    let own = match group {
+                        Some(GroupRow::Summary) => self.run_line(i, false, cx).into_any_element(),
+                        // Unfolded: the summary line above the first step.
+                        Some(GroupRow::Open) => v_flex()
+                            .w_full()
+                            .when(!self.step_collapsed(i, item), |d| d.gap(rems(8. / 16.)))
+                            .child(self.run_line(i, true, cx))
+                            .child(self.render_item(i, item, narrow, cx))
+                            .into_any_element(),
+                        _ => self.render_item(i, item, narrow, cx),
+                    };
+                    column = column.child(own);
+                }
+                // The turn's line sits at its foot, on its last row.
+                if matches!(
+                    group,
+                    Some(GroupRow::TurnFoot | GroupRow::TurnOpen | GroupRow::TurnOnly)
+                ) {
+                    let start = steps::turn_range(&self.transcript.items, i).start;
+                    let open = self.expanded.contains(&turn_key(start));
+                    column = column.child(self.turn_line(start, open, cx));
+                }
                 // Keyed by index: items animate in once, never again.
                 self.list
-                    .appear(("item", i), now, div().w_full().child(element))
+                    .appear(("item", i), now, div().w_full().child(column))
             }
             Row::Tail(Tail::PendingBubble(base)) => {
                 let Some(pending) = &self.live.pending else {
@@ -2494,10 +2669,19 @@ impl SessionView {
                 // A run's summary line is a quiet line: the row starts with
                 // it, and a folded run ends with it.
                 let group = |ix: usize| self.list.group(ix);
-                let card_top = group(i).is_none() && open(i);
-                let card_bottom = |ix: usize| {
-                    !matches!(group(ix), Some(GroupRow::Summary | GroupRow::Hidden)) && open(ix)
+                let shows_card = |ix: usize| {
+                    !matches!(
+                        group(ix),
+                        Some(
+                            GroupRow::Summary
+                                | GroupRow::Hidden
+                                | GroupRow::TurnHidden
+                                | GroupRow::TurnOnly
+                        )
+                    )
                 };
+                let card_top = shows_card(i) && open(i);
+                let card_bottom = |ix: usize| shows_card(ix) && open(ix);
                 let thinking = self.list.thinking();
                 let previous = items[..i]
                     .iter()
@@ -3081,6 +3265,37 @@ fn follows_step(items: &[Item], ix: usize, thinking: bool) -> bool {
         .rev()
         .find(|item| assistant_visible(item, thinking))
         .is_some_and(is_step)
+}
+
+/// How item `member` of a turn renders, given what the run layer says about
+/// it ([`GroupRow`]): a turn with something to say (`line`) keeps one line
+/// at its foot and, folded, the rows it doesn't hide; the line always rides
+/// the row of the turn's last shown item (`anchor`) — under its own row, or
+/// alone when the run it belongs to folds that row away.
+fn turn_row(
+    items: &[Item],
+    line: bool,
+    folded: bool,
+    anchor: usize,
+    member: usize,
+    run: Option<GroupRow>,
+) -> Option<GroupRow> {
+    if folded {
+        let shows = steps::turn_visible(&items[member]);
+        return Some(match (member == anchor, shows) {
+            (true, true) => GroupRow::TurnFoot,
+            (true, false) => GroupRow::TurnOnly,
+            (false, true) => GroupRow::TurnFolded,
+            (false, false) => GroupRow::TurnHidden,
+        });
+    }
+    if !line || member != anchor {
+        return run;
+    }
+    Some(match run {
+        Some(GroupRow::Hidden) => GroupRow::TurnOnly,
+        _ => GroupRow::TurnOpen,
+    })
 }
 
 /// The card data of a tool or shell item.
@@ -4405,6 +4620,9 @@ mod tests {
             view.sync_view(cx);
             assert_eq!(built(view, tool), None, "not built when loaded");
             assert_eq!(built(view, shell), None, "not built when loaded");
+            // The turn folds its finished steps behind one line: unfolding
+            // it draws their rows, their cards built then.
+            view.toggle_turn(0, cx);
             cx.notify();
         });
         cx.run_until_parked();
