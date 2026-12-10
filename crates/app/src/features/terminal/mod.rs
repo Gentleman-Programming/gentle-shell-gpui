@@ -2552,6 +2552,13 @@ fn paint_frame(
     }
 }
 
+/// The card's header line: the catalog's text with the picture's number and
+/// pixel size filled in.
+fn image_card_header(text: &str, number: usize, natural: (usize, usize)) -> String {
+    text.replace("{index}", &number.to_string())
+        .replace("{width}", &natural.0.to_string())
+        .replace("{height}", &natural.1.to_string())
+}
 /// The card of a pasted picture while the pointer rests on its path: its
 /// header line over the whole picture, next to the path.
 fn paint_card(
@@ -2567,11 +2574,10 @@ fn paint_card(
         return;
     };
     let image = picture_size(picture.natural, pane.size);
-    let header = format!(
-        "[Image#{}] png · {}×{}",
+    let header = image_card_header(
+        &language::text(cx, "terminal.image_card.header"),
         picture.index + 1,
-        picture.natural.0,
-        picture.natural.1
+        picture.natural,
     );
     let header_width = px(header.chars().count() as f32 * f32::from(frame.cell.width));
     let card = card_bounds(
@@ -2860,8 +2866,8 @@ mod tests {
         BACKSLASH, CellMetrics, ClipboardPaste, DEFAULT_CURSOR, DecodedImage, Frame, Geometry,
         ImageLayer, ImagePaint, ImageStore, Listener, PastedImage, PathSpan, SCROLLBACK_LINES,
         TempImages, bgra_pixels, build_frame, card_bounds, clipboard_paste, hovered_path,
-        pasted_paths_text, path_spans, picture_size, render_image, same_advance, save_images,
-        windows_argv,
+        image_card_header, pasted_paths_text, path_spans, picture_size, render_image, same_advance,
+        save_images, windows_argv,
     };
     use gpui_kit::{Bounds, ClipboardEntry, ClipboardItem, point, px, size};
     use rio_vt::ansi::CursorShape;
@@ -4368,6 +4374,19 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The card's header is the catalog's text with the picture's number
+    /// and pixel size filled in, whatever each language writes there.
+    #[test]
+    fn the_image_card_header_is_filled_from_the_catalog_text() {
+        assert_eq!(
+            image_card_header("[Image#{index}] png · {width}×{height}", 1, (1200, 800)),
+            "[Image#1] png · 1200×800"
+        );
+        assert_eq!(
+            image_card_header("[Imagen#{index}] png · {width}×{height}", 3, (64, 64)),
+            "[Imagen#3] png · 64×64"
+        );
+    }
     #[test]
     fn mouse_positions_map_to_clamped_cells() {
         let geometry = Geometry {

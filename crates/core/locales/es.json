@@ -2542,6 +2542,7 @@
   "terminal.relay.ending": "Finalizando terminal…",
   "terminal.relay.detached": "Desconectada",
   "terminal.exited": "El proceso terminó",
+  "terminal.image_card.header": "[Imagen#{index}] png · {width}×{height}",
   "browser.take_over": "Tomar el control",
   "browser.take_over_tip": "Un agente está manejando esta página · recupérala",
   "browser.profile_tip": "Donde esta página guarda sus cookies y sesiones",
