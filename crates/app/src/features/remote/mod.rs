@@ -417,6 +417,13 @@ impl Remote {
         self.machines.host.as_deref()
     }
 
+    pub(crate) fn host_offer_for(
+        &self,
+        machine: &Machine,
+    ) -> gentle_core::remote_machines::HostOffer {
+        self.machines.host_offer_for(machine)
+    }
+
     /// How this machine's server says phone access stands; `None` while the
     /// server isn't connected.
     pub fn web(&self) -> Option<&wire::WebStatus> {

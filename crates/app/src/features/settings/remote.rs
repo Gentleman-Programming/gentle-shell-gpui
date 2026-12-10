@@ -992,7 +992,7 @@ impl SettingsView {
                     .collect();
                 let open_error = machine.open_error.clone();
                 let host = HostPart {
-                    offer: machine.host_offer(),
+                    offer: state.host_offer_for(machine),
                     is_host: state.host() == Some(machine.saved.fingerprint.as_str()),
                 };
                 (

@@ -561,6 +561,66 @@ fn a_local_server_starts_answers_and_stops() {
     assert!(state.output("status").starts_with("not running"));
 }
 
+#[test]
+fn phone_access_serves_on_ipv4_loopback_and_stops_when_disabled() {
+    use pi_rpc::remote::relay;
+    use std::io::{Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream};
+
+    let state = State::new("phone-access");
+    let port = TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut start = state.command("start");
+    start.arg(format!("--web={port}")).arg("--web-local");
+    let output = finish(start).expect("start returned");
+    assert!(output.status.success(), "{output:?}");
+    let (client, _) = relay_client(&state);
+    client.send(&relay::web(Some(false))).unwrap();
+    loop {
+        if let Some(web) = relay::WebStatus::parse(&receive(&client)) {
+            assert!(!web.on);
+            break;
+        }
+    }
+    client.send(&relay::make_host(&[])).unwrap();
+    client.send(&relay::web(Some(true))).unwrap();
+    let prefix = loop {
+        if let Some(web) = relay::WebStatus::parse(&receive(&client))
+            && web.on
+            && !web.prefix.is_empty()
+        {
+            assert_eq!(web.error, None);
+            break web.prefix;
+        }
+    };
+    let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    socket.set_read_timeout(Some(DEADLINE)).unwrap();
+    write!(
+        socket,
+        "GET /{prefix}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(
+        TcpStream::connect(("127.0.0.2", port)).is_err(),
+        "listener must not bind all IPv4 addresses"
+    );
+    client.send(&relay::web(Some(false))).unwrap();
+    loop {
+        if let Some(web) = relay::WebStatus::parse(&receive(&client))
+            && !web.on
+        {
+            break;
+        }
+    }
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+}
+
 /// Windows: another account can reach the loopback port, but without the
 /// token in the account's `server.port` it is never served.
 #[cfg(windows)]

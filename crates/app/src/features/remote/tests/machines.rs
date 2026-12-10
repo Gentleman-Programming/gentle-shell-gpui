@@ -531,7 +531,6 @@ fn the_last_add_replaces_the_outcome_before_it(cx: &mut TestAppContext) {
 
 /// Make host: the machine list kept by one machine, read and changed
 /// through it. Its servers are played by the test over socket pairs.
-#[cfg(unix)]
 mod host_role {
     use super::super::super::make_host;
     use super::*;
@@ -540,9 +539,11 @@ mod host_role {
     fn recorded() -> (Connection, std::sync::mpsc::Receiver<serde_json::Value>) {
         use std::io::BufRead as _;
 
-        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let theirs = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (ours, _) = listener.accept().unwrap();
         let connection =
-            Connection::plain(pi_rpc::remote::Stream::Unix(ours), "here".into()).unwrap();
+            Connection::plain(pi_rpc::remote::Stream::Tcp(ours), "here".into()).unwrap();
         let (sent, received) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for line in std::io::BufReader::new(theirs).lines() {
@@ -655,6 +656,7 @@ mod host_role {
     /// This machine made host while it has no address the other computers
     /// reach (not on the tailnet): the previous host isn't sent a bare
     /// host name to step down to, and the person is told why.
+    #[cfg(unix)]
     #[gpui_kit::test]
     fn this_machine_made_host_off_the_tailnet_says_the_previous_host_stays(
         cx: &mut TestAppContext,
@@ -864,6 +866,44 @@ mod host_role {
         });
         assert_eq!(names(cx), ["home"]);
         assert_eq!(saved(&scratch), [home]);
+    }
+
+    #[gpui_kit::test]
+    fn windows_first_host_action_sends_only_without_other_servers(cx: &mut TestAppContext) {
+        let scratch = Scratch::new("windows-first-host-action");
+        start(&scratch, cx);
+        let (connection, from_windows) = recorded();
+        let hello = json!({"type": "hello", "version": 1, "os": "windows"});
+        let key = remote_machines::THIS_MACHINE;
+        cx.update(|cx| {
+            super::super::super::serve_machine(
+                Saved::this_machine(),
+                connection,
+                &hello,
+                Vec::new(),
+                cx,
+            )
+        });
+        let offline = Saved::over_ssh(&remote_machines::SshAddress::parse("me@offline").unwrap());
+        save_machines(&scratch, std::slice::from_ref(&offline));
+        assert!(cx.update(|cx| make_host(key, cx)).is_err());
+        assert_eq!(sent(&from_windows, "make_host"), None);
+        assert_eq!(saved(&scratch), vec![offline.clone()]);
+
+        save_machines(&scratch, &[]);
+        let remembered = scratch.0.join("remote/machines-host");
+        std::fs::write(&remembered, &offline.fingerprint).unwrap();
+        assert!(cx.update(|cx| make_host(key, cx)).is_err());
+        assert_eq!(sent(&from_windows, "make_host"), None);
+        assert_eq!(
+            std::fs::read_to_string(&remembered).unwrap(),
+            offline.fingerprint
+        );
+        std::fs::remove_file(remembered).unwrap();
+
+        cx.update(|cx| make_host(key, cx)).unwrap();
+        let request = sent(&from_windows, "make_host").expect("first host request");
+        assert_eq!(request["machines"], json!([]));
     }
 
     #[gpui_kit::test]

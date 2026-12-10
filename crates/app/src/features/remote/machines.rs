@@ -177,6 +177,7 @@ pub(super) struct Machines {
 /// A machine asked to be the host, and the previous host (its name and
 /// connection) to step down to it, at its address when it has one.
 struct Making {
+    windows_first_host: bool,
     name: String,
     fingerprint: String,
     id: String,
@@ -294,6 +295,24 @@ impl Machines {
             }
         }
         self.host = host;
+    }
+
+    pub(crate) fn host_offer_for(&self, machine: &Machine) -> HostOffer {
+        let can_be_first_host = machine.saved.is_this_machine()
+            && machine.os.as_deref() == Some("windows")
+            && self.host.is_none()
+            && self.making.is_none()
+            && !self.adding
+            && self.dir.as_deref().is_some_and(|dir| {
+                std::fs::symlink_metadata(dir.join(HOST_FILE))
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                    && read(dir, FILE).is_ok_and(|list| !has_other_server(&list))
+            });
+        remote_machines::host_offer_with_first_host(
+            &machine.saved,
+            machine.os.as_deref(),
+            can_be_first_host,
+        )
     }
 
     /// The connection to the host, while it is up.
@@ -1237,7 +1256,7 @@ pub fn make_host(fingerprint: &str, cx: &mut App) -> Result<(), String> {
         .iter()
         .find(|machine| machine.saved.fingerprint == fingerprint)
         .ok_or(GONE)?;
-    match target.host_offer() {
+    match machines.host_offer_for(target) {
         HostOffer::Offered => {}
         HostOffer::Windows => {
             return Err(language::text(cx, "settings.remote.machines.host_windows"));
@@ -1252,6 +1271,11 @@ pub fn make_host(fingerprint: &str, cx: &mut App) -> Result<(), String> {
         Some(dir) => read(dir, FILE)?,
         None => Vec::new(),
     };
+    let windows_first_host =
+        target.saved.is_this_machine() && target.os.as_deref() == Some("windows");
+    if windows_first_host && has_other_server(&list) {
+        return Err(language::text(cx, "settings.remote.machines.host_windows"));
+    }
     let previous = machines
         .host
         .as_deref()
@@ -1272,6 +1296,7 @@ pub fn make_host(fingerprint: &str, cx: &mut App) -> Result<(), String> {
         .map_err(|err| format!("{err:#}"))?;
     let fingerprint = fingerprint.to_string();
     machines.making = Some(Making {
+        windows_first_host,
         name,
         fingerprint,
         id,
@@ -1994,6 +2019,18 @@ fn pair(link: &str, device: &str, cx: &mut App) {
 /// Add the machine at `address` (SSH, or `tailscale://`), which runs
 /// `gentle-shell-server`, once this computer reaches it.
 fn add_server(address: &ServerAddress, cx: &mut App) {
+    if cx
+        .global::<Remote>()
+        .machines
+        .making
+        .as_ref()
+        .is_some_and(|making| making.windows_first_host)
+    {
+        let error = language::text(cx, "settings.remote.machines.host_promotion_pending");
+        cx.global_mut::<Remote>().machines.add_error = Some(error);
+        cx.refresh_windows();
+        return;
+    }
     let machines = &mut cx.global_mut::<Remote>().machines;
     if machines.adding {
         return;
@@ -2161,6 +2198,22 @@ pub fn rename(fingerprint: &str, name: &str, cx: &mut App) -> Result<(), &'stati
 }
 
 /// The machines saved in `file`; none when it doesn't exist yet.
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn offline_configured_server_blocks_windows_first_host() {
+    assert!(!has_other_server(&[]));
+    assert!(!has_other_server(&[Saved::this_machine()]));
+    for address in ["me@other", "tailscale://other"] {
+        let saved = ServerAddress::parse(address).unwrap().machine();
+        assert!(has_other_server(&[Saved::this_machine(), saved]));
+    }
+}
+
+fn has_other_server(list: &[Saved]) -> bool {
+    list.iter()
+        .any(|machine| machine.is_server() && !machine.is_this_machine())
+}
+
 fn read(dir: &Path, file: &str) -> Result<Vec<Saved>, String> {
     let path = dir.join(file);
     match std::fs::read_to_string(&path) {
