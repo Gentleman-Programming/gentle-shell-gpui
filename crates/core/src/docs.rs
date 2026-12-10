@@ -71,6 +71,32 @@ impl Report {
     }
 }
 
+/// The Markdown files under a folder's `docs/`, as `/`-separated paths
+/// relative to the folder (`docs/adr/0001-x.md`, as the report names them),
+/// in path order. `list` lists one of its folders, named the same way
+/// (`docs`, `docs/adr`): each entry's name and whether it is a folder;
+/// `None` when it can't be read, which leaves it out. The same walk reads
+/// this computer's disk and another machine's.
+pub fn markdown_files(mut list: impl FnMut(&str) -> Option<Vec<(String, bool)>>) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut folders = vec!["docs".to_string()];
+    while let Some(folder) = folders.pop() {
+        for (name, is_dir) in list(&folder).unwrap_or_default() {
+            let path = format!("{folder}/{name}");
+            if is_dir {
+                folders.push(path);
+            } else if name
+                .rsplit_once('.')
+                .is_some_and(|(stem, extension)| !stem.is_empty() && extension == "md")
+            {
+                found.push(path);
+            }
+        }
+    }
+    found.sort_by(|a, b| a.split('/').cmp(b.split('/')));
+    found
+}
+
 /// `title:` from a document's front matter, if it has one.
 pub fn title(text: &str) -> Option<&str> {
     let body = text.strip_prefix("---")?.trim_start_matches(['\r', '\n']);
@@ -103,6 +129,37 @@ mod tests {
         assert_eq!(report.standing("docs/d.md"), Standing::Current);
         assert_eq!(report.about("docs/a.md").count(), 2);
         assert!(Report::parse("docs-check: not json").is_none());
+    }
+
+    #[test]
+    fn the_documents_are_every_markdown_file_under_docs() {
+        let tree = |folder: &str| -> Option<Vec<(String, bool)>> {
+            let entries: &[(&str, bool)] = match folder {
+                "docs" => &[
+                    ("a.md", false),
+                    ("a", true),
+                    ("a-b.md", false),
+                    ("notes.txt", false),
+                    (".md", false),
+                    ("gone", true),
+                ],
+                "docs/a" => &[("x.md", false), ("deep", true)],
+                "docs/a/deep" => &[("y.md", false)],
+                _ => return None,
+            };
+            Some(entries.iter().map(|(n, d)| (n.to_string(), *d)).collect())
+        };
+        // Folders sort by name before what only starts like them.
+        assert_eq!(
+            markdown_files(tree),
+            [
+                "docs/a/deep/y.md",
+                "docs/a/x.md",
+                "docs/a-b.md",
+                "docs/a.md"
+            ]
+        );
+        assert!(markdown_files(|_| None).is_empty());
     }
 
     #[test]

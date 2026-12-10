@@ -1228,18 +1228,79 @@ impl Workspace {
         self.show_overlay(Overlay::Settings(view), subscription, window, cx);
     }
 
-    /// Where an open agent tab found the docs skill, if any did.
-    pub(super) fn docs_skill_dir(&self, cx: &App) -> Option<PathBuf> {
+    /// Where an open agent tab on `machine` (its key; `None`: this
+    /// computer) found the docs skill, if any did: another machine's
+    /// agents' skill is never this computer's, nor the other way round.
+    pub(super) fn docs_skill_dir(&self, machine: Option<&str>, cx: &App) -> Option<PathBuf> {
         self.active_session()
             .into_iter()
             .chain(self.sessions())
-            .find_map(|s| s.read(cx).skill_dir(crate::features::docs::SKILL))
+            .find_map(|s| {
+                let s = s.read(cx);
+                let on = s.remote_session().map(|at| at.machine.as_str());
+                gentle_core::remote_machines::same_machine(on, machine)
+                    .then(|| s.skill_dir(crate::features::docs::SKILL))
+                    .flatten()
+            })
+    }
+
+    /// Where Architecture docs acts: the focused pane's other machine and
+    /// its folder there (a diff, file or shell of that machine prefers the
+    /// shown tab's session folder on it, as Files does), or the focused
+    /// agent's session folder on its machine; else the workspace's root
+    /// here. Why not: the name of the machine the focused pane works on,
+    /// whose folder there isn't known; it never falls back to this
+    /// computer.
+    fn docs_folder(&self, cx: &App) -> Result<crate::features::git::Folder, String> {
+        let here = || crate::features::git::Folder::here(self.root());
+        let Some(pane) = self.focused_pane().and_then(|id| self.panes.get(&id)) else {
+            return Ok(here());
+        };
+        if let Some(folder) = pane.machine_folder(cx) {
+            let tabs = folder.machine().and_then(|machine| {
+                let session = self.shown_session()?;
+                let at = session.read(cx).remote_session()?;
+                crate::features::remote::listed_session_folder(at, cx)
+                    .filter(|tabs| tabs.machine().is_some_and(|there| there.is(machine)))
+            });
+            return Ok(tabs.unwrap_or(folder));
+        }
+        if let Some(view) = pane.terminal_view()
+            && let Some((machine, _)) = view.read(cx).relay_terminal()
+        {
+            let name = crate::features::remote::get(cx)
+                .and_then(|remote| {
+                    let listed = remote.machines().iter();
+                    listed
+                        .map(|listed| &listed.saved)
+                        .find(|saved| saved.fingerprint == machine)
+                        .map(|saved| saved.name.clone())
+                })
+                .unwrap_or_else(|| machine.to_string());
+            return Err(name);
+        }
+        let session = pane.session.as_ref().map(|session| session.read(cx));
+        match session.and_then(|session| session.remote_session()) {
+            Some(at) if at.machine != gentle_core::remote_machines::THIS_MACHINE => {
+                crate::features::remote::listed_session_folder(at, cx)
+                    .ok_or_else(|| at.machine_name.clone())
+            }
+            _ => Ok(here()),
+        }
     }
 
     pub(super) fn open_docs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let root = self.root();
-        let skill = self.docs_skill_dir(cx);
-        let view = cx.new(|cx| DocsView::new(root.clone(), skill, window, cx));
+        let folder = match self.docs_folder(cx) {
+            Ok(folder) => folder,
+            Err(machine) => {
+                let why = language::text(cx, "docs.remote.no_folder").replace("{}", &machine);
+                window.push_notification(Notification::info(why), cx);
+                return;
+            }
+        };
+        let machine = folder.machine().map(|machine| machine.fingerprint());
+        let skill = self.docs_skill_dir(machine, cx);
+        let view = cx.new(|cx| DocsView::new(folder.clone(), skill, window, cx));
         let subscription = cx.subscribe_in(
             &view,
             window,
@@ -1247,18 +1308,42 @@ impl Workspace {
                 DocsEvent::Close => this.close_overlay(window, cx),
                 DocsEvent::Run(prompt) => {
                     this.close_overlay(window, cx);
-                    this.open_tab(
-                        PaneKind::Agent,
-                        root.clone(),
-                        Some(prompt.clone()),
-                        None,
-                        window,
+                    let Some(machine) = folder.machine() else {
+                        this.open_tab(
+                            PaneKind::Agent,
+                            folder.path().to_path_buf(),
+                            Some(prompt.clone()),
+                            None,
+                            window,
+                            cx,
+                        );
+                        return;
+                    };
+                    // A session on that machine, in that folder, asked once
+                    // its tab follows it.
+                    let cwd = folder.path().to_string_lossy();
+                    let started = crate::features::remote::open_session_with_prompt(
+                        machine.fingerprint(),
+                        &cwd,
+                        prompt.clone(),
                         cx,
                     );
+                    if let Err(why) = started {
+                        let why = format!("{}: {why}", machine.name());
+                        window.push_notification(Notification::warning(why), cx);
+                    }
                 }
                 DocsEvent::Open(path) => {
                     this.close_overlay(window, cx);
-                    this.open_file(path.clone(), window, cx);
+                    if folder.is_remote() {
+                        let open = crate::features::remote::OpenFile {
+                            root: folder.clone(),
+                            path: path.clone(),
+                        };
+                        this.on_open_machine_file(&open, window, cx);
+                    } else {
+                        this.open_file(path.clone(), window, cx);
+                    }
                 }
             },
         );

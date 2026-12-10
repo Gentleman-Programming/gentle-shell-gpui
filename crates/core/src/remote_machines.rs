@@ -103,6 +103,19 @@ impl Machine {
 /// This machine's key in the machine list ([`Machine::this_machine`]).
 pub const THIS_MACHINE: &str = "local://this-machine";
 
+/// Whether a session on the machine whose key is `session` runs on the one
+/// whose key is `target`; `None` is this computer, for a tab of its own as
+/// for this machine's server ([`THIS_MACHINE`]). What one machine's agents
+/// found (an installed skill) is never another's.
+pub fn same_machine(session: Option<&str>, target: Option<&str>) -> bool {
+    let here = |machine: Option<&str>| machine.is_none_or(|machine| machine == THIS_MACHINE);
+    if here(target) {
+        here(session)
+    } else {
+        session == target
+    }
+}
+
 /// Whether `machine` lists under the sidebar's Machines: every machine but
 /// this one, whose sessions list under Workspaces ([`place_sessions`]).
 /// With no other machine, Machines isn't shown.
@@ -1170,5 +1183,19 @@ mod tests {
             "This machine's gentle-shell-server didn't answer within 15 s. It starts when none \
              runs; Try again asks it again."
         );
+    }
+
+    #[test]
+    fn a_session_counts_only_for_the_machine_it_runs_on() {
+        // This computer: its own tabs and its server's sessions.
+        assert!(same_machine(None, None));
+        assert!(same_machine(Some(THIS_MACHINE), None));
+        assert!(same_machine(None, Some(THIS_MACHINE)));
+        assert!(!same_machine(Some("ssh://box"), None));
+        // Another machine: only its own sessions.
+        assert!(same_machine(Some("ssh://box"), Some("ssh://box")));
+        assert!(!same_machine(None, Some("ssh://box")));
+        assert!(!same_machine(Some(THIS_MACHINE), Some("ssh://box")));
+        assert!(!same_machine(Some("ssh://other"), Some("ssh://box")));
     }
 }
