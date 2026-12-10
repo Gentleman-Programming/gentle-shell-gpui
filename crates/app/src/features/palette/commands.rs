@@ -1008,6 +1008,7 @@ mod tests {
                 ("gentle:music", Screen::Music),
                 ("gentle:customize", Screen::Settings),
                 ("history", Screen::PromptHistory),
+                ("history2", Screen::PromptHistoryStore),
                 ("gentle:persona", Screen::Persona),
                 ("gentle:status", Screen::Status),
                 ("gentle:mode", Screen::Permission),

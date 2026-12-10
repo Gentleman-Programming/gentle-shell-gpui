@@ -10,9 +10,13 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gentle_core::prompt_history::policy::{Policy, Resolution};
+use gentle_core::prompt_history::selector::Scope;
+
 use gpui_kit::*;
+pub use load::Loaded;
 
 mod init;
+mod load;
 mod policy;
 mod roots;
 mod store;
@@ -48,6 +52,12 @@ pub fn preference_file() -> PathBuf {
 pub fn set_enabled(enabled: bool) -> io::Result<()> {
     let choice = if enabled { Policy::On } else { Policy::Off };
     policy::write(&roots::resolve().config, choice)
+}
+
+/// The prompts a scope lists, drained from the store; it reads files, so
+/// the caller keeps it off the UI thread.
+pub fn drain(scope: Scope, cwd: &Path) -> Loaded {
+    load::drain(scope, cwd)
 }
 
 /// Milliseconds since the epoch, as the extension's `Date.now()`.

@@ -1,0 +1,421 @@
+//! The prompt history panel of `/history2`: the store the Gentle Shell
+//! terminal app shares, listed as its selector lists it
+//! (`design/history-picker/01-composer-card.html`): the title line with
+//! its counts and its scope, the filter hint, the search and the list
+//! with the age of each prompt. With capture off it opens nothing and
+//! says why, once, as the selector of the extension does.
+
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use gentle_core::prompt_history::{
+    policy::{Policy, Resolution},
+    selector::{Scope, Selector, Way},
+};
+
+use crate::features::prompt_history::{self, Loaded};
+use crate::features::session::SessionView;
+use crate::shared::language;
+use crate::shared::ui;
+
+/// The height of the panel.
+const PANEL_HEIGHT: f32 = 480.;
+/// The height of one row of its list.
+const ROW_HEIGHT: f32 = 32.;
+
+/// An open panel: what it lists and where its list scrolled.
+pub(in crate::features::session) struct HistoryPanel {
+    selector: Selector,
+    /// The scope asked for last; the list follows once its drain answers.
+    wanted: Scope,
+    list_scroll: ScrollHandle,
+}
+
+impl HistoryPanel {
+    fn new(scope: Scope) -> Self {
+        Self {
+            selector: Selector::new(Vec::new(), scope),
+            wanted: scope,
+            list_scroll: ScrollHandle::new(),
+        }
+    }
+}
+
+/// What a key of the panel asks for.
+enum Action {
+    Close,
+    Moved,
+    Switch(Scope),
+    Pick(Option<String>),
+}
+
+/// Why capture is off, naming what decides it, as the selector of the
+/// extension does; where it names the path to Customize in the terminal
+/// app, this names the setting of this app.
+fn capture_off_notice(resolution: &Resolution, cx: &App) -> String {
+    if resolution.environment_override == Some(Policy::Off) {
+        return language::text(cx, "session.history_panel.off_environment");
+    }
+    if resolution.malformed {
+        let file = prompt_history::preference_file().display().to_string();
+        return language::text(cx, "session.history_panel.off_file").replace("{file}", &file);
+    }
+    language::text(cx, "session.history_panel.off")
+}
+
+impl SessionView {
+    /// `/history2`: list the prompt history store the terminal app
+    /// shares. With capture off, one notice and nothing else: no registry
+    /// entry, no store read and no panel.
+    pub(crate) fn open_history_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.pasted.is_empty() || !self.attachments.is_empty() {
+            self.note(language::text(cx, "session.history.blocked"), cx);
+            return;
+        }
+        let resolution = prompt_history::setting();
+        if !resolution.enabled {
+            self.note(capture_off_notice(&resolution, cx), cx);
+            return;
+        }
+        self.set_model_picker(false, window, cx);
+        self.live.effort_picker = false;
+        self.live.permission_picker = false;
+        self.live.review_picker = false;
+        self.live.history_picker = false;
+        self.usage.context_details_open = false;
+        self.usage.session_details_expanded = false;
+        self.ask_history_panel(Scope::Project, window, cx);
+    }
+
+    /// Drain `scope` off the UI thread; the panel follows the answer.
+    fn ask_history_panel(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
+        self.history_panel_request = self.history_panel_request.wrapping_add(1);
+        let request = self.history_panel_request;
+        if let Some(panel) = self.history_panel.as_mut() {
+            panel.wanted = scope;
+        }
+        let cwd = self.cwd.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { prompt_history::drain(scope, &cwd) });
+        cx.spawn_in(window, async move |this, cx| {
+            let loaded = task.await;
+            this.update_in(cx, |this, window, cx| {
+                this.history_panel_answered(request, scope, loaded, window, cx)
+            })
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn history_panel_answered(
+        &mut self,
+        request: u64,
+        scope: Scope,
+        loaded: Loaded,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if request != self.history_panel_request {
+            return;
+        }
+        let blocked = matches!(loaded, Loaded::Blocked);
+        if self.history_panel.is_none() {
+            match &loaded {
+                Loaded::Blocked => {
+                    self.note(language::text(cx, "session.history_panel.blocked"), cx);
+                    return;
+                }
+                Loaded::Prompts(records) if records.is_empty() => {
+                    self.note(language::text(cx, "session.history_panel.empty"), cx);
+                    return;
+                }
+                Loaded::Prompts(_) => {}
+            }
+            self.history_panel = Some(HistoryPanel::new(scope));
+            self.history_panel_search.update(cx, |state, cx| {
+                state.set_value("", window, cx);
+                state.focus(window, cx);
+            });
+        }
+        if let Some(panel) = self.history_panel.as_mut() {
+            match loaded {
+                Loaded::Blocked => panel.wanted = panel.selector.scope(),
+                Loaded::Prompts(records) if panel.selector.counts().total == 0 => {
+                    panel.selector = Selector::new(records, scope)
+                }
+                Loaded::Prompts(records) => panel.selector.switch_scope(scope, records),
+            }
+        }
+        if blocked {
+            self.note(language::text(cx, "session.history_panel.blocked"), cx);
+        }
+        cx.notify();
+    }
+
+    /// Typed or erased in the search well.
+    pub(in crate::features::session) fn history_panel_typed(&mut self, cx: &mut Context<Self>) {
+        let query = self.history_panel_search.read(cx).value().to_string();
+        if let Some(panel) = self.history_panel.as_mut() {
+            panel.selector.set_query(query);
+            panel.list_scroll.scroll_to_item(0);
+        }
+        cx.notify();
+    }
+
+    /// The keys of the panel; a key it does not take goes on to the
+    /// search well.
+    pub(in crate::features::session) fn history_panel_key(
+        &mut self,
+        key: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.history_panel.is_none()
+            || !self
+                .history_panel_search
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            return false;
+        }
+        if key.modifiers.platform || key.modifiers.control || key.modifiers.alt {
+            return false;
+        }
+        let action = {
+            let Some(panel) = self.history_panel.as_mut() else {
+                return false;
+            };
+            let empty_query = panel.selector.query().is_empty();
+            match key.key.as_str() {
+                "escape" => Action::Close,
+                "up" => {
+                    panel.selector.move_selection(Way::Up);
+                    Action::Moved
+                }
+                "down" => {
+                    panel.selector.move_selection(Way::Down);
+                    Action::Moved
+                }
+                "pageup" => {
+                    panel.selector.page(Way::Up);
+                    Action::Moved
+                }
+                "pagedown" => {
+                    panel.selector.page(Way::Down);
+                    Action::Moved
+                }
+                "tab" => Action::Switch(panel.selector.other_scope()),
+                "enter" => {
+                    Action::Pick(panel.selector.selected().map(|record| record.text.clone()))
+                }
+                "home" if empty_query => {
+                    panel.selector.first();
+                    Action::Moved
+                }
+                "end" if empty_query => {
+                    panel.selector.last();
+                    Action::Moved
+                }
+                _ => return false,
+            }
+        };
+        match action {
+            Action::Close => self.close_history_panel(window, cx),
+            Action::Moved => {
+                if let Some(panel) = self.history_panel.as_ref() {
+                    let row = panel.selector.counts().position.saturating_sub(1);
+                    panel.list_scroll.scroll_to_item(row);
+                }
+                cx.notify();
+            }
+            Action::Switch(scope) => self.ask_history_panel(scope, window, cx),
+            Action::Pick(Some(text)) => self.pick_history_panel(text, window, cx),
+            Action::Pick(None) => {}
+        }
+        true
+    }
+
+    fn close_history_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.history_panel = None;
+        self.history_panel_request = self.history_panel_request.wrapping_add(1);
+        self.live.escape_closed = Some(Instant::now());
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    /// A press outside the panel puts it away and lets the press land.
+    fn dismiss_history_panel(&mut self, cx: &mut Context<Self>) {
+        self.history_panel = None;
+        self.history_panel_request = self.history_panel_request.wrapping_add(1);
+        cx.notify();
+    }
+
+    /// The picked prompt goes into the composer, never sent, and the
+    /// panel closes.
+    fn pick_history_panel(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.history_panel = None;
+        self.history_panel_request = self.history_panel_request.wrapping_add(1);
+        self.pasted.clear();
+        let end = text.len();
+        self.set_composer_text(text, end, window, cx);
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn render_history_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let panel = self.history_panel.as_ref()?;
+        let counts = panel.selector.counts();
+        let scope = panel.wanted;
+        let labels = [
+            language::text(cx, "session.history_panel.scope_project"),
+            language::text(cx, "session.history_panel.scope_global"),
+        ];
+        let counts_text = language::text(cx, "session.history_panel.counts")
+            .replace("{position}", &counts.position.to_string())
+            .replace("{matched}", &counts.matched.to_string())
+            .replace("{loaded}", &counts.loaded.to_string())
+            .replace("{total}", &counts.total.to_string());
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as i64);
+        let rows = panel
+            .selector
+            .rows()
+            .map(|row| {
+                let text: SharedString = row.record.text.clone().into();
+                let age = row
+                    .record
+                    .ts
+                    .map(|ts| {
+                        gentle_core::sessions::relative_time(now, ts as i64, &|key| {
+                            language::text(cx, key)
+                        })
+                    })
+                    .unwrap_or_default();
+                let picked = text.clone();
+                let color = if row.selected { ui::accent() } else { ui::fg() };
+                h_flex()
+                    .id(("history-panel-row", row.index))
+                    .relative()
+                    .w_full()
+                    // Rows keep their height when the list scrolls.
+                    .flex_shrink_0()
+                    .h(px(ROW_HEIGHT))
+                    .items_center()
+                    .gap_2()
+                    .pl(px(12.))
+                    .pr(px(6.))
+                    .rounded_md()
+                    .when(row.selected, |row| {
+                        row.bg(ui::surface_hover()).child(ui::accent_bar())
+                    })
+                    .hover(|style| style.bg(ui::surface_hover()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(color)
+                            .child(text),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(rems(12. / 16.))
+                            .text_color(color)
+                            .child(age),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.pick_history_panel(picked.to_string(), window, cx);
+                    }))
+            })
+            .collect::<Vec<_>>();
+        Some(
+            v_flex()
+                .id("prompt-history-panel")
+                .debug_selector(|| "prompt-history-panel".into())
+                .w_full()
+                .h(px(PANEL_HEIGHT))
+                .gap_2()
+                .p_2()
+                .rounded_xl()
+                .border_1()
+                .border_color(ui::border_strong())
+                .bg(ui::surface())
+                .shadow_lg()
+                .font_family(cx.theme().font_family.clone())
+                .text_size(rems(13. / 16.))
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| this.dismiss_history_panel(cx)))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ui::accent())
+                                .child(language::text(cx, "session.history_panel.title")),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(rems(12. / 16.))
+                                .text_color(ui::muted())
+                                .child(counts_text),
+                        )
+                        .child(ui::segmented(
+                            "history-panel-scope",
+                            &labels,
+                            Some(usize::from(scope == Scope::Global)),
+                            cx.listener(|this, index: &usize, window, cx| {
+                                let scope = if *index == 0 {
+                                    Scope::Project
+                                } else {
+                                    Scope::Global
+                                };
+                                this.ask_history_panel(scope, window, cx);
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(rems(12. / 16.))
+                        .text_color(ui::muted())
+                        .child(language::text(cx, "session.history_panel.hint")),
+                )
+                .child(ui::search_well(&self.history_panel_search))
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .rounded_lg()
+                        .bg(ui::well())
+                        .border_1()
+                        .border_color(ui::border())
+                        .p(px(4.))
+                        .child(
+                            v_flex()
+                                .id("history-panel-list")
+                                .w_full()
+                                .h_full()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .track_scroll(&panel.list_scroll)
+                                .children(rows),
+                        )
+                        .vertical_scrollbar(&panel.list_scroll),
+                )
+                .into_any_element(),
+        )
+    }
+}
