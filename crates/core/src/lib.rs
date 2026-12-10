@@ -12,6 +12,7 @@ pub mod backend;
 pub mod box_drawing;
 pub mod browser;
 pub mod canvas;
+pub mod changes_filter;
 pub mod chat_width;
 pub mod command_key;
 pub mod commands;

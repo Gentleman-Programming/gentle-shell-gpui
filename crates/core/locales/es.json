@@ -1676,6 +1676,8 @@
   "files.changes.stash_title": "Guardar todos los cambios en un stash",
   "files.changes.stash_why": "Los cambios preparados, sin preparar y no rastreados pasan a un stash nuevo y el árbol de trabajo queda limpio.",
   "files.changes.summary_placeholder": "Resumen",
+  "files.changes.filter_placeholder": "Filtrar archivos",
+  "files.changes.filter_no_match": "Ningún archivo coincide",
   "files.changes.description_placeholder": "Por qué este cambio…",
   "files.changes.message_placeholder": "Mensaje (opcional)",
   "files.changes.no_summary": "Escribe un resumen, o deja que Gentle Shell lo escriba",

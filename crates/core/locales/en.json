@@ -1676,6 +1676,8 @@
   "files.changes.stash_title": "Stash all changes",
   "files.changes.stash_why": "Staged, unstaged and untracked changes move to a new stash and the working tree is left clean.",
   "files.changes.summary_placeholder": "Summary",
+  "files.changes.filter_placeholder": "Filter files",
+  "files.changes.filter_no_match": "No files match",
   "files.changes.description_placeholder": "Why this change…",
   "files.changes.message_placeholder": "Message (optional)",
   "files.changes.no_summary": "Write a summary, or let Gentle Shell write it",
