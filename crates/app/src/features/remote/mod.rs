@@ -48,16 +48,19 @@ pub(crate) use login::TestLoginConnections;
 pub(crate) use login::{RemoteLogin, open_login};
 #[cfg(test)]
 pub(crate) use machines::set_terminal_list;
+pub(crate) use machines::{
+    AssignmentDelivery, AssignmentHistory, AssignmentRun, BotCreateError, close_detached_terminal,
+    create_bot, follow_shell_folders, login_target, refresh_assignments, refresh_bots,
+    refresh_terminals, refuse_bot_delete, request_assignment_run, request_bot_daily,
+    request_bot_delete, shell_focused, shell_wrote, start_new_assignment, submit_assignment,
+    take_bot_delete_refusal, terminal_ended, terminal_machine, terminal_target,
+};
 pub use machines::{
     Machine, State as MachineState, add as add_machine, browse, close as close_session,
-    engram_folder, engram_machines, files_folder, follow, is_server, make_host, offers_engram,
-    offers_exec, offers_files, open_session, opening as opening_session, remove as remove_machine,
-    rename as rename_machine, serves, session_cwd, session_folder, start_here, terminal_folder,
-    this_machine,
-};
-pub(crate) use machines::{
-    close_detached_terminal, follow_shell_folders, login_target, refresh_terminals, shell_focused,
-    shell_wrote, terminal_ended, terminal_machine, terminal_target,
+    engram_folder, engram_machines, files_folder, follow, is_server, make_host, offers_close_undo,
+    offers_engram, offers_exec, offers_files, open_session, opening as opening_session,
+    remove as remove_machine, rename as rename_machine, serves, session_cwd, session_folder,
+    start_here, terminal_folder, this_machine,
 };
 #[cfg(test)]
 pub(crate) use machines::{reconnect, serve_machine};

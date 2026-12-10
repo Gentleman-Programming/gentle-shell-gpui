@@ -14,7 +14,7 @@ impl Workspace {
     /// Show `overlay` and take the keyboard from the pane beneath it, so Esc
     /// (and typing) reach the screen and the workspace's CloseOverlay, never
     /// an agent's Abort or a terminal. `close_overlay` gives it back.
-    fn show_overlay(
+    pub(super) fn show_overlay(
         &mut self,
         overlay: Overlay,
         subscription: Subscription,
@@ -417,8 +417,10 @@ impl Workspace {
                         this.open_tab(PaneKind::Terminal, folder.clone(), None, None, window, cx);
                     }
                     ExplorerEvent::OpenFile(path) => this.open_file(path.clone(), window, cx),
-                    // Only another machine's explorer offers it.
-                    ExplorerEvent::ShowInTab(_) | ExplorerEvent::Close => {}
+                    // Only another machine's explorer offers it; only a
+                    // picking one picks.
+                    ExplorerEvent::ShowInTab(_) | ExplorerEvent::Pick(_) | ExplorerEvent::Close => {
+                    }
                 }
             },
         );
