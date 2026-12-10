@@ -84,6 +84,12 @@ pub(super) fn screen_rows(tab_layout: TabLayout, cx: &App) -> Vec<Row> {
             PaletteAction::Usage,
         ),
         row(
+            IconName::Network,
+            t("palette.commands.ports"),
+            t("palette.commands.ports_why"),
+            PaletteAction::Ports,
+        ),
+        row(
             IconName::KeyRound,
             t("palette.commands.providers"),
             t("palette.commands.providers_why"),

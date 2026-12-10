@@ -28,6 +28,7 @@ use crate::features::onboarding::{OnboardingEvent, OnboardingView, Probe};
 use crate::features::palette::{
     Activity, Category, PaletteAction, PaletteEvent, PaletteInput, PaletteView, WorkspaceRow,
 };
+use crate::features::ports::{PortsEvent, PortsView};
 use crate::features::profiles::{ModelChoice, ProfilesEvent, ProfilesView};
 use crate::features::providers::{ProvidersEvent, ProvidersView};
 use crate::features::review::{ReviewEvent, ReviewView};
@@ -592,6 +593,8 @@ pub struct Workspace {
         Entity<crate::features::agents_dock::AgentsDock>,
         Subscription,
     )>,
+    sidebar_ports_active: bool,
+    sidebar_ports: Option<(Entity<PortsView>, Subscription)>,
     sidebar_history_active: bool,
     sidebar_history: Option<(
         crate::features::git::Folder,
@@ -859,6 +862,8 @@ impl Workspace {
             sidebar_memory: None,
             sidebar_agents_active: presentation.dock == LayoutTool::Agents,
             sidebar_agents: None,
+            sidebar_ports_active: presentation.dock == LayoutTool::Ports,
+            sidebar_ports: None,
             sidebar_history_active: presentation.dock == LayoutTool::History,
             sidebar_history: None,
             sidebar_visible: presentation.sidebar_visible,
@@ -1079,6 +1084,8 @@ impl Workspace {
             self.ensure_sidebar_history(self.history_folder(cx), window, cx);
         } else if self.sidebar_agents_active {
             self.ensure_sidebar_agents(window, cx);
+        } else if self.sidebar_ports_active {
+            self.ensure_sidebar_ports(window, cx);
         }
         cx.notify();
     }

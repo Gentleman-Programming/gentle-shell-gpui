@@ -133,6 +133,16 @@ To keep Ctrl for terminals and the composer altogether, **Configuration → Keyb
 
 ---
 
+### Local ports — What's still listening, and stopping it
+
+The activity rail's **Local ports** tool (also **Local ports** in the command palette) docks in the right sidebar the TCP ports processes on this computer listen on, so a dev server left running after its chat closed is easy to find. Windows only for now; on macOS and Linux the panel says it isn't available.
+
+- **One card per process**: its name, `PID · memory · how long it has run`, its ports as chips and the addresses it listens on. Newest processes come first. Windows' own services are hidden until **Show system services** is ticked; the app's own processes say **This app** and can't be stopped from here.
+- **Reload** reads the listening ports again.
+- **Stop** asks first, naming the process, its PID and ports, and checks right before acting that it's still the same process on one of those ports. A process with a window is asked to close (`WM_CLOSE`, as `taskkill` without `/F`). A console program (python, node, npm…) has no window to ask, and Windows can't send it Ctrl+C without reaching every process on its console, so the card explains that and offers **Force stop**, with a second confirmation, which ends that one process. If its ports changed in between, nothing is stopped and it asks again.
+
+---
+
 ### Files sidebar (⌘B) — Files, changes and branches beside the agent
 
 Drag its inner edge to resize it (same limits as the vertical sidebar) and double-click the edge to reset it. Dragging only changes the width; use ⌘B (or the title-bar button) to hide and show it. The width is remembered.

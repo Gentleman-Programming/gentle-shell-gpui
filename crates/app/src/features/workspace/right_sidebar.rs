@@ -16,6 +16,8 @@ impl Workspace {
             LayoutTool::Engram
         } else if self.sidebar_agents_active {
             LayoutTool::Agents
+        } else if self.sidebar_ports_active {
+            LayoutTool::Ports
         } else if self
             .sidebar
             .as_ref()
@@ -40,6 +42,10 @@ impl Workspace {
                 .map(|(view, _)| view.clone().into())
         } else if self.sidebar_agents_active {
             self.sidebar_agents
+                .as_ref()
+                .map(|(view, _)| view.clone().into())
+        } else if self.sidebar_ports_active {
+            self.sidebar_ports
                 .as_ref()
                 .map(|(view, _)| view.clone().into())
         } else {
@@ -93,6 +99,25 @@ impl Workspace {
             },
         );
         self.sidebar_agents = Some((view, subscription));
+    }
+
+    /// Local ports always belong to this computer, regardless of the shown tab.
+    pub(super) fn ensure_sidebar_ports(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar_ports.is_some() {
+            return;
+        }
+        let view = cx.new(PortsView::new);
+        let subscription = cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &PortsEvent, window, cx| match event {
+                PortsEvent::Close if this.sidebar_ports_active && this.sidebar_visible => {
+                    this.toggle_sidebar(window, cx);
+                }
+                PortsEvent::Close => {}
+            },
+        );
+        self.sidebar_ports = Some((view, subscription));
     }
 
     /// Point the docked Agents panel at the shown tab's agent while it is on
@@ -316,6 +341,7 @@ impl Workspace {
         self.sidebar_history_active = true;
         self.sidebar_memory_active = false;
         self.sidebar_agents_active = false;
+        self.sidebar_ports_active = false;
         self.layout_profiles.current_mut().dock = LayoutTool::History;
         self.schedule_save(cx);
         if self.sidebar_visible {
@@ -335,6 +361,7 @@ impl Workspace {
         self.sidebar_history_active = false;
         self.sidebar_memory_active = false;
         self.sidebar_agents_active = false;
+        self.sidebar_ports_active = false;
         self.layout_profiles.current_mut().dock = LayoutTool::Git;
         self.files_sidebar_motion.requested_at = Some(std::time::Instant::now());
         if let Some(tree) = self.sidebar.clone() {
@@ -398,12 +425,15 @@ impl Workspace {
         self.sidebar_history_active = false;
         self.sidebar_memory_active = tool == LayoutTool::Engram;
         self.sidebar_agents_active = tool == LayoutTool::Agents;
+        self.sidebar_ports_active = tool == LayoutTool::Ports;
         self.layout_profiles.current_mut().dock = tool;
         self.schedule_save(cx);
         if self.sidebar_memory_active {
             self.ensure_sidebar_memory(window, cx);
         } else if self.sidebar_agents_active {
             self.ensure_sidebar_agents(window, cx);
+        } else if self.sidebar_ports_active {
+            self.ensure_sidebar_ports(window, cx);
         } else if let Some(tree) = self.sidebar.clone() {
             tree.update(cx, |tree, cx| {
                 tree.select_sidebar_tool(tool == LayoutTool::Git, window, cx);
@@ -561,10 +591,13 @@ impl Workspace {
             self.sidebar_memory_active = p.dock == LayoutTool::Engram;
             self.sidebar_history_active = p.dock == LayoutTool::History;
             self.sidebar_agents_active = p.dock == LayoutTool::Agents;
+            self.sidebar_ports_active = p.dock == LayoutTool::Ports;
             if self.sidebar_memory_active {
                 self.ensure_sidebar_memory(window, cx);
             } else if self.sidebar_agents_active {
                 self.ensure_sidebar_agents(window, cx);
+            } else if self.sidebar_ports_active {
+                self.ensure_sidebar_ports(window, cx);
             } else if self.sidebar_history_active {
                 self.ensure_sidebar_history(self.history_folder(cx), window, cx);
             } else if let Some(tree) = self.sidebar.clone() {

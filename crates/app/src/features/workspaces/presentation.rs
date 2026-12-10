@@ -13,6 +13,7 @@ pub enum LayoutTool {
     History,
     Engram,
     Agents,
+    Ports,
     Docs,
     Devices,
     Usage,
@@ -24,12 +25,13 @@ pub enum LayoutTool {
 }
 
 impl LayoutTool {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Files,
         Self::Git,
         Self::History,
         Self::Engram,
         Self::Agents,
+        Self::Ports,
         Self::Docs,
         Self::Devices,
         Self::Usage,
@@ -47,6 +49,7 @@ impl LayoutTool {
             Self::History => "settings.appearance.layout.tool.history",
             Self::Engram => "settings.appearance.layout.tool.engram",
             Self::Agents => "settings.appearance.layout.tool.agents",
+            Self::Ports => "settings.appearance.layout.tool.ports",
             Self::Docs => "settings.appearance.layout.tool.docs",
             Self::Devices => "settings.appearance.layout.tool.devices",
             Self::Usage => "settings.appearance.layout.tool.usage",
@@ -64,6 +67,7 @@ impl LayoutTool {
             Self::History => IconName::GitGraph,
             Self::Engram => IconName::Brain,
             Self::Agents => IconName::Users,
+            Self::Ports => IconName::Network,
             Self::Docs => IconName::BookOpen,
             Self::Devices => IconName::Smartphone,
             Self::Usage => IconName::Gauge,
@@ -77,7 +81,7 @@ impl LayoutTool {
     pub fn docked(self) -> bool {
         matches!(
             self,
-            Self::Files | Self::Git | Self::History | Self::Engram | Self::Agents
+            Self::Files | Self::Git | Self::History | Self::Engram | Self::Agents | Self::Ports
         )
     }
 
@@ -547,6 +551,7 @@ mod tests {
                 LayoutTool::History,
                 LayoutTool::Engram,
                 LayoutTool::Agents,
+                LayoutTool::Ports,
             ]
         );
         let mut profiles = LayoutProfiles::default();
@@ -560,6 +565,43 @@ mod tests {
         assert_eq!(restored.minimal.dock, LayoutTool::Agents);
         assert_eq!(restored.expanded.dock, LayoutTool::Agents);
         assert_eq!(restored, profiles);
+    }
+
+    #[test]
+    fn loading_profiles_without_ports_appends_the_shortcut_without_switching_docks() {
+        let mut profiles = LayoutProfiles::default();
+        profiles.minimal.dock = LayoutTool::Git;
+        profiles.expanded.dock = LayoutTool::Agents;
+        let mut serialized = serde_json::to_value(&profiles).unwrap();
+        for preset in ["minimal", "expanded"] {
+            serialized[preset]["shortcuts"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|shortcut| shortcut["tool"] != "ports");
+        }
+        let saved = SavedState {
+            presentation: Some(serde_json::from_value(serialized.clone()).unwrap()),
+            ..SavedState::default()
+        };
+        let restored = serde_json::to_value(LayoutProfiles::from_saved(&saved)).unwrap();
+        for (preset, placement) in [("minimal", "hidden"), ("expanded", "right")] {
+            serialized[preset]["shortcuts"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({ "tool": "ports", "placement": placement }));
+        }
+        assert_eq!(restored, serialized);
+    }
+
+    #[test]
+    fn ports_is_a_docked_tool_and_round_trips_as_the_selected_dock() {
+        let mut serialized =
+            serde_json::to_value(LayoutProfile::preset(LayoutPreset::Expanded)).unwrap();
+        serialized["dock"] = serde_json::json!("ports");
+        let mut profile: LayoutProfile = serde_json::from_value(serialized.clone()).unwrap();
+        assert!(profile.dock.docked());
+        profile.normalize(LayoutPreset::Expanded);
+        assert_eq!(serde_json::to_value(profile).unwrap(), serialized);
     }
 
     #[test]

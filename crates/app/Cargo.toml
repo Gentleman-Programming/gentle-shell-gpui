@@ -102,6 +102,9 @@ windows = { version = "0.62", features = [
     # Theme video backgrounds (platform::video): the source reader and its
     # types; the entry points themselves are loaded at run time.
     "Win32_Media_MediaFoundation",
+    # Listening TCP ports and their processes (platform::ports).
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
     "Win32_Storage_Xps",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",

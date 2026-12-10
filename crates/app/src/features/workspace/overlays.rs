@@ -214,6 +214,15 @@ impl Workspace {
             PaletteAction::Sessions => self.open_sessions(window, cx),
             PaletteAction::Profiles => self.open_profiles(window, cx),
             PaletteAction::Usage => self.open_usage(window, cx),
+            PaletteAction::Ports => {
+                // A command reveals the dock, unlike clicking an active rail icon.
+                if !self.sidebar_ports_active
+                    || !self.sidebar_visible
+                    || self.files_sidebar_motion.suspended
+                {
+                    self.select_right_tool(LayoutTool::Ports, window, cx);
+                }
+            }
             PaletteAction::Memory => self.open_memory(None, Default::default(), window, cx),
             PaletteAction::Docs => self.open_docs(window, cx),
             PaletteAction::History => {

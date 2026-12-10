@@ -50,6 +50,7 @@ pub mod notifications;
 pub mod panel_borders;
 pub mod paths;
 pub mod polygon;
+pub mod ports;
 pub mod preview;
 pub mod profiles;
 pub mod prompt_history;

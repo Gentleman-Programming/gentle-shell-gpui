@@ -34,6 +34,8 @@ pub use launch::{
     version_output, version_stderr,
 };
 pub use process::process_cwd;
+#[cfg(windows)]
+pub use process::windows_process_start_time;
 pub use record::{Record, Response, UiMethod, UiRequest, parse_record};
 
 use anyhow::{Context as _, Result, anyhow};

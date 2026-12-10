@@ -21,6 +21,7 @@ pub mod music;
 pub mod notices;
 pub mod onboarding;
 pub mod palette;
+pub mod ports;
 pub mod profiles;
 pub mod providers;
 pub mod remote;

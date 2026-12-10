@@ -35,6 +35,8 @@ pub enum PaletteAction {
     Profiles,
     Sessions,
     Usage,
+    /// The local ports screen: listening TCP ports and their processes.
+    Ports,
     Memory,
     Docs,
     History,

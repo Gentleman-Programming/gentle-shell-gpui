@@ -2,6 +2,31 @@
 
 use std::path::PathBuf;
 
+/// Windows process creation time: the raw FILETIME (100 ns ticks since
+/// 1601 UTC). Use a handle when available so the PID can't be recycled
+/// between identifying the process and querying it.
+#[cfg(windows)]
+pub fn windows_process_start_time(
+    process: std::os::windows::io::BorrowedHandle<'_>,
+) -> windows::core::Result<u64> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Threading::GetProcessTimes;
+
+    let (mut creation, mut exit, mut kernel, mut user) = Default::default();
+    // SAFETY: the borrowed handle is live and the four outputs are writable.
+    unsafe {
+        GetProcessTimes(
+            HANDLE(process.as_raw_handle()),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    }?;
+    Ok((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+}
+
 /// The folder process `pid` works in now (a shell's, after its `cd`), as
 /// the system tells it: Linux's `/proc/<pid>/cwd`, macOS's `proc_pidinfo`.
 /// `None` when it can't be read (the process is gone or another user's),
