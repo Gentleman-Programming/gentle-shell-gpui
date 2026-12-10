@@ -709,6 +709,7 @@ impl Workspace {
             | Screen::Thinking
             | Screen::SessionInfo
             | Screen::PromptHistory
+            | Screen::PromptHistoryStore
             | Screen::Permission
             | Screen::ReviewMode => {
                 if let Some(session) = session.or_else(|| self.active_session()) {
@@ -724,6 +725,7 @@ impl Workspace {
                         Screen::Model => s.set_model_picker(true, window, cx),
                         Screen::Thinking => s.open_effort_picker(window, cx),
                         Screen::PromptHistory => s.open_history_picker(window, cx),
+                        Screen::PromptHistoryStore => s.open_history_panel(window, cx),
                         Screen::Permission => s.open_permission_picker(window, cx),
                         Screen::ReviewMode => s.open_review_picker(window, cx),
                         _ => s.open_session_info(window, cx),

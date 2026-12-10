@@ -11,7 +11,10 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use gentle_core::prompt_history::{drain::Entry, identity, record};
+use gentle_core::prompt_history::{
+    drain::{self, Entry},
+    identity, record,
+};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
@@ -235,10 +238,7 @@ pub(super) fn list_files(dir: &Path) -> Vec<StoreFile> {
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
-        .map(|path| StoreFile {
-            mtime_ms: mtime_ms(&path),
-            entries: read_entries(&path),
-        })
+        .map(|path| read_file(&path))
         .collect();
     files.sort_by(|a, b| {
         b.mtime_ms
@@ -258,6 +258,63 @@ fn read_entries(path: &Path) -> Vec<Entry> {
         .collect()
 }
 
+/// One file of the store, as the readers see it.
+pub(super) fn read_file(path: &Path) -> StoreFile {
+    StoreFile {
+        mtime_ms: mtime_ms(path),
+        entries: read_entries(path),
+    }
+}
+
+/// The files in the order of a drain: by their newest prompt, then by
+/// their age, the empty ones left out.
+pub(super) fn in_drain_order(files: Vec<StoreFile>) -> Vec<StoreFile> {
+    drain::sort_for_drain(
+        files,
+        |file| drain::file_sort_key(&file.entries, file.mtime_ms),
+        |file| file.entries.is_empty(),
+    )
+}
+
+/// Every file the global scope lists, in the order of the extension:
+/// the files of every project folder in drain order, then the carry
+/// files of the global seed in drain order, then the global seed itself,
+/// whatever their age.
+pub(super) fn global_files(root: &Path) -> Vec<StoreFile> {
+    let mut files: Vec<StoreFile> = fs::read_dir(root.join(PROJECTS))
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .flat_map(|entry| list_files(&entry.path()))
+                .collect()
+        })
+        .unwrap_or_default();
+    files = in_drain_order(files);
+    let carry_prefix = format!("{}.carry-", init::GLOBAL_SEED);
+    let carries: Vec<StoreFile> = fs::read_dir(root)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name().is_some_and(|name| {
+                        let name = name.to_string_lossy();
+                        name.starts_with(&carry_prefix) && name.ends_with(".jsonl")
+                    })
+                })
+                .map(|path| read_file(&path))
+                .collect()
+        })
+        .unwrap_or_default();
+    files.extend(in_drain_order(carries));
+    let seed = root.join(init::GLOBAL_SEED);
+    if seed.is_file() {
+        files.push(read_file(&seed));
+    }
+    files
+}
 /// `hidden.json`: the keys of deleted prompts, when the file can be trusted.
 pub(super) enum Hidden {
     Trusted(HashSet<String>),
@@ -412,5 +469,39 @@ mod tests {
         for dir in [root, a, b] {
             fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn the_global_scope_lists_every_folder_then_the_carries_then_the_seed() {
+        let root = std::env::temp_dir().join(format!("gs-history-global-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for (folder, file, text, ts) in [
+            ("a", "capture.jsonl", "older", 10.0),
+            ("b", "seed.jsonl", "newer", 20.0),
+        ] {
+            let dir = root.join(PROJECTS).join(folder);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(file), entry_line(1.0, text, Some(ts))).unwrap();
+        }
+        fs::write(root.join(PROJECTS).join("a").join("empty.jsonl"), "").unwrap();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("history-global.jsonl.carry-1-2.jsonl"),
+            entry_line(1.0, "carried", Some(30.0)),
+        )
+        .unwrap();
+        fs::write(
+            root.join(init::GLOBAL_SEED),
+            entry_line(1.0, "global", Some(40.0)),
+        )
+        .unwrap();
+
+        let texts: Vec<String> = global_files(&root)
+            .iter()
+            .map(|file| file.entries[0].text.clone())
+            .collect();
+
+        assert_eq!(texts, ["newer", "older", "carried", "global"]);
+        fs::remove_dir_all(&root).unwrap();
     }
 }

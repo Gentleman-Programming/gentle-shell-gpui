@@ -346,6 +346,11 @@ pub struct SessionView {
     live: view::Live,
     model_search: Entity<InputState>,
     history_search: Entity<InputState>,
+    /// The `/history2` panel over the prompt history store, while open.
+    history_panel: Option<view::HistoryPanel>,
+    history_panel_search: Entity<InputState>,
+    /// Numbers each drain the panel asks for, so a late answer is dropped.
+    history_panel_request: u64,
     /// The `notify` output of the extension command last sent.
     capture: Option<builtins::Capture>,
     /// Numbers [`builtins::Capture`]s, to match Pi's replies.
@@ -412,6 +417,7 @@ impl SessionView {
             InputState::new(window, cx)
                 .placeholder(language::text(cx, "session.tab.search_prompts"))
         });
+        let history_panel_search = cx.new(|cx| InputState::new(window, cx));
         // GPUI keeps decoded images until told to drop them.
         cx.on_release(|this, cx| {
             this.image_cache.release_all(cx);
@@ -471,6 +477,11 @@ impl SessionView {
                     cx.notify();
                 }
             }),
+            cx.subscribe(&history_panel_search, |this, _, event: &InputEvent, cx| {
+                if let InputEvent::Change = event {
+                    this.history_panel_typed(cx);
+                }
+            }),
             cx.subscribe(&model_search, |this, _, event: &InputEvent, cx| {
                 if let InputEvent::Change = event {
                     this.model_query_changed(cx);
@@ -490,6 +501,7 @@ impl SessionView {
                         this.escape_key(&event.keystroke, cx);
                         this.composer_edit_key(&event.keystroke, window, cx)
                             || this.interrupt_key(&event.keystroke, window, cx)
+                            || this.history_panel_key(&event.keystroke, window, cx)
                             || this.history_picker_key(&event.keystroke, window, cx)
                             || this.model_picker_key(&event.keystroke, window, cx)
                             || this.path_menu_key(&event.keystroke, window, cx)
@@ -617,6 +629,9 @@ impl SessionView {
             live: view::Live::default(),
             model_search,
             history_search,
+            history_panel: None,
+            history_panel_search,
+            history_panel_request: 0,
             capture: None,
             capture_seq: 0,
             window_handle: window.window_handle(),

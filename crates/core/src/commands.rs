@@ -49,6 +49,8 @@ pub enum Screen {
     Music,
     /// Search the originating agent's prompt history.
     PromptHistory,
+    /// Search the prompt history store shared with the terminal app.
+    PromptHistoryStore,
     /// Configuration's Agents page.
     Persona,
     /// Configuration's General page and Shell status.
@@ -92,6 +94,7 @@ pub fn route(text: &str) -> Option<Screen> {
         "gentle:music" => Screen::Music,
         "gentle:customize" if args.is_empty() => Screen::Settings,
         "history" if args.is_empty() => Screen::PromptHistory,
+        "history2" if args.is_empty() => Screen::PromptHistoryStore,
         "gentle:persona" if args.is_empty() => Screen::Persona,
         "gentle:status" if args.is_empty() => Screen::Status,
         "gentle:mode" | "gentle:yolo" if args.is_empty() => Screen::Permission,
@@ -507,6 +510,7 @@ mod tests {
         for (name, screen) in [
             ("gentle:customize", Screen::Settings),
             ("history", Screen::PromptHistory),
+            ("history2", Screen::PromptHistoryStore),
             ("gentle:persona", Screen::Persona),
             ("gentle:status", Screen::Status),
             ("gentle:mode", Screen::Permission),
