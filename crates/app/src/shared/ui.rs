@@ -1764,8 +1764,22 @@ pub fn brand_mark(brand: gentle_core::provider_brand::Brand, size: Rems) -> gpui
 /// popover color with a touch of the tint): the panes are glass, and a
 /// translucent wash over a busy theme backdrop lets the code get lost.
 /// It goes through the highlight every code span takes, table cells
-/// included.
+/// included. A table too wide for the conversation scrolls sideways
+/// instead, its cells on one line, so the widest one never wraps.
 pub fn prose_style() -> gpui_kit::component::text::TextViewStyle {
+    // The scroll table layout raises each column's floor to its full content
+    // width when the cells are set not to wrap; without both, the floor is
+    // `min(content, 4rem)` and the widest cell's last word wraps.
+    let table = {
+        let mut style = gpui_kit::StyleRefinement::default();
+        style.overflow.x = Some(gpui_kit::Overflow::Scroll);
+        style
+    };
+    let table_cell = {
+        let mut style = gpui_kit::StyleRefinement::default();
+        style.text.white_space = Some(gpui_kit::WhiteSpace::Nowrap);
+        style
+    };
     gpui_kit::component::text::TextViewStyle::default()
         .paragraph_gap(rems(1.))
         .inline_code(gpui_kit::HighlightStyle {
@@ -1774,6 +1788,8 @@ pub fn prose_style() -> gpui_kit::component::text::TextViewStyle {
             ..Default::default()
         })
         .code_block(prose_code_block())
+        .table(table)
+        .table_cell(table_cell)
 }
 
 /// The solid backing of the agent's code spans (see [`prose_style`]),

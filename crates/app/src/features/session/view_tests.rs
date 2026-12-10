@@ -6999,6 +6999,101 @@ fn full_width_gives_the_conversation_the_pane(cx: &mut TestAppContext) {
     assert_eq!(widths(cx).0, reading);
 }
 
+/// A markdown table too wide for the conversation scrolls sideways: its
+/// cells keep their words on one line, as a table that fits does.
+#[gpui::test]
+fn a_wide_table_scrolls_instead_of_wrapping_its_cells(cx: &mut TestAppContext) {
+    use gentle_core::chat_width::ChatWidth;
+    use gentle_core::transcript::{Block, Item};
+
+    let (view, cx) = rooted_tab(cx);
+    cx.simulate_resize(gpui_kit::size(px(2400.), px(900.)));
+    let table = |header: [&str; 6], rows: [[&str; 6]; 2]| {
+        let line = |cells: [&str; 6]| format!("| {} |\n", cells.join(" | "));
+        let mut text = line(header);
+        text.push_str(&line(["---"; 6]));
+        for row in rows {
+            text.push_str(&line(row));
+        }
+        text
+    };
+    // Six long words a row: wider than the reading column, narrower than
+    // the pane at full width.
+    let wide = table(
+        [
+            "transcriptionally",
+            "configurationally",
+            "instrumentational",
+            "documentational",
+            "comprehensional",
+            "representational",
+        ],
+        [
+            [
+                "internationalizing",
+                "characteristically",
+                "misrepresentation",
+                "compartmentalize",
+                "reconnaissance",
+                "underestimating",
+            ],
+            [
+                "transcontinental",
+                "disproportionate",
+                "counterrevolution",
+                "industrialization",
+                "institutionalized",
+                "straightforwardly",
+            ],
+        ],
+    );
+    let narrow = table(
+        ["a", "b", "c", "d", "e", "f"],
+        [["g", "h", "i", "j", "k", "l"], ["m", "n", "o", "p", "q", "r"]],
+    );
+    view.update_in(cx, |view, _, cx| {
+        for text in [wide, narrow] {
+            view.transcript.items.push(Item::Assistant {
+                blocks: vec![Block::Text(text)],
+                streaming: false,
+                error: None,
+            });
+        }
+        view.transcript.touch_all();
+        view.sync_view(cx);
+    });
+    // The wide table's rows, one line each: as tall as the narrow table's.
+    let heights = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        for _ in 0..2 {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        }
+        let mut height = |selector: &'static str| {
+            cx.debug_bounds(selector)
+                .unwrap_or_else(|| panic!("nothing drawn as {selector}"))
+                .size
+                .height
+        };
+        (height("answer-0-0"), height("answer-1-0"))
+    };
+    cx.update(|_, cx| super::chat_width::set_test_width(ChatWidth::Full, cx));
+    let (wide_full, narrow_full) = heights(cx);
+    assert_eq!(
+        wide_full, narrow_full,
+        "the wide table's cells wrap at full width"
+    );
+
+    cx.update(|_, cx| super::chat_width::set_test_width(ChatWidth::Reading, cx));
+    let (wide_reading, narrow_reading) = heights(cx);
+    assert_eq!(
+        wide_reading, narrow_reading,
+        "the wide table's cells wrap in the reading column instead of scrolling"
+    );
+}
+
 /// Hidden, thinking leaves no header in the conversation, the answer stays,
 /// and the choice applies at once to what is already shown.
 #[gpui::test]
