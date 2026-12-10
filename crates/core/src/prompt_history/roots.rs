@@ -65,6 +65,46 @@ pub fn resolve(env: Env<'_>) -> Roots {
     }
 }
 
+/// The two stores the app reads: Pi's, by the rules of the extension, and
+/// the one under the agent home Gentle Shell runs a tab with, laid out the
+/// same and sharing the preference folder. Without a known Gentle Shell
+/// home, or when it is Pi's, the two are one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stores {
+    /// The store of the extension.
+    pub pi: Roots,
+    /// The store the app writes.
+    pub shell: Roots,
+}
+
+impl Stores {
+    /// The distinct roots, Pi first.
+    pub fn roots(&self) -> Vec<&Roots> {
+        let mut roots = vec![&self.pi];
+        if self.shell != self.pi {
+            roots.push(&self.shell);
+        }
+        roots
+    }
+}
+
+/// The two stores, from the environment and the agent home Gentle Shell
+/// runs a tab with (`shell_home`), already resolved the way the launcher
+/// resolves it.
+pub fn stores(env: Env<'_>, shell_home: Option<&Path>) -> Stores {
+    let pi = resolve(env);
+    let shell = match shell_home {
+        Some(agent) => Roots {
+            store: agent.join(HISTORY),
+            sessions: agent.join(SESSIONS),
+            agent: agent.to_path_buf(),
+            config: pi.config.clone(),
+        },
+        None => pi.clone(),
+    };
+    Stores { pi, shell }
+}
+
 /// The agent folder: the one Pi runs with under a bundled install, by
 /// `GENTLE_PI_AGENT_HOME`, then `PI_CODING_AGENT_DIR`, then the default;
 /// and always the default anywhere else, where the extension names
@@ -217,5 +257,47 @@ mod tests {
             ..env()
         });
         assert_eq!(relative.config, at(HOME, ".pi/gentle-ai"));
+    }
+
+    const SHELL_HOME: &str = "/home/me/.gentle-shell/agent";
+
+    #[test]
+    fn the_shell_store_is_under_the_agent_home_gentle_shell_runs_with() {
+        let stores = stores(env(), Some(Path::new(SHELL_HOME)));
+        assert_eq!(stores.pi.store, at(HOME, ".pi/agent/history"));
+        assert_eq!(stores.shell.store, at(SHELL_HOME, "history"));
+        assert_eq!(stores.shell.sessions, at(SHELL_HOME, "sessions"));
+        assert_eq!(stores.shell.agent, Path::new(SHELL_HOME));
+        assert_eq!(stores.shell.config, stores.pi.config);
+        assert_eq!(stores.roots().len(), 2);
+    }
+
+    #[test]
+    fn without_a_shell_home_there_is_one_store() {
+        let stores = stores(env(), None);
+        assert_eq!(stores.shell, stores.pi);
+        assert_eq!(stores.roots().len(), 1);
+    }
+
+    #[test]
+    fn the_same_home_for_both_is_one_store() {
+        let stores = stores(env(), Some(Path::new(HOME).join(".pi/agent").as_path()));
+        assert_eq!(stores.shell, stores.pi);
+        assert_eq!(stores.roots().len(), 1);
+    }
+
+    #[test]
+    fn under_a_bundled_install_the_two_stores_follow_their_own_homes() {
+        let bundled = Env {
+            prefix: Some(Path::new(PREFIX)),
+            agent_home: Some("/kept/agent"),
+            ..env()
+        };
+        let stores = stores(bundled, Some(Path::new(SHELL_HOME)));
+        assert_eq!(stores.pi, resolve(bundled));
+        assert_eq!(stores.pi.store, Path::new("/kept/agent/history"));
+        assert_eq!(stores.shell.store, at(SHELL_HOME, "history"));
+        assert_eq!(stores.shell.config, at(PREFIX, "config/gentle-ai"));
+        assert_eq!(stores.roots().len(), 2);
     }
 }
