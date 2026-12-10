@@ -259,7 +259,9 @@ mod tests {
             "{}",
             out.stdout
         );
-        assert!(asked.lock().unwrap().is_some());
+        // Resolved for the folder asked, as an agent there is.
+        let resolved_for = asked.lock().unwrap().clone().unwrap();
+        assert_eq!(resolved_for.canonicalize().unwrap(), here);
 
         // Not the launcher: never resolved, found on the PATH.
         let unused = |_: &Path| -> Result<pi_rpc::LaunchSpec, String> {
