@@ -790,6 +790,10 @@ test('New bot is the Bots tab’s one action, and its empty tab no longer sends 
   await settle();
   await buttonNamed(env.root, 'New bot').click();
   assert.deepEqual(rows().map((row) => row.getAttribute('aria-checked')), ['false', 'true', 'false', 'false']);
+  // Picking another machine moves the radio state with it, not only the folder row.
+  await rows()[0].click();
+  await settle();
+  assert.deepEqual(rows().map((row) => row.getAttribute('aria-checked')), ['true', 'false', 'false', 'false']);
 });
 
 test('the create sheet asks for a folder it cannot type, and Create waits for all four fields', async (t) => {
@@ -1840,4 +1844,18 @@ test('each status colour is defined once, with no stray duplicate of a rule', ()
     const count = [...css.matchAll(/([^{}]+)\{/g)].filter(([, sel]) => sel.split(',').map((s) => s.trim()).includes(selector)).length;
     assert.equal(count, 1, selector);
   }
+});
+
+test('the client only reads the catalogs the host injects into it', async () => {
+  // The host sends the phone bot, phone UI and bot status catalogs and nothing
+  // else (crates/server/src/web.rs, `localized_index`); a literal key from any
+  // other family renders as "undefined" on the screen and no other test sees it.
+  const { readFileSync } = await import('node:fs');
+  const source = readFileSync(new URL('../app.js', import.meta.url), 'utf8');
+  const prefixes = ['phone.bots.', 'phone.ui.', 'bots.status.'];
+  const exact = ['bots.title', 'bots.reload', 'bots.unavailable', 'bots.loading', 'bots.list_failed', 'bots.empty'];
+  const literals = [...source.matchAll(/texts\[(['"])([^'"]+)\1\]/g)].map((match) => match[2]);
+  assert.ok(literals.length > 0, 'the client reads its catalog by literal key');
+  const outside = literals.filter((key) => !exact.includes(key) && !prefixes.some((prefix) => key.startsWith(prefix)));
+  assert.deepEqual(outside, [], 'every literal key belongs to a catalog the host injects');
 });

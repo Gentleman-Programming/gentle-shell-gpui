@@ -2135,6 +2135,7 @@
   "phone.bots.new_creating": "Creando…",
   "phone.bots.new_failed": "No se pudo crear el bot. Inténtalo de nuevo.",
   "phone.bots.new_no_machines": "No hay ninguna máquina conectada ahora mismo. Un bot se crea en una máquina conectada.",
+  "phone.bots.new_no_folder": "Ninguna carpeta elegida",
   "phone.bots.back": "Volver a Bots",
   "phone.bots.settings": "Ajustes del bot",
   "phone.bots.settings_title": "Ajustes",

@@ -2948,7 +2948,7 @@ function newBotSheet(texts, machines) {
   }
 
   function drawFolder() {
-    folderText.textContent = pick.folder ? fromHome(pick.folder, pick.home) : texts['bots.new.no_folder'];
+    folderText.textContent = pick.folder ? fromHome(pick.folder, pick.home) : t('new_no_folder');
     changeFolder.disabled = !selected();
   }
 
@@ -3020,6 +3020,7 @@ function newBotSheet(texts, machines) {
     pick.entries = null;
     pick.folderError = '';
     pick.seq++;
+    drawMachines();
     drawFolder();
     drawFoot();
   }
