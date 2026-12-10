@@ -67,6 +67,18 @@ pub fn delete(scope: Scope, cwd: &Path, text: &str) -> Deleted {
     load::delete(scope, cwd, text)
 }
 
+/// Compact the store of `cwd` in the background, as the extension does when
+/// a session of that folder ends; only while capture is on. The task ends
+/// once the files are written.
+pub fn collect_garbage(cwd: PathBuf, cx: &App) -> Task<()> {
+    if !setting().enabled {
+        return Task::ready(());
+    }
+    cx.background_executor().spawn(async move {
+        load::compact(&cwd);
+    })
+}
+
 /// Milliseconds since the epoch, as the extension's `Date.now()`.
 pub(super) fn now_ms() -> u64 {
     SystemTime::now()
