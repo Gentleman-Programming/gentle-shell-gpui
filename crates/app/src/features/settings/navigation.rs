@@ -245,7 +245,7 @@ impl SettingsPage {
                 "settings-nav-appearance-workspace",
                 "settings.nav.appearance.workspace",
                 "settings.nav.appearance.workspace.description",
-                "window layout presets minimal expanded custom reset tabs vertical horizontal sidebar panels navigator icon rail expand compact right panel title bar utilities original controls composer input style card bar prompt pill soft conversation width full reading task tasks todo todos list checklist plan island chip line panel corner drawer board progress ring tab notices toasts language idioma",
+                "window layout presets minimal expanded custom reset tabs vertical horizontal sidebar panels navigator icon rail expand compact right panel title bar utilities original controls composer input style card bar prompt pill soft conversation width full reading task tasks todo todos list checklist plan island chip line panel corner drawer board progress ring tab notices toasts copy select selection clipboard language idioma",
             ),
             Self::AppearanceTools => (
                 C::Appearance,
@@ -866,6 +866,8 @@ mod tests {
             ("tower", SettingsPage::IntegrationsTower),
             ("terminal theme", SettingsPage::AppearanceTerminal),
             ("banner", SettingsPage::AppearanceTerminal),
+            ("copy on select", SettingsPage::AppearanceWorkspace),
+            ("clipboard", SettingsPage::AppearanceWorkspace),
             ("scene motion", SettingsPage::AppearanceEffects),
             ("blur", SettingsPage::AppearanceEffects),
             ("theme library", SettingsPage::AppearanceThemes),

@@ -1471,6 +1471,23 @@ pub fn appear<E: Styled + IntoElement + 'static>(
     )
 }
 
+/// Stay as it is for `hold`, then fade out over `fade`, once, from when first
+/// rendered: a notice that goes away by itself. It only dims, so nothing
+/// around it moves. The caller removes the element once `hold + fade` has
+/// passed (the animation ends fully transparent, it does not remove anything).
+pub fn fade_out(
+    id: impl Into<ElementId>,
+    hold: Duration,
+    fade: Duration,
+    element: Div,
+) -> AnimationElement<Div> {
+    let total = hold + fade;
+    let from = hold.as_secs_f32() / total.as_secs_f32().max(f32::EPSILON);
+    element.with_animation(id, Animation::new(total), move |el, t| {
+        el.opacity(1. - ((t - from) / (1. - from).max(f32::EPSILON)).clamp(0., 1.))
+    })
+}
+
 /// [`appear`] after `delay`, rising `rise` px: staggered entrances (the
 /// welcome screen's intro, then its steps one by one).
 pub fn appear_after(

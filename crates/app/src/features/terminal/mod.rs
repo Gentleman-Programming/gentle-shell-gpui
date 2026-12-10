@@ -1054,13 +1054,17 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.selecting = false;
-        let mut term = self.term.lock();
-        if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
-            term.selection = None;
+    fn on_mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let selecting = std::mem::replace(&mut self.selecting, false);
+        let copied = finish_selection(
+            &mut self.term.lock(),
+            selecting,
+            crate::shared::copy_on_select::enabled(cx),
+        );
+        if let Some(text) = copied {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            crate::shared::copy_on_select::announce(event.position, window, cx);
         }
-        drop(term);
         cx.notify();
     }
 
@@ -1757,10 +1761,33 @@ impl Render for TerminalView {
     }
 }
 
+/// The button went up: an empty selection (a click without a drag) is
+/// dropped. Returns the text to copy (never one of only blanks) when this pane was `selecting` and
+/// copy on select is on; a button released over another pane reaches
+/// every terminal, and only the one that was selecting copies.
+fn finish_selection(
+    term: &mut Term<Listener>,
+    selecting: bool,
+    copy_on_select: bool,
+) -> Option<String> {
+    if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
+        term.selection = None;
+    }
+    if selecting && copy_on_select {
+        term.selection_to_string()
+            .filter(|text| !text.trim().is_empty())
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{CellMetrics, Geometry, Listener, TermDims, build_frame, same_advance};
-    use alacritty_terminal::index::Side;
+    use super::{
+        CellMetrics, Geometry, Listener, TermDims, build_frame, finish_selection, same_advance,
+    };
+    use alacritty_terminal::index::{Column, Line, Point as GridPoint, Side};
+    use alacritty_terminal::selection::{Selection, SelectionType};
     use alacritty_terminal::term::{Config, Term};
     use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
     use gpui_kit::{point, px, size};
@@ -2139,6 +2166,92 @@ mod tests {
         assert!(same_advance(px(8.4), &[px(8.401), px(8.399), px(8.4)]));
         assert!(!same_advance(px(9.), &[px(3.), px(11.), px(3.5)]));
         assert!(!same_advance(px(8.4), &[px(8.4), px(9.), px(8.4)]));
+    }
+
+    fn at(line: i32, column: usize) -> GridPoint {
+        GridPoint::new(Line(line), Column(column))
+    }
+
+    /// A drag from `from` to `to`, both cells included.
+    fn drag(term: &mut Term<Listener>, from: GridPoint, to: GridPoint) {
+        let mut selection = Selection::new(SelectionType::Simple, from, Side::Left);
+        selection.update(to, Side::Right);
+        term.selection = Some(selection);
+    }
+
+    /// Copy on select: releasing the button copies what was selected and
+    /// keeps it highlighted; with the setting off nothing is copied.
+    #[test]
+    fn releasing_a_drag_copies_the_selection_when_copy_on_select_is_on() {
+        let mut term = term_with(b"hello world");
+        drag(&mut term, at(0, 0), at(0, 4));
+        assert_eq!(
+            finish_selection(&mut term, true, true).as_deref(),
+            Some("hello")
+        );
+        assert!(term.selection.is_some(), "the selection stays highlighted");
+
+        assert_eq!(finish_selection(&mut term, true, false), None);
+        assert!(term.selection.is_some());
+    }
+
+    /// A double click selects the word under it and a triple click the
+    /// line: both copy as soon as the button goes up.
+    #[test]
+    fn a_double_or_triple_click_copies_the_word_or_the_line() {
+        let mut term = term_with(b"hello world");
+        term.selection = Some(Selection::new(
+            SelectionType::Semantic,
+            at(0, 7),
+            Side::Left,
+        ));
+        assert_eq!(
+            finish_selection(&mut term, true, true).as_deref(),
+            Some("world")
+        );
+        term.selection = Some(Selection::new(SelectionType::Lines, at(0, 3), Side::Left));
+        assert_eq!(
+            finish_selection(&mut term, true, true).as_deref(),
+            Some("hello world\n")
+        );
+    }
+
+    /// A click without a drag copies nothing and drops its empty selection.
+    #[test]
+    fn a_plain_click_copies_nothing() {
+        let mut term = term_with(b"hello world");
+        term.selection = Some(Selection::new(SelectionType::Simple, at(0, 2), Side::Left));
+        assert_eq!(finish_selection(&mut term, true, true), None);
+        assert!(term.selection.is_none());
+    }
+
+    /// The button released anywhere reaches every terminal (`on_mouse_up_out`):
+    /// one that wasn't selecting keeps its selection and copies nothing, so
+    /// a click elsewhere never replaces the clipboard.
+    #[test]
+    fn a_pane_that_was_not_selecting_copies_nothing() {
+        let mut term = term_with(b"hello world");
+        drag(&mut term, at(0, 0), at(0, 4));
+        assert_eq!(finish_selection(&mut term, false, true), None);
+        assert!(term.selection.is_some());
+    }
+
+    /// A selection of only blanks (a double click on an empty part of a row,
+    /// a drag over spaces) never replaces the clipboard.
+    #[test]
+    fn a_blank_selection_copies_nothing() {
+        let mut term = term_with(b"hi        ");
+        term.selection = Some(Selection::new(
+            SelectionType::Semantic,
+            at(0, 6),
+            Side::Left,
+        ));
+        assert_eq!(finish_selection(&mut term, true, true), None);
+        drag(&mut term, at(0, 3), at(0, 7));
+        assert_eq!(finish_selection(&mut term, true, true), None);
+        let mut term = term_with(b"a\r\n\r\nb");
+        term.selection = Some(Selection::new(SelectionType::Lines, at(1, 0), Side::Left));
+        assert_eq!(finish_selection(&mut term, true, true), None);
     }
 
     #[test]
