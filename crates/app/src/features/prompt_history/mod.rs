@@ -9,6 +9,7 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use gentle_core::prompt_history::policy::{Policy, Resolution};
 use gpui_kit::*;
 
 mod init;
@@ -25,6 +26,28 @@ pub fn capture(cwd: PathBuf, text: String, cx: &App) {
             store::capture(&cwd, &text);
         })
         .detach();
+}
+
+/// The capture preference as it stands, read from its file on every call:
+/// the settings screen shows what the next prompt will do, and a change
+/// made in the TUI shows on the next draw.
+pub fn setting() -> Resolution {
+    policy::resolve(&roots::resolve().config)
+}
+
+/// The preference's file, to name it when it cannot be used.
+pub fn preference_file() -> PathBuf {
+    roots::resolve()
+        .config
+        .join(gentle_core::prompt_history::policy::FILE)
+}
+
+/// Turn capture on or off and save it, as the TUI's Customize does. A
+/// malformed or unreadable preference is left as it is, and the error
+/// names the file to fix or remove.
+pub fn set_enabled(enabled: bool) -> io::Result<()> {
+    let choice = if enabled { Policy::On } else { Policy::Off };
+    policy::write(&roots::resolve().config, choice)
 }
 
 /// Milliseconds since the epoch, as the extension's `Date.now()`.
