@@ -3,6 +3,7 @@
 //! device cards live in `stages.rs`.
 
 use super::*;
+use crate::features::review::{self, NotesToSend, SendMode, Target};
 use crate::shared::language;
 
 /// The keymap pop-up: a new one replaces the previous one.
@@ -912,11 +913,16 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let view = cx.new(|cx| ReviewView::new(cwd, select, window, cx));
+        let agent_open = self.active_session().is_some();
+        view.update(cx, |review, cx| review.set_agent_open(agent_open, cx));
         let subscription = cx.subscribe_in(
             &view,
             window,
             |this, review, event: &ReviewEvent, window, cx| match event {
                 ReviewEvent::Close => this.close_overlay(window, cx),
+                ReviewEvent::SendNotes(send) => {
+                    this.send_review_notes(review.clone(), send.clone(), window, cx)
+                }
                 // Opened like the Files sidebar opens it, once the review
                 // is out of the way.
                 ReviewEvent::OpenFile(path, line) => {
@@ -937,6 +943,91 @@ impl Workspace {
             },
         );
         self.show_overlay(Overlay::Review(view), subscription, window, cx);
+    }
+
+    /// The review's Send or Insert: the active agent gets the notes when it
+    /// works in the review's repository; else the reviewer is asked which
+    /// agent should.
+    fn send_review_notes(
+        &mut self,
+        review: Entity<ReviewView>,
+        send: NotesToSend,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active) = self.active_session() else {
+            return;
+        };
+        let cwd = active.read(cx).cwd().clone();
+        match review::target(Some(&cwd), &send.root) {
+            Target::NoAgent => {}
+            Target::Use => self.hand_over_notes(&review, &send, &active, window, cx),
+            Target::Ask => {
+                // An agent that works in the repository is offered first.
+                let mut ids: Vec<_> = self.panes.keys().copied().collect();
+                ids.sort();
+                let inside = ids.into_iter().find_map(|id| {
+                    let session = self.panes.get(&id)?.session.clone()?;
+                    review::inside(session.read(cx).cwd(), &send.root).then_some(session)
+                });
+                self.ask_notes_target(review, send, inside.unwrap_or(active), window, cx);
+            }
+        }
+    }
+
+    /// "Which agent should get the notes?": OK sends to `session`.
+    fn ask_notes_target(
+        &mut self,
+        review: Entity<ReviewView>,
+        send: NotesToSend,
+        session: Entity<SessionView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let folder = session
+            .read(cx)
+            .cwd()
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let title = language::text(cx, "review_notes.send.pick");
+        let ok = language::text(cx, "review_notes.send.use").replace("{folder}", &folder);
+        let cancel = language::text(cx, "review_notes.send.cancel");
+        let this = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (this, review, send, session) =
+                (this.clone(), review.clone(), send.clone(), session.clone());
+            alert
+                .title(title.clone())
+                .ok_text(ok.clone())
+                .cancel_text(cancel.clone())
+                .show_cancel(true)
+                .on_ok(move |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.hand_over_notes(&review, &send, &session, window, cx)
+                    });
+                    true
+                })
+        });
+    }
+
+    /// Give `session` the notes' prompt (typed into its composer for Insert)
+    /// and, once it has it, mark the notes sent.
+    fn hand_over_notes(
+        &mut self,
+        review: &Entity<ReviewView>,
+        send: &NotesToSend,
+        session: &Entity<SessionView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match send.mode {
+            SendMode::Send => {
+                session.update(cx, |session, cx| session.run_prompt(send.text.clone(), cx))
+            }
+            SendMode::Insert => self.insert_into_session(session, &send.text, window, cx),
+        }
+        review::deliver(review, send, true, cx);
     }
 
     /// The window's active agent tab (`active_session`) is the one the
@@ -1585,6 +1676,171 @@ mod tests {
 
     use super::super::tab_panel::tests::with_workspace;
     use super::{CloseOverlay, Overlay, PaletteAction, PaneKind, SavedPane, Space, Workspace};
+    use gpui_kit::component::WindowExt as _;
+
+    /// A review of `root` with two draft notes kept in a temp data dir.
+    fn review_with_notes(
+        root: &std::path::Path,
+        data: &std::path::Path,
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+    ) -> (
+        Entity<crate::features::review::ReviewView>,
+        Entity<crate::features::review::ReviewNotes>,
+    ) {
+        use crate::features::review::{NewNote, ReviewNotes, ReviewView};
+        use gentle_core::review_notes::Side;
+        crate::features::review::set_kinds(
+            gentle_core::review_notes::default_kinds(["Problem", "Suggestion", "Question", "Nit"]),
+            None,
+            cx,
+        );
+        let notes = ReviewNotes::for_root_in(root, Some(data.to_path_buf()), cx);
+        for text in ["first", "second"] {
+            notes.update(cx, |notes, cx| {
+                notes.add(
+                    NewNote {
+                        path: None,
+                        side: Side::Modified,
+                        lines: None,
+                        kind: "Problem".into(),
+                        text: text.into(),
+                        source: None,
+                    },
+                    cx,
+                );
+            });
+        }
+        let (root, model) = (root.to_path_buf(), notes.clone());
+        let review = cx.new(|cx| ReviewView::with_notes_for_test(root, model, window, cx));
+        (review, notes)
+    }
+
+    fn statuses(
+        notes: &Entity<crate::features::review::ReviewNotes>,
+        cx: &gpui_kit::App,
+    ) -> Vec<gentle_core::review_notes::Status> {
+        notes.read(cx).notes().iter().map(|n| n.status).collect()
+    }
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("gs-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::canonicalize(dir).unwrap()
+    }
+
+    /// S6: Insert types the prompt exactly into the active agent's composer
+    /// (spaced from what was there) and marks the notes Sent; Send hands the
+    /// prompt to the agent and marks them Sent{batch}.
+    #[gpui::test]
+    fn insert_and_send_hand_the_notes_to_the_agent_in_the_repository(cx: &mut TestAppContext) {
+        use crate::features::review::SendMode;
+        use gentle_core::review_notes::Status;
+        let (root, data) = (temp("send-ws"), temp("send-ws-data"));
+        let space = Space::new("A".into(), root.clone());
+        let (r, d) = (root.clone(), data.clone());
+        with_workspace(cx, vec![space], 0, move |ws, window, cx| {
+            ws.open_workspace_tab(0, PaneKind::Agent, window, cx);
+            let session = ws.active_session().expect("an agent tab");
+            let (review, notes) = review_with_notes(&r, &d, window, cx);
+            // Insert: after what was typed, with a space between.
+            let composer = session.read(cx).composer();
+            composer.update(cx, |state, cx| state.insert("look at this:", window, cx));
+            let insert = review
+                .read(cx)
+                .prepare_send(SendMode::Insert, cx)
+                .expect("two notes wait");
+            ws.send_review_notes(review.clone(), insert.clone(), window, cx);
+            assert_eq!(
+                composer.read(cx).value().to_string(),
+                format!("look at this: {} ", insert.text)
+            );
+            assert_eq!(
+                statuses(&notes, cx),
+                [Status::Sent { batch: 1 }, Status::Sent { batch: 1 }]
+            );
+            assert!(
+                review.read(cx).prepare_send(SendMode::Send, cx).is_none(),
+                "nothing waits after the send"
+            );
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// S6: Send runs the prompt on the agent's session (the same path as a
+    /// typed prompt) and marks the notes Sent{batch}.
+    #[gpui::test]
+    fn send_runs_the_prompt_on_the_agent_and_marks_the_notes(cx: &mut TestAppContext) {
+        use crate::features::review::SendMode;
+        use gentle_core::review_notes::Status;
+        let (root, data) = (temp("send-run"), temp("send-run-data"));
+        let space = Space::new("A".into(), root.clone());
+        let (r, d) = (root.clone(), data.clone());
+        with_workspace(cx, vec![space], 0, move |ws, window, cx| {
+            ws.open_workspace_tab(0, PaneKind::Agent, window, cx);
+            let (review, notes) = review_with_notes(&r, &d, window, cx);
+            let send = review
+                .read(cx)
+                .prepare_send(SendMode::Send, cx)
+                .expect("two notes wait");
+            ws.send_review_notes(review.clone(), send, window, cx);
+            assert_eq!(
+                statuses(&notes, cx),
+                [Status::Sent { batch: 1 }, Status::Sent { batch: 1 }]
+            );
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// S6: with no agent open nothing is sent or marked, and the review
+    /// knows Send is off; an agent working outside the repository is asked
+    /// about first: nothing is sent until the reviewer picks.
+    #[gpui::test]
+    fn no_agent_sends_nothing_and_one_outside_the_repository_is_asked_about(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::features::review::SendMode;
+        use gentle_core::review_notes::Status;
+        let (agent_dir, repo, data) = (temp("send-agent"), temp("send-repo"), temp("send-none"));
+        let space = Space::new("A".into(), agent_dir.clone());
+        let (r, d) = (repo.clone(), data.clone());
+        with_workspace(cx, vec![space], 0, move |ws, window, cx| {
+            let (review, notes) = review_with_notes(&r, &d, window, cx);
+            let send = review
+                .read(cx)
+                .prepare_send(SendMode::Send, cx)
+                .expect("two notes wait");
+            // No agent tab at all.
+            assert!(ws.active_session().is_none());
+            ws.send_review_notes(review.clone(), send.clone(), window, cx);
+            assert_eq!(statuses(&notes, cx), [Status::Draft, Status::Draft]);
+            // An agent in another folder: asked, not sent.
+            ws.open_workspace_tab(0, PaneKind::Agent, window, cx);
+            let session = ws.active_session().expect("an agent tab");
+            assert!(!crate::features::review::inside(
+                session.read(cx).cwd(),
+                &send.root
+            ));
+            ws.send_review_notes(review.clone(), send.clone(), window, cx);
+            assert_eq!(
+                statuses(&notes, cx),
+                [Status::Draft, Status::Draft],
+                "waiting for the reviewer's answer"
+            );
+            assert!(window.has_active_dialog(cx), "the reviewer is asked");
+            // Picking the agent hands the notes over.
+            ws.hand_over_notes(&review, &send, &session, window, cx);
+            assert_eq!(
+                statuses(&notes, cx),
+                [Status::Sent { batch: 1 }, Status::Sent { batch: 1 }]
+            );
+        });
+        for dir in [&agent_dir, &repo, &data] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 
     /// S24: `/resume` picked in the palette (or routed from an agent's
     /// composer, which emits the same screen) opens the Sessions screen over

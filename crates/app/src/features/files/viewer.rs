@@ -1457,6 +1457,8 @@ impl FileView {
                 self._diff_ready = Some(cx.observe(&state, |_, _, cx| cx.notify()));
                 self.body = Body::Diff(state);
                 self.opened_at = None;
+                // The agent may have edited the file: its notes follow.
+                self.relocate_notes(cx);
                 if expand {
                     self.show_first_change(cx);
                 }

@@ -86,6 +86,27 @@ impl ReviewNotesUi {
             .collect();
     }
 
+    /// Make the fields read the kinds' names: rebuilt when a kind came or
+    /// went, else only the field that differs is rewritten.
+    fn show_kept_names(&mut self, window: &mut Window, cx: &mut Context<SettingsView>) {
+        if self.rows.len() != self.kinds.len() {
+            self.rebuild_rows(window, cx);
+            return;
+        }
+        for (row, kind) in self.rows.iter().zip(&self.kinds) {
+            if row.input.read(cx).value().as_ref() != kind.name {
+                row.input.update(cx, |input, cx| {
+                    input.set_value(kind.name.clone(), window, cx)
+                });
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn row_input(&self, at: usize) -> Entity<InputState> {
+        self.rows[at].input.clone()
+    }
+
     #[cfg(test)]
     pub(super) fn kinds(&self) -> &[NoteKind] {
         &self.kinds
@@ -122,8 +143,10 @@ impl SettingsView {
             review::set_kinds(kinds.clone(), self.review_notes.settings.as_deref(), cx);
             self.review_notes.kinds = kinds;
         }
-        // Names are shown as kept, also after a refused edit.
-        self.review_notes.rebuild_rows(window, cx);
+        // Names are shown as kept, also after a refused edit. The fields
+        // stay when the kinds are the same in number: dropping the one being
+        // left would blur it again and repeat the refused rename.
+        self.review_notes.show_kept_names(window, cx);
         cx.notify();
         result.is_ok()
     }
@@ -264,6 +287,7 @@ impl SettingsView {
 #[cfg(test)]
 mod tests {
     use gpui_kit::TestAppContext;
+    use gpui_kit::component::input::InputEvent;
 
     use crate::features::workspace::{isolate_test_homes, settings_capture_window};
 
@@ -335,6 +359,68 @@ mod tests {
             assert_eq!(
                 s.review_notes.error(),
                 Some("settings.review_notes.error_last")
+            );
+        });
+        let _ = std::fs::remove_file(&file);
+    }
+
+    /// Advisory (e): a rename refused when the field loses focus keeps the
+    /// field (no rebuild, so no second blur from a dropped field), shows the
+    /// kept name and the reason, and a repeated blur changes nothing.
+    #[gpui::test]
+    fn a_refused_rename_on_blur_does_not_loop(cx: &mut TestAppContext) {
+        if isolate_test_homes(
+            "features::settings::review_notes::tests::a_refused_rename_on_blur_does_not_loop",
+        ) {
+            return;
+        }
+        let (settings, mut cx) = settings_capture_window(cx);
+        let file = std::env::temp_dir().join(format!("gs-kinds-blur-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        settings.update_in(&mut cx, |s, _, _| {
+            s.review_notes.settings = Some(file.clone())
+        });
+        let field = |cx: &mut gpui_kit::VisualTestContext| {
+            settings.read_with(cx, |s, _| s.review_notes.row_input(1))
+        };
+        let before = field(&mut cx);
+        // Typed a name another kind has, then left the field.
+        settings.update_in(&mut cx, |s, window, cx| {
+            let input = s.review_notes.row_input(1);
+            input.update(cx, |i, cx| i.set_value("problem", window, cx));
+            input.update(cx, |_, cx| cx.emit(InputEvent::Blur));
+        });
+        cx.run_until_parked();
+        settings.read_with(&cx, |s, cx| {
+            assert_eq!(
+                s.review_notes.error(),
+                Some("settings.review_notes.error_duplicate")
+            );
+            assert_eq!(s.review_notes.kinds()[1].name, "Suggestion");
+            assert_eq!(
+                s.review_notes.row_input(1).read(cx).value().to_string(),
+                "Suggestion",
+                "the field shows the name that was kept"
+            );
+        });
+        let after = field(&mut cx);
+        assert_eq!(
+            before.entity_id(),
+            after.entity_id(),
+            "the field was not rebuilt, so it cannot blur again"
+        );
+        // Blurring the (now unchanged) field again is a no-op.
+        settings.update_in(&mut cx, |s, _, cx| {
+            s.review_notes
+                .row_input(1)
+                .update(cx, |_, cx| cx.emit(InputEvent::Blur));
+        });
+        cx.run_until_parked();
+        settings.read_with(&cx, |s, cx| {
+            assert_eq!(s.review_notes.kinds()[1].name, "Suggestion");
+            assert_eq!(
+                s.review_notes.row_input(1).read(cx).value().to_string(),
+                "Suggestion"
             );
         });
         let _ = std::fs::remove_file(&file);

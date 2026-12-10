@@ -17,7 +17,9 @@ pub const MAX_LINES: usize = 6000;
 pub const MAX_LINE: usize = 1000;
 pub const MAX_PATH: usize = 300;
 pub const MAX_HEADER: usize = 120;
-/// Line and range notes the reviewer may leave on one review.
+/// Line and range notes the reviewer may leave on one review. The extension
+/// repeats it as `REVIEW_NOTES` in `crates/app/src/features/genui/gentle-ui.ts`
+/// (pinned by `the_extension_limit_is_the_rust_one`): change both together.
 pub const MAX_NOTES: usize = 200;
 /// The longest kind name a note keeps.
 pub const MAX_KIND: usize = 40;
@@ -887,13 +889,17 @@ impl Editable for Review {
             }
             Change::EditNote { id, kind, text } => {
                 let next = self.notes.iter().map(|n| n.updated).max().unwrap_or(0) + 1;
-                let text = clean_comment(Some(text)).ok_or("a note needs a text")?;
+                let text = clean_comment(Some(text)).ok_or("a note needs a kind and a text")?;
+                let kind = truncate(kind.trim(), MAX_KIND);
+                if kind.is_empty() {
+                    return Err("a note needs a kind and a text".into());
+                }
                 let note = self
                     .notes
                     .iter_mut()
                     .find(|n| n.id == *id)
                     .ok_or_else(|| format!("unknown note \"{id}\""))?;
-                note.kind = truncate(kind.trim(), MAX_KIND);
+                note.kind = kind;
                 note.text = text;
                 note.updated = next;
             }
@@ -1372,6 +1378,39 @@ mod tests {
         other.summary = Some("again".into());
         edits.rebase(other);
         assert_eq!(edits.pending(), 0, "the deleted note isn't in the new base");
+    }
+
+    #[test]
+    fn editing_a_note_rejects_an_empty_kind_like_adding_one() {
+        let mut review = sample();
+        review
+            .apply(&Change::AddNote(note(
+                "n",
+                "a",
+                NoteSide::Modified,
+                None,
+                "x",
+            )))
+            .unwrap();
+        let before = review.notes.clone();
+        let error = review
+            .apply(&Change::EditNote {
+                id: "n".into(),
+                kind: "   ".into(),
+                text: "y".into(),
+            })
+            .unwrap_err();
+        assert_eq!(error, "a note needs a kind and a text");
+        assert_eq!(review.notes, before, "the note is unchanged");
+    }
+
+    #[test]
+    fn the_extension_limit_is_the_rust_one() {
+        let ts = include_str!("../../../app/src/features/genui/gentle-ui.ts");
+        assert!(
+            ts.contains(&format!("const REVIEW_NOTES = {MAX_NOTES};")),
+            "gentle-ui.ts REVIEW_NOTES must equal MAX_NOTES ({MAX_NOTES})"
+        );
     }
 
     #[test]

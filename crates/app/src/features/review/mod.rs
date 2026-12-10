@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 
 use gentle_core::review_notes::Side;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::features::files::{ChangesEvent, ChangesView, DiffChoices, FileView, FileViewEvent};
@@ -19,8 +21,10 @@ use crate::shared::{language, ui};
 
 mod notes;
 pub(crate) mod notes_store;
+mod send;
 
 pub use notes::{NewNote, ReviewNotes, kinds, set_kinds};
+pub use send::{NotesToSend, SendMode, Target, deliver, inside, target};
 
 /// What the workspace does for the review.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,7 +34,13 @@ pub enum ReviewEvent {
     /// "Open file" from a change's menu, or the diff's ✎ with the change's
     /// 1-based line (absolute path).
     OpenFile(PathBuf, Option<u32>),
+    /// The header's Send or Insert: the workspace hands the prompt to an
+    /// agent and then marks its notes sent through [`deliver`].
+    SendNotes(NotesToSend),
 }
+
+/// The window width from which the notes control shows its label.
+const NOTES_LABEL_MIN_WIDTH: f32 = 900.;
 
 /// The `reviewMaximized` key of the app's `settings.json`.
 const MAXIMIZED_KEY: &str = "reviewMaximized";
@@ -46,6 +56,8 @@ fn read_maximized(path: Option<&Path>) -> bool {
 struct RailEditor {
     editor: Entity<NoteEditor>,
     editing: Option<String>,
+    /// Asking the follow-up of a note being reopened, not its text.
+    reopen: bool,
     _events: Subscription,
 }
 
@@ -72,6 +84,10 @@ pub struct ReviewView {
     notes: Option<Entity<ReviewNotes>>,
     /// The rail's open editor, for a note on the whole review.
     rail_editor: Option<RailEditor>,
+    /// Whether an agent session is open to send to (the workspace says).
+    agent_open: bool,
+    /// What the last send did, shown in the rail until the next one.
+    sent_note: Option<String>,
     focus: FocusHandle,
     _changes: Option<Subscription>,
     /// The shown diff's ✎, which opens the file like the list's menu does.
@@ -145,11 +161,167 @@ impl ReviewView {
             shown: None,
             notes: None,
             rail_editor: None,
+            agent_open: false,
+            sent_note: None,
             focus: cx.focus_handle(),
             _changes: None,
             _diff_events: None,
             _notes: None,
             _root: root,
+        }
+    }
+
+    /// A review of `root` on `notes`, without reading git or the app's data
+    /// dir: for the workspace's tests.
+    #[cfg(test)]
+    pub(crate) fn with_notes_for_test(
+        root: PathBuf,
+        notes: Entity<ReviewNotes>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut review = Self::new_in(None, root, None, window, cx);
+        review._root = Task::ready(());
+        review._notes = Some(cx.observe(&notes, |_, _, cx| cx.notify()));
+        review.notes = Some(notes);
+        review
+    }
+
+    /// Say whether an agent session is open: Send and Insert need one.
+    pub fn set_agent_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.agent_open != open {
+            self.agent_open = open;
+            cx.notify();
+        }
+    }
+
+    /// The prompt of the waiting notes; `None` when none waits.
+    pub(crate) fn prepare_send(&self, mode: SendMode, cx: &App) -> Option<NotesToSend> {
+        self.prepare_send_within(mode, gentle_core::review_notes::PROMPT_CAP, cx)
+    }
+
+    /// [`Self::prepare_send`] cutting the prompt at `cap` bytes.
+    fn prepare_send_within(&self, mode: SendMode, cap: usize, cx: &App) -> Option<NotesToSend> {
+        let notes = self.notes.as_ref()?.read(cx);
+        let repo = notes
+            .root()
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| notes.root().display().to_string());
+        let composed = notes.compose(&repo, cap);
+        if composed.ids.is_empty() {
+            return None;
+        }
+        Some(NotesToSend {
+            mode,
+            text: composed.text,
+            ids: composed.ids,
+            total: composed.total,
+            batch: composed.batch,
+            root: notes.root().to_path_buf(),
+        })
+    }
+
+    /// Why Send and Insert are off, as the text key of their tooltip.
+    fn send_blocker(&self, cx: &App) -> Option<&'static str> {
+        let waiting = self
+            .notes
+            .as_ref()
+            .is_some_and(|notes| notes.read(cx).sendable_count() > 0);
+        if !waiting {
+            Some("review_notes.send.nothing")
+        } else if !self.agent_open {
+            Some("review_notes.send.no_agent")
+        } else {
+            None
+        }
+    }
+
+    /// Ask the workspace to hand the waiting notes to an agent.
+    fn start_send(&mut self, mode: SendMode, cx: &mut Context<Self>) {
+        if self.send_blocker(cx).is_some() {
+            return;
+        }
+        if let Some(send) = self.prepare_send(mode, cx) {
+            cx.emit(ReviewEvent::SendNotes(send));
+        }
+    }
+
+    /// Copy the waiting notes as Markdown. They stay drafts: nothing was
+    /// sent. False when none waits.
+    fn copy_notes(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(send) = self.prepare_send(SendMode::Send, cx) else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(send.text.clone()));
+        self.sent_note = Some(self.outcome(&send, "review_notes.send.copied", cx));
+        cx.notify();
+        true
+    }
+
+    /// What a send, insert or copy of `send` did, for the rail: the notes
+    /// that went, and how many did not fit the cap and stay drafts.
+    fn outcome(&self, send: &NotesToSend, key: &'static str, cx: &App) -> String {
+        let n = send.ids.len();
+        let key = match (n, key) {
+            (1, "review_notes.send.sent") => "review_notes.send.sent_one",
+            (1, "review_notes.send.inserted") => "review_notes.send.inserted_one",
+            (1, "review_notes.send.copied") => "review_notes.send.copied_one",
+            _ => key,
+        };
+        let mut text = language::text(cx, key)
+            .replace("{n}", &n.to_string())
+            .replace("{batch}", &send.batch.to_string());
+        if n < send.total {
+            text.push(' ');
+            text.push_str(
+                &language::text(cx, "review_notes.send.fit")
+                    .replace("{fit}", &n.to_string())
+                    .replace("{total}", &send.total.to_string())
+                    .replace("{rest}", &(send.total - n).to_string()),
+            );
+        }
+        text
+    }
+
+    /// The agent has the prompt: its notes are Sent, and the rail says how
+    /// many went and how many did not fit.
+    pub fn notes_sent(&mut self, send: &NotesToSend, cx: &mut Context<Self>) {
+        let Some(notes) = self.notes.clone() else {
+            return;
+        };
+        notes.update(cx, |notes, cx| notes.mark_sent(&send.ids, send.batch, cx));
+        let key = match send.mode {
+            SendMode::Send => "review_notes.send.sent",
+            SendMode::Insert => "review_notes.send.inserted",
+        };
+        self.sent_note = Some(self.outcome(send, key, cx));
+        cx.notify();
+    }
+
+    /// The rail's per-status counts, e.g. `Drafts 2 · Sent 1`; empty with no notes.
+    fn rail_counts(&self, cx: &App) -> String {
+        let Some(notes) = &self.notes else {
+            return String::new();
+        };
+        let c = gentle_core::review_notes::status_counts(notes.read(cx).notes());
+        [
+            ("review_notes.count.draft", c.draft),
+            ("review_notes.count.sent", c.sent),
+            ("review_notes.count.reopened", c.reopened),
+            ("review_notes.count.resolved", c.resolved),
+            ("review_notes.count.outdated", c.outdated),
+        ]
+        .into_iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(key, n)| language::text(cx, key).replace("{n}", &n.to_string()))
+        .collect::<Vec<_>>()
+        .join(" · ")
+    }
+
+    fn resolve_rail_note(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(notes) = &self.notes {
+            notes.update(cx, |notes, cx| notes.resolve(id, cx));
         }
     }
 
@@ -237,6 +409,12 @@ impl ReviewView {
             .map_or_else(DiffChoices::default, |diff| diff.read(cx).choices());
         let root = self.root.clone();
         let notes = self.notes.clone();
+        // The same file loaded again (its changes moved): what was typed in
+        // the open note editor goes with it.
+        let old = self
+            .diff
+            .clone()
+            .filter(|diff| diff.read(cx).is_diff_of(&path));
         let diff = cx.new(|cx| {
             let mut diff = FileView::diff_with(root, path.clone(), choices, window, cx);
             // Another file's diff replaces this one when the list changes,
@@ -244,6 +422,9 @@ impl ReviewView {
             diff.set_edit_here(false);
             if let Some(notes) = notes {
                 diff.set_notes(notes, cx);
+                if let Some(old) = &old {
+                    diff.keep_note_draft_of(old, window, cx);
+                }
             }
             diff
         });
@@ -271,36 +452,87 @@ impl ReviewView {
         cx.notify();
     }
 
-    /// The rail's Notes section: the notes on the whole review, and the way
-    /// to add one.
+    /// A note's card in the rail, with the buttons its status allows.
+    fn rail_card(
+        note: &gentle_core::review_notes::Note,
+        kinds: &[gentle_core::review_notes::NoteKind],
+        view: WeakEntity<Self>,
+        cx: &App,
+    ) -> AnyElement {
+        let (edit, delete, resolve, reopen) = (view.clone(), view.clone(), view.clone(), view);
+        let ids = (
+            note.id.clone(),
+            note.id.clone(),
+            note.id.clone(),
+            note.id.clone(),
+        );
+        let extras = note_editor::lifecycle_extras(
+            note,
+            note.path.is_some(),
+            move |_, cx| {
+                let _ = resolve.update(cx, |this, cx| this.resolve_rail_note(&ids.2, cx));
+            },
+            move |window, cx| {
+                let _ = reopen.update(cx, |this, cx| this.open_rail_reopen(&ids.3, window, cx));
+            },
+        );
+        note_editor::note_card_with(
+            note,
+            note_editor::color_of(kinds, &note.kind),
+            cx,
+            move |window, cx| {
+                let _ = edit.update(cx, |this, cx| {
+                    this.open_rail_editor(Some(&ids.0), window, cx)
+                });
+            },
+            move |_, cx| {
+                let _ = delete.update(cx, |this, cx| this.delete_rail_note(&ids.1, cx));
+            },
+            extras,
+        )
+    }
+
+    /// The rail's Notes section: the notes on the whole review, the outdated
+    /// ones of any file, how many are in each status, and the way to add one.
     fn render_rail(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let notes = self.notes.clone()?;
         let kinds = kinds(cx);
-        let view = cx.entity().downgrade();
         let saved: Vec<_> = notes.read(cx).review_notes().cloned().collect();
-        let editing = self.rail_editor.as_ref().and_then(|e| e.editing.clone());
+        let outdated: Vec<_> = notes.read(cx).outdated(None).cloned().collect();
+        let hidden = self
+            .rail_editor
+            .as_ref()
+            .filter(|e| !e.reopen)
+            .and_then(|e| e.editing.clone());
+        let view = cx.entity().downgrade();
+        let card =
+            |n: &gentle_core::review_notes::Note| Self::rail_card(n, &kinds, view.clone(), cx);
         let cards = saved
             .iter()
-            .filter(|n| editing.as_deref() != Some(n.id.as_str()))
-            .map(|n| {
-                let (edit, delete) = (view.clone(), view.clone());
-                let (edit_id, delete_id) = (n.id.clone(), n.id.clone());
-                note_editor::note_card(
-                    n,
-                    note_editor::color_of(&kinds, &n.kind),
-                    cx,
-                    move |window, cx| {
-                        let _ = edit.update(cx, |this, cx| {
-                            this.open_rail_editor(Some(&edit_id), window, cx)
-                        });
-                    },
-                    move |_, cx| {
-                        let _ = delete.update(cx, |this, cx| this.delete_rail_note(&delete_id, cx));
-                    },
-                )
-            })
+            .filter(|n| hidden.as_deref() != Some(n.id.as_str()))
+            .map(card)
+            .collect::<Vec<_>>();
+        let old = outdated
+            .iter()
+            .filter(|n| hidden.as_deref() != Some(n.id.as_str()))
+            .map(card)
             .collect::<Vec<_>>();
         let editor = self.rail_editor.as_ref().map(|e| e.editor.clone());
+        let counts = self.rail_counts(cx);
+        let problem = notes
+            .read(cx)
+            .save_error()
+            .map(|error| language::text(cx, "review_notes.save_failed").replace("{error}", error));
+        let line = |text: String, color: Hsla| {
+            div()
+                .px_3()
+                .pb_1()
+                .min_w_0()
+                .whitespace_normal()
+                .text_size(rems(11. / 16.))
+                .text_color(color)
+                .child(text)
+        };
         Some(
             v_flex()
                 .flex_none()
@@ -335,16 +567,139 @@ impl ReviewView {
                                 })),
                         ),
                 )
+                .when(!counts.is_empty(), |d| d.child(line(counts, ui::muted())))
+                .children(problem.map(|text| line(text, ui::danger())))
+                .children(self.sent_note.clone().map(|text| line(text, ui::muted())))
                 .child(
                     v_flex()
                         .id("review-rail-notes")
                         .max_h(rems(16.))
                         .overflow_y_scroll()
                         .children(cards)
+                        .when(!old.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .px_3()
+                                    .py_1()
+                                    .text_size(rems(12. / 16.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ui::muted())
+                                    .child(format!(
+                                        "{} · {}",
+                                        language::text(cx, "review_notes.rail.outdated"),
+                                        old.len()
+                                    )),
+                            )
+                            .children(old)
+                        })
                         .children(editor),
                 )
                 .into_any_element(),
         )
+    }
+
+    /// The header's "N notes · Send to agent ▾": only when the review has
+    /// notes. Its label goes first when the window is narrow; the button stays.
+    fn render_notes_control(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let model = self.notes.as_ref()?.read(cx);
+        if model.notes().is_empty() {
+            return None;
+        }
+        let waiting = model.sendable_count();
+        let blocker = self.send_blocker(cx);
+        let wide = window.viewport_size().width >= px(NOTES_LABEL_MIN_WIDTH);
+        let label = language::text(
+            cx,
+            if waiting == 1 {
+                "review_notes.send.label_one"
+            } else {
+                "review_notes.send.label"
+            },
+        )
+        .replace("{n}", &waiting.to_string());
+        let why = blocker.map(|key| language::text(cx, key));
+        let tooltip = why
+            .clone()
+            .unwrap_or_else(|| language::text(cx, "review_notes.send.tooltip"));
+        let mut button = ActionButton::new("review-notes-send")
+            .ghost()
+            .xsmall()
+            .icon(Icon::new(IconName::MessageSquare))
+            .tooltip(if wide {
+                tooltip
+            } else {
+                format!("{label} · {tooltip}")
+            })
+            .debug_selector(|| "review-notes-send".to_string());
+        if wide {
+            button = button.label(label);
+        }
+        let texts = (
+            language::text(cx, "review_notes.send.send"),
+            language::text(cx, "review_notes.send.insert"),
+            language::text(cx, "review_notes.send.copy"),
+        );
+        let view = cx.entity().downgrade();
+        let off = blocker.is_some();
+        let nothing = waiting == 0;
+        Some(
+            div()
+                .flex_none()
+                .child(button.dropdown_menu(move |menu, _, _| {
+                    let mut menu = menu;
+                    if let Some(why) = &why {
+                        menu = menu.item(PopupMenuItem::label(why.clone())).separator();
+                    }
+                    let (send, insert, copy) = (view.clone(), view.clone(), view.clone());
+                    menu.item(PopupMenuItem::new(texts.0.clone()).disabled(off).on_click(
+                        move |_, _, cx| {
+                            let _ = send.update(cx, |this, cx| this.start_send(SendMode::Send, cx));
+                        },
+                    ))
+                    .item(PopupMenuItem::new(texts.1.clone()).disabled(off).on_click(
+                        move |_, _, cx| {
+                            let _ =
+                                insert.update(cx, |this, cx| this.start_send(SendMode::Insert, cx));
+                        },
+                    ))
+                    .item(
+                        PopupMenuItem::new(texts.2.clone())
+                            .disabled(nothing)
+                            .on_click(move |_, _, cx| {
+                                let _ = copy.update(cx, |this, cx| {
+                                    this.copy_notes(cx);
+                                });
+                            }),
+                    )
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// ↺ on a note in the rail: ask the follow-up the agent gets next time.
+    fn open_rail_reopen(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(notes) = self.notes.clone() else {
+            return;
+        };
+        let editor = cx.new(|cx| NoteEditor::follow_up("", window, cx));
+        let id = id.to_string();
+        let target = id.clone();
+        let events = cx.subscribe_in(&editor, window, move |this, _, event, window, cx| {
+            this.rail_editor = None;
+            if let NoteEditorEvent::Save { text, .. } = event {
+                let text = text.clone();
+                notes.update(cx, |notes, cx| notes.reopen(&target, &text, cx));
+            }
+            window.focus(&this.focus, cx);
+            cx.notify();
+        });
+        self.rail_editor = Some(RailEditor {
+            editor,
+            editing: Some(id),
+            reopen: true,
+            _events: events,
+        });
+        cx.notify();
     }
 
     /// Open the rail's editor for a new note on the review, or for `id`.
@@ -393,6 +748,7 @@ impl ReviewView {
         self.rail_editor = Some(RailEditor {
             editor,
             editing,
+            reopen: false,
             _events: events,
         });
         cx.notify();
@@ -429,7 +785,7 @@ impl ReviewView {
 }
 
 impl Render for ReviewView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::shared::diagnostics::render("ReviewView");
         let diff = match &self.diff {
             Some(diff) => diff.clone().into_any_element(),
@@ -453,6 +809,7 @@ impl Render for ReviewView {
             ),
         };
         let rail = self.render_rail(cx);
+        let notes_control = self.render_notes_control(window, cx);
         let title = language::text(cx, "review.title");
         let close_tooltip = language::text(cx, "review.close_tooltip");
         let maximized = self.maximized;
@@ -483,10 +840,13 @@ impl Render for ReviewView {
                     .text_color(ui::muted())
                     .child(detail),
             )
-            // Both stay at any width: the detail above is what yields.
+            // The notes control yields its label before its button; ✕ and the
+            // maximize toggle stay at any width, and the detail above yields.
+            .children(notes_control)
             .child(
                 div().flex_none().child(
                     ActionButton::new("review-maximize")
+                        .debug_selector(|| "review-maximize".to_string())
                         .ghost()
                         .xsmall()
                         .icon(Icon::new(if maximized {
@@ -501,6 +861,7 @@ impl Render for ReviewView {
             .child(
                 div().flex_none().child(
                     ActionButton::new("review-close")
+                        .debug_selector(|| "review-close".to_string())
                         .ghost()
                         .xsmall()
                         .icon(Icon::new(IconName::X))
@@ -775,6 +1136,308 @@ mod tests {
         drop(view);
         let _ = std::fs::remove_dir_all(&data);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A review of a plain folder with its own notes model in a temp data dir.
+    struct Rig {
+        view: gpui_kit::Entity<ReviewView>,
+        model: gpui_kit::Entity<ReviewNotes>,
+        dir: std::path::PathBuf,
+        data: std::path::PathBuf,
+    }
+
+    fn send_rig<'a>(
+        cx: &'a mut TestAppContext,
+        name: &str,
+    ) -> (Rig, &'a mut gpui_kit::VisualTestContext) {
+        let dir = std::fs::canonicalize(scratch(name)).unwrap();
+        let data = scratch(&format!("{name}-data"));
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            kinds_for_test(cx);
+        });
+        let model = cx.update(|cx| ReviewNotes::for_root_in(&dir, Some(data.clone()), cx));
+        let root = dir.clone();
+        let (view, window) =
+            cx.add_window_view(move |window, cx| ReviewView::new_in(None, root, None, window, cx));
+        window.run_until_parked();
+        (
+            Rig {
+                view,
+                model,
+                dir,
+                data,
+            },
+            window,
+        )
+    }
+
+    fn note(rig: &Rig, cx: &mut gpui_kit::VisualTestContext, text: &str) -> String {
+        rig.model.update(cx, |m, cx| {
+            m.add(
+                super::NewNote {
+                    path: None,
+                    side: gentle_core::review_notes::Side::Modified,
+                    lines: None,
+                    kind: "Problem".into(),
+                    text: text.into(),
+                    source: None,
+                },
+                cx,
+            )
+        })
+    }
+
+    fn statuses(
+        rig: &Rig,
+        cx: &gpui_kit::VisualTestContext,
+    ) -> Vec<gentle_core::review_notes::Status> {
+        rig.model
+            .read_with(cx, |m, _| m.notes().iter().map(|n| n.status).collect())
+    }
+
+    /// Whether the card of note `id` was drawn.
+    fn shown(cx: &mut gpui_kit::VisualTestContext, id: &str) -> bool {
+        let selector: &'static str = Box::leak(format!("note-card-{id}").into_boxed_str());
+        cx.debug_bounds(selector).is_some()
+    }
+
+    fn clean(rig: Rig) {
+        let _ = std::fs::remove_dir_all(&rig.dir);
+        let _ = std::fs::remove_dir_all(&rig.data);
+    }
+
+    /// S6: Send hands the composed prompt over and only then marks the notes
+    /// Sent{batch}; a hand over that fails leaves them drafts.
+    #[gpui::test]
+    fn send_marks_the_notes_sent_only_after_the_agent_took_the_prompt(cx: &mut TestAppContext) {
+        use gentle_core::review_notes::Status;
+        let (rig, cx) = send_rig(cx, "send-ok");
+        note(&rig, cx, "first");
+        note(&rig, cx, "second");
+        let send = rig
+            .view
+            .read_with(cx, |v, cx| v.prepare_send(super::SendMode::Send, cx))
+            .expect("two notes wait");
+        assert_eq!(
+            (send.mode, send.batch, send.total),
+            (super::SendMode::Send, 1, 2)
+        );
+        assert_eq!(send.ids.len(), 2);
+        assert!(send.text.contains("1. [Problem] (review) — first"));
+        assert!(send.text.contains("2. [Problem] (review) — second"));
+        assert_eq!(send.root, rig.dir);
+        let taken = cx.update(|_, cx| super::deliver(&rig.view, &send, false, cx));
+        assert!(!taken);
+        assert_eq!(statuses(&rig, cx), [Status::Draft, Status::Draft]);
+        assert!(rig.view.read_with(cx, |v, _| v.sent_note.is_none()));
+        let taken = cx.update(|_, cx| super::deliver(&rig.view, &send, true, cx));
+        assert!(taken);
+        assert_eq!(
+            statuses(&rig, cx),
+            [Status::Sent { batch: 1 }, Status::Sent { batch: 1 }]
+        );
+        assert_eq!(
+            rig.view
+                .read_with(cx, |v, _| v.sent_note.clone())
+                .as_deref(),
+            Some("Sent 2 notes to the agent (batch 1).")
+        );
+        assert!(
+            rig.view
+                .read_with(cx, |v, cx| v.prepare_send(super::SendMode::Send, cx))
+                .is_none(),
+            "only drafts and reopened notes are sent"
+        );
+        clean(rig);
+    }
+
+    /// S6: Insert asks for the same prompt, in Insert mode, and says so.
+    #[gpui::test]
+    fn insert_marks_sent_and_reports_the_insertion(cx: &mut TestAppContext) {
+        use gentle_core::review_notes::Status;
+        let (rig, cx) = send_rig(cx, "send-insert");
+        note(&rig, cx, "only");
+        let send = rig
+            .view
+            .read_with(cx, |v, cx| v.prepare_send(super::SendMode::Insert, cx))
+            .unwrap();
+        assert_eq!(send.mode, super::SendMode::Insert);
+        cx.update(|_, cx| super::deliver(&rig.view, &send, true, cx));
+        assert_eq!(statuses(&rig, cx), [Status::Sent { batch: 1 }]);
+        assert_eq!(
+            rig.view
+                .read_with(cx, |v, _| v.sent_note.clone())
+                .as_deref(),
+            Some("Inserted 1 note into the agent's prompt.")
+        );
+        clean(rig);
+    }
+
+    /// S6: Copy as Markdown puts the prompt on the clipboard and leaves the
+    /// notes as drafts.
+    #[gpui::test]
+    fn copy_puts_the_prompt_on_the_clipboard_and_keeps_the_notes_drafts(cx: &mut TestAppContext) {
+        use gentle_core::review_notes::Status;
+        let (rig, cx) = send_rig(cx, "send-copy");
+        cx.update(|_, cx| {
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".into()))
+        });
+        assert!(!rig.view.update(cx, |v, cx| v.copy_notes(cx)), "none waits");
+        let on_clipboard = cx.read_from_clipboard().and_then(|c| c.text());
+        assert_eq!(on_clipboard.as_deref(), Some("before"));
+        note(&rig, cx, "copy me");
+        assert!(rig.view.update(cx, |v, cx| v.copy_notes(cx)));
+        let copied = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+        assert!(copied.contains("1. [Problem] (review) — copy me"));
+        assert_eq!(statuses(&rig, cx), [Status::Draft]);
+        assert_eq!(
+            rig.view
+                .read_with(cx, |v, _| v.sent_note.clone())
+                .as_deref(),
+            Some("Copied 1 note as Markdown.")
+        );
+        clean(rig);
+    }
+
+    /// S6: with no agent open Send and Insert are off, with the reason as the
+    /// tooltip; with no waiting notes they are off too.
+    #[gpui::test]
+    fn send_is_blocked_without_an_agent_or_without_waiting_notes(cx: &mut TestAppContext) {
+        let (rig, cx) = send_rig(cx, "send-blocked");
+        let blocker = |rig: &Rig, cx: &gpui_kit::VisualTestContext| {
+            rig.view.read_with(cx, |v, cx| v.send_blocker(cx))
+        };
+        assert_eq!(blocker(&rig, cx), Some("review_notes.send.nothing"));
+        note(&rig, cx, "one");
+        assert_eq!(blocker(&rig, cx), Some("review_notes.send.no_agent"));
+        rig.view.update(cx, |v, cx| v.set_agent_open(true, cx));
+        assert_eq!(blocker(&rig, cx), None);
+        clean(rig);
+    }
+
+    /// S7: when the cap leaves notes out, only the fitted ones go, the dialog
+    /// text says how many fit, and the rest stay drafts.
+    #[gpui::test]
+    fn a_cap_sends_the_fitted_notes_and_says_how_many_fit(cx: &mut TestAppContext) {
+        use gentle_core::review_notes::Status;
+        let (rig, cx) = send_rig(cx, "send-cap");
+        for text in ["first note", "second note", "third note"] {
+            note(&rig, cx, text);
+        }
+        let all = rig
+            .view
+            .read_with(cx, |v, cx| v.prepare_send(super::SendMode::Send, cx))
+            .unwrap();
+        let cap = all.text.len() - "\n\n3. [Problem] (review) — third note".len();
+        let send = rig
+            .view
+            .read_with(cx, |v, cx| {
+                v.prepare_send_within(super::SendMode::Send, cap, cx)
+            })
+            .unwrap();
+        assert_eq!((send.ids.len(), send.total), (2, 3));
+        cx.update(|_, cx| super::deliver(&rig.view, &send, true, cx));
+        assert_eq!(
+            statuses(&rig, cx),
+            [
+                Status::Sent { batch: 1 },
+                Status::Sent { batch: 1 },
+                Status::Draft
+            ]
+        );
+        assert_eq!(
+            rig.view
+                .read_with(cx, |v, _| v.sent_note.clone())
+                .as_deref(),
+            Some(
+                "Sent 2 notes to the agent (batch 1). Only 2 of 3 notes fit in one message. \
+Those go now; the rest (1) stay as drafts."
+            )
+        );
+        clean(rig);
+    }
+
+    /// S8: the rail counts the notes per status.
+    #[gpui::test]
+    fn the_rail_counts_notes_per_status(cx: &mut TestAppContext) {
+        let (rig, cx) = send_rig(cx, "rail-counts");
+        assert_eq!(rig.view.read_with(cx, |v, cx| v.rail_counts(cx)), "");
+        let a = note(&rig, cx, "a");
+        let b = note(&rig, cx, "b");
+        note(&rig, cx, "c");
+        rig.model
+            .update(cx, |m, cx| m.mark_sent(std::slice::from_ref(&a), 1, cx));
+        rig.model.update(cx, |m, cx| m.resolve(&b, cx));
+        assert_eq!(
+            rig.view.read_with(cx, |v, cx| v.rail_counts(cx)),
+            "Drafts 1 · Sent 1 · Resolved 1"
+        );
+        clean(rig);
+    }
+
+    /// S8: the rail lists the outdated notes (with their file and text) and
+    /// they can be resolved or deleted from there.
+    #[gpui::test]
+    fn the_rail_lists_outdated_notes_and_resolves_or_deletes_them(cx: &mut TestAppContext) {
+        use gentle_core::review_notes::{LineRange, Status};
+        let (rig, cx) = send_rig(cx, "rail-outdated");
+        let add = |cx: &mut gpui_kit::VisualTestContext, text: &str| {
+            rig.model.update(cx, |m, cx| {
+                m.add(
+                    super::NewNote {
+                        path: Some("a.rs".into()),
+                        side: gentle_core::review_notes::Side::Modified,
+                        lines: Some(LineRange { start: 2, end: 2 }),
+                        kind: "Problem".into(),
+                        text: text.into(),
+                        source: Some("x\ntarget\ny\n".into()),
+                    },
+                    cx,
+                )
+            })
+        };
+        let gone = add(cx, "lost line");
+        let also = add(cx, "lost too");
+        rig.model
+            .update(cx, |m, cx| m.relocate_file("a.rs", "nothing alike\n", cx));
+        assert_eq!(statuses(&rig, cx), [Status::Outdated, Status::Outdated]);
+        rig.view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        for id in [&gone, &also] {
+            assert!(shown(cx, id), "the rail shows outdated note {id}");
+        }
+        assert!(
+            rig.view
+                .read_with(cx, |v, cx| v.rail_counts(cx))
+                .contains("Outdated 2")
+        );
+        rig.view.update(cx, |v, cx| v.resolve_rail_note(&gone, cx));
+        assert_eq!(statuses(&rig, cx), [Status::Resolved, Status::Outdated]);
+        rig.view.update(cx, |v, cx| v.delete_rail_note(&also, cx));
+        assert_eq!(statuses(&rig, cx), [Status::Resolved]);
+        cx.run_until_parked();
+        assert!(!shown(cx, &also));
+        clean(rig);
+    }
+
+    /// PRESERVE: with no notes the header is what it was: no notes control.
+    #[gpui::test]
+    fn without_notes_the_header_has_no_notes_control(cx: &mut TestAppContext) {
+        let (rig, cx) = send_rig(cx, "no-notes");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("review-notes-send").is_none());
+        assert!(cx.debug_bounds("review-close").is_some());
+        assert!(cx.debug_bounds("review-maximize").is_some());
+        note(&rig, cx, "one");
+        rig.view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("review-notes-send").is_some());
+        assert!(cx.debug_bounds("review-close").is_some());
+        assert!(cx.debug_bounds("review-maximize").is_some());
+        clean(rig);
     }
 
     fn kinds_for_test(cx: &mut gpui_kit::App) {

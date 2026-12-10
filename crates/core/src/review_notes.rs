@@ -15,6 +15,10 @@ pub const DOCUMENT_VERSION: u32 = 1;
 /// Context lines kept on each side of the anchored lines.
 pub const CONTEXT_LINES: usize = 2;
 
+/// Most bytes of prompt one Send or Insert carries; the notes that do not fit
+/// stay drafts for the next one.
+pub const PROMPT_CAP: usize = 24_000;
+
 /// Header of the prompt. It is sent to the agent, never shown in the UI, so it
 /// is not translated and not in the locale catalogs. `{repo}` and `{batch}` are
 /// replaced.
@@ -191,6 +195,67 @@ pub fn file_counts(notes: &[Note]) -> BTreeMap<String, usize> {
         *counts.entry(path.clone()).or_insert(0) += 1;
     }
     counts
+}
+
+/// The batch number of the next send: one past the highest batch any note was
+/// sent in (1 for the first).
+pub fn next_batch(notes: &[Note]) -> u32 {
+    notes
+        .iter()
+        .filter_map(|n| match n.status {
+            Status::Sent { batch } => Some(batch),
+            _ => None,
+        })
+        .max()
+        .map_or(1, |b| b + 1)
+}
+
+/// Mark the sendable notes `ids` as sent in `batch`; the others are untouched.
+pub fn mark_sent(notes: &mut [Note], ids: &[String], batch: u32) {
+    let mut order = notes.iter().map(|n| n.updated).max().unwrap_or(0);
+    for note in notes.iter_mut().filter(|n| ids.contains(&n.id)) {
+        if matches!(note.status, Status::Draft | Status::Reopened) {
+            order += 1;
+            note.status = Status::Sent { batch };
+            note.updated = order;
+        }
+    }
+}
+
+/// The reviewer accepts a note's outcome: any note that is not Resolved
+/// becomes Resolved. False when there is no such note or it already is.
+pub fn resolve(notes: &mut [Note], id: &str) -> bool {
+    let order = notes.iter().map(|n| n.updated).max().unwrap_or(0) + 1;
+    match notes
+        .iter_mut()
+        .find(|n| n.id == id && n.status != Status::Resolved)
+    {
+        Some(note) => {
+            note.status = Status::Resolved;
+            note.updated = order;
+            true
+        }
+        None => false,
+    }
+}
+
+/// Reopen a Sent or Resolved note with a `follow_up` for the agent. False
+/// (and nothing changes) for another status, an empty follow-up or no note.
+pub fn reopen(notes: &mut [Note], id: &str, follow_up: &str) -> bool {
+    let follow_up = follow_up.trim();
+    let order = notes.iter().map(|n| n.updated).max().unwrap_or(0) + 1;
+    match notes
+        .iter_mut()
+        .find(|n| n.id == id && matches!(n.status, Status::Sent { .. } | Status::Resolved))
+    {
+        Some(note) if !follow_up.is_empty() => {
+            note.status = Status::Reopened;
+            note.follow_up = Some(follow_up.to_string());
+            note.updated = order;
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Find the notes of one file again in its `new_text`. Only Modified-side
@@ -598,6 +663,87 @@ mod tests {
         let notes = sent_notes();
         let ids: Vec<&str> = sendable(&notes).iter().map(|n| n.id.as_str()).collect();
         assert_eq!(ids, ["a", "b", "c", "d", "g"]);
+    }
+
+    fn with_status(id: &str, status: Status) -> Note {
+        let mut n = note(id, Some("f.rs"), Some((1, 1)), "t");
+        n.status = status;
+        n
+    }
+
+    #[test]
+    fn the_next_batch_is_one_past_the_highest_sent() {
+        assert_eq!(next_batch(&[]), 1);
+        let notes = [
+            with_status("a", Status::Sent { batch: 2 }),
+            with_status("b", Status::Sent { batch: 5 }),
+            with_status("c", Status::Draft),
+        ];
+        assert_eq!(next_batch(&notes), 6);
+    }
+
+    #[test]
+    fn mark_sent_touches_only_the_named_sendable_notes() {
+        let mut notes = [
+            with_status("a", Status::Draft),
+            with_status("b", Status::Reopened),
+            with_status("c", Status::Draft),
+            with_status("d", Status::Resolved),
+        ];
+        mark_sent(&mut notes, &["a".into(), "b".into(), "d".into()], 3);
+        assert_eq!(notes[0].status, Status::Sent { batch: 3 });
+        assert_eq!(notes[1].status, Status::Sent { batch: 3 });
+        assert_eq!(notes[2].status, Status::Draft, "not named: stays a draft");
+        assert_eq!(
+            notes[3].status,
+            Status::Resolved,
+            "closed notes are not sent"
+        );
+        assert!(sendable(&notes).iter().all(|n| n.id == "c"));
+    }
+
+    #[test]
+    fn resolve_and_reopen_follow_the_lifecycle() {
+        let mut notes = [
+            with_status("s", Status::Sent { batch: 1 }),
+            with_status("o", Status::Outdated),
+            with_status("r", Status::Resolved),
+        ];
+        assert!(resolve(&mut notes, "s"));
+        assert!(resolve(&mut notes, "o"), "an outdated note can be resolved");
+        assert!(!resolve(&mut notes, "r"), "already resolved");
+        assert!(!resolve(&mut notes, "nope"));
+        assert_eq!(notes[0].status, Status::Resolved);
+        assert!(reopen(&mut notes, "s", "still wrong on line 3"));
+        assert_eq!(notes[0].status, Status::Reopened);
+        assert_eq!(notes[0].follow_up.as_deref(), Some("still wrong on line 3"));
+        assert!(
+            !reopen(&mut notes, "s", "again"),
+            "reopened is not sent yet"
+        );
+        let mut outdated = [with_status("o", Status::Outdated)];
+        assert!(
+            !reopen(&mut outdated, "o", "x"),
+            "only sent or resolved reopen"
+        );
+        let mut draft = [with_status("d", Status::Draft)];
+        assert!(!reopen(&mut draft, "d", "x"));
+        let mut sent = [with_status("s", Status::Sent { batch: 1 })];
+        assert!(!reopen(&mut sent, "s", "   "), "a follow-up is required");
+        assert_eq!(sent[0].status, Status::Sent { batch: 1 });
+    }
+
+    #[test]
+    fn a_reopened_note_goes_in_the_next_prompt_with_its_follow_up() {
+        let mut notes = [with_status("a", Status::Sent { batch: 1 })];
+        notes[0].kind = "Problem".into();
+        notes[0].text = "handle None".into();
+        assert!(reopen(&mut notes, "a", "you missed the early return"));
+        let p = prompt("repo", 2, &notes, PROMPT_CAP);
+        assert_eq!(p.fitted, 1);
+        assert!(p.text.contains("(batch 2)"));
+        assert!(p.text.contains("1. [Problem] f.rs:1 — handle None"));
+        assert!(p.text.contains("Follow-up: you missed the early return"));
     }
 
     #[test]

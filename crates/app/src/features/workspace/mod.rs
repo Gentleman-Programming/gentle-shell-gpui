@@ -1348,28 +1348,50 @@ impl Workspace {
         let Some(session) = self.active_session() else {
             return false;
         };
+        self.insert_into_session(&session, text, window, cx);
+        true
+    }
+
+    /// [`Self::insert_into_composer`] for the agent `session`, shown first.
+    pub(super) fn insert_into_session(
+        &mut self,
+        session: &Entity<SessionView>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let pane = self
             .panes
             .iter()
-            .find(|(_, pane)| pane.session.as_ref() == Some(&session))
+            .find(|(_, pane)| pane.session.as_ref() == Some(session))
             .map(|(id, _)| *id);
         if let Some(pane) = pane {
             self.reveal_pane(pane, window, cx);
         }
-        let composer = session.read(cx).composer();
-        composer.update(cx, |state, cx| {
-            let value = state.value();
-            let before = value
-                .get(..state.cursor())
-                .and_then(|s| s.chars().next_back());
-            let lead = if before.is_some_and(|c| !c.is_whitespace()) {
-                " "
-            } else {
-                ""
-            };
-            state.insert(format!("{lead}{text} "), window, cx);
-            state.focus(window, cx);
-        });
-        true
+        type_into_composer(session, text, window, cx);
     }
+}
+
+/// Type `text` at the prompt cursor of `session`, spaced from what is before
+/// it and followed by a space, and focus the prompt.
+fn type_into_composer(
+    session: &Entity<SessionView>,
+    text: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let composer = session.read(cx).composer();
+    composer.update(cx, |state, cx| {
+        let value = state.value();
+        let before = value
+            .get(..state.cursor())
+            .and_then(|s| s.chars().next_back());
+        let lead = if before.is_some_and(|c| !c.is_whitespace()) {
+            " "
+        } else {
+            ""
+        };
+        state.insert(format!("{lead}{text} "), window, cx);
+        state.focus(window, cx);
+    });
 }

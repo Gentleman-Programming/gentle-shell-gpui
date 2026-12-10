@@ -45,6 +45,8 @@ pub enum NoteEditorEvent {
 pub struct NoteEditor {
     kinds: Vec<NoteKind>,
     kind: usize,
+    /// Asks only for a follow-up text (reopening a note): no kind chips.
+    follow_up: bool,
     input: Entity<TextareaState>,
     texts: EditorTexts,
     _input: Subscription,
@@ -113,6 +115,7 @@ impl NoteEditor {
         Self {
             kinds,
             kind: at,
+            follow_up: false,
             input,
             _input: events,
             texts: EditorTexts {
@@ -121,6 +124,27 @@ impl NoteEditor {
                 hint: language::text(cx, "review_notes.editor.hint").replace("{key}", key),
             },
         }
+    }
+
+    /// An editor that asks for the follow-up of a note being reopened: a text
+    /// only, saved with an empty kind.
+    pub fn follow_up(text: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut editor = Self::new(
+            vec![NoteKind {
+                name: String::new(),
+                color: "muted".into(),
+            }],
+            None,
+            text,
+            window,
+            cx,
+        );
+        editor.follow_up = true;
+        let placeholder = language::text(cx, "review_notes.followup.placeholder");
+        editor.input.update(cx, |state, cx| {
+            state.set_placeholder(placeholder, window, cx)
+        });
+        editor
     }
 
     /// The selected kind's name.
@@ -206,7 +230,9 @@ impl Render for NoteEditor {
             .border_color(ui::border())
             .text_size(rems(12. / 16.))
             .capture_key_down(cx.listener(Self::on_key))
-            .child(h_flex().flex_wrap().gap_1().children(chips))
+            .when(!self.follow_up, |d| {
+                d.child(h_flex().flex_wrap().gap_1().children(chips))
+            })
             .child(
                 div()
                     .w_full()
@@ -274,6 +300,17 @@ fn status_chip(status: Status, cx: &App) -> Div {
     ui::chip(text, color)
 }
 
+type Callback = Box<dyn Fn(&mut Window, &mut App)>;
+
+/// What a card shows beyond edit and delete: the note's file (in lists that
+/// mix files) and the lifecycle buttons the note's status allows.
+#[derive(Default)]
+pub struct CardExtras {
+    pub path: Option<String>,
+    pub on_resolve: Option<Callback>,
+    pub on_reopen: Option<Callback>,
+}
+
 /// A saved note: kind chip, its lines, status, text, and edit / delete.
 pub fn note_card(
     note: &Note,
@@ -282,7 +319,27 @@ pub fn note_card(
     on_edit: impl Fn(&mut Window, &mut App) + 'static,
     on_delete: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    note_card_with(note, color, cx, on_edit, on_delete, CardExtras::default())
+}
+
+/// [`note_card`] with its [`CardExtras`]. A reopened note shows its follow-up.
+pub fn note_card_with(
+    note: &Note,
+    color: Hsla,
+    cx: &App,
+    on_edit: impl Fn(&mut Window, &mut App) + 'static,
+    on_delete: impl Fn(&mut Window, &mut App) + 'static,
+    extras: CardExtras,
+) -> AnyElement {
     let id = note.id.clone();
+    let CardExtras {
+        path,
+        on_resolve,
+        on_reopen,
+    } = extras;
+    let follow_up = (note.status == Status::Reopened)
+        .then(|| note.follow_up.clone())
+        .flatten();
     v_flex()
         .debug_selector({
             let id = id.clone();
@@ -301,14 +358,39 @@ pub fn note_card(
             h_flex()
                 .gap_1p5()
                 .child(ui::chip(note.kind.clone(), color))
+                .children(path.map(|p| {
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(ui::mono())
+                        .text_color(ui::muted())
+                        .child(p)
+                }))
                 .children(lines_label(note, cx).map(|l| {
                     div()
+                        .flex_none()
                         .font_family(ui::mono())
                         .text_color(ui::muted())
                         .child(l)
                 }))
                 .child(status_chip(note.status, cx))
                 .child(div().flex_1())
+                .children(on_resolve.map(|on_resolve| {
+                    ActionButton::new(SharedString::from(format!("note-resolve-{id}")))
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::Check))
+                        .tooltip(language::text(cx, "review_notes.card.resolve"))
+                        .on_click(move |_, window, cx| on_resolve(window, cx))
+                }))
+                .children(on_reopen.map(|on_reopen| {
+                    ActionButton::new(SharedString::from(format!("note-reopen-{id}")))
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::Undo2))
+                        .tooltip(language::text(cx, "review_notes.card.reopen"))
+                        .on_click(move |_, window, cx| on_reopen(window, cx))
+                }))
                 .child(
                     ActionButton::new(SharedString::from(format!("note-edit-{id}")))
                         .ghost()
@@ -333,7 +415,37 @@ pub fn note_card(
                 .text_color(ui::fg())
                 .child(note.text.clone()),
         )
+        .children(follow_up.map(|text| {
+            div()
+                .min_w_0()
+                .whitespace_normal()
+                .text_color(ui::muted())
+                .child(format!(
+                    "{} {text}",
+                    language::text(cx, "review_notes.followup.label")
+                ))
+        }))
         .into_any_element()
+}
+
+/// The extras the status allows: Sent notes can be resolved or reopened,
+/// Outdated ones resolved; `on_*` run with the note's id.
+pub fn lifecycle_extras(
+    note: &Note,
+    path: bool,
+    on_resolve: impl Fn(&mut Window, &mut App) + 'static,
+    on_reopen: impl Fn(&mut Window, &mut App) + 'static,
+) -> CardExtras {
+    let (resolve, reopen) = match note.status {
+        Status::Sent { .. } => (true, true),
+        Status::Outdated => (true, false),
+        _ => (false, false),
+    };
+    CardExtras {
+        path: path.then(|| note.path.clone()).flatten(),
+        on_resolve: resolve.then(|| Box::new(on_resolve) as Callback),
+        on_reopen: reopen.then(|| Box::new(on_reopen) as Callback),
+    }
 }
 
 /// The 💬 annotate toggle of a diff header. `count` (notes of the file) is
@@ -452,6 +564,29 @@ mod tests {
             }]
         );
         drop(editor);
+    }
+
+    #[gpui::test]
+    fn the_follow_up_editor_saves_only_a_text(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (editor, cx) =
+            cx.add_window_view(|window, cx| NoteEditor::follow_up("again", window, cx));
+        let seen: Seen = Rc::default();
+        let log = seen.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&editor, move |_, event: &NoteEditorEvent, _| {
+                log.borrow_mut().push(event.clone())
+            })
+            .detach();
+        });
+        editor.update(cx, |e, cx| e.save(cx));
+        assert_eq!(
+            *seen.borrow(),
+            [NoteEditorEvent::Save {
+                kind: String::new(),
+                text: "again".into()
+            }]
+        );
     }
 
     #[gpui::test]

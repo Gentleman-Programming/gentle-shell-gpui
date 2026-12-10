@@ -5,7 +5,7 @@
 
 use std::rc::Rc;
 
-use gentle_core::review_notes::{LineRange, Note, NoteKind, Side as NoteSide};
+use gentle_core::review_notes::{LineRange, Note, NoteKind, Side as NoteSide, Status};
 use gpui_kit::component::diff::{
     DiffAnnotation, DiffDecoration, DiffGutterMarker, DiffLineRange, DiffSide,
 };
@@ -17,6 +17,8 @@ use crate::shared::note_editor::{self, NoteEditor, NoteEditorEvent};
 /// A diff's link to the notes of its repository.
 pub(super) struct NotesHook {
     model: Entity<ReviewNotes>,
+    /// The file's path from the repository's top level: how its notes name it.
+    rel: String,
     draft: Option<Draft>,
     _observe: Subscription,
 }
@@ -26,12 +28,50 @@ struct Draft {
     /// `None` is a note on the whole file.
     target: Option<(DiffSide, LineRange)>,
     editing: Option<String>,
+    /// The editor asks for the follow-up of the note being reopened.
+    reopen: bool,
     editor: Entity<NoteEditor>,
     /// The file's text on the note's side, read while the user types, to
-    /// anchor the lines with.
+    /// anchor the lines with; read when the note is saved if it is not yet.
     source: Option<String>,
     _events: Subscription,
     _read: Task<()>,
+}
+
+/// An open editor's content, to carry over a reload of the diff.
+pub(super) struct DraftSeed {
+    target: Option<(DiffSide, LineRange)>,
+    editing: Option<String>,
+    reopen: bool,
+    kind: Option<String>,
+    text: String,
+}
+
+/// `abs` relative to the repository's top level `root`; `fallback` (relative
+/// to the folder the diff was opened in) when it is not inside it.
+fn repo_rel(root: &Path, abs: &Path, fallback: &str) -> String {
+    let canon = |p: &Path| {
+        p.canonicalize().ok().or_else(|| {
+            let dir = p.parent()?.canonicalize().ok()?;
+            Some(dir.join(p.file_name()?))
+        })
+    };
+    canon(abs)
+        .zip(canon(root))
+        .and_then(|(abs, root)| {
+            let rel = abs.strip_prefix(&root).ok()?;
+            Some(rel.to_string_lossy().replace('\\', "/"))
+        })
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+/// The file's text on `side`: the work tree's, or `HEAD`'s, which git reads
+/// from the repository's top level with the path from there.
+fn read_side(root: &Path, abs: &Path, rel: &str, side: DiffSide) -> Option<String> {
+    match side {
+        DiffSide::Modified => std::fs::read_to_string(abs).ok(),
+        DiffSide::Original => git::run(&Folder::here(root), &["show", &format!("HEAD:{rel}")]).ok(),
+    }
 }
 
 /// What a row under a line shows.
@@ -67,7 +107,9 @@ pub(super) fn render_row(
 fn card(note: &Note, color: Hsla, view: &WeakEntity<FileView>, cx: &App) -> AnyElement {
     let (edit_view, id) = (view.clone(), note.id.clone());
     let (delete_view, delete_id) = (view.clone(), note.id.clone());
-    note_editor::note_card(
+    let (resolve_view, resolve_id) = (view.clone(), note.id.clone());
+    let (reopen_view, reopen_id) = (view.clone(), note.id.clone());
+    note_editor::note_card_with(
         note,
         color,
         cx,
@@ -77,6 +119,17 @@ fn card(note: &Note, color: Hsla, view: &WeakEntity<FileView>, cx: &App) -> AnyE
         move |_, cx| {
             let _ = delete_view.update(cx, |this, cx| this.delete_note(&delete_id, cx));
         },
+        note_editor::lifecycle_extras(
+            note,
+            false,
+            move |_, cx| {
+                let _ = resolve_view.update(cx, |this, cx| this.resolve_note(&resolve_id, cx));
+            },
+            move |window, cx| {
+                let _ =
+                    reopen_view.update(cx, |this, cx| this.start_reopen(&reopen_id, window, cx));
+            },
+        ),
     )
 }
 
@@ -89,8 +142,12 @@ impl FileView {
             return;
         }
         let observe = cx.observe(&model, |_, _, cx| cx.notify());
+        let rel = self.patch.as_ref().map_or_else(String::new, |p| {
+            repo_rel(model.read(cx).root(), &self.path, &p.rel)
+        });
         self.notes = Some(NotesHook {
             model,
+            rel,
             draft: None,
             _observe: observe,
         });
@@ -111,7 +168,17 @@ impl FileView {
     /// (and drops an editor left open); the notes already written still show.
     pub fn set_annotate(&mut self, on: bool, cx: &mut Context<Self>) {
         self.annotate = on;
-        if !on && let Some(hook) = &mut self.notes {
+        // An editor with text in it stays: what was typed is not lost to a
+        // toggle. An empty one is dropped.
+        let empty = self.notes.as_ref().is_some_and(|h| {
+            h.draft
+                .as_ref()
+                .is_some_and(|d| d.editor.read(cx).text(cx).trim().is_empty())
+        });
+        if !on
+            && empty
+            && let Some(hook) = &mut self.notes
+        {
             hook.draft = None;
         }
         cx.notify();
@@ -119,10 +186,73 @@ impl FileView {
 
     /// The notes of this file, on lines or not.
     pub(super) fn note_count(&self, cx: &App) -> usize {
-        match (&self.notes, &self.patch) {
-            (Some(hook), Some(patch)) => hook.model.read(cx).count(&patch.rel),
-            _ => 0,
+        self.notes
+            .as_ref()
+            .map_or(0, |hook| hook.model.read(cx).count(&hook.rel))
+    }
+
+    /// Whether this is the diff of the file at `path`.
+    pub fn is_diff_of(&self, path: &Path) -> bool {
+        self.diff && self.path == path
+    }
+
+    /// What the editor open in this diff holds, when it has text.
+    fn draft_seed(&self, cx: &App) -> Option<DraftSeed> {
+        let draft = self.notes.as_ref()?.draft.as_ref()?;
+        let text = draft.editor.read(cx).text(cx);
+        (!text.trim().is_empty()).then(|| DraftSeed {
+            target: draft.target,
+            editing: draft.editing.clone(),
+            reopen: draft.reopen,
+            kind: (!draft.reopen).then(|| draft.editor.read(cx).kind().to_string()),
+            text,
+        })
+    }
+
+    /// This diff replaces `old` (the same file, loaded again): open the
+    /// editor `old` had open with its text, so a reload loses nothing typed.
+    pub fn keep_note_draft_of(
+        &mut self,
+        old: &Entity<FileView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(seed) = old.read(cx).draft_seed(cx) {
+            self.open_editor(seed, window, cx);
         }
+    }
+
+    /// The file was loaded again: find its notes in the text it has now;
+    /// those whose code is gone become Outdated.
+    pub(super) fn relocate_notes(&mut self, cx: &mut Context<Self>) {
+        let Some(hook) = &self.notes else { return };
+        if hook.model.read(cx).count(&hook.rel) == 0 {
+            return;
+        }
+        let (model, rel, path) = (hook.model.clone(), hook.rel.clone(), self.path.clone());
+        // Whatever an open editor read before is of the file as it was.
+        if let Some(draft) = self.notes.as_mut().and_then(|h| h.draft.as_mut()) {
+            draft.source = None;
+        }
+        cx.spawn(async move |_, cx| {
+            let text = cx
+                .background_executor()
+                .spawn(async move {
+                    match std::fs::read_to_string(&path) {
+                        Ok(text) => Some(text),
+                        // A deleted file has no lines left to anchor to.
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            Some(String::new())
+                        }
+                        Err(_) => None,
+                    }
+                })
+                .await;
+            if let Some(text) = text {
+                model.update(cx, |model, cx| model.relocate_file(&rel, &text, cx));
+            }
+        })
+        .detach();
     }
 
     /// The kit's "+" gave a line or a range: open the editor under its end.
@@ -149,77 +279,124 @@ impl FileView {
             start: start as u32,
             end: end as u32,
         };
-        self.open_editor(Some((side, lines)), None, None, "", window, cx);
-    }
-
-    /// The file's own note: its editor opens above the diff.
-    pub(super) fn start_file_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.annotating() {
-            self.open_editor(None, None, None, "", window, cx);
-        }
-    }
-
-    pub(super) fn edit_note(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(note) = self.notes.as_ref().and_then(|h| {
-            h.model
-                .read(cx)
-                .notes()
-                .iter()
-                .find(|n| n.id == id)
-                .cloned()
-        }) else {
-            return;
-        };
-        let target = note.lines.map(|lines| {
-            let side = match note.side {
-                NoteSide::Original => DiffSide::Original,
-                NoteSide::Modified => DiffSide::Modified,
-            };
-            (side, lines)
-        });
         self.open_editor(
-            target,
-            Some(note.id.clone()),
-            Some(note.kind.clone()),
-            &note.text,
+            DraftSeed {
+                target: Some((side, lines)),
+                editing: None,
+                reopen: false,
+                kind: None,
+                text: String::new(),
+            },
             window,
             cx,
         );
     }
 
-    fn open_editor(
-        &mut self,
-        target: Option<(DiffSide, LineRange)>,
-        editing: Option<String>,
-        kind: Option<String>,
-        text: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (Some(source), true) = (self.patch.clone(), self.notes.is_some()) else {
+    /// The file's own note: its editor opens above the diff.
+    pub(super) fn start_file_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.annotating() {
+            self.open_editor(
+                DraftSeed {
+                    target: None,
+                    editing: None,
+                    reopen: false,
+                    kind: None,
+                    text: String::new(),
+                },
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn note(&self, id: &str, cx: &App) -> Option<Note> {
+        let hook = self.notes.as_ref()?;
+        hook.model
+            .read(cx)
+            .notes()
+            .iter()
+            .find(|n| n.id == id)
+            .cloned()
+    }
+
+    /// Where a note's editor opens: under its lines; an outdated note's
+    /// lines are gone from the diff, so it opens above it.
+    fn editor_target(note: &Note) -> Option<(DiffSide, LineRange)> {
+        if note.status == Status::Outdated {
+            return None;
+        }
+        note.lines.map(|lines| {
+            let side = match note.side {
+                NoteSide::Original => DiffSide::Original,
+                NoteSide::Modified => DiffSide::Modified,
+            };
+            (side, lines)
+        })
+    }
+
+    pub(super) fn edit_note(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(note) = self.note(id, cx) else {
             return;
         };
-        let kinds = review::kinds(cx);
-        let (kind, text) = (kind, text.to_string());
-        let editor = cx.new(|cx| NoteEditor::new(kinds, kind.as_deref(), &text, window, cx));
+        let seed = DraftSeed {
+            target: Self::editor_target(&note),
+            editing: Some(note.id.clone()),
+            reopen: false,
+            kind: Some(note.kind.clone()),
+            text: note.text.clone(),
+        };
+        self.open_editor(seed, window, cx);
+    }
+
+    /// ↺ on a sent note: ask for the follow-up the agent gets next time.
+    pub(super) fn start_reopen(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(note) = self.note(id, cx) else {
+            return;
+        };
+        let seed = DraftSeed {
+            target: Self::editor_target(&note),
+            editing: Some(note.id.clone()),
+            reopen: true,
+            kind: None,
+            text: note.follow_up.clone().unwrap_or_default(),
+        };
+        self.open_editor(seed, window, cx);
+    }
+
+    pub(super) fn resolve_note(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(hook) = &self.notes {
+            hook.model.update(cx, |m, cx| m.resolve(id, cx));
+        }
+    }
+
+    fn open_editor(&mut self, seed: DraftSeed, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(hook), true) = (&self.notes, self.patch.is_some()) else {
+            return;
+        };
+        let (root, rel) = (hook.model.read(cx).root().to_path_buf(), hook.rel.clone());
+        let DraftSeed {
+            target,
+            editing,
+            reopen,
+            kind,
+            text,
+        } = seed;
+        let editor = if reopen {
+            cx.new(|cx| NoteEditor::follow_up(&text, window, cx))
+        } else {
+            let kinds = review::kinds(cx);
+            cx.new(|cx| NoteEditor::new(kinds, kind.as_deref(), &text, window, cx))
+        };
         let events = cx.subscribe_in(&editor, window, |this, _, event, window, cx| {
             this.on_editor(event, window, cx)
         });
         // The anchor needs the file's text on the side the note is on.
         let read = target.map(|(side, _)| {
-            let (path, rel) = (self.path.clone(), source.rel.clone());
-            let root = source.root.clone();
+            let path = self.path.clone();
             cx.spawn(async move |this, cx| {
                 let text = cx
                     .background_executor()
-                    .spawn(async move {
-                        match side {
-                            DiffSide::Modified => std::fs::read_to_string(&path).ok(),
-                            DiffSide::Original => {
-                                git::run(&root, &["show", &format!("HEAD:./{rel}")]).ok()
-                            }
-                        }
-                    })
+                    .spawn(async move { read_side(&root, &path, &rel, side) })
                     .await;
                 let _ = this.update(cx, |this, _| {
                     if let Some(draft) = this.notes.as_mut().and_then(|h| h.draft.as_mut()) {
@@ -232,6 +409,7 @@ impl FileView {
             hook.draft = Some(Draft {
                 target,
                 editing,
+                reopen,
                 editor,
                 source: None,
                 _events: events,
@@ -248,12 +426,22 @@ impl FileView {
         };
         if let NoteEditorEvent::Save { kind, text } = event {
             let model = hook.model.clone();
-            match draft.editing {
-                Some(id) => model.update(cx, |m, cx| m.edit(&id, kind.clone(), text.clone(), cx)),
-                None => {
-                    let rel = self.patch.as_ref().map(|p| p.rel.clone());
+            match (draft.editing, draft.reopen) {
+                (Some(id), true) => model.update(cx, |m, cx| m.reopen(&id, text, cx)),
+                (Some(id), false) => {
+                    model.update(cx, |m, cx| m.edit(&id, kind.clone(), text.clone(), cx))
+                }
+                (None, _) => {
+                    // The read that was anchoring the lines may not have
+                    // finished: read now, so no note is saved without its
+                    // anchor.
+                    let source = draft.source.clone().or_else(|| {
+                        let (side, _) = draft.target?;
+                        let root = model.read(cx).root().to_path_buf();
+                        read_side(&root, &self.path, &hook.rel, side)
+                    });
                     let new = NewNote {
-                        path: rel,
+                        path: Some(hook.rel.clone()),
                         side: match draft.target {
                             Some((DiffSide::Original, _)) => NoteSide::Original,
                             _ => NoteSide::Modified,
@@ -261,7 +449,7 @@ impl FileView {
                         lines: draft.target.map(|(_, lines)| lines),
                         kind: kind.clone(),
                         text: text.clone(),
-                        source: draft.source.clone(),
+                        source,
                     };
                     model.update(cx, |m, cx| {
                         m.add(new, cx);
@@ -284,7 +472,7 @@ impl FileView {
     /// take.
     pub(super) fn note_layers(&self, cx: &mut Context<Self>) -> Option<Layers> {
         let hook = self.notes.as_ref()?;
-        let rel = self.patch.as_ref()?.rel.clone();
+        let rel = hook.rel.clone();
         let kinds: Vec<NoteKind> = review::kinds(cx);
         let key = self.diff_key.clone();
         let editing = hook.draft.as_ref().and_then(|d| d.editing.clone());
@@ -298,6 +486,10 @@ impl FileView {
         let (mut rows, mut dots) = (Vec::new(), Vec::new());
         for note in hook.model.read(cx).line_notes(&rel) {
             let Some(lines) = note.lines else { continue };
+            // Its lines are gone: it is listed above the diff instead.
+            if note.status == Status::Outdated {
+                continue;
+            }
             let side = match note.side {
                 NoteSide::Original => DiffSide::Original,
                 NoteSide::Modified => DiffSide::Modified,
@@ -356,11 +548,12 @@ impl FileView {
             return None;
         }
         let hook = self.notes.as_ref()?;
-        let rel = &self.patch.as_ref()?.rel;
+        let rel = &hook.rel;
         let kinds = review::kinds(cx);
         let view = cx.entity().downgrade();
         let editing = hook.draft.as_ref().and_then(|d| d.editing.clone());
-        let notes: Vec<Note> = hook.model.read(cx).file_notes(rel).cloned().collect();
+        let mut notes: Vec<Note> = hook.model.read(cx).file_notes(rel).cloned().collect();
+        notes.extend(hook.model.read(cx).outdated(Some(rel)).cloned());
         let draft = hook
             .draft
             .as_ref()
@@ -758,6 +951,272 @@ mod tests {
             ));
             assert!(v.current.is_some());
         });
+        let _ = std::fs::remove_dir_all(&rig.root);
+        let _ = std::fs::remove_dir_all(&rig.data);
+    }
+
+    fn draft_editor(
+        rig: &Rig,
+        cx: &VisualTestContext,
+    ) -> Entity<crate::shared::note_editor::NoteEditor> {
+        rig.view.read_with(cx, |v, _| {
+            v.notes
+                .as_ref()
+                .unwrap()
+                .draft
+                .as_ref()
+                .unwrap()
+                .editor
+                .clone()
+        })
+    }
+
+    fn add_note(
+        rig: &Rig,
+        cx: &mut VisualTestContext,
+        side: Side,
+        line: u32,
+        source: &str,
+    ) -> String {
+        rig.model.update(cx, |m, cx| {
+            m.add(
+                super::NewNote {
+                    path: Some("edit.txt".into()),
+                    side,
+                    lines: Some(LineRange {
+                        start: line,
+                        end: line,
+                    }),
+                    kind: "Problem".into(),
+                    text: format!("note on {line}"),
+                    source: Some(source.into()),
+                },
+                cx,
+            )
+        })
+    }
+
+    fn reload(rig: &Rig, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| rig.view.update(cx, |v, cx| v.load_diff(false, window, cx)));
+        cx.run_until_parked();
+    }
+
+    /// Advisory (a): saving before the anchor's text was read still anchors
+    /// the note, on either side of the diff.
+    #[gpui::test]
+    fn a_note_saved_before_the_anchor_read_finished_still_has_its_anchor(cx: &mut TestAppContext) {
+        let Some((rig, cx)) = rig(cx, "notes-race") else {
+            return;
+        };
+        rig.view.update(cx, |v, cx| v.set_annotate(true, cx));
+        for (side, line, want) in [(DiffSide::Modified, 2, "c"), (DiffSide::Original, 2, "b")] {
+            let r = range(&rig, cx, side, line, line);
+            cx.update(|window, cx| rig.view.update(cx, |v, cx| v.start_note(&r, window, cx)));
+            // No run_until_parked: the background read has not been polled.
+            let editor = draft_editor(&rig, cx);
+            cx.update(|window, cx| editor.update(cx, |e, cx| e.set_text("race", window, cx)));
+            editor.update(cx, |e, cx| e.save(cx));
+            let n = rig
+                .model
+                .read_with(cx, |m, _| m.notes().last().unwrap().clone());
+            assert_eq!(n.anchor.lines, [want], "{side:?}: anchored at save time");
+            cx.run_until_parked();
+        }
+        let _ = std::fs::remove_dir_all(&rig.root);
+        let _ = std::fs::remove_dir_all(&rig.data);
+    }
+
+    /// Advisory (c): from a diff opened in a subfolder, the note is named from
+    /// the repository's top level and an Original-side anchor reads
+    /// `HEAD:<that path>` there.
+    #[gpui::test]
+    fn notes_in_a_subfolder_diff_use_the_repo_relative_path_and_heads_text(
+        cx: &mut TestAppContext,
+    ) {
+        let Some(repo) = git::tests::stat_dirty_repo("notes-sub") else {
+            return;
+        };
+        let root = repo.to_path_buf();
+        let sh = |args: &[&str]| git::run(&repo, args).unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/deep.txt"), "p\nq\n").unwrap();
+        sh(&["add", "sub/deep.txt"]);
+        sh(&["commit", "-q", "-m", "deep"]);
+        std::fs::write(root.join("sub/deep.txt"), "p\nr\n").unwrap();
+        let data = std::env::temp_dir().join(format!("gs-notes-data-sub-{}", std::process::id()));
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let model = cx.update(|cx| {
+            set_kinds(kinds(), None, cx);
+            ReviewNotes::for_root_in(&root, Some(data.clone()), cx)
+        });
+        let (folder, file) = (root.join("sub"), root.join("sub/deep.txt"));
+        let (view, cx) = cx.add_window_view(move |window, cx| {
+            let mut v = FileView::diff(folder, file, window, cx);
+            v.set_annotate(true, cx);
+            v
+        });
+        cx.run_until_parked();
+        view.update(cx, |v, cx| v.set_notes(model.clone(), cx));
+        let key = view.read_with(cx, |v, _| v.diff_key.clone());
+        let r = DiffLineRange::new(key, DiffSide::Original, 2, 2);
+        cx.update(|window, cx| view.update(cx, |v, cx| v.start_note(&r, window, cx)));
+        let editor = view.read_with(cx, |v, _| {
+            v.notes
+                .as_ref()
+                .unwrap()
+                .draft
+                .as_ref()
+                .unwrap()
+                .editor
+                .clone()
+        });
+        cx.update(|window, cx| editor.update(cx, |e, cx| e.set_text("why q", window, cx)));
+        editor.update(cx, |e, cx| e.save(cx));
+        let n = model.read_with(cx, |m, _| m.notes()[0].clone());
+        assert_eq!(n.path.as_deref(), Some("sub/deep.txt"));
+        assert_eq!(n.anchor.lines, ["q"]);
+        assert_eq!(view.read_with(cx, |v, cx| v.note_count(cx)), 1);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// Advisory (b): switching the 💬 toggle off keeps an editor that has
+    /// text (it is not silently lost) and drops an empty one.
+    #[gpui::test]
+    fn switching_annotate_off_keeps_typed_text_and_drops_an_empty_editor(cx: &mut TestAppContext) {
+        let Some((rig, cx)) = rig(cx, "notes-toggle") else {
+            return;
+        };
+        rig.view.update(cx, |v, cx| v.set_annotate(true, cx));
+        let r = range(&rig, cx, DiffSide::Modified, 2, 2);
+        cx.update(|window, cx| rig.view.update(cx, |v, cx| v.start_note(&r, window, cx)));
+        rig.view.update(cx, |v, cx| v.set_annotate(false, cx));
+        assert!(!has_draft(&rig, cx), "an empty editor goes with the toggle");
+        rig.view.update(cx, |v, cx| v.set_annotate(true, cx));
+        cx.update(|window, cx| rig.view.update(cx, |v, cx| v.start_note(&r, window, cx)));
+        let editor = draft_editor(&rig, cx);
+        cx.update(|window, cx| editor.update(cx, |e, cx| e.set_text("half a thought", window, cx)));
+        rig.view.update(cx, |v, cx| v.set_annotate(false, cx));
+        assert!(has_draft(&rig, cx), "typed text survives the toggle");
+        assert_eq!(
+            draft_editor(&rig, cx).read_with(cx, |e, cx| e.text(cx)),
+            "half a thought"
+        );
+        typed_save(&rig, cx, "half a thought, done");
+        assert_eq!(rig.model.read_with(cx, |m, _| m.notes().len()), 1);
+        let _ = std::fs::remove_dir_all(&rig.root);
+        let _ = std::fs::remove_dir_all(&rig.data);
+    }
+
+    /// S8: after the file changed and the diff reloaded, its notes are
+    /// relocated and saved; a note whose code is gone is Outdated, no longer
+    /// inline and listed above the diff, where it can be resolved or deleted.
+    #[gpui::test]
+    fn a_reload_relocates_the_files_notes_and_lists_the_outdated_ones(cx: &mut TestAppContext) {
+        let Some((rig, cx)) = rig(cx, "notes-reload") else {
+            return;
+        };
+        let kept = add_note(&rig, cx, Side::Modified, 3, "a\nc\nd\n");
+        let lost = add_note(&rig, cx, Side::Modified, 2, "a\nc\nd\n");
+        std::fs::write(rig.root.join("edit.txt"), "zero\na\nq\nd\n").unwrap();
+        reload(&rig, cx);
+        let notes = rig.model.read_with(cx, |m, _| m.notes().to_vec());
+        let by = |id: &str| notes.iter().find(|n| n.id == id).unwrap().clone();
+        assert_eq!(
+            by(&kept).lines,
+            Some(LineRange { start: 4, end: 4 }),
+            "d moved down"
+        );
+        assert_eq!(by(&lost).status, Status::Outdated, "c is gone");
+        assert_eq!(notes_store::load_in(&rig.data, &rig.root), notes, "saved");
+        let inline = rig
+            .view
+            .update(cx, |v, cx| v.note_layers(cx).unwrap().annotations.len());
+        assert_eq!(inline, 1, "only the live note is inline");
+        assert!(
+            rig.view
+                .update(cx, |v, cx| v.render_file_notes(cx))
+                .is_some(),
+            "outdated listed"
+        );
+        cx.update(|_, cx| rig.view.update(cx, |v, cx| v.resolve_note(&lost, cx)));
+        assert_eq!(
+            rig.model
+                .read_with(cx, |m, _| m.outdated(Some("edit.txt")).count()),
+            0
+        );
+        assert!(
+            rig.view
+                .update(cx, |v, cx| v.render_file_notes(cx))
+                .is_none(),
+            "nothing left to list"
+        );
+        let _ = std::fs::remove_dir_all(&rig.root);
+        let _ = std::fs::remove_dir_all(&rig.data);
+    }
+
+    /// S8: Reopen asks for a follow-up that the next prompt carries; Resolve
+    /// closes the note.
+    #[gpui::test]
+    fn a_sent_note_can_be_reopened_with_a_follow_up_or_resolved(cx: &mut TestAppContext) {
+        let Some((rig, cx)) = rig(cx, "notes-lifecycle") else {
+            return;
+        };
+        let id = add_note(&rig, cx, Side::Modified, 2, "a\nc\nd\n");
+        rig.model
+            .update(cx, |m, cx| m.mark_sent(std::slice::from_ref(&id), 1, cx));
+        cx.update(|window, cx| rig.view.update(cx, |v, cx| v.start_reopen(&id, window, cx)));
+        assert!(has_draft(&rig, cx), "the follow-up editor opens");
+        typed_save(&rig, cx, "also handle empty input");
+        let c = rig.model.read_with(cx, |m, _| m.compose("repo", 10_000));
+        assert_eq!(c.ids, std::slice::from_ref(&id));
+        assert!(
+            c.text.contains("Follow-up: also handle empty input"),
+            "{}",
+            c.text
+        );
+        assert_eq!(
+            rig.model.read_with(cx, |m, _| m.notes()[0].kind.clone()),
+            "Problem"
+        );
+        rig.model
+            .update(cx, |m, cx| m.mark_sent(std::slice::from_ref(&id), 2, cx));
+        rig.view.update(cx, |v, cx| v.resolve_note(&id, cx));
+        assert_eq!(
+            rig.model.read_with(cx, |m, _| m.notes()[0].status),
+            Status::Resolved
+        );
+        let _ = std::fs::remove_dir_all(&rig.root);
+        let _ = std::fs::remove_dir_all(&rig.data);
+    }
+
+    /// A reload carries an editor with text to the diff that replaces it.
+    #[gpui::test]
+    fn a_replacing_diff_keeps_the_text_typed_in_the_old_one(cx: &mut TestAppContext) {
+        let Some((rig, cx)) = rig(cx, "notes-carry") else {
+            return;
+        };
+        rig.view.update(cx, |v, cx| v.set_annotate(true, cx));
+        let r = range(&rig, cx, DiffSide::Modified, 2, 3);
+        cx.update(|window, cx| rig.view.update(cx, |v, cx| v.start_note(&r, window, cx)));
+        let editor = draft_editor(&rig, cx);
+        cx.update(|window, cx| editor.update(cx, |e, cx| e.set_text("unfinished", window, cx)));
+        let (root, model, old) = (rig.root.clone(), rig.model.clone(), rig.view.clone());
+        let (next, cx) = cx.add_window_view(move |window, cx| {
+            let mut v = FileView::diff(root.clone(), root.join("edit.txt"), window, cx);
+            v.set_notes(model, cx);
+            v.keep_note_draft_of(&old, window, cx);
+            v
+        });
+        cx.run_until_parked();
+        let seen = next.read_with(cx, |v, cx| {
+            v.notes
+                .as_ref()
+                .and_then(|h| h.draft.as_ref())
+                .map(|d| d.editor.read(cx).text(cx))
+        });
+        assert_eq!(seen.as_deref(), Some("unfinished"));
         let _ = std::fs::remove_dir_all(&rig.root);
         let _ = std::fs::remove_dir_all(&rig.data);
     }

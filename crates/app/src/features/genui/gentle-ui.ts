@@ -1138,6 +1138,8 @@ const LINE_KINDS: Record<string, string> = {
 	del: "del", delete: "del", deleted: "del", remove: "del", removed: "del", "-": "del",
 };
 // Line and range notes the reviewer leaves (`gentle_core::review_notes`), kept with the review.
+// Must equal MAX_NOTES in crates/core/src/genui/review.rs (pinned by the Rust test
+// `the_extension_limit_is_the_rust_one`): change both together.
 const REVIEW_NOTES = 200;
 const DECISIONS: Record<string, string> = { accepted: "accepted", accept: "accepted", rejected: "rejected", reject: "rejected" };
 // A `wait: true` call gives up after this long (the review stays open).
