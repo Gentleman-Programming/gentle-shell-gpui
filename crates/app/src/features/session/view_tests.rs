@@ -7511,3 +7511,21 @@ fn an_extension_notify_toasts_and_lights_the_bell_only_when_it_failed(cx: &mut T
         "and leaves one row behind the bell"
     );
 }
+
+#[gpui::test]
+fn restart_backend_forgets_a_running_shell(cx: &mut TestAppContext) {
+    let missing = std::env::temp_dir().join(format!(
+        "gentle-shell-missing-reload-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&missing);
+    let (view, cx) = tab_in(cx, missing);
+    view.update_in(cx, |view, _, _| {
+        let idx = view.transcript.start_shell("sleep 120".into());
+        view.active_shell = Some(idx);
+    });
+    view.read_with(cx, |view, _| assert!(view.is_running_shell()));
+
+    view.update_in(cx, |view, window, cx| view.restart_backend(window, cx));
+    view.read_with(cx, |view, _| assert!(!view.is_running_shell()));
+}
