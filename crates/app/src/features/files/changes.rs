@@ -64,6 +64,7 @@ actions!(
         StageSelected,
         UnstageSelected,
         FocusFilter,
+        LeaveFilter,
     ]
 );
 
@@ -85,6 +86,10 @@ pub fn bind_keys(cx: &mut App) {
             ctx,
         ),
         KeyBinding::new("/", FocusFilter, ctx),
+        // Esc in the field is its own binding: a binding is matched before
+        // key handler, so without one the overlay's Esc (CloseOverlay on
+        // the workspace) would win over the field's.
+        KeyBinding::new("escape", LeaveFilter, Some("ChangesFilter")),
         KeyBinding::new("up", SelectPrev, ctx),
         KeyBinding::new("down", SelectNext, ctx),
         KeyBinding::new("enter", OpenSelected, ctx),
@@ -960,6 +965,10 @@ impl ChangesView {
     }
 
     /// Esc in the field: clear the filter, back to the list.
+    fn on_leave_filter(&mut self, _: &LeaveFilter, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_filter(window, cx);
+    }
+
     fn leave_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.set_filter("", window, cx);
         self.focus.focus(window, cx);
@@ -1841,6 +1850,7 @@ impl ChangesView {
             } else {
                 gpui_kit::transparent_black()
             })
+            .key_context("ChangesFilter")
             .capture_key_down(cx.listener(Self::on_filter_key))
             .child(Icon::new(IconName::Search).xsmall().text_color(ui::faint()))
             .child(
@@ -1857,7 +1867,6 @@ impl ChangesView {
             return;
         }
         match event.keystroke.key.as_str() {
-            "escape" => self.leave_filter(window, cx),
             "down" => self.filter_down(window, cx),
             "enter" => self.filter_open(window, cx),
             _ => return,
@@ -2090,6 +2099,7 @@ impl Render for ChangesView {
             .on_action(cx.listener(Self::stage_selected))
             .on_action(cx.listener(Self::unstage_selected))
             .on_action(cx.listener(Self::focus_filter))
+            .on_action(cx.listener(Self::on_leave_filter))
             .when(self.shows_commit(), |d| {
                 d.child(self.render_commit(window, cx))
             })
@@ -3000,6 +3010,42 @@ mod tests {
             assert_eq!(view.filter.read(cx).value().as_ref(), "");
             assert!(view.focus.is_focused(window));
         });
+    }
+
+    gpui::actions!(test_overlay, [CloseLikeTheOverlay]);
+
+    /// The workspace binds Esc to CloseOverlay in a shallower context; Esc in
+    /// the field must still only clear the filter, and with the list focused
+    /// it reaches the overlay.
+    #[gpui::test]
+    fn escape_in_the_field_does_not_reach_the_overlay_binding(cx: &mut gpui_kit::TestAppContext) {
+        let (view, cx) = many(cx);
+        let closed = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = closed.clone();
+        cx.update(|_, cx| {
+            bind_keys(cx);
+            cx.bind_keys([gpui::KeyBinding::new(
+                "escape",
+                CloseLikeTheOverlay,
+                Some("GentleChanges"),
+            )]);
+            cx.on_action(move |_: &CloseLikeTheOverlay, _| seen.set(seen.get() + 1));
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_filter("lib", window, cx);
+                view.focus_filter(&FocusFilter, window, cx);
+            });
+        });
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| {
+            let view = view.read(cx);
+            assert!(!view.filtering());
+            assert!(view.focus.is_focused(window));
+        });
+        assert_eq!(closed.get(), 0, "Esc in the field closed the overlay");
+        cx.simulate_keystrokes("escape");
+        assert_eq!(closed.get(), 1, "Esc on the list reaches the overlay");
     }
 
     #[test]
