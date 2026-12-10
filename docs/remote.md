@@ -305,11 +305,11 @@ The rules:
 - Trusted proxies need an identity header and an owner, and the header and the owner go together: either one alone is refused.
 - A loopback bind (or none) needs no trusted proxy.
 - A socket and a bind address can't go together (`a socket and a bind address can't go together; choose one`).
-- The socket path must be absolute (`the socket path must be absolute`) and have only letters, digits and `/ . _ -` (`--web-socket: a path has only letters, digits and / . _ -`).
+- The socket path must be absolute (`the socket path must be absolute`) and have only letters, digits and `/ . _ -` (`the socket path has only letters, digits and / . _ -`), wherever it comes from: the command line, `web.json` or the app.
 - A socket needs an identity header and an owner (`a socket needs an identity header and an owner`).
 - Not on Windows (`a socket is not available on Windows`).
 
-With a socket, the server opens no TCP port at all. It creates the socket file owner-only (0600), and anything that connects on it counts as a trusted proxy, never as the host itself. A socket always has an identity header, so a request without it is refused through it, `--web-local` or not. The identity header, owner, `Host`, prefix and the other checks apply unchanged. The socket's folder must exist. A leftover socket file nobody answers on is replaced; if a program answers there, or the path is not a socket, Phone access doesn't start and says why (`<path>: another program is listening there`, `<path>: exists and is not a socket`). The file is removed when Phone access stops. `gentle-shell-server phone-url` prints the target as `unix:<path>`.
+With a socket, the server opens no TCP port at all. It creates the socket file owner-only (0600) from the start: it binds it in a private 0700 folder inside the socket's folder and renames it into place, so it is never open to others. Anything that connects on it counts as a trusted proxy, never as the host itself. A socket always has an identity header, so a request without it is refused through it, `--web-local` or not. The identity header, owner, `Host`, prefix and the other checks apply unchanged. The socket's folder must exist and belong to the server's user. A leftover socket file is replaced only when nothing listens on it; if a program answers there (or the server isn't allowed to connect to it, which counts the same), or the path is not a socket, Phone access doesn't start and says why (`<path>: another program is listening there`, `<path>: exists and is not a socket`). When Phone access stops, it removes the file only if it is still its own socket. `gentle-shell-server phone-url` prints the target as `unix:<path>`; without `--web-host` it adds `Your proxy must send a Host this server answers to: set --web-host to its public name, or have it send Host: localhost.` Set `--web-host`, as the recipe below does.
 
 **Recipe: Cloudflare Access and a reverse proxy.** Say your proxy (a Caddy) runs on the host itself and forwards to the server over loopback, and the phone uses `phone.example.com`. The hop from the proxy to the server is plain HTTP, so keep it on the host (another box needs an encrypted link, below).
 
@@ -399,7 +399,7 @@ Tailscale is then not asked who owns the machine: the login `tailscale serve` se
      }
    }
    ```
-4. `gentle-shell-server phone-url` prints `https://phone.example.com/<prefix>/` and the forward target as `unix:/run/gentle/phone.sock`. Open it on the phone and sign in at your identity layer.
+4. `gentle-shell-server phone-url` prints `https://phone.example.com/<prefix>/` and the forward target as `unix:/run/gentle/phone.sock`. Open it on the phone and sign in at your identity layer. Caddy keeps the public `Host`, which `--web-host` lets in; without `--web-host`, `phone-url` tells you to set it or have the proxy send `Host: localhost`.
 
 No trusted proxy address is needed, and unlike a loopback port, the socket keeps other local accounts out: only what can open the 0600 file (the server's account, or root) reaches the server.
 
