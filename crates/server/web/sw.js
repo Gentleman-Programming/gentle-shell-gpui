@@ -21,7 +21,7 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches
       .keys()
-      .then((keys) => Promise.all(keys.filter((key) => key !== CACHE).map((key) => caches.delete(key))))
+      .then((keys) => Promise.all(keys.filter((key) => key !== CACHE && key !== LANGUAGE_CACHE).map((key) => caches.delete(key))))
       .then(() => self.clients.claim()),
   );
 });
@@ -67,6 +67,66 @@ function networkFirst(request, key) {
 // Notifications: the host pushes a session's title and state; a yes/no
 // question comes with Approve and Deny, answered without opening the app.
 
+// A worker can't read the page's catalog nor `localStorage`, so its few texts
+// are a copy of the catalog's `phone.ui.*` ones (`scripts/check-locales.mjs`
+// keeps them equal), and the page leaves the language it reads in under
+// LANGUAGE_CACHE (`app.js` `rememberForWorker`).
+const LANGUAGE_CACHE = 'gentle-shell-language';
+const TEXTS = {
+  en: {
+    push_waiting: 'Needs you',
+    push_error: 'Stopped with an error',
+    push_idle: 'Finished',
+    push_test: 'Notifications work on this phone.',
+    approve: 'Approve',
+    deny: 'Deny',
+    approved: 'Approved',
+    denied: 'Denied',
+    push_unreachable: 'the host could not be reached',
+    push_not_answered: 'Not answered: {error}. Open it to answer.',
+  },
+  es: {
+    push_waiting: 'Te necesita',
+    push_error: 'Se detuvo con un error',
+    push_idle: 'Terminó',
+    push_test: 'Las notificaciones funcionan en este teléfono.',
+    approve: 'Aprobar',
+    deny: 'Denegar',
+    approved: 'Aprobado',
+    denied: 'Denegado',
+    push_unreachable: 'no se pudo conectar con el anfitrión',
+    push_not_answered: 'Sin responder: {error}. Ábrela para responder.',
+  },
+};
+
+// The texts to draw with: the language the page left, else the first of the
+// phone's languages that has texts here, else English.
+async function texts() {
+  let code = '';
+  try {
+    const kept = await (await caches.open(LANGUAGE_CACHE)).match(new URL('language', scope).href);
+    code = kept ? (await kept.text()).trim() : '';
+  } catch {
+    // No cache to read: follow the phone.
+  }
+  if (!Object.hasOwn(TEXTS, code)) {
+    const phone = (self.navigator?.languages || []).map((tag) => String(tag).toLowerCase().split(/[-_]/)[0]);
+    code = phone.find((primary) => Object.hasOwn(TEXTS, primary)) || 'en';
+  }
+  return TEXTS[code];
+}
+
+// The host writes a notification's body in English, its state first
+// (`push.rs` `message`: "Needs you · <machine>"; the test `web.rs` sends is
+// its own state). Those words in the phone's language; a body in any other
+// words is shown as received.
+function localBody(data, words) {
+  const body = data.body || '';
+  const name = `push_${data.state}`;
+  const said = TEXTS.en[name];
+  return said && body.startsWith(said) ? words[name] + body.slice(said.length) : body;
+}
+
 const sessionUrl = (data) => new URL(`./#/s/${encodeURIComponent(data.machine)}/${encodeURIComponent(data.session)}`, scope).href;
 
 self.addEventListener('push', (event) => {
@@ -84,8 +144,9 @@ self.addEventListener('push', (event) => {
       if (windows.some((w) => w.focused && w.visibilityState === 'visible' && w.url === url)) return;
     }
     const tag = data.machine && data.session ? `${data.machine}\n${data.session}` : 'gentle-shell';
+    const words = await texts();
     await self.registration.showNotification(data.title || 'Gentle Shell', {
-      body: data.body || '',
+      body: localBody(data, words),
       tag,
       renotify: data.state === 'waiting',
       requireInteraction: data.state === 'waiting',
@@ -94,7 +155,7 @@ self.addEventListener('push', (event) => {
       // silhouette, never the SVG (a white square).
       badge: new URL('badge.png', scope).href,
       data,
-      actions: data.confirm ? [{ action: 'approve', title: 'Approve' }, { action: 'deny', title: 'Deny' }] : [],
+      actions: data.confirm ? [{ action: 'approve', title: words.approve }, { action: 'deny', title: words.deny }] : [],
     });
   })());
 });
@@ -104,6 +165,7 @@ self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   if ((event.action === 'approve' || event.action === 'deny') && data.machine && data.session && data.question) {
     event.waitUntil((async () => {
+      const words = await texts();
       let failed = '';
       try {
         const response = await fetch(new URL('api/approve', scope), {
@@ -114,10 +176,10 @@ self.addEventListener('notificationclick', (event) => {
         const answer = await response.json().catch(() => ({}));
         if (!response.ok || answer.error) failed = answer.error || `${response.status}`;
       } catch {
-        failed = 'the host could not be reached';
+        failed = words.push_unreachable;
       }
       await self.registration.showNotification(data.title || 'Gentle Shell', {
-        body: failed ? `Not answered: ${failed}. Open it to answer.` : event.action === 'approve' ? 'Approved' : 'Denied',
+        body: failed ? words.push_not_answered.replace('{error}', failed) : event.action === 'approve' ? words.approved : words.denied,
         tag: `${data.machine}\n${data.session}`,
         icon: new URL('icon-192.png', scope).href,
         badge: new URL('badge.png', scope).href,

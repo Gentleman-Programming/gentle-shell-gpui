@@ -49,6 +49,9 @@ let botTexts = null;
 // `system` (the phone's own) or a language code.
 export const LANGUAGE_KEY = 'gentle-shell-language';
 export const SYSTEM_LANGUAGE = 'system';
+// Where the page leaves its language for the service worker (`sw.js`), which
+// draws the notifications and can't read `localStorage`.
+export const LANGUAGE_CACHE = 'gentle-shell-language';
 
 // The language `choice` reads in: itself when the catalogs have it, else the
 // first of the phone's `languages` they have (`es-MX` reads in Spanish), else English.
@@ -80,8 +83,8 @@ export function saveLanguage(choice, storage = globalThis.localStorage) {
   }
 }
 
-// Reads in `choice` from now on: the catalog, `<html lang>` and the code
-// block's words.
+// Reads in `choice` from now on: the catalog, `<html lang>`, the code block's
+// words and the language the service worker draws notifications in.
 function useLanguage(choice) {
   if (!catalogs) return;
   const phone = navigator.languages?.length ? navigator.languages : [navigator.language];
@@ -89,6 +92,20 @@ function useLanguage(choice) {
   botTexts = { ...catalogs.en, ...catalogs[botLang] };
   document.documentElement.lang = botLang;
   setCopyLabels({ copy: ui('copy_code'), copied: ui('copied') });
+  rememberForWorker(botLang);
+}
+
+// Leaves `code` for the service worker, so a notification reads in the app's
+// language. False on a phone with no Cache API: the worker follows the phone.
+export async function rememberForWorker(code, cacheStorage = globalThis.caches) {
+  try {
+    if (!cacheStorage) return false;
+    const cache = await cacheStorage.open(LANGUAGE_CACHE);
+    await cache.put('language', new Response(code, { headers: { 'content-type': 'text/plain' } }));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // The errors and endings the host words the same way every time, in the
