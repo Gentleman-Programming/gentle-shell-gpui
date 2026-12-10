@@ -15,6 +15,8 @@ use crate::features::files::{ChangesEvent, ChangesView, DiffChoices, FileView, F
 use crate::shared::pane::CloseViewer;
 use crate::shared::{language, ui};
 
+mod notes_store;
+
 /// What the workspace does for the review.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReviewEvent {
