@@ -264,6 +264,9 @@ impl Render for Workspace {
             || self.overlay.as_ref().is_some_and(|(overlay, _)| {
                 !matches!(overlay, Overlay::Onboarding(_) | Overlay::Welcome(_))
             });
+        let review_maximized = self.review_maximized(cx);
+        let (overlay_left, overlay_right) =
+            overlay_side_insets(review_maximized, left_rail, right_rail);
         let scale = f32::from(window.rem_size()) / 16.;
         let window_px_at_100 = f32::from(window.viewport_size().width) / scale;
         let now = std::time::Instant::now();
@@ -1042,16 +1045,8 @@ impl Render for Workspace {
                 div()
                     .absolute()
                     .top(rems(TITLE_BAR_HEIGHT / 16.))
-                    .left(rems(if left_rail {
-                        (right_sidebar::ACTIVITY_BAR_WIDTH + 6.) / 16.
-                    } else {
-                        0.
-                    }))
-                    .right(rems(if right_rail {
-                        (right_sidebar::ACTIVITY_BAR_WIDTH + 6.) / 16.
-                    } else {
-                        0.
-                    }))
+                    .left(rems(overlay_left / 16.))
+                    .right(rems(overlay_right / 16.))
                     .bottom_0()
                     .child(view)
                     .into_any_element()
@@ -1078,7 +1073,7 @@ impl Render for Workspace {
             }))
             // Keep the same rail bounds as the row, above the continuous
             // scrim. No duplicated rail is mounted in the row in this state.
-            .when(workspace_modal && left_rail, |root| {
+            .when(workspace_modal && left_rail && !review_maximized, |root| {
                 root.child(
                     div()
                         .absolute()
@@ -1089,7 +1084,7 @@ impl Render for Workspace {
                         .child(self.render_activity_bar(ToolPlacement::Left, cx)),
                 )
             })
-            .when(workspace_modal && right_rail, |root| {
+            .when(workspace_modal && right_rail && !review_maximized, |root| {
                 root.child(
                     div()
                         .absolute()
@@ -1145,9 +1140,22 @@ impl Workspace {
     }
 }
 
+/// The overlay's left and right inset, in px at 100 %: past each activity
+/// rail, except a maximized Review, which covers them to touch both edges.
+fn overlay_side_insets(review_maximized: bool, left_rail: bool, right_rail: bool) -> (f32, f32) {
+    let past = |rail: bool| {
+        if rail && !review_maximized {
+            right_sidebar::ACTIVITY_BAR_WIDTH + 6.
+        } else {
+            0.
+        }
+    };
+    (past(left_rail), past(right_rail))
+}
+
 #[cfg(test)]
 pub(super) mod tests {
-    use super::drag_saved_width;
+    use super::{drag_saved_width, overlay_side_insets};
     use gentle_core::workspaces::{SidebarGesture, shown_sidebar_width};
     use std::{
         cell::{Cell, RefCell},
@@ -1170,6 +1178,15 @@ pub(super) mod tests {
     use crate::features::remote;
     use crate::features::workspaces::{SavedPane, SavedTab};
     use crate::shared::pane::{PaneKind, PaneTree};
+
+    /// S1/S3: only a maximized Review leaves the rails' inset.
+    #[test]
+    fn a_maximized_review_covers_the_rails_and_others_keep_them() {
+        let rail = crate::features::workspace::right_sidebar::ACTIVITY_BAR_WIDTH + 6.;
+        assert_eq!(overlay_side_insets(false, true, true), (rail, rail));
+        assert_eq!(overlay_side_insets(false, false, true), (0., rail));
+        assert_eq!(overlay_side_insets(true, true, true), (0., 0.));
+    }
 
     /// A workspace drawn as its window's root, `width` px wide at `scale`
     /// times the interface size.

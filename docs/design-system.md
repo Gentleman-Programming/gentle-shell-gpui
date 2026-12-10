@@ -341,6 +341,7 @@ Surface order, back to front: window (`window_bg`) → `panel` → `card` (`surf
 | `segmented(id, labels, selected, on_select)` | Text options inside a `well` | Two- or three-option toggles ("This project / All projects"). |
 | `island(cx)` | Opaque floating card, radius 18, `border_strong().opacity(0.8)` border, shadow with `backdrop()` | Composer menus, chip cards, task island, onboarding groups. |
 | `screen(width)` + `screen_header()` | Veil + centered panel; header row | Every overlay screen (see Patterns). |
+| `workspace_screen_maximized()` | The same frame edge to edge: no padding, square, no border or shadow | Only the Review while maximized (⤢ / ⤡ beside its ✕; remembered as `reviewMaximized`); the workspace also drops the rails' inset for it. |
 
 ```rust
 // Card section with a title and sunken content.

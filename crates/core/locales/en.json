@@ -3257,6 +3257,8 @@
   "review.empty.choose": "Select a file",
   "review.empty.reading": "Reading git status…",
   "review.close_tooltip": "Close (Esc)",
+  "review.maximize_tooltip": "Maximize",
+  "review.restore_tooltip": "Restore",
   "review.changed.one": "changed file",
   "review.changed.other": "changed files",
   "agents_dock.title": "Agents",

@@ -5,7 +5,7 @@
 //! `/gentle:changes` open it; Esc or its ✕ closes it.
 
 use crate::shared::button::ActionButton;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable as _, v_flex};
@@ -25,7 +25,21 @@ pub enum ReviewEvent {
     OpenFile(PathBuf, Option<u32>),
 }
 
+/// The `reviewMaximized` key of the app's `settings.json`.
+const MAXIMIZED_KEY: &str = "reviewMaximized";
+
+/// The saved Maximize choice; anything else, or no file, is restored.
+fn read_maximized(path: Option<&Path>) -> bool {
+    path.and_then(|path| crate::shared::themes::read_key(path, MAXIMIZED_KEY))
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false)
+}
+
 pub struct ReviewView {
+    /// Fills the window instead of the usual frame; kept in `settings_path`.
+    maximized: bool,
+    /// The app's `settings.json` (`None` when the system has no data dir).
+    settings_path: Option<PathBuf>,
     /// The repository's top level (or the folder, outside one); the folder
     /// until git has named the top level.
     root: PathBuf,
@@ -73,6 +87,17 @@ impl ReviewView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_in(crate::shared::themes::store_path(), cwd, select, window, cx)
+    }
+
+    /// [`ReviewView::new`] keeping its Maximize choice in `settings_path`.
+    fn new_in(
+        settings_path: Option<PathBuf>,
+        cwd: PathBuf,
+        select: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let folder = cwd.clone();
         let root = cx.spawn_in(window, async move |this, cx| {
             let root = cx
@@ -85,6 +110,8 @@ impl ReviewView {
             let _ = this.update_in(cx, |this, window, cx| this.attach(root, window, cx));
         });
         Self {
+            maximized: read_maximized(settings_path.as_deref()),
+            settings_path,
             root: cwd.clone(),
             opened: cwd,
             changes: None,
@@ -96,6 +123,31 @@ impl ReviewView {
             _diff_events: None,
             _root: root,
         }
+    }
+
+    /// Whether the review fills the whole window.
+    pub fn maximized(&self) -> bool {
+        self.maximized
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_maximized_for_test(&mut self, maximized: bool) {
+        self.maximized = maximized;
+    }
+
+    /// Maximize or restore, and keep the choice for the next opening.
+    fn toggle_maximized(&mut self, cx: &mut Context<Self>) {
+        self.maximized = !self.maximized;
+        if let Some(path) = &self.settings_path
+            && let Err(err) = crate::shared::themes::write_key(
+                path,
+                MAXIMIZED_KEY,
+                serde_json::Value::Bool(self.maximized),
+            )
+        {
+            eprintln!("gentle-shell-gpui: could not save the review size: {err}");
+        }
+        cx.notify();
     }
 
     /// The changes list of the repository at `root`, now that git named it.
@@ -230,6 +282,15 @@ impl Render for ReviewView {
         };
         let title = language::text(cx, "review.title");
         let close_tooltip = language::text(cx, "review.close_tooltip");
+        let maximized = self.maximized;
+        let toggle_tooltip = language::text(
+            cx,
+            if maximized {
+                "review.restore_tooltip"
+            } else {
+                "review.maximize_tooltip"
+            },
+        );
         let header = ui::screen_header()
             .child(Icon::new(IconName::Diff).small().text_color(ui::muted()))
             .child(
@@ -249,13 +310,30 @@ impl Render for ReviewView {
                     .text_color(ui::muted())
                     .child(detail),
             )
+            // Both stay at any width: the detail above is what yields.
             .child(
-                ActionButton::new("review-close")
-                    .ghost()
-                    .xsmall()
-                    .icon(Icon::new(IconName::X))
-                    .tooltip(close_tooltip)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ReviewEvent::Close))),
+                div().flex_none().child(
+                    ActionButton::new("review-maximize")
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(if maximized {
+                            IconName::Minimize2
+                        } else {
+                            IconName::Maximize2
+                        }))
+                        .tooltip(toggle_tooltip)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_maximized(cx))),
+                ),
+            )
+            .child(
+                div().flex_none().child(
+                    ActionButton::new("review-close")
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::X))
+                        .tooltip(close_tooltip)
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(ReviewEvent::Close))),
+                ),
             );
         // No line between the columns: the list sits on its own surface,
         // kept off the panel's edges.
@@ -291,10 +369,14 @@ impl Render for ReviewView {
                             .children(self.changes.clone()),
                     ),
             );
-        let (backdrop, panel) = ui::workspace_screen(None);
-        // Wider than the other screens: a diff needs the room more than a
-        // form does, side by side above all.
-        let panel = panel.max_w(rems(1800. / 16.));
+        let (backdrop, panel) = if maximized {
+            ui::workspace_screen_maximized()
+        } else {
+            let (backdrop, panel) = ui::workspace_screen(None);
+            // Wider than the other screens: a diff needs the room more than
+            // a form does, side by side above all.
+            (backdrop, panel.max_w(rems(1800. / 16.)))
+        };
         backdrop.occlude().child(ui::pop_in(
             "review-screen",
             panel
@@ -308,7 +390,7 @@ impl Render for ReviewView {
 
 #[cfg(test)]
 mod tests {
-    use super::ReviewView;
+    use super::{MAXIMIZED_KEY, ReviewView, read_maximized};
     use gpui_kit::{AppContext as _, TestAppContext};
 
     /// Reopening the review from a diff's pencil shows the file asked for,
@@ -432,5 +514,63 @@ mod tests {
         });
         drop(view);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("gs-review-max-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// S1/S2: the toggle flips the state, the choice is in `settings.json`
+    /// beside its other keys, and the next opening (a new view) reads it.
+    #[gpui::test]
+    fn maximize_toggles_and_is_remembered_across_openings(cx: &mut TestAppContext) {
+        let dir = scratch("toggle");
+        let settings = dir.join("settings.json");
+        std::fs::write(&settings, "{\"theme\": \"X\"}").unwrap();
+        cx.update(gpui_kit::init);
+        let cx = cx.add_empty_window();
+        let open = |cx: &mut gpui_kit::VisualTestContext| {
+            let (path, folder) = (settings.clone(), dir.clone());
+            cx.update(|window, cx| {
+                cx.new(|cx| ReviewView::new_in(Some(path), folder, None, window, cx))
+            })
+        };
+        let first = open(cx);
+        first.read_with(cx, |view, _| {
+            assert!(!view.maximized(), "restored at first")
+        });
+        first.update(cx, |view, cx| view.toggle_maximized(cx));
+        first.read_with(cx, |view, _| assert!(view.maximized()));
+        assert!(read_maximized(Some(&settings)));
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        assert_eq!(saved[MAXIMIZED_KEY], true);
+        assert_eq!(saved["theme"], "X", "other keys are kept");
+
+        let second = open(cx);
+        second.read_with(cx, |view, _| assert!(view.maximized(), "kept on reopening"));
+        second.update(cx, |view, cx| view.toggle_maximized(cx));
+        second.read_with(cx, |view, _| assert!(!view.maximized()));
+        assert!(!read_maximized(Some(&settings)));
+        let third = open(cx);
+        third.read_with(cx, |view, _| assert!(!view.maximized(), "restore kept too"));
+        drop((first, second, third));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A missing, unreadable or non-boolean value reads as restored.
+    #[test]
+    fn a_missing_or_odd_saved_value_is_restored() {
+        let dir = scratch("odd");
+        let settings = dir.join("settings.json");
+        assert!(!read_maximized(None));
+        assert!(!read_maximized(Some(&settings)));
+        std::fs::write(&settings, "{\"reviewMaximized\": \"yes\"}").unwrap();
+        assert!(!read_maximized(Some(&settings)));
+        std::fs::write(&settings, "not json").unwrap();
+        assert!(!read_maximized(Some(&settings)));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

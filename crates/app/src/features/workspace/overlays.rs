@@ -885,6 +885,11 @@ impl Workspace {
         true
     }
 
+    /// Whether the overlay is a Review that fills the window.
+    pub(super) fn review_maximized(&self, cx: &App) -> bool {
+        matches!(&self.overlay, Some((Overlay::Review(view), _)) if view.read(cx).maximized())
+    }
+
     /// The review screen of the repository `cwd` is in, as a modal over the
     /// window (Esc closes it).
     pub(super) fn open_review(
@@ -1620,6 +1625,34 @@ mod tests {
                 panic!("no review")
             };
             assert_eq!(after.entity_id(), before);
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// S1/S3/S4: a maximized Review reports it to the window (which then
+    /// covers the rails), Esc's close still dismisses it, and no other
+    /// overlay is ever reported as maximized.
+    #[gpui::test]
+    fn only_a_maximized_review_fills_the_window(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("gs-review-max-ws-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let space = Space::new("A".into(), root.clone());
+        let folder = root.clone();
+        with_workspace(cx, vec![space], 0, move |ws, window, cx| {
+            ws.open_docs(window, cx);
+            assert!(!ws.review_maximized(cx), "Docs keeps its frame");
+            ws.open_sessions(window, cx);
+            assert!(!ws.review_maximized(cx), "Sessions keeps its frame");
+            ws.open_review(folder.clone(), window, cx);
+            let Some((Overlay::Review(view), _)) = &ws.overlay else {
+                panic!("no review")
+            };
+            // Not through the button: that would write the real settings.
+            view.update(cx, |review, _| review.set_maximized_for_test(true));
+            assert!(ws.review_maximized(cx));
+            ws.close_overlay(window, cx);
+            assert!(ws.overlay.is_none(), "closing works maximized");
+            assert!(!ws.review_maximized(cx));
         });
         std::fs::remove_dir_all(&root).unwrap();
     }
