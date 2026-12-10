@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::*;
 
+mod init;
 mod policy;
 mod store;
 
