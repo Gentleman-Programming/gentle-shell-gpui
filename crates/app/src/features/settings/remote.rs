@@ -82,7 +82,23 @@ impl Field {
     }
 }
 
+struct PhoneProbe {
+    target: String,
+    result: Option<Option<String>>,
+    _task: Task<()>,
+}
+
+fn phone_target(cx: &App) -> Option<String> {
+    let state = remote::get(cx)?;
+    if state.host() != Some(THIS_MACHINE) {
+        return None;
+    }
+    let web = state.web().filter(|web| web.on && web.error.is_none())?;
+    Some(format!("http://127.0.0.1:{}/{}", web.port, web.prefix))
+}
+
 pub(super) struct RemoteUi {
+    phone_probe: Option<PhoneProbe>,
     /// One input per [`Field`], in its order.
     inputs: [Entity<InputState>; Field::ALL.len()],
     /// Why the text in each field was refused; the setting kept its value.
@@ -190,6 +206,12 @@ impl RemoteUi {
             cx.observe_global_in::<remote::Remote>(window, |this, window, cx| {
                 this.clear_added_field(window, cx);
                 this.show_ntfy_url(window, cx);
+                if let Some(probe) = &this.remote.phone_probe
+                    && phone_target(cx).as_ref() != Some(&probe.target)
+                {
+                    this.remote.phone_probe = None;
+                    cx.notify();
+                }
             }),
         );
         // How many phones subscribed changes on the phone: asked afresh.
@@ -207,6 +229,7 @@ impl RemoteUi {
             ntfy_token,
             ntfy_refused: None,
             seen_ntfy_url: None,
+            phone_probe: None,
             _inputs: subscriptions,
         }
     }
@@ -670,7 +693,8 @@ impl SettingsView {
             }),
             _ => None,
         };
-        let switch = cx.listener(|_, index: &usize, _, cx| {
+        let switch = cx.listener(|this, index: &usize, _, cx| {
+            this.remote.phone_probe = None;
             remote::set_web(*index == 1, cx);
             cx.notify();
         });
@@ -697,11 +721,73 @@ impl SettingsView {
                     .text_color(ui::faint())
                     .child(language::text(cx, "settings.remote.web.switch_hint")),
             );
-        let Some(serving) = web.filter(|web| web.on && web.error.is_none()) else {
+        let Some(target) = phone_target(cx) else {
             return Some(rows);
         };
-        let (port, prefix) = (serving.port, &serving.prefix);
-        let command = format!("tailscale serve --bg http://127.0.0.1:{port}/{prefix}");
+        let command = format!("tailscale serve --bg {target}");
+        let probe = self
+            .remote
+            .phone_probe
+            .as_ref()
+            .filter(|probe| probe.target == target);
+        let checking = probe.is_some_and(|probe| probe.result.is_none());
+        let verified = probe.and_then(|probe| probe.result.as_ref());
+        let mut rows = rows;
+        if let Some(Some(url)) = verified {
+            let code =
+                qr::Qr::new(url).map(|code| qr::view(std::rc::Rc::new(code), rems(184. / 16.)));
+            let copy_url = url.clone();
+            let copy_target = target.clone();
+            let link_copied = language::text(cx, "session.view.copied");
+            rows = rows.child(
+                h_flex().pt_2().gap_4().flex_wrap().children(code).child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(language::text(cx, "settings.remote.web.ready"))
+                        .child(div().text_xs().text_color(ui::muted()).child(url.clone()))
+                        .child(
+                            Button::new("remote-copy-phone-link")
+                                .ghost()
+                                .small()
+                                .icon(Icon::new(IconName::Copy))
+                                .label(language::text(cx, "settings.remote.web.copy_link"))
+                                .on_click(move |_, window, cx| {
+                                    if phone_target(cx).as_ref() == Some(&copy_target) {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_url.clone(),
+                                        ));
+                                        window.push_notification(
+                                            Notification::success(link_copied.clone()),
+                                            cx,
+                                        );
+                                    }
+                                }),
+                        ),
+                ),
+            );
+        } else if matches!(verified, Some(None)) {
+            rows = rows.child(
+                div()
+                    .pt_2()
+                    .text_xs()
+                    .text_color(ui::muted())
+                    .child(language::text(cx, "settings.remote.web.unverified")),
+            );
+        }
+        let check = Button::new("remote-check-phone-link")
+            .primary()
+            .small()
+            .disabled(checking)
+            .label(language::text(
+                cx,
+                if checking {
+                    "settings.remote.web.checking"
+                } else {
+                    "settings.remote.web.check"
+                },
+            ))
+            .on_click(cx.listener(|this, _, _, cx| this.check_phone_connection(cx)));
         let copied = language::text(cx, "session.view.copied");
         Some(
             rows.child(
@@ -712,34 +798,87 @@ impl SettingsView {
                     .child(language::text(cx, "settings.remote.web.command")),
             )
             .child(
-                h_flex()
-                    .pt_2()
+                div()
+                    .id("remote-web-command")
+                    .mt_2()
+                    .w_full()
+                    .min_w_0()
+                    .p_2()
+                    .rounded_md()
+                    .bg(ui::well())
+                    .text_size(ui::code_rems(12.))
+                    .font_family(ui::mono())
+                    .text_color(ui::fg())
+                    .truncate()
+                    .child(command.clone()),
+            )
+            .child(
+                h_flex().pt_2().gap_2().flex_wrap().child(
+                    Button::new("remote-copy-web-command")
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(IconName::Copy))
+                        .label(language::text(cx, "settings.remote.web.copy"))
+                        .on_click(move |_, window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
+                            window.push_notification(Notification::success(copied.clone()), cx);
+                        }),
+                ),
+            )
+            .child(
+                v_flex()
+                    .pt_3()
                     .gap_2()
-                    .flex_wrap()
                     .child(
                         div()
-                            .id("remote-web-command")
-                            .p_2()
-                            .rounded_md()
-                            .bg(ui::well())
-                            .text_size(ui::code_rems(12.))
-                            .font_family(ui::mono())
-                            .text_color(ui::fg())
-                            .child(command.clone()),
+                            .text_xs()
+                            .text_color(ui::muted())
+                            .child(language::text(cx, "settings.remote.web.check_hint")),
                     )
-                    .child(
-                        Button::new("remote-copy-web-command")
-                            .ghost()
-                            .small()
-                            .icon(Icon::new(IconName::Copy))
-                            .label(language::text(cx, "settings.remote.web.copy"))
-                            .on_click(move |_, window, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
-                                window.push_notification(Notification::success(copied.clone()), cx);
-                            }),
-                    ),
+                    .child(h_flex().flex_wrap().child(check)),
             ),
         )
+    }
+
+    fn check_phone_connection(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = phone_target(cx) else {
+            return;
+        };
+        if self
+            .remote
+            .phone_probe
+            .as_ref()
+            .is_some_and(|probe| probe.target == target && probe.result.is_none())
+        {
+            return;
+        }
+        let requested = target.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let upstream = requested.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    pi_rpc::remote::phone_serve::probe(|status| {
+                        gentle_core::phone_serve::verified_https_url(status, &upstream)
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if phone_target(cx).as_ref() == Some(&requested)
+                    && let Some(probe) = &mut this.remote.phone_probe
+                    && probe.target == requested
+                {
+                    probe.result = Some(result);
+                    cx.notify();
+                }
+            });
+        });
+        self.remote.phone_probe = Some(PhoneProbe {
+            target,
+            result: None,
+            _task: task,
+        });
+        cx.notify();
     }
 
     /// Notifications, while this machine is the host: the phones Web Push
