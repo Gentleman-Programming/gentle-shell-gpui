@@ -16,6 +16,11 @@ pub fn verified_https_url(status: &str, target: &str) -> Option<String> {
     }) {
         return None;
     }
+    // Named services have their own TCP/Web tables. This probe selects only
+    // the node's top-level route; valid service entries are not candidates.
+    if let Some(services) = config.get("Services") {
+        services.as_object()?;
+    }
     // The daemon can merge foreground configurations into its effective config.
     if let Some(foreground) = config.get("Foreground")
         && !foreground.as_object()?.is_empty()

@@ -40,3 +40,35 @@ fn does_not_verify_a_stale_ambiguous_or_invalid_config() {
     );
     assert_eq!(verified_https_url("not json", TARGET), None);
 }
+
+fn named_service() -> serde_json::Value {
+    serde_json::json!({
+        "svc:files": {
+            "TCP": {"443": {"HTTPS": true}},
+            "Web": {"files.example.ts.net:443": {"Handlers": {"/": {"Proxy": TARGET}}}}
+        }
+    })
+}
+
+#[test]
+fn keeps_the_node_url_when_a_named_service_also_exists() {
+    let mut config = status();
+    config["Services"] = named_service();
+    assert_eq!(
+        verified_https_url(&config.to_string(), TARGET).as_deref(),
+        Some("https://studio.example.ts.net/")
+    );
+}
+
+#[test]
+fn does_not_use_a_named_service_in_place_of_a_node_route() {
+    let config = serde_json::json!({"Services": named_service()});
+    assert_eq!(verified_https_url(&config.to_string(), TARGET), None);
+}
+
+#[test]
+fn does_not_verify_an_invalid_services_container() {
+    let mut config = status();
+    config["Services"] = serde_json::json!([]);
+    assert_eq!(verified_https_url(&config.to_string(), TARGET), None);
+}

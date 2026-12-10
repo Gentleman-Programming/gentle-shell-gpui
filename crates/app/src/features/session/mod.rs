@@ -212,6 +212,9 @@ pub struct SessionView {
     /// "Leave running in background": closing the tab only detaches from
     /// its server's session, which then lists detached.
     keep_running: bool,
+    /// The person answered "End it on <machine>": closing the tab ends the
+    /// agent there, though its machine wouldn't end it on its own.
+    end_remote: bool,
     /// The last snapshot of that session: how many of its messages were
     /// settled (all but the last, which may have been mid-turn), and a hash
     /// of its session id and them (`rpc::conversation_key`).
@@ -532,6 +535,7 @@ impl SessionView {
             served: None,
             attach_served: false,
             keep_running: false,
+            end_remote: false,
             remote_shown: None,
             composer,
             composer_focused: false,
@@ -663,7 +667,8 @@ impl SessionView {
 
     /// The server session this tab's agent runs in, as its machine's key
     /// and the session's id: this machine's, or another machine's server.
-    /// A paired machine's tab isn't one: closing it only detaches.
+    /// A paired machine's tab isn't one: closing it detaches unless the
+    /// person answered "End it there".
     pub fn on_server(&self, cx: &App) -> Option<(String, String)> {
         match (&self.served, &self.remote) {
             (Some(served), _) => Some((
@@ -683,19 +688,53 @@ impl SessionView {
         self.keep_running = true;
     }
 
+    /// The person answered "End it on <machine>": closing the tab ends its
+    /// agent there, with the undo window when that machine offers one.
+    pub fn end_on_close(&mut self) {
+        self.end_remote = true;
+    }
+
+    /// Whether closing the tab sends nothing today: its agent runs on a
+    /// paired machine, or on a server whose connection doesn't offer the
+    /// undo window. Those ask first; a session this app's own server runs,
+    /// and a server that offers undo, keep their own close.
+    pub fn close_needs_asking(&self, cx: &App) -> bool {
+        let Some(at) = &self.remote else {
+            return false;
+        };
+        !crate::features::remote::is_server(&at.machine, cx)
+            || !crate::features::remote::offers_close_undo(&at.machine, cx)
+    }
+
     /// The person closed this tab: an agent its server runs ends there,
     /// kept running hidden for [`UNDO_CLOSE_SECS`] first so reopening the
-    /// tab follows it again as it was. Unless it was left running.
+    /// tab follows it again as it was. A paired machine, or a server that
+    /// doesn't offer undo, ends only when the person answered "End it
+    /// there"; left running, nothing is sent.
     ///
     /// [`UNDO_CLOSE_SECS`]: pi_rpc::remote::relay::UNDO_CLOSE_SECS
     pub fn close_agent(&self, cx: &mut App) {
         if self.keep_running {
             return;
         }
-        if let Some((machine, session)) = self.on_server(cx) {
-            let undo = Some(pi_rpc::remote::relay::UNDO_CLOSE_SECS);
-            let _ = crate::features::remote::close_session(&machine, &session, undo, cx);
+        let undo = Some(pi_rpc::remote::relay::UNDO_CLOSE_SECS);
+        if let Some(served) = &self.served {
+            let here = gentle_core::remote_machines::THIS_MACHINE;
+            let _ = crate::features::remote::close_session(here, served, undo, cx);
+            return;
         }
+        let Some(at) = &self.remote else {
+            return;
+        };
+        if self.close_needs_asking(cx) {
+            if self.end_remote {
+                let undo = crate::features::remote::offers_close_undo(&at.machine, cx)
+                    .then_some(pi_rpc::remote::relay::UNDO_CLOSE_SECS);
+                let _ = crate::features::remote::close_session(&at.machine, &at.session, undo, cx);
+            }
+            return;
+        }
+        let _ = crate::features::remote::close_session(&at.machine, &at.session, undo, cx);
     }
 
     /// Follow the server session `served` when it still runs there, on the

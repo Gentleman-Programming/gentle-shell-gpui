@@ -12,6 +12,7 @@
 
 use gentle_core::remote_host::{RemoteHost, parse_listen, parse_port, parse_reach};
 use gentle_core::remote_machines::{HostOffer, NewMachine, THIS_MACHINE};
+use gentle_core::remote_tab_close::RemoteTabClose;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -22,8 +23,9 @@ use gpui_kit::*;
 use pi_rpc::remote::relay::{NotifyChannel, NtfySetting};
 
 use super::SettingsView;
-use super::layout::{control, field, section, setting, stacked};
+use super::layout::{control, field, section, section_described, setting, stacked};
 use crate::features::remote;
+use crate::features::workspace::remote_close;
 use crate::shared::{language, qr, ui};
 
 /// The fields a person types into, in the order shown.
@@ -82,10 +84,118 @@ impl Field {
     }
 }
 
+/// The catalog key of a choice's label.
+fn close_choice_label(choice: RemoteTabClose) -> &'static str {
+    match choice {
+        RemoteTabClose::Ask => "settings.remote.close_tab.choice_ask",
+        RemoteTabClose::End => "settings.remote.close_tab.choice_end",
+        RemoteTabClose::Leave => "settings.remote.close_tab.choice_leave",
+    }
+}
+
+#[derive(Default)]
+struct PhoneChecks {
+    generation: u64,
+    probe: Option<PhoneProbe>,
+}
+
 struct PhoneProbe {
     target: String,
     result: Option<Option<String>>,
-    _task: Task<()>,
+}
+
+impl PhoneChecks {
+    fn start(&mut self, target: String) -> u64 {
+        self.generation += 1;
+        self.probe = Some(PhoneProbe {
+            target,
+            result: None,
+        });
+        self.generation
+    }
+
+    fn for_target(&self, target: &str) -> Option<&PhoneProbe> {
+        self.probe.as_ref().filter(|probe| probe.target == target)
+    }
+
+    fn invalidate_unless(&mut self, target: Option<&str>) -> bool {
+        if self
+            .probe
+            .as_ref()
+            .is_some_and(|probe| Some(probe.target.as_str()) != target)
+        {
+            self.probe = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn complete(&mut self, target: &str, generation: u64, result: Option<String>) -> bool {
+        if self.generation == generation
+            && let Some(probe) = &mut self.probe
+            && probe.target == target
+            && probe.result.is_none()
+        {
+            probe.result = Some(result);
+            return true;
+        }
+        false
+    }
+
+    fn copy_url(&self, target: &str, generation: u64) -> Option<&str> {
+        if self.generation != generation {
+            return None;
+        }
+        self.for_target(target)?.result.as_ref()?.as_deref()
+    }
+}
+
+fn phone_outcome(
+    checks: &PhoneChecks,
+    target: &str,
+    copy: impl Fn(&u64, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Option<Div> {
+    let generation = checks.generation;
+    let result = checks.for_target(target)?.result.as_ref()?;
+    let Some(url) = result else {
+        return Some(
+            div().child(
+                div()
+                    .id("remote-phone-unverified")
+                    .debug_selector(|| "remote-phone-unverified".into())
+                    .pt_2()
+                    .text_xs()
+                    .text_color(ui::muted())
+                    .child(language::text(cx, "settings.remote.web.unverified")),
+            ),
+        );
+    };
+    let code = qr::Qr::new(url).map(|code| {
+        div()
+            .id("remote-phone-qr")
+            .debug_selector(|| "remote-phone-qr".into())
+            .child(qr::view(std::rc::Rc::new(code), rems(184. / 16.)))
+    });
+    Some(
+        h_flex().pt_2().gap_4().flex_wrap().children(code).child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(language::text(cx, "settings.remote.web.ready"))
+                .child(div().text_xs().text_color(ui::muted()).child(url.clone()))
+                .child(
+                    Button::new("remote-copy-phone-link")
+                        .debug_selector(|| "remote-copy-phone-link".into())
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(IconName::Copy))
+                        .label(language::text(cx, "settings.remote.web.copy_link"))
+                        .on_click(move |_, window, cx| copy(&generation, window, cx)),
+                ),
+        ),
+    )
 }
 
 fn phone_target(cx: &App) -> Option<String> {
@@ -98,7 +208,8 @@ fn phone_target(cx: &App) -> Option<String> {
 }
 
 pub(super) struct RemoteUi {
-    phone_probe: Option<PhoneProbe>,
+    phone_checks: PhoneChecks,
+    phone_task: Option<Task<()>>,
     /// One input per [`Field`], in its order.
     inputs: [Entity<InputState>; Field::ALL.len()],
     /// Why the text in each field was refused; the setting kept its value.
@@ -206,10 +317,12 @@ impl RemoteUi {
             cx.observe_global_in::<remote::Remote>(window, |this, window, cx| {
                 this.clear_added_field(window, cx);
                 this.show_ntfy_url(window, cx);
-                if let Some(probe) = &this.remote.phone_probe
-                    && phone_target(cx).as_ref() != Some(&probe.target)
+                if this
+                    .remote
+                    .phone_checks
+                    .invalidate_unless(phone_target(cx).as_deref())
                 {
-                    this.remote.phone_probe = None;
+                    this.remote.phone_task = None;
                     cx.notify();
                 }
             }),
@@ -229,13 +342,41 @@ impl RemoteUi {
             ntfy_token,
             ntfy_refused: None,
             seen_ntfy_url: None,
-            phone_probe: None,
+            phone_checks: PhoneChecks::default(),
+            phone_task: None,
             _inputs: subscriptions,
         }
     }
 }
 
 impl SettingsView {
+    /// How closing a tab whose agent runs on another machine ends or leaves
+    /// it there: ask every time, end it there, or leave it running.
+    pub(super) fn remote_close_section(&self, cx: &mut Context<Self>) -> Div {
+        let choice = remote_close::choice(cx);
+        let labels: Vec<String> = RemoteTabClose::ALL
+            .iter()
+            .map(|choice| language::text(cx, close_choice_label(*choice)))
+            .collect();
+        let now = language::text(cx, "settings.remote.close_tab.now")
+            .replace("{}", &language::text(cx, close_choice_label(choice)));
+        section_described(
+            IconName::X,
+            language::text(cx, "settings.remote.close_tab.title"),
+            language::text(cx, "settings.remote.close_tab.description"),
+        )
+        .child(div().pt_2().child(ui::segmented(
+            "remote-close-tab",
+            &labels,
+            RemoteTabClose::ALL.iter().position(|each| *each == choice),
+            cx.listener(|_, index: &usize, _, cx| {
+                remote_close::set_choice(RemoteTabClose::ALL[*index], cx);
+                cx.notify();
+            }),
+        )))
+        .child(div().pt_2().text_xs().text_color(ui::muted()).child(now))
+    }
+
     /// Open on Remote access (the title bar's Host chip, the sidebar).
     pub(crate) fn show_remote_access(&mut self, cx: &mut Context<Self>) {
         self.navigate_to(super::navigation::SettingsPage::RemoteAccess, cx);
@@ -694,7 +835,8 @@ impl SettingsView {
             _ => None,
         };
         let switch = cx.listener(|this, index: &usize, _, cx| {
-            this.remote.phone_probe = None;
+            this.remote.phone_checks.invalidate_unless(None);
+            this.remote.phone_task = None;
             remote::set_web(*index == 1, cx);
             cx.notify();
         });
@@ -725,56 +867,22 @@ impl SettingsView {
             return Some(rows);
         };
         let command = format!("tailscale serve --bg {target}");
-        let probe = self
+        let checking = self
             .remote
-            .phone_probe
-            .as_ref()
-            .filter(|probe| probe.target == target);
-        let checking = probe.is_some_and(|probe| probe.result.is_none());
-        let verified = probe.and_then(|probe| probe.result.as_ref());
-        let mut rows = rows;
-        if let Some(Some(url)) = verified {
-            let code =
-                qr::Qr::new(url).map(|code| qr::view(std::rc::Rc::new(code), rems(184. / 16.)));
-            let copy_url = url.clone();
-            let copy_target = target.clone();
-            let link_copied = language::text(cx, "session.view.copied");
-            rows = rows.child(
-                h_flex().pt_2().gap_4().flex_wrap().children(code).child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .child(language::text(cx, "settings.remote.web.ready"))
-                        .child(div().text_xs().text_color(ui::muted()).child(url.clone()))
-                        .child(
-                            Button::new("remote-copy-phone-link")
-                                .ghost()
-                                .small()
-                                .icon(Icon::new(IconName::Copy))
-                                .label(language::text(cx, "settings.remote.web.copy_link"))
-                                .on_click(move |_, window, cx| {
-                                    if phone_target(cx).as_ref() == Some(&copy_target) {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copy_url.clone(),
-                                        ));
-                                        window.push_notification(
-                                            Notification::success(link_copied.clone()),
-                                            cx,
-                                        );
-                                    }
-                                }),
-                        ),
-                ),
-            );
-        } else if matches!(verified, Some(None)) {
-            rows = rows.child(
-                div()
-                    .pt_2()
-                    .text_xs()
-                    .text_color(ui::muted())
-                    .child(language::text(cx, "settings.remote.web.unverified")),
-            );
-        }
+            .phone_checks
+            .for_target(&target)
+            .is_some_and(|probe| probe.result.is_none());
+        let copied = language::text(cx, "session.view.copied");
+        let link_copied = copied.clone();
+        let copy = cx.listener(move |this, generation: &u64, window, cx| {
+            if let Some(target) = phone_target(cx)
+                && let Some(url) = this.remote.phone_checks.copy_url(&target, *generation)
+            {
+                cx.write_to_clipboard(ClipboardItem::new_string(url.to_owned()));
+                window.push_notification(Notification::success(link_copied.clone()), cx);
+            }
+        });
+        let rows = rows.children(phone_outcome(&self.remote.phone_checks, &target, copy, cx));
         let check = Button::new("remote-check-phone-link")
             .primary()
             .small()
@@ -788,7 +896,6 @@ impl SettingsView {
                 },
             ))
             .on_click(cx.listener(|this, _, _, cx| this.check_phone_connection(cx)));
-        let copied = language::text(cx, "session.view.copied");
         Some(
             rows.child(
                 div()
@@ -846,15 +953,15 @@ impl SettingsView {
         };
         if self
             .remote
-            .phone_probe
-            .as_ref()
-            .is_some_and(|probe| probe.target == target && probe.result.is_none())
+            .phone_checks
+            .for_target(&target)
+            .is_some_and(|probe| probe.result.is_none())
         {
             return;
         }
-        let requested = target.clone();
-        let task = cx.spawn(async move |this, cx| {
-            let upstream = requested.clone();
+        let generation = self.remote.phone_checks.start(target.clone());
+        self.remote.phone_task = Some(cx.spawn(async move |this, cx| {
+            let upstream = target.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -864,20 +971,16 @@ impl SettingsView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if phone_target(cx).as_ref() == Some(&requested)
-                    && let Some(probe) = &mut this.remote.phone_probe
-                    && probe.target == requested
+                if phone_target(cx).as_deref() == Some(target.as_str())
+                    && this
+                        .remote
+                        .phone_checks
+                        .complete(&target, generation, result)
                 {
-                    probe.result = Some(result);
                     cx.notify();
                 }
             });
-        });
-        self.remote.phone_probe = Some(PhoneProbe {
-            target,
-            result: None,
-            _task: task,
-        });
+        }));
         cx.notify();
     }
 
@@ -1586,3 +1689,6 @@ fn status_line(icon: IconName, color: Hsla, text: String) -> Div {
         .child(Icon::new(icon).xsmall().flex_none())
         .child(div().flex_1().min_w_0().child(text))
 }
+
+#[cfg(test)]
+mod phone_access_tests;
