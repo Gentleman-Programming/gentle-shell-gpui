@@ -67,8 +67,6 @@ pub(super) fn drain_from(root: &Path, agent: &Path, scope: Scope, cwd: &Path) ->
 /// What deleting a prompt did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Deleted {
-    /// The store could not be listed: nothing was removed and nothing hidden.
-    Failed,
     /// No file of the scope held it: nothing was removed and nothing hidden.
     Absent,
     /// Removed from the files that could be rewritten (`failed` could not);
@@ -87,9 +85,7 @@ pub(super) fn delete(scope: Scope, cwd: &Path, text: &str) -> Deleted {
 /// sweep first; nothing found means nothing to hide; the tombstone
 /// always follows a removal, and says so when it fails.
 pub(super) fn delete_from(root: &Path, scope: Scope, cwd: &Path, text: &str) -> Deleted {
-    let Ok(swept) = store::sweep(root, scope, cwd, text) else {
-        return Deleted::Failed;
-    };
+    let swept = store::sweep(root, scope, cwd, text);
     if swept.removed == 0 && swept.failed == 0 {
         return Deleted::Absent;
     }

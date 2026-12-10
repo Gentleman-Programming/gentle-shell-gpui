@@ -1088,7 +1088,6 @@
   "session.history_panel.delete_why": "Todas sus copias salen del historial de prompts, compartido con la app de terminal Gentle Shell, y una marca de ocultación impide que vuelva a aparecer.",
   "session.history_panel.delete_ok": "Eliminar",
   "session.history_panel.legend_delete": "eliminar prompt",
-  "session.history_panel.delete_failed": "La eliminación en el almacén falló; no se eliminó nada.",
   "session.history_panel.delete_hide_failed": "Se eliminó del almacén, pero no se pudo ocultar: el prompt podría reaparecer desde las transcripciones de sesiones.",
   "session.history_panel.delete_partial": "No se pudieron reescribir algunos archivos del historial; el prompt queda oculto, pero pueden quedar copias en disco.",
   "session.history_panel.delete_partial_unhidden": "No se pudieron reescribir algunos archivos del historial y no se pudo ocultar el prompt: podría reaparecer desde esos archivos o desde las transcripciones de sesiones.",
