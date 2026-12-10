@@ -2317,6 +2317,19 @@ pub fn is_server(fingerprint: &str, cx: &App) -> bool {
     })
 }
 
+/// Whether the machine whose key is `fingerprint` said in its `hello` that a
+/// close with `undo` keeps the agent running that long; one that didn't
+/// stops it at once.
+pub fn offers_close_undo(fingerprint: &str, cx: &App) -> bool {
+    cx.try_global::<Remote>().is_some_and(|remote| {
+        remote
+            .machines
+            .list
+            .iter()
+            .any(|machine| machine.saved.fingerprint == fingerprint && machine.close_undo)
+    })
+}
+
 /// List the folder `path` (empty or `~`: the home) on the machine whose key
 /// is `fingerprint`, one running `gentle-shell-server`. The answer comes on
 /// the receiver; it closes unanswered when the connection drops. Why not,
