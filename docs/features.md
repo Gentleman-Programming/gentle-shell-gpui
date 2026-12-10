@@ -382,6 +382,8 @@ Tables, charts and checklists can be live, filled by the app from the session's 
 
 Before writing a large or risky change (or every change, when you ask for review mode), the agent can show it as a review (`gentle_ui` kind `review`): its files and hunks in the app's diff viewer, with syntax colors. Accept, reject or comment each hunk (or a whole file, or everything) by clicking or with j/k, a/r, c; "5 of 9 hunks decided" tracks it, and Send decisions tells the agent exactly which hunks to apply and which comments to address.
 
+The same 💬 button as in the Review overlay (in each file's header, with the file's note count; off by default) turns on line and range notes here too: with it on, "+" on a line, or at the end of a selected range, opens the same note editor (kind chips with Tab / Shift+Tab, ⌘↵ / Ctrl+Enter saves, Esc cancels), and a saved note shows under its last line with a dot in the gutter and a soft background, as in the Review overlay. Accept / Reject / Comment, Accept all / Reject all, undo and the keys work as before. These notes live with the review (not in the repository's notes store, and not in the Review overlay's list), count as unsent edits, and go to the agent with **Send decisions**: it receives a numbered list (`[Kind] path:line` or `path:start-end`, the side when it is the original one, and the text) next to the hunk decisions, and can say which it addressed. Editing or deleting a note you already sent sends the revision or withdrawal on the next Send.
+
 <details>
 <summary><kbd>More</kbd> <strong>How a review works</strong></summary>
 

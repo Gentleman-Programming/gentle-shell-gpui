@@ -4,6 +4,9 @@
 //! under each hunk its decision bar: Accept, Reject, Comment, or Applied
 //! once the agent wrote it. Keys: j/k move between hunks, a/r accept or
 //! reject (again: undecided), c comments, Shift-A/R decide the whole file.
+//! With the 💬 toggle on (off by default) the reviewer also leaves line and
+//! range notes, the same ones as in the Review overlay (`note_editor`); they
+//! live with the review and travel with Send decisions.
 
 use crate::shared::button::ActionButton;
 use std::collections::HashMap;
@@ -11,10 +14,13 @@ use std::rc::Rc;
 
 use gentle_core::genui::edits::Edits;
 use gentle_core::genui::review::{Change, Decision, Review, Side, Status};
+use gentle_core::review_notes::{
+    LineRange, Note, NoteKind, Side as NoteSide, Status as NoteStatus,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::diff::{
-    Diff, DiffAnnotation, DiffDecoration, DiffFile, DiffHoverHighlight, DiffLinePosition,
-    DiffLineRange, DiffSide, DiffState,
+    Diff, DiffAnnotation, DiffDecoration, DiffFile, DiffGutterMarker, DiffHoverHighlight,
+    DiffLinePosition, DiffLineRange, DiffSide, DiffState,
 };
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
@@ -22,6 +28,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::panel::{Body, CHROME, MAX_HEIGHT, PanelView};
+use crate::features::review::kinds as note_kinds;
+use crate::shared::note_editor::{self, NoteEditor, NoteEditorEvent};
 use crate::shared::ui::ScrollArea as _;
 use crate::shared::{language, ui};
 
@@ -34,11 +42,34 @@ pub(super) struct CommentEdit {
     _subscription: Subscription,
 }
 
+/// The note editor open in the diff, for a new note or an existing one.
+pub(super) struct NoteDraft {
+    path: String,
+    side: DiffSide,
+    lines: LineRange,
+    /// The note being edited; `None` for a new one.
+    editing: Option<String>,
+    pub editor: Entity<NoteEditor>,
+    _events: Subscription,
+}
+
+/// What a row under a line shows.
+#[derive(Clone)]
+enum NoteRow {
+    Card(Box<Note>, Hsla),
+    Editor(Entity<NoteEditor>),
+}
+
 pub(super) struct ReviewState {
     pub edits: Edits<Review>,
     /// The hunk the keys act on.
     pub current: Option<String>,
     pub commenting: Option<CommentEdit>,
+    /// The 💬 toggle: whether the diff offers adding notes. Off by default.
+    pub annotate: bool,
+    pub draft: Option<NoteDraft>,
+    /// The next note's number; never reused within this review.
+    next_note: u64,
     /// The diff viewer, built at the first render and given new files when
     /// the hunks change (decisions don't touch it).
     viewer: Option<Viewer>,
@@ -54,9 +85,12 @@ struct Viewer {
 impl ReviewState {
     pub fn new(review: Review) -> Self {
         Self {
+            next_note: next_note_number(&review),
             edits: Edits::new(review),
             current: None,
             commenting: None,
+            annotate: false,
+            draft: None,
             viewer: None,
         }
     }
@@ -64,6 +98,14 @@ impl ReviewState {
     pub fn rebase(&mut self, review: Review) {
         self.edits.rebase(review);
         let working = self.edits.working();
+        self.next_note = self.next_note.max(next_note_number(working));
+        if self.draft.as_ref().is_some_and(|d| {
+            d.editing
+                .as_ref()
+                .is_some_and(|id| working.note(id).is_none())
+        }) {
+            self.draft = None;
+        }
         if self
             .current
             .as_ref()
@@ -88,6 +130,23 @@ impl ReviewState {
             + lines as f32 * 20.
             + 8.;
         body.clamp(200., MAX_HEIGHT - CHROME)
+    }
+}
+
+/// One more than the highest `note-N` the review holds.
+fn next_note_number(review: &Review) -> u64 {
+    review
+        .notes
+        .iter()
+        .filter_map(|n| n.id.strip_prefix("note-")?.parse::<u64>().ok())
+        .max()
+        .map_or(1, |n| n + 1)
+}
+
+fn note_side(side: DiffSide) -> NoteSide {
+    match side {
+        DiffSide::Original => NoteSide::Original,
+        DiffSide::Modified => NoteSide::Modified,
     }
 }
 
@@ -253,6 +312,150 @@ impl PanelView {
         }
     }
 
+    /// Whether the diff offers adding notes (the 💬 toggle is on).
+    pub(super) fn annotating(&self) -> bool {
+        self.review().is_some_and(|s| s.annotate) && !self.locked()
+    }
+
+    /// Turn the 💬 toggle on or off. Off, the diff offers no "+" and drops an
+    /// editor left open; the notes already written still show.
+    pub(super) fn set_annotate(&mut self, on: bool, cx: &mut Context<Self>) {
+        if let Some(s) = state(self) {
+            s.annotate = on;
+            if !on {
+                s.draft = None;
+            }
+        }
+        cx.notify();
+    }
+
+    /// The kit's "+" gave a line or a range: open the editor under its end.
+    pub(super) fn start_note(
+        &mut self,
+        range: &DiffLineRange,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.annotating() {
+            return;
+        }
+        // A range that runs across sides is noted on the side it ends on.
+        let (side, start, end) = if range.side() == range.end_side() {
+            (
+                range.side(),
+                range.start().min(range.end()),
+                range.start().max(range.end()),
+            )
+        } else {
+            (range.end_side(), range.end(), range.end())
+        };
+        let lines = LineRange {
+            start: start as u32,
+            end: end as u32,
+        };
+        self.open_note_editor(range.path().to_string(), side, lines, None, window, cx);
+    }
+
+    pub(super) fn edit_note(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(note) = self.review().and_then(|s| s.edits.working().note(id)) else {
+            return;
+        };
+        let (Some(path), Some(lines)) = (note.path.clone(), note.lines) else {
+            return;
+        };
+        let side = match note.side {
+            NoteSide::Original => DiffSide::Original,
+            NoteSide::Modified => DiffSide::Modified,
+        };
+        self.open_note_editor(path, side, lines, Some(note.clone()), window, cx);
+    }
+
+    pub(super) fn delete_note(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.review_edit(Change::DeleteNote { id: id.to_string() }, cx);
+    }
+
+    fn open_note_editor(
+        &mut self,
+        path: String,
+        side: DiffSide,
+        lines: LineRange,
+        editing: Option<Note>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.locked() || self.review().is_none() {
+            return;
+        }
+        let kinds = note_kinds(cx);
+        let (kind, text) = editing.as_ref().map_or((None, String::new()), |n| {
+            (Some(n.kind.clone()), n.text.clone())
+        });
+        let editor = cx.new(|cx| NoteEditor::new(kinds, kind.as_deref(), &text, window, cx));
+        let events = cx.subscribe_in(&editor, window, |this, _, event, window, cx| {
+            this.on_note_event(event, window, cx)
+        });
+        if let Some(s) = state(self) {
+            s.draft = Some(NoteDraft {
+                path,
+                side,
+                lines,
+                editing: editing.map(|n| n.id),
+                editor,
+                _events: events,
+            });
+        }
+        cx.notify();
+    }
+
+    fn on_note_event(
+        &mut self,
+        event: &NoteEditorEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(draft) = state(self).and_then(|s| s.draft.take()) else {
+            return;
+        };
+        if let NoteEditorEvent::Save { kind, text } = event {
+            let change = match draft.editing {
+                Some(id) => Some(Change::EditNote {
+                    id,
+                    kind: kind.clone(),
+                    text: text.clone(),
+                }),
+                None => self.new_note(&draft, kind, text),
+            };
+            if let Some(change) = change {
+                self.review_edit(change, cx);
+            }
+        }
+        // Back to the panel, whose keys the editor had.
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// The change adding a note written in `draft`, anchored to the lines the
+    /// review shows.
+    fn new_note(&mut self, draft: &NoteDraft, kind: &str, text: &str) -> Option<Change> {
+        let s = state(self)?;
+        let order = s.next_note;
+        s.next_note += 1;
+        let side = note_side(draft.side);
+        Some(Change::AddNote(Note {
+            id: format!("note-{order}"),
+            path: Some(draft.path.clone()),
+            side,
+            lines: Some(draft.lines),
+            kind: kind.to_string(),
+            text: text.to_string(),
+            anchor: s.edits.working().anchor(&draft.path, side, draft.lines),
+            status: NoteStatus::Draft,
+            follow_up: None,
+            created: order,
+            updated: order,
+        }))
+    }
+
     /// Make `id` the current hunk and scroll the viewer to it.
     fn focus_hunk(&mut self, id: String, cx: &mut Context<Self>) {
         let Some(s) = state(self) else { return };
@@ -321,7 +524,11 @@ impl PanelView {
             .note
             .as_ref()
             .is_some_and(|n| n.focus_handle(cx).is_focused(window));
-        comment || note
+        let editor = self
+            .review()
+            .and_then(|s| s.draft.as_ref())
+            .is_some_and(|d| d.editor.focus_handle(cx).is_focused(window));
+        comment || note || editor
     }
 
     /// The review's keys. The viewer keeps the keyboard after a click in
@@ -473,34 +680,93 @@ impl PanelView {
             );
         }
         let bars = Rc::new(bars);
-        let counts: Rc<HashMap<String, (usize, usize)>> = Rc::new(
+        let layers = note_layers(review, s.draft.as_ref(), &note_kinds(cx));
+        let counts: Rc<HashMap<String, (usize, usize, usize)>> = Rc::new(
             review
                 .files
                 .iter()
-                .map(|f| (f.path.clone(), (f.decided(), f.hunks.len())))
+                .map(|f| {
+                    (
+                        f.path.clone(),
+                        (f.decided(), f.hunks.len(), review.note_count(&f.path)),
+                    )
+                })
                 .collect(),
         );
+        annotations.extend(layers.annotations);
+        decorations.extend(layers.decorations);
+        let (rows, dots) = (Rc::new(layers.rows), Rc::new(layers.dots));
+        let (annotating, offers) = (self.annotating(), !self.locked());
         let bar_view = weak.clone();
         let file_view = weak.clone();
         let bar_text = BarText::read(cx);
         let accept_all = language::text(cx, "genui.review.accept_all");
         let reject_all = language::text(cx, "genui.review.reject_all");
-        let diff = Diff::new(&viewer)
+        let note_view = weak.clone();
+        let mut diff = Diff::new(&viewer)
             .hover_highlight(DiffHoverHighlight::Line)
             .annotations(annotations)
-            .render_annotation(move |annotation, _, _| {
+            .render_annotation(move |annotation, _, cx| {
+                if let Some((_, row)) = rows.iter().find(|(id, _)| id == annotation.id()) {
+                    return match row {
+                        NoteRow::Editor(editor) => editor.clone().into_any_element(),
+                        NoteRow::Card(note, color) => note_card(note, *color, &note_view, cx),
+                    };
+                }
                 match annotation.position().and_then(|p| bars.get(p)) {
                     Some(bar) => hunk_bar(bar, &bar_view, &bar_text),
                     None => div().into_any_element(),
                 }
             })
             .decorations(decorations)
-            .render_header_suffix(move |file, _, _| {
+            .gutter_markers(layers.markers)
+            .render_gutter_marker(move |marker, _, _| {
+                let color = dots
+                    .iter()
+                    .find(|(id, _)| id == marker.id())
+                    .map_or_else(ui::muted, |(_, color)| *color);
+                div().size(px(7.)).rounded_full().bg(color)
+            })
+            .render_header_suffix(move |file, _, cx| {
                 let path = file.path().to_string();
-                let (decided, total) = counts.get(&path).copied().unwrap_or_default();
-                file_tools(&path, decided, total, &file_view, &accept_all, &reject_all)
+                let (decided, total, notes) = counts.get(&path).copied().unwrap_or_default();
+                let toggle = offers.then(|| {
+                    let (view, on) = (file_view.clone(), annotating);
+                    let selector = format!("genui-review-annotate-{path}");
+                    div()
+                        .debug_selector(move || selector)
+                        .child(note_editor::annotate_toggle(
+                            SharedString::from(format!("genui-review-annotate-{path}")),
+                            on,
+                            notes,
+                            true,
+                            cx,
+                            move |_, cx| {
+                                // Flip what it is now: the kit may keep a header it drew
+                                // before the last change.
+                                let _ = view.update(cx, |this, cx| {
+                                    let on = this.review().is_some_and(|s| s.annotate);
+                                    this.set_annotate(!on, cx)
+                                });
+                            },
+                        ))
+                });
+                file_tools(
+                    &path,
+                    (decided, total),
+                    toggle,
+                    &file_view,
+                    &accept_all,
+                    &reject_all,
+                )
             })
             .size_full();
+        // "+" only while annotating: otherwise the diff reads clean.
+        if annotating {
+            diff = diff.on_add_annotation(move |range, window, cx| {
+                let _ = weak.update(cx, |this, cx| this.start_note(range, window, cx));
+            });
+        }
 
         let list = (review.files.len() > 1).then(|| self.render_file_list(cx));
         h_flex()
@@ -636,6 +902,97 @@ impl PanelView {
     }
 }
 
+/// What the notes add to the viewer.
+struct NoteLayers {
+    annotations: Vec<DiffAnnotation>,
+    rows: Vec<(ElementId, NoteRow)>,
+    decorations: Vec<DiffDecoration>,
+    markers: Vec<DiffGutterMarker>,
+    dots: Vec<(ElementId, Hsla)>,
+}
+
+/// The review's notes as the viewer shows them (inline card under the last
+/// line, gutter dot at the first, soft background), and the open editor.
+fn note_layers(review: &Review, draft: Option<&NoteDraft>, kinds: &[NoteKind]) -> NoteLayers {
+    let mut layers = NoteLayers {
+        annotations: Vec::new(),
+        rows: Vec::new(),
+        decorations: Vec::new(),
+        markers: Vec::new(),
+        dots: Vec::new(),
+    };
+    let editing = draft.and_then(|d| d.editing.as_deref());
+    for note in &review.notes {
+        let (Some(path), Some(lines)) = (note.path.clone(), note.lines) else {
+            continue;
+        };
+        if !review.files.iter().any(|f| f.path == path) {
+            continue;
+        }
+        let side = match note.side {
+            NoteSide::Original => DiffSide::Original,
+            NoteSide::Modified => DiffSide::Modified,
+        };
+        let color = note_editor::color_of(kinds, &note.kind);
+        layers.decorations.push(
+            DiffDecoration::new(DiffLineRange::new(
+                path.clone(),
+                side,
+                lines.start as usize,
+                lines.end as usize,
+            ))
+            .with_background(color.opacity(0.08)),
+        );
+        let dot: ElementId = SharedString::from(format!("note-dot-{}", note.id)).into();
+        layers.markers.push(
+            DiffGutterMarker::new(
+                dot.clone(),
+                DiffLinePosition::new(path.clone(), side, lines.start as usize),
+            )
+            .with_label(note.kind.clone()),
+        );
+        layers.dots.push((dot, color));
+        if editing == Some(note.id.as_str()) {
+            continue;
+        }
+        let id: ElementId = SharedString::from(format!("note-{}", note.id)).into();
+        layers.annotations.push(DiffAnnotation::line(
+            id.clone(),
+            DiffLinePosition::new(path, side, lines.end as usize),
+        ));
+        layers
+            .rows
+            .push((id, NoteRow::Card(Box::new(note.clone()), color)));
+    }
+    if let Some(draft) = draft {
+        let id: ElementId = SharedString::from("note-draft").into();
+        layers.annotations.push(DiffAnnotation::line(
+            id.clone(),
+            DiffLinePosition::new(draft.path.clone(), draft.side, draft.lines.end as usize),
+        ));
+        layers
+            .rows
+            .push((id, NoteRow::Editor(draft.editor.clone())));
+    }
+    layers
+}
+
+fn note_card(note: &Note, color: Hsla, view: &WeakEntity<PanelView>, cx: &App) -> AnyElement {
+    let (edit_view, id) = (view.clone(), note.id.clone());
+    let (delete_view, delete_id) = (view.clone(), note.id.clone());
+    note_editor::note_card(
+        note,
+        color,
+        cx,
+        move |window, cx| {
+            let _ = edit_view.update(cx, |this, cx| this.edit_note(&id, window, cx));
+        },
+        move |_, cx| {
+            let _ = delete_view.update(cx, |this, cx| this.delete_note(&delete_id, cx));
+        },
+    )
+}
+
 /// What a viewer slot's button does to the panel.
 type PanelAction = Box<dyn Fn(&mut PanelView, &mut Window, &mut Context<PanelView>)>;
 
@@ -657,8 +1014,8 @@ fn on_panel(
 /// A file header's tools: its progress, Accept all and Reject all.
 fn file_tools(
     path: &str,
-    decided: usize,
-    total: usize,
+    (decided, total): (usize, usize),
+    annotate: Option<Div>,
     view: &WeakEntity<PanelView>,
     accept_all: &str,
     reject_all: &str,
@@ -687,6 +1044,7 @@ fn file_tools(
                 .text_color(ui::faint())
                 .child(format!("{decided}/{total}")),
         )
+        .children(annotate)
         .child(tool("accept", accept_all, Decision::Accepted))
         .child(tool("reject", reject_all, Decision::Rejected))
         .into_any_element()
@@ -838,3 +1196,6 @@ fn hunk_bar(bar: &HunkBar, view: &WeakEntity<PanelView>, text: &BarText) -> AnyE
         .children(comment)
         .into_any_element()
 }
+
+#[cfg(test)]
+mod tests;
