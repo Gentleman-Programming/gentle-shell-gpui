@@ -23,10 +23,10 @@ use crate::shared::backdrop::{self, Backdrop};
 use crate::shared::ui;
 
 pub use gentle_core::theme::{
-    DEFAULT_THEME, Source, builtin_themes, embedded_gentle, mix, pick_default, same_name,
+    DEFAULT_THEME, Source, embedded_gentle, mix, pick_default, same_name,
 };
 #[cfg(test)]
-pub use gentle_core::theme::{OLED_THEME, xterm256};
+pub use gentle_core::theme::{OLED_THEME, builtin_themes, xterm256};
 
 /// A theme with the app's backdrop parsed in (`gentle_core::theme::Theme`).
 pub type Theme = gentle_core::theme::Theme<Backdrop>;
@@ -47,18 +47,20 @@ pub fn parse_pi_theme(text: &str, source: Source, file: Option<&Path>) -> Option
 
 /// Every theme file in `dir` (`*.json`, and for the app's own folder shared
 /// `*.gentletheme` files too), sorted by name; unreadable files are skipped.
+/// The sorting is `gentle_core::theme::by_name`, which the server's reader
+/// shares.
 pub fn read_theme_dir(dir: &Path, source: Source) -> Vec<Theme> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut themes: Vec<Theme> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| gentle_core::theme::is_theme_file(p, source))
-        .filter_map(|p| parse_pi_theme(&std::fs::read_to_string(&p).ok()?, source, Some(&p)))
-        .collect();
-    themes.sort_by_key(|t| t.name.to_lowercase());
-    themes
+    gentle_core::theme::by_name(
+        entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| gentle_core::theme::is_theme_file(p, source))
+            .filter_map(|p| parse_pi_theme(&std::fs::read_to_string(&p).ok()?, source, Some(&p)))
+            .collect(),
+    )
 }
 
 // ── Catalog and selection ──────────────────────────────────────────────────
@@ -74,18 +76,12 @@ pub fn example_theme_texts() -> &'static [&'static str] {
     gentle_core::theme::EXAMPLES
 }
 
-/// Gentle Shell's themes (installed files over the embedded copies), then the
-/// user's Pi and app themes, then the example app themes and the popular
-/// schemes. Names are unique, first wins.
+/// The catalog every client holds: `gentle_core::theme::standard_catalog`
+/// owns the precedence (the embedded Gentle themes as the base, the
+/// installed `gentle` files replacing them by name, then the user's themes,
+/// the app's example themes and the popular schemes, first name winning).
 pub fn load_catalog(gentle: Vec<Theme>, user: Vec<Theme>) -> Vec<Theme> {
-    gentle_core::theme::catalog(
-        embedded_gentle(),
-        gentle,
-        user.into_iter()
-            .chain(example_themes())
-            .chain(builtin_themes())
-            .collect(),
-    )
+    gentle_core::theme::standard_catalog(gentle, user, example_themes())
 }
 
 /// The app's own themes folder: `<app data dir>/themes/` (`shared::data_dir`).

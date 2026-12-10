@@ -4,9 +4,9 @@
 //! The app and the headless server both resolve themes from here. A theme's
 //! backdrop (its scene and picture) is the one part that needs the app: its
 //! image is a GPUI resource, so [`Theme`] is generic over it and
-//! [`parse_pi_theme`] takes a hook that parses the `background` key. The app
-//! passes its backdrop parser; the server, which only reads colors, passes
-//! nothing (`Theme<()>`).
+//! [`parse_pi_theme`] takes a backdrop hook as a required parameter — the
+//! app passes its backdrop parser. Color-only callers (the server, tests)
+//! use [`parse_colors`] and [`example_colors`] instead, which pass none.
 //!
 //! File effects (reading theme folders and settings files) stay at the
 //! edges; the rules they apply ([`is_theme_file`], [`chosen_name`],
@@ -307,6 +307,17 @@ pub fn parse_pi_theme<Background>(
     })
 }
 
+/// [`parse_pi_theme`] for color-only callers (the server, tests): no
+/// backdrop, so the theme's `background` key is ignored. The app, which
+/// reads backdrops, passes its parser to [`parse_pi_theme`] itself.
+pub fn parse_colors<Background>(
+    text: &str,
+    source: Source,
+    file: Option<&Path>,
+) -> Option<Theme<Background>> {
+    parse_pi_theme(text, source, file, |_, _, _| None)
+}
+
 /// A 16-color table from a theme's roles.
 #[allow(clippy::too_many_arguments)]
 fn derived_ansi(
@@ -393,6 +404,13 @@ fn gentle_ansi(name: &str) -> Option<[u32; 16]> {
 pub fn is_theme_file(path: &Path, source: Source) -> bool {
     path.extension()
         .is_some_and(|x| x == "json" || (source == Source::App && x == SHARE_EXTENSION))
+}
+
+/// Themes sorted by name, lowercase, as both folder readers present what
+/// they read (the reading itself stays at the edges; core is IO-free).
+pub fn by_name<Background>(mut themes: Vec<Theme<Background>>) -> Vec<Theme<Background>> {
+    themes.sort_by_key(|theme| theme.name.to_lowercase());
+    themes
 }
 
 /// The `theme` choice in a settings file's JSON: trimmed, and only when it
@@ -556,16 +574,14 @@ pub fn builtin_themes<Background>() -> Vec<Theme<Background>> {
 pub fn embedded_gentle<Background>() -> Vec<Theme<Background>> {
     EMBEDDED
         .iter()
-        .map(|text| {
-            parse_pi_theme(text, Source::Gentle, None, |_, _, _| None)
-                .expect("embedded Gentle theme parses")
-        })
+        .map(|text| parse_colors(text, Source::Gentle, None).expect("embedded Gentle theme parses"))
         .collect()
 }
 
-/// The example app themes ([`EXAMPLES`]), each parsed with `background` as
-/// the backdrop hook (`parse_pi_theme` takes it by value, so a fresh
-/// closure per call) — the app passes its backdrop parser, the rest none.
+/// The example app themes ([`EXAMPLES`]), parsed with `background` as the
+/// backdrop hook (`parse_pi_theme` takes it by value, so a fresh
+/// closure per call): the app passes its backdrop parser. Color-only
+/// callers use [`example_colors`].
 pub fn example_themes<Background>(
     background: impl Fn(&Value, Option<&Path>, &dyn Fn(&Value) -> Option<u32>) -> Option<Background>,
 ) -> Vec<Theme<Background>> {
@@ -576,6 +592,11 @@ pub fn example_themes<Background>(
                 .expect("example theme parses")
         })
         .collect()
+}
+
+/// [`example_themes`] for color-only callers: the examples with no backdrop.
+pub fn example_colors() -> Vec<Theme> {
+    example_themes(|_, _, _| None)
 }
 
 /// Merge a catalog: `base` first (the embedded Gentle themes), the installed
@@ -606,6 +627,27 @@ pub fn same_name(a: &str, b: &str) -> bool {
     a.trim().eq_ignore_ascii_case(b.trim())
 }
 
+/// The catalog every client holds, the precedence in one place: the
+/// embedded Gentle themes as the base, the installed `gentle` files
+/// replacing them by name (or appending), then the user's themes, the
+/// example app themes and the popular schemes, where the first name wins.
+/// The app passes its backdrop-parsed examples; the server,
+/// [`example_colors`].
+pub fn standard_catalog<Background>(
+    gentle: Vec<Theme<Background>>,
+    user: Vec<Theme<Background>>,
+    examples: Vec<Theme<Background>>,
+) -> Vec<Theme<Background>> {
+    catalog(
+        embedded_gentle(),
+        gentle,
+        user.into_iter()
+            .chain(examples)
+            .chain(builtin_themes())
+            .collect(),
+    )
+}
+
 /// Persisted choice, then Pi's `settings.json` `theme`, then Gentleman-Cute;
 /// a name the catalog doesn't have falls through to the next.
 pub fn pick_default<Background>(
@@ -626,7 +668,7 @@ mod tests {
 
     /// A color-only parse, as the server does.
     fn parse(text: &str, source: Source) -> Option<Theme> {
-        parse_pi_theme(text, source, None, |_, _, _| None)
+        parse_colors(text, source, None)
     }
 
     #[test]
@@ -876,6 +918,63 @@ mod tests {
         assert_eq!(mix(0x000000, 0xffffff, 0.5), 0x808080);
         assert_eq!(mix(0x102030, 0x102030, 0.7), 0x102030);
         assert_eq!(mix(0xff0000, 0x0000ff, 0.0), 0xff0000);
+    }
+
+    #[test]
+    fn standard_catalog_precedence_is_user_example_builtin_with_gentle_replacing() {
+        // A user theme shadows an example of the same name.
+        let mut mine = example_colors().remove(0);
+        assert_eq!(mine.name, "Aurora");
+        mine.bg = 0x102030;
+        let catalog: Vec<Theme> = standard_catalog(Vec::new(), vec![mine], example_colors());
+        let found = catalog.iter().find(|t| t.name == "Aurora").unwrap();
+        assert_eq!(found.bg, 0x102030);
+
+        // An example shadows a builtin of the same name.
+        let mut example = example_colors().remove(0);
+        example.name = "Dracula".into();
+        let catalog: Vec<Theme> = standard_catalog(Vec::new(), Vec::new(), vec![example]);
+        assert_eq!(
+            catalog
+                .iter()
+                .filter(|t| same_name(&t.name, "Dracula"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            catalog
+                .iter()
+                .find(|t| same_name(&t.name, "Dracula"))
+                .unwrap()
+                .source,
+            Source::App
+        );
+
+        // An installed gentle theme replaces the embedded one by name.
+        let mut installed = embedded_gentle().remove(0);
+        assert_eq!(installed.name, "Gentleman-Cute");
+        installed.bg = 0x304050;
+        let catalog: Vec<Theme> = standard_catalog(vec![installed], Vec::new(), Vec::new());
+        assert_eq!(catalog[0].bg, 0x304050);
+        assert_eq!(
+            catalog
+                .iter()
+                .filter(|t| same_name(&t.name, "Gentleman-Cute"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn by_name_sorts_by_lowercase_name() {
+        let themes: Vec<Theme> = by_name(vec![
+            from_scheme(&SCHEMES[1]), // Nord
+            from_scheme(&SCHEMES[0]), // Dracula
+        ]);
+        assert_eq!(
+            themes.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            ["Dracula", "Nord"]
+        );
     }
 
     #[test]
