@@ -317,6 +317,10 @@ impl SessionView {
             .when(!collapse || self.live.review_picker, |this| {
                 this.children(self.render_review_chip(cx))
             })
+            // The vault's grants are this session's rules for the agent too.
+            .when(!collapse || self.live.vault_picker, |this| {
+                this.children(self.render_vault_chip(cx))
+            })
             .child(self.render_mode_picker(cx));
 
         h_flex()

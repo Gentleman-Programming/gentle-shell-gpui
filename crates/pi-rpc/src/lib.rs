@@ -34,7 +34,10 @@ pub use launch::{
     version_stderr,
 };
 pub use process::process_cwd;
-pub use record::{Record, Response, UiMethod, UiRequest, parse_record};
+pub use record::{
+    Record, Response, UiMethod, UiRequest, VAULT_PASSPHRASE_MARKER, VAULT_PASSPHRASE_TITLE,
+    parse_record,
+};
 
 use anyhow::{Context as _, Result, anyhow};
 use serde_json::{Value, json};
@@ -544,6 +547,12 @@ fn read_records(
                 }
                 continue;
             }
+            // The vault passphrase prompt never goes to the taps: no
+            // attached client sees it, and its answer, kept out of
+            // `open`, is never published either (see `respond_ui`).
+            Ok(Record::Ui(request)) if request.method.is_vault_passphrase() => {
+                Incoming::Ui(request)
+            }
             Ok(Record::Ui(request)) => {
                 let mut taps = taps.lock().unwrap();
                 let dialog = request.method.is_dialog();
@@ -691,6 +700,7 @@ mod tests {
   case "$line" in
     *'"type":"ask"'*) printf '{"type":"extension_ui_request","id":"q1","method":"confirm","title":"Go?"}\n{"type":"tick"}\n' ;;
     *'"type":"ask_timed"'*) printf '{"type":"extension_ui_request","id":"q2","method":"confirm","title":"Go?","timeout":50}\n' ;;
+    *'"type":"ask_vault"'*) printf '{"type":"extension_ui_request","id":"v1","method":"input","title":"gentle-shell.vault-passphrase/v1:0123456789abcdef0123456789abcdef","placeholder":"Engram vault passphrase"}\n{"type":"tick"}\n' ;;
     *'"type":"fail"'*) printf '{"type":"response","id":"nobody","command":"fail","success":false,"error":"no"}\n' ;;
     *'"type":"abort"'*) printf '{"type":"agent_settled","aborted":true}\n' ;;
   esac
@@ -787,6 +797,37 @@ done"#;
         process.tap(later);
         let id = process.relay(json!({"type": "noop"})).unwrap();
         assert_eq!(next(&late)["id"], id);
+        process.shutdown(Duration::ZERO);
+    }
+
+    /// The vault passphrase prompt reaches the tab but no tap, and its
+    /// answer is written to the agent without reaching any tap either.
+    #[cfg(unix)]
+    #[test]
+    fn the_vault_passphrase_never_reaches_a_tap() {
+        let (process, rx) = stand_in();
+        let (sink, tapped) = async_channel::bounded(16);
+        process.tap(sink);
+        pollster::block_on(process.request(json!({"type": "ask_vault"}))).unwrap();
+        assert!(matches!(
+            rx.recv_blocking(),
+            Ok(Incoming::Ui(UiRequest { id, method, .. })) if id == "v1" && method.is_vault_passphrase()
+        ));
+        // The tick after it is the first thing the tap gets.
+        assert_eq!(next(&tapped)["type"], "tick");
+        process
+            .respond_ui("v1", UiAnswer::Value("correct horse".into()))
+            .unwrap();
+        // A later tap is not offered it as an open question either.
+        let (later, late) = async_channel::bounded(16);
+        process.tap(later);
+        let id = process.relay(json!({"type": "noop"})).unwrap();
+        assert_eq!(next(&tapped)["id"], id, "the answer reached a tap");
+        assert_eq!(
+            next(&late)["id"],
+            id,
+            "the prompt was offered to a later tap"
+        );
         process.shutdown(Duration::ZERO);
     }
 

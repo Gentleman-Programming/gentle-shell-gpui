@@ -47,6 +47,7 @@ mod session_details;
 mod slash_menu;
 mod todo_board;
 mod todo_island;
+mod vault;
 /// Room the message rail takes on the conversation's left edge.
 const RAIL_GUTTER: f32 = 18.;
 pub(super) mod todo_styles;

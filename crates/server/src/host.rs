@@ -47,7 +47,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result, bail};
 use pi_rpc::remote::relay::{self as wire, Activity, DeviceMessage, Launch, SessionInfo};
 use pi_rpc::remote::{Connection, Stream, plain};
-use pi_rpc::{Incoming, PiProcess, UiAnswer, UiRequest};
+use pi_rpc::{Incoming, PiProcess, UiAnswer, UiMethod, UiRequest};
 use serde_json::{Value, json};
 
 use crate::hub::Hub;
@@ -469,6 +469,13 @@ struct Session {
     launch: Option<Launch>,
     /// The dialogs the agent waits on, oldest first.
     questions: Vec<UiRequest>,
+    /// The client on this machine whose `unlock_vault` the session is
+    /// answering: the only one shown the vault passphrase prompt.
+    vault_asker: Option<u64>,
+    /// The open vault passphrase prompt and the client it went to, the only
+    /// one that may answer it. It is never among `questions`, so no other
+    /// client is offered it.
+    vault_prompt: Option<(String, u64)>,
     /// A run is going: from `agent_start` to `agent_settled`.
     running: bool,
     /// Subagents and background jobs it started that still run (`agent:` or
@@ -672,6 +679,25 @@ enum End {
 }
 
 impl State {
+    /// Client `number` no longer follows `session` (every session when
+    /// `None`): a vault passphrase prompt only it was shown can't be
+    /// answered now, so the session gets a cancel.
+    fn cancel_vault_prompt(&mut self, session: Option<&str>, number: u64) {
+        for found in &mut self.sessions {
+            if session.is_some_and(|id| id != found.id) {
+                continue;
+            }
+            if found
+                .vault_prompt
+                .as_ref()
+                .is_some_and(|(_, asker)| *asker == number)
+                && let Some((prompt, _)) = found.vault_prompt.take()
+            {
+                let _ = found.process.respond_ui(&prompt, UiAnswer::Cancelled);
+            }
+        }
+    }
+
     fn client(&mut self, number: u64) -> Option<&mut Client> {
         self.clients
             .iter_mut()
@@ -1080,11 +1106,9 @@ impl Server {
         }
         // Its sign-in helpers stop with it.
         self.logins.detach(number);
-        self.state
-            .lock()
-            .unwrap()
-            .clients
-            .retain(|client| client.number != number);
+        let mut state = self.state.lock().unwrap();
+        state.cancel_vault_prompt(None, number);
+        state.clients.retain(|client| client.number != number);
     }
 
     /// Listen for paired devices as `setting` says (saved), or as the saved
@@ -1579,9 +1603,12 @@ impl Server {
                 session,
                 id,
                 payload,
-            } => self.request(number, &session, id, |tag| {
-                wire::desktop_command(&payload, tag)
-            }),
+            } => {
+                self.note_vault_asker(number, &session, &payload, local());
+                self.request(number, &session, id, |tag| {
+                    wire::desktop_command(&payload, tag)
+                })
+            }
             DeviceMessage::Answer {
                 session,
                 id,
@@ -1595,6 +1622,14 @@ impl Server {
                     return Err(NOT_ATTACHED.into());
                 }
                 let found = state.session(&session).ok_or(NO_SESSION)?;
+                if found
+                    .vault_prompt
+                    .as_ref()
+                    .is_some_and(|(prompt, _)| *prompt == id)
+                {
+                    answer_vault_prompt(found, number, &id, answer)?;
+                    return Ok(None);
+                }
                 answer_question(found, &id, answer)?;
                 state.touched(&session);
                 Ok(None)
@@ -1903,6 +1938,8 @@ impl Server {
                 generation: 0,
                 launch: start.launch,
                 questions: Vec::new(),
+                vault_asker: None,
+                vault_prompt: None,
                 running: false,
                 background: Default::default(),
                 ended: None,
@@ -1994,6 +2031,8 @@ impl Server {
         };
         session.closing = false;
         session.questions.clear();
+        session.vault_asker = None;
+        session.vault_prompt = None;
         session.running = false;
         session.restored = false;
         session.cwd = cwd;
@@ -2037,6 +2076,12 @@ impl Server {
         let mut exit = None;
         while let Ok(item) = incoming.recv_blocking() {
             match item {
+                Incoming::Ui(request) if request.method.is_vault_passphrase() => {
+                    if let Some(timeout) = request.timeout {
+                        self.expire_later(id, request.id.clone(), timeout);
+                    }
+                    self.ask_vault_passphrase(id, generation, &request);
+                }
                 Incoming::Ui(request) if request.method.is_dialog() => {
                     if let Some(timeout) = request.timeout {
                         self.expire_later(id, request.id.clone(), timeout);
@@ -2078,6 +2123,7 @@ impl Server {
                                 // taps take it (`PiProcess::tap`).
                                 if event["aborted"] == true {
                                     session.questions.clear();
+                                    session.vault_prompt = None;
                                 }
                                 // A run may have started its conversation
                                 // file, or another one (`/new`, `/resume`).
@@ -2134,6 +2180,8 @@ impl Server {
                 session.running = false;
                 session.background.clear();
                 session.questions.clear();
+                session.vault_asker = None;
+                session.vault_prompt = None;
                 state.refresh(id);
             }
         }
@@ -2150,6 +2198,7 @@ impl Server {
             .position(|attachment| attachment.session == session)
             .ok_or(NOT_ATTACHED)?;
         client.attached.remove(at);
+        state.cancel_vault_prompt(Some(session), number);
         Ok(Some(wire::detached(session, "the client detached")))
     }
 
@@ -2189,6 +2238,77 @@ impl Server {
         });
     }
 
+    /// Remember who asked session `id` to unlock its vault, when `payload`
+    /// is an `unlock_vault` request: client `number` when it is a program
+    /// of this account on this machine (`local`), nobody otherwise, so the
+    /// passphrase prompt that follows is shown to no one else.
+    fn note_vault_asker(&self, number: u64, id: &str, payload: &str, local: bool) {
+        let unlock = serde_json::from_str::<Value>(payload)
+            .is_ok_and(|document| document["method"] == "unlock_vault");
+        if !unlock {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        if let Some(session) = state.session(id) {
+            session.vault_asker = local.then_some(number);
+        }
+    }
+
+    /// Show the vault passphrase prompt `request` of session `id` to the
+    /// local client that asked to unlock, and to no one else; with no such
+    /// client still attached, the session gets a cancel.
+    fn ask_vault_passphrase(&self, id: &str, generation: u64, request: &UiRequest) {
+        let mut state = self.state.lock().unwrap();
+        let Some(session) = state.live(id, generation) else {
+            return;
+        };
+        let asker = session.vault_asker.take();
+        let process = session.process.clone();
+        // Shown as the session asked: the window checks its nonce and
+        // cancels anything that is not its own prompt.
+        let record = match &request.method {
+            UiMethod::Input { title, placeholder } => json!({
+                "type": "extension_ui_request", "id": request.id, "method": "input",
+                "title": title, "placeholder": placeholder,
+            }),
+            UiMethod::Editor { title, .. } => json!({
+                "type": "extension_ui_request", "id": request.id, "method": "editor",
+                "title": title,
+            }),
+            UiMethod::Confirm { title, .. } => json!({
+                "type": "extension_ui_request", "id": request.id, "method": "confirm",
+                "title": title,
+            }),
+            UiMethod::Select { title, .. } => json!({
+                "type": "extension_ui_request", "id": request.id, "method": "select",
+                "title": title, "options": [],
+            }),
+            _ => return,
+        };
+        let shown = asker.filter(|&number| {
+            state.client(number).is_some_and(|client| {
+                client.via == Via::Local
+                    && client.attached.iter().any(|attachment| {
+                        attachment.session == id
+                            && attachment
+                                .gate
+                                .send(&client.connection, &wire::event(id, record.clone()))
+                                .is_ok()
+                    })
+            })
+        });
+        match shown {
+            Some(number) => {
+                if let Some(session) = state.live(id, generation) {
+                    session.vault_prompt = Some((request.id.clone(), number));
+                }
+            }
+            None => {
+                let _ = process.respond_ui(&request.id, UiAnswer::Cancelled);
+            }
+        }
+    }
+
     /// Resolve the dialog `question` of session `id` as unanswered once its
     /// `timeout` (ms) passes, as the agent itself does then.
     fn expire_later(self: &Arc<Self>, id: &str, question: String, timeout: u64) {
@@ -2201,6 +2321,13 @@ impl Server {
             };
             let mut state = server.state.lock().unwrap();
             if let Some(session) = state.session(&id) {
+                if session
+                    .vault_prompt
+                    .as_ref()
+                    .is_some_and(|(prompt, _)| *prompt == question)
+                {
+                    session.vault_prompt = None;
+                }
                 let open = session.questions.len();
                 session.questions.retain(|q| q.id != question);
                 if session.questions.len() < open {
@@ -2284,6 +2411,10 @@ impl Server {
             return;
         };
         let attachment = client.attached.remove(at);
+        state.cancel_vault_prompt(Some(&attachment.session), number);
+        let Some(client) = state.client(number) else {
+            return;
+        };
         match end {
             End::Stopped => {
                 let detached = wire::detached(&attachment.session, "the session's agent stopped");
@@ -2327,6 +2458,31 @@ fn answer_question(session: &mut Session, id: &str, answer: UiAnswer) -> Result<
         return Err("that answer does not fit the question".into());
     }
     session.questions.remove(index);
+    session
+        .process
+        .respond_ui(id, answer)
+        .map_err(|err| format!("{err:#}"))
+}
+
+/// Answer `session`'s vault passphrase prompt `id` from client `number`:
+/// only the client it was shown to may, with a value or a cancel.
+fn answer_vault_prompt(
+    session: &mut Session,
+    number: u64,
+    id: &str,
+    answer: UiAnswer,
+) -> Result<(), String> {
+    if !session
+        .vault_prompt
+        .as_ref()
+        .is_some_and(|(_, asker)| *asker == number)
+    {
+        return Err("that question was already answered, or it expired".into());
+    }
+    if !matches!(answer, UiAnswer::Value(_) | UiAnswer::Cancelled) {
+        return Err("that answer does not fit the question".into());
+    }
+    session.vault_prompt = None;
     session
         .process
         .respond_ui(id, answer)

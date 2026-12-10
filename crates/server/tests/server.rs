@@ -22,7 +22,9 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// `conversation.jsonl` in its folder, `ask` with a confirm dialog whose id
 /// is the command's `tag`, `run` and `settle` with a run's start and end,
 /// `say` with the user's prompt "Fix the titles", `name` with the session
-/// named "Auth fixes", `crash` by exiting with 3, and an Agent UI event with the outcome
+/// named "Auth fixes", `crash` by exiting with 3, a Desktop `unlock_vault`
+/// with the vault passphrase prompt `v1` (every dialog answer is appended
+/// to `answers`), and an Agent UI event with the outcome
 /// widget, its `reply` back.
 const STAND_IN: &str = r#"#!/bin/sh
 message=${GENTLE_UI_MODE:-hello}
@@ -34,7 +36,7 @@ for arg; do
 done
 touch conversation.jsonl
 while IFS= read -r line; do
-  case "$line" in *extension_ui_response*) continue ;; esac
+  case "$line" in *extension_ui_response*) printf '%s\n' "$line" >> answers; continue ;; esac
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   tag=$(printf '%s' "$line" | sed -n 's/.*"tag":"\([^"]*\)".*/\1/p')
   data='{}'
@@ -44,6 +46,7 @@ while IFS= read -r line; do
     *'"type":"ask"'*) printf '{"type":"extension_ui_request","id":"%s","method":"confirm","title":"Go?","message":"Sure?"}\n' "$tag" ;;
     *'"type":"run"'*) printf '{"type":"agent_start"}\n' ;;
     *'"type":"settle"'*) printf '{"type":"agent_settled","aborted":false}\n' ;;
+    *unlock_vault*) printf '{"type":"extension_ui_request","id":"v1","method":"input","title":"gentle-shell.vault-passphrase/v1:0123456789abcdef0123456789abcdef","placeholder":"Engram vault passphrase"}\n' ;;
     *gentle:desktop*)
       request=$(printf '%s' "$line" | sed -n 's/.*\\"requestId\\":\\"\([^\\]*\)\\".*/\1/p')
       printf '{"type":"extension_ui_request","id":"d","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"requestId\\":\\"%s\\",\\"ok\\":true,\\"data\\":{\\"jobs\\":[]}}"]}\n' "$request" ;;
@@ -215,6 +218,94 @@ fn a_session_started_over_stdio_outlives_its_client_and_answers_the_next() {
             Some("sessions") => unlisted |= message["sessions"] == json!([]),
             _ => {}
         }
+    }
+}
+
+/// Every message `connection` gets within a second.
+fn drain(connection: &Connection) -> Vec<Value> {
+    std::iter::from_fn(|| plain::first_message(connection, Duration::from_secs(1))).collect()
+}
+
+#[test]
+fn the_vault_passphrase_prompt_reaches_and_is_answered_by_only_the_client_that_asked() {
+    let scratch = Scratch::new("vault");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let asker = scratch.client();
+    asker
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&asker, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let other = scratch.client();
+    for client in [&asker, &other] {
+        client.send(&relay::attach(&session)).unwrap();
+        next(client, "snapshot");
+    }
+    let unlock = json!({"schema": pi_rpc::desktop_rpc::SCHEMA, "requestId": "desktop-1",
+        "method": "unlock_vault", "params": {}});
+    asker
+        .send(&relay::desktop(&session, "d1", &unlock.to_string()))
+        .unwrap();
+    let prompt = loop {
+        let event = next(&asker, "event");
+        if event["record"]["id"] == "v1" {
+            break event["record"].clone();
+        }
+    };
+    assert_eq!(
+        prompt["title"],
+        format!(
+            "{}0123456789abcdef0123456789abcdef",
+            pi_rpc::VAULT_PASSPHRASE_TITLE
+        )
+    );
+    // The other client is never shown it, nor offered it on attaching.
+    assert!(
+        drain(&other)
+            .iter()
+            .all(|message| message["record"]["id"] != "v1"),
+        "the prompt reached another client"
+    );
+    let late = scratch.client();
+    late.send(&relay::attach(&session)).unwrap();
+    assert_eq!(next(&late, "snapshot")["questions"], json!([]));
+
+    // Only the client that asked may answer it, once.
+    let answer = relay::answer_to(
+        &session,
+        "v1",
+        &pi_rpc::UiAnswer::Value("correct horse".into()),
+    );
+    other.send(&answer).unwrap();
+    assert_eq!(
+        next(&other, "error")["message"],
+        "that question was already answered, or it expired"
+    );
+    asker.send(&answer).unwrap();
+    let written = scratch.project().join("project").join("answers");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !std::fs::read_to_string(&written).is_ok_and(|text| text.contains("correct horse")) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the answer never reached the agent"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    asker.send(&answer).unwrap();
+    assert_eq!(
+        next(&asker, "error")["message"],
+        "that question was already answered, or it expired"
+    );
+    // The answer itself went to no client.
+    for client in [&asker, &other, &late] {
+        assert!(
+            drain(client)
+                .iter()
+                .all(|message| !message.to_string().contains("correct horse")),
+            "the passphrase reached a client"
+        );
     }
 }
 

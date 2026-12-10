@@ -4,7 +4,7 @@
 use crate::shared::button::ActionButton;
 use gentle_core::questionnaire::{self, Step};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::Textarea;
+use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -94,7 +94,11 @@ impl SessionView {
         let dialog = self.extension.dialogs.front()?;
         let cursor = self.dialog_cursor();
         let request = language::text(cx, "session.dialogs.extension_request");
+        let vault_title = language::text(cx, "session.dialogs.vault_title");
+        let passphrase = dialog.method.is_vault_passphrase();
         let (icon, raw_title) = match &dialog.method {
+            // The session's marker title is not for people.
+            _ if passphrase => (IconName::ShieldCheck, vault_title.as_str()),
             UiMethod::Select { title, .. } => (IconName::ListTodo, title.as_str()),
             UiMethod::Confirm { title, .. } => (IconName::ShieldCheck, title.as_str()),
             UiMethod::Input { title, .. } => (IconName::SquareTerminal, title.as_str()),
@@ -268,6 +272,55 @@ impl SessionView {
                     )
                     .into_any_element()
             }
+            _ if passphrase => {
+                hints = vec![
+                    (
+                        "↵",
+                        language::text(cx, "session.dialogs.hint_submit"),
+                        Some(KeyAction::SubmitInput),
+                    ),
+                    (
+                        "esc",
+                        language::text(cx, "session.dialogs.hint_cancel"),
+                        Some(KeyAction::Answer(UiAnswer::Cancelled)),
+                    ),
+                ];
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(rems(13. / 16.))
+                            .text_color(ui::muted())
+                            .whitespace_normal()
+                            .child(language::text(cx, "session.dialogs.vault_hint")),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "vault-passphrase-field".into())
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .rounded_lg()
+                            .bg(ui::well())
+                            .border_1()
+                            .border_color(ui::border_strong())
+                            .text_size(rems(13. / 16.))
+                            .child(Input::new(&self.vault_passphrase).appearance(false)),
+                    )
+                    .child(
+                        h_flex().justify_end().child(
+                            ActionButton::new("vault-passphrase-submit")
+                                .debug_selector(|| "vault-passphrase-submit".into())
+                                .primary()
+                                .small()
+                                .label(language::text(cx, "session.dialogs.submit"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_vault_passphrase(window, cx)
+                                })),
+                        ),
+                    )
+                    .into_any_element()
+            }
             UiMethod::Input { .. } | UiMethod::Editor { .. } => {
                 let editor = matches!(dialog.method, UiMethod::Editor { .. });
                 hints = vec![
@@ -303,6 +356,7 @@ impl SessionView {
                     .child(
                         h_flex().justify_end().child(
                             ActionButton::new("dialog-submit")
+                                .debug_selector(|| "dialog-submit".into())
                                 .primary()
                                 .small()
                                 .label(language::text(cx, "session.dialogs.submit"))
@@ -396,8 +450,17 @@ impl SessionView {
 
     /// A clicked footer key: the same answer its keystroke gives.
     fn run_dialog_key(&mut self, action: &KeyAction, window: &mut Window, cx: &mut Context<Self>) {
+        let passphrase = self
+            .extension
+            .dialogs
+            .front()
+            .is_some_and(|dialog| dialog.method.is_vault_passphrase());
         let answer = match action {
             KeyAction::Answer(answer) => answer.clone(),
+            KeyAction::SubmitInput if passphrase => {
+                self.submit_vault_passphrase(window, cx);
+                return;
+            }
             KeyAction::SubmitInput => {
                 UiAnswer::Value(self.dialog_input.read(cx).value().to_string())
             }
