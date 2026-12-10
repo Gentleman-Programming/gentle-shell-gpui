@@ -362,7 +362,7 @@ mod windows_stop {
             return Err(io::ErrorKind::NotFound.into());
         }
         let rows = current_rows(target)?.ok_or(io::ErrorKind::NotFound)?;
-        if !matching_row(&target.process, &rows) {
+        if !ports::confirmed_ports_match(&target.process, &rows) {
             return Ok(false);
         }
         unsafe { TerminateProcess(handle(&process), 1) }.map_err(io_error)?;
@@ -476,6 +476,19 @@ mod tests {
         use std::os::windows::io::AsHandle as _;
         let started = pi_rpc::windows_process_start_time(child.0.as_handle()).unwrap();
         (child, process, started)
+    }
+
+    #[test]
+    fn force_refuses_a_process_whose_confirmed_ports_changed() {
+        let (mut child, process, _) = listener_child();
+        let mut confirmed = process.clone();
+        confirmed.ports.insert(0, 1);
+        let target = prepare(confirmed).unwrap().unwrap();
+        assert!(matches!(
+            stop(&target, Stop::Force).unwrap(),
+            Outcome::PortsChanged
+        ));
+        assert!(child.0.try_wait().unwrap().is_none());
     }
 
     #[test]

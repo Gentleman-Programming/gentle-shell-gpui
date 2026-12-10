@@ -139,7 +139,7 @@ The activity rail's **Local ports** tool (also **Local ports** in the command pa
 
 - **One card per process**: its name, `PID · memory · how long it has run`, its ports as chips and the addresses it listens on. Newest processes come first. Windows' own services are hidden until **Show system services** is ticked; the app's own processes say **This app** and can't be stopped from here.
 - **Reload** reads the listening ports again.
-- **Stop** asks first, naming the process, its PID and ports, and checks right before acting that it's still the same process on one of those ports. A process with a window is asked to close (`WM_CLOSE`, as `taskkill` without `/F`). A console program (python, node, npm…) has no window to ask, and Windows can't send it Ctrl+C without reaching every process on its console, so the card explains that and offers **Force stop**, with a second confirmation, which ends that one process. If its ports changed in between, nothing is stopped and it asks again.
+- **Stop** asks first, naming the process, its PID and ports, and checks right before acting that it's still the same process on one of those ports (Force stop: on exactly those ports). A process with a window is asked to close (`WM_CLOSE`, as `taskkill` without `/F`). A console program (python, node, npm…) has no window to ask, and Windows can't send it Ctrl+C without reaching every process on its console, so the card explains that and offers **Force stop**, with a second confirmation, which ends that one process. If its ports changed in between, nothing is stopped and it asks again.
 
 ---
 

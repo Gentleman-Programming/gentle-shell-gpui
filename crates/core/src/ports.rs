@@ -198,6 +198,20 @@ pub fn matching_row(process: &Process, current: &[Listener]) -> bool {
     })
 }
 
+/// Force stop authorizes only the exact set of ports in its confirmation.
+pub fn confirmed_ports_match(process: &Process, rows: &[Listener]) -> bool {
+    let mut ports = Vec::new();
+    for row in rows.iter().filter(|row| row.pid == process.pid) {
+        if row.system || row.name != process.name {
+            return false;
+        }
+        ports.push(row.port);
+    }
+    ports.sort_unstable();
+    ports.dedup();
+    !ports.is_empty() && ports == process.ports
+}
+
 pub fn same_identity(confirmed: Option<u64>, current: Option<u64>) -> bool {
     confirmed.is_some() && confirmed == current
 }
@@ -419,7 +433,7 @@ mod tests {
     }
 
     #[test]
-    fn force_requires_one_confirmed_port_to_still_belong_to_the_process() {
+    fn a_process_matches_while_one_confirmed_port_belongs_to_it() {
         let confirmed = listeners(&[socket(LOCAL4, 8765, 1300)], names);
         let target = &processes(&confirmed)[0];
         let mut current = listeners(
@@ -429,6 +443,31 @@ mod tests {
         assert!(!matching_row(target, &current));
         current.push(confirmed[0].clone());
         assert!(matching_row(target, &current));
+    }
+
+    #[test]
+    fn force_requires_the_complete_confirmed_port_set() {
+        let confirmed = listeners(
+            &[socket(LOCAL4, 8765, 1300), socket(ANY6, 8766, 1300)],
+            names,
+        );
+        let target = &processes(&confirmed)[0];
+        assert!(confirmed_ports_match(target, &confirmed));
+        assert!(!confirmed_ports_match(target, &confirmed[..1]));
+        let added = listeners(
+            &[
+                socket(LOCAL4, 8765, 1300),
+                socket(LOCAL4, 8766, 1300),
+                socket(LOCAL4, 8767, 1300),
+            ],
+            names,
+        );
+        assert!(!confirmed_ports_match(target, &added));
+        let other = listeners(
+            &[socket(LOCAL4, 8765, 1300), socket(ANY6, 8766, 1200)],
+            names,
+        );
+        assert!(!confirmed_ports_match(target, &other));
     }
 
     #[test]
