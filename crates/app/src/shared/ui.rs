@@ -975,7 +975,7 @@ pub fn hint(
         .flex_none()
         .gap_1()
         .children(keys)
-        .child(div().pl_0p5().text_xs().text_color(muted()).child(label))
+        .child(div().px_1().text_xs().text_color(muted()).child(label))
 }
 
 /// The flexible part of a footer legend: [`hint`]s in order of priority,
