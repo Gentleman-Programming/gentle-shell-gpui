@@ -4,12 +4,19 @@
 //!
 //! The store that the Gentle Shell TUI's prompt-history extension reads and
 //! writes keeps its pure rules here as well: `record` (one line of a store
-//! file), `identity` (when two prompts are the same one) and `policy`
-//! (whether prompts are captured at all).
+//! file), `identity` (when two prompts are the same one), `policy`
+//! (whether prompts are captured at all), `drain` (the order of the store's
+//! files and its newest-first listing), `scan` (the prompts of a session
+//! transcript), `picker` (the selector's filter, selection and lazy window)
+//! and `gc` (when the store's files are compacted).
 
+pub mod drain;
+pub mod gc;
 pub mod identity;
+pub mod picker;
 pub mod policy;
 pub mod record;
+pub mod scan;
 
 /// The most prompts a tab remembers.
 pub const LIMIT: usize = 200;
