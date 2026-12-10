@@ -1914,17 +1914,24 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
                 session: session.to_string(),
                 title,
             };
-            // Its tab sends it once it follows the session.
-            if let Some(prompt) = prompt {
-                let key = (at.machine.clone(), at.session.clone());
-                let machines = &mut cx.global_mut::<Remote>().machines;
-                machines.first_prompts.insert(key, prompt);
-            }
-            // Where the person asked for it: the window in front.
+            // Where the person asked for it: the window in front. Its tab
+            // sends the prompt once it follows the session; with no window
+            // to open it in, nothing holds it.
             if let Some(window) = cx.active_window().or_else(|| cx.windows().first().copied()) {
-                let _ = window.update(cx, |_, window, cx| {
+                let key = (at.machine.clone(), at.session.clone());
+                if let Some(prompt) = prompt {
+                    let machines = &mut cx.global_mut::<Remote>().machines;
+                    machines.first_prompts.insert(key.clone(), prompt);
+                }
+                let opened = window.update(cx, |_, window, cx| {
                     window.dispatch_action(Box::new(super::OpenSession(at)), cx)
                 });
+                if opened.is_err() {
+                    cx.global_mut::<Remote>()
+                        .machines
+                        .first_prompts
+                        .remove(&key);
+                }
             }
             cx.refresh_windows();
             return;
@@ -2426,6 +2433,14 @@ fn lost(fingerprint: &str, cx: &mut App) {
     if fingerprint == remote_machines::THIS_MACHINE {
         super::this_machine_lost(cx);
     }
+    // A first prompt waiting for its tab goes with the connection: a tab
+    // built later follows a session that may no longer be the one asked.
+    if cx.has_global::<Remote>() {
+        let machines = &mut cx.global_mut::<Remote>().machines;
+        machines
+            .first_prompts
+            .retain(|(machine, _), _| machine != fingerprint);
+    }
     let Some(machine) = machine(fingerprint, cx) else {
         return;
     };
@@ -2648,6 +2663,29 @@ pub fn terminal_folder(
         .find(|terminal| terminal.terminal == id)?
         .cwd;
     (!cwd.is_empty()).then(|| crate::features::backend::Folder::on(machine.runner.clone(), cwd))
+}
+
+/// Whether the machine `runner` reaches, connected, said in its server's
+/// `hello` that it runs programs for this app; `None` while that isn't
+/// known: it isn't connected (or hasn't said yet), or it was removed.
+pub fn runs_exec_now(runner: &Runner, cx: &App) -> Option<bool> {
+    offers_now(runner, |machine| machine.exec, cx)
+}
+
+/// [`runs_exec_now`], for reading its files.
+pub fn reads_files_now(runner: &Runner, cx: &App) -> Option<bool> {
+    offers_now(runner, |machine| machine.files, cx)
+}
+
+/// What `can` says of the machine `runner` reaches while it is connected:
+/// its flags come with the `hello` its connection is set with.
+fn offers_now(runner: &Runner, can: impl Fn(&Machine) -> bool, cx: &App) -> Option<bool> {
+    cx.try_global::<Remote>()?
+        .machines
+        .list
+        .iter()
+        .find(|machine| machine.runner.is(runner) && machine.connection.is_some())
+        .map(can)
 }
 
 /// What `can` says of the machine `runner` reaches while it is still in
@@ -3163,6 +3201,9 @@ pub fn remove(fingerprint: &str, cx: &mut App) {
             machines
                 .list
                 .retain(|machine| machine.saved.fingerprint != fingerprint);
+            machines
+                .first_prompts
+                .retain(|(machine, _), _| machine != fingerprint);
         }
         Err(error) => machines.error = Some(error),
     }

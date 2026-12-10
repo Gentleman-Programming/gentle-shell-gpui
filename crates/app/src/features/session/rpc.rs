@@ -1015,6 +1015,11 @@ impl SessionView {
         self.refresh_thinking_levels(cx);
         self.refresh_commands(cx);
         self.refresh_stats(cx);
+        // The prompt a session was started with goes once it is shown, so
+        // the reset above can't drop it: attached, its host answers it.
+        if let Some(prompt) = self.backend.pending_prompt.take() {
+            self.run_text(prompt, cx);
+        }
     }
 
     /// The backend answered `get_messages` with `messages`, while `shown`

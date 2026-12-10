@@ -121,10 +121,12 @@ impl DocsView {
         // The docs skill, in Gentle Shell where it acts.
         let skill_ok = self.skill_ready();
         // Another machine whose server doesn't run programs: no Install.
-        let runs = self.runs_programs(cx);
+        let runs = self.runs_programs();
         let skill_repo = super::SKILL_SOURCE.trim_start_matches("git:");
         let skill_line = match &self.skill {
-            _ if !runs && !skill_ok => self.on_machine("docs.remote.no_exec", cx),
+            _ if !runs && !skill_ok => self
+                .why_not(self.reach.exec, "docs.remote.no_exec", cx)
+                .unwrap_or_default(),
             SkillState::Missing => format!(
                 "{} {skill_repo} {}",
                 language::text(cx, "docs.skill.line_missing_prefix"),
@@ -361,6 +363,14 @@ impl DocsView {
                     .child(language::text(cx, "docs.documents.reading")),
             );
         };
+        // Some folder under docs/ couldn't be read in full: said, not hidden.
+        let incomplete = self.incomplete.then(|| {
+            let note = match self.machine() {
+                Some(_) => self.on_machine("docs.documents.incomplete_on", cx),
+                None => language::text(cx, "docs.documents.incomplete"),
+            };
+            div().px_1().text_xs().text_color(ui::faint()).child(note)
+        });
         if docs.is_empty() {
             return labelled(
                 section,
@@ -375,7 +385,8 @@ impl DocsView {
                         language::text(cx, Ask::Project.title()),
                         language::text(cx, "docs.documents.empty_suffix"),
                     ))),
-            );
+            )
+            .children(incomplete);
         }
         let attention = docs
             .iter()
@@ -406,13 +417,15 @@ impl DocsView {
             .enumerate()
             .map(|(ix, doc)| self.render_doc(ix, doc, cx).into_any_element())
             .collect();
-        group(section, v_flex().gap_1().children(rows), cx).child(
-            div()
-                .px_1()
-                .text_xs()
-                .text_color(ui::faint())
-                .child(summary),
-        )
+        group(section, v_flex().gap_1().children(rows), cx)
+            .child(
+                div()
+                    .px_1()
+                    .text_xs()
+                    .text_color(ui::faint())
+                    .child(summary),
+            )
+            .children(incomplete)
     }
 
     fn render_doc(&self, ix: usize, doc: &Doc, cx: &mut Context<Self>) -> Stateful<Div> {

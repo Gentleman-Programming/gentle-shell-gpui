@@ -14,7 +14,9 @@ mod view;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use gentle_core::docs::{Report, Standing, markdown_files, title};
+use gentle_core::docs::{
+    Listing, Report, Standing, Walk, install_outcome, last_line, markdown_files, title,
+};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 use pi_rpc::remote::relay::{EXEC_MAX_TIMEOUT_MS, Exec};
@@ -95,16 +97,44 @@ struct Words {
     no_node: String,
     couldnt_run: String,
     no_report: String,
+    /// Why `docs/` on another machine couldn't be listed, naming it.
+    list_failed: String,
 }
 
 impl Words {
-    fn read(cx: &App) -> Self {
+    fn read(view: &DocsView, cx: &App) -> Self {
         Self {
             no_node: language::text(cx, "docs.error.no_node"),
             couldnt_run: language::text(cx, "docs.error.couldnt_run_prefix"),
             no_report: language::text(cx, "docs.error.no_report_prefix"),
+            list_failed: view.on_machine("docs.documents.list_failed_on", cx),
         }
     }
+}
+
+/// What the machine it acts on can do for this app, as its server said in
+/// its `hello`: run programs (`exec`), read files (`files`). Always here;
+/// `None` while that machine isn't connected, so it isn't known.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Reach {
+    exec: Option<bool>,
+    files: Option<bool>,
+}
+
+impl Reach {
+    const HERE: Self = Self {
+        exec: Some(true),
+        files: Some(true),
+    };
+}
+
+/// A look at `docs/`: the documents, or why they can't be listed; their
+/// report, or why there is none; whether the list may miss some.
+struct Loaded {
+    docs: Result<Vec<Doc>, String>,
+    report: Option<Report>,
+    note: Option<String>,
+    incomplete: bool,
 }
 
 pub struct DocsView {
@@ -115,13 +145,18 @@ pub struct DocsView {
     docs: Option<Result<Vec<Doc>, String>>,
     /// Why the documents' standing is unknown.
     check_note: Option<String>,
+    /// Some folder under `docs/` couldn't be read in full.
+    incomplete: bool,
     head: Option<String>,
+    /// What its machine could do when it last looked: what it shows.
+    reach: Reach,
     /// The row asking for a name, open.
     asking: Option<Ask>,
     name: Entity<InputState>,
     _load: Task<()>,
     _install: Task<()>,
     _renderer: Subscription,
+    _machines: Subscription,
     _name: Subscription,
 }
 
@@ -147,7 +182,9 @@ impl DocsView {
             skill: skill_dir.map_or(SkillState::Missing, SkillState::Ready),
             docs: None,
             check_note: None,
+            incomplete: false,
             head: None,
+            reach: Reach::HERE,
             asking: None,
             name,
             _load: Task::ready(()),
@@ -155,6 +192,13 @@ impl DocsView {
             _renderer: cx.observe_global::<crate::features::files::DiagramRendererState>(
                 |_, cx| cx.notify(),
             ),
+            // Its machine connects, reconnects or says what its server
+            // does: it looks again.
+            _machines: cx.observe_global::<remote::Remote>(|this, cx| {
+                if this.reach_now(cx) != this.reach {
+                    this.reload(cx);
+                }
+            }),
             _name: name_sub,
         };
         this.reload(cx);
@@ -180,19 +224,32 @@ impl DocsView {
         self.folder.machine()
     }
 
-    /// Whether it can run programs where it acts (install the skill, run
-    /// `docs-check`): always here; there, when that machine's server runs
-    /// them for this app.
-    fn runs_programs(&self, cx: &App) -> bool {
-        self.machine()
-            .is_none_or(|machine| remote::offers_exec(machine, cx) == Some(true))
+    /// What its machine can do now.
+    fn reach_now(&self, cx: &App) -> Reach {
+        match self.machine() {
+            None => Reach::HERE,
+            Some(machine) => Reach {
+                exec: remote::runs_exec_now(machine, cx),
+                files: remote::reads_files_now(machine, cx),
+            },
+        }
     }
 
-    /// Whether it can read the documents where it acts: always here; there,
-    /// when that machine's server reads its files for this app.
-    fn reads_files(&self, cx: &App) -> bool {
-        self.machine()
-            .is_none_or(|machine| remote::offers_files(machine, cx) == Some(true))
+    /// Whether it can run programs where it acts (install the skill, run
+    /// `docs-check`), as it last looked.
+    fn runs_programs(&self) -> bool {
+        self.reach.exec == Some(true)
+    }
+
+    /// Why it can't do what `can` says, as it last looked: `outdated`'s
+    /// note when its server doesn't do it for this app, that the machine
+    /// isn't connected when that isn't known; `None` when it can.
+    fn why_not(&self, can: Option<bool>, outdated: &'static str, cx: &App) -> Option<String> {
+        match can {
+            Some(true) => None,
+            Some(false) => Some(self.on_machine(outdated, cx)),
+            None => Some(self.on_machine("docs.remote.not_connected", cx)),
+        }
     }
 
     /// `key`'s text with the machine it acts on in place of `{}`.
@@ -203,9 +260,11 @@ impl DocsView {
 
     /// List `docs/` and, with the skill at hand, check each document.
     fn reload(&mut self, cx: &mut Context<Self>) {
-        if !self.reads_files(cx) {
-            self.docs = Some(Err(self.on_machine("docs.remote.no_files", cx)));
+        self.reach = self.reach_now(cx);
+        if let Some(why) = self.why_not(self.reach.files, "docs.remote.no_files", cx) {
+            self.docs = Some(Err(why));
             self.check_note = None;
+            self.incomplete = false;
             self.head = None;
             self._load = Task::ready(());
             cx.notify();
@@ -213,22 +272,24 @@ impl DocsView {
         }
         let folder = self.folder.clone();
         // Why the documents' standing is unknown, when it can't be checked.
-        let script = match &self.skill {
-            _ if !self.runs_programs(cx) => Err(self.on_machine("docs.remote.no_exec", cx)),
-            SkillState::Ready(dir) => Ok(check_script(&folder, dir)),
+        let cannot_run = self.why_not(self.reach.exec, "docs.remote.no_exec", cx);
+        let script = match (&self.skill, cannot_run) {
+            (_, Some(why)) => Err(why),
+            (SkillState::Ready(dir), None) => Ok(check_script(&folder, dir)),
             _ => Err(language::text(cx, "docs.note.install_skill")),
         };
         // The look runs off the UI thread: its messages carry these words.
-        let words = Words::read(cx);
+        let words = Words::read(self, cx);
         self._load = cx.spawn(async move |this, cx| {
-            let (docs, report, note) = cx
+            let loaded = cx
                 .background_executor()
                 .spawn(async move { load(&folder, script, &words) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.head = report.as_ref().and_then(|r| r.head.clone());
-                this.docs = Some(docs);
-                this.check_note = note;
+                this.head = loaded.report.as_ref().and_then(|r| r.head.clone());
+                this.docs = Some(loaded.docs);
+                this.check_note = loaded.note;
+                this.incomplete = loaded.incomplete;
                 cx.notify();
             });
         });
@@ -245,31 +306,25 @@ impl DocsView {
                         return crate::features::setup::run_gentle_shell(
                             &folder,
                             &["install", SKILL_SOURCE],
-                        );
+                        )
+                        .map(drop)
+                        .map_err(|output| last_line(&output));
                     };
                     let argv = ["gentle-shell", "install", SKILL_SOURCE];
-                    let out = run_there(machine, &folder, &argv, EXEC_MAX_TIMEOUT_MS)?;
-                    let text = format!("{}{}", out.stdout, out.stderr);
-                    if out.code == Some(0) {
-                        Ok(text)
-                    } else {
-                        Err(text)
+                    match run_there(machine, &folder, &argv, EXEC_MAX_TIMEOUT_MS) {
+                        Ok(out) => {
+                            install_outcome(out.code, &format!("{}{}", out.stdout, out.stderr))
+                        }
+                        Err(why) => Err(last_line(&why)),
                     }
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.skill = match result {
-                    Ok(_) => SkillState::JustInstalled,
-                    Err(output) => {
-                        let line = output
-                            .lines()
-                            .rev()
-                            .find(|l| !l.trim().is_empty())
-                            .map(str::trim)
-                            .map(str::to_string)
-                            .unwrap_or_else(|| language::text(cx, "docs.error.install_fallback"));
-                        SkillState::Failed(line)
-                    }
+                    Ok(()) => SkillState::JustInstalled,
+                    Err(line) => SkillState::Failed(
+                        line.unwrap_or_else(|| language::text(cx, "docs.error.install_fallback")),
+                    ),
                 };
                 cx.notify();
             });
@@ -351,50 +406,60 @@ fn run_there(
 }
 
 /// Blocking: the Markdown files under `folder`'s `docs/`, `/`-separated and
-/// relative to it; why they can't be listed on another machine.
-fn list_docs(folder: &Folder) -> Result<Vec<String>, String> {
+/// relative to it, and whether the list may miss some; why they can't be
+/// listed on another machine, naming it (`words.list_failed`).
+fn list_docs(folder: &Folder, words: &Words) -> Result<Walk, String> {
     let Some(machine) = folder.machine() else {
         let root = folder.path();
         return Ok(markdown_files(|relative| {
             let entries = fs::read_dir(local_path(root, relative)).ok()?;
-            Some(
-                entries
+            Some(Listing {
+                entries: entries
                     .flatten()
                     .map(|entry| {
                         let name = entry.file_name().to_string_lossy().into_owned();
                         (name, entry.path().is_dir())
                     })
                     .collect(),
-            )
+                truncated: false,
+            })
         }));
+    };
+    // The runner's reasons start with the machine's name, which the words
+    // already say.
+    let failed = |why: String| {
+        let prefix = format!("{}: ", machine.name());
+        let why = why.strip_prefix(&prefix).unwrap_or(&why);
+        format!("{} {why}", words.list_failed)
     };
     // Why `docs/` itself couldn't be listed: no `docs/` is no documents,
     // anything else is said.
-    let mut failed = None;
-    let paths = markdown_files(
+    let mut unlisted = None;
+    let walk = markdown_files(
         |relative| match machine.list(&folder.join(relative), true) {
-            Ok(listing) => Some(
-                listing
+            Ok(listing) => Some(Listing {
+                entries: listing
                     .entries
                     .into_iter()
                     .map(|entry| (entry.name, entry.is_dir))
                     .collect(),
-            ),
+                truncated: listing.truncated,
+            }),
             Err(why) => {
                 if relative == "docs" {
-                    failed = Some(why);
+                    unlisted = Some(why);
                 }
                 None
             }
         },
     );
-    let Some(why) = failed else {
-        return Ok(paths);
+    let Some(why) = unlisted else {
+        return Ok(walk);
     };
-    let listing = machine.list(folder.path(), true)?;
+    let listing = machine.list(folder.path(), true).map_err(failed)?;
     match listing.entries.iter().any(|entry| entry.name == "docs") {
-        true => Err(why),
-        false => Ok(Vec::new()),
+        true => Err(failed(why)),
+        false => Ok(Walk::default()),
     }
 }
 
@@ -413,14 +478,20 @@ fn read_doc(folder: &Folder, relative: &str) -> String {
 /// Blocking: the documents under `folder`'s `docs/` with their standing
 /// from `script` (the skill's `docs-check.mjs`), or why there is none; why
 /// they can't be listed.
-fn load(
-    folder: &Folder,
-    script: Result<PathBuf, String>,
-    words: &Words,
-) -> (Result<Vec<Doc>, String>, Option<Report>, Option<String>) {
-    let paths = match list_docs(folder) {
-        Ok(paths) => paths,
-        Err(why) => return (Err(why), None, None),
+fn load(folder: &Folder, script: Result<PathBuf, String>, words: &Words) -> Loaded {
+    let Walk {
+        files: paths,
+        incomplete,
+    } = match list_docs(folder, words) {
+        Ok(walk) => walk,
+        Err(why) => {
+            return Loaded {
+                docs: Err(why),
+                report: None,
+                note: None,
+                incomplete: false,
+            };
+        }
     };
     let (report, note) = match script {
         Err(note) => (None, Some(note)),
@@ -461,7 +532,12 @@ fn load(
             }
         })
         .collect();
-    (Ok(docs), report, note)
+    Loaded {
+        docs: Ok(docs),
+        report,
+        note,
+        incomplete,
+    }
 }
 
 /// Blocking: `node <script> --json` in `folder`, on its machine; its exit
