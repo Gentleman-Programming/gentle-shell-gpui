@@ -73,6 +73,9 @@ pub(in crate::features::session) struct HistoryPanel {
     /// The row under the pointer: it shows its delete action, as the
     /// selected row does.
     hovered: Cell<Option<usize>>,
+    /// Whether a drain filled it yet; until then a load that finds nothing
+    /// puts it away.
+    filled: bool,
 }
 
 impl HistoryPanel {
@@ -83,6 +86,7 @@ impl HistoryPanel {
             list_scroll: ScrollHandle::new(),
             preview_scroll: ScrollHandle::new(),
             hovered: Cell::new(None),
+            filled: false,
         }
     }
 }
@@ -132,6 +136,13 @@ impl SessionView {
         self.live.history_picker = false;
         self.usage.context_details_open = false;
         self.usage.session_details_expanded = false;
+        // The panel opens at once and fills when the store answers, so a slow
+        // first read never takes the focus back from wherever the user went.
+        self.history_panel = Some(HistoryPanel::new(Scope::Project));
+        self.history_panel_search.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+            state.focus(window, cx);
+        });
         self.ask_history_panel(Scope::Project, window, cx);
     }
 
@@ -168,32 +179,40 @@ impl SessionView {
             return;
         }
         let blocked = matches!(loaded, Loaded::Blocked);
-        if self.history_panel.is_none() {
-            match &loaded {
-                Loaded::Blocked => {
-                    self.note(language::text(cx, "session.history_panel.blocked"), cx);
-                    return;
-                }
-                Loaded::Prompts(records) if records.is_empty() => {
-                    self.note(language::text(cx, "session.history_panel.empty"), cx);
-                    return;
-                }
-                Loaded::Prompts(_) => {}
-            }
-            self.history_panel = Some(HistoryPanel::new(scope));
-            self.history_panel_search.update(cx, |state, cx| {
-                state.set_value("", window, cx);
-                state.focus(window, cx);
-            });
+        let empty = matches!(&loaded, Loaded::Prompts(records) if records.is_empty());
+        // A first load that finds nothing, or a hide list it cannot trust,
+        // puts the panel away: the notice says why, once. A scope asked for
+        // while the panel lists another stays as it was when blocked.
+        let first = self
+            .history_panel
+            .as_ref()
+            .is_some_and(|panel| !panel.filled);
+        if first && (empty || blocked) {
+            self.history_panel = None;
+            self.focus_composer(window, cx);
+            let key = if empty {
+                "session.history_panel.empty"
+            } else {
+                "session.history_panel.blocked"
+            };
+            self.note(language::text(cx, key), cx);
+            return;
         }
         if let Some(panel) = self.history_panel.as_mut() {
             match loaded {
                 Loaded::Blocked => panel.wanted = panel.selector.scope(),
-                Loaded::Prompts(records) if panel.selector.counts().total == 0 => {
-                    panel.selector = Selector::new(records, scope)
+                Loaded::Prompts(records) if !panel.filled => {
+                    panel.selector = Selector::new(records, scope);
+                    panel.filled = true;
                 }
                 Loaded::Prompts(records) => panel.selector.switch_scope(scope, records),
             }
+            // What was typed while it loaded still filters it, and the list
+            // and the preview show their first row and line.
+            let query = self.history_panel_search.read(cx).value().to_string();
+            panel.selector.set_query(query);
+            panel.list_scroll.scroll_to_item(0);
+            panel.preview_scroll.set_offset(point(px(0.), px(0.)));
         }
         if blocked {
             self.note(language::text(cx, "session.history_panel.blocked"), cx);
@@ -219,9 +238,16 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.history_panel.is_none() {
+            return false;
+        }
+        // A dialog of the app is modal: its keys are its own.
+        if window.has_active_dialog(cx) {
+            return false;
+        }
         // The keys are the panel's while it is open, unless the composer
         // itself has the focus.
-        if self.history_panel.is_none() || self.composer().focus_handle(cx).is_focused(window) {
+        if self.composer().focus_handle(cx).is_focused(window) {
             return false;
         }
         let command = key.modifiers.platform || key.modifiers.control;
@@ -256,7 +282,7 @@ impl SessionView {
                     panel.selector.page(Way::Down);
                     Action::Moved
                 }
-                "delete" => Action::Delete(
+                "delete" if empty_query => Action::Delete(
                     panel
                         .selector
                         .selected()
@@ -284,6 +310,7 @@ impl SessionView {
                 if let Some(panel) = self.history_panel.as_ref() {
                     let row = panel.selector.counts().position.saturating_sub(1);
                     panel.list_scroll.scroll_to_item(row);
+                    panel.preview_scroll.set_offset(point(px(0.), px(0.)));
                 }
                 cx.notify();
             }
@@ -559,7 +586,12 @@ impl SessionView {
                 .shadow_lg()
                 .font_family(cx.theme().font_family.clone())
                 .text_size(rems(13. / 16.))
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| this.dismiss_history_panel(cx)))
+                .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                    // A dialog of the app is modal: its clicks are its own.
+                    if !window.has_active_dialog(cx) {
+                        this.dismiss_history_panel(cx);
+                    }
+                }))
                 .child(
                     h_flex()
                         .w_full()
