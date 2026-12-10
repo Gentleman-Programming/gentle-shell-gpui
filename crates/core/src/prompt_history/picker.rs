@@ -77,14 +77,23 @@ pub fn clamp_selected_index(selected: usize, total: usize) -> usize {
     selected.min(total.saturating_sub(1))
 }
 
-/// The selection after a move of `delta` rows; it stops at the ends, as the
-/// composer's pickers do.
+/// The selection after a move of `delta` rows; it stops at the ends, which
+/// is what the page steps do.
 pub fn move_selected_index(selected: usize, total: usize, delta: isize) -> usize {
     if total == 0 {
         return 0;
     }
     let next = selected as isize + delta;
     clamp_selected_index(next.clamp(0, total as isize - 1) as usize, total)
+}
+
+/// The selection after a move of `delta` rows that wraps at both ends, as
+/// the prompt history's up and down arrows do.
+pub fn wrap_selected_index(selected: usize, total: usize, delta: isize) -> usize {
+    if total == 0 {
+        return 0;
+    }
+    (selected as isize + delta).rem_euclid(total as isize) as usize
 }
 
 /// The selection after a page step of `rows`, down or up.
@@ -278,5 +287,13 @@ mod tests {
             (captured.source, captured.ts),
             (Some(Source::Editor), Some(5.0))
         );
+    }
+
+    #[test]
+    fn wrapping_moves_cross_both_ends_and_an_empty_list_stays_at_zero() {
+        assert_eq!(wrap_selected_index(0, 10, -1), 9);
+        assert_eq!(wrap_selected_index(9, 10, 1), 0);
+        assert_eq!(wrap_selected_index(4, 10, 0), 4);
+        assert_eq!(wrap_selected_index(3, 0, 1), 0);
     }
 }

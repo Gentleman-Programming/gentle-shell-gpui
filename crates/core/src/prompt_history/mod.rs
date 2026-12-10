@@ -18,6 +18,7 @@ pub mod policy;
 pub mod record;
 pub mod roots;
 pub mod scan;
+pub mod selector;
 
 /// The most prompts a tab remembers.
 pub const LIMIT: usize = 200;
