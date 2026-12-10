@@ -206,6 +206,12 @@ pub struct ChangesView {
     /// The clean view offers "Show stashes" (the sidebar; the review has
     /// no Branches tab to show them in).
     pub(super) offers_stashes: bool,
+    /// The repository's review notes, for the per-file count badge.
+    notes: Option<Entity<crate::features::review::ReviewNotes>>,
+    _notes: Option<Subscription>,
+    /// Follow the repository's own review notes once its top level is read
+    /// (the sidebar; the review passes its model with `set_notes`).
+    pub(super) shares_notes: bool,
     focus: FocusHandle,
     _poll: Task<()>,
     _commit: Task<()>,
@@ -290,6 +296,9 @@ impl ChangesView {
             visible: true,
             open_pending: false,
             offers_stashes: false,
+            notes: None,
+            _notes: None,
+            shares_notes: false,
             focus,
             _poll: Task::ready(()),
             _commit: Task::ready(()),
@@ -438,6 +447,15 @@ impl ChangesView {
             })
         {
             return;
+        }
+        if self.shares_notes
+            && let Some(top) = repo
+                .as_ref()
+                .map(|r| &r.toplevel)
+                .filter(|t| !t.is_remote())
+        {
+            let model = crate::features::review::ReviewNotes::for_root(top.path(), cx);
+            self.set_notes(model, cx);
         }
         let before = self.change_count();
         self.repo = Some(repo);
@@ -1148,6 +1166,17 @@ impl ChangesView {
         .detach();
     }
 
+    /// Show each file's review-note count in the list.
+    pub fn set_notes(
+        &mut self,
+        notes: Entity<crate::features::review::ReviewNotes>,
+        cx: &mut Context<Self>,
+    ) {
+        self._notes = Some(cx.observe(&notes, |_, _, cx| cx.notify()));
+        self.notes = Some(notes);
+        cx.notify();
+    }
+
     fn on_commit_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.key == "enter" && event.keystroke.modifiers.secondary(cx) {
             self.primary(window, cx);
@@ -1502,6 +1531,11 @@ impl ChangesView {
         let staged = group == ChangeGroup::Staged;
         let conflict = entry.kind == EntryKind::Conflict;
         let id = format!("change-{group:?}-{}", entry.path);
+        let id_for_notes = id.clone();
+        let note_count = self
+            .notes
+            .as_ref()
+            .map_or(0, |notes| notes.read(cx).count(&entry.path));
         let weak = cx.entity().downgrade();
         // A rename names where it came from.
         let tip = match &entry.orig {
@@ -1646,6 +1680,17 @@ impl ChangesView {
                 )
             })
             .children(actions)
+            .when(note_count > 0, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .debug_selector({
+                            let id = format!("{id_for_notes}-notes");
+                            move || id
+                        })
+                        .child(ui::chip(format!("\u{1F4AC} {note_count}"), ui::accent())),
+                )
+            })
             .child(status_letter(badge))
             .tooltip(move |window, cx| ui::tooltip(tip.clone()).build(window, cx))
             .on_hover(cx.listener(move |this, &entered, _, cx| {
@@ -3139,6 +3184,79 @@ mod tests {
             cx.run_until_parked();
             (view, cx)
         }
+    }
+
+    /// S5: a file with review notes shows their count in the list; files
+    /// without keep their row as it was.
+    #[gpui::test]
+    fn the_list_badges_files_with_notes_and_leaves_the_others_alone(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::features::review::{NewNote, ReviewNotes};
+        use gentle_core::review_notes::Side;
+
+        let repo = ChangesWorktree::new(3);
+        let (view, cx) = repo.open(cx);
+        assert!(cx.debug_bounds("change-Untracked-00.rs").is_some());
+        assert!(cx.debug_bounds("change-Untracked-00.rs-notes").is_none());
+        let root = repo.folder.path().to_path_buf();
+        let model = cx.update(|_, cx| ReviewNotes::for_root_in(&root, None, cx));
+        view.update(cx, |view, cx| view.set_notes(model.clone(), cx));
+        model.update(cx, |m, cx| {
+            m.add(
+                NewNote {
+                    path: Some("00.rs".into()),
+                    side: Side::Modified,
+                    lines: None,
+                    kind: "Problem".into(),
+                    text: "file note".into(),
+                    source: None,
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("change-Untracked-00.rs-notes").is_some());
+        assert!(cx.debug_bounds("change-Untracked-01.rs-notes").is_none());
+        assert!(cx.debug_bounds("change-Untracked-01.rs").is_some());
+    }
+
+    /// The Files sidebar's list follows its repository's own notes once the
+    /// top level is read, so Git › Changes badges them too.
+    #[gpui::test]
+    fn the_sidebar_list_follows_the_repositorys_notes(cx: &mut gpui_kit::TestAppContext) {
+        use crate::features::review::{NewNote, ReviewNotes};
+        use gentle_core::review_notes::Side;
+
+        let repo = ChangesWorktree::new(2);
+        cx.update(gpui_kit::init);
+        let model = cx.update(|cx| ReviewNotes::for_root_in(repo.folder.path(), None, cx));
+        let root = repo.folder.path().to_path_buf();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut view = ChangesView::new(root, window, cx);
+            view.shares_notes = true;
+            view
+        });
+        view.update(cx, |view, cx| {
+            view.show_worktree(repo.folder.clone(), false, cx)
+        });
+        cx.run_until_parked();
+        model.update(cx, |m, cx| {
+            m.add(
+                NewNote {
+                    path: Some("01.rs".into()),
+                    side: Side::Modified,
+                    lines: None,
+                    kind: "Nit".into(),
+                    text: "n".into(),
+                    source: None,
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("change-Untracked-01.rs-notes").is_some());
+        assert!(cx.debug_bounds("change-Untracked-00.rs-notes").is_none());
     }
 
     #[gpui::test]

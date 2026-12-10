@@ -8,22 +8,6 @@ use std::path::{Path, PathBuf};
 
 use gentle_core::review_notes::{self, Note};
 
-use crate::shared::data_dir;
-
-/// The notes saved for the repository at `root`; none when there is no file
-/// or no data dir. A file that can't be read is kept aside, not overwritten.
-#[allow(dead_code)] // Used by the annotate slice.
-pub fn load(root: &Path) -> Vec<Note> {
-    data_dir::app().map_or_else(Vec::new, |dir| load_in(&dir, root))
-}
-
-/// Save `notes` as the repository's notes (atomic write).
-#[allow(dead_code)] // Used by the annotate slice.
-pub fn save(root: &Path, notes: &[Note]) -> io::Result<()> {
-    let dir = data_dir::app().ok_or_else(|| io::Error::other("no data directory"))?;
-    save_in(&dir, root, notes)
-}
-
 fn file_for(dir: &Path, root: &Path) -> PathBuf {
     let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     dir.join("review-notes").join(format!(
@@ -32,7 +16,10 @@ fn file_for(dir: &Path, root: &Path) -> PathBuf {
     ))
 }
 
-fn load_in(dir: &Path, root: &Path) -> Vec<Note> {
+/// The notes saved for the repository at `root` under the app folder `dir`;
+/// none when there is no file. A file that can't be read is kept aside, not
+/// overwritten.
+pub(crate) fn load_in(dir: &Path, root: &Path) -> Vec<Note> {
     let path = file_for(dir, root);
     let Ok(text) = std::fs::read_to_string(&path) else {
         if path.exists() {
@@ -61,7 +48,8 @@ fn keep_aside(path: &Path) {
     let _ = std::fs::rename(path, target);
 }
 
-fn save_in(dir: &Path, root: &Path, notes: &[Note]) -> io::Result<()> {
+/// Save `notes` as the repository's notes (atomic write).
+pub(crate) fn save_in(dir: &Path, root: &Path, notes: &[Note]) -> io::Result<()> {
     let path = file_for(dir, root);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;

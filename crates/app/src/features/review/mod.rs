@@ -7,15 +7,20 @@
 use crate::shared::button::ActionButton;
 use std::path::{Path, PathBuf};
 
+use gentle_core::review_notes::Side;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, Sizable as _, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 
 use crate::features::files::{ChangesEvent, ChangesView, DiffChoices, FileView, FileViewEvent};
+use crate::shared::note_editor::{self, NoteEditor, NoteEditorEvent};
 use crate::shared::pane::CloseViewer;
 use crate::shared::{language, ui};
 
-mod notes_store;
+mod notes;
+pub(crate) mod notes_store;
+
+pub use notes::{NewNote, ReviewNotes, kinds, set_kinds};
 
 /// What the workspace does for the review.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +42,13 @@ fn read_maximized(path: Option<&Path>) -> bool {
         .unwrap_or(false)
 }
 
+/// The editor of the rail's Notes section.
+struct RailEditor {
+    editor: Entity<NoteEditor>,
+    editing: Option<String>,
+    _events: Subscription,
+}
+
 pub struct ReviewView {
     /// Fills the window instead of the usual frame; kept in `settings_path`.
     maximized: bool,
@@ -56,10 +68,15 @@ pub struct ReviewView {
     diff: Option<Entity<FileView>>,
     /// The file `diff` shows; cleared to reload it when the changes move.
     shown: Option<PathBuf>,
+    /// The repository's review notes, shared with the diffs and the list.
+    notes: Option<Entity<ReviewNotes>>,
+    /// The rail's open editor, for a note on the whole review.
+    rail_editor: Option<RailEditor>,
     focus: FocusHandle,
     _changes: Option<Subscription>,
     /// The shown diff's ✎, which opens the file like the list's menu does.
     _diff_events: Option<Subscription>,
+    _notes: Option<Subscription>,
     /// Finds the top level; dropped (cancelled) with the review.
     _root: Task<()>,
 }
@@ -126,9 +143,12 @@ impl ReviewView {
             select,
             diff: None,
             shown: None,
+            notes: None,
+            rail_editor: None,
             focus: cx.focus_handle(),
             _changes: None,
             _diff_events: None,
+            _notes: None,
             _root: root,
         }
     }
@@ -160,7 +180,14 @@ impl ReviewView {
 
     /// The changes list of the repository at `root`, now that git named it.
     fn attach(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let changes = cx.new(|cx| ChangesView::new(root.clone(), window, cx));
+        let notes = ReviewNotes::for_root(&root, cx);
+        let changes = cx.new(|cx| {
+            let mut changes = ChangesView::new(root.clone(), window, cx);
+            changes.set_notes(notes.clone(), cx);
+            changes
+        });
+        self._notes = Some(cx.observe(&notes, |_, _, cx| cx.notify()));
+        self.notes = Some(notes);
         let subscription = cx.subscribe_in(
             &changes,
             window,
@@ -209,11 +236,15 @@ impl ReviewView {
             .as_ref()
             .map_or_else(DiffChoices::default, |diff| diff.read(cx).choices());
         let root = self.root.clone();
+        let notes = self.notes.clone();
         let diff = cx.new(|cx| {
             let mut diff = FileView::diff_with(root, path.clone(), choices, window, cx);
             // Another file's diff replaces this one when the list changes,
             // without asking about edits: no "Edit here" in the review.
             diff.set_edit_here(false);
+            if let Some(notes) = notes {
+                diff.set_notes(notes, cx);
+            }
             diff
         });
         self._diff_events = Some(cx.subscribe(&diff, |_, _, event: &FileViewEvent, cx| {
@@ -238,6 +269,139 @@ impl ReviewView {
         self.diff = None;
         self.shown = None;
         cx.notify();
+    }
+
+    /// The rail's Notes section: the notes on the whole review, and the way
+    /// to add one.
+    fn render_rail(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let notes = self.notes.clone()?;
+        let kinds = kinds(cx);
+        let view = cx.entity().downgrade();
+        let saved: Vec<_> = notes.read(cx).review_notes().cloned().collect();
+        let editing = self.rail_editor.as_ref().and_then(|e| e.editing.clone());
+        let cards = saved
+            .iter()
+            .filter(|n| editing.as_deref() != Some(n.id.as_str()))
+            .map(|n| {
+                let (edit, delete) = (view.clone(), view.clone());
+                let (edit_id, delete_id) = (n.id.clone(), n.id.clone());
+                note_editor::note_card(
+                    n,
+                    note_editor::color_of(&kinds, &n.kind),
+                    cx,
+                    move |window, cx| {
+                        let _ = edit.update(cx, |this, cx| {
+                            this.open_rail_editor(Some(&edit_id), window, cx)
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = delete.update(cx, |this, cx| this.delete_rail_note(&delete_id, cx));
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let editor = self.rail_editor.as_ref().map(|e| e.editor.clone());
+        Some(
+            v_flex()
+                .flex_none()
+                .w_full()
+                .child(
+                    h_flex()
+                        .px_3()
+                        .py_1p5()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(rems(12. / 16.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ui::muted())
+                                .child(format!(
+                                    "{} · {}",
+                                    language::text(cx, "review_notes.rail.title"),
+                                    saved.len()
+                                )),
+                        )
+                        .child(
+                            ActionButton::new("review-note-add")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(IconName::Plus))
+                                .tooltip(language::text(cx, "review_notes.rail.add"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_rail_editor(None, window, cx)
+                                })),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .id("review-rail-notes")
+                        .max_h(rems(16.))
+                        .overflow_y_scroll()
+                        .children(cards)
+                        .children(editor),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Open the rail's editor for a new note on the review, or for `id`.
+    fn open_rail_editor(&mut self, id: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(notes) = self.notes.clone() else {
+            return;
+        };
+        let existing =
+            id.and_then(|id| notes.read(cx).notes().iter().find(|n| n.id == id).cloned());
+        let kinds = kinds(cx);
+        let editor = cx.new(|cx| {
+            NoteEditor::new(
+                kinds,
+                existing.as_ref().map(|n| n.kind.as_str()),
+                existing.as_ref().map_or("", |n| n.text.as_str()),
+                window,
+                cx,
+            )
+        });
+        let editing = existing.map(|n| n.id);
+        let target = editing.clone();
+        let events = cx.subscribe_in(&editor, window, move |this, _, event, window, cx| {
+            this.rail_editor = None;
+            if let NoteEditorEvent::Save { kind, text } = event {
+                let (kind, text) = (kind.clone(), text.clone());
+                notes.update(cx, |notes, cx| match &target {
+                    Some(id) => notes.edit(id, kind, text, cx),
+                    None => {
+                        notes.add(
+                            NewNote {
+                                path: None,
+                                side: Side::Modified,
+                                lines: None,
+                                kind,
+                                text,
+                                source: None,
+                            },
+                            cx,
+                        );
+                    }
+                });
+            }
+            window.focus(&this.focus, cx);
+            cx.notify();
+        });
+        self.rail_editor = Some(RailEditor {
+            editor,
+            editing,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    fn delete_rail_note(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(notes) = &self.notes {
+            notes.update(cx, |notes, cx| notes.delete(id, cx));
+        }
     }
 
     fn render_empty(&self, cx: &App) -> Div {
@@ -288,6 +452,7 @@ impl Render for ReviewView {
                 language::text(cx, "review.changed.other")
             ),
         };
+        let rail = self.render_rail(cx);
         let title = language::text(cx, "review.title");
         let close_tooltip = language::text(cx, "review.close_tooltip");
         let maximized = self.maximized;
@@ -374,7 +539,16 @@ impl Render for ReviewView {
                             .rounded_xl()
                             .bg(ui::surface())
                             .overflow_hidden()
-                            .children(self.changes.clone()),
+                            .flex()
+                            .flex_col()
+                            .children(rail)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_hidden()
+                                    .children(self.changes.clone()),
+                            ),
                     ),
             );
         let (backdrop, panel) = if maximized {
@@ -398,7 +572,7 @@ impl Render for ReviewView {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAXIMIZED_KEY, ReviewView, read_maximized};
+    use super::{MAXIMIZED_KEY, ReviewNotes, ReviewView, read_maximized};
     use gpui_kit::{AppContext as _, TestAppContext};
 
     /// Reopening the review from a diff's pencil shows the file asked for,
@@ -522,6 +696,93 @@ mod tests {
         });
         drop(view);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// S5: the rail's Notes section takes a note on the whole review (no path,
+    /// no lines), keeps it, lets it be edited and deleted, and the shown diff
+    /// shares the same notes.
+    #[gpui::test]
+    fn the_rail_takes_review_notes_and_the_diff_shares_them(cx: &mut TestAppContext) {
+        let Some(folder) = crate::features::git::tests::stat_dirty_repo("review-rail") else {
+            return;
+        };
+        let dir = std::fs::canonicalize(folder.path()).unwrap();
+        let data = std::env::temp_dir().join(format!("gs-review-rail-{}", std::process::id()));
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            kinds_for_test(cx);
+        });
+        let model = cx.update(|cx| ReviewNotes::for_root_in(&dir, Some(data.clone()), cx));
+        let root = dir.clone();
+        let (view, window) =
+            cx.add_window_view(move |window, cx| ReviewView::new(root, None, window, cx));
+        window.update(|window, _| window.activate_window());
+        window.run_until_parked();
+        view.update(window, |review, cx| {
+            let changes = review.changes.as_ref().unwrap();
+            changes.update(cx, |changes, cx| {
+                changes.show_worktree(crate::features::git::Folder::here(&dir), false, cx)
+            });
+        });
+        window.run_until_parked();
+        view.read_with(window, |review, cx| {
+            let diff = review.diff.as_ref().expect("a diff is shown");
+            assert!(
+                diff.read(cx).offers_notes(),
+                "the review's diff takes notes"
+            );
+        });
+
+        window.update(|window, cx| {
+            view.update(cx, |review, cx| review.open_rail_editor(None, window, cx))
+        });
+        let editor = view.read_with(window, |r, _| {
+            r.rail_editor.as_ref().unwrap().editor.clone()
+        });
+        window.update(|window, cx| {
+            editor.update(cx, |e, cx| e.set_text("overall: split it", window, cx))
+        });
+        editor.update(window, |e, cx| e.save(cx));
+        let notes = model.read_with(window, |m, _| m.notes().to_vec());
+        assert_eq!(notes.len(), 1);
+        assert_eq!((notes[0].path.clone(), notes[0].lines), (None, None));
+        assert_eq!(notes[0].text, "overall: split it");
+        assert!(view.read_with(window, |r, _| r.rail_editor.is_none()));
+        assert_eq!(
+            super::notes_store::load_in(&data, &dir),
+            notes,
+            "kept in the data dir"
+        );
+
+        window.update(|window, cx| {
+            view.update(cx, |r, cx| {
+                r.open_rail_editor(Some(&notes[0].id), window, cx)
+            })
+        });
+        let editor = view.read_with(window, |r, _| {
+            r.rail_editor.as_ref().unwrap().editor.clone()
+        });
+        window.update(|window, cx| editor.update(cx, |e, cx| e.set_text("changed", window, cx)));
+        editor.update(window, |e, cx| e.save(cx));
+        assert_eq!(
+            model.read_with(window, |m, _| m.notes()[0].text.clone()),
+            "changed"
+        );
+        view.update(window, |r, cx| r.delete_rail_note(&notes[0].id, cx));
+        assert!(model.read_with(window, |m, _| m.notes().is_empty()));
+        drop(view);
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn kinds_for_test(cx: &mut gpui_kit::App) {
+        crate::features::review::set_kinds(
+            gentle_core::review_notes::default_kinds(["Problem", "Suggestion", "Question", "Nit"]),
+            None,
+            cx,
+        );
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {

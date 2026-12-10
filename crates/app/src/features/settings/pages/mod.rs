@@ -59,7 +59,11 @@ impl SettingsView {
             SettingsPage::AgentsGentleAi => {
                 snapshot.map(|s| page_.child(self.gentle_ai_section(s, cx)))
             }
-            SettingsPage::AgentsAgentUi => Some(page_.child(self.agent_ui_section(cx))),
+            SettingsPage::AgentsAgentUi => Some(
+                page_
+                    .child(self.agent_ui_section(cx))
+                    .child(self.review_notes_section(cx)),
+            ),
             SettingsPage::ModelsDefaults => {
                 snapshot.map(|s| page_.child(models::models_section(s, cx)))
             }

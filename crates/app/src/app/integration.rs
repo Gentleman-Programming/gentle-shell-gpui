@@ -60,7 +60,12 @@ pub fn register(cx: &mut App) {
     let diff: crate::shared::pane::PaneFactory =
         Rc::new(|path: PathBuf, window: &mut Window, cx: &mut App| {
             let root = repo_root(&path);
-            let view = cx.new(|cx| FileView::diff(root, path, window, cx));
+            let notes = crate::features::review::ReviewNotes::for_root(&root, cx);
+            let view = cx.new(|cx| {
+                let mut diff = FileView::diff(root, path, window, cx);
+                diff.set_notes(notes, cx);
+                diff
+            });
             let focus = view.focus_handle(cx);
             let title_view = view.clone();
             PaneItem {

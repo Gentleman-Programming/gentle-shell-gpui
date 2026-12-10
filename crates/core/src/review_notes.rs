@@ -259,6 +259,134 @@ fn find(file: &[&str], anchor: &Anchor, old_start: u32) -> Option<usize> {
         })
 }
 
+/// The theme palette colours a kind can have, by name (the app maps each to
+/// its theme token).
+pub const KIND_COLORS: [&str; 6] = ["danger", "warning", "accent", "info", "success", "muted"];
+
+/// The colours of the four default kinds, in order.
+const DEFAULT_COLORS: [&str; 4] = ["danger", "accent", "info", "muted"];
+
+/// What a note can be about, set up in Settings (`reviewNoteKinds`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteKind {
+    pub name: String,
+    /// One of [`KIND_COLORS`].
+    pub color: String,
+}
+
+/// Why a change to the kinds was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KindError {
+    /// The name is empty once trimmed.
+    Empty,
+    /// Another kind has that name.
+    Duplicate,
+    /// At least one kind must remain.
+    Last,
+    /// No kind at that position.
+    Missing,
+}
+
+/// The default kinds, named `names` (Problem, Suggestion, Question, Nit; the
+/// app passes them in the interface language).
+pub fn default_kinds(names: [&str; 4]) -> Vec<NoteKind> {
+    names
+        .iter()
+        .zip(DEFAULT_COLORS)
+        .map(|(name, color)| NoteKind {
+            name: name.to_string(),
+            color: color.to_string(),
+        })
+        .collect()
+}
+
+/// `kinds` with names trimmed, empty and repeated names (any letter case)
+/// dropped, and an unknown colour replaced by the palette's next one; the
+/// `defaults` when nothing is left.
+pub fn normalize_kinds(kinds: Vec<NoteKind>, defaults: &[NoteKind]) -> Vec<NoteKind> {
+    let mut out: Vec<NoteKind> = Vec::new();
+    for kind in kinds {
+        let name = kind.name.trim().to_string();
+        if name.is_empty() || out.iter().any(|k| k.name.eq_ignore_ascii_case(&name)) {
+            continue;
+        }
+        let color = if KIND_COLORS.contains(&kind.color.as_str()) {
+            kind.color
+        } else {
+            KIND_COLORS[out.len() % KIND_COLORS.len()].to_string()
+        };
+        out.push(NoteKind { name, color });
+    }
+    if out.is_empty() {
+        defaults.to_vec()
+    } else {
+        out
+    }
+}
+
+/// The kinds in a settings value: the `defaults` for a missing or invalid one.
+pub fn parse_kinds(value: Option<&serde_json::Value>, defaults: &[NoteKind]) -> Vec<NoteKind> {
+    let kinds = value
+        .and_then(|v| serde_json::from_value::<Vec<NoteKind>>(v.clone()).ok())
+        .unwrap_or_default();
+    normalize_kinds(kinds, defaults)
+}
+
+/// The settings value for `kinds`.
+pub fn kinds_to_value(kinds: &[NoteKind]) -> serde_json::Value {
+    serde_json::to_value(kinds).unwrap_or_default()
+}
+
+/// Add a kind at the end.
+pub fn add_kind(kinds: &mut Vec<NoteKind>, name: &str, color: &str) -> Result<(), KindError> {
+    let name = checked_name(kinds, name, None)?;
+    kinds.push(NoteKind {
+        name,
+        color: color.to_string(),
+    });
+    Ok(())
+}
+
+/// Rename the kind at `at`; notes written before keep the old name.
+pub fn rename_kind(kinds: &mut [NoteKind], at: usize, name: &str) -> Result<(), KindError> {
+    let name = checked_name(kinds, name, Some(at))?;
+    kinds.get_mut(at).ok_or(KindError::Missing)?.name = name;
+    Ok(())
+}
+
+/// Give the kind at `at` another palette colour.
+pub fn recolor_kind(kinds: &mut [NoteKind], at: usize, color: &str) -> Result<(), KindError> {
+    kinds.get_mut(at).ok_or(KindError::Missing)?.color = color.to_string();
+    Ok(())
+}
+
+/// Remove the kind at `at`, unless it is the last one.
+pub fn remove_kind(kinds: &mut Vec<NoteKind>, at: usize) -> Result<(), KindError> {
+    if at >= kinds.len() {
+        return Err(KindError::Missing);
+    }
+    if kinds.len() == 1 {
+        return Err(KindError::Last);
+    }
+    kinds.remove(at);
+    Ok(())
+}
+
+fn checked_name(kinds: &[NoteKind], name: &str, own: Option<usize>) -> Result<String, KindError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(KindError::Empty);
+    }
+    let taken = kinds
+        .iter()
+        .enumerate()
+        .any(|(i, k)| Some(i) != own && k.name.eq_ignore_ascii_case(name));
+    if taken {
+        return Err(KindError::Duplicate);
+    }
+    Ok(name.to_string())
+}
+
 /// The prompt for `notes` (only the sendable ones are included), cut at `cap`
 /// bytes without splitting a note. `fitted` is how many notes `text` holds.
 pub fn prompt(repo: &str, batch: u32, notes: &[Note], cap: usize) -> Prompt {
@@ -573,5 +701,87 @@ mod tests {
         assert_ne!(repo_key("/a/b"), repo_key("/a/c"));
         assert_eq!(repo_key("/a/b").len(), 16);
         assert!(repo_key("/a/b").chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    fn defaults() -> Vec<NoteKind> {
+        default_kinds(["Problem", "Suggestion", "Question", "Nit"])
+    }
+
+    fn kind(name: &str, color: &str) -> NoteKind {
+        NoteKind {
+            name: name.into(),
+            color: color.into(),
+        }
+    }
+
+    #[test]
+    fn default_kinds_are_four_with_palette_colours() {
+        let kinds = defaults();
+        let names: Vec<_> = kinds.iter().map(|k| k.name.as_str()).collect();
+        assert_eq!(names, ["Problem", "Suggestion", "Question", "Nit"]);
+        assert!(
+            kinds
+                .iter()
+                .all(|k| KIND_COLORS.contains(&k.color.as_str()))
+        );
+    }
+
+    #[test]
+    fn missing_or_invalid_kinds_read_as_the_defaults() {
+        assert_eq!(parse_kinds(None, &defaults()), defaults());
+        for odd in [
+            serde_json::json!("x"),
+            serde_json::json!({"a": 1}),
+            serde_json::json!([1, 2]),
+            serde_json::json!([]),
+            serde_json::json!([{"name": "  ", "color": "info"}]),
+        ] {
+            assert_eq!(parse_kinds(Some(&odd), &defaults()), defaults(), "{odd}");
+        }
+    }
+
+    #[test]
+    fn kinds_are_trimmed_unique_and_keep_a_valid_colour() {
+        let value = serde_json::json!([
+            {"name": "  Bug ", "color": "danger"},
+            {"name": "bug", "color": "info"},
+            {"name": "", "color": "info"},
+            {"name": "Idea", "color": "no-such-colour"}
+        ]);
+        let kinds = parse_kinds(Some(&value), &defaults());
+        assert_eq!(kinds.len(), 2);
+        assert_eq!(kinds[0], kind("Bug", "danger"));
+        assert_eq!(kinds[1].name, "Idea");
+        assert!(KIND_COLORS.contains(&kinds[1].color.as_str()));
+        let again = parse_kinds(Some(&kinds_to_value(&kinds)), &defaults());
+        assert_eq!(again, kinds);
+    }
+
+    #[test]
+    fn kinds_can_be_added_renamed_recoloured_and_removed() {
+        let mut kinds = defaults();
+        add_kind(&mut kinds, " Perf ", "warning").unwrap();
+        assert_eq!(kinds[4], kind("Perf", "warning"));
+        assert_eq!(
+            add_kind(&mut kinds, "perf", "info"),
+            Err(KindError::Duplicate)
+        );
+        assert_eq!(add_kind(&mut kinds, "  ", "info"), Err(KindError::Empty));
+        rename_kind(&mut kinds, 4, "Speed").unwrap();
+        assert_eq!(rename_kind(&mut kinds, 4, "nit"), Err(KindError::Duplicate));
+        rename_kind(&mut kinds, 4, "SPEED").unwrap();
+        assert_eq!(kinds[4].name, "SPEED");
+        recolor_kind(&mut kinds, 4, "success").unwrap();
+        assert_eq!(kinds[4].color, "success");
+        remove_kind(&mut kinds, 4).unwrap();
+        assert_eq!(kinds, defaults());
+        assert_eq!(remove_kind(&mut kinds, 9), Err(KindError::Missing));
+    }
+
+    #[test]
+    fn the_last_kind_cannot_be_removed() {
+        let mut kinds = vec![kind("Only", "info")];
+        assert_eq!(remove_kind(&mut kinds, 0), Err(KindError::Last));
+        assert_eq!(kinds.len(), 1);
     }
 }

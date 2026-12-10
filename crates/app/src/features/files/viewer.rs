@@ -44,6 +44,8 @@ use pi_rpc::remote::relay::{FS_READ_LIMIT, FsFile};
 // "Edit here": the diff as two editors (see its module). A child of this
 // module so it works on `FileView`'s own state.
 mod compare;
+// Review notes in a working-tree diff.
+mod notes;
 
 use compare::Compare;
 
@@ -175,6 +177,10 @@ pub struct FileView {
     /// Another machine's file, shown read-only ([`Self::machine_file`]);
     /// `None` for this computer's.
     remote: Option<Remote>,
+    /// Whether the 💬 toggle is on: the diff offers adding review notes.
+    annotate: bool,
+    /// The repository's review notes, for a working-tree diff that takes them.
+    notes: Option<notes::NotesHook>,
 }
 
 /// A file on another machine a pane shows, read there.
@@ -284,6 +290,8 @@ pub struct DiffChoices {
     pub indent_guides: bool,
     /// `None` follows the mode (see `FileView::diff_wrap`).
     pub wrap: Option<bool>,
+    /// The 💬 annotate toggle: offers adding review notes (off by default).
+    pub annotate: bool,
 }
 
 impl Default for DiffChoices {
@@ -297,6 +305,7 @@ impl Default for DiffChoices {
             whitespace: false,
             indent_guides: true,
             wrap: None,
+            annotate: false,
         }
     }
 }
@@ -587,6 +596,8 @@ impl FileView {
             separate: false,
             edit_here: true,
             remote: None,
+            annotate: false,
+            notes: None,
         };
         // Stat before reading: a write in between shows up as a change.
         let stamp = stamp_of(&this.path);
@@ -647,6 +658,8 @@ impl FileView {
                 stamp: None,
                 _poll: Task::ready(()),
             }),
+            annotate: false,
+            notes: None,
         };
         this.load_there(false, window, cx);
         this
@@ -990,6 +1003,8 @@ impl FileView {
             separate: false,
             edit_here: true,
             remote: None,
+            annotate: choices.annotate,
+            notes: None,
         };
         this.load_diff(false, window, cx);
         this
@@ -1169,6 +1184,7 @@ impl FileView {
             whitespace: self.whitespace,
             indent_guides: self.indent_guides,
             wrap: self.diff_wrap,
+            annotate: self.annotate,
         }
     }
 
@@ -1978,6 +1994,7 @@ impl FileView {
         let comparing = matches!(self.body, Body::Compare(_));
         let navigates = diff_mode.is_some() || comparing;
         let offers_edit_here = self.offers_edit_here();
+        let offers_notes = self.offers_notes();
         let toggle_labels: &[&str] = match (mode, diff_mode) {
             (Some(_), _) => &MdMode::LABELS,
             (None, Some(_)) => &DIFF_LABELS,
@@ -1999,6 +2016,7 @@ impl FileView {
             + usize::from(edit.is_some())
             + usize::from(has_mode)
             + usize::from(offers_edit_here)
+            + usize::from(offers_notes)
             + if diff_mode.is_some() {
                 5
             } else if comparing {
@@ -2034,6 +2052,9 @@ impl FileView {
         });
         let differences =
             differences.filter(|text| !stacked && budget.take(chars(text) * 6.6 + 8.));
+        // The toggle's note count yields first, before anything else does.
+        let show_note_count = !stacked && budget.take(18.);
+        let note_count = self.note_count(cx);
         // The chip: the language's own name, else the app's text for plain
         // text (no language claims the file, or it is over the color limit).
         let plain_text = language::text(cx, "files.viewer.plain_text");
@@ -2318,6 +2339,20 @@ impl FileView {
                             this.set_collapse_unchanged(!collapsed, cx)
                         })),
                 )
+            })
+            .when(offers_notes, |d| {
+                let view = cx.entity().downgrade();
+                let on = self.annotate;
+                d.child(crate::shared::note_editor::annotate_toggle(
+                    "file-view-annotate",
+                    on,
+                    note_count,
+                    show_note_count,
+                    cx,
+                    move |_, cx| {
+                        let _ = view.update(cx, |this, cx| this.set_annotate(!on, cx));
+                    },
+                ))
             })
             .when(offers_edit_here, |d| d.child(self.edit_here_button(cx)))
             .when_some(mode, |d, mode| {
@@ -2627,7 +2662,9 @@ impl Render for FileView {
                 }
             }
             Body::Diff(state) => {
-                let diff = Diff::new(state)
+                let layers = self.note_layers(cx);
+                let annotating = self.annotating();
+                let mut diff = Diff::new(state)
                     .header_visible(false)
                     .on_line_click({
                         let view = cx.entity().downgrade();
@@ -2643,6 +2680,31 @@ impl Render for FileView {
                     .line_number(self.line_numbers)
                     .change_background(self.highlight.background())
                     .size_full();
+                if let Some(layers) = layers {
+                    let (rows, dots) = (layers.rows.clone(), layers.dots.clone());
+                    let view = cx.entity().downgrade();
+                    diff = diff
+                        .annotations(layers.annotations)
+                        .render_annotation(move |annotation, _, cx| {
+                            notes::render_row(&rows, annotation.id(), &view, cx)
+                        })
+                        .decorations(layers.decorations)
+                        .gutter_markers(layers.markers)
+                        .render_gutter_marker(move |marker, _, _| {
+                            let color = dots
+                                .iter()
+                                .find(|(id, _)| id == marker.id())
+                                .map_or_else(ui::muted, |(_, color)| *color);
+                            div().size(px(7.)).rounded_full().bg(color)
+                        });
+                }
+                // "+" only while annotating: otherwise the diff reads clean.
+                if annotating {
+                    let view = cx.entity().downgrade();
+                    diff = diff.on_add_annotation(move |range, window, cx| {
+                        let _ = view.update(cx, |this, cx| this.start_note(range, window, cx));
+                    });
+                }
                 // The stripe sits right of the diff, so the kit's own scrollbar
                 // (at the diff's right edge) stays whole and clickable.
                 self.stripe_beside(diff.into_any_element(), cx)
@@ -2699,6 +2761,7 @@ impl Render for FileView {
                 .into_any_element(),
         };
         let banner = self.render_banner(cx);
+        let file_notes = self.render_file_notes(cx);
         v_flex()
             .key_context(CONTEXT)
             .track_focus(&self.focus)
@@ -2714,6 +2777,7 @@ impl Render for FileView {
             .when(matches!(self.body, Body::Diff(_) | Body::Compare(_)), |d| {
                 d.child(self.render_sides(cx))
             })
+            .children(file_notes)
             .child(div().flex_1().min_h_0().overflow_hidden().child(body))
     }
 }
