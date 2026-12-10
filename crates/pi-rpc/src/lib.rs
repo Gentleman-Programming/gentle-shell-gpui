@@ -5,16 +5,23 @@
 //! `extension_ui_request` records come out. Records are split on LF only, never
 //! on Unicode line separators, which are valid inside JSON strings.
 
+pub mod data_dir;
 pub mod desktop_rpc;
+mod embedded;
 pub mod file_cache;
 mod home;
 mod job;
 mod launch;
 mod login;
+mod migrate;
 mod process;
 mod record;
 pub mod remote;
 
+pub use embedded::{
+    EmbeddedEngram, EmbeddedLauncher, embedded_engram, embedded_launcher, engram_version_of,
+    remove_stale_payloads,
+};
 pub use home::{
     Homes, adopt_standalone_config, backend_homes, gentle_pi_root, launcher_config_path,
     pi_package, resolve_homes, use_backend_homes,
@@ -22,16 +29,21 @@ pub use home::{
 pub use login::{
     AuthEvent, AuthPrompt, LoginHelper, LoginMessage, LoginRequest, PromptOption, ProviderInfo,
 };
+pub use migrate::{
+    HomeLayout, Migration, embedded_migrated_set_up, migrate_embedded_home, migrate_home,
+    migrate_home_within, migrated_from, migrated_session, migrated_session_from,
+    migrated_session_in, migrated_set_up,
+};
 
 pub use job::contain;
 #[cfg(windows)]
 pub use launch::neutral_dir;
 pub use launch::{
     BundledInstall, LaunchOptions, LaunchSpec, PathProbe, backend_version, child_path, command,
-    find_program, forget_cached, forget_versions, managed_install_root, output_within, path_probe,
-    remote_backend, resolve_backend, resolve_backend_with, resolve_node, set_extensions,
-    set_extra_path, set_login_path_file, set_system_prompt, split_args, version_output,
-    version_stderr,
+    embedded_install_root, find_program, forget_cached, forget_versions, managed_install_root,
+    output_within, path_probe, remote_backend, resolve_backend, resolve_backend_with, resolve_node,
+    set_extensions, set_extra_path, set_login_path_file, set_system_prompt, split_args,
+    version_output, version_stderr,
 };
 pub use process::process_cwd;
 pub use record::{Record, Response, UiMethod, UiRequest, parse_record};

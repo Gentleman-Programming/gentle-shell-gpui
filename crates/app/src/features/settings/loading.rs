@@ -265,13 +265,13 @@ impl SettingsView {
             return;
         };
         let versions = snapshot.versions.clone();
-        let managed = snapshot.managed;
+        let updater = snapshot.updater();
         let npm_updates = self.load.npm_updates;
         self.load._updates = cx.spawn(async move |this, cx| {
             let (update, engram_update) =
                 cx.background_executor()
                     .spawn(async move {
-                        services::snapshot::check_updates(&versions, managed, npm_updates)
+                        services::snapshot::check_updates(&versions, updater, npm_updates)
                     })
                     .await;
             let _ = this.update(cx, |this, cx| {

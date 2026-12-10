@@ -212,6 +212,9 @@ pub struct Words {
     setup_older_version: String,
     setup_running: String,
     setup_not_recorded: String,
+    // The Gentle Shell shipped inside the app.
+    shell_embedded: String,
+    shell_embedded_broken: String,
     // The same checks in a backend agents run in.
     remote_no_arch_prefix: String,
     remote_no_arch_suffix: String,
@@ -444,6 +447,8 @@ impl Words {
             setup_older_version: text("setup.setup.older_version"),
             setup_running: text("setup.setup.running"),
             setup_not_recorded: text("setup.setup.not_recorded"),
+            shell_embedded: text("setup.embedded.updated_with_app"),
+            shell_embedded_broken: text("setup.embedded.broken"),
             remote_no_arch_prefix: text("setup.remote.no_arch_prefix"),
             remote_no_arch_suffix: text("setup.remote.no_arch_suffix"),
             remote_no_folder: text("setup.remote.no_folder"),
@@ -683,13 +688,19 @@ fn meta(id: CheckId) -> (&'static str, &'static str, Need) {
 }
 
 /// The checks shown on `os` (`std::env::consts::OS`), in display order.
-fn check_order(os: &str) -> Vec<CheckId> {
+/// The Gentle Shell shipped inside the app (`embedded`) brings its own
+/// Node.js and Gentle AI and is updated with the app: no install steps.
+fn check_order(os: &str, embedded: bool) -> Vec<CheckId> {
     use CheckId::*;
-    let mut ids = vec![Node];
-    if os == "windows" {
-        ids.push(Go);
+    let mut ids = Vec::new();
+    if !embedded {
+        ids.push(Node);
+        if os == "windows" {
+            ids.push(Go);
+        }
+        ids.push(GentleShell);
     }
-    ids.extend([GentleShell, Setup, Provider, Git, Engram]);
+    ids.extend([Setup, Provider, Git, Engram]);
     ids
 }
 
@@ -704,10 +715,13 @@ pub fn run_checks(words: &Words) -> Vec<Check> {
     let managed = launcher
         .as_ref()
         .is_ok_and(|launcher| launcher.spec.managed_by_gentle_ai());
+    let embedded = launcher
+        .as_ref()
+        .is_ok_and(|launcher| launcher.spec.embedded());
     let agent = pi_rpc::resolve_homes().agent;
     let claude = pi_rpc::find_program("claude");
     let signed_in = claude.as_deref().and_then(gentle::claude_signed_in);
-    check_order(std::env::consts::OS)
+    check_order(std::env::consts::OS, embedded)
         .into_iter()
         .map(|id| {
             let (status, fix) = match id {
@@ -719,22 +733,40 @@ pub fn run_checks(words: &Words) -> Vec<Check> {
                 CheckId::Git => extras::check_git(words),
                 CheckId::Engram => extras::check_engram(words),
             };
-            let (status, fix) = if managed {
-                for_managed_install(id, status, fix, words)
-            } else {
-                (status, fix)
-            };
-            let (title, summary, need) = meta(id);
-            Check {
-                id,
-                title,
-                summary,
-                need,
-                status,
-                fix,
-            }
+            row(id, status, fix, managed, embedded, words)
         })
         .collect()
+}
+
+/// The row onboarding reads for the check `id` that found `status` and
+/// offers `fix`, with gentle-ai's `managed` install or the `embedded`
+/// Shell.
+fn row(
+    id: CheckId,
+    status: Status,
+    fix: Fix,
+    managed: bool,
+    embedded: bool,
+    words: &Words,
+) -> Check {
+    let (status, fix) = if managed {
+        for_managed_install(id, status, fix, words)
+    } else {
+        (status, fix)
+    };
+    let (title, summary, need) = meta(id);
+    let need = match id {
+        CheckId::Setup => gentle::setup_need(embedded, &status),
+        _ => need,
+    };
+    Check {
+        id,
+        title,
+        summary,
+        need,
+        status,
+        fix,
+    }
 }
 
 /// gentle-ai's managed install brings its own Node.js and Gentle AI, and
@@ -752,10 +784,79 @@ fn for_managed_install(id: CheckId, status: Status, fix: Fix, words: &Words) -> 
     }
 }
 
+/// Whether `gentle-shell <args>` would update the Gentle Shell shipped
+/// inside the app (`upgrade`, or an `update` that reaches Pi): the app's own
+/// update replaces that one, never its launcher. The packages the user
+/// installed live in its home, not in the app, so `update --extensions`,
+/// `update --extension <source>`, `update <source>` and `update --models`
+/// still run.
+fn refuses_embedded(spec: &pi_rpc::LaunchSpec, args: &[&str]) -> bool {
+    spec.embedded()
+        && match args.split_first() {
+            Some((&"upgrade", _)) => true,
+            Some((&"update", rest)) => update_reaches_pi(rest),
+            _ => false,
+        }
+}
+
+/// Whether `gentle-shell update <rest>` updates Pi itself, as Pi's package
+/// manager reads it: `--self`, `--all`, a `self` or `pi` target, or no
+/// target at all (a bare `update` means Pi). Only a packages target
+/// (`--extensions`, `--extension <source>`, `<source>`, `--models`) leaves
+/// Pi alone.
+fn update_reaches_pi(rest: &[&str]) -> bool {
+    let mut packages_only = false;
+    let mut args = rest.iter();
+    while let Some(&arg) = args.next() {
+        match arg {
+            "--self" | "--all" | "self" | "pi" => return true,
+            "--extensions" | "--models" => packages_only = true,
+            "--extension" => {
+                args.next();
+                packages_only = true;
+            }
+            flag if flag.starts_with('-') => {}
+            _source => packages_only = true,
+        }
+    }
+    !packages_only
+}
+
 /// Blocking: run `gentle-shell <args>` (e.g. `install <source>`) for the
 /// folder `cwd`, with the launcher's home options; its output either way.
+/// An update of the Gentle Shell shipped in the app is refused in English:
+/// a screen that offers one passes its own words to
+/// [`run_gentle_shell_refusing`].
 pub fn run_gentle_shell(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    let catalog = gentle_core::locale::Catalog::builtin();
+    let refusal = catalog.text(
+        gentle_core::locale::DEFAULT,
+        "setup.embedded.updated_with_app",
+    );
+    run_gentle_shell_refusing(cwd, args, refusal)
+}
+
+/// [`run_gentle_shell`], answering `refusal` (in the interface language)
+/// instead of running an `upgrade` or `update` against the Gentle Shell
+/// shipped in the app.
+pub fn run_gentle_shell_refusing(
+    cwd: &Path,
+    args: &[&str],
+    refusal: &str,
+) -> Result<String, String> {
     let spec = crate::features::backend::shell_spec(cwd).map_err(|e| format!("{e:#}"))?;
+    run_spec_refusing(&spec, args, refusal)
+}
+
+/// [`run_gentle_shell_refusing`] through an already resolved `spec`.
+fn run_spec_refusing(
+    spec: &pi_rpc::LaunchSpec,
+    args: &[&str],
+    refusal: &str,
+) -> Result<String, String> {
+    if refuses_embedded(spec, args) {
+        return Err(refusal.to_string());
+    }
     let out = spec
         .launcher_command(args)
         .stdin(std::process::Stdio::null())
@@ -878,11 +979,240 @@ mod tests {
     #[test]
     fn checks_per_os_in_display_order() {
         let unix = vec![Node, GentleShell, Setup, Provider, Git, Engram];
-        assert_eq!(check_order("macos"), unix);
-        assert_eq!(check_order("linux"), unix);
-        let windows = check_order("windows");
+        assert_eq!(check_order("macos", false), unix);
+        assert_eq!(check_order("linux", false), unix);
+        let windows = check_order("windows", false);
         assert_eq!(&windows[..3], &[Node, Go, GentleShell]);
         assert_eq!(windows.len(), unix.len() + 1);
+    }
+
+    /// S9/S14: the Gentle Shell shipped inside the app brings its Node.js and
+    /// Gentle AI, so neither they nor Gentle Shell are a step on any OS.
+    #[test]
+    fn the_embedded_shell_has_no_runtime_or_shell_step() {
+        for os in ["macos", "linux", "windows"] {
+            assert_eq!(
+                check_order(os, true),
+                vec![Setup, Provider, Git, Engram],
+                "{os}"
+            );
+        }
+    }
+
+    /// A launch spec for the tests: the app's own `shell/` or another install.
+    pub(super) fn test_spec(embedded: bool) -> pi_rpc::LaunchSpec {
+        let launcher = PathBuf::from("nonexistent-gentle-shell");
+        pi_rpc::LaunchSpec {
+            program: launcher.clone(),
+            args: Vec::new(),
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+            launcher,
+            bundled: embedded.then(|| pi_rpc::BundledInstall {
+                node: PathBuf::from("nonexistent-node"),
+                package: PathBuf::from("nonexistent-gentle-pi"),
+                managed: false,
+                embedded: true,
+            }),
+        }
+    }
+
+    /// S14/S17: neither `upgrade` nor a bare `update` (Pi, inside the app's
+    /// payload) reaches the Gentle Shell shipped inside the app; the
+    /// packages the user installed in its home still install, update and go.
+    #[test]
+    fn the_embedded_shell_is_never_updated_by_its_launcher() {
+        let embedded = test_spec(true);
+        for args in [
+            &["upgrade"][..],
+            &["upgrade", "--channel", "main"],
+            &["update"],
+            &["update", "--force"],
+            &["update", "--self"],
+            &["update", "--all"],
+            &["update", "pi"],
+            &["update", "self", "--extensions"],
+            &["update", "--extensions", "--self"],
+        ] {
+            assert!(refuses_embedded(&embedded, args), "{args:?}");
+        }
+        for args in [
+            &["update", "--extensions"][..],
+            &["update", "npm:pi-web-access"],
+            &["update", "--extension", "npm:pi-web-access"],
+            &["update", "--extension", "pi"],
+            &["update", "--models"],
+            &["install", "npm:pi-web-access"],
+            &["remove", "npm:pi-web-access"],
+            &["setup"],
+            &[],
+        ] {
+            assert!(!refuses_embedded(&embedded, args), "{args:?}");
+        }
+    }
+
+    /// S17 (preserved): another Gentle Shell runs every update itself.
+    #[test]
+    fn another_shell_runs_every_update() {
+        let other = test_spec(false);
+        for args in [
+            &["upgrade"][..],
+            &["upgrade", "--channel", "main"],
+            &["update"],
+            &["update", "--extensions"],
+            &["update", "npm:pi-web-access"],
+        ] {
+            assert!(!refuses_embedded(&other, args), "{args:?}");
+        }
+    }
+
+    /// A launch spec whose "launcher" prints the arguments it got and the
+    /// agent home of its env, so a test sees what reached it.
+    #[cfg(unix)]
+    fn echo_spec(embedded: bool) -> pi_rpc::LaunchSpec {
+        let mut spec = test_spec(embedded);
+        spec.program = PathBuf::from("/bin/sh");
+        spec.args = vec![
+            "-c".into(),
+            r#"printf '%s ' "$@"; printf '%s' "$PI_CODING_AGENT_DIR""#.into(),
+            "sh".into(),
+            "--mode".into(),
+            "rpc".into(),
+        ];
+        spec.env = vec![("PI_CODING_AGENT_DIR".into(), "/embedded/agent".into())];
+        spec
+    }
+
+    /// S17: the user's packages update through the embedded launcher, with
+    /// its env (its home); Pi's own update is refused with the given words.
+    #[cfg(unix)]
+    #[test]
+    fn embedded_packages_update_through_its_launcher() {
+        let embedded = echo_spec(true);
+        assert_eq!(
+            run_spec_refusing(&embedded, &["update", "--extensions"], "refused"),
+            Ok("update --extensions /embedded/agent".to_string())
+        );
+        assert_eq!(
+            run_spec_refusing(&embedded, &["update", "npm:pi-web-access"], "refused"),
+            Ok("update npm:pi-web-access /embedded/agent".to_string())
+        );
+        for args in [&["update"][..], &["upgrade"]] {
+            assert_eq!(
+                run_spec_refusing(&embedded, args, "refused"),
+                Err("refused".to_string()),
+                "{args:?}"
+            );
+        }
+        assert_eq!(
+            run_spec_refusing(&echo_spec(false), &["update"], "refused"),
+            Ok("update /embedded/agent".to_string())
+        );
+    }
+
+    /// S16: onboarding's Setup row for the embedded Shell, from the files a
+    /// real home migration leaves (its marker, the copied settings and
+    /// setup record) through `check_setup_in` and `row`, as `run_checks`
+    /// builds it. A home migrated from one the previous install had set up
+    /// waits like a recommended step; a new user's, whose marker names a
+    /// home that never existed (or one never set up), stays required even
+    /// when an interrupted setup already listed gentle-engram in it.
+    #[test]
+    fn onboarding_waits_only_for_a_home_migrated_from_a_set_up_one() {
+        let words = Words::english();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("gs-setup-migrated-{}-{nanos}", std::process::id()));
+        let layout = |name: &str| {
+            let home = dir.join(name);
+            pi_rpc::HomeLayout {
+                agent: home.join("agent"),
+                config: home.join("gentle-ai"),
+                launcher_config: home.join("config.json"),
+            }
+        };
+        let write = |path: &Path, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let engram = r#"{"packages":["npm:gentle-engram"]}"#;
+        let setup = |old: &pi_rpc::HomeLayout, new: &pi_rpc::HomeLayout| {
+            pi_rpc::migrate_home(old, new).unwrap();
+            let launcher = gentle::Launcher {
+                spec: test_spec(true),
+                version: Some(gentle::LauncherVersion {
+                    gentle_shell: "5.1.0".into(),
+                    pi: Some("1.6.0".into()),
+                    home_mode: Some("isolated".into()),
+                    home_dir: Some(new.agent.clone()),
+                }),
+            };
+            let (status, fix) = gentle::check_setup_in(
+                &Ok(launcher),
+                &words,
+                &new.launcher_config,
+                pi_rpc::migrated_set_up(new),
+            );
+            row(Setup, status, fix, false, true, &words)
+        };
+
+        // Set up by the previous install with `--link` (no record): its
+        // settings came along.
+        let (old, new) = (layout("linked"), layout("linked-new"));
+        write(&old.agent.join("settings.json"), engram);
+        let check = setup(&old, &new);
+        assert!(matches!(check.status, Status::Outdated(_)), "{check:?}");
+        assert_eq!((check.need, check.fix), (Need::Recommended, Fix::Auto));
+        // That home is later removed, or drops gentle-engram: the new one
+        // is unchanged, so it still counts as set up.
+        std::fs::remove_dir_all(dir.join("linked")).unwrap();
+        assert_eq!(setup(&old, &new).need, Need::Recommended);
+        let (old, new) = (layout("dropped"), layout("dropped-new"));
+        write(&old.agent.join("settings.json"), engram);
+        pi_rpc::migrate_home(&old, &new).unwrap();
+        write(&old.agent.join("settings.json"), r#"{"packages":[]}"#);
+        let check = setup(&old, &new);
+        assert!(matches!(check.status, Status::Outdated(_)), "{check:?}");
+        assert_eq!((check.need, check.fix), (Need::Recommended, Fix::Auto));
+
+        // Set up by an older gentle-pi: its record came along.
+        let (old, new) = (layout("recorded"), layout("recorded-new"));
+        write(&old.agent.join("settings.json"), engram);
+        let key = dunce::canonicalize(&old.agent).unwrap();
+        write(
+            &old.launcher_config,
+            &serde_json::json!({"provisioned": {key.to_string_lossy(): {
+                "gentleAi": "1.30.0", "gentlePi": "5.0.0", "at": "2026-11-01T00:00:00Z"
+            }}})
+            .to_string(),
+        );
+        let check = setup(&old, &new);
+        assert!(matches!(check.status, Status::Outdated(_)), "{check:?}");
+        assert_eq!((check.need, check.fix), (Need::Recommended, Fix::Auto));
+
+        // A new user: no previous home, then a setup cut short after it
+        // listed gentle-engram.
+        let (old, new) = (layout("none"), layout("none-new"));
+        pi_rpc::migrate_home(&old, &new).unwrap();
+        assert_eq!(pi_rpc::migrated_from(&new), Some(old.agent.clone()));
+        write(&new.agent.join("settings.json"), engram);
+        let check = setup(&old, &new);
+        assert!(matches!(check.status, Status::Missing(_)), "{check:?}");
+        assert_eq!((check.need, check.fix), (Need::Required, Fix::Auto));
+
+        // A previous home nobody set up: the same.
+        let (old, new) = (layout("bare"), layout("bare-new"));
+        write(&old.agent.join("auth.json"), "{}");
+        pi_rpc::migrate_home(&old, &new).unwrap();
+        write(&new.agent.join("settings.json"), engram);
+        let check = setup(&old, &new);
+        assert!(matches!(check.status, Status::Missing(_)), "{check:?}");
+        assert_eq!((check.need, check.fix), (Need::Required, Fix::Auto));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

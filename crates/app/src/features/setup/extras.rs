@@ -334,7 +334,13 @@ fn engram_bin_problem(words: &Words) -> Option<String> {
     engram_bin().and_then(|bin| stale_engram_bin(&bin, words))
 }
 
+/// With the embedded Shell, the Engram it runs ([`pi_rpc::embedded_engram`]:
+/// the shipped one, or the user's when newer); an `ENGRAM_BIN` of the app's
+/// own environment doesn't reach it (it names its own).
 pub fn check_engram(words: &Words) -> (Status, Fix) {
+    if let Some(runs) = pi_rpc::embedded_engram() {
+        return embedded_engram_status(&runs, words);
+    }
     if let Some(why) = engram_bin_problem(words) {
         return (Status::Failed(why), Fix::None);
     }
@@ -488,7 +494,10 @@ pub fn engram_version() -> Option<String> {
     };
     let text = match &choice {
         Some(choice) => super::remote::engram_version_text(choice),
-        None => engram().and_then(|e| output_of(&e, &["version"])),
+        None => match pi_rpc::embedded_engram() {
+            Some(runs) => Some(embedded_engram_text(&runs)),
+            None => engram().and_then(|e| output_of(&e, &["version"])),
+        },
     };
     let version = text.as_deref().and_then(engram_version_of);
     ENGRAM_VERSIONS
@@ -508,37 +517,126 @@ pub fn forget_engram_version() {
         .forget();
 }
 
+/// What `engram version` would print for the Engram the embedded Shell
+/// runs (its first line), from the version already known: the shipped one
+/// is never run for it. Empty when unknown.
+fn embedded_engram_text(runs: &pi_rpc::EmbeddedEngram) -> String {
+    runs.version
+        .as_deref()
+        .map(|version| format!("engram {version}"))
+        .unwrap_or_default()
+}
+
+/// The Engram step for the Engram the embedded Shell runs: the shipped one
+/// is there, so it counts as installed.
+fn embedded_engram_status(runs: &pi_rpc::EmbeddedEngram, words: &Words) -> (Status, Fix) {
+    engram_status(&embedded_engram_text(runs), words)
+}
+
+/// Whether to update the running Engram (`runs`, resolved) with
+/// `brew upgrade`: only the user's own Homebrew one. Anything else gets the
+/// release in the app's toolchain, which the app (and the embedded Shell)
+/// finds first.
+fn upgrade_by_brew(runs: &Path, shipped: bool) -> bool {
+    !shipped && runs.components().any(|c| c.as_os_str() == "Cellar")
+}
+
+/// After an update with the embedded Shell, the Engram it runs (`after`):
+/// the updated one (its version), or one at least as new as it (the
+/// release was no newer than the shipped one, which keeps running: up to
+/// date). Only a strictly older one running is reported as another one
+/// running; an installed Engram that didn't answer, as not running.
+fn upgraded_engram(after: &pi_rpc::EmbeddedEngram, words: &Words) -> Result<String, String> {
+    let no_run = || words.engram_updated_but_no_run.clone();
+    if !after.shipped {
+        return after.version.clone().ok_or_else(no_run);
+    }
+    match after.at_least_users() {
+        Some(true) => after.version.clone().ok_or_else(no_run),
+        Some(false) => Err(format!(
+            "{} {}",
+            words.engram_other_runs,
+            embedded_engram_text(after)
+        )),
+        None if after.user_version.is_none() => Err(no_run()),
+        // The versions can't be compared (the shipped one unknown, or the
+        // user's not a release, e.g. `dev`): the update isn't known to run.
+        None => Err(format!(
+            "{} {}",
+            words.engram_other_runs,
+            embedded_engram_text(after)
+        )),
+    }
+}
+
+/// The embedded Shell's Engram update: `install` (`true`: `brew upgrade`,
+/// else the release into the app's toolchain) where it will run
+/// ([`upgrade_by_brew`] of the one running, `runs`), then the Engram it
+/// runs afterwards (`after`) judged by [`upgraded_engram`].
+fn upgrade_embedded(
+    runs: &pi_rpc::EmbeddedEngram,
+    words: &Words,
+    install: impl FnOnce(bool) -> Result<(), String>,
+    after: impl FnOnce() -> Option<pi_rpc::EmbeddedEngram>,
+) -> Result<String, String> {
+    let real = dunce::canonicalize(&runs.path).unwrap_or_else(|_| runs.path.clone());
+    install(upgrade_by_brew(&real, runs.shipped))?;
+    let after = after().ok_or_else(|| words.engram_updated_but_no_run.clone())?;
+    upgraded_engram(&after, words)
+}
+
+/// The version in `engram version`'s output ([`pi_rpc::engram_version_of`],
+/// which the embedded Shell's Engram choice reads too), only as a stable
+/// `X.Y.Z`: what Setup shows and compares.
 pub(super) fn engram_version_of(text: &str) -> Option<String> {
-    let word = text.lines().next()?.split_whitespace().last()?;
-    let version = word.strip_prefix('v').unwrap_or(word);
-    gentle_core::version::stable_parts(version).map(|_| version.to_string())
+    pi_rpc::engram_version_of(text)
+        .filter(|version| gentle_core::version::stable_parts(version).is_some())
 }
 
 /// Update Engram the way it was installed: `brew upgrade` for Homebrew's,
 /// else the latest release binary into the app's toolchain (which comes
-/// first on the app's PATH). The version it runs afterwards.
+/// first on the app's PATH). The version it runs afterwards. With the
+/// embedded Shell, the Engram it runs is the one updated (the shipped one:
+/// a newer release in the toolchain, which then wins), and the update must
+/// be the one it runs afterwards.
 pub fn upgrade_engram(log: &Log, words: &Words) -> Result<String, String> {
     if let Some(choice) = super::remote::backend() {
         return super::remote::install_engram(&choice, log, words);
+    }
+    if let Some(runs) = pi_rpc::embedded_engram() {
+        return upgrade_embedded(
+            &runs,
+            words,
+            |by_brew| update_engram_binary(by_brew, log, words),
+            || {
+                refresh_paths();
+                pi_rpc::embedded_engram()
+            },
+        );
     }
     if let Some(why) = engram_bin_problem(words) {
         return Err(why);
     }
     let installed = engram().ok_or_else(|| words.engram_not_installed.clone())?;
     let real = dunce::canonicalize(&installed).unwrap_or(installed);
-    let from_brew = real.components().any(|c| c.as_os_str() == "Cellar");
-    match brew().filter(|_| from_brew && !cfg!(windows)) {
+    update_engram_binary(upgrade_by_brew(&real, false), log, words)?;
+    refresh_paths();
+    engram_version().ok_or_else(|| words.engram_updated_but_no_run.clone())
+}
+
+/// `brew upgrade` when `by_brew` (and Homebrew is there, off Windows), else
+/// the latest release into the app's toolchain.
+fn update_engram_binary(by_brew: bool, log: &Log, words: &Words) -> Result<(), String> {
+    match brew().filter(|_| by_brew && !cfg!(windows)) {
         Some(brew) => {
             let _ = output_of(&brew, &["trust", "gentleman-programming/tap"]);
             let mut command = pi_rpc::command(&brew);
             command.args(["upgrade", "gentleman-programming/tap/engram"]);
             log(words.engram_brew_updating.clone());
-            run_logged(command, "brew upgrade", log, words)?;
+            run_logged(command, "brew upgrade", log, words)
         }
-        None => fetch::install_engram_release(log, words)?,
+        None => fetch::install_engram_release(log, words),
     }
-    refresh_paths();
-    engram_version().ok_or_else(|| words.engram_updated_but_no_run.clone())
 }
 
 // ── Provider and Claude Code ───────────────────────────────────────────────
@@ -716,6 +814,167 @@ mod tests {
         );
         // A development build has no version to compare.
         assert_eq!(version("engram dev"), None);
+    }
+
+    fn embedded(path: &str, version: Option<&str>, shipped: bool) -> pi_rpc::EmbeddedEngram {
+        pi_rpc::EmbeddedEngram {
+            path: PathBuf::from(path),
+            version: version.map(str::to_string),
+            shipped,
+            user_version: (!shipped).then(|| version.map(str::to_string)).flatten(),
+        }
+    }
+
+    /// The shipped Engram running, the user's found at `user` (`None`: no
+    /// answer).
+    fn shipped_with_user(version: &str, user: Option<&str>) -> pi_rpc::EmbeddedEngram {
+        pi_rpc::EmbeddedEngram {
+            user_version: user.map(str::to_string),
+            ..embedded("/app/shell/engram/engram", Some(version), true)
+        }
+    }
+
+    /// S15: with the embedded Shell, Setup reports the Engram it runs; the
+    /// shipped one counts as installed, without running it.
+    #[test]
+    fn the_engram_the_embedded_shell_runs_is_reported() {
+        let words = Words::english();
+        let shipped = embedded("/app/shell/engram/engram", Some("3.7.2"), true);
+        assert_eq!(
+            embedded_engram_status(&shipped, &words),
+            (Status::Ok("engram 3.7.2".into()), Fix::None)
+        );
+        assert_eq!(
+            engram_version_of(&embedded_engram_text(&shipped)).as_deref(),
+            Some("3.7.2")
+        );
+        let unknown = embedded("/app/shell/engram/engram", None, true);
+        assert_eq!(
+            embedded_engram_status(&unknown, &words),
+            (Status::Ok(words.installed.clone()), Fix::None)
+        );
+        assert_eq!(engram_version_of(&embedded_engram_text(&unknown)), None);
+        let user = embedded("/home/me/go/bin/engram", Some("3.9.0"), false);
+        assert_eq!(
+            embedded_engram_status(&user, &words),
+            (Status::Ok("engram 3.9.0".into()), Fix::None)
+        );
+    }
+
+    /// S15: an Engram update is installed where it will run: Homebrew's
+    /// only when the user's Homebrew Engram is the one running, else the
+    /// release into the app's toolchain, first on the PATH the embedded
+    /// Shell searches; afterwards the updated one must be the one it runs.
+    #[test]
+    fn an_engram_update_is_the_one_that_runs_afterwards() {
+        let cellar = Path::new("/opt/homebrew/Cellar/engram/3.8.0/bin/engram");
+        assert!(upgrade_by_brew(cellar, false));
+        assert!(!upgrade_by_brew(cellar, true), "the shipped one runs");
+        assert!(!upgrade_by_brew(Path::new("/home/me/go/bin/engram"), false));
+        assert!(!upgrade_by_brew(
+            Path::new("/app/shell/engram/engram"),
+            true
+        ));
+        let words = Words::english();
+        assert_eq!(
+            upgraded_engram(
+                &embedded("/toolchain/bin/engram", Some("3.9.0"), false),
+                &words
+            ),
+            Ok("3.9.0".to_string())
+        );
+        // R3-004: the release is no newer than the shipped one, which keeps
+        // running: that is up to date, not a failure.
+        for user in ["3.7.2", "3.6.0"] {
+            assert_eq!(
+                upgraded_engram(&shipped_with_user("3.7.2", Some(user)), &words),
+                Ok("3.7.2".to_string()),
+                "{user}"
+            );
+        }
+        // Only a strictly older one running is another one running.
+        let older_runs =
+            upgraded_engram(&shipped_with_user("3.7.2", Some("3.8.0")), &words).unwrap_err();
+        assert!(
+            older_runs.starts_with(&words.engram_other_runs),
+            "{older_runs}"
+        );
+        assert!(older_runs.contains("3.7.2"), "{older_runs}");
+        // The user's Engram found first answers with no release version
+        // (`dev`): the update isn't known to run, the shipped one does.
+        let dev = upgraded_engram(&shipped_with_user("3.7.2", Some("dev")), &words).unwrap_err();
+        assert!(dev.starts_with(&words.engram_other_runs), "{dev}");
+        assert!(dev.contains("3.7.2"), "{dev}");
+        // The installed one didn't answer.
+        assert_eq!(
+            upgraded_engram(&shipped_with_user("3.7.2", None), &words),
+            Err(words.engram_updated_but_no_run.clone())
+        );
+        assert_eq!(
+            upgraded_engram(&embedded("/toolchain/bin/engram", None, false), &words),
+            Err(words.engram_updated_but_no_run.clone())
+        );
+    }
+
+    /// R3-005: the embedded update end to end, with the install and the
+    /// resolution after it injected: where it installs, and what it says
+    /// from what runs afterwards.
+    #[test]
+    fn the_embedded_engram_update_installs_where_it_will_run() {
+        let words = Words::english();
+        let installs = std::cell::RefCell::new(Vec::new());
+        let install = |result: Result<(), String>| {
+            let installs = &installs;
+            move |by_brew: bool| {
+                installs.borrow_mut().push(by_brew);
+                result
+            }
+        };
+        // The shipped one runs: the release goes to the toolchain, whose
+        // newer Engram runs afterwards.
+        let shipped = shipped_with_user("3.7.2", None);
+        assert_eq!(
+            upgrade_embedded(&shipped, &words, install(Ok(())), || Some(embedded(
+                "/toolchain/bin/engram",
+                Some("3.9.0"),
+                false
+            ))),
+            Ok("3.9.0".to_string())
+        );
+        // The user's Homebrew Engram runs: Homebrew updates it.
+        let cellar = embedded(
+            "/opt/homebrew/Cellar/engram/3.8.0/bin/engram",
+            Some("3.8.0"),
+            false,
+        );
+        assert_eq!(
+            upgrade_embedded(&cellar, &words, install(Ok(())), || Some(embedded(
+                "/opt/homebrew/Cellar/engram/3.9.0/bin/engram",
+                Some("3.9.0"),
+                false
+            ))),
+            Ok("3.9.0".to_string())
+        );
+        // The release equals the shipped one: up to date.
+        assert_eq!(
+            upgrade_embedded(&shipped, &words, install(Ok(())), || Some(
+                shipped_with_user("3.7.2", Some("3.7.2"))
+            )),
+            Ok("3.7.2".to_string())
+        );
+        assert_eq!(*installs.borrow(), [false, true, false]);
+        // A failed install says so, and nothing is resolved after it.
+        assert_eq!(
+            upgrade_embedded(&shipped, &words, install(Err("offline".into())), || {
+                panic!("not resolved after a failed install")
+            }),
+            Err("offline".to_string())
+        );
+        // No embedded Engram afterwards.
+        assert_eq!(
+            upgrade_embedded(&shipped, &words, install(Ok(())), || None),
+            Err(words.engram_updated_but_no_run.clone())
+        );
     }
 
     #[test]

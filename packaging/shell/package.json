@@ -1,0 +1,10 @@
+{
+	"name": "gentle-shell-gpui-shell",
+	"version": "0.0.0",
+	"private": true,
+	"description": "The Gentle Shell shipped inside Gentle Shell GPUI (shell/). The same pair Gentle Shell's own 5.1.0 release verifies (gentle-shell-distribution.json). Bump both with package-lock.json: see docs/development.md.",
+	"dependencies": {
+		"gentle-pi": "5.1.0",
+		"@earendil-works/pi-coding-agent": "1.6.0"
+	}
+}

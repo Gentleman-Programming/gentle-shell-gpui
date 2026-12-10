@@ -32,10 +32,20 @@ fn user_pi_home() -> PathBuf {
 
 /// The launcher's `config.json`, where `gentle-shell home` persists the mode:
 /// `GENTLE_SHELL_CONFIG` when set and non-empty, like the launcher's own
-/// `resolveConfigPath`, else `~/.gentle-shell/config.json`. gentle-ai's
-/// managed install sets its own (`<root>\config\gentle-shell.json`).
+/// `resolveConfigPath`, else `~/.gentle-shell/config.json`. The Gentle
+/// Shell shipped inside the app sets its own (`<app data dir>/shell/
+/// config.json`), and so does gentle-ai's managed install
+/// (`<root>\config\gentle-shell.json`).
 pub fn launcher_config_path() -> PathBuf {
-    match crate::launch::chosen_managed_install() {
+    if let Some(embedded) = crate::launch::chosen_embedded_install() {
+        return embedded.config_file();
+    }
+    previous_launcher_config_path()
+}
+
+/// [`launcher_config_path`] without the embedded Gentle Shell.
+fn previous_launcher_config_path() -> PathBuf {
+    match crate::launch::previous_managed_install() {
         Some(managed) => managed.config_file(),
         None => config_path_in(std::env::var_os("GENTLE_SHELL_CONFIG"), &home_dir()),
     }
@@ -90,8 +100,8 @@ pub fn backend_homes(agent: PathBuf) -> Homes {
 }
 
 /// Order: the backend's homes when agents run there ([`use_backend_homes`]),
-/// gentle-ai's managed install (its own homes, whatever the app
-/// inherited), then `--link`, `--isolated`, `--home <dir>` (from
+/// the Gentle Shell shipped inside the app, then gentle-ai's managed install
+/// (each with its own homes, whatever the app inherited), then `--link`, `--isolated`, `--home <dir>` (from
 /// `GENTLE_SHELL_ARGS`), then `~/.gentle-shell/config.json`, then the
 /// isolated default. Cached until that config file changes.
 pub fn resolve_homes() -> Homes {
@@ -124,7 +134,27 @@ fn memo_by_stamp<T: Clone>(
 }
 
 fn resolve_homes_uncached() -> Homes {
-    if let Some(managed) = crate::launch::chosen_managed_install() {
+    if let Some(embedded) = crate::launch::chosen_embedded_install() {
+        return embedded.homes();
+    }
+    previous_homes()
+}
+
+/// The home the app used before the embedded Gentle Shell (what
+/// [`resolve_homes`] resolves without it), which
+/// [`crate::migrate_embedded_home`] copies from.
+pub(crate) fn previous_layout() -> crate::HomeLayout {
+    let homes = previous_homes();
+    crate::HomeLayout {
+        agent: homes.agent,
+        config: homes.config,
+        launcher_config: previous_launcher_config_path(),
+    }
+}
+
+/// [`resolve_homes_uncached`] without the embedded Gentle Shell.
+fn previous_homes() -> Homes {
+    if let Some(managed) = crate::launch::previous_managed_install() {
         return managed.homes();
     }
     let args = extra_args();
@@ -199,7 +229,15 @@ const ADOPTED_MARKER: &str = ".adopted-standalone-config";
 /// upgrading, profiles, model routing and permission defaults silently stop
 /// applying. Copy over once what the new folder lacks; nothing is overwritten
 /// and the old folder is left as it was. Returns what was copied.
+///
+/// With the embedded Gentle Shell, whose config folder never had an older
+/// one beside it, this is its home's one-time migration from the home used
+/// before ([`crate::migrate_embedded_home`]), which also brings along that
+/// home's older config folder when it was never adopted.
 pub fn adopt_standalone_config() -> std::io::Result<Vec<PathBuf>> {
+    if crate::launch::chosen_embedded_install().is_some() {
+        return crate::migrate_embedded_home().map(|migration| migration.copied);
+    }
     let homes = resolve_homes();
     let legacy = homes.agent.parent().map(|parent| parent.join("gentle-ai"));
     match legacy {
@@ -255,8 +293,9 @@ enum ConfigMode {
     Path(PathBuf),
 }
 
+/// Only read without the embedded Gentle Shell, whose home is fixed.
 fn read_config_mode() -> Option<ConfigMode> {
-    parse_config_mode(&std::fs::read_to_string(launcher_config_path()).ok()?)
+    parse_config_mode(&std::fs::read_to_string(previous_launcher_config_path()).ok()?)
 }
 
 /// gentle-pi `parseLauncherConfig`: the file is the flat
@@ -403,6 +442,20 @@ mod tests {
         // The old folder is untouched.
         assert!(legacy.join("profiles.json").exists());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Without an embedded Gentle Shell (none beside a test binary), the home
+    /// a migration would read is the one the app resolves.
+    #[test]
+    fn the_previous_home_is_the_resolved_one_without_an_embedded_shell() {
+        assert!(crate::launch::chosen_embedded_install().is_none());
+        let previous = previous_layout();
+        let homes = resolve_homes_uncached();
+        assert_eq!(
+            (previous.agent, previous.config),
+            (homes.agent, homes.config)
+        );
+        assert_eq!(previous.launcher_config, launcher_config_path());
     }
 
     #[test]

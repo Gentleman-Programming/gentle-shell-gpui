@@ -18,8 +18,27 @@ pub(in crate::features::settings) struct ShellUpgrade {
     pub launcher: Option<PathBuf>,
 }
 
+/// The answer for a launcher `gentle-shell upgrade` must never run: the
+/// Gentle Shell shipped inside the app, which the app's update replaces.
+/// `refusal` says so, in the interface language.
+fn refused(spec: &pi_rpc::LaunchSpec, refusal: &str) -> Option<ShellUpgrade> {
+    spec.embedded().then(|| ShellUpgrade {
+        succeeded: false,
+        text: refusal.to_string(),
+        before: None,
+        running: None,
+        launcher: Some(spec.launcher.clone()),
+    })
+}
+
 /// Install and verify the Gentle Shell version the app will run afterwards.
-pub(in crate::features::settings) fn upgrade_shell(cwd: &Path, args: &[&str]) -> ShellUpgrade {
+/// `refusal` is the answer for the Gentle Shell shipped in the app, which
+/// is never upgraded ([`refused`]).
+pub(in crate::features::settings) fn upgrade_shell(
+    cwd: &Path,
+    args: &[&str],
+    refusal: &str,
+) -> ShellUpgrade {
     let spec = match crate::features::backend::shell_spec(cwd) {
         Ok(spec) => spec,
         Err(error) => {
@@ -32,6 +51,9 @@ pub(in crate::features::settings) fn upgrade_shell(cwd: &Path, args: &[&str]) ->
             };
         }
     };
+    if let Some(refused) = refused(&spec, refusal) {
+        return refused;
+    }
     // Cached per launcher build, so this usually runs nothing.
     let before = pi_rpc::backend_version(&spec);
     let mut command = spec.launcher_command(std::iter::once("upgrade").chain(args.iter().copied()));
@@ -87,4 +109,44 @@ pub(in crate::features::settings) fn upgrade_engram(
     };
     let result = crate::features::setup::upgrade_engram(&log, words);
     (result, lines.into_inner().unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::refused;
+
+    fn spec(embedded: bool) -> pi_rpc::LaunchSpec {
+        let launcher = PathBuf::from("nonexistent-gentle-shell");
+        pi_rpc::LaunchSpec {
+            program: launcher.clone(),
+            args: Vec::new(),
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+            launcher,
+            bundled: embedded.then(|| pi_rpc::BundledInstall {
+                node: PathBuf::from("nonexistent-node"),
+                package: PathBuf::from("nonexistent-gentle-pi"),
+                managed: false,
+                embedded: true,
+            }),
+        }
+    }
+
+    /// S14: `gentle-shell upgrade` never runs against the Gentle Shell
+    /// shipped in the app; the upgrade fails with the refusal instead.
+    #[test]
+    fn the_embedded_shell_is_never_upgraded() {
+        let upgrade = refused(&spec(true), "update the app").unwrap();
+        assert!(!upgrade.succeeded);
+        assert_eq!(upgrade.text, "update the app");
+        assert_eq!(upgrade.before, None);
+        assert_eq!(upgrade.running, None);
+        assert_eq!(
+            upgrade.launcher,
+            Some(PathBuf::from("nonexistent-gentle-shell"))
+        );
+        assert!(refused(&spec(false), "update the app").is_none());
+    }
 }

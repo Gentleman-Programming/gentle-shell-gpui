@@ -40,9 +40,9 @@ pub(super) fn backend_updates_section(
     }
     let status = view.shell_updates.status.as_ref();
     let main = view.shell_update.main_commit(
-        status.and_then(|status| main_update_target(&status.gentle_shell, snapshot.managed)),
+        status.and_then(|status| main_update_target(&status.gentle_shell, snapshot.updater())),
     );
-    let pi = status.is_some_and(|status| pi_update_available(status, snapshot.managed));
+    let pi = status.is_some_and(|status| pi_update_available(status, snapshot.updater()));
     let check = if view.waiting_for_tab() {
         language::text(cx, "settings.updates.waiting_for_tab")
     } else if view.shell_reports_updates() == Some(true) {
@@ -62,7 +62,7 @@ pub(super) fn backend_updates_section(
     .children(
         status
             .into_iter()
-            .flat_map(|status| status_rows(status, snapshot.managed, &words))
+            .flat_map(|status| status_rows(status, snapshot.updater(), &words))
             .map(|(label, text)| row(label, text)),
     )
     .when_some(view.shell_reports_updates(), |card, checking| {

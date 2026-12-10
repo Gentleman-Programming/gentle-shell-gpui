@@ -7,7 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use super::archive::{extract, find_payload};
+use super::archive::{SHELL_MARKER, extract, find_payload, shell_beside};
 use super::network::{download, fetch_text};
 use super::release::{Asset, Release, platform_asset, verify_digest};
 use super::{BINARY, Phase, Problem, SUMS, Words, fail};
@@ -85,6 +85,18 @@ fn not_writable(dir: &Path, words: &Words) -> Problem {
     ))
 }
 
+/// `what` failed with `e` in `dir`: a permission or read-only refusal says
+/// the folder isn't writable (with the releases link), anything else says
+/// what failed and why.
+fn denied(e: io::Error, dir: &Path, what: &str, words: &Words) -> Problem {
+    match e.kind() {
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
+            not_writable(dir, words)
+        }
+        _ => Problem::new(format!("{what}: {e}")),
+    }
+}
+
 pub(super) fn ensure_writable(dir: &Path, words: &Words) -> Result<(), Problem> {
     let probe = dir.join(format!(".{BINARY}-write-test-{}", std::process::id()));
     match fs::File::create(&probe) {
@@ -117,8 +129,12 @@ fn stage_beside(new: &Path, target: &Path) -> io::Result<PathBuf> {
     Ok(staged)
 }
 
-/// `old` → backup, `new` → `old`, backup removed. If the second rename fails
-/// the original is put back, so a failed swap leaves the app as it was.
+/// `old` → backup, `new` → `old`. If the second rename fails the original
+/// is put back, so a failed swap leaves the app as it was. The backup
+/// (`.<name>.old-<pid>`) stays: agents of the server still running from it
+/// keep their files, and a later server start removes it once it has been
+/// untouched for an hour (`pi_rpc::remove_stale_payloads`), so it is stamped
+/// now (a rename keeps the install's old time).
 pub(super) fn swap_dir(old: &Path, new: &Path) -> io::Result<()> {
     let backup = sibling(old, "old");
     let _ = fs::remove_dir_all(&backup);
@@ -127,7 +143,7 @@ pub(super) fn swap_dir(old: &Path, new: &Path) -> io::Result<()> {
         fs::rename(&backup, old)?;
         return Err(error);
     }
-    let _ = fs::remove_dir_all(&backup);
+    let _ = fs::File::open(&backup).and_then(|f| f.set_modified(std::time::SystemTime::now()));
     Ok(())
 }
 
@@ -200,19 +216,96 @@ pub(super) fn replace_server(exe: &Path, payload: &Path) -> io::Result<()> {
     }
 }
 
-fn replace(target: &Target, payload: &Path, words: &Words) -> Result<(), Problem> {
+/// Linux and Windows: where a release is unpacked, beside the program `exe`
+/// (same volume, so its `shell/` moves into place with a rename). The
+/// `.shell-staging-` prefix is the one `pi_rpc::remove_stale_payloads`
+/// removes when a crash left such a folder behind.
+fn staging_beside(exe: &Path) -> PathBuf {
+    exe.with_file_name(format!(".shell-staging-{}", std::process::id()))
+}
+
+/// Linux and Windows: the release's `shell/`, beside its executable
+/// `payload`, becomes `<dir>/shell-<version>`, the payload that version
+/// runs, without touching the `shell/` or `shell-*` running agents use. One
+/// already complete there is kept; an incomplete one is replaced. A release
+/// without `shell/` installs none; one whose `shell` is a link or a file, or
+/// without its [`SHELL_MARKER`] as a regular file, fails.
+fn install_shell(payload: &Path, dir: &Path, version: &str) -> io::Result<()> {
+    let Some(new) = shell_beside(payload)? else {
+        return Ok(());
+    };
+    let marker = fs::symlink_metadata(new.join(SHELL_MARKER));
+    if !marker.is_ok_and(|meta| meta.is_file()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} has no {SHELL_MARKER}", new.display()),
+        ));
+    }
+    let installed = dir.join(format!("shell-{version}"));
+    // Links are never followed: a `shell-<v>` link is refused, a marker
+    // that is one doesn't make it complete.
+    match fs::symlink_metadata(&installed) {
+        Ok(meta) if meta.is_dir() => {
+            let marker = fs::symlink_metadata(installed.join(SHELL_MARKER));
+            if marker.is_ok_and(|meta| meta.is_file()) {
+                return Ok(());
+            }
+            fs::remove_dir_all(&installed)?;
+        }
+        Ok(meta) if meta.is_symlink() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} is a link", installed.display()),
+            ));
+        }
+        Ok(_) => fs::remove_file(&installed)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    fs::rename(&new, &installed)
+}
+
+/// Unpacks `archive` (the `os` release of `version`) and installs it over
+/// `target`. Linux and Windows unpack it beside the program
+/// ([`staging_beside`]), macOS into `work`; that folder is removed
+/// afterwards, whether the install worked or not.
+fn install_archive(
+    target: &Target,
+    archive: &Path,
+    os: &str,
+    version: &str,
+    work: &Path,
+    words: &Words,
+) -> Result<PathBuf, Problem> {
+    let unpacked = match target {
+        Target::Exe(exe) => staging_beside(exe),
+        Target::Bundle(_) => work.join("unpacked"),
+    };
+    let dir = target.path().parent().unwrap_or(target.path());
+    let _ = fs::remove_dir_all(&unpacked);
+    let result = (|| {
+        // Beside the program, a folder it can't write to says so.
+        extract(archive, &unpacked, &words.extraction).map_err(|e| match target {
+            Target::Exe(_) => denied(e, dir, &words.extract_failed, words),
+            Target::Bundle(_) => fail(words.extract_failed.clone())(e),
+        })?;
+        let payload = find_payload(os, &unpacked, version, words)
+            .map_err(fail(words.unexpected_archive.clone()))?;
+        replace(target, &payload, version, words)?;
+        Ok(target.path().to_path_buf())
+    })();
+    let _ = fs::remove_dir_all(&unpacked);
+    result
+}
+
+/// Installs the unpacked `payload` of release `version` over `target`.
+fn replace(target: &Target, payload: &Path, version: &str, words: &Words) -> Result<(), Problem> {
     let dir = target
         .path()
         .parent()
         .unwrap_or(target.path())
         .to_path_buf();
-    let denied = |e: io::Error, what: &str| {
-        if e.kind() == io::ErrorKind::PermissionDenied {
-            not_writable(&dir, words)
-        } else {
-            Problem::new(format!("{what}: {e}"))
-        }
-    };
+    let denied = |e: io::Error, what: &str| denied(e, &dir, what, words);
     match target {
         Target::Bundle(bundle) => {
             let staged =
@@ -232,6 +325,9 @@ fn replace(target: &Target, payload: &Path, words: &Words) -> Result<(), Problem
             Ok(())
         }
         Target::Exe(exe) => {
+            // The release's Gentle Shell first: if it can't be put in place,
+            // no executable has changed yet.
+            install_shell(payload, &dir, version).map_err(|e| denied(e, &words.stage_failed))?;
             let replaced = if cfg!(windows) {
                 replace_running_exe(exe, payload)
             } else {
@@ -294,13 +390,14 @@ pub(super) fn install_blocking(
         let actual = download(&asset.url, &archive, asset.size, progress, words)?;
         verify_digest(&asset.name, &actual, &sums, words)?;
         progress(Phase::Installing);
-        let unpacked = work.join("unpacked");
-        extract(&archive, &unpacked, &words.extraction)
-            .map_err(fail(words.extract_failed.clone()))?;
-        let payload = find_payload(std::env::consts::OS, &unpacked, &release.version, words)
-            .map_err(fail(words.unexpected_archive.clone()))?;
-        replace(&target, &payload, words)?;
-        Ok(target.path().to_path_buf())
+        install_archive(
+            &target,
+            &archive,
+            std::env::consts::OS,
+            &release.version,
+            &work,
+            words,
+        )
     })();
     let _ = fs::remove_dir_all(&work);
     result
@@ -357,6 +454,13 @@ mod tests {
     fn swaps_bundles() {
         let dir = temp_dir("swap");
         let old = fake_bundle(&dir, "Gentle Shell.app", "old");
+        // An install from long ago: the backup is stamped at the swap, so the
+        // server's cleanup (which waits an hour) leaves it to the old server.
+        #[cfg(unix)]
+        fs::File::open(&old)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))
+            .unwrap();
         let new = fake_bundle(&dir.join("download"), "Gentle Shell.app", "new");
         let staged = stage_beside(&new, &old).unwrap();
         assert_eq!(staged.parent(), old.parent());
@@ -366,14 +470,407 @@ mod tests {
             "new"
         );
         assert!(!staged.exists());
-        // Only the bundle and the emptied download folder remain: no backup.
-        let mut left: Vec<String> = fs::read_dir(&dir)
+        // The previous bundle stays as its backup, for the agents the old
+        // server still runs from it; the server's next start removes it.
+        let backup = sibling(&old, "old");
+        #[cfg(unix)]
+        {
+            let modified = fs::metadata(&backup).unwrap().modified().unwrap();
+            let age = modified.elapsed().unwrap_or_default();
+            assert!(age < std::time::Duration::from_secs(600), "{age:?}");
+        }
+        assert_eq!(
+            fs::read_to_string(backup.join("Contents/MacOS").join(BINARY)).unwrap(),
+            "old"
+        );
+        let backup_name = backup.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(
+            names_in(&dir),
+            [backup_name.as_str(), "Gentle Shell.app", "download"]
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        left.sort();
-        assert_eq!(left, ["Gentle Shell.app", "download"]);
-        fs::remove_dir_all(&dir).unwrap();
+        names.sort();
+        names
+    }
+
+    /// A Linux or Windows install in `dir`: the app, its server and the
+    /// `shell/` the archive or installer put there.
+    fn installed_in(dir: &Path) -> PathBuf {
+        let exe = dir.join(BINARY);
+        fs::write(&exe, "old app").unwrap();
+        fs::write(server_beside(&exe), "old server").unwrap();
+        fs::create_dir_all(dir.join("shell")).unwrap();
+        fs::write(dir.join("shell").join("payload.json"), "old").unwrap();
+        exe
+    }
+
+    /// A release's executable in `root`, its server, and a `shell/` beside
+    /// them, with its `payload.json` (written last by `build.sh`) or not.
+    fn release_in(root: &Path, marker: bool) -> PathBuf {
+        let new = root.join(BINARY);
+        fs::create_dir_all(root.join("shell").join("node")).unwrap();
+        fs::write(&new, "new app").unwrap();
+        fs::write(server_beside(&new), "new server").unwrap();
+        fs::write(root.join("shell").join("node").join("node"), "node").unwrap();
+        if marker {
+            fs::write(root.join("shell").join("payload.json"), "new").unwrap();
+        }
+        new
+    }
+
+    fn read(path: &Path) -> String {
+        fs::read_to_string(path).unwrap()
+    }
+
+    /// S11: the release's `shell/` lands beside the program as
+    /// `shell-<release version>`, and the `shell/` running agents use is
+    /// left alone; then the executables are replaced as before.
+    #[test]
+    fn an_update_installs_its_shell_beside_the_program() {
+        let installed = temp_dir("shell-installed");
+        let payload = temp_dir("shell-payload");
+        let exe = installed_in(&installed);
+        let new = release_in(&payload, true);
+        replace(&Target::Exe(exe.clone()), &new, "2.0.0", &Words::english()).unwrap();
+        let staged = installed.join("shell-2.0.0");
+        assert_eq!(read(&staged.join("payload.json")), "new");
+        assert_eq!(read(&staged.join("node").join("node")), "node");
+        assert_eq!(read(&installed.join("shell").join("payload.json")), "old");
+        assert_eq!(read(&exe), "new app");
+        assert_eq!(read(&server_beside(&exe)), "new server");
+        // Moved, not copied.
+        assert!(!payload.join("shell").exists());
+        fs::remove_dir_all(&installed).unwrap();
+        fs::remove_dir_all(&payload).unwrap();
+    }
+
+    /// S11, S12: a `shell/` without its marker fails the update before any
+    /// executable changes.
+    #[test]
+    fn an_incomplete_shell_fails_the_update_before_any_change() {
+        let installed = temp_dir("shell-incomplete");
+        let payload = temp_dir("shell-incomplete-payload");
+        let exe = installed_in(&installed);
+        let new = release_in(&payload, false);
+        let words = Words::english();
+        let problem = replace(&Target::Exe(exe.clone()), &new, "2.0.0", &words).unwrap_err();
+        assert!(
+            problem.message.starts_with(&words.stage_failed),
+            "{}",
+            problem.message
+        );
+        assert!(
+            problem.message.contains("payload.json"),
+            "{}",
+            problem.message
+        );
+        assert_eq!(read(&exe), "old app");
+        assert_eq!(read(&server_beside(&exe)), "old server");
+        let server = server_beside(&exe);
+        let server = server.file_name().unwrap().to_string_lossy();
+        let mut expected = vec![BINARY.to_string(), server.into_owned(), "shell".into()];
+        expected.sort();
+        assert_eq!(names_in(&installed), expected);
+        fs::remove_dir_all(&installed).unwrap();
+        fs::remove_dir_all(&payload).unwrap();
+    }
+
+    /// A complete `shell-<version>` already there (an update retried) is
+    /// kept; an incomplete one is replaced.
+    #[test]
+    fn a_complete_shell_of_that_version_is_kept() {
+        let installed = temp_dir("shell-kept");
+        let exe = installed_in(&installed);
+        let staged = installed.join("shell-2.0.0");
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(staged.join("payload.json"), "kept").unwrap();
+        let payload = temp_dir("shell-kept-payload");
+        let new = release_in(&payload, true);
+        replace(&Target::Exe(exe.clone()), &new, "2.0.0", &Words::english()).unwrap();
+        assert_eq!(read(&staged.join("payload.json")), "kept");
+        assert_eq!(read(&exe), "new app");
+        // Incomplete: what was there goes, the release's takes its place.
+        fs::remove_file(staged.join("payload.json")).unwrap();
+        fs::write(staged.join("partial"), "partial").unwrap();
+        fs::remove_dir_all(&payload).unwrap();
+        let payload = temp_dir("shell-kept-payload-2");
+        let new = release_in(&payload, true);
+        replace(&Target::Exe(exe.clone()), &new, "2.0.0", &Words::english()).unwrap();
+        assert_eq!(read(&staged.join("payload.json")), "new");
+        assert!(!staged.join("partial").exists());
+        fs::remove_dir_all(&installed).unwrap();
+        fs::remove_dir_all(&payload).unwrap();
+    }
+
+    /// A `.tar.gz` release laid out as Linux's: `gentle-shell-gpui-<v>/` with
+    /// the app, its server and, when `shell` says, a `shell/` with or without
+    /// its marker.
+    fn release_archive(path: &Path, version: &str, shell: Option<bool>) {
+        let gz = flate2::write::GzEncoder::new(
+            fs::File::create(path).unwrap(),
+            flate2::Compression::default(),
+        );
+        let mut tar = tar::Builder::new(gz);
+        let server = server_beside(Path::new(BINARY));
+        let mut files = vec![
+            (BINARY.to_string(), "new app"),
+            (server.to_string_lossy().into_owned(), "new server"),
+        ];
+        if let Some(marker) = shell {
+            files.push(("shell/node/node".into(), "node"));
+            if marker {
+                files.push(("shell/payload.json".into(), "new"));
+            }
+        }
+        for (name, body) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            tar.append_data(
+                &mut header,
+                format!("{BINARY}-{version}/{name}"),
+                body.as_bytes(),
+            )
+            .unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap();
+    }
+
+    /// D1: a release whose `shell` is a link (here to a folder outside it
+    /// holding a whole payload) installs no `shell-<v>` pointing there: the
+    /// update fails before any executable changes.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_shell_fails_the_update() {
+        let words = Words::english();
+        let work = temp_dir("link-work");
+        let installed = temp_dir("link-installed");
+        let outside = temp_dir("link-outside");
+        fs::create_dir_all(outside.join("node")).unwrap();
+        fs::write(outside.join(SHELL_MARKER), "outside").unwrap();
+        let exe = installed_in(&installed);
+        let before = installed_names(&installed);
+        let archive = work.join("linked.tar.gz");
+        {
+            let gz = flate2::write::GzEncoder::new(
+                fs::File::create(&archive).unwrap(),
+                flate2::Compression::default(),
+            );
+            let mut tar = tar::Builder::new(gz);
+            for (name, body) in [(BINARY, "new app"), ("gentle-shell-server", "new server")] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(body.len() as u64);
+                header.set_mode(0o755);
+                header.set_cksum();
+                tar.append_data(
+                    &mut header,
+                    format!("{BINARY}-2.0.0/{name}"),
+                    body.as_bytes(),
+                )
+                .unwrap();
+            }
+            let mut link = tar::Header::new_gnu();
+            link.set_entry_type(tar::EntryType::Symlink);
+            link.set_size(0);
+            tar.append_link(&mut link, format!("{BINARY}-2.0.0/shell"), &outside)
+                .unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        let result = install_archive(
+            &Target::Exe(exe.clone()),
+            &archive,
+            "linux",
+            "2.0.0",
+            &work,
+            &words,
+        );
+        let problem = result.unwrap_err();
+        assert!(
+            problem.message.starts_with(&words.stage_failed)
+                && problem.message.contains("is not a folder"),
+            "{}",
+            problem.message
+        );
+        assert_eq!(read(&exe), "old app");
+        assert_eq!(installed_names(&installed), before);
+        assert_eq!(read(&outside.join(SHELL_MARKER)), "outside");
+        for dir in [&installed, &work, &outside] {
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// D1: a `payload.json` that is a folder is no marker.
+    #[test]
+    fn a_marker_that_is_a_folder_fails_the_update() {
+        let words = Words::english();
+        let installed = temp_dir("marker-dir");
+        let payload = temp_dir("marker-dir-payload");
+        let exe = installed_in(&installed);
+        let before = installed_names(&installed);
+        let new = release_in(&payload, false);
+        fs::create_dir_all(payload.join("shell").join(SHELL_MARKER).join("x")).unwrap();
+        let problem = replace(&Target::Exe(exe.clone()), &new, "2.0.0", &words).unwrap_err();
+        assert!(
+            problem.message.starts_with(&words.stage_failed),
+            "{}",
+            problem.message
+        );
+        assert_eq!(read(&exe), "old app");
+        assert_eq!(installed_names(&installed), before);
+        fs::remove_dir_all(&installed).unwrap();
+        fs::remove_dir_all(&payload).unwrap();
+    }
+
+    /// R3-004: a `shell-<v>` that is a link (here to a complete payload
+    /// outside) is not "already complete": the update fails, and what it
+    /// points at is untouched.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_shell_of_that_version_fails_the_update() {
+        let words = Words::english();
+        let installed = temp_dir("linked-version");
+        let outside = temp_dir("linked-version-outside");
+        let payload = temp_dir("linked-version-payload");
+        fs::create_dir_all(outside.join("node")).unwrap();
+        fs::write(outside.join(SHELL_MARKER), "outside").unwrap();
+        let exe = installed_in(&installed);
+        std::os::unix::fs::symlink(&outside, installed.join("shell-2.0.0")).unwrap();
+        let new = release_in(&payload, true);
+        let problem = replace(&Target::Exe(exe.clone()), &new, "2.0.0", &words).unwrap_err();
+        assert!(
+            problem.message.starts_with(&words.stage_failed)
+                && problem.message.contains("is a link"),
+            "{}",
+            problem.message
+        );
+        assert_eq!(read(&exe), "old app");
+        assert_eq!(read(&outside.join(SHELL_MARKER)), "outside");
+        assert!(
+            fs::symlink_metadata(installed.join("shell-2.0.0"))
+                .unwrap()
+                .is_symlink()
+        );
+        // A complete one whose marker is a link is not complete: replaced.
+        fs::remove_file(installed.join("shell-2.0.0")).unwrap();
+        let staged = installed.join("shell-2.0.0");
+        fs::create_dir_all(&staged).unwrap();
+        std::os::unix::fs::symlink(outside.join(SHELL_MARKER), staged.join(SHELL_MARKER)).unwrap();
+        replace(&Target::Exe(exe.clone()), &new, "2.0.0", &words).unwrap();
+        assert_eq!(read(&staged.join(SHELL_MARKER)), "new");
+        assert!(
+            !fs::symlink_metadata(staged.join(SHELL_MARKER))
+                .unwrap()
+                .is_symlink()
+        );
+        for dir in [&installed, &outside, &payload] {
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// R3-001: an install folder the update can't write to is said as such,
+    /// not as a failed extraction.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_install_folder_is_reported_as_not_writable() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let words = Words::english();
+        let work = temp_dir("read-only-work");
+        let installed = temp_dir("read-only-installed");
+        let exe = installed_in(&installed);
+        let archive = work.join("good.tar.gz");
+        release_archive(&archive, "2.0.0", Some(true));
+        fs::set_permissions(&installed, fs::Permissions::from_mode(0o555)).unwrap();
+        // Root writes anywhere: nothing to check then.
+        let root = fs::File::create(installed.join("probe")).is_ok();
+        let result = install_archive(
+            &Target::Exe(exe.clone()),
+            &archive,
+            "linux",
+            "2.0.0",
+            &work,
+            &words,
+        );
+        fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
+        if !root {
+            let problem = result.unwrap_err();
+            assert!(
+                problem.message.starts_with(&words.not_writable),
+                "{}",
+                problem.message
+            );
+            assert_eq!(problem.link.as_deref(), Some(super::super::RELEASES_URL));
+            assert_eq!(read(&exe), "old app");
+        }
+        fs::remove_dir_all(&installed).unwrap();
+        fs::remove_dir_all(&work).unwrap();
+    }
+
+    /// What is beside the program, without the `.old` a Windows update leaves.
+    fn installed_names(dir: &Path) -> Vec<String> {
+        names_in(dir)
+            .into_iter()
+            .filter(|name| !name.ends_with(".old"))
+            .collect()
+    }
+
+    /// S11: a Linux or Windows release is unpacked beside the program, so
+    /// its `shell/` moves into place on the same volume, and that staging
+    /// folder is gone afterwards, whether the update worked or not. A
+    /// release without `shell/` (older ones) updates as before.
+    #[test]
+    fn an_update_unpacks_beside_the_program_and_cleans_up() {
+        let words = Words::english();
+        let work = temp_dir("archive-work");
+        let installed = temp_dir("archive-installed");
+        let exe = installed_in(&installed);
+        let before = installed_names(&installed);
+        assert_eq!(
+            staging_beside(&exe),
+            installed.join(format!(".shell-staging-{}", std::process::id()))
+        );
+        let target = Target::Exe(exe.clone());
+
+        let broken = work.join("broken.tar.gz");
+        release_archive(&broken, "2.0.0", Some(false));
+        let problem =
+            install_archive(&target, &broken, "linux", "2.0.0", &work, &words).unwrap_err();
+        assert!(problem.message.starts_with(&words.stage_failed));
+        assert_eq!(read(&exe), "old app");
+        assert_eq!(installed_names(&installed), before);
+
+        let old = work.join("old.tar.gz");
+        release_archive(&old, "1.9.0", None);
+        assert_eq!(
+            install_archive(&target, &old, "linux", "1.9.0", &work, &words),
+            Ok(exe.clone())
+        );
+        assert_eq!(read(&exe), "new app");
+        assert_eq!(installed_names(&installed), before);
+
+        let good = work.join("good.tar.gz");
+        release_archive(&good, "2.0.0", Some(true));
+        assert_eq!(
+            install_archive(&target, &good, "linux", "2.0.0", &work, &words),
+            Ok(exe.clone())
+        );
+        assert_eq!(
+            read(&installed.join("shell-2.0.0").join("payload.json")),
+            "new"
+        );
+        let mut after = before.clone();
+        after.push("shell-2.0.0".into());
+        after.sort();
+        assert_eq!(installed_names(&installed), after);
+        fs::remove_dir_all(&installed).unwrap();
+        fs::remove_dir_all(&work).unwrap();
     }
 
     #[test]
@@ -399,7 +896,7 @@ mod tests {
         let new = payload.join(BINARY);
         fs::write(&new, "new app").unwrap();
         fs::write(server_beside(&new), "new server").unwrap();
-        replace(&Target::Exe(exe.clone()), &new, &Words::english()).unwrap();
+        replace(&Target::Exe(exe.clone()), &new, "2.0.0", &Words::english()).unwrap();
         assert_eq!(fs::read_to_string(&exe).unwrap(), "new app");
         assert_eq!(
             fs::read_to_string(server_beside(&exe)).unwrap(),
@@ -418,7 +915,7 @@ mod tests {
         let new = payload.join(BINARY);
         fs::write(&new, "new app").unwrap();
         fs::write(server_beside(&new), "new server").unwrap();
-        replace(&Target::Exe(exe.clone()), &new, &Words::english()).unwrap();
+        replace(&Target::Exe(exe.clone()), &new, "2.0.0", &Words::english()).unwrap();
         assert_eq!(
             fs::read_to_string(server_beside(&exe)).unwrap(),
             "new server"

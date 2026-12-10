@@ -44,7 +44,6 @@ const VOLUME_SETTLE: Duration = Duration::from_millis(1500);
 struct Request {
     action: &'static str,
     value: Option<String>,
-    shell: Option<PathBuf>,
     timeout: Duration,
 }
 
@@ -53,10 +52,186 @@ impl Request {
         Self {
             action,
             value: None,
-            shell: None,
             timeout: SLOW_TIMEOUT,
         }
     }
+}
+
+/// Where the Gentle Shell that reads a mood comes from.
+enum MoodShell {
+    /// A backend's own `gentle-shell`, on its login PATH.
+    InBackend,
+    /// This computer's, found off the UI thread ([`local_mood_shell`]);
+    /// `missing` is the note when there is none, `unwritable` the start of
+    /// the one when its launcher can't be written.
+    Here { missing: String, unwritable: String },
+}
+
+/// This computer's Gentle Shell for gentle-stream's `--gentle-shell`: the
+/// embedded one as a launcher it can run ([`stream_launcher`], in
+/// `<app data dir>/launchers`), never asking Engram its version
+/// ([`pi_rpc::embedded_launcher`]); else the launcher
+/// [`pi_rpc::resolve_backend`] finds. Blocking (the login PATH may be read):
+/// off the UI thread.
+fn local_mood_shell(missing: String, unwritable: String) -> Result<PathBuf, String> {
+    mood_shell(
+        pi_rpc::embedded_launcher(),
+        embedded_mood_shell,
+        || {
+            pi_rpc::resolve_backend(&std::env::temp_dir())
+                .ok()
+                .map(|spec| spec.launcher)
+        },
+        missing,
+        unwritable,
+    )
+}
+
+/// [`local_mood_shell`] given the `embedded` Shell, how its launcher is
+/// written (`write`) and how another is found (`found`): a launcher that
+/// can't be written is `unwritable` followed by why; none found is
+/// `missing`.
+fn mood_shell(
+    embedded: Option<pi_rpc::EmbeddedLauncher>,
+    write: impl FnOnce(&pi_rpc::EmbeddedLauncher) -> std::io::Result<PathBuf>,
+    found: impl FnOnce() -> Option<PathBuf>,
+    missing: String,
+    unwritable: String,
+) -> Result<PathBuf, String> {
+    match embedded {
+        Some(embedded) => write(&embedded).map_err(|e| format!("{unwritable} {e}")),
+        None => found().ok_or(missing),
+    }
+}
+
+#[cfg(unix)]
+fn embedded_mood_shell(embedded: &pi_rpc::EmbeddedLauncher) -> std::io::Result<PathBuf> {
+    let dir = crate::shared::data_dir::app()
+        .ok_or_else(|| std::io::Error::other("no data folder"))?
+        .join("launchers");
+    stream_launcher(embedded, &dir)
+}
+
+/// gentle-stream (POSIX only) never plays here off Unix.
+#[cfg(not(unix))]
+fn embedded_mood_shell(embedded: &pi_rpc::EmbeddedLauncher) -> std::io::Result<PathBuf> {
+    Ok(embedded.cli.clone())
+}
+
+/// Tells apart the temporary files of [`stream_launcher`]'s writes
+/// overlapping in one process.
+#[cfg(unix)]
+static LAUNCHER_TEMPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many taken temporary names [`stream_launcher`] steps over before
+/// giving up.
+#[cfg(unix)]
+const LAUNCHER_TEMP_ATTEMPTS: u32 = 16;
+
+/// `<dir>/gentle-shell`, a script running the embedded Gentle Shell
+/// (`launcher`): gentle-stream runs `--gentle-shell` as one program
+/// (`<it> -- -p …`) with its own environment, while the embedded one is a
+/// Node and a script with homes of its own (S3), so the script sets its
+/// environment and runs both. It holds that whole environment, so only its
+/// owner may read or run it (0700). Written (atomically, through a
+/// temporary file of its own per call, removed when it can't be put in
+/// place; a temporary name already taken, by a crashed run whose process
+/// id this one reuses, is stepped over up to 16 times) only when its text
+/// or mode changes; a variable whose name the shell can't export is left
+/// out.
+#[cfg(unix)]
+fn stream_launcher(launcher: &pi_rpc::EmbeddedLauncher, dir: &Path) -> std::io::Result<PathBuf> {
+    stream_launcher_counting(launcher, dir, &LAUNCHER_TEMPS)
+}
+
+/// [`stream_launcher`] numbering its temporary names from `temps`.
+#[cfg(unix)]
+fn stream_launcher_counting(
+    launcher: &pi_rpc::EmbeddedLauncher,
+    dir: &Path,
+    temps: &std::sync::atomic::AtomicU64,
+) -> std::io::Result<PathBuf> {
+    use std::io::Write as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    use std::sync::atomic::Ordering;
+
+    const MODE: u32 = 0o700;
+
+    fn quoted(out: &mut Vec<u8>, value: &std::ffi::OsStr) {
+        out.push(b'\'');
+        for &byte in value.as_bytes() {
+            if byte == b'\'' {
+                out.extend_from_slice(b"'\\''");
+            } else {
+                out.push(byte);
+            }
+        }
+        out.push(b'\'');
+    }
+    let name = |key: &str| {
+        key.bytes()
+            .next()
+            .is_some_and(|b| b == b'_' || b.is_ascii_alphabetic())
+            && key.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric())
+    };
+    let mut script = b"#!/bin/sh\n# The Gentle Shell inside Gentle Shell GPUI, for gentle-stream. Written by the app.\n".to_vec();
+    for (key, value) in launcher.env.iter().filter(|(key, _)| name(key)) {
+        script.extend_from_slice(format!("export {key}=").as_bytes());
+        quoted(&mut script, value);
+        script.push(b'\n');
+    }
+    script.extend_from_slice(b"exec ");
+    quoted(&mut script, launcher.node.as_os_str());
+    script.push(b' ');
+    quoted(&mut script, launcher.cli.as_os_str());
+    script.extend_from_slice(b" \"$@\"\n");
+    let path = dir.join("gentle-shell");
+    let current = std::fs::metadata(&path)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o777 == MODE)
+        && std::fs::read(&path).is_ok_and(|current| current == script);
+    if current {
+        return Ok(path);
+    }
+    std::fs::create_dir_all(dir)?;
+    // A name a crashed run left (its process id reused by this one) is
+    // stepped over, a bounded number of times.
+    let mut attempts = 0;
+    let (temp, mut file) = loop {
+        let temp = dir.join(format!(
+            ".gentle-shell.{}.{}.tmp",
+            std::process::id(),
+            temps.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(MODE)
+            .open(&temp)
+        {
+            Ok(file) => break (temp, file),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AlreadyExists
+                    && attempts < LAUNCHER_TEMP_ATTEMPTS =>
+            {
+                attempts += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let placed = file
+        .write_all(&script)
+        // The umask may have narrowed it.
+        .and_then(|()| file.set_permissions(std::fs::Permissions::from_mode(MODE)))
+        .and_then(|()| {
+            drop(file);
+            std::fs::rename(&temp, &path)
+        });
+    if let Err(error) = placed {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    Ok(path)
 }
 
 /// Run one ctl request against the resolved player. `Ok(None)` means nothing
@@ -424,22 +599,21 @@ impl Music {
 
     /// Start the player (the default lo-fi piece).
     pub fn start(&mut self, cx: &mut Context<Self>) {
-        self.run_job(Job::Starting, vec![Request::slow("start")], false, cx);
+        self.run_job(Job::Starting, vec![Request::slow("start")], false, None, cx);
     }
 
     /// Recompose to `mood` (starting the player when nothing plays).
     pub fn set_mood(&mut self, mood: String, cx: &mut Context<Self>) {
         // In a backend the player runs there, with its login PATH: its
         // `gentle-shell` reads the mood.
+        // Here it is found with the job, off the UI thread.
         let shell = if crate::features::backend::saved() != gentle_core::backend::Backend::Local {
-            PathBuf::from("gentle-shell")
+            MoodShell::InBackend
         } else {
-            let Ok(spec) = pi_rpc::resolve_backend(&std::env::temp_dir()) else {
-                self.note = Some((language::text(cx, "music.install_first"), false));
-                cx.notify();
-                return;
-            };
-            spec.launcher
+            MoodShell::Here {
+                missing: language::text(cx, "music.install_first"),
+                unwritable: language::text(cx, "music.launcher_failed"),
+            }
         };
         let mut requests = Vec::new();
         // A mood applied to nothing starts the player first: `ctl mood` only
@@ -451,22 +625,26 @@ impl Music {
         requests.push(Request {
             action: "mood",
             value: Some(mood.clone()),
-            shell: Some(shell),
             timeout: SLOW_TIMEOUT,
         });
-        self.run_job(Job::Composing(mood), requests, true, cx);
+        self.run_job(Job::Composing(mood), requests, true, Some(shell), cx);
     }
 
+    /// Runs `requests` in order off the UI thread, until one fails. With
+    /// `shell`, the Gentle Shell `mood` passes is found first; without one,
+    /// nothing runs.
     fn run_job(
         &mut self,
         job: Job,
         requests: Vec<Request>,
         note_on_success: bool,
+        shell: Option<MoodShell>,
         cx: &mut Context<Self>,
     ) {
         if self.job.is_some() {
             return;
         }
+        let was_ours = self.started_here;
         // Starting (or a mood with nothing playing) makes the player ours.
         if self.state.is_none() {
             self.started_here = true;
@@ -478,23 +656,42 @@ impl Music {
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    let shell = match shell {
+                        None => None,
+                        Some(MoodShell::InBackend) => Some(PathBuf::from("gentle-shell")),
+                        Some(MoodShell::Here {
+                            missing,
+                            unwritable,
+                        }) => match local_mood_shell(missing, unwritable) {
+                            Ok(shell) => Some(shell),
+                            Err(note) => return (Err(note), false),
+                        },
+                    };
                     let mut last: Result<Option<MusicState>, String> = Ok(None);
                     for request in requests {
+                        let shell = (request.action == "mood")
+                            .then_some(shell.as_deref())
+                            .flatten();
                         last = run_request(
                             request.action,
                             request.value.as_deref(),
-                            request.shell.as_deref(),
+                            shell,
                             request.timeout,
                         );
                         if last.is_err() {
                             break;
                         }
                     }
-                    last
+                    (last, true)
                 })
                 .await;
+            let (result, ran) = result;
             let _ = this.update(cx, |this, cx| {
                 this.job = None;
+                // No Gentle Shell to read the mood: nothing started.
+                if !ran {
+                    this.started_here = was_ours;
+                }
                 this.note = match &result {
                     Ok(Some(state)) if note_on_success => Some((
                         format!(
@@ -512,5 +709,288 @@ impl Music {
                 cx.notify();
             });
         });
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{LAUNCHER_TEMP_ATTEMPTS, mood_shell, stream_launcher, stream_launcher_counting};
+    use std::ffi::OsString;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch(name: &str) -> Scratch {
+        let dir = std::env::temp_dir().join(format!("music-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+
+    fn executable(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// S23: gentle-stream runs `--gentle-shell` as one program with its own
+    /// environment (`<it> -- -p …`); the embedded Gentle Shell gets a script
+    /// that runs its Node with its `gentle-shell.mjs`, in its homes.
+    #[test]
+    fn gentle_stream_gets_a_launcher_it_can_run() {
+        let dir = scratch("launcher");
+        let node = dir.0.join("node");
+        // Prints the script it was given, its arguments and the home it got.
+        executable(
+            &node,
+            r#"printf '%s\n' "$@"; printf 'home=%s\n' "$GENTLE_SHELL_HOME""#,
+        );
+        let cli = dir.0.join("shell dir").join("gentle-shell.mjs");
+        let home = dir.0.join("it's home").join("agent");
+        let launcher = pi_rpc::EmbeddedLauncher {
+            node: node.clone(),
+            cli: cli.clone(),
+            env: vec![
+                ("GENTLE_SHELL_HOME".into(), home.clone().into_os_string()),
+                ("NOT A NAME".into(), OsString::from("x")),
+            ],
+        };
+        let launchers = dir.0.join("launchers");
+        let shell = stream_launcher(&launcher, &launchers).unwrap();
+        assert_eq!(shell, launchers.join("gentle-shell"));
+        let mut command = std::process::Command::new(&shell);
+        command.args(["--", "-p", "a mood"]);
+        std::process::Command::env_remove(&mut command, "GENTLE_SHELL_HOME");
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            format!(
+                "{}\n--\n-p\na mood\nhome={}\n",
+                cli.display(),
+                home.display()
+            )
+        );
+        // Written again only when it changes.
+        let written = std::fs::read(&shell).unwrap();
+        assert_eq!(stream_launcher(&launcher, &launchers).unwrap(), shell);
+        assert_eq!(std::fs::read(&shell).unwrap(), written);
+        assert!(!String::from_utf8_lossy(&written).contains("NOT A NAME"));
+    }
+
+    fn launcher(dir: &Path, home: &str) -> pi_rpc::EmbeddedLauncher {
+        pi_rpc::EmbeddedLauncher {
+            node: dir.join("node"),
+            cli: dir.join("gentle-shell.mjs"),
+            env: vec![("GENTLE_SHELL_HOME".into(), OsString::from(home))],
+        }
+    }
+
+    fn temps(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect()
+    }
+
+    /// R1-001: it exports the embedded Shell's whole environment, so only
+    /// its owner may read it; one an earlier version left readable by
+    /// others is tightened even when its text is the same.
+    #[test]
+    fn the_launcher_is_private_to_its_owner() {
+        let dir = scratch("private");
+        let launchers = dir.0.join("launchers");
+        let launcher = launcher(&dir.0, "/home");
+        let shell = stream_launcher(&launcher, &launchers).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&shell), 0o700);
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(stream_launcher(&launcher, &launchers).unwrap(), shell);
+        assert_eq!(mode(&shell), 0o700);
+    }
+
+    /// R3-003: an unchanged launcher is left alone (same file, same
+    /// modification time); a different environment or Node rewrites it.
+    #[test]
+    fn the_launcher_is_rewritten_only_when_it_changes() {
+        let dir = scratch("rewrite");
+        let launchers = dir.0.join("launchers");
+        let first = launcher(&dir.0, "/first");
+        let shell = stream_launcher(&first, &launchers).unwrap();
+        let stamp = |path: &Path| {
+            let meta = std::fs::metadata(path).unwrap();
+            (meta.ino(), meta.modified().unwrap())
+        };
+        let before = stamp(&shell);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        stream_launcher(&first, &launchers).unwrap();
+        assert_eq!(stamp(&shell), before);
+
+        let other_env = launcher(&dir.0, "/second");
+        stream_launcher(&other_env, &launchers).unwrap();
+        assert_ne!(stamp(&shell), before);
+        let text = std::fs::read_to_string(&shell).unwrap();
+        assert!(
+            text.contains("export GENTLE_SHELL_HOME='/second'"),
+            "{text}"
+        );
+
+        let mut other_node = other_env.clone();
+        other_node.node = dir.0.join("other").join("node");
+        stream_launcher(&other_node, &launchers).unwrap();
+        let text = std::fs::read_to_string(&shell).unwrap();
+        assert!(
+            text.contains(&format!("exec '{}' ", other_node.node.display())),
+            "{text}"
+        );
+        assert!(temps(&launchers).is_empty());
+    }
+
+    /// R3-001: writes overlapping in one process each get their own
+    /// temporary file, so none fails because another renamed it away.
+    #[test]
+    fn overlapping_writes_all_succeed() {
+        let dir = scratch("overlap");
+        let launchers = dir.0.join("launchers");
+        for round in 0..20 {
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let threads: Vec<_> = (0..8)
+                .map(|n| {
+                    let barrier = barrier.clone();
+                    let launcher = launcher(&dir.0, &format!("/home-{round}-{n}"));
+                    let launchers = launchers.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        stream_launcher(&launcher, &launchers)
+                    })
+                })
+                .collect();
+            for thread in threads {
+                thread.join().unwrap().unwrap();
+            }
+        }
+        assert!(temps(&launchers).is_empty());
+    }
+
+    /// `count` temporary names a crashed run left (its process id reused by
+    /// this one), numbered from 0 as a fresh counter hands them out.
+    fn plant_stale(launchers: &Path, count: u32) -> Vec<PathBuf> {
+        std::fs::create_dir_all(launchers).unwrap();
+        (0..u64::from(count))
+            .map(|n| launchers.join(format!(".gentle-shell.{}.{n}.tmp", std::process::id())))
+            .inspect(|path| std::fs::write(path, "stale").unwrap())
+            .collect()
+    }
+
+    /// T9c: a temporary name a crashed run left (its process id reused by
+    /// this one) is stepped over, never written into nor removed, up to
+    /// `LAUNCHER_TEMP_ATTEMPTS` of them; the counter (its own here, so no
+    /// other test moves it) ends past every one.
+    #[test]
+    fn a_stale_temporary_file_is_stepped_over() {
+        let dir = scratch("stale-temp");
+        let launchers = dir.0.join("launchers");
+        let stale = plant_stale(&launchers, LAUNCHER_TEMP_ATTEMPTS);
+        let counter = AtomicU64::new(0);
+        let shell =
+            stream_launcher_counting(&launcher(&dir.0, "/home"), &launchers, &counter).unwrap();
+        let text = std::fs::read_to_string(&shell).unwrap();
+        assert!(text.contains("export GENTLE_SHELL_HOME='/home'"), "{text}");
+        assert_eq!(
+            counter.load(Ordering::Relaxed),
+            u64::from(LAUNCHER_TEMP_ATTEMPTS) + 1
+        );
+        for path in &stale {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "stale");
+        }
+        assert_eq!(temps(&launchers).len(), stale.len());
+    }
+
+    /// One taken name more than it steps over: the write fails as taken,
+    /// writing no launcher and touching none of them.
+    #[test]
+    fn too_many_stale_temporary_files_fail_the_write() {
+        let dir = scratch("stale-temps");
+        let launchers = dir.0.join("launchers");
+        let stale = plant_stale(&launchers, LAUNCHER_TEMP_ATTEMPTS + 1);
+        let counter = AtomicU64::new(0);
+        let error =
+            stream_launcher_counting(&launcher(&dir.0, "/home"), &launchers, &counter).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(!launchers.join("gentle-shell").exists());
+        for path in &stale {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "stale");
+        }
+        assert_eq!(temps(&launchers).len(), stale.len());
+    }
+
+    /// R3-002: a launcher that can't be put in place leaves no temporary
+    /// file behind.
+    #[test]
+    fn a_failed_write_leaves_no_temporary_file() {
+        let dir = scratch("failed");
+        let launchers = dir.0.join("launchers");
+        // A folder (not empty) where the launcher goes: renaming onto it fails.
+        std::fs::create_dir_all(launchers.join("gentle-shell").join("x")).unwrap();
+        assert!(stream_launcher(&launcher(&dir.0, "/home"), &launchers).is_err());
+        assert!(temps(&launchers).is_empty(), "{:?}", temps(&launchers));
+    }
+
+    /// R3-003: the embedded Shell's launcher, or the note saying why it
+    /// could not be written; else the launcher found, or the note that
+    /// there is none.
+    #[test]
+    fn the_mood_shell_or_why_not() {
+        let dir = scratch("mood");
+        let embedded = || Some(launcher(&dir.0, "/home"));
+        let none = || -> Option<PathBuf> { panic!("not searched with an embedded Shell") };
+        let note = |missing: &str, unwritable: &str| (missing.to_string(), unwritable.to_string());
+        let (missing, unwritable) = note("missing", "Couldn't prepare:");
+        assert_eq!(
+            mood_shell(
+                embedded(),
+                |_| Ok(PathBuf::from("/launchers/gentle-shell")),
+                none,
+                missing.clone(),
+                unwritable.clone()
+            ),
+            Ok(PathBuf::from("/launchers/gentle-shell"))
+        );
+        assert_eq!(
+            mood_shell(
+                embedded(),
+                |_| Err(std::io::Error::other("disk full")),
+                none,
+                missing.clone(),
+                unwritable.clone()
+            ),
+            Err("Couldn't prepare: disk full".to_string())
+        );
+        let unwritten = |_: &pi_rpc::EmbeddedLauncher| -> std::io::Result<PathBuf> {
+            panic!("nothing to write without an embedded Shell")
+        };
+        assert_eq!(
+            mood_shell(
+                None,
+                unwritten,
+                || Some(PathBuf::from("/bin/gentle-shell")),
+                missing.clone(),
+                unwritable.clone()
+            ),
+            Ok(PathBuf::from("/bin/gentle-shell"))
+        );
+        assert_eq!(
+            mood_shell(None, unwritten, || None, missing, unwritable),
+            Err("missing".to_string())
+        );
     }
 }

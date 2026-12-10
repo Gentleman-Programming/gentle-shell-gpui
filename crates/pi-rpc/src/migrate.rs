@@ -1,0 +1,1614 @@
+//! The embedded Gentle Shell keeps a home of its own (`<app data dir>/shell`,
+//! [`crate::embedded`]), so the first time it is used it starts empty while
+//! the user's sign-ins, conversations and settings sit in the home the app
+//! used before (gentle-ai's managed install, `~/.gentle-shell`, or whatever
+//! `config.json` / `GENTLE_SHELL_ARGS` chose: [`crate::home`]). This copies
+//! what the new home lacks from that one, once, before the first Gentle
+//! Shell starts in it (the app at startup, through
+//! [`crate::adopt_standalone_config`], before any window or tab exists;
+//! `gentle-shell-server` before it restores its sessions; and, whatever ran
+//! first, a restored `--session` through [`migrated_session`], which waits
+//! for or runs it before it resolves the path):
+//!
+//! - the Pi agent dir (`auth.json`, `models.json`, `settings.json`,
+//!   `sessions/`, `mcp.json`, extensions, skills, prompts, themes,
+//!   `AGENTS.md`, …), except what Pi re-creates in the new home itself:
+//!   installed packages (`npm/`, `git/`: `settings.json` still lists them and
+//!   Pi installs missing ones at startup, with the shipped Node and into the
+//!   new home), downloaded tools (`bin/`), caches (`tmp/`, `pi-pretty/`),
+//!   logs and its own lock and temporary files (`*.lock`, `*.tmp`; only at
+//!   its top, where Pi keeps them: an extension's `yarn.lock` comes along);
+//! - the Gentle AI config folder (profiles, permission mode, the Claude
+//!   bridge, …), and an older `<home>/gentle-ai` that
+//!   [`crate::adopt_standalone_config`] has not adopted yet;
+//! - the launcher config's `provisioned` record for that agent dir, under
+//!   the new agent dir's key, so Setup (and the launcher) see it set up. Not
+//!   its `home` mode, which would send the embedded Shell elsewhere.
+//!
+//! Links (symlinks, and junctions on Windows) are never followed: a skill or
+//! extension linked to a working repository would otherwise bring its
+//! `node_modules`, `.git` and local secrets, and a link that loops would be
+//! copied again and again. Each is recreated as a link naming the same
+//! place, so Pi still loads what the user linked: a relative link that stays
+//! inside the folder being copied keeps its text (it names the copy); one
+//! that leaves it gets the absolute path it resolved to. Where the system
+//! refuses to create links (Windows without Developer Mode, for symlinks and
+//! for the junctions recreated as them), a link to a folder is replaced by a
+//! copy of that folder (not following the links inside it, at most
+//! [`LINK_COPY_FILES`] files and [`LINK_COPY_BYTES`]; a larger one is left
+//! out), recorded in the marker's `skipped`; a link to a file is recorded as
+//! failed.
+//!
+//! Files keep their permission bits (`fs::copy`) and so do the folders it
+//! creates (a private `sessions/` stays private whatever the umask); a
+//! folder the new home already had keeps its own. A folder an entry under
+//! which failed stays its owner's only (`0700`), so a later start can still
+//! copy that entry into it, even from a read-only source folder; the marker
+//! lists it (`private`), and it gets the source's bits once nothing under
+//! it is retried any more (copied, gone, or given up).
+//!
+//! Nothing that exists in the new home is overwritten (the launcher config
+//! only gains the missing key) and the old home is only read. Copying, not
+//! moving: the user's own `gentle-shell` keeps using it.
+//!
+//! What it leaves out on purpose (a socket or a pipe, a folder deeper than
+//! [`MAX_DEPTH`]) is listed in the marker's `skipped` and printed on stderr.
+//!
+//! One entry that can't be copied (unreadable, a link the system refuses, a
+//! full disk) is recorded and skipped; the rest, the config folder and the
+//! setup record are still attempted, and the marker lists what failed
+//! (also printed on stderr). The old home keeps all of it, so nothing is
+//! lost, and the app's and the server's later starts retry those entries
+//! (and only those: what the user deletes in the new home stays deleted)
+//! until each copies, its source is gone, or [`MAX_ATTEMPTS`] runs tried
+//! it, so a passing error (a file another program holds, a full disk) heals
+//! by itself. A restored tab doesn't retry; it only waits for the first run.
+//! A folder that failed part way gets what it still lacks; one where the
+//! new home now has a file or a link is listed in `skipped`. A failure a
+//! retry can't map back to what it was copying stays in the marker,
+//! no longer retried. A previous launcher config that exists but can't be
+//! read is such a failure too, not a home without a setup record.
+//!
+//! The marker also records whether the old home was set up (`setUp`, what
+//! Setup reads instead of that home). Once read it is kept; unknown (its
+//! settings or launcher config couldn't be read, `null`) or absent (a
+//! marker from before it was recorded, which alone makes a start retry),
+//! a later start that retries reads it again while that home is there.
+//!
+//! A restored tab that resumed a conversation from the old home while the
+//! migration ran elsewhere (see the bounded wait below) adds turns its copy
+//! lacks: [`migrated_session`] appends them to the copy at the next resume,
+//! when the copy is exactly how the old file begins (a copy that went on by
+//! itself is left alone), so the history doesn't split.
+//!
+//! Crash-safe and once: each file is written under a temporary name, flushed
+//! to disk and renamed into place, so a file cut off never counts as copied;
+//! a run that stops half way is resumed by the next one (only what is still
+//! missing is copied); a marker, written last once the copies and their
+//! folders are on disk, ends it (after it, only the failures it lists are
+//! tried again, above). App and server may run it at the
+//! same time: an exclusive lock on a file in the new home (released by the
+//! system if a process dies) makes the second wait and then find the marker.
+//! That wait is bounded ([`LOCK_WAIT`]) and happens once per process: a
+//! process that holds the lock longer (a huge sessions folder, a hung
+//! server) gives the first caller a `TimedOut` error, and it starts without
+//! migrating; its restored tabs then resume from the old home at once
+//! (without waiting again), which still has every conversation, and the
+//! next start finds the marker. Where the file system can't lock files
+//! (unsupported, or `ENOLCK` on an NFS mount without a lock daemon), it
+//! runs without the lock, each run under its own temporary names.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, TryLockError};
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+
+use serde_json::{Map, Value, json};
+
+/// A Gentle Shell home: its Pi agent dir, its Gentle AI config folder and
+/// its launcher config (`config.json`), where `provisioned` lives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeLayout {
+    pub agent: PathBuf,
+    pub config: PathBuf,
+    pub launcher_config: PathBuf,
+}
+
+/// What a migration did: the files (and links) it wrote in the new home,
+/// what it could not copy and what it left out on purpose (a socket or a
+/// pipe, a folder deeper than it goes; the source path and why), or that an
+/// earlier one had already finished.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Migration {
+    pub copied: Vec<PathBuf>,
+    pub failed: Vec<(PathBuf, String)>,
+    pub skipped: Vec<(PathBuf, String)>,
+    pub already_done: bool,
+}
+
+/// Written last, beside the new launcher config: the home it came from and
+/// what failed.
+const MARKER: &str = "migrated-from.json";
+
+/// Held while a migration runs.
+const LOCK: &str = ".migration.lock";
+
+/// How long a start waits for another process's migration.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
+
+/// How many runs in all try an entry that failed: the first and the starts
+/// after it.
+const MAX_ATTEMPTS: u64 = 5;
+
+/// What a failure was copying (its marker `tree`), so a later start retries
+/// it with the same source, destination and rules.
+const AGENT_TREE: &str = "agent";
+const CONFIG_TREE: &str = "config";
+const LEGACY_TREE: &str = "legacy";
+const SETUP_TREE: &str = "provisioned";
+
+/// A file being copied, before it is renamed into place.
+const PARTIAL: &str = ".migrating";
+
+/// `adopt_standalone_config`'s marker in a config folder that adopted the
+/// older one.
+const ADOPTED_MARKER: &str = ".adopted-standalone-config";
+
+/// What Pi re-creates in the agent dir by itself.
+const AGENT_SKIP: &[&str] = &[
+    "npm",
+    "git",
+    "bin",
+    "tmp",
+    "pi-pretty",
+    "mcp.log",
+    "pi-debug.log",
+    "crashes.json",
+];
+
+/// How much of a linked folder is copied instead, where the system refuses
+/// to create the link: past either, the folder is left out (recorded).
+const LINK_COPY_FILES: u64 = 2_000;
+const LINK_COPY_BYTES: u64 = 64 << 20;
+
+/// Deeper than any session tree; links are never followed, so this only
+/// guards against a pathological folder.
+const MAX_DEPTH: usize = 32;
+
+/// The embedded Gentle Shell's home, when it is the one chosen.
+fn embedded_layout() -> Option<HomeLayout> {
+    let install = crate::launch::chosen_embedded_install()?;
+    let homes = install.homes();
+    Some(HomeLayout {
+        agent: homes.agent,
+        config: homes.config,
+        launcher_config: install.config_file(),
+    })
+}
+
+/// Fill the embedded Gentle Shell's home from the previous one, when the
+/// embedded Shell is the one chosen (else nothing). See the module docs.
+/// What failed is printed on stderr.
+pub fn migrate_embedded_home() -> io::Result<Migration> {
+    let Some(to) = embedded_layout() else {
+        return Ok(Migration::default());
+    };
+    reported(migrate_home(&crate::home::previous_layout(), &to))
+}
+
+/// Print what a migration could not copy or left out.
+fn reported(result: io::Result<Migration>) -> io::Result<Migration> {
+    const SHOWN: usize = 20;
+    if let Ok(migration) = &result {
+        for (path, why) in migration.skipped.iter().take(SHOWN) {
+            eprintln!(
+                "left {} out of the copy of the previous Gentle Shell home: {why}",
+                path.display()
+            );
+        }
+        for (path, error) in migration.failed.iter().take(SHOWN) {
+            eprintln!(
+                "could not copy {} from the previous Gentle Shell home: {error}",
+                path.display()
+            );
+        }
+        if migration.failed.len() > SHOWN {
+            eprintln!(
+                "… and {} more not copied from the previous Gentle Shell home",
+                migration.failed.len() - SHOWN
+            );
+        }
+    }
+    result
+}
+
+/// Copy into `to` what it lacks from `from`, once (see the module docs),
+/// waiting at most [`LOCK_WAIT`] for another process's run.
+pub fn migrate_home(from: &HomeLayout, to: &HomeLayout) -> io::Result<Migration> {
+    migrate_home_within(from, to, LOCK_WAIT)
+}
+
+/// [`migrate_home`] waiting at most `wait` for another process's run: past
+/// it, a `TimedOut` error and nothing done.
+pub fn migrate_home_within(
+    from: &HomeLayout,
+    to: &HomeLayout,
+    wait: Duration,
+) -> io::Result<Migration> {
+    migrate(from, to, wait, true)
+}
+
+/// [`migrate_home_within`]; `retry`: once it ended, retry what it recorded
+/// as failed (a start does; a restored tab only needs it ended).
+fn migrate(
+    from: &HomeLayout,
+    to: &HomeLayout,
+    wait: Duration,
+    retry: bool,
+) -> io::Result<Migration> {
+    let home = to
+        .launcher_config
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let done = || Migration {
+        already_done: true,
+        ..Migration::default()
+    };
+    // Written last and atomically: once there, nothing is left to wait for
+    // but the retries, which never wait (another process is doing them).
+    let ended = home.join(MARKER).exists();
+    if ended && !(retry && read_json(&home.join(MARKER)).is_some_and(|m| redone(&m))) {
+        return Ok(done());
+    }
+    std::fs::create_dir_all(&home)?;
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(home.join(LOCK))?;
+    // Only the first caller in a process waits: once one gave up, the
+    // others (each restored tab) go on at once while the other process
+    // still holds it.
+    let wait = match ended || gave_up(&home) {
+        true => Duration::ZERO,
+        false => wait,
+    };
+    // Held until `lock` drops, at the end of this function.
+    let locked = match acquire(&lock, wait) {
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+            if ended {
+                return Ok(done());
+            }
+            remember_gave_up(&home);
+            return Err(error);
+        }
+        locked => locked?,
+    };
+    if home.join(MARKER).exists() {
+        return match read_json(&home.join(MARKER)) {
+            Some(marker) if retry && redone(&marker) => Run::new(&home, locked).retry(to, &marker),
+            _ => Ok(done()),
+        };
+    }
+    let mut run = Run::new(&home, locked);
+    if same_dir(&from.agent, &to.agent) {
+        run.set_up = Some(false);
+        return run.finish(from);
+    }
+    run.set_up = set_up(from);
+    run.tree = AGENT_TREE;
+    run.copy_tree(&from.agent, &to.agent, &agent_skip);
+    let skip_config = config_skip(from);
+    if !same_dir(&from.config, &to.config) {
+        run.tree = CONFIG_TREE;
+        run.copy_tree(&from.config, &to.config, &skip_config);
+    }
+    if let Some(legacy) = legacy_config(from)
+        && !same_dir(&legacy, &to.config)
+    {
+        run.tree = LEGACY_TREE;
+        run.copy_tree(&legacy, &to.config, &skip_config);
+    }
+    run.tree = SETUP_TREE;
+    run.provisioned(from, to);
+    run.finish(from)
+}
+
+/// Whether `from` was set up: its settings list gentle-engram (all a
+/// `--link` setup leaves) or its launcher config has its setup record.
+/// `None` when neither says so and one of them exists but can't be read:
+/// nobody knows yet (a later retry reads it again).
+fn set_up(from: &HomeLayout) -> Option<bool> {
+    // Missing: no; unreadable: unknown; not JSON: read, nothing in it.
+    let read = |path: &Path| match std::fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice::<Value>(&bytes).ok()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    };
+    let engram = |source: &str| {
+        let name = source.strip_prefix("npm:").unwrap_or_default();
+        name == "gentle-engram" || name.starts_with("gentle-engram@")
+    };
+    let keys = [
+        home_key(&from.agent),
+        text_of(dunce::simplified(&from.agent)),
+    ];
+    let settings = read(&from.agent.join("settings.json"));
+    let config = read(&from.launcher_config);
+    let listed = settings
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .is_some_and(|settings| {
+            settings["packages"].as_array().is_some_and(|packages| {
+                (packages.iter())
+                    .filter_map(|p| p.as_str().or(p["source"].as_str()))
+                    .any(engram)
+            })
+        });
+    let recorded = config
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .is_some_and(|config| {
+            keys.iter()
+                .any(|key| config["provisioned"][key].is_object())
+        });
+    match listed || recorded {
+        true => Some(true),
+        false => (settings.is_ok() && config.is_ok()).then_some(false),
+    }
+}
+
+/// Whether an ended run (`marker`) has something for a later start: a
+/// failure it still retries, or no `setUp` at all (written before it was
+/// recorded) while the home it names is there to read it from.
+fn redone(marker: &Value) -> bool {
+    pending(marker)
+        || (marker.get("setUp").is_none()
+            && marker["agent"]
+                .as_str()
+                .is_some_and(|agent| Path::new(agent).is_dir()))
+}
+
+/// The homes whose migration a caller in this process gave up waiting for.
+static GAVE_UP: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+fn gave_up(home: &Path) -> bool {
+    GAVE_UP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(home)
+}
+
+fn remember_gave_up(home: &Path) {
+    GAVE_UP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(home.to_path_buf());
+}
+
+/// What the agent dir's copy leaves out: Pi's own, only at its top.
+fn agent_skip(depth: usize, name: &str) -> bool {
+    depth == 0 && (AGENT_SKIP.contains(&name) || name.ends_with(".lock") || name.ends_with(".tmp"))
+}
+
+/// What a config folder's copy leaves out: the adoption marker, and the
+/// launcher config when it sits at the folder's top (its record is merged).
+fn config_skip(from: &HomeLayout) -> impl Fn(usize, &str) -> bool + '_ {
+    move |depth: usize, name: &str| {
+        name == ADOPTED_MARKER
+            || (depth == 0
+                && from.launcher_config.file_name().is_some_and(|n| n == name)
+                && from.launcher_config.parent() == Some(from.config.as_path()))
+    }
+}
+
+/// The folder an older launcher kept beside the agent dir, unless the
+/// current one already adopted it (then it is history).
+fn legacy_config(from: &HomeLayout) -> Option<PathBuf> {
+    let legacy = from.agent.parent()?.join("gentle-ai");
+    (legacy != from.config && !from.config.join(ADOPTED_MARKER).exists()).then_some(legacy)
+}
+
+/// A marker's failures that a later start still retries.
+fn pending(marker: &Value) -> bool {
+    marker["failed"]
+        .as_array()
+        .is_some_and(|failed| failed.iter().filter_map(Failure::of).any(|f| f.retried()))
+}
+
+/// Take `lock`, waiting at most `wait`: true when held, false when the file
+/// system can't lock files (the run goes on without it).
+fn acquire(lock: &File, wait: Duration) -> io::Result<bool> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(true),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "another process is still copying the previous Gentle Shell home",
+                ));
+            }
+            Err(TryLockError::Error(error)) if locks_unsupported(&error) => return Ok(false),
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
+}
+
+/// The file system can't lock files: unsupported, `ENOLCK` (an NFS mount
+/// without a lock daemon), "operation not supported" (some network and
+/// FUSE file systems), or Windows' "invalid function" / "not supported"
+/// from a share that doesn't lock.
+fn locks_unsupported(error: &io::Error) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const CODES: &[i32] = &[37, 95];
+    #[cfg(target_vendor = "apple")]
+    const CODES: &[i32] = &[77, 45, 102];
+    #[cfg(all(
+        unix,
+        not(any(target_os = "linux", target_os = "android", target_vendor = "apple"))
+    ))]
+    const CODES: &[i32] = &[77, 45];
+    #[cfg(windows)]
+    const CODES: &[i32] = &[1, 50];
+    #[cfg(not(any(unix, windows)))]
+    const CODES: &[i32] = &[];
+    error.kind() == io::ErrorKind::Unsupported
+        || error
+            .raw_os_error()
+            .is_some_and(|code| CODES.contains(&code))
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b || matches!((dunce::canonicalize(a), dunce::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// A path as text for the marker (JSON can't hold a non-UTF-8 one).
+fn text_of(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// An entry that could not be copied, as the marker keeps it.
+#[derive(Debug, Clone)]
+struct Failure {
+    path: PathBuf,
+    error: String,
+    /// What it was copying (`*_TREE`); empty when unknown (never retried).
+    tree: String,
+    /// The runs that tried it.
+    attempts: u64,
+}
+
+impl Failure {
+    fn of(entry: &Value) -> Option<Self> {
+        Some(Self {
+            path: PathBuf::from(entry["path"].as_str()?),
+            error: entry["error"].as_str().unwrap_or_default().to_string(),
+            tree: entry["tree"].as_str().unwrap_or_default().to_string(),
+            attempts: entry["attempts"].as_u64().unwrap_or(MAX_ATTEMPTS),
+        })
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "path": text_of(&self.path),
+            "error": self.error,
+            "tree": self.tree,
+            "attempts": self.attempts,
+        })
+    }
+
+    /// A later start tries it again.
+    fn retried(&self) -> bool {
+        !self.tree.is_empty() && self.attempts < MAX_ATTEMPTS
+    }
+}
+
+/// What a linked folder copied instead of linked may still take.
+struct Budget {
+    files: u64,
+    bytes: u64,
+    /// It had more: the copy is dropped.
+    over: bool,
+}
+
+/// One migration's progress.
+struct Run {
+    home: PathBuf,
+    copied: Vec<PathBuf>,
+    failed: Vec<Failure>,
+    /// Failures of an earlier run no longer retried: kept in the marker,
+    /// not reported again.
+    given_up: Vec<Failure>,
+    /// What was left out on purpose, and what an earlier run left out
+    /// (kept in the marker, not reported again).
+    skipped: Vec<(PathBuf, String)>,
+    skipped_before: Vec<Value>,
+    /// While a linked folder is copied instead of linked: what it may
+    /// still copy.
+    budget: Option<Budget>,
+    /// What is being copied, and which attempt this is, for the failures.
+    tree: &'static str,
+    attempts: u64,
+    /// Suffix of the temporary names: plain under the lock, with the
+    /// process id and a per-process count without one, so two runs (in two
+    /// processes, or two in one) never write the same file.
+    partial: String,
+    /// Folders that gained an entry, flushed before the marker.
+    dirs: BTreeSet<PathBuf>,
+    /// Whether the home copied was set up ([`set_up`]), as it was then;
+    /// `None` while unknown (its files could not be read).
+    set_up: Option<bool>,
+    /// Folders it created that an entry under failed, kept their owner's
+    /// only (`0700`) for the retry, and the source folder whose permission
+    /// bits they get once nothing under it is retried any more.
+    private: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Run {
+    fn new(home: &Path, locked: bool) -> Self {
+        Self {
+            home: home.to_path_buf(),
+            copied: Vec::new(),
+            failed: Vec::new(),
+            given_up: Vec::new(),
+            skipped: Vec::new(),
+            skipped_before: Vec::new(),
+            budget: None,
+            tree: "",
+            attempts: 1,
+            partial: match locked {
+                true => PARTIAL.to_string(),
+                false => unique_suffix(),
+            },
+            dirs: BTreeSet::new(),
+            set_up: None,
+            private: Vec::new(),
+        }
+    }
+
+    fn fail(&mut self, path: &Path, error: impl std::fmt::Display) {
+        self.failed.push(Failure {
+            path: path.to_path_buf(),
+            error: error.to_string(),
+            tree: self.tree.to_string(),
+            attempts: self.attempts,
+        });
+    }
+
+    fn skip(&mut self, path: &Path, why: impl std::fmt::Display) {
+        self.skipped.push((path.to_path_buf(), why.to_string()));
+    }
+
+    /// Bring `from`'s setup record into `to`'s launcher config.
+    fn provisioned(&mut self, from: &HomeLayout, to: &HomeLayout) {
+        match copy_provisioned(from, to) {
+            Ok(true) => self.wrote(&to.launcher_config),
+            Ok(false) => {}
+            Err(error) => self.fail(&from.launcher_config, error),
+        }
+    }
+
+    /// Try again what an ended run (`marker`) could not copy, from the home
+    /// it names, with the rules it used: each entry until it copies, its
+    /// source is gone, or [`MAX_ATTEMPTS`] runs tried it. Only what is still
+    /// missing is written; the marker is rewritten with what still fails.
+    /// A failure it can't map back to what it was copying (a path outside
+    /// that tree, no older config folder to take it from, an unknown tree)
+    /// stays in the marker as it was, no longer retried.
+    fn retry(mut self, to: &HomeLayout, marker: &Value) -> io::Result<Migration> {
+        let path = |key: &str| PathBuf::from(marker[key].as_str().unwrap_or_default());
+        let from = HomeLayout {
+            agent: path("agent"),
+            config: path("config"),
+            launcher_config: path("launcherConfig"),
+        };
+        let skip_config = config_skip(&from);
+        let legacy = from.agent.parent().map(|parent| parent.join("gentle-ai"));
+        self.skipped_before = marker["skipped"].as_array().cloned().unwrap_or_default();
+        self.private = (marker["private"].as_array().into_iter().flatten())
+            .filter_map(|dir| {
+                let path = |key: &str| dir[key].as_str().map(PathBuf::from);
+                Some((path("path")?, path("source")?))
+            })
+            .collect();
+        // Once read, what that home was then; else (unknown, or a marker
+        // from before it was recorded) read now, while it is there.
+        self.set_up = match marker["setUp"].as_bool() {
+            Some(set_up) => Some(set_up),
+            None if from.agent.is_dir() => set_up(&from),
+            None => None,
+        };
+        let failed = marker["failed"].as_array().cloned().unwrap_or_default();
+        for mut failure in failed.iter().filter_map(Failure::of) {
+            if !failure.retried() {
+                self.given_up.push(failure);
+                continue;
+            }
+            match failure.path.symlink_metadata() {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                _ => {}
+            }
+            self.attempts = failure.attempts + 1;
+            let source = failure.path.as_path();
+            let retried = match failure.tree.as_str() {
+                AGENT_TREE => {
+                    self.tree = AGENT_TREE;
+                    self.retry_in(&from.agent, &to.agent, source, &agent_skip)
+                }
+                CONFIG_TREE => {
+                    self.tree = CONFIG_TREE;
+                    self.retry_in(&from.config, &to.config, source, &skip_config)
+                }
+                LEGACY_TREE => {
+                    self.tree = LEGACY_TREE;
+                    legacy.as_ref().is_some_and(|legacy| {
+                        self.retry_in(legacy, &to.config, source, &skip_config)
+                    })
+                }
+                SETUP_TREE => {
+                    self.tree = SETUP_TREE;
+                    self.provisioned(&from, to);
+                    true
+                }
+                _ => false,
+            };
+            if !retried {
+                failure.attempts = MAX_ATTEMPTS;
+                self.given_up.push(failure);
+            }
+        }
+        let mut migration = self.finish(&from)?;
+        migration.already_done = true;
+        Ok(migration)
+    }
+
+    /// Copy again `source`, an entry of the tree `root` (copied to `to`)
+    /// that failed: a folder's missing entries, or the entry when missing.
+    /// What it can't copy is recorded again (failed, or left out when the
+    /// new home now has something else where a folder goes); false when
+    /// `source` is not in `root`.
+    fn retry_in(
+        &mut self,
+        root: &Path,
+        to: &Path,
+        source: &Path,
+        skip: &dyn Fn(usize, &str) -> bool,
+    ) -> bool {
+        let Ok(rest) = source.strip_prefix(root) else {
+            return false;
+        };
+        let dest = to.join(rest);
+        let kind = match source.symlink_metadata() {
+            Ok(meta) => meta.file_type(),
+            Err(error) => {
+                self.fail(source, error);
+                return true;
+            }
+        };
+        let missing = dest.symlink_metadata().is_err();
+        let name = source
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let parent = dest.parent().unwrap_or(to);
+        if kind.is_symlink() {
+            if missing {
+                self.copy_link(root, source, parent, &dest, &name);
+            }
+        } else if kind.is_dir() {
+            if missing || dest.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                self.copy_missing(root, source, &dest, rest.components().count(), skip);
+            } else {
+                self.skip(
+                    source,
+                    "the new home has a file or a link where this folder goes",
+                );
+            }
+        } else if kind.is_file() {
+            if missing {
+                self.copy_file(source, parent, &dest, &name);
+            }
+        } else if missing {
+            self.skip(source, "not a file, folder or link (a socket or a pipe)");
+        }
+        true
+    }
+
+    /// `path` was written: its folder (and the ones created for it) get
+    /// flushed.
+    fn wrote(&mut self, path: &Path) {
+        self.copied.push(path.to_path_buf());
+        if let Some(dir) = path.parent() {
+            self.dirs.insert(dir.to_path_buf());
+            let home = self.home.clone();
+            self.dirs.extend(
+                dir.ancestors()
+                    .skip(1)
+                    .take_while(|a| a.starts_with(&home))
+                    .map(Path::to_path_buf),
+            );
+        }
+    }
+
+    /// Copy what `to` lacks from the folder `root` (when there is one).
+    fn copy_tree(&mut self, root: &Path, to: &Path, skip: &dyn Fn(usize, &str) -> bool) {
+        if root.is_dir() {
+            self.copy_missing(root, root, to, 0, skip);
+        }
+    }
+
+    /// Copy every entry of `from` that `to` doesn't have, recursively, each
+    /// file under a temporary name renamed into place and each link as a
+    /// link (never followed). Temporary files and what `skip(depth, name)`
+    /// names are left out; an entry that fails is recorded and skipped.
+    fn copy_missing(
+        &mut self,
+        root: &Path,
+        from: &Path,
+        to: &Path,
+        depth: usize,
+        skip: &dyn Fn(usize, &str) -> bool,
+    ) {
+        if depth > MAX_DEPTH {
+            return self.skip(from, format!("deeper than {MAX_DEPTH} folders"));
+        }
+        let entries = match std::fs::read_dir(from) {
+            Ok(entries) => entries,
+            Err(error) => return self.fail(from, error),
+        };
+        // A folder this creates gets the source's permission bits once its
+        // entries are in (until then its owner can write it): a private
+        // `sessions/` stays private whatever the umask. Not when an entry
+        // under it failed: it stays its owner's only, writable for the
+        // later start that retries that entry.
+        let failures = self.failed.len();
+        let created = match to.symlink_metadata() {
+            Ok(_) => None,
+            Err(_) => match self.create_dir(to) {
+                Ok(()) => from.metadata().ok().map(|meta| meta.permissions()),
+                Err(error) => return self.fail(from, error),
+            },
+        };
+        for entry in entries {
+            // A linked folder copied instead that turned out too big.
+            if self.budget.as_ref().is_some_and(|budget| budget.over) {
+                break;
+            }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    self.fail(from, error);
+                    continue;
+                }
+            };
+            let name = entry.file_name();
+            let text = name.to_string_lossy();
+            if text.ends_with(PARTIAL) || skip(depth, &text) {
+                continue;
+            }
+            let (source, dest) = (entry.path(), to.join(&name));
+            // Not followed: a link's own type (a junction is one on Windows).
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                Err(error) => {
+                    self.fail(&source, error);
+                    continue;
+                }
+            };
+            let missing = dest.symlink_metadata().is_err();
+            if kind.is_symlink() {
+                if missing {
+                    self.copy_link(root, &source, to, &dest, &text);
+                }
+            } else if kind.is_dir() {
+                // Something else where the folder goes (a file, a link the
+                // user made): never written through.
+                if missing || dest.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                    self.copy_missing(root, &source, &dest, depth + 1, skip);
+                }
+            } else if kind.is_file() {
+                if missing {
+                    self.copy_file(&source, to, &dest, &text);
+                }
+            } else if missing {
+                self.skip(&source, "not a file, folder or link (a socket or a pipe)");
+            }
+        }
+        if let Some(permissions) = created {
+            match self.failed.len() == failures {
+                true => keep_permissions(to, permissions),
+                false => self.private.push((to.to_path_buf(), from.to_path_buf())),
+            }
+        }
+    }
+
+    /// Create the folder `to` (and what it lies in), writable by its owner
+    /// only until its entries are in.
+    fn create_dir(&mut self, to: &Path) -> io::Result<()> {
+        std::fs::create_dir_all(to)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o700))?;
+        }
+        if let Some(parent) = to.parent() {
+            self.dirs.insert(parent.to_path_buf());
+        }
+        Ok(())
+    }
+
+    fn copy_file(&mut self, source: &Path, to: &Path, dest: &Path, name: &str) {
+        if let Some(budget) = &mut self.budget {
+            let size = source.metadata().map(|meta| meta.len()).unwrap_or(0);
+            if budget.over || budget.files == 0 || size > budget.bytes {
+                budget.over = true;
+                return;
+            }
+            budget.files -= 1;
+            budget.bytes -= size;
+        }
+        if let Err(error) = std::fs::create_dir_all(to) {
+            return self.fail(source, error);
+        }
+        let partial = to.join(format!("{name}{}", self.partial));
+        // `fs::copy` keeps the permission bits (0600 sign-ins stay private).
+        let copied = std::fs::copy(source, &partial)
+            .and_then(|_| sync_file(&partial))
+            .and_then(|()| std::fs::rename(&partial, dest));
+        match copied {
+            Ok(()) => self.wrote(dest),
+            Err(error) => {
+                let _ = std::fs::remove_file(&partial);
+                self.fail(source, error);
+            }
+        }
+    }
+
+    fn copy_link(&mut self, root: &Path, source: &Path, to: &Path, dest: &Path, name: &str) {
+        let target = match std::fs::read_link(source) {
+            Ok(target) => relinked(root, source, target),
+            Err(error) => return self.fail(source, error),
+        };
+        if let Err(error) = std::fs::create_dir_all(to) {
+            return self.fail(source, error);
+        }
+        let partial = to.join(format!("{name}{}", self.partial));
+        // A link a cut-off run left under the temporary name.
+        if partial.symlink_metadata().is_ok() {
+            let _ = std::fs::remove_file(&partial).or_else(|_| std::fs::remove_dir(&partial));
+        }
+        match create_link(source, &target, &partial).and_then(|()| std::fs::rename(&partial, dest))
+        {
+            Ok(()) => self.wrote(dest),
+            Err(error) => {
+                if partial.symlink_metadata().is_ok() {
+                    let _ =
+                        std::fs::remove_file(&partial).or_else(|_| std::fs::remove_dir(&partial));
+                }
+                if self.budget.is_some() {
+                    // Inside a linked folder copied instead: its own links
+                    // are never followed.
+                    self.skip(
+                        source,
+                        format!("a link the system refused to create: {error}"),
+                    );
+                } else if source.metadata().is_ok_and(|meta| meta.is_dir()) {
+                    self.copy_linked_folder(source, &partial, dest, &error);
+                } else {
+                    self.fail(source, error);
+                }
+            }
+        }
+    }
+
+    /// The system refused to recreate `source`, a link to a folder (Windows
+    /// without Developer Mode): copy that folder's content to `dest` instead,
+    /// through `partial` (renamed into place once complete), not following
+    /// the links inside it, and at most [`LINK_COPY_FILES`] files and
+    /// [`LINK_COPY_BYTES`]; a larger folder is left out. Either way it is
+    /// recorded in `skipped`.
+    fn copy_linked_folder(
+        &mut self,
+        source: &Path,
+        partial: &Path,
+        dest: &Path,
+        refused: &io::Error,
+    ) {
+        // What a cut-off run left under the temporary name: only its copy.
+        if partial.symlink_metadata().is_ok() {
+            let _ = std::fs::remove_dir_all(partial);
+        }
+        let before = (self.copied.len(), self.failed.len(), self.skipped.len());
+        self.budget = Some(Budget {
+            files: LINK_COPY_FILES,
+            bytes: LINK_COPY_BYTES,
+            over: false,
+        });
+        self.copy_missing(source, source, partial, 0, &|_, _| false);
+        let over = self.budget.take().is_some_and(|budget| budget.over);
+        let placed = match over {
+            true => Err(None),
+            false => std::fs::rename(partial, dest).map_err(Some),
+        };
+        // The folders filled under `partial` are flushed where they end up
+        // (or not at all, once it is removed).
+        let filled: Vec<PathBuf> = self
+            .dirs
+            .iter()
+            .filter(|dir| dir.starts_with(partial))
+            .cloned()
+            .collect();
+        for dir in filled {
+            self.dirs.remove(&dir);
+            if placed.is_ok()
+                && let Ok(rest) = dir.strip_prefix(partial)
+            {
+                self.dirs.insert(dest.join(rest));
+            }
+        }
+        self.private
+            .retain_mut(|(dir, _)| match dir.strip_prefix(partial) {
+                Ok(rest) if placed.is_ok() => {
+                    *dir = dest.join(rest);
+                    true
+                }
+                Ok(_) => false,
+                Err(_) => true,
+            });
+        match placed {
+            Ok(()) => {
+                for copied in &mut self.copied[before.0..] {
+                    if let Ok(rest) = copied.strip_prefix(partial) {
+                        *copied = dest.join(rest);
+                    }
+                }
+                if let Some(parent) = dest.parent() {
+                    self.dirs.insert(parent.to_path_buf());
+                }
+                self.skip(
+                    source,
+                    format!("a link the system refused to create ({refused}): the folder it names was copied instead"),
+                );
+            }
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(partial);
+                self.copied.truncate(before.0);
+                self.failed.truncate(before.1);
+                self.skipped.truncate(before.2);
+                match error {
+                    Some(error) => self.fail(source, error),
+                    None => self.skip(
+                        source,
+                        format!(
+                            "a link the system refused to create ({refused}), to a folder of more than {LINK_COPY_FILES} files or {} MiB",
+                            LINK_COPY_BYTES >> 20
+                        ),
+                    ),
+                }
+            }
+        }
+    }
+
+    /// Flush the folders that changed, give the folders kept private the
+    /// source's permission bits once nothing under them is retried any
+    /// more, then write the marker (last) and report.
+    fn finish(mut self, from: &HomeLayout) -> io::Result<Migration> {
+        for dir in &self.dirs {
+            sync_dir(dir);
+        }
+        let failed = &self.failed;
+        self.private.retain(|(dir, source)| {
+            if failed
+                .iter()
+                .any(|f| f.retried() && f.path.starts_with(source))
+            {
+                return true;
+            }
+            // Gone from the old home: it stays private.
+            if let Ok(meta) = source.metadata() {
+                keep_permissions(dir, meta.permissions());
+            }
+            false
+        });
+        let private: Vec<Value> = (self.private.iter())
+            .map(|(dir, source)| json!({"path": text_of(dir), "source": text_of(source)}))
+            .collect();
+        let failed: Vec<Value> = self
+            .given_up
+            .iter()
+            .chain(&self.failed)
+            .map(Failure::to_json)
+            .collect();
+        let skipped: Vec<Value> = self
+            .skipped_before
+            .iter()
+            .cloned()
+            .chain(
+                self.skipped
+                    .iter()
+                    .map(|(path, why)| json!({"path": text_of(path), "why": why})),
+            )
+            .collect();
+        let marker = json!({
+            "agent": text_of(&from.agent),
+            "config": text_of(&from.config),
+            "launcherConfig": text_of(&from.launcher_config),
+            "failed": failed,
+            "skipped": skipped,
+            "setUp": self.set_up,
+            "private": private,
+        });
+        write_atomically(&self.home.join(MARKER), marker.to_string().as_bytes())?;
+        sync_dir(&self.home);
+        Ok(Migration {
+            copied: self.copied,
+            failed: self
+                .failed
+                .into_iter()
+                .map(|failure| (failure.path, failure.error))
+                .collect(),
+            skipped: self.skipped,
+            already_done: false,
+        })
+    }
+}
+
+/// Give a folder the source's permission bits (Unix; Windows folders have
+/// none that matter here).
+fn keep_permissions(dir: &Path, permissions: std::fs::Permissions) {
+    #[cfg(unix)]
+    let _ = std::fs::set_permissions(dir, permissions);
+    #[cfg(not(unix))]
+    let _ = (dir, permissions);
+}
+
+/// The target a link copied from `source` (under `root`) gets: unchanged
+/// when absolute or when, relative, it stays inside `root` (it then names
+/// the copy); else the absolute path it resolved to, so it still names the
+/// same place.
+fn relinked(root: &Path, source: &Path, target: PathBuf) -> PathBuf {
+    if target.is_absolute() {
+        return target;
+    }
+    let base = source.parent().unwrap_or(root);
+    let resolved = lexical(&base.join(&target));
+    match resolved.starts_with(lexical(root)) {
+        true => target,
+        false => resolved,
+    }
+}
+
+/// `path` with `.` and `..` resolved by name (links aren't followed).
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The tests' stand-in for a system that refuses links.
+    static REFUSE_LINKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`make_link`], or (tests) the refusal of a system without the right.
+fn create_link(source: &Path, target: &Path, at: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if REFUSE_LINKS.get() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "a required privilege is not held by the client",
+        ));
+    }
+    make_link(source, target, at)
+}
+
+/// A link at `at` naming `target`, of the same kind as `source` (a file or
+/// a folder link on Windows; a junction becomes a folder link).
+#[cfg(unix)]
+fn make_link(_source: &Path, target: &Path, at: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(target, at)
+}
+
+#[cfg(windows)]
+fn make_link(source: &Path, target: &Path, at: &Path) -> io::Result<()> {
+    use std::os::windows::fs::FileTypeExt;
+    let folder = std::fs::symlink_metadata(source)?
+        .file_type()
+        .is_symlink_dir();
+    match folder {
+        true => std::os::windows::fs::symlink_dir(target, at),
+        false => std::os::windows::fs::symlink_file(target, at),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn make_link(_source: &Path, _target: &Path, _at: &Path) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+/// Flush a written file to disk. Windows flushes only through a writable
+/// handle, which a read-only copy refuses: best effort there.
+fn sync_file(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        if let Ok(file) = File::options().write(true).open(path) {
+            let _ = file.sync_all();
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        File::open(path)?.sync_all()
+    }
+}
+
+/// Flush a folder's entries (best effort; Windows can't open a folder as a
+/// file and commits renames itself).
+fn sync_dir(dir: &Path) {
+    #[cfg(not(windows))]
+    if let Ok(dir) = File::open(dir) {
+        let _ = dir.sync_all();
+    }
+    #[cfg(windows)]
+    let _ = dir;
+}
+
+/// Node's `realpath` of a home, as the launcher keys `provisioned`.
+fn home_key(dir: &Path) -> String {
+    dunce::canonicalize(dir)
+        .unwrap_or_else(|_| dunce::simplified(dir).to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn read_json(path: &Path) -> Option<Value> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// Put `from`'s `provisioned` record into `to`'s launcher config under the
+/// new agent dir's key, when it has none: true when written. A new config
+/// that isn't a JSON object is left alone; an old one that is missing or
+/// isn't JSON has no record, one that can't be read is an error.
+fn copy_provisioned(from: &HomeLayout, to: &HomeLayout) -> io::Result<bool> {
+    let source = match std::fs::read(&from.launcher_config) {
+        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+            Ok(source) => source,
+            Err(_) => return Ok(false),
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let keys = [
+        home_key(&from.agent),
+        dunce::simplified(&from.agent)
+            .to_string_lossy()
+            .into_owned(),
+    ];
+    let Some(entry) = keys
+        .iter()
+        .find_map(|key| source.get("provisioned")?.get(key))
+        .filter(|entry| entry.is_object())
+        .cloned()
+    else {
+        return Ok(false);
+    };
+    let mut config = match std::fs::read(&to.launcher_config) {
+        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+            Ok(Value::Object(config)) => config,
+            _ => return Ok(false),
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Map::new(),
+        Err(error) => return Err(error),
+    };
+    std::fs::create_dir_all(&to.agent)?;
+    let key = home_key(&to.agent);
+    let provisioned = config
+        .entry("provisioned")
+        .or_insert_with(|| Value::Object(Map::new()));
+    let Some(provisioned) = provisioned.as_object_mut() else {
+        return Ok(false);
+    };
+    if provisioned.contains_key(&key) {
+        return Ok(false);
+    }
+    provisioned.insert(key, entry);
+    let text = serde_json::to_string_pretty(&Value::Object(config))?;
+    write_atomically(&to.launcher_config, format!("{text}\n").as_bytes())?;
+    Ok(true)
+}
+
+/// A temporary-name suffix no other run uses: this process's id and a
+/// count, ending in [`PARTIAL`] (which every copy skips).
+fn unique_suffix() -> String {
+    static RUNS: AtomicU64 = AtomicU64::new(0);
+    let run = RUNS.fetch_add(1, Ordering::Relaxed);
+    format!(".{}-{run}{PARTIAL}", std::process::id())
+}
+
+/// The temporary file [`write_atomically`] writes `path` through.
+fn partial_name(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    path.with_file_name(format!("{name}{}", unique_suffix()))
+}
+
+/// Write `path` through a temporary file, flushed and renamed over it.
+fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let partial = partial_name(path);
+    std::fs::write(&partial, bytes)?;
+    sync_file(&partial)?;
+    std::fs::rename(&partial, path)
+}
+
+/// The conversation a restored tab resumes (`--session <path>`): its copy in
+/// the embedded Shell's home when `path` is in the sessions folder of the
+/// home it was migrated from and the copy exists; else `path`. The
+/// migration is run (or waited for) first, so a tab built before it ended
+/// never resumes the old copy while the new one is on its way.
+pub fn migrated_session(path: &Path) -> PathBuf {
+    match embedded_layout() {
+        Some(to) => migrated_session_from(&crate::home::previous_layout(), &to, path),
+        None => path.to_path_buf(),
+    }
+}
+
+/// [`migrated_session`] from the home `from` into `to`.
+pub fn migrated_session_from(from: &HomeLayout, to: &HomeLayout, path: &Path) -> PathBuf {
+    if let Err(error) = reported(migrate(from, to, LOCK_WAIT, false)) {
+        eprintln!("could not copy the previous Gentle Shell home: {error}");
+    }
+    migrated_session_in(to, path)
+}
+
+/// The agent dir the home `to` was filled from, once its migration ended
+/// (whether or not that home existed).
+pub fn migrated_from(to: &HomeLayout) -> Option<PathBuf> {
+    let marker = read_json(&to.launcher_config.parent()?.join(MARKER))?;
+    Some(PathBuf::from(marker.get("agent")?.as_str()?))
+}
+
+/// Whether the home `to` was filled from one set up then (its settings
+/// listed gentle-engram, or it had a setup record), as its migration
+/// recorded it: the previous home is never read again here (it may be gone
+/// or changed since). Unknown says no: a marker written before that was
+/// recorded, or a run that couldn't read the old settings or launcher
+/// config, until a later start reads them (while that home is there; see
+/// the retries in the module docs).
+pub fn migrated_set_up(to: &HomeLayout) -> bool {
+    let marker = to.launcher_config.parent().map(|home| home.join(MARKER));
+    marker
+        .and_then(|marker| read_json(&marker))
+        .is_some_and(|m| m["setUp"] == true)
+}
+
+/// [`migrated_set_up`] for the embedded Gentle Shell's home, when it is
+/// the one chosen.
+pub fn embedded_migrated_set_up() -> bool {
+    embedded_layout().is_some_and(|to| migrated_set_up(&to))
+}
+
+/// Append to `copy`, a conversation's copy, the complete lines its source
+/// gained since it was copied (a tab resumed the source while the
+/// migration ran elsewhere, or the user's own `gentle-shell` went on with
+/// it): only when `copy` is exactly how `source` begins, so nothing the copy
+/// has is ever lost or reordered. A line still being written stays out.
+/// Appending (no rename) keeps the copy's own file and permission bits, and
+/// a cut-off append still begins `source`, so the next resume completes it.
+/// When there is nothing to append (the copy went on by itself, or no new
+/// line is complete), that is remembered for the process with both files'
+/// sizes and modification times, so later resumes don't read both whole
+/// again until one of them changes.
+fn catch_up(source: &Path, copy: &Path) -> io::Result<()> {
+    use std::io::Write;
+    let (Ok(old), Ok(new)) = (source.metadata(), copy.metadata()) else {
+        return Ok(());
+    };
+    if old.len() <= new.len() {
+        return Ok(());
+    }
+    let key = (source.to_path_buf(), copy.to_path_buf());
+    let stamps = (stamp(&old), stamp(&new));
+    let settled = || {
+        SETTLED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), stamps);
+    };
+    if SETTLED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .is_some_and(|known| *known == stamps)
+    {
+        return Ok(());
+    }
+    let (old, new) = (std::fs::read(source)?, std::fs::read(copy)?);
+    let Some(end) = old.iter().rposition(|&byte| byte == b'\n') else {
+        settled();
+        return Ok(());
+    };
+    let complete = &old[..=end];
+    if complete.len() <= new.len() || !complete.starts_with(&new) {
+        settled();
+        return Ok(());
+    }
+    let mut file = File::options().append(true).open(copy)?;
+    file.write_all(&complete[new.len()..])?;
+    file.sync_all()
+}
+
+/// A file's size and modification time.
+type Stamp = (u64, Option<SystemTime>);
+
+fn stamp(meta: &std::fs::Metadata) -> Stamp {
+    (meta.len(), meta.modified().ok())
+}
+
+/// The conversations (old file, copy) [`catch_up`] found nothing to append
+/// to, with both stamps then.
+static SETTLED: Mutex<BTreeMap<(PathBuf, PathBuf), (Stamp, Stamp)>> = Mutex::new(BTreeMap::new());
+
+/// [`migrated_session`] for the home `to`.
+pub fn migrated_session_in(to: &HomeLayout, path: &Path) -> PathBuf {
+    let Some(agent) = migrated_from(to) else {
+        return path.to_path_buf();
+    };
+    let old = agent.join("sessions");
+    let new = to.agent.join("sessions");
+    let olds = [Some(old.clone()), dunce::canonicalize(&old).ok()];
+    let paths = [Some(path.to_path_buf()), dunce::canonicalize(path).ok()];
+    for base in olds.iter().flatten() {
+        for candidate in paths.iter().flatten() {
+            if let Ok(rest) = candidate.strip_prefix(base) {
+                let copy = new.join(rest);
+                if copy.is_file() {
+                    if let Err(error) = catch_up(candidate, &copy) {
+                        eprintln!(
+                            "could not bring {} up to date from the previous Gentle Shell home: {error}",
+                            copy.display()
+                        );
+                    }
+                    return copy;
+                }
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two runs in one process without the lock (a file system that can't
+    /// lock) never write the same temporary file, and the copy skips both.
+    #[test]
+    fn unlocked_runs_in_one_process_get_their_own_temporary_names() {
+        let home = Path::new("home");
+        let (a, b) = (Run::new(home, false), Run::new(home, false));
+        assert_ne!(a.partial, b.partial);
+        assert!(a.partial.ends_with(PARTIAL) && b.partial.ends_with(PARTIAL));
+        assert!(a.partial.contains(&std::process::id().to_string()));
+        let (a, b) = (
+            partial_name(Path::new("config.json")),
+            partial_name(Path::new("config.json")),
+        );
+        assert_ne!(a, b);
+        assert!(a.to_string_lossy().ends_with(PARTIAL));
+    }
+
+    #[cfg(unix)]
+    /// A fresh folder of its own under the system temp folder.
+    struct Scratch(PathBuf);
+
+    #[cfg(unix)]
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("pi-rpc-migrate-unit-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn layout(&self, home: &str) -> HomeLayout {
+            let home = self.0.join(home);
+            HomeLayout {
+                agent: home.join("agent"),
+                config: home.join("gentle-ai"),
+                launcher_config: home.join("config.json"),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// Where the system refuses links (Windows without Developer Mode), a
+    /// linked folder (a skill in a working repository) is copied instead,
+    /// without following the links inside it, and only up to a size: a
+    /// larger one is left out. Both are recorded; nothing is half there.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_link_the_system_refuses_is_copied_instead() {
+        use std::os::unix::fs::symlink;
+        let scratch = Scratch::new("refused-links");
+        let (old, new) = (scratch.layout("old"), scratch.layout("new"));
+        let repo = scratch.0.join("repo");
+        write(&repo.join("SKILL.md"), "skill");
+        write(&repo.join("docs/a.md"), "a");
+        symlink("SKILL.md", repo.join("alias.md")).unwrap();
+        let huge = scratch.0.join("huge");
+        for i in 0..=LINK_COPY_FILES {
+            write(&huge.join(format!("f{i}")), "x");
+        }
+        std::fs::create_dir_all(old.agent.join("skills")).unwrap();
+        symlink(&repo, old.agent.join("skills/mine")).unwrap();
+        symlink(&huge, old.agent.join("skills/huge")).unwrap();
+        write(&old.agent.join("prompts/base.md"), "base");
+        symlink("base.md", old.agent.join("prompts/alias.md")).unwrap();
+
+        REFUSE_LINKS.set(true);
+        let migration = migrate_home(&old, &new);
+        REFUSE_LINKS.set(false);
+        let migration = migration.unwrap();
+
+        let mine = new.agent.join("skills/mine");
+        assert!(mine.symlink_metadata().unwrap().is_dir());
+        assert_eq!(
+            std::fs::read_to_string(mine.join("SKILL.md")).unwrap(),
+            "skill"
+        );
+        assert_eq!(
+            std::fs::read_to_string(mine.join("docs/a.md")).unwrap(),
+            "a"
+        );
+        assert!(migration.copied.contains(&mine.join("SKILL.md")));
+        // The link inside is never followed.
+        assert!(mine.join("alias.md").symlink_metadata().is_err());
+        let skipped = |path: &Path| migration.skipped.iter().any(|(p, _)| p == path);
+        assert!(
+            skipped(&old.agent.join("skills/mine")),
+            "{:?}",
+            migration.skipped
+        );
+        assert!(skipped(&old.agent.join("skills/mine/alias.md")));
+        // Too big: left out whole, with no temporary folder behind.
+        assert!(new.agent.join("skills/huge").symlink_metadata().is_err());
+        assert!(skipped(&old.agent.join("skills/huge")));
+        assert!(
+            !migration
+                .copied
+                .iter()
+                .any(|p| p.to_string_lossy().contains("huge"))
+        );
+        let left: Vec<_> = std::fs::read_dir(new.agent.join("skills"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["mine"]);
+        // A file link can't be copied that way: recorded as failed.
+        assert!(
+            migration
+                .failed
+                .iter()
+                .any(|(p, _)| p == &old.agent.join("prompts/alias.md")),
+            "{:?}",
+            migration.failed
+        );
+        let marker = read_json(&new.launcher_config.with_file_name(MARKER)).unwrap();
+        assert!(marker["skipped"].to_string().contains("mine"), "{marker}");
+    }
+
+    /// The folders a linked folder copied instead fills are flushed where
+    /// they end up, not under the temporary name they were filled under.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_folder_copied_instead_is_flushed_where_it_ends_up() {
+        let scratch = Scratch::new("refused-dirs");
+        let (old, new) = (scratch.layout("old"), scratch.layout("new"));
+        let repo = scratch.0.join("repo");
+        write(&repo.join("docs/a.md"), "a");
+        std::fs::create_dir_all(old.agent.join("skills")).unwrap();
+        std::os::unix::fs::symlink(&repo, old.agent.join("skills/mine")).unwrap();
+        let mut run = Run::new(new.launcher_config.parent().unwrap(), true);
+        run.tree = AGENT_TREE;
+        REFUSE_LINKS.set(true);
+        run.copy_tree(&old.agent, &new.agent, &agent_skip);
+        REFUSE_LINKS.set(false);
+        let mine = new.agent.join("skills/mine");
+        assert!(mine.join("docs/a.md").is_file());
+        assert!(run.dirs.contains(&mine.join("docs")), "{:?}", run.dirs);
+        assert!(run.dirs.contains(&mine), "{:?}", run.dirs);
+        assert!(
+            run.dirs.contains(&new.agent.join("skills")),
+            "{:?}",
+            run.dirs
+        );
+        assert!(
+            run.dirs
+                .iter()
+                .all(|dir| !dir.to_string_lossy().contains(PARTIAL)),
+            "{:?}",
+            run.dirs
+        );
+    }
+
+    /// A copy that went on by itself (it is no longer how the old file
+    /// begins) is read once: the next resumes don't read both files again
+    /// until one of them changes.
+    #[cfg(unix)]
+    #[test]
+    fn a_diverged_copy_is_not_read_again_until_it_changes() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = Scratch::new("diverged");
+        let (source, copy) = (scratch.0.join("old.jsonl"), scratch.0.join("new.jsonl"));
+        write(&source, "a\nb\nc\n");
+        write(&copy, "a\nx\n");
+        assert!(catch_up(&source, &copy).is_ok());
+        // Unreadable now: a resume that read it again would fail.
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o200)).unwrap();
+        if std::fs::read(&source).is_ok() {
+            eprintln!("skipped: running as root, chmod 200 is readable");
+            return;
+        }
+        assert!(catch_up(&source, &copy).is_ok());
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "a\nx\n");
+        // The old file changed: it is read again.
+        let mut file = File::options().append(true).open(&source).unwrap();
+        file.write_all(b"d\n").unwrap();
+        drop(file);
+        assert!(catch_up(&source, &copy).is_err());
+    }
+
+    /// A file system without locks (an NFS mount without lockd: `ENOLCK`)
+    /// runs the migration without the lock, like one that says unsupported;
+    /// a real error still stops it.
+    #[test]
+    fn missing_lock_support_is_not_an_error() {
+        assert!(locks_unsupported(&io::Error::from(
+            io::ErrorKind::Unsupported
+        )));
+        #[cfg(target_os = "linux")]
+        {
+            assert!(locks_unsupported(&io::Error::from_raw_os_error(37)));
+            assert!(locks_unsupported(&io::Error::from_raw_os_error(95)));
+            assert!(!locks_unsupported(&io::Error::from_raw_os_error(13)));
+        }
+        assert!(!locks_unsupported(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+    }
+}

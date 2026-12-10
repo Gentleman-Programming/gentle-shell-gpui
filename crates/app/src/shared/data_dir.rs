@@ -6,20 +6,75 @@
 //! settings) while Gentle Shell, its homes and sign-ins stay the real ones,
 //! which is how a pull request is tried without setting providers up again
 //! (docs/development.md, Isolated testing).
+//!
+//! With the Gentle Shell shipped inside the app (`shell/`), its homes live
+//! in `<this folder>/shell`: `pi_rpc` finds this folder with the same
+//! function ([`pi_rpc::data_dir`]), and the `gentle-shell-server` this app
+//! starts inherits the variable, so an isolated copy gets a Gentle Shell
+//! home of its own (docs/integrations.md, Homes).
 
 use std::path::PathBuf;
 
-const OVERRIDE: &str = "GENTLE_SHELL_GPUI_DATA_DIR";
-
 /// Whether this build runs as an isolated copy (`GENTLE_SHELL_GPUI_DATA_DIR`).
 pub fn overridden() -> bool {
-    std::env::var_os(OVERRIDE).is_some_and(|dir| !dir.is_empty())
+    pi_rpc::data_dir::overridden()
 }
 
 /// The app's folder; `None` when the system has no data directory.
 pub fn app() -> Option<PathBuf> {
-    match std::env::var_os(OVERRIDE) {
-        Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
-        _ => dirs::data_dir().map(|dir| dir.join("gentle-shell-gpui")),
+    pi_rpc::data_dir::app()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    /// Set in the copies of [`the_app_folder_is_the_one_it_always_was`]
+    /// it runs without `HOME`.
+    const CHILD: &str = "GENTLE_SHELL_GPUI_DATA_DIR_TEST_CHILD";
+
+    /// What the app's folder was before `pi_rpc` found it: the override,
+    /// else `dirs::data_dir()`'s `gentle-shell-gpui`.
+    fn previous() -> Option<PathBuf> {
+        match std::env::var_os(pi_rpc::data_dir::OVERRIDE) {
+            Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
+            _ => dirs::data_dir().map(|dir| dir.join("gentle-shell-gpui")),
+        }
+    }
+
+    /// S24: one way to find the app's folder, the one the app always had
+    /// (`dirs`), also with `HOME` unset or empty (then the user database).
+    #[test]
+    fn the_app_folder_is_the_one_it_always_was() {
+        assert_eq!(super::app(), previous());
+        assert_eq!(pi_rpc::data_dir::system_data_dir(), dirs::data_dir());
+        if !cfg!(unix) || std::env::var_os(CHILD).is_some() {
+            return;
+        }
+        for home in [None, Some("")] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "shared::data_dir::tests::the_app_folder_is_the_one_it_always_was",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1");
+            match home {
+                Some(home) => {
+                    command.env("HOME", home);
+                }
+                None => {
+                    std::process::Command::env_remove(&mut command, "HOME");
+                }
+            }
+            let out = command.output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "HOME={home:?}: {stdout}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }

@@ -9,6 +9,7 @@ use std::path::Path;
 
 use super::super::snapshot::{Probed, Snapshot, probe, read_snapshot};
 use crate::features::updates::UpdateOffer;
+use crate::features::updates::status::Updater;
 
 /// The configuration files, from the homes the launcher uses.
 pub(in crate::features::settings) fn read_files(cwd: &Path) -> Snapshot {
@@ -48,6 +49,8 @@ pub(in crate::features::settings) fn probe_launcher(cwd: &Path) -> Probed {
     probed.managed = spec
         .as_ref()
         .is_some_and(pi_rpc::LaunchSpec::managed_by_gentle_ai);
+    // The Gentle Shell shipped in the app: the app's update replaces it.
+    probed.embedded = spec.as_ref().is_some_and(pi_rpc::LaunchSpec::embedded);
     probed
 }
 
@@ -60,15 +63,15 @@ pub(in crate::features::settings) fn claude_code(
         .flatten()
 }
 
-/// A newer Gentle Shell (the npm path, only when gentle-ai doesn't manage
-/// it and the active tab's Shell doesn't report its update status) and a
-/// newer Engram.
+/// A newer Gentle Shell (the npm path, only when neither gentle-ai nor the
+/// app updates it and the active tab's Shell doesn't report its update
+/// status) and a newer Engram.
 pub(in crate::features::settings) fn check_updates(
     versions: &[String],
-    managed: bool,
+    updater: Updater,
     npm_updates: bool,
 ) -> (Option<UpdateOffer>, Option<UpdateOffer>) {
-    let update = if !managed && npm_updates {
+    let update = if asks_npm(updater, npm_updates) {
         crate::features::updates::current_from_versions(versions)
             .and_then(crate::features::updates::check)
     } else {
@@ -77,4 +80,26 @@ pub(in crate::features::settings) fn check_updates(
     let engram = crate::features::setup::engram_version()
         .and_then(|v| crate::features::updates::engram::check(&v));
     (update, engram)
+}
+
+/// The npm registry is asked for a newer Gentle Shell only for one its own
+/// launcher updates, when the active tab's Shell doesn't report its status.
+fn asks_npm(updater: Updater, npm_updates: bool) -> bool {
+    updater == Updater::Itself && npm_updates
+}
+
+#[cfg(test)]
+mod tests {
+    use super::asks_npm;
+    use crate::features::updates::status::Updater;
+
+    /// S14: neither gentle-ai's install nor the app's own `shell/` is
+    /// offered an npm update.
+    #[test]
+    fn only_a_self_updating_shell_asks_npm() {
+        assert!(asks_npm(Updater::Itself, true));
+        assert!(!asks_npm(Updater::Itself, false));
+        assert!(!asks_npm(Updater::GentleAi, true));
+        assert!(!asks_npm(Updater::App, true));
+    }
 }

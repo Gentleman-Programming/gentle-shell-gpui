@@ -9,7 +9,7 @@ use super::probe::{
     Version, capture, go_version, output_of, parse_version, run_logged, show_version,
 };
 use super::{
-    Fix, Log, MIN_GENTLE_SHELL, MIN_GO, MIN_PI, Status, Words, prefix_bin, refresh_paths,
+    Fix, Log, MIN_GENTLE_SHELL, MIN_GO, MIN_PI, Need, Status, Words, prefix_bin, refresh_paths,
     toolchain_dir, user_home,
 };
 
@@ -71,6 +71,9 @@ pub fn check_gentle_shell(launcher: &Result<Launcher, String>, words: &Words) ->
         }
     };
     let Some(version) = &launcher.version else {
+        if launcher.spec.embedded() {
+            return (Status::Failed(embedded_broken(launcher, words)), Fix::None);
+        }
         let stderr = pi_rpc::version_stderr(&launcher.spec);
         return (
             Status::Failed(gentle_core::setup::failed_version(
@@ -81,7 +84,28 @@ pub fn check_gentle_shell(launcher: &Result<Launcher, String>, words: &Words) ->
             Fix::Auto,
         );
     };
-    launcher_status(version, words)
+    let (status, fix) = launcher_status(version, words);
+    // The app's update replaces the Gentle Shell shipped in it.
+    let fix = if launcher.spec.embedded() {
+        Fix::None
+    } else {
+        fix
+    };
+    (status, fix)
+}
+
+/// A Gentle Shell shipped in the app that doesn't answer `--version`: the
+/// app is what repairs it (reinstalled or updated), never its launcher or
+/// the Gentle Shell installer; its own error follows.
+fn embedded_broken(launcher: &Launcher, words: &Words) -> String {
+    let stderr = pi_rpc::version_stderr(&launcher.spec);
+    format!(
+        "{} {}",
+        words.shell_embedded_broken,
+        gentle_core::setup::failed_version(&launcher.spec.launcher, stderr.as_deref(), &|key| {
+            words.text(key)
+        })
+    )
 }
 
 /// What a launcher's `--version` says about it: Pi next to it, Pi's floor,
@@ -203,6 +227,13 @@ fn installation_action(
 }
 
 fn install_found(found: Option<Launcher>, log: &Log, words: &Words) -> Result<(), String> {
+    // Never a second copy beside, or an upgrade of, the Shell in the app.
+    if let Some(launcher) = found.as_ref().filter(|l| l.spec.embedded()) {
+        return Err(match launcher.version {
+            Some(_) => words.shell_embedded.clone(),
+            None => embedded_broken(launcher, words),
+        });
+    }
     match (installation_action(found.as_ref(), words)?, found.as_ref()) {
         (gentle_core::setup::InstallAction::Upgrade, Some(launcher)) => {
             return upgrade_gentle_shell(&launcher.spec, log, words);
@@ -257,6 +288,9 @@ fn install_found(found: Option<Launcher>, log: &Log, words: &Words) -> Result<()
 /// `gentle-shell upgrade` along the launcher's own channel, then the same
 /// check again against the launcher the app resolves now.
 fn upgrade_gentle_shell(spec: &pi_rpc::LaunchSpec, log: &Log, words: &Words) -> Result<(), String> {
+    if spec.embedded() {
+        return Err(words.shell_embedded.clone());
+    }
     log(format!(
         "{} {} {}",
         words.shell_upgrading_prefix,
@@ -372,11 +406,35 @@ pub fn settings_list(settings: &Value, name: &str) -> bool {
 }
 
 pub fn check_setup(launcher: &Result<Launcher, String>, words: &Words) -> (Status, Fix) {
+    let embedded = launcher.as_ref().is_ok_and(|l| l.spec.embedded());
+    let migrated_set_up = embedded && pi_rpc::embedded_migrated_set_up();
+    check_setup_in(
+        launcher,
+        words,
+        &pi_rpc::launcher_config_path(),
+        migrated_set_up,
+    )
+}
+
+/// [`check_setup`] with the launcher config at `config` and, for the
+/// embedded Shell, whether its migration recorded the home it came from as
+/// set up (`pi_rpc::embedded_migrated_set_up`).
+pub fn check_setup_in(
+    launcher: &Result<Launcher, String>,
+    words: &Words,
+    config: &Path,
+    migrated_set_up: bool,
+) -> (Status, Fix) {
     let Some((launcher, version)) = launcher
         .as_ref()
         .ok()
         .and_then(|l| Some((l, l.version.as_ref()?)))
     else {
+        if let Ok(launcher) = launcher
+            && launcher.spec.embedded()
+        {
+            return (Status::Failed(embedded_broken(launcher, words)), Fix::None);
+        }
         return (Status::Missing(words.setup_needs_shell.clone()), Fix::Auto);
     };
     let home = version
@@ -397,19 +455,61 @@ pub fn check_setup(launcher: &Result<Launcher, String>, words: &Words) -> (Statu
             )
         };
     }
-    let config = read_json(&pi_rpc::launcher_config_path()).unwrap_or(Value::Null);
+    let config = read_json(config).unwrap_or(Value::Null);
     let root = pi_rpc::gentle_pi_root(&launcher.spec);
     let pin = gentle_ai_pin(root.as_deref());
-    match marker_state(
+    let marker = marker_state(
         &config,
         &home_key(&home),
         pin.as_deref(),
         &version.gentle_shell,
-    ) {
+    );
+    let marker = match launcher.spec.embedded() {
+        // Its home came from one the user had set up (as the migration
+        // recorded it; that home may be gone since) and brought its
+        // packages (the `--link` setup criterion above). A new user's
+        // setup, cut short after it listed gentle-engram, isn't done.
+        true => embedded_marker(
+            marker,
+            migrated_set_up && lists_package(&home, "gentle-engram"),
+        ),
+        false => marker,
+    };
+    marker_row(marker, pin.as_deref(), &version.gentle_shell, words)
+}
+
+/// The embedded Shell's marker: a home with no record that was migrated
+/// from one set up by the previous install (`check_setup_in`; a `--link`
+/// home records nothing) was set up, by an older gentle-pi.
+pub fn embedded_marker(marker: Marker, migrated_set_up: bool) -> Marker {
+    match marker {
+        Marker::Missing if migrated_set_up => Marker::StaleGentlePi { recorded: None },
+        marker => marker,
+    }
+}
+
+/// Whether the Setup row in `status` holds up onboarding. The embedded
+/// Shell's gentle-pi is the one the app ships, so a home set up before (by
+/// the previous install it was migrated from, or by the app's previous
+/// version) is outdated after every app update that moves it; the launcher
+/// brings it up to date by itself when the first agent starts (its
+/// `needsProvisioning`, which [`marker_state`] mirrors), so it can wait
+/// like any recommended step. A home never set up stays required.
+pub fn setup_need(embedded: bool, status: &Status) -> Need {
+    match (embedded, status) {
+        (true, Status::Outdated(_)) => Need::Recommended,
+        _ => Need::Required,
+    }
+}
+
+/// The Setup row for `marker`, with gentle-ai's `pin` and the `installed`
+/// gentle-pi.
+fn marker_row(marker: Marker, pin: Option<&str>, installed: &str, words: &Words) -> (Status, Fix) {
+    match marker {
         Marker::Match { at } => (
             Status::Ok(format!(
                 "Gentle AI {} {} {}",
-                pin.as_deref().unwrap_or(&words.setup_companion),
+                pin.unwrap_or(&words.setup_companion),
                 words.setup_set_up_at,
                 at.get(..10).unwrap_or(&at)
             )),
@@ -430,7 +530,7 @@ pub fn check_setup(launcher: &Result<Launcher, String>, words: &Words) -> (Statu
                 "{} {}; {} {}",
                 words.setup_stale_gentle_pi,
                 recorded.as_deref().unwrap_or(&words.setup_older_version),
-                version.gentle_shell,
+                installed,
                 words.setup_is_installed
             )),
             Fix::Auto,
@@ -496,6 +596,13 @@ mod tests {
 
     impl BrokenLauncher {
         fn new() -> Self {
+            Self::failing_with(
+                "no active Gentle Shell version; run the Gentle Shell installer again.",
+            )
+        }
+
+        /// A launcher whose `--version` prints `gentle-shell: <error>` and fails.
+        fn failing_with(error: &str) -> Self {
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -509,9 +616,13 @@ mod tests {
                 "gentle-shell"
             });
             let script = if cfg!(windows) {
-                "@echo off\r\nrem gentle-shell bundled launcher (generated; do not edit)\r\necho gentle-shell: no active Gentle Shell version; run the Gentle Shell installer again. 1>&2\r\nexit /b 1\r\n"
+                format!(
+                    "@echo off\r\nrem gentle-shell bundled launcher (generated; do not edit)\r\necho gentle-shell: {error} 1>&2\r\nexit /b 1\r\n"
+                )
             } else {
-                "#!/bin/sh\n# gentle-shell bundled launcher (generated; do not edit)\necho 'gentle-shell: no active Gentle Shell version; run the Gentle Shell installer again.' >&2\nexit 1\n"
+                format!(
+                    "#!/bin/sh\n# gentle-shell bundled launcher (generated; do not edit)\necho 'gentle-shell: {error}' >&2\nexit 1\n"
+                )
             };
             std::fs::write(&path, script).unwrap();
             #[cfg(unix)]
@@ -534,6 +645,18 @@ mod tests {
                 },
                 version: None,
             }
+        }
+
+        /// The same broken launcher, as the Gentle Shell shipped in the app.
+        fn embedded(&self) -> Launcher {
+            let mut launcher = self.launcher();
+            launcher.spec.bundled = Some(pi_rpc::BundledInstall {
+                node: self.path.clone(),
+                package: self.dir.clone(),
+                managed: false,
+                embedded: true,
+            });
+            launcher
         }
     }
 
@@ -578,6 +701,65 @@ mod tests {
         );
         assert_eq!(log_count.load(Ordering::Relaxed), 0);
         assert_eq!(std::fs::read(&profiles).unwrap(), b"existing profiles");
+    }
+
+    /// S14: a broken Gentle Shell shipped in the app is the app's to repair:
+    /// its rows and an install say so, with no unattended fix, no npm copy
+    /// and no word of the Gentle Shell installer.
+    #[test]
+    fn a_broken_embedded_shell_asks_to_reinstall_or_update_the_app() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let broken = BrokenLauncher::failing_with("cannot find gentle-shell.mjs");
+        let words = Words::english();
+        let expected = format!(
+            "The Gentle Shell that comes with the app isn't working; reinstall or update the app: gentle-shell: cannot find gentle-shell.mjs ({})",
+            broken.path.display()
+        );
+        assert_eq!(
+            check_setup(&Ok(broken.embedded()), &words),
+            (Status::Failed(expected.clone()), Fix::None)
+        );
+        assert_eq!(
+            check_gentle_shell(&Ok(broken.embedded()), &words),
+            (Status::Failed(expected.clone()), Fix::None)
+        );
+        let log_count = AtomicUsize::new(0);
+        let log = |_: String| {
+            log_count.fetch_add(1, Ordering::Relaxed);
+        };
+        let result = install_found(Some(broken.embedded()), &log, &words);
+        assert_eq!(result, Err(expected));
+        assert!(!result.unwrap_err().contains("installer"));
+        assert_eq!(log_count.load(Ordering::Relaxed), 0);
+    }
+
+    /// S14: a working Gentle Shell shipped in the app is never upgraded or
+    /// reinstalled by Setup, however old it reports itself.
+    #[test]
+    fn a_working_embedded_shell_is_updated_with_the_app() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let words = Words::english();
+        let launcher = || Launcher {
+            spec: crate::features::setup::tests::test_spec(true),
+            version: parse_launcher_version("gentle-shell 4.7.0\npi 1.5.2\n"),
+        };
+        assert!(matches!(
+            check_gentle_shell(&Ok(launcher()), &words),
+            (Status::Outdated(_), Fix::None)
+        ));
+        let log_count = AtomicUsize::new(0);
+        let log = |_: String| {
+            log_count.fetch_add(1, Ordering::Relaxed);
+        };
+        let refusal = Err("This Gentle Shell comes with the app; update the app instead.".into());
+        assert_eq!(install_found(Some(launcher()), &log, &words), refusal);
+        assert_eq!(
+            upgrade_gentle_shell(&launcher().spec, &log, &words),
+            refusal
+        );
+        assert_eq!(log_count.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -697,6 +879,75 @@ mod tests {
             status("gentle-shell 4.8.0\npi 1.1.0\n"),
             (Status::Outdated(why), _) if why.starts_with("pi 1.1.0")
         ));
+    }
+
+    /// A user who had Gentle Shell set up and moves to the embedded one
+    /// (its home migrated from the old one) isn't sent back to onboarding:
+    /// the record names the old install's gentle-pi, or (a `--link` home)
+    /// there is none, and the launcher brings it up to date when the first
+    /// agent starts. A home nobody set up still holds onboarding up.
+    #[test]
+    fn a_migrated_embedded_home_does_not_reopen_onboarding() {
+        let words = Words::english();
+        let migrated =
+            json!({"provisioned":{"/n":{"gentleAi":"1.30.0","gentlePi":"5.0.0","at":"x"}}});
+        let marker = marker_state(&migrated, "/n", Some("1.30.0"), "5.1.0");
+        let (status, fix) = marker_row(
+            embedded_marker(marker, true),
+            Some("1.30.0"),
+            "5.1.0",
+            &words,
+        );
+        assert!(matches!(status, Status::Outdated(_)), "{status:?}");
+        assert_eq!(fix, Fix::Auto);
+        assert_eq!(setup_need(true, &status), Need::Recommended);
+
+        // The old home was `--link`: no record came along.
+        let marker = marker_state(&json!({}), "/n", Some("1.30.0"), "5.1.0");
+        assert_eq!(marker, Marker::Missing);
+        let (status, fix) = marker_row(
+            embedded_marker(marker.clone(), true),
+            Some("1.30.0"),
+            "5.1.0",
+            &words,
+        );
+        assert!(matches!(status, Status::Outdated(_)), "{status:?}");
+        assert_eq!(fix, Fix::Auto);
+        assert_eq!(setup_need(true, &status), Need::Recommended);
+
+        // A new user's embedded home, never set up: still required.
+        let (status, fix) = marker_row(
+            embedded_marker(marker, false),
+            Some("1.30.0"),
+            "5.1.0",
+            &words,
+        );
+        assert!(matches!(status, Status::Missing(_)), "{status:?}");
+        assert_eq!(fix, Fix::Auto);
+        assert_eq!(setup_need(true, &status), Need::Required);
+    }
+
+    /// Without the embedded Shell, an outdated setup still holds onboarding
+    /// up, as before.
+    #[test]
+    fn an_outdated_setup_of_an_installed_shell_stays_required() {
+        let words = Words::english();
+        let config =
+            json!({"provisioned":{"/h":{"gentleAi":"1.30.0","gentlePi":"5.0.0","at":"x"}}});
+        let marker = marker_state(&config, "/h", Some("1.30.0"), "5.1.0");
+        let (status, fix) = marker_row(marker, Some("1.30.0"), "5.1.0", &words);
+        assert!(matches!(status, Status::Outdated(_)), "{status:?}");
+        assert_eq!(fix, Fix::Auto);
+        assert_eq!(setup_need(false, &status), Need::Required);
+        assert_eq!(
+            setup_need(false, &Status::Missing("x".into())),
+            Need::Required
+        );
+        // A home that was set up isn't reported as never set up.
+        assert_eq!(
+            embedded_marker(Marker::Match { at: "x".into() }, true),
+            Marker::Match { at: "x".into() }
+        );
     }
 
     #[test]

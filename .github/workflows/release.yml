@@ -50,9 +50,96 @@ jobs:
             exit 1
           fi
           echo "version=$workspace" >> "$GITHUB_OUTPUT"
+      # Every target `build` packages has its `shell` leg and output (below):
+      # fails here, before any build leg starts, instead of in one of them.
+      - name: Release targets agree
+        shell: bash
+        run: packaging/shell/check-targets.sh .github/workflows/release.yml
+      # Offline, in seconds, before any leg starts: the payload's guards with
+      # GNU tar (each `shell` leg runs them again with its OS's tar) and the
+      # Windows installer's [Code] against an in-memory file system.
+      - name: Test the packaging scripts
+        shell: bash
+        run: |
+          packaging/shell/test.sh
+          python3 -I packaging/windows/test-installer.py
+
+  # Every artifact's embedded Gentle Shell (packaging/shell/build.sh), each
+  # built on its target's own OS and architecture: gentle-pi's postinstall
+  # fetches (on Windows builds, with Go) the gentle-ai of the machine it runs
+  # on, so the x86_64 Mac one needs an Intel runner. This job runs npm and
+  # gentle-pi's code, under `env -i` with an allow-list, so it does nothing
+  # else: no Rust toolchain or cache, no secrets, a read-only token. Its
+  # launcher only answers `--version` (never `--mode rpc`). It records the
+  # tarball's SHA-256 as an output named after the target; `build` checks it
+  # before unpacking. Its targets and outputs must match `build`'s matrix
+  # (packaging/shell/check-targets.sh, run by `version`). Every build leg waits
+  # for all of its legs (a job's outputs are only known once its whole matrix
+  # ends); re-running a failed leg and the 7-day artifacts: docs/development.md.
+  shell:
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    # Each leg sets only its own target's output.
+    outputs:
+      aarch64-apple-darwin: ${{ steps.pack.outputs['aarch64-apple-darwin'] }}
+      x86_64-apple-darwin: ${{ steps.pack.outputs['x86_64-apple-darwin'] }}
+      x86_64-pc-windows-msvc: ${{ steps.pack.outputs['x86_64-pc-windows-msvc'] }}
+      x86_64-unknown-linux-gnu: ${{ steps.pack.outputs['x86_64-unknown-linux-gnu'] }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # gentle-pi's postinstall builds gentle-ai from source on Windows, with
+      # the Go on PATH: go_version in packaging/shell/build.sh, which checks it.
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        if: runner.os == 'Windows'
+        with:
+          go-version: "1.25.14"
+          cache: false
+      # The scripts that guard the payload (archive.sh, sandbox.sh,
+      # check-targets.sh), on tiny fake tarballs: seconds, offline, and on each
+      # OS's own tar (bsdtar on macOS, GNU tar on Linux and in Git Bash).
+      - name: Test the packaging scripts
+        shell: bash
+        run: packaging/shell/test.sh
+      - name: Build the embedded Gentle Shell
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: packaging/shell/build.sh "$TARGET" "$RUNNER_TEMP/shell-payload"
+      - name: Pack it and record its SHA-256
+        id: pack
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          sha="$(packaging/shell/archive.sh pack "$RUNNER_TEMP/shell-payload/shell" "$RUNNER_TEMP/shell-$TARGET.tar.gz")"
+          echo "$TARGET=$sha" >> "$GITHUB_OUTPUT"
+          echo "shell-$TARGET.tar.gz: \`$sha\`" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: shell-${{ matrix.target }}
+          path: ${{ runner.temp }}/shell-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          # Long enough to re-run a failed build leg, which downloads it again;
+          # after 7 days re-run the whole workflow (docs/development.md).
+          retention-days: 7
 
   build:
-    needs: version
+    needs: [version, shell]
     strategy:
       fail-fast: false
       matrix:
@@ -114,6 +201,24 @@ jobs:
         with:
           path: ~/apt-archives
           key: apt-${{ runner.arch }}-${{ env.ImageOS }}-v1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: shell-${{ matrix.target }}
+          path: ${{ runner.temp }}/shell-download
+      # shell/, the Gentle Shell every artifact carries, from the `shell` job:
+      # its tarball must have the SHA-256 that job recorded, checked before
+      # anything in it is read. No npm or payload code runs here before the
+      # smoke test below (under `env -i`).
+      - name: Embedded Gentle Shell
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          SHELL_SHA256: ${{ needs.shell.outputs[matrix.target] }}
+        run: |
+          shell="$(packaging/shell/archive.sh unpack "$RUNNER_TEMP/shell-download/shell-$TARGET.tar.gz" "$SHELL_SHA256" "$RUNNER_TEMP/shell-payload")"
+          if command -v cygpath >/dev/null 2>&1; then shell="$(cygpath -w "$shell")"; fi
+          du -sh "$shell"
+          echo "GENTLE_SHELL_DIR=$shell" >> "$GITHUB_ENV"
       - name: Package macOS app
         if: runner.os == 'macOS'
         run: packaging/macos/bundle.sh "${{ matrix.target }}" "$VERSION"
@@ -134,9 +239,10 @@ jobs:
           & ./packaging/windows/check-runtime.ps1 -Exe $exe
           & ./packaging/windows/check-runtime.ps1 -Exe $server
           New-Item -ItemType Directory -Force dist | Out-Null
-          # The zip is what the in-app updater downloads: the app and the
-          # server its agents run in, side by side.
-          Compress-Archive -Force -Path $exe, $server `
+          # The zip is what the in-app updater downloads: the app, the server
+          # its agents run in and the Gentle Shell they run (shell\), side by side.
+          $shell = (Resolve-Path $env:GENTLE_SHELL_DIR).Path
+          Compress-Archive -Force -Path $exe, $server, $shell `
             -DestinationPath "dist/gentle-shell-gpui-$env:VERSION-windows-x86_64.zip"
           # The installer is what people download (per-user, no admin).
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
@@ -147,6 +253,7 @@ jobs:
           & $iscc "/DAppVersion=$env:VERSION" `
             "/DSourceExe=$((Resolve-Path $exe).Path)" `
             "/DServerExe=$((Resolve-Path $server).Path)" `
+            "/DShellDir=$shell" `
             "/DOutputDir=$((Resolve-Path dist).Path)" `
             "/DIconFile=$((Resolve-Path packaging/icons/icon.ico).Path)" `
             packaging/windows/installer.iss
@@ -154,6 +261,40 @@ jobs:
           # The headless server, for install.ps1 (same static CRT).
           & ./packaging/server/package.ps1 -Version $env:VERSION -Target "${{ matrix.target }}"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # The shell/ each artifact ships, as people get it: from the signed macOS
+      # bundle (whose seal must cover it), and extracted from the Linux tarball
+      # and the Windows zip the in-app updater downloads.
+      - name: Smoke-test the shipped Gentle Shell
+        shell: bash
+        run: |
+          check="$RUNNER_TEMP/shipped"
+          rm -rf "$check" && mkdir -p "$check"
+          # The one artifact of this leg matching <pattern>.
+          one() {
+            local found=(dist/gentle-shell-gpui-"$VERSION"-$1)
+            [[ ${#found[@]} == 1 && -f "${found[0]}" ]] || { echo "expected one $1 in dist/: ${found[*]}" >&2; exit 1; }
+            echo "${found[0]}"
+          }
+          case "$RUNNER_OS" in
+            macOS)
+              codesign --verify --deep --strict "dist/Gentle Shell.app"
+              artifact="$(one 'macos-*.zip')"
+              ditto -x -k "$artifact" "$check"
+              codesign --verify --deep --strict "$check/Gentle Shell.app"
+              shell="$check/Gentle Shell.app/Contents/Resources/shell"
+              ;;
+            Linux)
+              artifact="$(one 'linux-*.tar.gz')"
+              tar -C "$check" -xzf "$artifact"
+              shell="$check/gentle-shell-gpui-$VERSION/shell"
+              ;;
+            Windows)
+              artifact="$(one 'windows-*.zip')"
+              pwsh -NoProfile -Command "Expand-Archive -LiteralPath '$(cygpath -w "$artifact")' -DestinationPath '$(cygpath -w "$check")'"
+              shell="$check/shell"
+              ;;
+          esac
+          packaging/shell/smoke.sh "$shell"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: asset-${{ matrix.target }}

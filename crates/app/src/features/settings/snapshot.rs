@@ -7,6 +7,7 @@ use gpui_kit::App;
 use serde_json::Value;
 
 use super::background::{BackgroundPolicy, resolve_background_policy};
+use crate::features::updates::status::Updater;
 use crate::shared::language;
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -44,6 +45,8 @@ pub struct Snapshot {
     pub update: Option<crate::features::updates::UpdateOffer>,
     /// gentle-ai manages this install, and updates it itself.
     pub managed: bool,
+    /// The Gentle Shell shipped inside the app: the app's update replaces it.
+    pub embedded: bool,
     /// The release "Skip this version" set aside.
     pub skipped_release: Option<String>,
     /// A newer Engram release than the one the app runs.
@@ -51,6 +54,11 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Who updates this Gentle Shell (see [`Updater`]).
+    pub(super) fn updater(&self) -> Updater {
+        Updater::of(self.managed, self.embedded)
+    }
+
     /// `source` is among the packages, whatever version either names.
     pub(super) fn has_package(&self, source: &str) -> bool {
         self.packages
@@ -190,6 +198,7 @@ pub fn read_snapshot(agent: &Path, config: &Path, cwd: &Path) -> Snapshot {
         claude_code: None,
         update: None,
         managed: false,
+        embedded: false,
         skipped_release: None,
         engram_update: None,
     }
@@ -204,6 +213,8 @@ pub struct Probed {
     pub versions: Vec<String>,
     /// gentle-ai manages this install, and updates it itself.
     pub managed: bool,
+    /// The Gentle Shell shipped inside the app.
+    pub embedded: bool,
 }
 
 impl Snapshot {
@@ -212,6 +223,7 @@ impl Snapshot {
         self.launcher = probed.launcher;
         self.versions = probed.versions;
         self.managed = probed.managed;
+        self.embedded = probed.embedded;
     }
 
     /// Keep what `previous`'s slower checks found while this read's own run
@@ -221,6 +233,7 @@ impl Snapshot {
         self.launcher = previous.launcher.clone();
         self.versions = previous.versions.clone();
         self.managed = previous.managed;
+        self.embedded = previous.embedded;
         self.claude_code = previous.claude_code.clone();
         if npm_updates {
             self.update = previous.update.clone();
@@ -248,6 +261,7 @@ mod tests {
     use super::super::claude::save_bridge_plan;
     use super::{Probed, Snapshot, npm_name, read_snapshot};
     use crate::features::updates::UpdateOffer;
+    use crate::features::updates::status::Updater;
     use std::path::PathBuf;
 
     #[test]
@@ -262,6 +276,7 @@ mod tests {
             launcher: Some(PathBuf::from("/bin/gentle-shell")),
             versions: vec!["gentle-shell 1.0.0".into()],
             managed: true,
+            embedded: true,
             claude_code: Some(super::super::claude::ClaudeAuth::SignedIn(
                 "claude.ai".into(),
             )),
@@ -276,6 +291,8 @@ mod tests {
         assert_eq!(reread.launcher, previous.launcher);
         assert_eq!(reread.versions, previous.versions);
         assert!(reread.managed);
+        assert!(reread.embedded);
+        assert_eq!(reread.updater(), Updater::App);
         assert_eq!(reread.claude_code, previous.claude_code);
         assert_eq!(reread.update, None, "the npm path is not in use");
         assert_eq!(reread.engram_update, Some(offer.clone()));
@@ -287,7 +304,14 @@ mod tests {
         reread.adopt_probe(Probed::default());
         assert_eq!(reread.launcher, None);
         assert!(!reread.managed);
+        assert!(!reread.embedded);
         assert!(reread.versions.is_empty());
+        reread.adopt_probe(Probed {
+            embedded: true,
+            ..Probed::default()
+        });
+        assert!(reread.embedded);
+        assert_eq!(reread.updater(), Updater::App);
         assert_eq!(reread.claude_code, previous.claude_code);
     }
 
