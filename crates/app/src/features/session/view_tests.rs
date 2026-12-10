@@ -7511,3 +7511,83 @@ fn an_extension_notify_toasts_and_lights_the_bell_only_when_it_failed(cx: &mut T
         "and leaves one row behind the bell"
     );
 }
+
+/// During an active turn with a running tool and live clocks, elapsed-time
+/// ticks must redraw only `LiveLayer` while `SessionView` stays cached.
+#[cfg(unix)]
+#[gpui::test]
+fn active_turn_timers_redraw_only_the_live_layer(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Block, Item, ToolStatus};
+    use gpui_kit::StyleRefinement;
+
+    struct CachedPane(Entity<SessionView>);
+    impl Render for CachedPane {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .relative()
+                .child(
+                    self.0
+                        .clone()
+                        .cached(StyleRefinement::default().size_full()),
+                )
+                .child(self.0.read(cx).live_layer())
+        }
+    }
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(false);
+    });
+    let cwd = std::env::temp_dir();
+    let (pane, cx) = cx.add_window_view(|window, cx| {
+        CachedPane(cx.new(|cx| {
+            let mut view = SessionView::new(cwd, None, window, cx, false);
+            view.backend.started = true;
+            view.usage.context_test_ready = true;
+            view.usage.context_stats_received = true;
+            view
+        }))
+    });
+    let view = pane.read_with(cx, |p, _| p.0.clone());
+
+    view.update(cx, |view, cx| {
+        view.transcript.running = true;
+        view.transcript.items.push(Item::Assistant {
+            blocks: vec![Block::Text(lines(50))],
+            streaming: false,
+            error: None,
+        });
+        view.transcript.items.push(Item::Tool {
+            call_id: "tool-1".into(),
+            name: "bash".into(),
+            args: json!({ "command": "sleep 15" }),
+            output: String::new(),
+            details: Value::Null,
+            images: Vec::new(),
+            status: ToolStatus::Running,
+            duration_ms: None,
+        });
+        view.transcript.touch_all();
+        view.sync_view(cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let _ = frames_for(std::time::Duration::from_millis(400), cx);
+
+    let renders = || super::view::RENDERS.with(std::cell::Cell::get);
+    let before = renders();
+    for _ in 0..7 {
+        cx.background_executor
+            .advance_clock(std::time::Duration::from_millis(200));
+        cx.run_until_parked();
+    }
+    let after = renders();
+
+    assert_eq!(
+        after - before,
+        0,
+        "SessionView must not re-render for live timer ticks (rendered {} times)",
+        after - before
+    );
+}

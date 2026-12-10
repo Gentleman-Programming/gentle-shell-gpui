@@ -54,13 +54,10 @@ pub(in crate::features::session) struct Live {
     pub(super) effort_from: f32,
     pub(super) effort_moved_at: Option<Instant>,
     pub(super) effort_moves: u64,
-    /// Re-renders running timers while something is live.
+    /// Re-renders while a prompt in flight might time out.
     pub(super) ticker: Option<Task<()>>,
     /// The ticker's loop is still going (it also ends by itself once idle).
     pub(super) ticking: bool,
-    /// Ticks so far, and the timer text they last painted.
-    pub(super) ticks: u64,
-    pub(super) stamp: Option<LabelStamp>,
     /// A click on the rail (or the jump-down button) gliding the list.
     pub(super) glide: Option<super::rail::Glide>,
     /// The rail's last `(offset, thumb top)`, so the thumb only moves the
@@ -100,39 +97,20 @@ pub(in crate::features::session) struct Live {
     pub(in crate::features::session) close_hints: u64,
 }
 
-/// How often live timers are re-checked.
+/// How often live duration labels repaint on `LiveLayer` and pending prompts
+/// check their timeout.
 pub(super) const TICK: Duration = Duration::from_millis(200);
 
-/// What the live timer labels read: a repaint is due only when it changes.
-/// `fine` is set while a tenths-of-a-second label (running tool or
-/// thinking block) shows, and changes every tick.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct LabelStamp {
-    fine: Option<u64>,
-    turn_secs: Option<u64>,
-    pending_secs: Option<u64>,
-}
-
-pub(super) fn label_stamp(
-    fine_tick: Option<u64>,
-    turn: Option<Duration>,
-    pending: Option<Duration>,
-) -> LabelStamp {
-    LabelStamp {
-        fine: fine_tick,
-        turn_secs: turn.map(|d| d.as_secs()),
-        pending_secs: pending.map(|d| d.as_secs()),
-    }
-}
-
-/// Whether live timers need ticking: a turn, a `!command` or a prompt in flight.
-pub(super) fn ticker_needed(running: bool, shells: bool, pending: bool) -> bool {
-    running || shells || pending
+/// Whether the `SessionView` background ticker needs to run: live duration
+/// labels repaint on `LiveLayer` directly, so `SessionView` only ticks while a
+/// prompt in flight can time out (`idle_command`).
+pub(super) fn ticker_needed(pending: bool) -> bool {
+    pending
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Span {
-    start: Instant,
+    pub(super) start: Instant,
     pub(super) took: Option<Duration>,
 }
 
@@ -266,35 +244,12 @@ mod tests {
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
 
-    use super::{label_stamp, ticker_needed, track};
+    use super::{ticker_needed, track};
 
     #[test]
-    fn timers_stop_once_nothing_is_live() {
-        assert!(!ticker_needed(false, false, false));
-        assert!(ticker_needed(true, false, false));
-        assert!(ticker_needed(false, true, false));
-        assert!(ticker_needed(false, false, true));
-    }
-
-    #[test]
-    fn timer_repaints_only_when_labels_change() {
-        let at = |ms| Some(Duration::from_millis(ms));
-        assert_eq!(
-            label_stamp(None, at(1_100), None),
-            label_stamp(None, at(1_900), None)
-        );
-        assert_ne!(
-            label_stamp(None, at(1_900), None),
-            label_stamp(None, at(2_100), None)
-        );
-        assert_ne!(
-            label_stamp(None, None, at(900)),
-            label_stamp(None, None, at(1_000))
-        );
-        assert_ne!(
-            label_stamp(Some(1), at(1_100), None),
-            label_stamp(Some(2), at(1_300), None)
-        );
+    fn timers_stop_once_nothing_is_pending() {
+        assert!(!ticker_needed(false));
+        assert!(ticker_needed(true));
     }
 
     #[test]

@@ -125,16 +125,19 @@ impl SessionView {
                 )
             })
             .when(busy, |this| {
-                // The turn's clock; the composer's orbit shows it's live.
+                // The turn's clock draws on the live overlay so its 1s ticks
+                // never invalidate the cached SessionView.
                 this.when_some(since, |this, since| {
-                    this.child(
+                    this.child(self.live_slots.slot("activity-clock", move || {
                         div()
+                            .min_w(rems(40. / 16.))
                             .font_family(ui::mono())
                             .text_size(ui::code_rems(11.))
                             .text_color(ui::muted())
-                            .child(clock(since.elapsed())),
-                    )
-                    .child(ui::each_second())
+                            .child(clock(since.elapsed()))
+                            .child(ui::each_second())
+                            .into_any_element()
+                    }))
                 })
                 .child(div().h(rems(10. / 16.)).w(px(1.)).bg(ui::border_strong()))
                 .map(|this| match (waiting, feed_phase, self.activity.phase) {

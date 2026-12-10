@@ -1650,7 +1650,7 @@ pub(crate) fn still<R>(build: impl FnOnce() -> R) -> R {
 /// it's on screen, counted under the line that placed the indicator.
 /// Nothing when built [`still`].
 #[track_caller]
-fn frames_every(delay: Duration) -> impl IntoElement {
+pub(crate) fn frames_every(delay: Duration) -> impl IntoElement {
     let at = std::panic::Location::caller();
     let still = STILL.with(std::cell::Cell::get);
     canvas(
