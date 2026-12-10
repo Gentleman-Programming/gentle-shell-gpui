@@ -7511,3 +7511,93 @@ fn an_extension_notify_toasts_and_lights_the_bell_only_when_it_failed(cx: &mut T
         "and leaves one row behind the bell"
     );
 }
+
+#[gpui::test]
+fn chrome_changes_when_background_job_starts_and_finishes(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let changes = Rc::new(std::cell::Cell::new(0usize));
+    let _sub = {
+        let changes = changes.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event, _| {
+                if matches!(event, super::SessionEvent::ChromeChanged) {
+                    changes.set(changes.get() + 1);
+                }
+            })
+        })
+    };
+    view.update_in(cx, |view, _, cx| view.sync_chrome(cx));
+    changes.set(0);
+
+    // Background job starts after the turn has already settled.
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            [pi_rpc::Incoming::Event(json!({
+                "type": "tool_execution_end",
+                "toolName": "bash_background",
+                "toolCallId": "call-bg-1",
+                "result": {"details": {"gentleJobs": {"jobId": 9, "status": "running"}}},
+            }))],
+            window,
+            cx,
+        );
+    });
+    view.read_with(cx, |view, _| assert_eq!(view.resources().jobs_running, 1));
+    assert!(
+        changes.get() >= 1,
+        "expected ChromeChanged when background job started"
+    );
+
+    changes.set(0);
+    // Background job later finishes via notice.
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            [pi_rpc::Incoming::Event(json!({
+                "type": "message_end",
+                "message": {"role": "custom", "details": {"gentleJobs": {"jobId": 9, "status": "exited", "exitCode": 0}}},
+            }))],
+            window,
+            cx,
+        );
+    });
+    view.read_with(cx, |view, _| assert_eq!(view.resources().jobs_running, 0));
+    assert!(
+        changes.get() >= 1,
+        "expected ChromeChanged when background job finished"
+    );
+}
+
+#[gpui::test]
+fn restart_backend_clears_active_shell_and_emits_chrome_changed(cx: &mut TestAppContext) {
+    let missing = std::env::temp_dir().join(format!(
+        "gentle-shell-missing-reload-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&missing);
+    let (view, cx) = tab_in(cx, missing);
+    let changes = Rc::new(std::cell::Cell::new(0usize));
+    let _sub = {
+        let changes = changes.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event, _| {
+                if matches!(event, super::SessionEvent::ChromeChanged) {
+                    changes.set(changes.get() + 1);
+                }
+            })
+        })
+    };
+    view.update_in(cx, |view, _, cx| {
+        let idx = view.transcript.start_shell("sleep 120".into());
+        view.active_shell = Some(idx);
+        view.sync_chrome(cx);
+    });
+    view.read_with(cx, |view, _| assert!(view.is_running_shell()));
+    changes.set(0);
+
+    view.update_in(cx, |view, window, cx| view.restart_backend(window, cx));
+    view.read_with(cx, |view, _| assert!(!view.is_running_shell()));
+    assert!(
+        changes.get() >= 1,
+        "expected ChromeChanged when restart_backend cleared active_shell"
+    );
+}

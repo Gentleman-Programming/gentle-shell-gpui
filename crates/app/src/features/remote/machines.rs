@@ -1888,6 +1888,13 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
     match message["type"].as_str() {
         Some("sessions") => {
             machine.list(pi_rpc::remote::relay::parse_sessions(message));
+            if fingerprint == remote_machines::THIS_MACHINE {
+                let working = machine
+                    .sessions
+                    .iter()
+                    .any(|s| s.activity == Some(wire::Activity::Working));
+                crate::features::keep_awake::set_local_server_working(working, cx);
+            }
             cx.refresh_windows();
             return;
         }
@@ -2377,6 +2384,7 @@ pub fn opening(fingerprint: &str, cx: &App) -> bool {
 fn lost(fingerprint: &str, cx: &mut App) {
     if fingerprint == remote_machines::THIS_MACHINE {
         super::this_machine_lost(cx);
+        crate::features::keep_awake::set_local_server_working(false, cx);
     }
     let Some(machine) = machine(fingerprint, cx) else {
         return;

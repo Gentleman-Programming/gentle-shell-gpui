@@ -240,6 +240,7 @@ impl CanvasView {
     fn close_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(agent) = self.agent.take() {
             agent.session.read(cx).shutdown_backend();
+            cx.emit(CanvasEvent::AgentClosed);
         }
         window.focus(&self.focus, cx);
         cx.notify();

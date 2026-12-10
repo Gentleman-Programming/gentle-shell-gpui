@@ -44,6 +44,7 @@ while IFS= read -r line; do
     *'"type":"ask"'*) printf '{"type":"extension_ui_request","id":"%s","method":"confirm","title":"Go?","message":"Sure?"}\n' "$tag" ;;
     *'"type":"run"'*) printf '{"type":"agent_start"}\n' ;;
     *'"type":"settle"'*) printf '{"type":"agent_settled","aborted":false}\n' ;;
+    *'"type":"bash"'*) while [ ! -f bash-release ]; do sleep 0.05; done ;;
     *gentle:desktop*)
       request=$(printf '%s' "$line" | sed -n 's/.*\\"requestId\\":\\"\([^\\]*\)\\".*/\1/p')
       printf '{"type":"extension_ui_request","id":"d","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"requestId\\":\\"%s\\",\\"ok\\":true,\\"data\\":{\\"jobs\\":[]}}"]}\n' "$request" ;;
@@ -7907,4 +7908,55 @@ fn phone_private_bot_create_is_owner_only_and_forwards_to_the_relay() {
     assert_eq!(listed.len(), unchanged.len() + 1, "{listed:?}");
     assert!(listed.contains(&json!(id)), "{listed:?}");
     assert!(listed.contains(&existing), "{listed:?}");
+}
+
+#[test]
+fn a_detached_bash_command_stays_working_until_it_finishes() {
+    let scratch = Scratch::new("detached-bash");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+
+    let client = scratch.client();
+    let observer = scratch.client();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let opened = next(&client, "opened");
+    let session = opened["session"].as_str().unwrap().to_string();
+
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+
+    // Start a shell command and wait until the server lists the session as working.
+    client
+        .send(&relay::request(
+            &session,
+            "bash-1",
+            json!({"type": "bash", "command": "sleep 120"}),
+        ))
+        .unwrap();
+    loop {
+        let listed = next(&observer, "sessions");
+        if listed["sessions"][0]["state"] == "working" {
+            break;
+        }
+    }
+
+    // "Leave running in background" detaches the client; a fresh client still
+    // sees the session as working while the bash command runs.
+    client.send(&relay::detach(&session)).unwrap();
+    drop(client);
+    let fresh = scratch.client();
+    fresh.send(&json!({"type": "list"})).unwrap();
+    let listed = next(&fresh, "sessions");
+    assert_eq!(listed["sessions"][0]["id"], session.as_str());
+    assert_eq!(listed["sessions"][0]["state"], "working");
+
+    // Letting the bash command answer flips the session back to idle.
+    std::fs::write(project.join("bash-release"), b"").unwrap();
+    loop {
+        let listed = next(&observer, "sessions");
+        if listed["sessions"][0]["state"] == "idle" {
+            break;
+        }
+    }
 }

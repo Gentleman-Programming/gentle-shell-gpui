@@ -446,6 +446,7 @@ impl Workspace {
             self.stages
                 .retain(|stage| stage.panel.entity_id() != pane.item.view.entity_id());
         }
+        self.sync_keep_awake(cx);
     }
 
     /// The shown card with the keyboard (on the card or in its page), for

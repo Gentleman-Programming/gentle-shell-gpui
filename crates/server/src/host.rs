@@ -2185,7 +2185,7 @@ impl Server {
     /// response to come back under the client's `id`; `command` is given
     /// the attachment's number.
     fn request(
-        &self,
+        self: &Arc<Self>,
         number: u64,
         session: &str,
         id: String,
@@ -2197,15 +2197,52 @@ impl Server {
             .and_then(|client| client.attached.iter().find(|a| a.session == session))
             .ok_or(NOT_ATTACHED)?;
         let command = command(attachment.number)?;
+        let is_bash = command["type"].as_str() == Some("bash");
         let process = attachment
             .process
             .upgrade()
             .ok_or("that session's agent stopped")?;
+        let bash_tap = is_bash.then(|| {
+            let (tx, rx) = async_channel::unbounded();
+            process.tap(tx);
+            rx
+        });
         // Held while the command is written, so its response can't reach
         // the forwarder before its id is known.
         let mut pending = attachment.pending.lock().unwrap();
         let ours = process.relay(command).map_err(|err| format!("{err:#}"))?;
-        pending.insert(ours, id);
+        pending.insert(ours.clone(), id);
+        drop(pending);
+        if let Some(rx) = bash_tap {
+            let key = format!("bash:{ours}");
+            let generation = state.session(session).map(|s| {
+                s.background.insert(key.clone());
+                s.restored = false;
+                s.generation
+            });
+            if let Some(generation) = generation {
+                state.touched(session);
+                let server = self.clone();
+                let session_id = session.to_string();
+                let _ = std::thread::Builder::new()
+                    .name("bash-watch".into())
+                    .spawn(move || {
+                        while let Ok(record) = rx.recv_blocking() {
+                            if record["type"].as_str() == Some("response")
+                                && record["id"].as_str() == Some(ours.as_str())
+                            {
+                                break;
+                            }
+                        }
+                        let mut state = server.state.lock().unwrap();
+                        if let Some(session) = state.live(&session_id, generation)
+                            && session.background.remove(&key)
+                        {
+                            state.touched(&session_id);
+                        }
+                    });
+            }
+        }
         Ok(None)
     }
 
@@ -2602,6 +2639,7 @@ impl Server {
         session.closing = false;
         session.questions.clear();
         session.running = false;
+        session.background.clear();
         session.restored = false;
         session.cwd = cwd;
         session.launch = launch;

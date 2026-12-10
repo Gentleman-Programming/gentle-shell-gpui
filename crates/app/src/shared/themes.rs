@@ -735,6 +735,23 @@ fn write_settings(path: &Path, object: serde_json::Map<String, Value>) -> std::i
     written
 }
 
+/// Serializes read-modify-write updates to `settings.json` inside this process
+/// so concurrent writers (two settings saved from different threads at once)
+/// cannot overwrite each other's keys.
+static SETTINGS_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn update_settings(
+    path: &Path,
+    edit: impl FnOnce(&mut serde_json::Map<String, Value>),
+) -> std::io::Result<()> {
+    let _guard = SETTINGS_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut object = settings_to_update(path)?;
+    edit(&mut object);
+    write_settings(path, object)
+}
+
 /// Set `key` in the app's settings file, keeping every other key.
 pub(crate) fn write_key(path: &Path, key: &str, new: Value) -> std::io::Result<()> {
     write_keys(path, [(key, new)])
@@ -746,11 +763,11 @@ fn write_keys<'a>(
     path: &Path,
     keys: impl IntoIterator<Item = (&'a str, Value)>,
 ) -> std::io::Result<()> {
-    let mut object = settings_to_update(path)?;
-    for (key, new) in keys {
-        object.insert(key.to_string(), new);
-    }
-    write_settings(path, object)
+    update_settings(path, |object| {
+        for (key, new) in keys {
+            object.insert(key.to_string(), new);
+        }
+    })
 }
 
 /// Set `theme` in the app's settings file, keeping every other key.
@@ -863,21 +880,21 @@ pub fn read_fonts(path: &Path) -> Fonts {
 /// other key. Defaults remove their keys, and so does the interface's
 /// legacy size (it has no size of its own).
 pub fn write_fonts(path: &Path, fonts: &Fonts) -> std::io::Result<()> {
-    let mut object = settings_to_update(path)?;
-    for slot in FontSlot::ALL {
-        match fonts.get(slot).and_then(|f| fonts::normalize(f)) {
-            Some(name) => object.insert(slot.key().to_string(), Value::String(name)),
-            None => object.remove(slot.key()),
-        };
-        match fonts
-            .size_ref(slot)
-            .and_then(|s| fonts::normalize_size(f64::from(s)))
-        {
-            Some(size) => object.insert(slot.size_key().to_string(), Value::from(size)),
-            None => object.remove(slot.size_key()),
-        };
-    }
-    write_settings(path, object)
+    update_settings(path, |object| {
+        for slot in FontSlot::ALL {
+            match fonts.get(slot).and_then(|f| fonts::normalize(f)) {
+                Some(name) => object.insert(slot.key().to_string(), Value::String(name)),
+                None => object.remove(slot.key()),
+            };
+            match fonts
+                .size_ref(slot)
+                .and_then(|s| fonts::normalize_size(f64::from(s)))
+            {
+                Some(size) => object.insert(slot.size_key().to_string(), Value::from(size)),
+                None => object.remove(slot.size_key()),
+            };
+        }
+    })
 }
 
 // ── Active theme ───────────────────────────────────────────────────────────
@@ -2024,5 +2041,27 @@ mod tests {
             .collect();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].background, None);
+    }
+
+    #[test]
+    fn concurrent_write_key_calls_preserve_both_preferences() {
+        let dir = crate::TestDir::new();
+        let path = dir.0.join("settings.json");
+        let p1 = path.clone();
+        let p2 = path.clone();
+        let t1 = std::thread::spawn(move || {
+            for i in 0..40 {
+                write_key(&p1, "first", Value::Bool(i % 2 == 0)).unwrap();
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            for i in 0..40 {
+                write_key(&p2, "second", Value::String(format!("k{i}"))).unwrap();
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert_eq!(read_key(&path, "first"), Some(Value::Bool(false)));
+        assert_eq!(read_key(&path, "second"), Some(Value::String("k39".into())));
     }
 }

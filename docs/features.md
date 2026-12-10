@@ -10,7 +10,7 @@ Everything the Gentle Shell app does, screen by screen. The [README](../README.m
 | [Your workspace](#your-workspace) | Workspaces and tiling, vertical tabs, `gsd` and the folder explorer, terminals, files, Git, the command palette, sessions, instances and notifications. |
 | [The conversation](#the-conversation) | Start screen, streaming answers and tool cards, the composer, attachments, session chips, changed files and sounds. |
 | [Generative UI](#generative-ui) | Diagrams, panels, run plans, change review, sequence diagrams, data models, state machines, timelines and HTML pages. |
-| [Agents and control](#agents-and-control) | Agents, profiles, permissions, review mode, where agents run, providers, and usage. |
+| [Agents and control](#agents-and-control) | Agents, profiles, permissions, review mode, where agents run, providers, usage, and keeping the computer awake while they work. |
 | [Build, test and preview](#build-test-and-preview) | Gentle Design, the in-app browser, devices, Maestro and architecture docs. |
 | [Make it yours](#make-it-yours) | Configuration, themes, animated backgrounds, music and the water reminder. |
 | [Known gaps](#known-gaps) | What is missing or not tested yet. |
@@ -545,6 +545,21 @@ Subscription windows and local token/cost stats, in place of `/gentle:usage` and
 <br>
 
 With a Shell newer than 4.8 (its `main`), Local stats come from Shell's own `/gentle:stats` aggregation (`get_usage_stats`: totals, models, projects, daily tokens); 4.8 and older keep the app's scan of the session files.
+
+</details>
+
+---
+
+### Keep awake — The computer stays on while agents work
+
+While a local agent is working (a turn, a `!command`, a subagent or a background job, including a session left running in the background on this machine's server), the app keeps the computer from going to sleep on its own. When the last one finishes it waits 60 seconds, so back-to-back turns don't let it doze off in between, and then lets the computer sleep again.
+
+<details>
+<summary><kbd>More</kbd> <strong>What it does and doesn't keep on</strong></summary>
+
+<br>
+
+Only idle system sleep is held off: the display can still turn off to save power, and closing the lid or choosing Sleep still suspends (on Linux, with logind's default `LidSwitchIgnoreInhibited=yes`). Agents running on another machine don't keep this computer awake. On by default; Configuration → General → Workspaces → Keep awake turns it off. Saved in the app's `settings.json` (`keepAwakeWhileAgentsWork`). It uses `caffeinate -i` on macOS, `SetThreadExecutionState` on Windows (and from WSL), and a `systemd-inhibit --what=sleep` lock on Linux; when none is available, nothing changes and the app keeps working.
 
 </details>
 

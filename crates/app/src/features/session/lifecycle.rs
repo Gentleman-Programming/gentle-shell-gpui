@@ -376,6 +376,7 @@ impl SessionView {
         self.desktop.reset();
         self.permission.reset(self.desktop.session());
         self.transcript = Transcript::default();
+        self.active_shell = None;
         self.markdown.clear();
         self.expanded.clear();
         self.live = view::Live::default();
@@ -394,6 +395,7 @@ impl SessionView {
         self.usage.reset_context();
         self.fork_pending = false;
         self.set_model_default(None, cx);
+        self.sync_chrome(cx);
         if self.remote.is_some() {
             self.follow_remote(window, cx);
             return;
@@ -774,6 +776,7 @@ impl SessionView {
     /// Forget the conversation shown, for another one on the same backend.
     pub(super) fn reset_conversation(&mut self) {
         self.transcript = Transcript::default();
+        self.active_shell = None;
         self.backend.preload = Preload::Off;
         self.markdown.clear();
         self.expanded.clear();

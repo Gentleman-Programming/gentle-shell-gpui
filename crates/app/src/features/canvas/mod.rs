@@ -122,6 +122,8 @@ pub enum CanvasEvent {
     /// Its agent started: the window handles what it asks for (pages,
     /// notices, screens) as it does for an agent pane's.
     AgentStarted(Entity<crate::features::session::SessionView>),
+    /// Its agent was closed from the canvas card.
+    AgentClosed,
 }
 
 impl EventEmitter<CanvasEvent> for CanvasView {}
