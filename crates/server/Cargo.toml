@@ -17,6 +17,8 @@ anyhow.workspace = true
 async-channel.workspace = true
 serde_json.workspace = true
 pi-rpc = { path = "../pi-rpc" }
+# The title probe's prompt and reply parsing, shared with the app's tabs.
+gentle-core = { path = "../core" }
 dunce = "1"
 # Windows: the local endpoint's token, random and compared in constant time.
 # Both already in Cargo.lock through pi-rpc.

@@ -526,6 +526,8 @@ struct Session {
     /// Its title is the name its agent gave it, which a prompt never
     /// replaces.
     named: bool,
+    /// A model probe for a context title has been started, once.
+    title_asked: bool,
 }
 
 impl Session {
@@ -570,14 +572,7 @@ fn folder_title(cwd: &std::path::Path) -> String {
 /// A user message's first line of text, as a title: at most
 /// [`TITLE_CHARS`] characters, `…` when cut. `None` without text.
 fn prompt_title(content: &Value) -> Option<String> {
-    let text = match content {
-        Value::String(text) => text.as_str(),
-        Value::Array(blocks) => blocks
-            .iter()
-            .find(|block| block["type"] == "text")
-            .and_then(|block| block["text"].as_str())?,
-        _ => return None,
-    };
+    let text = message_text(content)?;
     let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
     let mut title: String = line.chars().take(TITLE_CHARS).collect();
     if line.chars().count() > TITLE_CHARS {
@@ -588,6 +583,51 @@ fn prompt_title(content: &Value) -> Option<String> {
 
 /// The longest title a prompt gives a session.
 const TITLE_CHARS: usize = 80;
+
+/// The text of a user message: a plain string, or its first text block.
+fn message_text(content: &Value) -> Option<&str> {
+    match content {
+        Value::String(text) => Some(text.as_str()),
+        Value::Array(blocks) => blocks
+            .iter()
+            .find(|block| block["type"] == "text")
+            .and_then(|block| block["text"].as_str()),
+        _ => None,
+    }
+}
+
+/// What to ask the model for a title about: the prompt's whole text, unless
+/// it is empty or a command (`/…`, `!…`), which says nothing about the
+/// conversation.
+fn title_ask_text(content: &Value) -> Option<String> {
+    let text = message_text(content)?.trim();
+    (!text.is_empty() && !text.starts_with('/') && !text.starts_with('!')).then(|| text.to_string())
+}
+
+/// The title a probe wrote for a session: only while nothing has named it,
+/// and only when it says something different. A name always wins.
+fn probed_title(named: bool, current: &str, probed: &str) -> Option<String> {
+    let probed = probed.trim();
+    (!named && !probed.is_empty() && probed != current).then(|| probed.to_string())
+}
+
+/// How long a title probe may take before the session keeps its prompt title.
+const TITLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Run this machine's Gentle Shell once, in print mode without a session,
+/// tools or thinking, on `asked`; its stdout. Blocking; call off the follow
+/// thread.
+fn title_reply(cwd: &std::path::Path, asked: &str) -> Option<String> {
+    let spec = pi_rpc::resolve_backend(cwd).ok()?;
+    let mut command =
+        spec.print_command(["--print", "--no-session", "--no-tools", "--thinking", "off"]);
+    command
+        .arg(asked)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let (ok, out) = pi_rpc::output_within(&mut command, TITLE_TIMEOUT)?;
+    ok.then_some(out)
+}
 
 /// Keep `background` up to date with a tool result's or notice's `details`:
 /// a Gentle Agents subagent (`gentleAgents`, by `taskId`) or a background
@@ -2487,6 +2527,7 @@ impl Server {
                 session_file: start.resume,
                 restored: start.restored,
                 named: false,
+                title_asked: false,
             });
             state.parked_bots.retain(|(saved, _)| saved.id != id);
             state.persist(&self.saved_path());
@@ -2511,6 +2552,33 @@ impl Server {
             .spawn(move || server.follow(&session, generation, &incoming))
             .map(|_| ())
             .map_err(|err| err.to_string())
+    }
+
+    /// Ask this machine's model what session `id`'s conversation is about,
+    /// off the follow thread. A reply titles the session only while nothing
+    /// else has named it; a failed or late probe leaves its title be.
+    fn ask_title_later(self: &Arc<Self>, id: &str, generation: u64, cwd: PathBuf, text: String) {
+        let server = self.clone();
+        let id = id.to_string();
+        let _ = std::thread::Builder::new()
+            .name(format!("title-{id}"))
+            .spawn(move || {
+                let asked = gentle_core::session_title::prompt(&text);
+                let Some(reply) = title_reply(&cwd, &asked) else {
+                    return;
+                };
+                let Some(title) = gentle_core::session_title::parse(&reply) else {
+                    return;
+                };
+                let mut state = server.state.lock().unwrap();
+                if let Some(session) = state.live(&id, generation)
+                    && let Some(title) = probed_title(session.named, &session.title, &title)
+                {
+                    session.title = title;
+                    state.persist(&server.saved_path());
+                    state.announce();
+                }
+            });
     }
 
     /// Stop session `id`'s agent and start it again in `cwd`, by `launch`
@@ -2705,6 +2773,14 @@ impl Server {
                                 if let Some(title) = prompt_title(&event["message"]["content"]) {
                                     session.title = title;
                                     retitled = true;
+                                }
+                                // The prompt's first line is only the wait:
+                                // ask this machine's model what it is about.
+                                if !session.title_asked
+                                    && let Some(text) = title_ask_text(&event["message"]["content"])
+                                {
+                                    session.title_asked = true;
+                                    self.ask_title_later(id, generation, session.cwd.clone(), text);
                                 }
                             }
                             _ => continue,
@@ -3590,6 +3666,50 @@ mod tests {
         }
         drop(client);
         task.join().unwrap();
+    }
+
+    #[test]
+    fn the_first_prompt_line_titles_an_unnamed_session() {
+        assert_eq!(
+            prompt_title(&json!("Fix the login bug\nmore")).as_deref(),
+            Some("Fix the login bug")
+        );
+        assert_eq!(
+            prompt_title(&json!([{"type":"text","text":"  Review open PRs  "},{"type":"image"}]))
+                .as_deref(),
+            Some("Review open PRs")
+        );
+        assert_eq!(prompt_title(&json!([{"type":"image"}])), None);
+        assert_eq!(prompt_title(&json!("")), None);
+        let title = prompt_title(&json!("x".repeat(100))).unwrap();
+        assert_eq!(title, format!("{}…", "x".repeat(TITLE_CHARS)));
+    }
+
+    #[test]
+    fn a_title_is_asked_about_a_prompt_not_a_command() {
+        assert_eq!(
+            title_ask_text(&json!("  Fix the login bug\nplease  ")).as_deref(),
+            Some("Fix the login bug\nplease")
+        );
+        assert_eq!(title_ask_text(&json!("/name My session")), None);
+        assert_eq!(title_ask_text(&json!("!ls")), None);
+        assert_eq!(title_ask_text(&json!("   ")), None);
+        assert_eq!(
+            title_ask_text(&json!([{"type":"text","text":"Review open PRs"}])).as_deref(),
+            Some("Review open PRs")
+        );
+        assert_eq!(title_ask_text(&json!([{"type":"image"}])), None);
+    }
+
+    #[test]
+    fn a_probed_title_never_replaces_a_name() {
+        assert_eq!(probed_title(true, "Manual name", "Context title"), None);
+        assert_eq!(
+            probed_title(false, "folder", "Context title").as_deref(),
+            Some("Context title")
+        );
+        assert_eq!(probed_title(false, "Context title", "Context title"), None);
+        assert_eq!(probed_title(false, "folder", "  "), None);
     }
 
     #[test]
