@@ -395,6 +395,7 @@ impl SessionView {
         self.usage.reset_context();
         self.fork_pending = false;
         self.set_model_default(None, cx);
+        self.sync_chrome(cx);
         if self.remote.is_some() {
             self.follow_remote(window, cx);
             return;

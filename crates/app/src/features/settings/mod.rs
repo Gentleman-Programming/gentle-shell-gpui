@@ -26,6 +26,7 @@ mod fonts;
 mod hydration;
 mod input_style;
 mod interface;
+mod keep_awake;
 mod keyboard;
 mod language;
 mod layout;

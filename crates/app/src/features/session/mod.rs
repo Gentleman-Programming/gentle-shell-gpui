@@ -143,6 +143,8 @@ pub enum SessionEvent {
 struct Chrome {
     title: String,
     running: bool,
+    shell_running: bool,
+    background_running: bool,
     needs_you: bool,
     session_file: Option<PathBuf>,
     conversation: u64,
@@ -1082,10 +1084,13 @@ impl SessionView {
     }
 
     /// Tell the window when something it shows changed.
-    fn sync_chrome(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn sync_chrome(&mut self, cx: &mut Context<Self>) {
+        let resources = self.resources();
         let chrome = Chrome {
             title: self.title(),
             running: self.is_running(),
+            shell_running: self.is_running_shell(),
+            background_running: resources.agents_running > 0 || resources.jobs_running > 0,
             needs_you: self.needs_you(),
             session_file: self.session_file(),
             conversation: self.conversation,

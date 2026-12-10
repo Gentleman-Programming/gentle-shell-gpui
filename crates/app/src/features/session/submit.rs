@@ -298,10 +298,11 @@ impl SessionView {
         }
         let index = self.transcript.start_shell(command.clone());
         self.active_shell = Some(index);
+        self.sync_chrome(cx);
         self.request(
             json!({"type": "bash", "command": command, "excludeFromContext": exclude}),
             cx,
-            move |this, result, _| {
+            move |this, result, cx| {
                 this.active_shell = None;
                 match result {
                     Ok(data) => this.transcript.finish_shell(
@@ -314,6 +315,7 @@ impl SessionView {
                             .finish_shell(index, None, Some(format!("{error:#}")))
                     }
                 }
+                this.sync_chrome(cx);
             },
         );
     }

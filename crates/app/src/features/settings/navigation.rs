@@ -224,7 +224,7 @@ impl SettingsPage {
                 "settings-nav-general-workspaces",
                 "settings.nav.general.workspaces",
                 "settings.nav.general.workspaces.description",
-                "workspace workspaces close closing last tab keep ask",
+                "workspace workspaces close closing last tab keep ask awake sleep suspend hibernate idle power caffeinate",
             ),
             Self::GeneralDiagnostics => (
                 C::General,
@@ -886,6 +886,7 @@ mod tests {
             ("leader", SettingsPage::KeyboardKeymap),
             ("rebind", SettingsPage::KeyboardShortcuts),
             ("wsl", SettingsPage::GeneralBackend),
+            ("keep awake", SettingsPage::GeneralWorkspaces),
             ("telemetry", SettingsPage::GeneralDiagnostics),
             ("report bug", SettingsPage::GeneralFeedback),
             ("setup", SettingsPage::GeneralShell),

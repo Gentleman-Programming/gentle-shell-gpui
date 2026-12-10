@@ -763,6 +763,7 @@ impl Workspace {
         let devices = cx.new(DevicePanel::new);
         let mut lifecycle = vec![
             cx.on_app_quit(|this, cx| {
+                crate::features::keep_awake::release_now(cx);
                 this.music.read(cx).shutdown();
                 this.save_now(cx);
                 // The app exits before any tab is released: ask every backend

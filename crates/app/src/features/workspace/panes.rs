@@ -210,6 +210,7 @@ impl Workspace {
         };
         pane.sync_chrome(cx);
         self.panes.insert(id, pane);
+        self.sync_keep_awake(cx);
         id
     }
 
@@ -317,9 +318,13 @@ impl Workspace {
                     }
                     cx.notify();
                 }
+                self.sync_keep_awake(cx);
             }
             SessionEvent::Activity => self.record_tab_activity(id, cx),
-            SessionEvent::AgentsPanelChanged => cx.notify(),
+            SessionEvent::AgentsPanelChanged => {
+                self.sync_keep_awake(cx);
+                cx.notify();
+            }
             SessionEvent::OpenAgentActivity(helper) => {
                 self.open_agent_activity(id, session, helper.clone(), window, cx);
             }
@@ -530,7 +535,9 @@ impl Workspace {
                         if let Some(pane) = this.panes.get_mut(&id) {
                             pane._subscriptions.push(subscription);
                         }
+                        this.sync_keep_awake(cx);
                     }
+                    CanvasEvent::AgentClosed => this.sync_keep_awake(cx),
                 },
             ));
         }

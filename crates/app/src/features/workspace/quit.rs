@@ -17,6 +17,30 @@ struct Asking(bool);
 impl Global for Asking {}
 
 impl Workspace {
+    /// Whether any local agent (in-app or on this machine's server) is actively
+    /// working: running a turn, shell command, subagent, or background job.
+    /// Remote agents running on another machine do not keep this computer awake.
+    pub(super) fn local_agents_working(&self, cx: &App) -> bool {
+        self.panes.keys().copied().any(|id| {
+            let Some(agent) = self.pane_agent(id, cx) else {
+                return false;
+            };
+            let agent = agent.read(cx);
+            if agent.is_remote() {
+                return false;
+            }
+            if agent.is_running() || agent.is_running_shell() {
+                return true;
+            }
+            let resources = agent.resources();
+            resources.agents_running > 0 || resources.jobs_running > 0
+        })
+    }
+
+    pub(super) fn sync_keep_awake(&self, cx: &mut App) {
+        crate::features::keep_awake::set_working(self.local_agents_working(cx), cx);
+    }
+
     /// What quitting now would interrupt or lose, in every workspace.
     fn running_work(&self, cx: &App) -> Running {
         let mut running = Running::default();

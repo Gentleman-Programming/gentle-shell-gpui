@@ -37,7 +37,11 @@ impl SettingsView {
         let sections: Option<Div> = match page {
             SettingsPage::GeneralShell => snapshot.map(|s| general::shell(self, s, cx)),
             SettingsPage::GeneralBackend => Some(page_.child(self.runs_on_section(cx))),
-            SettingsPage::GeneralWorkspaces => Some(page_.child(self.workspaces_section(cx))),
+            SettingsPage::GeneralWorkspaces => Some(
+                page_
+                    .child(self.workspaces_section(cx))
+                    .child(self.keep_awake_section(cx)),
+            ),
             SettingsPage::GeneralDiagnostics => Some(
                 page_
                     .child(self.diagnostics_section(cx))
