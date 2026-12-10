@@ -1708,18 +1708,32 @@ mod tests {
     #[test]
     fn it_listens_on_the_one_address_the_proxy_names_or_on_loopback() {
         let dir = scratch("bind");
-        let free = || {
-            TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port()
+        // A port free a moment ago may be taken by a test running alongside
+        // before `bind` takes it: then it tries another.
+        let bind_free = |proxy: &WebProxy| {
+            for _ in 0..10 {
+                let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                    .unwrap()
+                    .local_addr()
+                    .unwrap()
+                    .port();
+                let bound = bind(port, &dir, proxy);
+                let taken = bound
+                    .as_ref()
+                    .err()
+                    .and_then(|error| error.root_cause().downcast_ref::<std::io::Error>())
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::AddrInUse);
+                if !taken {
+                    return bound;
+                }
+            }
+            panic!("no free port in 10 tries")
         };
         let named = WebProxy {
             bind: Some("127.0.0.1".parse().unwrap()),
             ..WebProxy::default()
         };
-        let bound = bind(free(), &dir, &named).unwrap();
+        let bound = bind_free(&named).unwrap();
         let addresses: Vec<_> = bound
             .listeners
             .iter()
@@ -1735,13 +1749,13 @@ mod tests {
             owner: Some("me@example.com".into()),
             host: None,
         };
-        let error = bind(free(), &dir, &elsewhere).err().unwrap();
+        let error = bind_free(&elsewhere).err().unwrap();
         assert!(
             format!("{error:#}").contains("could not listen on 192.0.2.1 port"),
             "{error:#}"
         );
         // Without one, loopback as ever.
-        let bound = bind(free(), &dir, &WebProxy::default()).unwrap();
+        let bound = bind_free(&WebProxy::default()).unwrap();
         assert!(
             bound.listeners.iter().all(|listener| listener
                 .local_addr()
