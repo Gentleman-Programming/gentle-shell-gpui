@@ -2390,9 +2390,15 @@ impl FileView {
             })
     }
 
+    /// The stripe's marks: the diff's changes over the file's length (in Edit
+    /// here, the live recomputed changes over the buffer's length).
+    fn stripe_marks(&self) -> Vec<diff_changes::Mark> {
+        diff_changes::marks(&self.changes, self.patch_lines, overview::MIN_FRACTION)
+    }
+
     /// `content` with the overview stripe at its right: one mark per change.
     fn stripe_beside(&self, content: AnyElement, cx: &mut Context<Self>) -> AnyElement {
-        let marks = diff_changes::marks(&self.changes, self.patch_lines, overview::MIN_FRACTION);
+        let marks = self.stripe_marks();
         let tips = self
             .changes
             .iter()

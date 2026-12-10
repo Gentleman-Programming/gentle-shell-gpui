@@ -710,6 +710,100 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn the_stripe_follows_the_recomputed_changes_in_edit_here(cx: &mut gpui_kit::TestAppContext) {
+        use super::{Body, Duration, FileView, diff_texts};
+        use crate::features::files::overview;
+        use crate::features::git;
+        use gentle_core::diff_changes::marks;
+        use gpui_kit::component::input::InputEvent;
+
+        let Some(dir) = git::tests::stat_dirty_repo("compare-stripe-live") else {
+            return;
+        };
+        // HEAD has 40 numbered lines; the working file changes four of them.
+        let head: String = (1..=40).map(|n| format!("line {n}\n")).collect();
+        let edit = |text: &str| {
+            let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+            for at in [2, 12, 22, 32] {
+                lines[at] = format!("changed {at}");
+            }
+            lines.join("\n") + "\n"
+        };
+        let git = |args: &[&str]| {
+            let ok = pi_rpc::command("git")
+                .current_dir(dir.path())
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        let path = dir.join("edit.txt");
+        fs::write(&path, &head).unwrap();
+        git(&["add", "edit.txt"]);
+        git(&["commit", "-q", "-m", "numbered"]);
+        fs::write(&path, edit(&head)).unwrap();
+        let root = dir.path().to_path_buf();
+        let file = path.clone();
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (view, window) =
+            cx.add_window_view(move |window, cx| FileView::diff(root, file, window, cx));
+        window.run_until_parked();
+        let read_only = view.read_with(window, |view, _| view.stripe_marks());
+        assert_eq!(read_only.len(), 4);
+        window.update(|window, cx| {
+            view.update(cx, |view, cx| view.toggle_edit_here(window, cx));
+        });
+        window.run_until_parked();
+        // Type a fifth change, far from the others.
+        let mut typed = edit(&head);
+        typed = typed.replace("line 37\n", "typed 37\nextra\n");
+        window.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                let Body::Compare(compare) = &view.body else {
+                    panic!("expected compare")
+                };
+                compare.local.update(cx, |state, cx| {
+                    state.set_value(&typed, window, cx);
+                    // What typing reports (`set_value` is silent).
+                    cx.emit(InputEvent::Change);
+                });
+            });
+        });
+        window.executor().advance_clock(Duration::from_millis(400));
+        window.run_until_parked();
+        for _ in 0..50 {
+            if view.read_with(window, |view, _| view.changes.len()) == 5 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            window.executor().advance_clock(Duration::from_millis(400));
+            window.run_until_parked();
+        }
+        view.read_with(window, |view, _| {
+            let Body::Compare(compare) = &view.body else {
+                panic!("expected compare")
+            };
+            let live = diff_texts(&compare.head_text, &typed, &[]).unwrap();
+            assert_eq!(live.len(), 5);
+            let lines = typed.lines().count() as u32;
+            assert_eq!(
+                view.stripe_marks(),
+                marks(&live, lines, overview::MIN_FRACTION)
+            );
+        });
+        window.update(|window, cx| {
+            view.update(cx, |view, cx| view.leave_edit_here_now(window, cx));
+        });
+        window.run_until_parked();
+        view.read_with(window, |view, _| {
+            assert!(matches!(view.body, Body::Diff(_)));
+            assert_eq!(view.stripe_marks(), read_only);
+        });
+    }
+
     #[test]
     fn identical_texts_have_no_changes_and_no_git_run() {
         assert_eq!(diff_texts("same\n", "same\n", &[]), Ok(Vec::new()));
