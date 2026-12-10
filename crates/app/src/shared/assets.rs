@@ -107,6 +107,8 @@ gpui_kit::assets::icon_assets!(
         Music,
         SkipForward,
         Volume2,
+        // Composer voice dictation: the recording stop glyph.
+        CircleStop,
         Square,
         // The device panel.
         Apple,
@@ -374,5 +376,32 @@ impl AssetSource for AppAssets {
         paths.sort();
         paths.dedup();
         Ok(paths)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::AssetSource;
+
+    /// Every glyph the composer's voice states render must be embedded: a
+    /// name outside the asset sets compiles but paints an empty button.
+    #[test]
+    fn voice_state_icons_are_embedded() {
+        for path in [
+            "icons/mic.svg",
+            "icons/circle-stop.svg",
+            "icons/loader-circle.svg",
+            "icons/download.svg",
+            "icons/check.svg",
+        ] {
+            let bytes = AppAssets
+                .load(path)
+                .unwrap_or_else(|error| panic!("{path} is not embedded: {error}"));
+            assert!(
+                bytes.is_some(),
+                "{path} must be embedded for the voice states"
+            );
+        }
     }
 }
