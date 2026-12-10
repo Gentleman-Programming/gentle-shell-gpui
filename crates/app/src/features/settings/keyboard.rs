@@ -1,11 +1,13 @@
 //! Keyboard section for Configuration → Keyboard: Vim keys, the keymap file,
 //! and every action with its keys, changed through `keymap.json`.
 
+use crate::features::prompt_history;
 use crate::shared::button::ActionButton;
 use gentle_core::keymap::{self as core_keymap, ActionRow, Edit, Source};
+use gentle_core::prompt_history::policy::Policy;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -135,6 +137,60 @@ fn command_key_setting(cx: &mut Context<SettingsView>) -> Div {
         )
 }
 
+/// Configuration › Keyboard's prompt history capture switch, over the
+/// preference the TUI's Customize shares. While the environment overrides
+/// the preference the switch still saves the choice, as the rows of
+/// Customize do, and the note says the variable decides; a malformed
+/// preference is never rewritten, so there the note names the file in its
+/// place.
+fn prompt_history_setting(cx: &mut Context<SettingsView>) -> Div {
+    let resolution = prompt_history::setting();
+    let mut rows = v_flex().child(setting(
+        language::text(cx, "settings.keyboard.prompt_history"),
+        Some(language::text(cx, "settings.keyboard.prompt_history_hint").into()),
+        switch(
+            "prompt-history",
+            resolution.preference == Policy::On,
+            cx.listener(|_, on: &bool, _, cx| {
+                if let Err(err) = prompt_history::set_enabled(*on) {
+                    eprintln!(
+                        "gentle-shell-gpui: could not save the prompt history setting: {err}"
+                    );
+                }
+                cx.notify();
+            }),
+        )
+        .disabled(resolution.malformed),
+    ));
+    if let Some(forced) = resolution.environment_override {
+        let state = language::text(
+            cx,
+            match forced {
+                Policy::On => "settings.keyboard.prompt_history.on",
+                Policy::Off => "settings.keyboard.prompt_history.off",
+            },
+        );
+        rows = rows.child(
+            div().pb_3().child(note(
+                Tone::Info,
+                language::text(cx, "settings.keyboard.prompt_history.environment")
+                    .replace("{state}", &state),
+            )),
+        );
+    }
+    if resolution.malformed {
+        let file = prompt_history::preference_file().display().to_string();
+        rows = rows.child(
+            div().pb_3().child(note(
+                Tone::Warning,
+                language::text(cx, "settings.keyboard.prompt_history.malformed")
+                    .replace("{file}", &file),
+            )),
+        );
+    }
+    rows
+}
+
 impl SettingsView {
     /// One keystroke while "Change" waits: Esc cancels, a modifier alone
     /// waits for its key, anything else becomes the new keys. Returns
@@ -228,6 +284,7 @@ impl SettingsView {
                 cx.listener(|_, on: &bool, _, cx| vim_keys::set_enabled(*on, cx)),
             ),
         ))
+        .child(prompt_history_setting(cx))
         .child(row(
             language::text(cx, "settings.keyboard.keymap_file"),
             path,
