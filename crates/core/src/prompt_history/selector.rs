@@ -195,6 +195,20 @@ impl Selector {
         })
     }
 
+    /// The selected prompt left the store: it leaves the list too, and the
+    /// window keeps its length while rows remain to fill it.
+    pub fn remove_selected(&mut self) {
+        let Some(text) = self.selected().map(|record| record.text.clone()) else {
+            return;
+        };
+        let before = self.records.len();
+        self.records.retain(|record| record.text != text);
+        if self.records.len() != before {
+            self.loaded = picker::loaded_count_after_delete(self.loaded, self.records.len());
+            self.filtered();
+        }
+    }
+
     /// The title line's counts.
     pub fn counts(&self) -> Counts {
         Counts {
@@ -544,5 +558,35 @@ mod tests {
         );
         selector.switch_scope(Scope::Project, records(25));
         assert_eq!(selector.other_scope(), Scope::Global);
+    }
+
+    #[test]
+    fn a_deleted_prompt_leaves_the_list_and_the_next_row_takes_its_place() {
+        let mut selector = Selector::new(records(25), Scope::Project);
+        for _ in 0..3 {
+            selector.move_selection(Way::Down);
+        }
+
+        selector.remove_selected();
+
+        let counts = selector.counts();
+        assert_eq!(
+            (counts.position, counts.matched, counts.loaded, counts.total),
+            (4, 10, 10, 24)
+        );
+        assert_eq!(text(&selector), "prompt 4");
+        for _ in 0..26 {
+            selector.last();
+            selector.remove_selected();
+        }
+        assert_eq!(
+            selector.counts(),
+            Counts {
+                position: 0,
+                matched: 0,
+                loaded: 0,
+                total: 0
+            }
+        );
     }
 }

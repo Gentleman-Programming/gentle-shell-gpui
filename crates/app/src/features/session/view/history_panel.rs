@@ -3,14 +3,19 @@
 //! (`design/history-picker/01-composer-card.html`): the title line with
 //! its counts and its scope, the filter hint, the search, the list with
 //! the age of each prompt, the preview of the selected prompt (as tall as
-//! the list), and the key legend. With capture off it opens
+//! the list), the key legend, and the delete action of each row behind the
+//! confirmation of the app. With capture off it opens
 //! nothing and
 //! says why, once, as the selector of the extension does.
 
+use std::cell::Cell;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use gpui_kit::assets::IconName;
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -19,8 +24,9 @@ use gentle_core::prompt_history::{
     selector::{Scope, Selector, Way},
 };
 
-use crate::features::prompt_history::{self, Loaded};
+use crate::features::prompt_history::{self, Deleted, Loaded};
 use crate::features::session::SessionView;
+use crate::shared::button::ActionButton;
 use crate::shared::language;
 use crate::shared::ui;
 
@@ -64,6 +70,9 @@ pub(in crate::features::session) struct HistoryPanel {
     wanted: Scope,
     list_scroll: ScrollHandle,
     preview_scroll: ScrollHandle,
+    /// The row under the pointer: it shows its delete action, as the
+    /// selected row does.
+    hovered: Cell<Option<usize>>,
 }
 
 impl HistoryPanel {
@@ -73,6 +82,7 @@ impl HistoryPanel {
             wanted: scope,
             list_scroll: ScrollHandle::new(),
             preview_scroll: ScrollHandle::new(),
+            hovered: Cell::new(None),
         }
     }
 }
@@ -84,6 +94,7 @@ enum Action {
     Switch(Scope),
     Pick(Option<String>),
     Preview(Way),
+    Delete(String),
 }
 
 /// Why capture is off, naming what decides it, as the selector of the
@@ -245,6 +256,13 @@ impl SessionView {
                     panel.selector.page(Way::Down);
                     Action::Moved
                 }
+                "delete" => Action::Delete(
+                    panel
+                        .selector
+                        .selected()
+                        .map(|record| record.text.clone())
+                        .unwrap_or_default(),
+                ),
                 "tab" => Action::Switch(panel.selector.other_scope()),
                 "enter" => {
                     Action::Pick(panel.selector.selected().map(|record| record.text.clone()))
@@ -273,6 +291,10 @@ impl SessionView {
             Action::Pick(Some(text)) => self.pick_history_panel(text, window, cx),
             Action::Pick(None) => {}
             Action::Preview(way) => self.page_history_preview(way, window, cx),
+            Action::Delete(text) if !text.is_empty() => {
+                self.confirm_delete_history_prompt(text, window, cx)
+            }
+            Action::Delete(_) => {}
         }
         true
     }
@@ -312,6 +334,94 @@ impl SessionView {
     }
 
     /// A press outside the panel puts it away and lets the press land.
+    /// The pointer is over row `index`, or left the list: a row shows its
+    /// delete action while it is hovered or selected.
+    fn history_panel_hover(&mut self, hovered: Option<usize>, cx: &mut Context<Self>) {
+        if let Some(panel) = self.history_panel.as_ref()
+            && panel.hovered.replace(hovered) != hovered
+        {
+            cx.notify();
+        }
+    }
+
+    /// A row's delete action: the confirmation of the app, then the delete
+    /// off the UI thread. The panel hears what it did.
+    fn confirm_delete_history_prompt(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self.history_panel.as_ref() else {
+            return;
+        };
+        let scope = panel.selector.scope();
+        let request = self.history_panel_request;
+        let heading = language::text(cx, "session.history_panel.delete_title");
+        let why = language::text(cx, "session.history_panel.delete_why");
+        let ok = language::text(cx, "session.history_panel.delete_ok");
+        let cwd = self.cwd.clone();
+        let this = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (this, cwd, text) = (this.clone(), cwd.clone(), text.clone());
+            alert
+                .title(heading.clone())
+                .description(why.clone())
+                .ok_text(ok.clone())
+                .ok_variant(ButtonVariant::Danger)
+                .show_cancel(true)
+                .on_ok(move |_, _, cx| {
+                    let (cwd, text) = (cwd.clone(), text.clone());
+                    let this = this.clone();
+                    let task = cx
+                        .background_executor()
+                        .spawn(async move { prompt_history::delete(scope, &cwd, &text) });
+                    cx.spawn(async move |cx| {
+                        let deleted = task.await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.history_panel_deleted(request, scope, deleted, cx)
+                        });
+                    })
+                    .detach();
+                    true
+                })
+        });
+    }
+
+    /// What the delete did: one notice when something failed, as the
+    /// selector of the extension does, and the row leaves the list.
+    fn history_panel_deleted(
+        &mut self,
+        request: u64,
+        scope: Scope,
+        deleted: Deleted,
+        cx: &mut Context<Self>,
+    ) {
+        let notice = match deleted {
+            Deleted::Failed => Some("session.history_panel.delete_failed"),
+            Deleted::Absent => None,
+            Deleted::Removed { failed, hidden } => match (failed, hidden) {
+                (0, true) => None,
+                (0, false) => Some("session.history_panel.delete_hide_failed"),
+                (_, true) => Some("session.history_panel.delete_partial"),
+                (_, false) => Some("session.history_panel.delete_partial_unhidden"),
+            },
+        };
+        if let Some(key) = notice {
+            self.note(language::text(cx, key), cx);
+        }
+        let removed = matches!(deleted, Deleted::Removed { .. });
+        if removed
+            && request == self.history_panel_request
+            && let Some(panel) = self.history_panel.as_mut()
+            && panel.selector.scope() == scope
+        {
+            panel.selector.remove_selected();
+            panel.hovered.set(None);
+        }
+        cx.notify();
+    }
+
     fn dismiss_history_panel(&mut self, cx: &mut Context<Self>) {
         self.history_panel = None;
         self.history_panel_request = self.history_panel_request.wrapping_add(1);
@@ -351,10 +461,12 @@ impl SessionView {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_millis() as i64);
+        let hovered = panel.hovered.get();
         let rows = panel
             .selector
             .rows()
             .map(|row| {
+                let index = row.index;
                 let text: SharedString = row.record.text.clone().into();
                 let age = row
                     .record
@@ -365,10 +477,11 @@ impl SessionView {
                         })
                     })
                     .unwrap_or_default();
-                let picked = text.clone();
+                let picked = text.to_string();
+                let deletes = text.to_string();
                 let color = if row.selected { ui::accent() } else { ui::fg() };
                 h_flex()
-                    .id(("history-panel-row", row.index))
+                    .id(("history-panel-row", index))
                     .relative()
                     .w_full()
                     // Rows keep their height when the list scrolls.
@@ -383,24 +496,48 @@ impl SessionView {
                         row.bg(ui::surface_hover()).child(ui::accent_bar())
                     })
                     .hover(|style| style.bg(ui::surface_hover()))
+                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                        this.history_panel_hover(Some(index), cx);
+                        cx.stop_propagation();
+                    }))
                     .child(
-                        div()
+                        h_flex()
+                            .id(("history-panel-pick", index))
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .text_color(color)
-                            .child(text),
+                            .items_center()
+                            .gap_2()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.pick_history_panel(picked.to_string(), window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(color)
+                                    .child(text),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(rems(12. / 16.))
+                                    .text_color(color)
+                                    .child(age),
+                            ),
                     )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(rems(12. / 16.))
-                            .text_color(color)
-                            .child(age),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.pick_history_panel(picked.to_string(), window, cx);
-                    }))
+                    .when(row.selected || hovered == Some(index), |row| {
+                        row.child(
+                            ActionButton::new(("history-panel-delete", index))
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(IconName::Trash))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.confirm_delete_history_prompt(deletes.clone(), window, cx);
+                                })),
+                        )
+                    })
             })
             .collect::<Vec<_>>();
         let preview_lines: Vec<String> = panel
@@ -471,6 +608,7 @@ impl SessionView {
                 .child(ui::search_well(&self.history_panel_search))
                 .child(
                     div()
+                        .id("history-panel-well")
                         .relative()
                         .h(scaled(rem, block_height()))
                         .rounded_lg()
@@ -488,6 +626,9 @@ impl SessionView {
                                 .track_scroll(&panel.list_scroll)
                                 .children(rows),
                         )
+                        .on_mouse_move(cx.listener(|this, _, _, cx| {
+                            this.history_panel_hover(None, cx);
+                        }))
                         .vertical_scrollbar(&panel.list_scroll),
                 )
                 .child(
@@ -553,6 +694,10 @@ impl SessionView {
                             ui::kbd(ui::shortcut("ctrl-shift-down")),
                         ],
                         language::text(cx, "session.history_panel.legend_preview"),
+                    ),
+                    ui::hint(
+                        [ui::kbd(ui::shortcut("delete"))],
+                        language::text(cx, "session.history_panel.legend_delete"),
                     ),
                 ])))
                 .into_any_element(),
