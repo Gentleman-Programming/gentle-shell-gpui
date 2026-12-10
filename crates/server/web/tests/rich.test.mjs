@@ -4,7 +4,10 @@ import { readFileSync } from 'node:fs';
 
 import { markdown, tableCells, safeUrl, setCopyLabels } from '../rich.js';
 import { layered, mermaidDiagram, timelineRows, lineDiff, htmlDocument, snapshotOf, eventMessage, surface } from '../surfaces.js';
-import { transcriptModel, renderItem, todoTasks, todoProgress, usageRows, profileList, unifiedRows, customLook } from '../app.js';
+import { transcriptModel, renderItem, todoTasks, todoProgress, usageRows, profileList, unifiedRows, customLook, useTexts } from '../app.js';
+
+// The phone's own words, as the page gives them: English, the catalogs' source.
+useTexts(JSON.parse(readFileSync(new URL('../../../core/locales/en.json', import.meta.url), 'utf8')));
 
 // Just enough of a DOM: elements (HTML and SVG), text, attributes, clicks.
 class FakeNode {
@@ -244,12 +247,12 @@ test('a form sends its defaults, and a failed checklist tick can be tried again'
   withDom(t);
   globalThis.structuredClone ||= (v) => JSON.parse(JSON.stringify(v));
   const sent = [];
-  const form = surface({ id: 'f', version: 1, kind: 'form', spec: { fields: [{ id: 'env', type: 'text', label: 'Env', required: true, default: 'prod' }] } }, { send: async (...args) => { sent.push(args); } });
+  const form = surface({ id: 'f', version: 1, kind: 'form', spec: { fields: [{ id: 'env', type: 'text', label: 'Env', required: true, default: 'prod' }] } }, { ui: words('en'), send: async (...args) => { sent.push(args); } });
   const [el] = byTag(form, 'FORM');
   for (const fn of el.listeners.submit) await fn({ preventDefault() {} });
   assert.deepEqual(sent[0][0], [{ op: 'submit', values: { env: 'prod' } }]);
 
-  const list = surface({ id: 'c', version: 1, kind: 'checklist', spec: { items: [{ id: 'a', label: 'A' }] } }, { send: async () => { throw new Error('offline'); } });
+  const list = surface({ id: 'c', version: 1, kind: 'checklist', spec: { items: [{ id: 'a', label: 'A' }] } }, { ui: words('en'), send: async () => { throw new Error('offline'); } });
   const box = byTag(list, 'BUTTON').find((b) => b.getAttribute('role') === 'checkbox');
   for (const fn of box.listeners.click) await fn({ currentTarget: box });
   assert.equal(box.disabled, false, 'given back');

@@ -19,6 +19,10 @@ import {
   transcriptModel,
 } from '../app.js';
 
+// The phone's own words, as the page gives them: English, the catalogs' source.
+const english = JSON.parse(readFileSync(new URL('../../../core/locales/en.json', import.meta.url), 'utf8'));
+app.useTexts(english);
+
 test('testSummary sums cargo crates and reads node and plain summaries', () => {
   const cargo = 'test result: ok. 3 passed; 0 failed; 0 ignored\n…\ntest result: FAILED. 4 passed; 2 failed; 0 ignored';
   assert.deepEqual(testSummary(cargo), { passed: 7, failed: 2 });
@@ -1293,7 +1297,7 @@ function page(t, machines = [], route) {
   t.after(() => {
     for (const leave of leaves) leave();
     for (const name of ['document', 'Node', 'location', 'ResizeObserver', 'requestAnimationFrame', 'cancelAnimationFrame', 'EventSource']) delete globalThis[name];
-    app.useTexts(null);
+    app.useTexts(english);
     Object.assign(app.state, { machines: null, linked: false, tried: false });
   });
   return { root, appEl, bar, sources, leaves };
@@ -1555,7 +1559,7 @@ test('the approval trail renders for every way of answering', () => {
   assert.match(said(answered(q('confirm', 'npm publish'), { confirmed: false }, at)), /^Denied · /);
   assert.match(said(answered(q('select', 'pick'), { value: 'All projects' }, at)), /^Answered · .* All projects$/);
   assert.match(said(answered(q('select', 'pick'), { cancelled: true }, at)), /^Dismissed · /);
-  app.useTexts(null);
+  app.useTexts(english);
   delete globalThis.document; delete globalThis.Node;
 });
 
