@@ -19,15 +19,23 @@ pub const OVERRIDE: &str = "GENTLE_SHELL_GPUI_DATA_DIR";
 /// The folder's name inside the system's data folder.
 pub const FOLDER: &str = "gentle-shell-gpui";
 
+/// Whether `value` is an override: set and non-empty (whitespace counts,
+/// only the empty string counts as unset). The one spelling of the rule,
+/// so [`resolve`] and the app's `overridden()` agree on it.
+pub fn is_override(value: Option<&OsStr>) -> bool {
+    value.is_some_and(|dir| !dir.is_empty())
+}
+
 /// The app's folder: a non-empty `override_value` wins, else the system
 /// data folder joined with [`FOLDER`]; `None` when there is neither.
 pub fn resolve(
     override_value: Option<&OsStr>,
     system_data_dir: Option<PathBuf>,
 ) -> Option<PathBuf> {
-    match override_value {
-        Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
-        _ => system_data_dir.map(|dir| dir.join(FOLDER)),
+    if is_override(override_value) {
+        override_value.map(PathBuf::from)
+    } else {
+        system_data_dir.map(|dir| dir.join(FOLDER))
     }
 }
 
@@ -66,5 +74,14 @@ mod tests {
     #[test]
     fn neither_leaves_no_folder() {
         assert_eq!(resolve(None, None), None);
+    }
+
+    #[test]
+    fn the_override_predicate_is_set_and_non_empty() {
+        assert!(is_override(Some(OsStr::new("/tmp/isolated"))));
+        // Whitespace is still an override: only the empty string is not set.
+        assert!(is_override(Some(OsStr::new(" "))));
+        assert!(!is_override(Some(OsStr::new(""))));
+        assert!(!is_override(None));
     }
 }

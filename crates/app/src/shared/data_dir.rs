@@ -10,9 +10,10 @@
 
 use std::path::PathBuf;
 
-/// Whether this build runs as an isolated copy (`GENTLE_SHELL_GPUI_DATA_DIR`).
+/// Whether this build runs as an isolated copy (`GENTLE_SHELL_GPUI_DATA_DIR`):
+/// set and non-empty, the one rule `gentle_core::data_dir` owns.
 pub fn overridden() -> bool {
-    std::env::var_os(gentle_core::data_dir::OVERRIDE).is_some_and(|dir| !dir.is_empty())
+    gentle_core::data_dir::is_override(std::env::var_os(gentle_core::data_dir::OVERRIDE).as_deref())
 }
 
 /// The app's folder; `None` when the system has no data directory.

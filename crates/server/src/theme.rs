@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use gentle_core::data_dir;
 use gentle_core::theme::{
-    Source, Theme, by_name, chosen_name, example_colors, is_theme_file, parse_colors, pick_default,
-    standard_catalog,
+    Source, Theme, by_name, chosen_name, css_roles, example_colors, is_theme_file, parse_colors,
+    pick_default, standard_catalog,
 };
 
 /// The app's data folder, as `crates/app/src/shared/data_dir.rs` resolves
@@ -61,11 +61,11 @@ fn read_theme_dir(dir: &Path, source: Source) -> Vec<Theme> {
 /// request.
 static GENTLE_ROOT: Mutex<Option<(Instant, Option<PathBuf>)>> = Mutex::new(None);
 
-/// How long a failed root resolve waits before it is tried again
-/// (the review's R3-001, which had the OnceLock cache `None` forever):
+/// How long a failed root resolve waits before it is tried again:
 /// successes cache forever, and failures retry after this cooldown, so a
 /// transient resolve failure or a late gentle-pi install heals without a
-/// restart, while an absent gentle-pi is not probed per request.
+/// server restart, while an absent install is not probed on every request;
+/// 60s balances those.
 const ROOT_RETRY: Duration = Duration::from_secs(60);
 
 /// The root at `now`: the cache's when it holds one — a success forever, a
@@ -125,20 +125,14 @@ pub fn vars() -> serde_json::Value {
 
 fn vars_of(theme: &Theme) -> serde_json::Value {
     let hex = |color: u32| format!("#{color:06x}");
+    let vars = css_roles(theme)
+        .into_iter()
+        .map(|(name, color)| (name.to_string(), serde_json::json!(hex(color))))
+        .collect::<serde_json::Map<String, serde_json::Value>>();
     serde_json::json!({
         "name": theme.name.clone(),
         "light": theme.light,
-        "vars": {
-            "bg": hex(theme.bg),
-            "fg": hex(theme.fg),
-            "muted": hex(theme.muted),
-            "petal": hex(theme.accent),
-            "raised": hex(theme.raised),
-            "warning": hex(theme.warning),
-            "success": hex(theme.success),
-            "info": hex(theme.info),
-            "error": hex(theme.danger),
-        }
+        "vars": vars,
     })
 }
 
@@ -244,37 +238,45 @@ mod tests {
     #[test]
     fn vars_is_the_exact_css_roles_with_lowercase_hex() {
         let (app, agent) = (scratch("vars"), scratch("vars-pi"));
-        // The whole mapping, pinned on Gentleman-Cute's own colors.
-        assert_eq!(
-            vars_of(&resolve(Some(&app), &agent, None)),
-            json!({
-                "name": "Gentleman-Cute",
-                "light": false,
-                "vars": {
-                    "bg": "#060407",
-                    "fg": "#f6eff3",
-                    "muted": "#a78e9b",
-                    "petal": "#f095c8",
-                    "raised": "#2a1523",
-                    "warning": "#f2b86d",
-                    "success": "#b4e7c7",
-                    "info": "#a9c7ee",
-                    "error": "#ff718f"
-                }
-            })
-        );
+        // The whole mapping, pinned on Gentleman-Cute's own colors: the
+        // nine roles of `css_roles`, in its order, as lowercase #rrggbb.
+        let cute = resolve(Some(&app), &agent, None);
+        assert_eq!(cute.name, "Gentleman-Cute");
+        let pinned = [
+            "#060407", "#f6eff3", "#a78e9b", "#f095c8", "#2a1523", "#f2b86d", "#b4e7c7", "#a9c7ee",
+            "#ff718f",
+        ];
+        let value = vars_of(&cute);
+        assert_eq!(value["name"], "Gentleman-Cute");
+        assert_eq!(value["light"], false);
+        let vars = value["vars"].as_object().unwrap();
+        assert_eq!(vars.len(), pinned.len());
+        for ((role, color), hex) in css_roles(&cute).into_iter().zip(pinned) {
+            assert_eq!(format!("#{color:06x}"), hex, "css_roles pins {role}");
+            assert_eq!(vars[role], hex, "{role} diverges from Gentleman-Cute");
+        }
         // A light theme: GitHub Light, a shipped scheme.
         choose(&app, "GitHub Light");
-        let value = vars_of(&resolve(Some(&app), &agent, None));
+        let light = resolve(Some(&app), &agent, None);
+        assert_eq!(
+            (
+                light.name.as_str(),
+                light.light,
+                light.bg,
+                light.fg,
+                light.accent
+            ),
+            ("GitHub Light", true, 0xffffff, 0x1f2328, 0x0969da)
+        );
+        let value = vars_of(&light);
         assert_eq!(value["name"], "GitHub Light");
         assert_eq!(value["light"], true);
-        assert_eq!(value["vars"]["bg"], "#ffffff");
-        assert_eq!(value["vars"]["fg"], "#1f2328");
-        assert_eq!(value["vars"]["petal"], "#0969da");
         let vars = value["vars"].as_object().unwrap();
         assert_eq!(vars.len(), 9);
-        for role in vars.values() {
-            let hex = role.as_str().unwrap();
+        for (role, color) in css_roles(&light) {
+            let hex = vars[role]
+                .as_str()
+                .unwrap_or_else(|| panic!("{role}: {vars:?}"));
             let digits = hex.strip_prefix('#').unwrap_or_default();
             assert!(
                 hex.len() == 7
@@ -282,8 +284,9 @@ mod tests {
                     && digits
                         .bytes()
                         .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
-                "{hex} is not lowercase #rrggbb"
+                "{role}: {hex} is not lowercase #rrggbb"
             );
+            assert_eq!(hex, format!("#{color:06x}"), "{role}");
         }
         let _ = std::fs::remove_dir_all(app);
         let _ = std::fs::remove_dir_all(agent);
@@ -317,7 +320,7 @@ mod tests {
     /// colors: the nine base vars the phone keeps when the theme endpoint
     /// can't be reached (or fails) must equal the embedded theme's roles,
     /// so a theme edit can't silently diverge from the fallback the client
-    /// ships. `petal` is the theme's accent, `error` its danger.
+    /// ships. The name-to-role mapping itself is `css_roles`'s, in core.
     #[test]
     fn the_css_fallback_palette_is_embedded_gentleman_cute() {
         let css = include_str!("../web/app.css");
@@ -335,17 +338,7 @@ mod tests {
             u32::from_str_radix(digits, 16)
                 .unwrap_or_else(|error| panic!("--{name} is {hex}, not a hex color: {error}"))
         };
-        for (name, color) in [
-            ("bg", cute.bg),
-            ("fg", cute.fg),
-            ("muted", cute.muted),
-            ("petal", cute.accent),
-            ("raised", cute.raised),
-            ("warning", cute.warning),
-            ("success", cute.success),
-            ("info", cute.info),
-            ("error", cute.danger),
-        ] {
+        for (name, color) in css_roles(&cute) {
             assert_eq!(var(name), color, "--{name} diverges from Gentleman-Cute");
         }
     }

@@ -307,9 +307,13 @@ pub fn parse_pi_theme<Background>(
     })
 }
 
-/// [`parse_pi_theme`] for color-only callers (the server, tests): no
-/// backdrop, so the theme's `background` key is ignored. The app, which
-/// reads backdrops, passes its parser to [`parse_pi_theme`] itself.
+/// [`parse_pi_theme`] for color-only callers (the server, tests): the
+/// backdrop hook never parses one, so for ANY `Background` instantiation
+/// the result's `background` is `None` — the theme's `background` key is
+/// ignored. A caller that wants a backdrop passes its own hook to
+/// [`parse_pi_theme`] (as the app does). The signature stays generic
+/// because [`embedded_gentle`] must yield the caller's own
+/// `Theme<Background>`.
 pub fn parse_colors<Background>(
     text: &str,
     source: Source,
@@ -418,6 +422,28 @@ pub fn by_name<Background>(mut themes: Vec<Theme<Background>>) -> Vec<Theme<Back
 pub fn chosen_name(settings: &Value) -> Option<String> {
     let name = settings.get("theme")?.as_str()?.trim();
     (!name.is_empty()).then(|| name.to_string())
+}
+
+// ── The phone client's CSS roles ───────────────────────────────────────────────
+
+/// The phone client's (the PWA, `crates/server/web`) base CSS-var roles:
+/// the nine `(name, color)` pairs its palette is built from — the theme's
+/// accent answers the accent role, its danger the error role; every
+/// derived mix stays client-side. This is the one place the role names are
+/// spelled: the server builds its JSON from it and tests iterate it, while
+/// `app.css` consumes the vars they name.
+pub fn css_roles(theme: &Theme) -> [(&'static str, u32); 9] {
+    [
+        ("bg", theme.bg),
+        ("fg", theme.fg),
+        ("muted", theme.muted),
+        ("petal", theme.accent),
+        ("raised", theme.raised),
+        ("warning", theme.warning),
+        ("success", theme.success),
+        ("info", theme.info),
+        ("error", theme.danger),
+    ]
 }
 
 // ── Popular schemes ────────────────────────────────────────────────────────
@@ -974,6 +1000,31 @@ mod tests {
         assert_eq!(
             themes.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
             ["Dracula", "Nord"]
+        );
+    }
+
+    /// The one spelling of the phone client's nine base CSS-var role
+    /// names, pinned with Gentleman-Cute's own colors: the accent answers
+    /// the accent role, the danger the error role.
+    #[test]
+    fn css_roles_are_the_phone_client_s_nine_base_roles() {
+        let cute = embedded_gentle::<()>()
+            .into_iter()
+            .find(|theme| theme.name == "Gentleman-Cute")
+            .expect("Gentleman-Cute is embedded");
+        assert_eq!(
+            css_roles(&cute),
+            [
+                ("bg", 0x060407),
+                ("fg", 0xf6eff3),
+                ("muted", 0xa78e9b),
+                ("petal", 0xf095c8),
+                ("raised", 0x2a1523),
+                ("warning", 0xf2b86d),
+                ("success", 0xb4e7c7),
+                ("info", 0xa9c7ee),
+                ("error", 0xff718f),
+            ]
         );
     }
 
