@@ -138,6 +138,13 @@ pub struct FileView {
     current: Option<usize>,
     /// The diff file's path in the kit's document, to address its lines.
     diff_key: SharedString,
+    /// Repaints the pane when the diff finishes its background syntax and
+    /// inline colours (the kit's `Diff` only draws what the view asks it to).
+    _diff_ready: Option<Subscription>,
+    /// The change a whole-file diff was last brought into view at when it
+    /// loaded or was expanded (it opens at line 1, not at the first change);
+    /// `None` while folded or without changes. Not the current change.
+    opened_at: Option<usize>,
     /// The work tree diff's short HEAD hash; `None` without a commit.
     head: Option<String>,
     /// What a diff highlights. Kept across diffs like `diff_mode`.
@@ -567,6 +574,8 @@ impl FileView {
             patch_lines: 0,
             current: None,
             diff_key: SharedString::default(),
+            _diff_ready: None,
+            opened_at: None,
             head: None,
             highlight: Highlight::default(),
             ignore: IgnoreMode::default(),
@@ -621,6 +630,8 @@ impl FileView {
             patch_lines: 0,
             current: None,
             diff_key: SharedString::default(),
+            _diff_ready: None,
+            opened_at: None,
             head: None,
             highlight: Highlight::default(),
             ignore: IgnoreMode::default(),
@@ -966,6 +977,8 @@ impl FileView {
             patch_lines: 0,
             current: None,
             diff_key: SharedString::default(),
+            _diff_ready: None,
+            opened_at: None,
             head: None,
             highlight: choices.highlight,
             ignore: choices.ignore,
@@ -1215,8 +1228,32 @@ impl FileView {
                     state.expand_unchanged(cx);
                 }
             });
+            self.opened_at = None;
+            if !collapsed {
+                self.show_first_change(cx);
+            }
         }
         cx.notify();
+    }
+
+    /// A diff showing the whole file opens at line 1: bring the first change
+    /// into view, as the first ↓ would expect. It stays unset as the current
+    /// change, so that ↓ goes on to the second.
+    fn show_first_change(&mut self, cx: &mut Context<Self>) {
+        let Body::Diff(state) = &self.body else {
+            return;
+        };
+        let Some(first) = self.changes.first() else {
+            return;
+        };
+        let (side, line) = first.focus();
+        let side = match side {
+            Side::Original => DiffSide::Original,
+            Side::Local => DiffSide::Modified,
+        };
+        let position = DiffLinePosition::new(self.diff_key.clone(), side, line as usize);
+        state.update(cx, |state, cx| state.scroll_to_line(position, cx));
+        self.opened_at = Some(0);
     }
 
     /// Move to the next or previous change, wrapping, and scroll to it.
@@ -1392,7 +1429,7 @@ impl FileView {
                 };
                 let (mode, unit) = (self.diff_mode, self.highlight.unit());
                 let expand = full_context && !self.collapse_unchanged;
-                self.body = Body::Diff(cx.new(|cx| {
+                let state = cx.new(|cx| {
                     let mut state = DiffState::new([file], cx)
                         .with_mode(mode)
                         .with_inline_unit(unit);
@@ -1400,7 +1437,13 @@ impl FileView {
                         state.expand_unchanged(cx);
                     }
                     state
-                }));
+                });
+                self._diff_ready = Some(cx.observe(&state, |_, _, cx| cx.notify()));
+                self.body = Body::Diff(state);
+                self.opened_at = None;
+                if expand {
+                    self.show_first_change(cx);
+                }
             }
             Err(notice) => self.show_notice(ignored_notice(notice, self.ignore), cx),
         }
@@ -2390,9 +2433,15 @@ impl FileView {
             })
     }
 
+    /// The stripe's marks: the diff's changes over the file's length (in Edit
+    /// here, the live recomputed changes over the buffer's length).
+    fn stripe_marks(&self) -> Vec<diff_changes::Mark> {
+        diff_changes::marks(&self.changes, self.patch_lines, overview::MIN_FRACTION)
+    }
+
     /// `content` with the overview stripe at its right: one mark per change.
     fn stripe_beside(&self, content: AnyElement, cx: &mut Context<Self>) -> AnyElement {
-        let marks = diff_changes::marks(&self.changes, self.patch_lines, overview::MIN_FRACTION);
+        let marks = self.stripe_marks();
         let tips = self
             .changes
             .iter()
@@ -4163,6 +4212,117 @@ Binary files a/logo.png and b/logo.png differ
                 assert!(!view.patch.as_ref().unwrap().root.is_remote());
             });
         }
+        let _ = fs::remove_dir_all(dir.path());
+    }
+
+    /// Changing the highlighting recomputes the syntax and inline colours in
+    /// the background: the pane repaints when that lands, not only when the
+    /// next event does.
+    #[gpui::test]
+    fn highlighting_change_repaints_the_pane_when_ready(cx: &mut gpui_kit::TestAppContext) {
+        use crate::features::git;
+        use std::{cell::Cell, rc::Rc};
+
+        let Some(dir) = git::tests::stat_dirty_repo("viewer-repaint") else {
+            return;
+        };
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let root = dir.to_path_buf();
+        let (view, cx) = cx.add_window_view(move |window, cx| {
+            super::FileView::diff(root.clone(), root.join("edit.txt"), window, cx)
+        });
+        assert!(shown(&view, cx).is_ok());
+        let repaints = Rc::new(Cell::new(0));
+        let seen = repaints.clone();
+        let _watch = cx.update(|_, cx| cx.observe(&view, move |_, _| seen.set(seen.get() + 1)));
+        view.update(cx, |view, cx| {
+            view.set_highlight(super::Highlight::Characters, cx)
+        });
+        let at_once = repaints.get();
+        cx.run_until_parked();
+        assert!(
+            repaints.get() > at_once,
+            "the pane was not repainted once the new highlighting was ready"
+        );
+        let _ = fs::remove_dir_all(dir.path());
+    }
+
+    /// A diff showing the whole file opens at line 1, so each load of it
+    /// (turning Expand on, or an ignore-mode reload while expanded) brings
+    /// the first change into view without making it the current change.
+    #[gpui::test]
+    fn whole_file_diff_opens_at_the_first_change(cx: &mut gpui_kit::TestAppContext) {
+        use crate::features::git;
+
+        let Some(dir) = git::tests::stat_dirty_repo("viewer-opens") else {
+            return;
+        };
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let root = dir.to_path_buf();
+        let (view, cx) = cx.add_window_view(move |window, cx| {
+            super::FileView::diff(root.clone(), root.join("edit.txt"), window, cx)
+        });
+        assert!(shown(&view, cx).is_ok());
+        let state = |view: &gpui_kit::Entity<super::FileView>,
+                     cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| (view.opened_at, view.current))
+        };
+        assert_eq!(
+            state(&view, cx),
+            (None, None),
+            "folded: the first hunk is at the top"
+        );
+
+        view.update(cx, |view, cx| view.set_collapse_unchanged(false, cx));
+        assert_eq!(state(&view, cx), (Some(0), None), "expanding");
+
+        view.update(cx, |view, cx| view.set_collapse_unchanged(true, cx));
+        assert_eq!(state(&view, cx), (None, None), "folding again");
+
+        view.update(cx, |view, cx| view.set_collapse_unchanged(false, cx));
+        view.update_in(cx, |view, window, cx| {
+            view.set_ignore(super::IgnoreMode::Whitespace, window, cx)
+        });
+        let _ = shown(&view, cx);
+        assert_eq!(
+            state(&view, cx),
+            (Some(0), None),
+            "reload after an ignore change"
+        );
+        let _ = fs::remove_dir_all(dir.path());
+    }
+
+    /// An ignore-mode change loads the diff again: the pane repaints when
+    /// the new diff's colours are ready, not only at the call.
+    #[gpui::test]
+    fn ignore_change_repaints_the_pane_when_ready(cx: &mut gpui_kit::TestAppContext) {
+        use crate::features::git;
+        use std::{cell::Cell, rc::Rc};
+
+        let Some(dir) = git::tests::stat_dirty_repo("viewer-ignore-repaint") else {
+            return;
+        };
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let root = dir.to_path_buf();
+        let (view, cx) = cx.add_window_view(move |window, cx| {
+            super::FileView::diff(root.clone(), root.join("edit.txt"), window, cx)
+        });
+        assert!(shown(&view, cx).is_ok());
+        let repaints = Rc::new(Cell::new(0));
+        let seen = repaints.clone();
+        let _watch = cx.update(|_, cx| cx.observe(&view, move |_, _| seen.set(seen.get() + 1)));
+        view.update_in(cx, |view, window, cx| {
+            view.set_ignore(super::IgnoreMode::Whitespace, window, cx)
+        });
+        let at_once = repaints.get();
+        cx.run_until_parked();
+        assert!(
+            repaints.get() > at_once,
+            "the pane was not repainted once the reloaded diff was ready"
+        );
         let _ = fs::remove_dir_all(dir.path());
     }
 
