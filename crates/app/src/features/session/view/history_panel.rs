@@ -1,8 +1,10 @@
 //! The prompt history panel of `/history2`: the store the Gentle Shell
 //! terminal app shares, listed as its selector lists it
 //! (`design/history-picker/01-composer-card.html`): the title line with
-//! its counts and its scope, the filter hint, the search and the list
-//! with the age of each prompt. With capture off it opens nothing and
+//! its counts and its scope, the filter hint, the search, the list with
+//! the age of each prompt, the preview of the selected prompt (as tall as
+//! the list), and the key legend. With capture off it opens
+//! nothing and
 //! says why, once, as the selector of the extension does.
 
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -23,16 +25,40 @@ use crate::shared::language;
 use crate::shared::ui;
 
 /// The height of the panel.
-const PANEL_HEIGHT: f32 = 480.;
+const PANEL_HEIGHT: f32 = 560.;
 /// The height of one row of its list.
 const ROW_HEIGHT: f32 = 32.;
+/// The padding of the panel and of its wells.
+const PANEL_PADDING: f32 = 8.;
+const WELL_PADDING: f32 = 10.;
+/// What the title line, the hint, the search, the legend and the gaps take
+/// of the panel; the list and the preview share the rest.
+const CHROME: f32 = 154.;
+/// One line of the preview's text.
+const LINE: f32 = 20.;
 
-/// An open panel: what it lists and where its list scrolled.
+/// The height of the list and of the preview: they are the same.
+fn block_height() -> f32 {
+    ((PANEL_HEIGHT - 2. * PANEL_PADDING - CHROME) / 2.).max(LINE)
+}
+
+/// The height of the preview's text, inside its well.
+fn preview_height() -> f32 {
+    (block_height() - LINE - 4. - 2. * WELL_PADDING).max(LINE)
+}
+
+/// The rows of the preview's text shown at once.
+fn preview_rows() -> usize {
+    (preview_height() / LINE).floor() as usize
+}
+
+/// An open panel: what it lists and where it scrolled.
 pub(in crate::features::session) struct HistoryPanel {
     selector: Selector,
     /// The scope asked for last; the list follows once its drain answers.
     wanted: Scope,
     list_scroll: ScrollHandle,
+    preview_scroll: ScrollHandle,
 }
 
 impl HistoryPanel {
@@ -41,6 +67,7 @@ impl HistoryPanel {
             selector: Selector::new(Vec::new(), scope),
             wanted: scope,
             list_scroll: ScrollHandle::new(),
+            preview_scroll: ScrollHandle::new(),
         }
     }
 }
@@ -51,6 +78,7 @@ enum Action {
     Moved,
     Switch(Scope),
     Pick(Option<String>),
+    Preview(Way),
 }
 
 /// Why capture is off, naming what decides it, as the selector of the
@@ -183,7 +211,8 @@ impl SessionView {
         {
             return false;
         }
-        if key.modifiers.platform || key.modifiers.control || key.modifiers.alt {
+        let command = key.modifiers.platform || key.modifiers.control;
+        if key.modifiers.alt {
             return false;
         }
         let action = {
@@ -192,6 +221,11 @@ impl SessionView {
             };
             let empty_query = panel.selector.query().is_empty();
             match key.key.as_str() {
+                "up" | "down" if command && key.modifiers.shift => {
+                    Action::Preview(if key.key == "up" { Way::Up } else { Way::Down })
+                }
+                // Any other chord, and shift alone, go to the search well.
+                _ if command || key.modifiers.shift => return false,
                 "escape" => Action::Close,
                 "up" => {
                     panel.selector.move_selection(Way::Up);
@@ -236,10 +270,36 @@ impl SessionView {
             Action::Switch(scope) => self.ask_history_panel(scope, window, cx),
             Action::Pick(Some(text)) => self.pick_history_panel(text, window, cx),
             Action::Pick(None) => {}
+            Action::Preview(way) => self.page_history_preview(way, cx),
         }
         true
     }
 
+    /// Page the preview by its visible rows, from wherever the wheel left it.
+    fn page_history_preview(&mut self, way: Way, cx: &mut Context<Self>) {
+        if let Some(panel) = self.history_panel.as_mut() {
+            let total = panel
+                .selector
+                .selected()
+                .map_or(0, |record| record.text.lines().count());
+            let rows = preview_rows();
+            let shown = ((panel.preview_scroll.offset().y / px(LINE)).max(0.) as usize).min(total);
+            let offset = panel.selector.preview_offset();
+            // The wheel moved the text without the selector: catch up first.
+            panel
+                .selector
+                .scroll_preview(shown as isize - offset as isize, total, rows);
+            let step = if way == Way::Up {
+                -(rows as isize)
+            } else {
+                rows as isize
+            };
+            panel.selector.scroll_preview(step, total, rows);
+            let top = px(panel.selector.preview_offset() as f32 * LINE);
+            panel.preview_scroll.set_offset(point(px(0.), top));
+        }
+        cx.notify();
+    }
     fn close_history_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.history_panel = None;
         self.history_panel_request = self.history_panel_request.wrapping_add(1);
@@ -335,6 +395,11 @@ impl SessionView {
                     }))
             })
             .collect::<Vec<_>>();
+        let preview_lines: Vec<String> = panel
+            .selector
+            .selected()
+            .map(|record| record.text.lines().map(String::from).collect())
+            .unwrap_or_default();
         Some(
             v_flex()
                 .id("prompt-history-panel")
@@ -415,6 +480,69 @@ impl SessionView {
                         )
                         .vertical_scrollbar(&panel.list_scroll),
                 )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(rems(13. / 16.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ui::accent())
+                                .child(language::text(cx, "session.history_panel.preview")),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .flex_1()
+                                .min_h_0()
+                                .rounded_lg()
+                                .bg(ui::well())
+                                .border_1()
+                                .border_color(ui::border())
+                                .px(px(12.))
+                                .py(px(WELL_PADDING))
+                                .child(
+                                    v_flex()
+                                        .id("history-panel-preview")
+                                        .w_full()
+                                        .h_full()
+                                        .min_h_0()
+                                        .overflow_y_scroll()
+                                        .track_scroll(&panel.preview_scroll)
+                                        .text_color(ui::fg())
+                                        .children(preview_lines.into_iter().map(|line| {
+                                            div().min_h(px(LINE)).flex_shrink_0().child(line)
+                                        })),
+                                )
+                                .vertical_scrollbar(&panel.preview_scroll),
+                        ),
+                )
+                .child(h_flex().w_full().justify_center().child(ui::hint_row([
+                    ui::hint(
+                        [
+                            ui::kbd(ui::shortcut("pageup")),
+                            ui::kbd(ui::shortcut("pagedown")),
+                        ],
+                        language::text(cx, "session.history_panel.legend_page"),
+                    ),
+                    ui::hint(
+                        [ui::kbd(ui::shortcut("tab"))],
+                        language::text(cx, "session.history_panel.legend_scope"),
+                    ),
+                    ui::hint(
+                        [ui::kbd(ui::shortcut("enter"))],
+                        language::text(cx, "session.history_panel.legend_select"),
+                    ),
+                    ui::hint(
+                        [
+                            ui::kbd(ui::shortcut("ctrl-shift-up")),
+                            ui::kbd(ui::shortcut("ctrl-shift-down")),
+                        ],
+                        language::text(cx, "session.history_panel.legend_preview"),
+                    ),
+                ])))
                 .into_any_element(),
         )
     }
