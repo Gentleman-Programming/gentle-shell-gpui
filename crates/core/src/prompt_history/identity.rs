@@ -77,6 +77,21 @@ pub fn is_hidden(keys: &HashSet<String>, text: &str, hash: impl Fn(&str) -> Stri
     keys.contains(&tombstone_key(&hash(&identity(text)))) || keys.contains(&legacy_dedup_key(text))
 }
 
+/// The most tombstones `hidden.json` keeps; past it the oldest go.
+pub const TOMBSTONE_CAP: usize = 1000;
+
+/// `keys` with `key` among the tombstones, oldest first: a key hidden
+/// again moves to the end, and the oldest go past [`TOMBSTONE_CAP`].
+pub fn hide_key(keys: &mut Vec<String>, key: String) {
+    if let Some(at) = keys.iter().position(|known| *known == key) {
+        keys.remove(at);
+    }
+    keys.push(key);
+    if keys.len() > TOMBSTONE_CAP {
+        keys.drain(..keys.len() - TOMBSTONE_CAP);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,5 +140,21 @@ mod tests {
             is_hidden(&keys, "OLD PROMPT", hash),
             "a plaintext key from the earlier format still hides"
         );
+    }
+
+    #[test]
+    fn a_key_hidden_again_moves_last_and_the_oldest_go_past_the_cap() {
+        let mut keys = Vec::new();
+        for n in 0..TOMBSTONE_CAP {
+            keys.push(format!("sha256:{n}"));
+        }
+        keys.push("plain legacy key".to_string());
+
+        hide_key(&mut keys, "sha256:5".to_string());
+
+        assert_eq!(keys.len(), TOMBSTONE_CAP);
+        assert_eq!(keys[0], "sha256:1", "the oldest went");
+        assert_eq!(keys.last().unwrap(), "sha256:5", "hidden again: last");
+        assert!(keys.contains(&"plain legacy key".to_string()));
     }
 }

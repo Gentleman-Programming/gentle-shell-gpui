@@ -13,7 +13,7 @@ use gentle_core::prompt_history::policy::{Policy, Resolution};
 use gentle_core::prompt_history::selector::Scope;
 
 use gpui_kit::*;
-pub use load::Loaded;
+pub use load::{Deleted, Loaded};
 
 mod init;
 mod load;
@@ -58,6 +58,13 @@ pub fn set_enabled(enabled: bool) -> io::Result<()> {
 /// the caller keeps it off the UI thread.
 pub fn drain(scope: Scope, cwd: &Path) -> Loaded {
     load::drain(scope, cwd)
+}
+
+/// Delete a prompt from the scope: every copy leaves the store and a
+/// tombstone keeps it out. Reads and rewrites files: keep it off the UI
+/// thread.
+pub fn delete(scope: Scope, cwd: &Path, text: &str) -> Deleted {
+    load::delete(scope, cwd, text)
 }
 
 /// Milliseconds since the epoch, as the extension's `Date.now()`.
