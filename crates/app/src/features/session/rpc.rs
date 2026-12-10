@@ -1680,9 +1680,27 @@ fn export_file_stem(title: &str) -> String {
 /// How long a title may take before the tab keeps its first-prompt title.
 const TITLE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// A fresh working directory for a local title probe, under the system
+/// temp dir. The probe names the conversation, not the project: a folder
+/// an agent already ran in carries per-path state that breaks the
+/// one-shot's model request, so the probe never runs in the tab's folder.
+fn probe_workdir() -> std::io::Result<PathBuf> {
+    let dir = std::env::temp_dir().join(format!(
+        "gentle-shell-title-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir)?;
+    Ok(dir)
+}
+
 /// Run the user's Gentle Shell once, in print mode without a session, tools
 /// or thinking, on `asked`, with the tab's `model` when known; its stdout.
-/// Blocking; call off the UI thread.
+/// Blocking; call off the UI thread. The backend is the tab folder's; the
+/// run itself happens in a fresh neutral directory, removed afterwards.
 fn title_reply(cwd: &std::path::Path, model: Option<&str>, asked: &str) -> Option<String> {
     let spec = crate::features::backend::shell_spec(cwd).ok()?;
     let mut args = vec!["--print", "--no-session", "--no-tools", "--thinking", "off"];
@@ -1690,11 +1708,15 @@ fn title_reply(cwd: &std::path::Path, model: Option<&str>, asked: &str) -> Optio
         args.extend(["--model", model]);
     }
     let mut command = spec.print_command(args);
+    let workdir = probe_workdir().ok()?;
     command
+        .current_dir(&workdir)
         .arg(asked)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    let (ok, out) = pi_rpc::output_within(&mut command, TITLE_TIMEOUT)?;
+    let result = pi_rpc::output_within(&mut command, TITLE_TIMEOUT);
+    let _ = std::fs::remove_dir_all(&workdir);
+    let (ok, out) = result?;
     ok.then_some(out)
 }
 
@@ -1703,7 +1725,7 @@ mod tests {
     use anyhow::anyhow;
     use serde_json::{Value, json};
 
-    use super::{discovers_desktop, export_file_stem, parse_commands};
+    use super::{discovers_desktop, export_file_stem, parse_commands, probe_workdir};
 
     #[test]
     fn only_a_listed_desktop_command_opens_the_channel() {
@@ -1722,6 +1744,19 @@ mod tests {
         let failed: anyhow::Result<Value> = Err(anyhow!("get_commands failed"));
         assert!(!discovers_desktop(&failed));
         assert!(!discovers_desktop(&Ok(json!({"commands": "nope"}))));
+    }
+
+    #[test]
+    fn a_local_title_probe_workdir_is_fresh_each_time() {
+        let first = probe_workdir().unwrap();
+        let second = probe_workdir().unwrap();
+        assert!(first.is_dir());
+        assert!(second.is_dir());
+        assert_ne!(first, second);
+        assert!(first.starts_with(std::env::temp_dir()));
+        assert!(!first.starts_with(std::env::current_dir().unwrap()));
+        std::fs::remove_dir_all(&first).unwrap();
+        std::fs::remove_dir_all(&second).unwrap();
     }
 
     #[test]
