@@ -52,6 +52,11 @@ fn preview_rows() -> usize {
     (preview_height() / LINE).floor() as usize
 }
 
+/// A size in pixels at 100 %, as the interface size shows it.
+fn scaled(rem_size: Pixels, px_at_100: f32) -> Pixels {
+    rems(px_at_100 / 16.).to_pixels(rem_size)
+}
+
 /// An open panel: what it lists and where it scrolled.
 pub(in crate::features::session) struct HistoryPanel {
     selector: Selector,
@@ -203,12 +208,9 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.history_panel.is_none()
-            || !self
-                .history_panel_search
-                .focus_handle(cx)
-                .is_focused(window)
-        {
+        // The keys are the panel's while it is open, unless the composer
+        // itself has the focus.
+        if self.history_panel.is_none() || self.composer().focus_handle(cx).is_focused(window) {
             return false;
         }
         let command = key.modifiers.platform || key.modifiers.control;
@@ -270,20 +272,21 @@ impl SessionView {
             Action::Switch(scope) => self.ask_history_panel(scope, window, cx),
             Action::Pick(Some(text)) => self.pick_history_panel(text, window, cx),
             Action::Pick(None) => {}
-            Action::Preview(way) => self.page_history_preview(way, cx),
+            Action::Preview(way) => self.page_history_preview(way, window, cx),
         }
         true
     }
 
     /// Page the preview by its visible rows, from wherever the wheel left it.
-    fn page_history_preview(&mut self, way: Way, cx: &mut Context<Self>) {
+    fn page_history_preview(&mut self, way: Way, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(panel) = self.history_panel.as_mut() {
             let total = panel
                 .selector
                 .selected()
                 .map_or(0, |record| record.text.lines().count());
             let rows = preview_rows();
-            let shown = ((panel.preview_scroll.offset().y / px(LINE)).max(0.) as usize).min(total);
+            let line = scaled(window.rem_size(), LINE);
+            let shown = ((panel.preview_scroll.offset().y / line).max(0.) as usize).min(total);
             let offset = panel.selector.preview_offset();
             // The wheel moved the text without the selector: catch up first.
             panel
@@ -295,7 +298,7 @@ impl SessionView {
                 rows as isize
             };
             panel.selector.scroll_preview(step, total, rows);
-            let top = px(panel.selector.preview_offset() as f32 * LINE);
+            let top = line * panel.selector.preview_offset() as f32;
             panel.preview_scroll.set_offset(point(px(0.), top));
         }
         cx.notify();
@@ -327,8 +330,13 @@ impl SessionView {
         cx.notify();
     }
 
-    pub(super) fn render_history_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_history_panel(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let panel = self.history_panel.as_ref()?;
+        let rem = window.rem_size();
         let counts = panel.selector.counts();
         let scope = panel.wanted;
         let labels = [
@@ -365,11 +373,11 @@ impl SessionView {
                     .w_full()
                     // Rows keep their height when the list scrolls.
                     .flex_shrink_0()
-                    .h(px(ROW_HEIGHT))
+                    .h(scaled(rem, ROW_HEIGHT))
                     .items_center()
                     .gap_2()
-                    .pl(px(12.))
-                    .pr(px(6.))
+                    .pl(scaled(rem, 12.))
+                    .pr(scaled(rem, 6.))
                     .rounded_md()
                     .when(row.selected, |row| {
                         row.bg(ui::surface_hover()).child(ui::accent_bar())
@@ -405,7 +413,7 @@ impl SessionView {
                 .id("prompt-history-panel")
                 .debug_selector(|| "prompt-history-panel".into())
                 .w_full()
-                .h(px(PANEL_HEIGHT))
+                .h(scaled(rem, PANEL_HEIGHT))
                 .gap_2()
                 .p_2()
                 .rounded_xl()
@@ -448,6 +456,9 @@ impl SessionView {
                                     Scope::Global
                                 };
                                 this.ask_history_panel(scope, window, cx);
+                                // The click took the focus from the search: back to it.
+                                this.history_panel_search
+                                    .update(cx, |state, cx| state.focus(window, cx));
                             }),
                         )),
                 )
@@ -461,13 +472,12 @@ impl SessionView {
                 .child(
                     div()
                         .relative()
-                        .flex_1()
-                        .min_h_0()
+                        .h(scaled(rem, block_height()))
                         .rounded_lg()
                         .bg(ui::well())
                         .border_1()
                         .border_color(ui::border())
-                        .p(px(4.))
+                        .p(scaled(rem, 4.))
                         .child(
                             v_flex()
                                 .id("history-panel-list")
@@ -482,7 +492,7 @@ impl SessionView {
                 )
                 .child(
                     v_flex()
-                        .flex_1()
+                        .h(scaled(rem, block_height()))
                         .min_h_0()
                         .gap_1()
                         .child(
@@ -495,14 +505,13 @@ impl SessionView {
                         .child(
                             div()
                                 .relative()
-                                .flex_1()
-                                .min_h_0()
+                                .h(scaled(rem, block_height() - LINE - 4.))
                                 .rounded_lg()
                                 .bg(ui::well())
                                 .border_1()
                                 .border_color(ui::border())
-                                .px(px(12.))
-                                .py(px(WELL_PADDING))
+                                .px(scaled(rem, 12.))
+                                .py(scaled(rem, WELL_PADDING))
                                 .child(
                                     v_flex()
                                         .id("history-panel-preview")
@@ -513,7 +522,10 @@ impl SessionView {
                                         .track_scroll(&panel.preview_scroll)
                                         .text_color(ui::fg())
                                         .children(preview_lines.into_iter().map(|line| {
-                                            div().min_h(px(LINE)).flex_shrink_0().child(line)
+                                            div()
+                                                .min_h(scaled(rem, LINE))
+                                                .flex_shrink_0()
+                                                .child(line)
                                         })),
                                 )
                                 .vertical_scrollbar(&panel.preview_scroll),
