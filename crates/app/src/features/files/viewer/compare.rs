@@ -8,7 +8,8 @@
 //! A child of `viewer` so it works on `FileView`'s own state; the pure rules live in `gentle_core::diff_changes`.
 
 use std::fs;
-use std::path::Path;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -22,7 +23,9 @@ use gpui_kit::component::input::{
 use gpui_kit::component::{Selectable as _, WindowExt as _, h_flex};
 use gpui_kit::*;
 
-use super::{Body, Editing, FileView, Save, content_language, git, read_text, stamp_of};
+use super::{
+    Body, Editing, FileView, Highlight, Save, content_language, read, read_text, stamp_of,
+};
 use crate::shared::button::ActionButton;
 use crate::shared::language;
 use crate::shared::ui;
@@ -64,7 +67,27 @@ fn diff_texts(head: &str, buffer: &str, args: &[&str]) -> Result<Vec<Change>, St
     diff_in(&std::env::temp_dir(), head, buffer, args)
 }
 
-/// [`diff_texts`] with its temporary files in `dir`.
+/// Allocate a private directory atomically: a preplaced name (including a
+/// symlink) is never opened or removed. On Unix, no other user can enter it.
+fn private_diff_dir(parent: &Path, stem: &str) -> Result<PathBuf, String> {
+    for suffix in 0..16 {
+        let path = parent.join(format!("{stem}-{suffix}"));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&path) {
+            Ok(()) => return Ok(path),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    Err("could not allocate private compare directory".into())
+}
+
+/// [`diff_texts`] with its temporary files inside a private child of `dir`.
 fn diff_in(dir: &Path, head: &str, buffer: &str, args: &[&str]) -> Result<Vec<Change>, String> {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     if head == buffer {
@@ -75,11 +98,11 @@ fn diff_in(dir: &Path, head: &str, buffer: &str, args: &[&str]) -> Result<Vec<Ch
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     );
-    let (left, right) = (format!("{stem}-head"), format!("{stem}-local"));
+    let private = private_diff_dir(dir, &stem)?;
     let run = || -> Result<Vec<Change>, String> {
-        fs::write(dir.join(&left), head).map_err(|e| e.to_string())?;
-        fs::write(dir.join(&right), buffer).map_err(|e| e.to_string())?;
-        let out = crate::features::backend::git(dir, &[])
+        fs::write(private.join("HEAD"), head).map_err(|e| e.to_string())?;
+        fs::write(private.join("Local"), buffer).map_err(|e| e.to_string())?;
+        let out = crate::features::backend::git(&private, &[])
             .args([
                 "diff",
                 "--no-index",
@@ -88,7 +111,7 @@ fn diff_in(dir: &Path, head: &str, buffer: &str, args: &[&str]) -> Result<Vec<Ch
                 "--unified=0",
             ])
             .args(args)
-            .args(["--", &left, &right])
+            .args(["--", "HEAD", "Local"])
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .output()
@@ -96,8 +119,7 @@ fn diff_in(dir: &Path, head: &str, buffer: &str, args: &[&str]) -> Result<Vec<Ch
         diff_changes::no_index_changes(out.status.code(), &String::from_utf8_lossy(&out.stdout))
     };
     let result = run();
-    let _ = fs::remove_file(dir.join(&left));
-    let _ = fs::remove_file(dir.join(&right));
+    let _ = fs::remove_dir_all(private);
     result
 }
 
@@ -107,13 +129,14 @@ fn editor(
     language: Option<&'static str>,
     readonly: bool,
     (whitespace, guides): (bool, bool),
+    (line_numbers, wrap): (bool, bool),
     window: &mut Window,
     cx: &mut Context<FileView>,
 ) -> Entity<EditorState> {
     let editor = cx.new(|cx| {
         let state = EditorState::new(window, cx)
-            .line_number(true)
-            .soft_wrap(false);
+            .line_number(line_numbers)
+            .soft_wrap(wrap);
         match language {
             Some(lang) => state.language(lang),
             None => state,
@@ -132,8 +155,11 @@ fn editor(
 
 impl Compare {
     /// Make the bands of both editors show `changes`.
-    fn paint(&self, changes: &[Change], cx: &mut App) {
+    pub(super) fn paint(&self, changes: &[Change], highlight: Highlight, cx: &mut App) {
         let fills = |text: &str, side: Side| {
+            if highlight == Highlight::None {
+                return Vec::new();
+            }
             diff_changes::bands(text, changes, side)
                 .into_iter()
                 .map(|(kind, range)| {
@@ -165,12 +191,30 @@ impl FileView {
         }
     }
 
+    /// Set line numbers and wrapping on the two active compare editors.
+    pub(super) fn apply_compare_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Body::Compare(compare) = &self.body else {
+            return;
+        };
+        let (line_numbers, wrap) = (self.line_numbers, self.diff_wraps());
+        for editor in [&compare.head, &compare.local] {
+            editor.update(cx, |state, cx| {
+                state.set_line_number(line_numbers, window, cx);
+                state.set_soft_wrap(wrap, window, cx);
+            });
+        }
+    }
+
     /// Whether the header offers "Edit here": over a workspace diff of a file
     /// that exists locally (not a History commit's, not a deleted file's, not
     /// a notice), in a pane whose host lets edits live in a diff.
     pub(super) fn offers_edit_here(&self) -> bool {
         self.edit_here
             && !self.separate
+            && !self
+                .patch
+                .as_ref()
+                .is_some_and(|source| source.root.is_remote())
             && matches!(self.body, Body::Diff(_) | Body::Compare(_))
             && self.edit_blocked().is_none()
     }
@@ -195,15 +239,14 @@ impl FileView {
                 .background_executor()
                 .spawn(async move {
                     // Untracked files and unborn branches have no HEAD text.
-                    let head = git(&source.root, &["show", &format!("HEAD:./{}", source.rel)])
-                        .unwrap_or_default();
+                    let head = read(&source.root, &["show", &format!("HEAD:./{}", source.rel)]);
                     (head, stamp_of(&path), read_text(&path, true))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let (head, stamp, read) = loaded;
-                if let (Body::Diff(_), Ok((text, size))) = (&this.body, read) {
-                    this.show_compare(head, text, size, stamp, window, cx);
+                if let (Body::Diff(_), Ok((text, size)), Ok(head)) = (&this.body, read, head) {
+                    this.show_compare(head.unwrap_or_default(), text, size, stamp, window, cx);
                 }
             });
         })
@@ -224,8 +267,9 @@ impl FileView {
         self.meta.plain = plain;
         let token = content_language(&self.path).0.filter(|_| !plain);
         let looks = (self.whitespace, self.indent_guides);
-        let head_editor = editor(head.clone(), token, true, looks, window, cx);
-        let local = editor(text, token, false, looks, window, cx);
+        let appearance = (self.line_numbers, self.diff_wraps());
+        let head_editor = editor(head.clone(), token, true, looks, appearance, window, cx);
+        let local = editor(text, token, false, looks, appearance, window, cx);
         let (head_bands, local_bands) = (
             head_editor.update(cx, |state, cx| {
                 state.create_range_decorations_collection(Vec::new(), cx)
@@ -330,7 +374,7 @@ impl FileView {
         let (Body::Compare(compare), Ok(changes)) = (&self.body, found) else {
             return;
         };
-        compare.paint(&changes, cx);
+        compare.paint(&changes, self.highlight, cx);
         self.current = self.current.filter(|at| *at < changes.len());
         self.changes = changes;
         self.patch_lines = lines;
@@ -397,7 +441,7 @@ impl FileView {
             compare.leave_on_save = true;
         }
         self.save(&Save, window, cx);
-        if !self.has_unsaved() {
+        if !self.has_unsaved() && !self.edit.as_ref().is_some_and(|edit| edit.saving) {
             self.saved_in_compare(true, window, cx);
         }
     }
@@ -414,7 +458,19 @@ impl FileView {
         let Body::Compare(compare) = &mut self.body else {
             return;
         };
-        if std::mem::take(&mut compare.leave_on_save) && ok {
+        if !std::mem::take(&mut compare.leave_on_save) || !ok {
+            return;
+        }
+        // A prior save may have been in flight when Save was chosen, or the
+        // user may have typed more while this write ran. Never drop that
+        // newer buffer: save its current snapshot before leaving.
+        if self.has_unsaved() {
+            self.save(&Save, window, cx);
+            let saving = self.edit.as_ref().is_some_and(|edit| edit.saving);
+            if let Body::Compare(compare) = &mut self.body {
+                compare.leave_on_save = saving;
+            }
+        } else {
             self.leave_edit_here_now(window, cx);
         }
     }
@@ -517,6 +573,141 @@ mod tests {
             ]
         );
         assert_eq!(left_over, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_diff_directory_skips_symlinks_and_excludes_other_users() {
+        use super::private_diff_dir;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        let parent = std::env::temp_dir().join(format!(
+            "compare-private-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
+        let victim = parent.join("victim");
+        fs::write(&victim, "untouched").unwrap();
+        let occupied = parent.join("collision-0");
+        symlink(&victim, &occupied).unwrap();
+        fs::create_dir(parent.join("collision-1")).unwrap();
+        let allocated = private_diff_dir(&parent, "collision").unwrap();
+        assert_eq!(allocated, parent.join("collision-2"));
+        assert_eq!(fs::metadata(&allocated).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+        fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[gpui::test]
+    fn leaving_after_an_in_flight_save_preserves_newer_edits(cx: &mut gpui_kit::TestAppContext) {
+        use super::{Body, FileView, Save};
+        use crate::features::git;
+
+        let Some(dir) = git::tests::stat_dirty_repo("compare-save-race") else {
+            return;
+        };
+        let path = dir.join("edit.txt");
+        let (root, file) = (dir.path().to_path_buf(), path.clone());
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (view, window) =
+            cx.add_window_view(move |window, cx| FileView::diff(root, file, window, cx));
+        window.run_until_parked();
+        window.update(|window, cx| {
+            view.update(cx, |view, cx| view.toggle_edit_here(window, cx));
+        });
+        window.run_until_parked();
+        let local = view.read_with(window, |view, _| {
+            let Body::Compare(compare) = &view.body else {
+                panic!("expected an editable compare");
+            };
+            compare.local.clone()
+        });
+        window.update(|window, cx| {
+            local.update(cx, |editor, cx| editor.set_value("first\n", window, cx));
+            view.update(cx, |view, cx| {
+                view.refresh_dirty(cx);
+                view.save(&Save, window, cx);
+            });
+            // The first write has not run yet. The leave dialog's Save must
+            // also persist this newer text before dropping the compare.
+            local.update(cx, |editor, cx| editor.set_value("second\n", window, cx));
+            view.update(cx, |view, cx| {
+                view.refresh_dirty(cx);
+                view.save_and_leave(window, cx);
+            });
+        });
+        window.run_until_parked();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "second\n");
+        view.read_with(window, |view, _| {
+            assert!(!view.has_unsaved());
+            assert!(matches!(view.body, Body::Diff(_)));
+        });
+    }
+
+    #[gpui::test]
+    fn highlighting_none_clears_compare_bands_and_keeps_them_clear_after_recompute(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::{Body, Duration, FileView, diff_texts};
+        use crate::features::files::viewer::Highlight;
+        use crate::features::git;
+
+        let Some(dir) = git::tests::stat_dirty_repo("compare-highlight-none") else {
+            return;
+        };
+        let (root, path) = (dir.path().to_path_buf(), dir.join("edit.txt"));
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (view, window) =
+            cx.add_window_view(move |window, cx| FileView::diff(root, path, window, cx));
+        window.run_until_parked();
+        window.update(|window, cx| {
+            view.update(cx, |view, cx| view.toggle_edit_here(window, cx));
+        });
+        window.run_until_parked();
+        view.read_with(window, |view, cx| {
+            let Body::Compare(compare) = &view.body else {
+                panic!("expected compare")
+            };
+            assert!(!compare.local_bands.get_ranges(cx).is_empty());
+        });
+        window.update(|_, cx| {
+            view.update(cx, |view, cx| view.set_highlight(Highlight::None, cx));
+        });
+        view.read_with(window, |view, cx| {
+            let Body::Compare(compare) = &view.body else {
+                panic!("expected compare")
+            };
+            assert!(compare.head_bands.get_ranges(cx).is_empty());
+            assert!(compare.local_bands.get_ranges(cx).is_empty());
+        });
+        window.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                let Body::Compare(compare) = &view.body else {
+                    panic!("expected compare")
+                };
+                compare
+                    .local
+                    .update(cx, |state, cx| state.set_value("different\n", window, cx));
+                view.schedule_recompute(Duration::ZERO, cx);
+            });
+        });
+        window.run_until_parked();
+        view.read_with(window, |view, cx| {
+            let Body::Compare(compare) = &view.body else {
+                panic!("expected compare")
+            };
+            assert_eq!(compare.local.read(cx).text().to_string(), "different\n");
+            assert_eq!(
+                view.changes,
+                diff_texts(&compare.head_text, "different\n", &[]).unwrap()
+            );
+            assert!(compare.head_bands.get_ranges(cx).is_empty());
+            assert!(compare.local_bands.get_ranges(cx).is_empty());
+        });
     }
 
     #[test]

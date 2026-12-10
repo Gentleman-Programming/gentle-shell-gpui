@@ -77,7 +77,10 @@ impl ReviewView {
         let root = cx.spawn_in(window, async move |this, cx| {
             let root = cx
                 .background_executor()
-                .spawn(async move { crate::features::git::toplevel(&folder).unwrap_or(folder) })
+                .spawn(async move {
+                    crate::features::git::toplevel(&crate::features::git::Folder::here(&folder))
+                        .map_or(folder, |top| top.to_path_buf())
+                })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| this.attach(root, window, cx));
         });
@@ -126,7 +129,8 @@ impl ReviewView {
                 ChangesEvent::ShowStashes => {}
             },
         );
-        changes.update(cx, |changes, cx| changes.open_diff(cx));
+        // The initial status update emits Changed and opens its first diff.
+        // Pre-queueing another open here would replace a requested selection.
         self.root = root;
         self.changes = Some(changes);
         self._changes = Some(subscription);
@@ -307,6 +311,77 @@ mod tests {
     use super::ReviewView;
     use gpui_kit::{AppContext as _, TestAppContext};
 
+    /// Reopening the review from a diff's pencil shows the file asked for,
+    /// not the list's first change.
+    #[gpui::test]
+    fn reopening_review_keeps_the_requested_second_file(cx: &mut TestAppContext) {
+        let Some(folder) = crate::features::git::tests::stat_dirty_repo("review-return") else {
+            return;
+        };
+        let dir = std::fs::canonicalize(folder.path()).unwrap();
+        let wanted = dir.join("new.txt");
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (root, selected) = (dir.clone(), wanted.clone());
+        let (view, window) =
+            cx.add_window_view(move |window, cx| ReviewView::new(root, Some(selected), window, cx));
+        window.update(|window, _| window.activate_window());
+        window.run_until_parked();
+        window.update(|_, cx| {
+            view.update(cx, |review, cx| {
+                let changes = review.changes.as_ref().expect("review list attached");
+                changes.update(cx, |changes, cx| {
+                    changes.show_worktree(crate::features::git::Folder::here(&dir), false, cx)
+                });
+            });
+        });
+        window.run_until_parked();
+        view.read_with(window, |review, cx| {
+            assert!(
+                review
+                    .changes
+                    .as_ref()
+                    .is_some_and(|list| list.read(cx).change_count() >= 2)
+            );
+            assert_eq!(review.shown.as_ref(), Some(&wanted));
+        });
+        drop(view);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Without a requested file, the review still opens on the first change.
+    #[gpui::test]
+    fn opening_review_without_selection_still_shows_first_change(cx: &mut TestAppContext) {
+        let Some(folder) = crate::features::git::tests::stat_dirty_repo("review-first") else {
+            return;
+        };
+        let dir = std::fs::canonicalize(folder.path()).unwrap();
+        let root = dir.clone();
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (view, window) =
+            cx.add_window_view(move |window, cx| ReviewView::new(root, None, window, cx));
+        window.update(|window, _| window.activate_window());
+        window.run_until_parked();
+        window.update(|_, cx| {
+            view.update(cx, |review, cx| {
+                review.changes.as_ref().unwrap().update(cx, |changes, cx| {
+                    changes.show_worktree(crate::features::git::Folder::here(&dir), false, cx)
+                });
+            });
+        });
+        window.run_until_parked();
+        view.read_with(window, |review, cx| {
+            assert!(review.changes.as_ref().unwrap().read(cx).change_count() >= 2);
+            assert_eq!(review.shown.as_ref(), Some(&dir.join("edit.txt")));
+        });
+        drop(view);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// S8: opening the review asks git nothing on the UI thread: it opens on
     /// the folder at once and finds the repository's top level in the
     /// background, the changes list with it.
@@ -329,7 +404,11 @@ mod tests {
         ));
         let sub = dir.join("crates").join("app");
         std::fs::create_dir_all(&sub).unwrap();
-        crate::features::git::run(&dir, &["init", "-q", "-b", "main"]).unwrap();
+        crate::features::git::run(
+            &crate::features::git::Folder::here(&dir),
+            &["init", "-q", "-b", "main"],
+        )
+        .unwrap();
         let top = std::fs::canonicalize(&dir).unwrap();
 
         let cx = cx.add_empty_window();
