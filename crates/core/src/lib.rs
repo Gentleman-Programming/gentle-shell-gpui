@@ -18,6 +18,7 @@ pub mod commands;
 pub mod composer_rows;
 pub mod contrast;
 pub mod credits;
+pub mod data_dir;
 pub mod design_board;
 pub mod devices;
 pub mod diagnostics;
