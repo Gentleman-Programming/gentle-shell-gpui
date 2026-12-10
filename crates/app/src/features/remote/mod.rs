@@ -9,8 +9,9 @@
 //! the tailnet reaches the server at shows as a QR. Reachable from the
 //! tailnet switches the server's tailnet listener on and off ([`set_tailnet`]),
 //! which it keeps across restarts, and Phone access, while this machine is
-//! the host, its web client for the phone on loopback ([`set_web`]). The
-//! server keeps
+//! the host, its web client for the phone on loopback ([`set_web`]), and the
+//! channels it notifies through besides Web Push ([`set_ntfy`],
+//! [`test_notify`]). The server keeps
 //! listening after the app quits, so a paired device reaches the agents
 //! running here. The title bar shows a Host chip while it listens.
 //!
@@ -34,18 +35,40 @@ use serde_json::Value;
 
 use crate::shared::{data_dir, qr::Qr, themes};
 
+mod login;
 mod machines;
+mod runner;
+mod terminals;
 #[cfg(test)]
 mod tests;
 
 pub use gentle_core::remote_machines::Machine as SavedMachine;
+#[cfg(test)]
+pub(crate) use login::TestLoginConnections;
+pub(crate) use login::{RemoteLogin, open_login};
+#[cfg(test)]
+pub(crate) use machines::set_terminal_list;
 pub use machines::{
-    Machine, State as MachineState, add as add_machine, browse, close as close_session, follow,
-    is_server, make_host, open_session, opening as opening_session, remove as remove_machine,
-    rename as rename_machine, serves, start_here, this_machine,
+    Machine, State as MachineState, add as add_machine, browse, close as close_session,
+    engram_folder, engram_machines, files_folder, follow, is_server, make_host, offers_engram,
+    offers_exec, offers_files, open_session, opening as opening_session, remove as remove_machine,
+    rename as rename_machine, serves, session_cwd, session_folder, start_here, terminal_folder,
+    this_machine,
 };
+pub(crate) use machines::{
+    close_detached_terminal, follow_shell_folders, login_target, refresh_terminals, shell_focused,
+    shell_wrote, terminal_ended, terminal_machine, terminal_target,
+};
+#[cfg(test)]
+pub(crate) use machines::{reconnect, serve_machine};
 #[cfg(all(test, unix))]
-pub(crate) use machines::{serve_machine, serve_this_machine, set_this_machine};
+pub(crate) use machines::{run_over, serve_this_machine, set_this_machine};
+pub use runner::Runner;
+#[cfg(test)]
+pub(crate) use terminals::TestTerminalConnections;
+pub(crate) use terminals::{
+    RelayTerminal, StartTerminal, TerminalInfo, TerminalRecord, start_terminal,
+};
 
 /// One of a machine's sessions, as a tab follows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,6 +92,40 @@ pub struct OpenSession(pub SessionRef);
 #[action(namespace = remote, no_json)]
 pub struct BrowseMachine(pub String);
 
+/// Open a terminal on the machine whose key is `machine` (`name` once it
+/// isn't listed), in `cwd` there, beside the focused pane; or say why it
+/// can't ([`terminal_machine`]).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = remote, no_json)]
+pub struct OpenTerminal {
+    pub machine: String,
+    pub name: String,
+    pub cwd: String,
+}
+
+/// Show a file's changes in `root`, a repository on another machine (a
+/// remote tab's), read there by its git: against HEAD (`commit: None`), or
+/// what a commit changed against its first parent (`None` for a root
+/// commit). `path` is relative to `root`. The pane is read-only and is no
+/// file of this computer's.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = remote, no_json)]
+pub struct OpenDiff {
+    pub root: crate::features::backend::Folder,
+    pub path: String,
+    pub commit: Option<(String, Option<String>)>,
+}
+
+/// Show `path`, a file of the folder `root` on another machine (a remote
+/// tab's Files), read there, read-only: no file of this computer's is
+/// read, written or opened for it.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = remote, no_json)]
+pub struct OpenFile {
+    pub root: crate::features::backend::Folder,
+    pub path: std::path::PathBuf,
+}
+
 /// The color a session status of `tone` is drawn in.
 pub fn status_color(tone: gentle_core::remote_machines::Tone) -> gpui_kit::Hsla {
     use crate::shared::ui;
@@ -81,13 +138,60 @@ pub fn status_color(tone: gentle_core::remote_machines::Tone) -> gpui_kit::Hsla 
     }
 }
 
-/// Why a remote tab's Files, Git, Terminal and Browser show nothing: they
-/// read this computer, and its agent runs on `machine`.
+/// Why something of a remote tab that would read this computer shows
+/// nothing or is refused (its Files, Git and Memory with a server that
+/// doesn't run them on `machine`, Browser, an export, a link to a file
+/// here): its agent runs on `machine` (a new terminal opens there, or says
+/// why not: [`terminal_machine`]).
 pub fn conversation_only(machine: &str) -> String {
     format!(
-        "This tab's agent runs on {machine}. Files, Git, Terminal and Browser show this \
-         computer, so they aren't available for it; its conversation is."
+        "This tab's agent runs on {machine}. This reads this computer, so it \
+         isn't available for it; its conversation is."
     )
+}
+
+/// Why a remote tab's Files, Memory and Browser show nothing while its Git
+/// runs on `machine`, whose server runs it but doesn't read its files or
+/// its Engram (a new terminal opens there, or says why not:
+/// [`terminal_machine`]); with `memory`, its Memory reads there too
+/// ([`engram_folder`]), so only Files and Browser don't.
+pub fn git_only(machine: &str, memory: bool, cx: &App) -> String {
+    let key = if memory {
+        "remote.git_and_memory"
+    } else {
+        "remote.git_only"
+    };
+    crate::shared::language::text(cx, key).replace("{}", machine)
+}
+
+/// Why something of a remote tab's Git can't open on this computer (an
+/// editor or an agent here, or a file when `machine`'s server doesn't read
+/// its files): it would open here, where that machine's files aren't; its
+/// agent or a terminal there can.
+pub fn opens_later(machine: &str, cx: &App) -> String {
+    crate::shared::language::text(cx, "remote.opens_later").replace("{}", machine)
+}
+
+/// Why a file of `machine`'s, shown in a remote tab's Files or a pane,
+/// can't be edited, saved, created, renamed, moved, copied, deleted or
+/// opened in an app here: it is read there and shown read-only, and
+/// changing it is the job of that tab's agent or a terminal there.
+pub fn read_only(machine: &str, cx: &App) -> String {
+    crate::shared::language::text(cx, "remote.files_read_only").replace("{}", machine)
+}
+
+/// Why a remote tab's Git (Changes, Branches, history) shows nothing while
+/// its Files list `machine`'s folder there: that machine's server reads its
+/// files but doesn't run git for this app.
+pub fn files_only(machine: &str, cx: &App) -> String {
+    crate::shared::language::text(cx, "remote.files_only").replace("{}", machine)
+}
+
+/// Why a screen that reads this computer (a file, the review of changes,
+/// Memory, Tower) is refused for a remote tab whose Git
+/// runs on `machine`: its conversation and that Git are what it has.
+pub fn here_only(machine: &str, cx: &App) -> String {
+    crate::shared::language::text(cx, "remote.here_only").replace("{}", machine)
 }
 
 /// A loopback port for a test host, free when chosen. It comes from
@@ -142,6 +246,11 @@ pub struct Remote {
     tailnet: Option<Tailnet>,
     /// How phone access stands, as `hosting` said.
     web: Option<wire::WebStatus>,
+    /// How the server's notification channels stand (`notify`); `None`
+    /// until it answers.
+    notify: Option<wire::NotifyStatus>,
+    /// The last test sent, and how it went (`None` while it goes).
+    notify_test: Option<(wire::NotifyChannel, Option<Result<(), String>>)>,
     /// The code asked for last, or why it could not be minted; `None` while
     /// the server mints it too.
     pairing: Option<Result<Pairing, String>>,
@@ -162,8 +271,12 @@ impl Global for Remote {}
 /// one beside its own program (the installers put it there), else one on
 /// the PATH. With it, what its environment needs: an isolated app
 /// (`GENTLE_SHELL_GPUI_DATA_DIR`) gets a server of its own, in its folder.
-/// Without it, how to get it: a development build (the app's folder is
-/// Cargo's, which keeps its `.cargo-lock` there) builds it.
+/// Without it, an installed app downloads it beside itself from its own
+/// release, once per run (`app_update::repair_server`): an update by
+/// 0.1.31's updater brought only the app. Else how to get it: a
+/// development build (the app's folder is Cargo's, which keeps its
+/// `.cargo-lock` there) builds it. Blocking: it runs on the thread that
+/// reaches this machine.
 pub(crate) fn this_machine_server() -> anyhow::Result<(PathBuf, Vec<(String, std::ffi::OsString)>)>
 {
     let name = if cfg!(windows) {
@@ -178,14 +291,16 @@ pub(crate) fn this_machine_server() -> anyhow::Result<(PathBuf, Vec<(String, std
         .as_deref()
         .map(|dir| dir.join(name))
         .filter(|program| program.is_file());
-    let program = beside
-        .or_else(|| pi_rpc::find_program("gentle-shell-server"))
-        .ok_or_else(|| {
-            let cargo_build = folder
-                .as_deref()
-                .is_some_and(|dir| dir.join(".cargo-lock").is_file());
-            anyhow::anyhow!(gentle_core::remote_machines::server_missing(cargo_build))
-        })?;
+    let program = match beside.or_else(|| pi_rpc::find_program("gentle-shell-server")) {
+        Some(program) => program,
+        None if folder
+            .as_deref()
+            .is_some_and(|dir| dir.join(".cargo-lock").is_file()) =>
+        {
+            anyhow::bail!(gentle_core::remote_machines::server_missing(true))
+        }
+        None => crate::features::app_update::repair_server().map_err(anyhow::Error::msg)?,
+    };
     let mut env = Vec::new();
     if data_dir::overridden()
         && let Some(dir) = data_dir::app()
@@ -224,6 +339,8 @@ pub(crate) fn load(store: Option<PathBuf>, dir: Option<PathBuf>, this_machine: b
         hosting: None,
         tailnet: None,
         web: None,
+        notify: None,
+        notify_test: None,
         pairing: None,
         pairing_id: None,
         pairings: 0,
@@ -304,6 +421,18 @@ impl Remote {
     /// server isn't connected.
     pub fn web(&self) -> Option<&wire::WebStatus> {
         self.web.as_ref()
+    }
+
+    /// How this machine's server's notification channels stand; `None`
+    /// until it answers.
+    pub fn notify(&self) -> Option<&wire::NotifyStatus> {
+        self.notify.as_ref()
+    }
+
+    /// The last notification test: its channel, and how it went (`None`
+    /// while it goes).
+    pub fn notify_test(&self) -> Option<&(wire::NotifyChannel, Option<Result<(), String>>)> {
+        self.notify_test.as_ref()
     }
 
     /// The code this computer shows while another machine's owner confirms
@@ -407,14 +536,39 @@ pub fn set_web(on: bool, cx: &mut App) {
     let _ = machines::tell_this_machine(&wire::web(Some(on)), cx);
 }
 
+/// Ask this machine's server how its notification channels stand (how
+/// many phones subscribed changes on the phone). Not connected, nothing.
+pub fn ask_notify(cx: &App) {
+    let _ = machines::tell_this_machine(&wire::notify(), cx);
+}
+
+/// Send through ntfy as `ntfy` says, or with `None` no longer; the server
+/// answers how its channels stand. Not connected, nothing changes.
+pub fn set_ntfy(ntfy: Option<&wire::NtfySetting>, cx: &mut App) {
+    let _ = machines::tell_this_machine(&wire::set_ntfy(ntfy), cx);
+}
+
+/// Have this machine's server send a test through `channel`; how it went
+/// shows when it answers.
+pub fn test_notify(channel: wire::NotifyChannel, cx: &mut App) {
+    if !cx.has_global::<Remote>() {
+        return;
+    }
+    let sent = machines::tell_this_machine(&wire::notify_test(channel), cx);
+    cx.global_mut::<Remote>().notify_test = Some((channel, sent.err().map(Err)));
+    cx.refresh_windows();
+}
+
 /// This machine's server connected: it gets the setting, which it saves
-/// and listens by, and is asked for its devices.
+/// and listens by, and is asked for its devices and its notification
+/// channels.
 pub(crate) fn this_machine_connected(connection: &pi_rpc::remote::Connection, cx: &App) {
     let Some(remote) = get(cx) else {
         return;
     };
     let _ = connection.send(&wire::host(Some(&remote.host_setting())));
     let _ = connection.send(&serde_json::json!({"type": "devices"}));
+    let _ = connection.send(&wire::notify());
 }
 
 /// This machine's server went: nothing listens that the app can tell.
@@ -426,6 +580,8 @@ pub(crate) fn this_machine_lost(cx: &mut App) {
     remote.hosting = None;
     remote.tailnet = None;
     remote.web = None;
+    remote.notify = None;
+    remote.notify_test = None;
     if remote.pairing_id.take().is_some() {
         remote.pairing = None;
     }
@@ -456,6 +612,11 @@ pub(crate) fn heard_from_this_machine(message: &Value, cx: &mut App) -> bool {
                     Some(Tailnet { address, qr })
                 });
             }
+        }
+        Some("notify") => remote.notify = wire::parse_notify_status(message),
+        Some("notify_tested") => {
+            let tested = wire::parse_notify_tested(message);
+            remote.notify_test = tested.map(|(channel, outcome)| (channel, Some(outcome)));
         }
         Some("devices") => {
             remote.devices = wire::parse_devices(message);

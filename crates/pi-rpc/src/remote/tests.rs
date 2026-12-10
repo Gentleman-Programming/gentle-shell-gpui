@@ -70,7 +70,7 @@ fn start_asking(dir: &Path, limits: Limits) -> (Arc<Host>, Listener) {
 
 /// Pair, not looking at the code the device would show.
 fn pair(link: &PairingLink, name: &str, identity: &Identity) -> anyhow::Result<Connection> {
-    super::pair(link, name, identity, |_| {})
+    super::pair(link, name, identity, |_| {}).map(|(connection, _)| connection)
 }
 
 /// Start pairing `identity` with `link` on its own thread: the code the
@@ -89,7 +89,8 @@ fn pair_in_background(
     std::thread::spawn(move || {
         let paired = super::pair(&link, &name, &identity, move |code| {
             let _ = shown.send(code.to_string());
-        });
+        })
+        .map(|(connection, _)| connection);
         let _ = done.send(paired);
     });
     (code, outcome)
@@ -130,6 +131,7 @@ fn reconnect(host: &Host, listener: &Listener, identity: &Identity) -> anyhow::R
         &host.identity().fingerprint(),
         identity,
     )
+    .map(|(connection, _)| connection)
 }
 
 /// A TLS session to the host as `identity`, before any message.
@@ -377,6 +379,28 @@ fn unknown_pairing_link_version_is_rejected() {
         let error = format!("{:#}", PairingLink::parse(&link).err().unwrap());
         assert!(error.contains("version"), "{error}");
     }
+}
+
+/// A device hears the `hello` its host was given, pairing and reconnecting,
+/// in this protocol's type and version whatever it was given.
+#[test]
+fn a_device_hears_the_hello_its_host_answers_with() {
+    let temp = TempDir::new("hello");
+    let (host, listener) = start(&temp.join("host"));
+    let phone = device(&temp, "phone");
+    let code = link(&host, &listener, SystemTime::now());
+    let (_, hello) = super::pair(&code, "Phone", &phone, |_| {}).unwrap();
+    assert_eq!(hello, json!({"type": "hello", "version": PROTOCOL_VERSION}));
+
+    host.answer_hello_with(json!({"type": "other", "version": 9, "exec": true}));
+    let port = listener.local_addr().port();
+    let fingerprint = host.identity().fingerprint();
+    let (_, hello) = connect("127.0.0.1", port, &fingerprint, &phone).unwrap();
+    assert_eq!(
+        hello,
+        json!({"type": "hello", "version": PROTOCOL_VERSION, "exec": true})
+    );
+    assert!(plain::runs_exec(&hello));
 }
 
 #[test]

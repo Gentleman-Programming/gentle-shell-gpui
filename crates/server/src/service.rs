@@ -172,7 +172,71 @@ pub fn status(paths: &Paths) -> Result<()> {
             session["cwd"].as_str().unwrap_or_default()
         );
     }
+    // Whether it serves the phone, never where: the prefix is secret, and
+    // this output ends up pasted in bug reports. `phone-url` says where.
+    if let Ok(web) = web_status(&connection) {
+        match (web.on, web.error) {
+            (false, _) => {}
+            (true, Some(error)) => println!("phone access: not serving ({error})"),
+            (true, None) => println!(
+                "phone access: serving; `gentle-shell-server phone-url` says how to reach it"
+            ),
+        }
+    }
     Ok(())
+}
+
+/// `phone-url`: how the phone reaches this machine (the `tailscale serve`
+/// command with the secret prefix, then the address to open on it), or why
+/// it can't. It fails when no server answers, and never starts one.
+pub fn phone_url(paths: &Paths) -> Result<()> {
+    let connection = connect(paths).map_err(|error| {
+        anyhow!(
+            "no server runs here ({error:#}); `gentle-shell-server start --web` starts one \
+             serving the phone"
+        )
+    })?;
+    let web = web_status(&connection)?;
+    if !web.on {
+        bail!(
+            "phone access is off; start the server with --web, or switch it on in Gentle Shell \
+             Desktop under Configuration > Remote access > Tailnet > Phone access"
+        );
+    }
+    if let Some(error) = web.error {
+        bail!("phone access is not serving: {error}");
+    }
+    // `tailscale serve --bg` serves HTTPS on this machine's MagicDNS name.
+    let open = crate::tailnet::Tailscale::find()
+        .and_then(|tailscale| tailscale.status())
+        .ok()
+        .and_then(|status| status.name)
+        .map_or_else(
+            || "this machine's tailnet address (https://<machine>.<tailnet>.ts.net/)".to_string(),
+            |name| format!("https://{name}/"),
+        );
+    println!(
+        "Run this once on this machine:\n  tailscale serve --bg http://127.0.0.1:{}/{}",
+        web.port, web.prefix
+    );
+    println!(
+        "Then open {open} on your phone, on the same tailnet, signed in to Tailscale as this \
+         machine's owner."
+    );
+    Ok(())
+}
+
+/// How the server says phone access stands.
+fn web_status(connection: &Connection) -> Result<relay::WebStatus> {
+    connection.send(&relay::web(None))?;
+    loop {
+        let message = plain::first_message(connection, ANSWER_DEADLINE)
+            .ok_or_else(|| anyhow!("the server did not say how phone access stands"))?;
+        if message["type"] == "hosting" {
+            return relay::WebStatus::parse(&message)
+                .ok_or_else(|| anyhow!("the server did not say how phone access stands"));
+        }
+    }
 }
 
 /// `list`: this machine's sessions (id, state, title, folder), as a table

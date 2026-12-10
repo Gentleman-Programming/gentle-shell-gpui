@@ -79,9 +79,25 @@ the `background` and `solid` keys.
   - `scene`: a built-in scene's name (see below) or a `.js` file beside the
     theme (plain file name, no folders). The examples name built-in scenes;
     your own theme names its own file, `<stem>.js`.
-  - `image`: an image file beside the theme, drawn to cover the window
-    (animated GIFs play). `dim` (0–0.9) darkens it toward `bg`.
-  - `camera` (with an image): a slow "Ken Burns" move over it, so a still
+  - `image`: an image file beside the theme (animated GIFs play). `dim`
+    (0–0.9) darkens it toward `bg`.
+  - `video`: a video file beside the theme (`.mp4`, `.mov`, `.m4v`; `.webm`
+    where the system decodes it), played silently in a loop under the
+    scene. `videoSpeed` (0.25–2) is its playback rate, `loop: false` holds
+    the last frame. Keep it short and small (a few seconds, 1080p or less,
+    64 MB at most): it is decoded by the system (AVFoundation on macOS,
+    Media Foundation on Windows, GStreamer on Linux). With an `image` too,
+    the image shows until the first frame, and instead of the video where
+    it can't play.
+  - `fit`: how the image or video fills the window: `cover` (default, fills
+    and crops), `contain` (whole, letterboxed in `bg`), `center` (actual
+    size) or `tile` (repeated). `position` (`[x, y]`, 0–1 each, default
+    `[0.5, 0.5]`) is where it anchors, or which part stays when `cover`
+    crops.
+  - `parallax` (0–0.08, default 0): how far the image or video drifts
+    against the pointer, as a share of the window, for depth. 0.01–0.03
+    reads as depth; more feels seasick.
+  - `camera` (with an image and `fit: cover`): a slow "Ken Burns" move over it, so a still
     picture feels filmed: `{"zoom": 0.06, "pan": 0.02, "period": 90,
     "focus": [0.5, 0.5]}`. `zoom` (0–0.3) is how much further in it goes,
     `pan` (0–0.15) how far it drifts sideways (a share of the window
@@ -219,6 +235,33 @@ Helpers for both kinds of scene:
   color toward white (k > 0) or black (k < 0).
 
 There are no blend modes (no additive light); use `glow` for light.
+
+### Reacting to the conversation
+
+`g.app` describes the shown tab's conversation, read fresh every frame:
+
+- `g.app.context`: the share of the context window in use, 0–1.
+- `g.app.tokens`, `g.app.window`: tokens in use and the window's size.
+- `g.app.compacting`: `true` while a compaction runs.
+- `g.app.compactions`: one more each time a compaction finishes; 0 at start.
+  Each tab counts its own, so it also changes when another tab is shown.
+
+`context`, `tokens` and `window` are `null` while unknown (no agent in the
+tab, or no data yet). Previews always get the defaults: `null`s, `false`
+and 0. A change redraws a still scene; time doesn't move for it.
+
+```js
+let level = 0, seen = 0, flash = 0;
+SCENES['tide'] = {
+  draw(g, t) {
+    level = lerp(level, g.app.context ?? 0, .05);       // ease toward the use
+    if (g.app.compactions !== seen) { seen = g.app.compactions; flash = 1; }
+    flash *= .9;
+    g.rect(0, g.height * (1 - level), g.width, g.height * level, g.theme.accent, .2 + .5 * flash);
+    if (g.app.compacting) g.glow(g.width / 2, g.height * (1 - level), 80, g.theme.info, .4);
+  },
+};
+```
 
 ### Pixel art (8-bit, 16-bit)
 
@@ -492,5 +535,5 @@ lanterns small, dim and slow and near ones large, bright and faster.
 ## Sharing
 
 The share button on a theme's card saves it as one `<name>.gentletheme` file
-with its scene and image inside. Anyone imports it in Configuration › Theme
+with its scene, image and video inside. Anyone imports it in Configuration › Theme
 (Import…, a link, or dropping the file).

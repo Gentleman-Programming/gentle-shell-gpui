@@ -25,6 +25,8 @@
     &nbsp;·&nbsp;
     <a href="docs/features.md">Features</a>
     &nbsp;·&nbsp;
+    <a href="#remote-and-phone">Phone</a>
+    &nbsp;·&nbsp;
     <a href="#documentation">Docs</a>
     &nbsp;·&nbsp;
     <a href="https://github.com/Gentleman-Programming/gentle-shell">Gentle Shell</a>
@@ -245,6 +247,52 @@ What agents build, they can open, drive and check in the app.
   <img src="docs/assets/brand/terminal-divider.svg" width="480" alt="">
 </p>
 
+<a id="remote-and-phone"></a>
+
+## Remote and phone
+
+### Agents that outlive the app — On any machine, in your pocket
+
+Agents run in `gentle-shell-server`, not in the window: close the app, sleep the laptop, and they keep working. Reach them from another computer or from your phone.
+
+- **Machines**: this computer, a Linux box, a cloud VM or another Mac, over SSH or Tailscale, in one list in Configuration → Remote access.
+- **Host**: one machine keeps the list and serves the phone; any of them can be it (**Make host**).
+- **Phone**: an installable web app on your tailnet: every session by state (*Needs you*, *Error*, *Working*, *Open*), the live conversation with the desktop's composer bar (model, effort, context, profiles, subagents, background jobs, changes), diagrams and panels, images, and a **Stats** page with what's left of your subscriptions.
+- **Notifications**: Web Push when a session needs you, fails or finishes, title and state only; **Approve** and **Deny** right from the lock screen.
+- **Private by design**: only you, through your own tailnet; the page lives under a secret path, and nothing of the conversation goes through a push service.
+
+```mermaid
+flowchart LR
+  Phone["📱 Phone<br/>(web app)"] -->|HTTPS · tailnet| Host
+  subgraph Host["Host · gentle-shell-server"]
+    Hub["hub + phone access"]
+  end
+  Hub -->|relay| Mac["💻 Mac<br/>gentle-shell-server"]
+  Hub -->|relay| Box["🐧 Linux box<br/>gentle-shell-server"]
+  Mac --> A1["agents"]
+  Box --> A2["agents"]
+  Host -.->|Web Push<br/>title + state| Phone
+```
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/images/phone-inbox.jpg" width="200" alt="Phone inbox: sessions by state across machines"><br><sub>Inbox by state</sub></td>
+    <td align="center"><img src="docs/images/phone-conversation.jpg" width="200" alt="A conversation on the phone with a diagram, the plan and the composer bar"><br><sub>Conversation</sub></td>
+    <td align="center"><img src="docs/images/phone-stats.jpg" width="200" alt="Stats: subscription usage per machine and the week's tokens"><br><sub>Stats</sub></td>
+    <td align="center"><img src="docs/images/phone-settings.jpg" width="200" alt="Settings: machines and notifications"><br><sub>Notifications</sub></td>
+  </tr>
+</table>
+
+**Set it up in five minutes, or let an agent do it:** [quick start and a ready-to-paste prompt →](docs/remote.md#quick-start-your-phone-in-five-minutes)
+
+**[Docs →](docs/remote.md)**
+
+<p align="right"><a href="#top">Back to top ↑</a></p>
+
+<p align="center">
+  <img src="docs/assets/brand/terminal-divider.svg" width="480" alt="">
+</p>
+
 <a id="make-it-yours"></a>
 
 ## Make it yours
@@ -317,6 +365,7 @@ cargo run --release -- .
 | Destination | Purpose |
 | --- | --- |
 | [Features](docs/features.md) | Everything the app does, screen by screen, and its known gaps. |
+| [Remote and phone](docs/remote.md) | Agents on other machines, the host, the phone app and notifications, with a setup prompt for an agent. |
 | [Install](docs/install.md) | Requirements, first run, building from source, options, updating and packages. |
 | [Documentation index](docs/README.md) | What to read for what you're doing. |
 | [Architecture](docs/architecture.md) | Boundaries, dependency rules, testing, and where each thing goes. |

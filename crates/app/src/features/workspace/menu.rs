@@ -493,7 +493,7 @@ impl Workspace {
                             .icon(Icon::new(IconName::Plus))
                             .on_click(move |_, window, cx| {
                                 let _ = weak.update(cx, |ws, cx| {
-                                    ws.open_remote_explorer(fingerprint.clone(), window, cx)
+                                    ws.open_remote_explorer(fingerprint.clone(), None, window, cx)
                                 });
                             }),
                         );

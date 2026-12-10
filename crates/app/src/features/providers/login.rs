@@ -1,5 +1,7 @@
-//! Login-helper IO and sign-in flow state: spawning the helper, applying
-//! its messages, and starting, answering or cancelling a flow.
+//! Login-helper IO and sign-in flow state: spawning the helper (this
+//! computer's, or another machine's for a tab following one of its
+//! sessions), applying its messages, and starting, answering or cancelling
+//! a flow.
 
 use std::path::PathBuf;
 
@@ -7,49 +9,113 @@ use gentle_core::list_nav;
 use gentle_core::login_options::default_option;
 use gpui_kit::component::input::InputState;
 use gpui_kit::*;
-use pi_rpc::{AuthEvent, AuthPrompt, LoginHelper, LoginMessage, PromptOption, ProviderInfo};
+use pi_rpc::{
+    AuthEvent, AuthPrompt, LoginHelper, LoginMessage, LoginRequest, PromptOption, ProviderInfo,
+};
 
+use crate::features::remote::{self, RemoteLogin};
 use crate::features::workspace::CloseOverlay;
 
-use super::{Flow, ProvidersEvent, ProvidersView};
+use super::{Flow, OnMachine, ProvidersEvent, ProvidersView};
 use crate::shared::language;
+
+/// The sign-in helper the screen drives: this computer's, or the one
+/// another machine runs for it.
+pub(super) enum Helper {
+    Here(LoginHelper),
+    Machine(RemoteLogin),
+}
+
+impl Helper {
+    fn request(&self, request: &LoginRequest) -> anyhow::Result<()> {
+        match self {
+            Self::Here(helper) => helper.request(request),
+            Self::Machine(login) => login.request(request),
+        }
+    }
+}
+
+type Started = anyhow::Result<(Helper, async_channel::Receiver<LoginMessage>)>;
 
 impl ProvidersView {
     /// Resolving the launcher can wait on the login-shell PATH probe, and
     /// spawning starts Node: both run on the background executor.
     pub(super) fn start(&mut self, cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self._io = cx.spawn_in(window, async move |this, cx| {
-            let spawned = cx
+            let started = cx
                 .background_executor()
                 .spawn(async move {
                     pi_rpc::resolve_backend(&cwd)
                         .and_then(|spec| LoginHelper::spawn(&spec, &pi_rpc::resolve_homes()))
                 })
-                .await;
-            let rx = this.update(cx, |this, cx| {
-                cx.notify();
-                match spawned {
-                    Ok((helper, rx)) => {
-                        let _ = helper.list();
-                        this.helper = Some(helper);
-                        Some(rx)
-                    }
-                    Err(error) => {
-                        this.error = Some(format!("{error:#}"));
-                        None
-                    }
+                .await
+                .map(|(helper, rx)| (Helper::Here(helper), rx));
+            Self::listen(started, this, cx).await;
+        });
+    }
+
+    /// Sign in on `machine`, with its own helper, when its server can;
+    /// else say why, by its name.
+    pub(super) fn start_on_machine(
+        &mut self,
+        machine: OnMachine,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = remote::login_target(&machine.fingerprint, &machine.name, cx);
+        let name = machine.name.clone();
+        let target = match target {
+            Ok(target) => {
+                self.machine = Some((machine, None));
+                target
+            }
+            Err(why) => {
+                self.machine = Some((machine, Some(why)));
+                return;
+            }
+        };
+        let unoffered = language::text(cx, "providers.machine.unoffered").replace("{}", &name);
+        let silent = language::text(cx, "providers.machine.silent").replace("{}", &name);
+        self._io = cx.spawn_in(window, async move |this, cx| {
+            let started = remote::open_login(target, unoffered, silent, cx)
+                .await
+                .map(|(login, rx)| (Helper::Machine(login), rx));
+            Self::listen(started, this, cx).await;
+        });
+    }
+
+    /// Take the helper `started`, or say why there is none, ask it for its
+    /// providers and apply what it says until it ends or the screen goes.
+    async fn listen(started: Started, this: WeakEntity<Self>, cx: &mut AsyncWindowContext) {
+        let rx = this.update(cx, |this, cx| {
+            cx.notify();
+            match started {
+                Ok((helper, rx)) => {
+                    let _ = helper.request(&LoginRequest::List);
+                    this.helper = Some(helper);
+                    Some(rx)
                 }
-            });
-            let Ok(Some(rx)) = rx else { return };
-            while let Ok(message) = rx.recv().await {
-                if this
-                    .update_in(cx, |this, window, cx| this.handle(message, window, cx))
-                    .is_err()
-                {
-                    break;
+                Err(error) => {
+                    this.error = Some(format!("{error:#}"));
+                    None
                 }
             }
         });
+        let Ok(Some(rx)) = rx else { return };
+        while let Ok(message) = rx.recv().await {
+            if this
+                .update_in(cx, |this, window, cx| this.handle(message, window, cx))
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+
+    /// The machine whose key the credentials are under, when not this
+    /// computer's.
+    fn machine_key(&self) -> Option<String> {
+        self.machine.as_ref().map(|(m, _)| m.fingerprint.clone())
     }
 
     fn handle(&mut self, message: LoginMessage, window: &mut Window, cx: &mut Context<Self>) {
@@ -101,10 +167,13 @@ impl ProvidersView {
                     flow.prompt = None;
                 }
                 if let Some(helper) = &self.helper {
-                    let _ = helper.list();
+                    let _ = helper.request(&LoginRequest::List);
                 }
-                crate::features::settings::forget_claude_auth();
-                cx.emit(ProvidersEvent::Changed);
+                // This computer's Claude sign-in, only when it changed here.
+                if self.machine.is_none() {
+                    crate::features::settings::forget_claude_auth();
+                }
+                cx.emit(ProvidersEvent::Changed(self.machine_key()));
             }
             LoginMessage::Error(message) => match &mut self.flow {
                 Some(flow) => {
@@ -131,7 +200,11 @@ impl ProvidersView {
         cx: &mut Context<Self>,
     ) {
         let Some(helper) = &self.helper else { return };
-        if let Err(error) = helper.login(&provider.id, oauth) {
+        let login = LoginRequest::Login {
+            provider: provider.id.clone(),
+            oauth,
+        };
+        if let Err(error) = helper.request(&login) {
             self.error = Some(format!("{error:#}"));
             return;
         }
@@ -171,8 +244,12 @@ impl ProvidersView {
             })
             && let Some(helper) = &self.helper
         {
-            let _ = helper.logout(&provider.id);
-            crate::features::settings::forget_claude_auth();
+            let _ = helper.request(&LoginRequest::Logout {
+                provider: provider.id.clone(),
+            });
+            if self.machine.is_none() {
+                crate::features::settings::forget_claude_auth();
+            }
         }
         cx.notify();
     }
@@ -189,7 +266,7 @@ impl ProvidersView {
         let Some((id, _)) = flow.prompt.take() else {
             return;
         };
-        let _ = helper.answer(id, &value);
+        let _ = helper.request(&LoginRequest::Answer { id, value });
         self.clear_inputs(window, cx);
         cx.notify();
     }
@@ -255,9 +332,9 @@ impl ProvidersView {
             && flow.finished.is_none()
         {
             if let Some((id, _)) = &flow.prompt {
-                let _ = helper.cancel_prompt(*id);
+                let _ = helper.request(&LoginRequest::CancelPrompt { id: *id });
             }
-            let _ = helper.cancel();
+            let _ = helper.request(&LoginRequest::Cancel);
         }
         self.flow = None;
         cx.notify();

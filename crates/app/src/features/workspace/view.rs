@@ -441,11 +441,13 @@ impl Workspace {
                         // stays reachable and the title bar's buttons keep their place.
                         ui::appear(
                             ("tab-in", tab.id),
-                            div()
-                                .flex()
-                                .flex_none()
-                                .max_w(rems(TAB_MAX_WIDTH / 16.))
-                                .child(item),
+                            div().flex().flex_none().max_w_full().child(
+                                div()
+                                    .flex()
+                                    .min_w_0()
+                                    .max_w(rems(TAB_MAX_WIDTH / 16.))
+                                    .child(item),
+                            ),
                         )
                     }),
             );
@@ -1366,6 +1368,7 @@ pub(super) mod tests {
                         pane_mode_focus: cx.focus_handle(),
                         leader: None,
                         selected_machine: None,
+                        tab_remote_roots: HashMap::new(),
                         which_key: None,
                         tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                         closed: Vec::new(),
@@ -1550,6 +1553,140 @@ pub(super) mod tests {
             assert_eq!(activity.working, 1);
             assert_eq!(activity.done, 1);
         });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn review_changes_opens_from_the_composer_during_a_turn(cx: &mut TestAppContext) {
+        use crate::features::git::{self, Folder};
+        use crate::features::session::InertTestBackend;
+        use gpui_kit::{Modifiers, VisualTestContext, px, size};
+        use std::time::{Duration, Instant};
+
+        if isolated(
+            "features::workspace::view::tests::review_changes_opens_from_the_composer_during_a_turn",
+        ) {
+            return;
+        }
+        // The isolated workspace's PATH contains only fixtures. Supply Git
+        // without enabling login profiles or exposing other launchers.
+        std::os::unix::fs::symlink("/usr/bin/git", std::env::temp_dir().join("git")).unwrap();
+        let repo = crate::TestDir::new();
+        let root = Folder::here(dunce::canonicalize(&repo.0).unwrap());
+        let git = |args: &[&str]| {
+            let mut command = vec!["-c", "core.hooksPath=.git/hooks"];
+            command.extend_from_slice(args);
+            git::run(&root, &command).unwrap()
+        };
+        git(&["init", "-q", "-b", "main", "--template="]);
+        for path in ["a.rs", "b.rs", "c.rs"] {
+            std::fs::write(root.join(path), "fn before() {}\n").unwrap();
+        }
+        git(&["add", "--", "a.rs", "b.rs", "c.rs"]);
+        git(&[
+            "-c",
+            "user.name=Review test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "Initial files",
+        ]);
+
+        let script = r#"
+for path in a.rs b.rs c.rs; do printf 'fn after() {}\n' > "$path"; done
+printf '%s\n' '{"type":"agent_start"}' \
+    '{"type":"tool_execution_start","toolCallId":"edit","toolName":"write","args":{"path":"a.rs"}}' \
+    '{"type":"tool_execution_end","toolCallId":"edit"}'
+exec /bin/cat >/dev/null
+"#;
+        let spec = pi_rpc::LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            cwd: root.to_path_buf(),
+            env: Vec::new(),
+            launcher: "/bin/sh".into(),
+            bundled: None,
+        };
+        cx.executor().allow_parking();
+        let (workspace, mut cx) = workspace_window(cx);
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        let session = cx.update(|window, cx| {
+            cx.set_reduce_motion(true);
+            cx.set_global(InertTestBackend(Default::default()));
+            window.activate_window();
+            workspace.update(cx, |ws, cx| {
+                ws.open_tab(PaneKind::Agent, root.to_path_buf(), None, None, window, cx);
+                assert!(ws.overlay.is_none());
+                ws.active_session().expect("local agent tab")
+            })
+        });
+        session.update_in(&mut cx, |view, window, cx| {
+            view.start_stand_in(&spec, window, cx)
+        });
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                _ = window.draw(cx);
+            });
+        };
+        // The stand-in's JSONL and resulting Git read arrive asynchronously.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let at = loop {
+            draw(&mut cx);
+            if let Some(chip) = cx.debug_bounds("review-changes") {
+                break chip.center();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "dirty repository's Review changes chip did not appear"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(session.read_with(&cx, |view, _| view.is_running()));
+        cx.simulate_click(at, Modifiers::none());
+        draw(&mut cx);
+        let review = workspace.read_with(&cx, |ws, _| match &ws.overlay {
+            Some((super::super::Overlay::Review(view), _)) => view.clone(),
+            _ => panic!("the composer click should open the review overlay"),
+        });
+        let shown = |cx: &VisualTestContext, path: &str| {
+            review.read_with(cx, |review, _| {
+                assert_eq!(review.shown_diff(), Some(root.join(path).as_path()));
+            });
+        };
+        shown(&cx, "a.rs");
+        let c = cx.debug_bounds("change-Unstaged-c.rs").expect("c.rs row");
+        cx.simulate_click(c.center(), Modifiers::none());
+        draw(&mut cx);
+        shown(&cx, "c.rs");
+
+        let a = cx.debug_bounds("change-Unstaged-a.rs").expect("a.rs row");
+        cx.simulate_mouse_move(a.center(), None, Modifiers::none());
+        draw(&mut cx);
+        assert!(cx.debug_bounds("change-Unstaged-a.rs-actions").is_some());
+        assert!(cx.debug_bounds("change-Unstaged-b.rs-actions").is_none());
+
+        // A refresh moves another row under the motionless pointer and
+        // changes the count, but must keep the selected file's diff.
+        git(&["add", "--", "a.rs"]);
+        std::fs::write(root.join("d.rs"), "fn added() {}\n").unwrap();
+        cx.executor().advance_clock(Duration::from_secs(3));
+        draw(&mut cx);
+        draw(&mut cx);
+        assert!(cx.debug_bounds("change-Staged-a.rs").is_some());
+        assert!(cx.debug_bounds("change-Untracked-d.rs").is_some());
+        assert!(cx.debug_bounds("change-Unstaged-b.rs-actions").is_some());
+        shown(&cx, "c.rs");
+
+        let b = cx.debug_bounds("change-Unstaged-b.rs").expect("b.rs row");
+        cx.simulate_click(b.center(), Modifiers::none());
+        draw(&mut cx);
+        shown(&cx, "b.rs");
+        assert!(session.read_with(&cx, |view, _| view.is_running()));
+        assert!(session.read_with(&cx, |view, _| view.shutdown_backend()));
     }
 
     /// The workspace's own root focus handle keeps the window-level
@@ -2347,6 +2484,7 @@ pub(super) mod tests {
                             pane_mode_focus: cx.focus_handle(),
                             leader: None,
                             selected_machine: None,
+                            tab_remote_roots: HashMap::new(),
                             which_key: None,
                             tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                             recent_folders: Vec::new(),
@@ -2685,8 +2823,6 @@ pub(super) mod tests {
                 for action in [
                     PaletteAction::Screen(Screen::Changes),
                     PaletteAction::Screen(Screen::Tower),
-                    PaletteAction::Screen(Screen::Resume),
-                    PaletteAction::Sessions,
                     PaletteAction::Memory,
                 ] {
                     let before = window.notifications(cx).len();
@@ -2694,6 +2830,21 @@ pub(super) mod tests {
                     assert!(ws.overlay.is_none());
                     assert_eq!(ws.focused_pane(), pane);
                     assert_eq!(window.notifications(cx).len(), before + 1);
+                }
+                // Its past conversations are its machine's: the sessions
+                // screen opens, and never on this computer's files.
+                for action in [
+                    PaletteAction::Screen(Screen::Resume),
+                    PaletteAction::Sessions,
+                ] {
+                    let before = window.notifications(cx).len();
+                    ws.run_palette_action(action, window, cx);
+                    let Some((super::super::Overlay::Sessions(view), _)) = &ws.overlay else {
+                        panic!("the sessions screen");
+                    };
+                    assert!(!view.read(cx).on_this_computers_files());
+                    assert_eq!(window.notifications(cx).len(), before);
+                    ws.close_overlay(window, cx);
                 }
                 // A window command in a terminal uses its cwd, not the fallback agent.
                 let cwd = ws.root().join("terminal-folder");
@@ -2730,7 +2881,6 @@ pub(super) mod tests {
                     SessionEvent::OpenMemory(Default::default()),
                     SessionEvent::OpenScreen(Screen::Changes),
                     SessionEvent::OpenScreen(Screen::Tower),
-                    SessionEvent::OpenScreen(Screen::Resume),
                 ] {
                     let before = window.notifications(cx).len();
                     ws.on_session_event(issuer, &remote, &event, window, cx);
@@ -2739,6 +2889,18 @@ pub(super) mod tests {
                     assert_eq!(ws.panes.len(), count);
                     assert_eq!(ws.focused_pane(), focused);
                 }
+                // `/resume` from the remote tab shows that tab and lists its
+                // machine's conversations.
+                let before = window.notifications(cx).len();
+                let resume = SessionEvent::OpenScreen(Screen::Resume);
+                ws.on_session_event(issuer, &remote, &resume, window, cx);
+                assert_eq!(window.notifications(cx).len(), before);
+                assert!(matches!(
+                    ws.overlay,
+                    Some((super::super::Overlay::Sessions(_), _))
+                ));
+                assert_eq!(ws.focused_pane(), Some(issuer));
+                assert_eq!(ws.panes.len(), count);
             });
         });
     }
@@ -2791,7 +2953,7 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
-    fn files_git_terminal_and_browser_say_why_a_remote_tab_has_none(cx: &mut TestAppContext) {
+    fn relay_terminal_files_panel_notice_preserves_action_refusals(cx: &mut TestAppContext) {
         use gpui_kit::component::WindowExt as _;
 
         let (workspace, mut cx) = with_remote_tab(cx);
@@ -2804,10 +2966,9 @@ pub(super) mod tests {
                 ws.sidebar = Some(tree.clone());
                 ws.sync_sidebar_cwd(cx);
             });
-            let reason = tree.read(cx).unavailable().map(str::to_string);
-            assert!(
-                reason.is_some_and(|r| r.contains("studio")),
-                "Files and Git"
+            assert_eq!(
+                tree.read(cx).unavailable(),
+                Some(crate::features::remote::conversation_only("studio").as_str())
             );
         });
         // Each says why instead of opening: a terminal, a page, a file.

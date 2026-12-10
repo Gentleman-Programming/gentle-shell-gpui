@@ -841,7 +841,7 @@ fn notifications(hub: &Arc<Hub>, state: &Path) -> Option<Arc<crate::push::Sender
         .map(Arc::new)
         .map_err(|error| eprintln!("phone access: no notifications: {error:#}"))
         .ok()?;
-    if let Err(error) = crate::push::start(hub.clone(), sender.clone()) {
+    if let Err(error) = crate::push::start(hub.clone(), sender.clone(), state.to_path_buf()) {
         eprintln!("phone access: no notifications: {error:#}");
         return None;
     }

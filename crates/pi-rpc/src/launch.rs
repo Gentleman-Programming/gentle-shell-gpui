@@ -865,6 +865,7 @@ static VERSION_CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
 /// until the launcher file (an upgrade) or the home config changes. For a
 /// self-contained or managed install that file is its `gentle-pi`'s
 /// `package.json`: an update replaces the package, not the launcher or Node.
+/// A run that failed, or printed nothing, is not a version and is not kept.
 pub fn version_output(spec: &LaunchSpec) -> Option<String> {
     let identity = spec.bundled.as_ref().map_or_else(
         || spec.program.clone(),
@@ -893,8 +894,12 @@ pub fn version_output(spec: &LaunchSpec) -> Option<String> {
     if let Some(text) = key.and_then(cached) {
         return Some(text);
     }
-    let text = run_version(spec)?;
-    if let Some(key) = key {
+    let (ran, text) = run_version(spec)?;
+    // A probe that failed, or printed nothing, is not a version: keeping it
+    // would repeat its first failure (and the setup check's refusal to
+    // install) until the app restarts, with the launcher answering fine.
+    let answered = ran && !text.trim().is_empty();
+    if let Some(key) = key.filter(|_| answered) {
         VERSIONS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -911,10 +916,10 @@ pub fn forget_versions() {
 /// How long `--version` may take: a Node start on a slow, busy machine.
 const VERSION_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn run_version(spec: &LaunchSpec) -> Option<String> {
+fn run_version(spec: &LaunchSpec) -> Option<(bool, String)> {
     let mut command = spec.launcher_command(["--version"]);
     command.stdin(Stdio::null()).stderr(Stdio::null());
-    output_within(&mut command, VERSION_TIMEOUT).map(|(_, stdout)| stdout)
+    output_within(&mut command, VERSION_TIMEOUT)
 }
 
 /// Re-run a failed version probe to capture bounded diagnostics, without
@@ -2360,6 +2365,61 @@ mod managed_tests {
         assert_eq!(version_output(&spec).as_deref(), Some(expected));
         assert_eq!(backend_version(&spec).as_deref(), Some("4.8.0"));
         assert_eq!(std::fs::read_to_string(runs).unwrap().lines().count(), 1);
+    }
+
+    /// A probe that failed is asked again. The launcher's `:missing` branch
+    /// exits 1 with empty stdout, and caching that as a version kept Setup
+    /// Failed, with npm refused behind it, until the app restarted.
+    #[test]
+    fn failed_version_output_is_not_cached_and_the_next_probe_answers() {
+        let _cache_lock = VERSION_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let layout = layout("version-cache-failure");
+        let path = layout.dir.join(if cfg!(windows) {
+            "missing-then-fixed.cmd"
+        } else {
+            "missing-then-fixed"
+        });
+        // The first run fails the way a launcher without an active version
+        // does; every run after it answers.
+        let answered_once = layout.dir.join("answered-once");
+        let script = if cfg!(windows) {
+            format!(
+                "@echo off\r\nif exist \"{mark}\" goto answered\r\necho x>\"{mark}\"\r\nexit /b 1\r\n:answered\r\necho gentle-shell 4.8.0\r\necho pi 1.5.2\r\n",
+                mark = answered_once.display()
+            )
+        } else {
+            format!(
+                "#!/bin/sh\nif [ -e '{mark}' ]; then\n  echo 'gentle-shell 4.8.0'\n  echo 'pi 1.5.2'\n  exit 0\nfi\n: > '{mark}'\nexit 1\n",
+                mark = answered_once.display()
+            )
+        };
+        std::fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let spec = LaunchSpec {
+            program: path.clone(),
+            args: Vec::new(),
+            cwd: layout.dir.clone(),
+            env: Vec::new(),
+            launcher: path,
+            bundled: None,
+        };
+        // The failed probe still reports its stdout (Setup shows the
+        // launcher's own stderr), but it is not kept...
+        assert_eq!(version_output(&spec).as_deref(), Some(""));
+        // ...so the next check runs the launcher again and reads the version.
+        let expected = if cfg!(windows) {
+            "gentle-shell 4.8.0\r\npi 1.5.2\r\n"
+        } else {
+            "gentle-shell 4.8.0\npi 1.5.2\n"
+        };
+        assert_eq!(version_output(&spec).as_deref(), Some(expected));
+        assert_eq!(backend_version(&spec).as_deref(), Some("4.8.0"));
     }
 
     #[test]

@@ -58,7 +58,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.ask_for_workspace(window, cx) || self.refuse_for_remote(None, window, cx) {
+        if self.ask_for_workspace(window, cx) || self.open_remote_terminal(false, window, cx) {
             return;
         }
         let cwd = self.active_cwd(cx);
@@ -629,6 +629,67 @@ impl Workspace {
         self.place_preview(id, window, cx);
     }
 
+    /// A remote tab's change or commit file: its diff, read on its machine,
+    /// placed like a preview. Keyed by no path of this computer's (its path
+    /// there isn't one here), so it is never taken for a file here.
+    pub(super) fn on_open_machine_diff(
+        &mut self,
+        action: &crate::features::remote::OpenDiff,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.new(|cx| {
+            crate::features::files::FileView::machine_diff(
+                action.root.clone(),
+                action.path.clone(),
+                action.commit.clone(),
+                window,
+                cx,
+            )
+        });
+        self.place_machine_pane(view, window, cx);
+    }
+
+    /// A remote tab's file from its Files: shown read-only, read on its
+    /// machine, placed like a preview. Keyed by no path of this computer's,
+    /// as [`Self::on_open_machine_diff`]'s pane.
+    pub(super) fn on_open_machine_file(
+        &mut self,
+        action: &crate::features::remote::OpenFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.new(|cx| {
+            crate::features::files::FileView::machine_file(
+                action.root.clone(),
+                action.path.clone(),
+                window,
+                cx,
+            )
+        });
+        self.place_machine_pane(view, window, cx);
+    }
+
+    /// Another machine's diff or file `view` as a pane placed like a
+    /// preview, with nothing to save.
+    fn place_machine_pane(
+        &mut self,
+        view: Entity<crate::features::files::FileView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title_view = view.clone();
+        let item = PaneItem {
+            kind: PaneKind::File,
+            focus: view.focus_handle(cx),
+            view: view.into(),
+            title: Rc::new(move |cx: &App| title_view.read(cx).title()),
+            unsaved: None,
+        };
+        let id = self.register_built_pane(item, self.root(), None, cx);
+        self.place_preview(id, window, cx);
+    }
+
     /// A new agent tab in `cwd` that starts with `prompt` (Explain with the
     /// agent, in the Git pane).
     pub(super) fn on_ask_agent(
@@ -655,6 +716,20 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.tile(Some((PaneKind::Terminal, action.cwd.clone())), window, cx);
+    }
+
+    /// A terminal beside the focused pane, on another machine in `cwd`
+    /// there, as a remote tab's new terminal opens; or why it can't.
+    pub(super) fn on_open_machine_terminal(
+        &mut self,
+        action: &crate::features::remote::OpenTerminal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let start = crate::features::remote::terminal_machine(&action.machine, &action.name, cx)
+            .map(|_| action.cwd.clone());
+        let beside = self.focused_pane();
+        self.open_terminal_there(&action.machine, start, beside, window, cx);
     }
 
     pub(super) fn on_close_overlay(

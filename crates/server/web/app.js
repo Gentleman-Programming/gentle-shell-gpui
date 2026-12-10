@@ -578,6 +578,14 @@ function textOf(content) {
   return content.filter((b) => b?.type === 'text').map((b) => b.text || '').join('\n');
 }
 
+// A message's or tool result's images, as the desktop shows them: a PNG,
+// JPEG, WebP or GIF with its base64 data; any other kind is left out.
+function imagesOf(content) {
+  return (Array.isArray(content) ? content : [])
+    .filter((b) => b?.type === 'image' && IMAGE_TYPES.has(b.mimeType) && typeof b.data === 'string' && b.data)
+    .map((b) => ({ mimeType: b.mimeType, data: b.data }));
+}
+
 function blocksOf(content) {
   if (typeof content === 'string') return [{ type: 'text', text: content }];
   return (Array.isArray(content) ? content : []).map((b) => ({ type: b?.type, text: b?.text || '' }));
@@ -690,6 +698,22 @@ export function profileList(answer) {
   return { names, active, summary };
 }
 
+// Whose profiles the Profiles sheet shows: always those of the session's
+// own machine, whose Gentle Shell answers, named when it isn't the host the
+// phone talks to; and why it can't show them, naming that machine.
+export function profilesOf(machine) {
+  const there = machine && !machine.host ? machine.name : null;
+  return {
+    title: there ? `Profiles on ${there}` : 'Profiles',
+    loading: there ? `Loading ${there}’s profiles…` : 'Loading profiles…',
+    using: (name) => (there ? `Using “${name}” in this session on ${there}.` : `Using “${name}” in this session.`),
+    failed: (message) => (there ? `${there} can’t show its profiles here: ${message}` : message),
+    empty: there
+      ? `No profiles on ${there} yet. Make them in Gentle Shell there.`
+      : 'No profiles yet. Make them in Gentle Shell on a computer.',
+  };
+}
+
 function diffList(rows, label) {
   return h('ul', { class: 'diff', 'aria-label': label },
     rows.map((r) => h('li', { class: r.kind }, h('span', { class: 'ln' }, r.num), h('span', { class: 'sg' }, r.sign), h('span', {}, r.text))));
@@ -740,9 +764,22 @@ function toolRow(item, expanded) {
     detail.hidden = !open;
     detail.replaceChildren(...(open ? toolDetail(item) : []));
   }
-  const row = h('div', { class: `tool ${item.status}` }, button, detail);
+  const row = h('div', { class: `tool ${item.status}` }, button, imageStrip(item.images), detail);
   show(expanded.has(key));
   return row;
+}
+
+// Thumbnails of a message's or a tool's images; a tap shows one full size.
+function imageStrip(images) {
+  if (!images?.length) return null;
+  return h('ul', { class: 'shots', 'aria-label': 'Images' }, images.map((img, i) => {
+    const src = `data:${img.mimeType};base64,${img.data}`;
+    const name = `Image ${i + 1}`;
+    return h('li', {}, h('button', {
+      class: 'shot', type: 'button', 'aria-label': `Open image ${i + 1}`,
+      onclick: () => openSheet(name, h('img', { class: 'shot-full', src, alt: name }), { full: true }),
+    }, h('img', { src, alt: name })));
+  }));
 }
 
 // How the desktop shows an extension's message (`customType`, `details`):
@@ -839,7 +876,7 @@ export function todoProgress(tasks) {
 export function renderItem(item, expanded = new Set(), ctx = {}) {
   switch (item.kind) {
     case 'user':
-      return h('div', { class: 'prompt' }, h('span', {}, item.text));
+      return h('div', { class: 'prompt' }, h('div', { class: 'prompt-body' }, h('span', {}, item.text), imageStrip(item.images)));
     case 'assistant': {
       const text = item.blocks.filter((b) => b.type === 'text').map((b) => b.text).join('\n\n').trim();
       if (!text && !item.error) return h('span', { hidden: true });
@@ -989,7 +1026,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
       switch (m?.role) {
         case 'user': {
           const text = userText(m);
-          if (text != null) push({ kind: 'user', text });
+          if (text != null) push({ kind: 'user', text, images: imagesOf(m.content) });
           break;
         }
         case 'assistant': {
@@ -1001,6 +1038,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
               kind: 'tool', id: block.id, name: block.name, args: block.arguments || {},
               status: result ? (result.isError ? 'failed' : 'done') : streaming ? 'running' : 'failed',
               output: result ? textOf(result.content) : '',
+              images: result ? imagesOf(result.content) : [],
               details: result?.details || null,
             });
             c.tools.set(block.id, tool);
@@ -1068,7 +1106,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
         const m = r.message || {};
         if (m.role === 'user') {
           const text = userText(m);
-          if (text != null) push({ kind: 'user', text });
+          if (text != null) push({ kind: 'user', text, images: imagesOf(m.content) });
         } else if (m.role === 'assistant') {
           closeStream();
           push({ kind: 'assistant', blocks: blocksOf(m.content), streaming: true, error: null });
@@ -1124,7 +1162,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
           known.status = 'running';
           touch(known);
         } else {
-          c.tools.set(r.toolCallId, push({ kind: 'tool', id: r.toolCallId, name: r.toolName, args: r.args || {}, status: 'running', output: '', details: null }));
+          c.tools.set(r.toolCallId, push({ kind: 'tool', id: r.toolCallId, name: r.toolName, args: r.args || {}, status: 'running', output: '', images: [], details: null }));
         }
         remember(toolLatest(r.toolName, r.args));
         break;
@@ -1142,6 +1180,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
         if (tool) {
           tool.status = r.isError ? 'failed' : 'done';
           tool.output = textOf(r.result?.content);
+          tool.images = imagesOf(r.result?.content);
           tool.details = r.result?.details || null;
           touch(tool);
           noteTool(tool);
@@ -1681,7 +1720,9 @@ function conversation(machineId, sessionId) {
   }
 
   async function showProfiles() {
-    const sheet = openSheet('Profiles', h('p', { class: 'loading' }, icon('spin', 'spin'), 'Loading profiles…'));
+    const of = profilesOf(meta().machine);
+    const sheet = openSheet(of.title, h('p', { class: 'loading' }, icon('spin', 'spin'), of.loading));
+    const failed = (error) => h('p', { class: 'err' }, of.failed(error.message));
     try {
       const list = profileList(await ask('get_config', { store: 'profiles' }));
       bar.profiles = list;
@@ -1693,7 +1734,7 @@ function conversation(machineId, sessionId) {
             h('p', { class: 'msg' }, h('b', {}, confirm.title || 'Apply this profile?'), h('br', {}), confirm.message || ''),
             h('div', { class: 'acts' },
               h('button', { class: 'btn sec', type: 'button', onclick: () => sheet.close() }, 'Cancel'),
-              h('button', { class: 'btn primary', type: 'button', onclick: () => apply(name, confirm.token).catch((error) => sheet.body.append(h('p', { class: 'err' }, error.message))) }, 'Apply')),
+              h('button', { class: 'btn primary', type: 'button', onclick: () => apply(name, confirm.token).catch((error) => sheet.body.append(failed(error))) }, 'Apply')),
           ]);
           return;
         }
@@ -1702,7 +1743,7 @@ function conversation(machineId, sessionId) {
         if (applied) bar.profile = name;
         const notes = result?.notes || [];
         refill(sheet.body, [
-          h('p', { class: 'msg' }, applied ? `Using “${name}” in this session.` : `“${name}” was not applied.`),
+          h('p', { class: 'msg' }, applied ? of.using(name) : `“${name}” was not applied.`),
           notes.map((n) => h('p', { class: `line ${n.level === 'warning' ? 'warn' : ''}` }, n.text)),
         ]);
         refreshAgent();
@@ -1711,11 +1752,11 @@ function conversation(machineId, sessionId) {
       refill(sheet.body, list.names.length
         ? h('ul', { class: 'opts' }, list.names.map((name) => h('li', {}, h('button', {
           class: `opt compact${name === list.active ? ' on' : ''}`, type: 'button',
-          onclick: () => apply(name).catch((error) => sheet.body.append(h('p', { class: 'err' }, error.message))),
+          onclick: () => apply(name).catch((error) => sheet.body.append(failed(error))),
         }, h('span', { class: 'ol' }, h('b', {}, name), h('span', { class: 'd' }, list.summary(name))), name === list.active ? icon('check', 'go') : null))))
-        : h('p', { class: 'hint' }, 'No profiles yet. Make them in Gentle Shell on a computer.'));
+        : h('p', { class: 'hint' }, of.empty));
     } catch (error) {
-      refill(sheet.body, h('p', { class: 'err' }, error.message));
+      refill(sheet.body, failed(error));
     }
   }
 
