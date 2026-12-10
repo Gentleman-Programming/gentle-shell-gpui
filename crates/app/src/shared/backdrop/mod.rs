@@ -833,11 +833,17 @@ fn layer(
             // Same scene code keeps the running one: by pointer (built-in
             // themes share one Arc) or by content, so re-parsing the user's
             // themes (any file in the folder changed) doesn't restart an
-            // untouched scene from time 0.
+            // untouched scene from time 0. When only the content matches,
+            // the running scene adopts the fresh Arc, so the next frame
+            // compares by pointer instead of the whole text again, until
+            // the next re-parse.
             let same = slot
                 .running
                 .as_ref()
                 .is_some_and(|r| (Arc::ptr_eq(&r.code, code) || *r.code == **code) && r.key == key);
+            if same && let Some(r) = slot.running.as_mut() {
+                r.code = code.clone();
+            }
             if !same {
                 let scene = Scene::start(
                     Setup {
