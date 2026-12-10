@@ -377,6 +377,7 @@ impl SessionView {
         self.permission.reset(self.desktop.session());
         self.transcript = Transcript::default();
         self.markdown.clear();
+        self.chunk_markdown.clear();
         self.expanded.clear();
         self.live = view::Live::default();
         self.extension.dialogs.clear();
@@ -776,6 +777,7 @@ impl SessionView {
         self.transcript = Transcript::default();
         self.backend.preload = Preload::Off;
         self.markdown.clear();
+        self.chunk_markdown.clear();
         self.expanded.clear();
         self.todo.apply(Vec::new());
         self.activity.jobs.clear();

@@ -7511,3 +7511,37 @@ fn an_extension_notify_toasts_and_lights_the_bell_only_when_it_failed(cx: &mut T
         "and leaves one row behind the bell"
     );
 }
+
+/// An oversized finished assistant message (~70 KB / ~14,000 short lines) is
+/// split across virtualized `TranscriptList` rows so only viewport chunks
+/// allocate Markdown state instead of laying out the whole message at once.
+#[gpui::test]
+fn oversized_assistant_message_is_virtualized_across_rows(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Block, Item};
+    let (view, cx) = tab(cx);
+    let huge = "Now.\nGo.\nEmit.\n".repeat(4667);
+    view.update(cx, |view, cx| {
+        view.transcript.items.push(Item::Assistant {
+            blocks: vec![Block::Text(huge)],
+            streaming: false,
+            error: None,
+        });
+        view.transcript.touch_all();
+        view.sync_view(cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let (rows, whole_md, chunk_md) = view.read_with(cx, |v, _| {
+        (v.list.row_count(), v.markdown.len(), v.chunk_markdown.len())
+    });
+    assert!(rows > 100, "expected >100 virtualized rows, got {rows}");
+    assert_eq!(
+        whole_md, 0,
+        "whole 70 KB TextViewState must not be allocated"
+    );
+    assert!(
+        chunk_md > 0 && chunk_md < 20,
+        "only viewport chunks should allocate Markdown state, got {chunk_md} / {rows}"
+    );
+}

@@ -251,6 +251,7 @@ impl SessionView {
             if dirty.reset {
                 self.segment_plans.get_mut().clear();
                 self.markdown.clear();
+                self.chunk_markdown.clear();
                 self.expanded_code.clear();
                 self.list.forget_items();
                 // Keyed by item index: they would time or fade other items.
@@ -264,9 +265,10 @@ impl SessionView {
             }
             let from = dirty.from.min(self.transcript.items.len());
             self.segment_plans.get_mut().retain(|&(ix, _), _| ix < from);
+            self.chunk_markdown.retain(|&(ix, _, _), _| ix < from);
+            self.list.prepare(&self.transcript.items, from);
             self.sync_markdown(from, cx);
             self.track_live(from);
-            self.list.prepare(&self.transcript.items, from);
             self.sync_tool_paths(from, dirty.reset, cx);
             // Items from `from` on were re-weighed as ordinary text: a
             // confirmed skill row stays weighed collapsed (same `original`
@@ -340,6 +342,9 @@ impl SessionView {
         let mut jobs = Vec::new();
         let items = self.transcript.items.get(from..).unwrap_or_default();
         for (item_ix, item) in (from..).zip(items) {
+            if self.list.is_chunked(item_ix) {
+                continue;
+            }
             let texts: Vec<(usize, &str)> = match item {
                 Item::Assistant { blocks, .. } => blocks
                     .iter()
@@ -366,6 +371,9 @@ impl SessionView {
 
     /// Make the Markdown of item `ix` the first time it shows.
     fn ensure_markdown(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if self.list.is_chunked(ix) {
+            return;
+        }
         let env = DiagramEnv::read(cx);
         let mut jobs = Vec::new();
         match self.transcript.items.get(ix) {
@@ -702,6 +710,105 @@ impl SessionView {
                         }),
                 )
             })
+    }
+
+    /// Render one virtualized slice of an oversized finished `Item::Assistant`.
+    /// Only chunks currently inside the viewport allocate a `TextViewState`.
+    fn render_assistant_chunk(
+        &mut self,
+        ix: usize,
+        chunk_ix: usize,
+        last: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(chunk) = self.list.chunk(ix, chunk_ix).cloned() else {
+            return div().into_any_element();
+        };
+        let Some(Item::Assistant { blocks, error, .. }) = self.transcript.items.get(ix) else {
+            return div().into_any_element();
+        };
+        let slice = match blocks.get(chunk.block_ix) {
+            Some(Block::Text(text)) => text
+                .get(chunk.range.clone())
+                .unwrap_or_default()
+                .trim_end_matches('\n'),
+            _ => "",
+        };
+        let key = (ix, chunk.block_ix, chunk_ix);
+        let state = self
+            .chunk_markdown
+            .entry(key)
+            .or_insert_with(|| cx.new(|cx| TextViewState::markdown(slice, cx)))
+            .clone();
+
+        let show_thinking = self.list.thinking();
+        let mut column = v_flex().w_full().min_w_0().gap_2();
+        let mut after_thought = false;
+        if chunk_ix == 0 {
+            for (block_ix, block) in blocks.iter().enumerate() {
+                if let Block::Thinking(text) = block
+                    && show_thinking
+                    && !text.trim().is_empty()
+                {
+                    after_thought = true;
+                    column = column.child(self.render_thinking(ix, block_ix, text, false, cx));
+                }
+            }
+        }
+
+        let local_paths = |view: TextView| {
+            view.plugin(paths::AnswerPaths {
+                lookup: self.paths.clone(),
+                view: cx.entity().downgrade(),
+            })
+        };
+        let diagrams = self.diagrams.clone();
+        let view_ref = cx.entity().downgrade();
+        let md = div()
+            .id(("answer-chunk", ix * 1024 + chunk_ix))
+            .debug_selector(move || format!("answer-{}-{}-chunk-{}", ix, chunk.block_ix, chunk_ix))
+            .when(after_thought, |d| d.pt(rems(8. / 16.)))
+            .text_size(rems(14. / 16.))
+            .text_color(ui::fg())
+            .child(
+                TextView::new(&state)
+                    .selectable(true)
+                    .on_link_click(links::on_link_click(cx.entity().downgrade()))
+                    .style(ui::prose_style())
+                    .list_style(ui::prose_list_style())
+                    .code_block_actions(|block, _, cx| native_code_header(block, cx))
+                    .image_source(move |uri| {
+                        diagrams.image(uri).unwrap_or_else(|| uri.clone().into())
+                    })
+                    .when(!self.is_remote(), local_paths),
+            )
+            .context_menu(move |menu, window, cx| {
+                let text = gpui_kit::base::TextSelection::selected_text(window, cx);
+                let text = text.trim();
+                if text.is_empty() {
+                    return menu;
+                }
+                let (text, view) = (text.to_string(), view_ref.clone());
+                menu.item(
+                    PopupMenuItem::new(language::text(cx, "session.view.copy"))
+                        .icon(Icon::new(IconName::Copy))
+                        .on_click(move |_, _, cx| {
+                            let _ = view.update(cx, |this, cx| this.copy_text(text.clone(), cx));
+                        }),
+                )
+            });
+        column = column.child(md);
+
+        if last {
+            if let Some(error) = error {
+                column = column.child(notice_card(NoticeLevel::Error, error));
+            }
+            column = column
+                .group("assistant")
+                .child(self.render_answer_actions(ix, cx));
+        }
+
+        column.into_any_element()
     }
 
     /// Record start/end instants of live items `from..`.
@@ -2431,6 +2538,10 @@ impl SessionView {
                 self.list
                     .appear(("item", i), now, div().w_full().child(element))
             }
+            Row::ItemChunk { item, chunk, last } => {
+                let element = self.render_assistant_chunk(item, chunk, last, cx);
+                div().w_full().child(element).into_any_element()
+            }
             Row::Tail(Tail::PendingBubble(base)) => {
                 let Some(pending) = &self.live.pending else {
                     return div().into_any_element();
@@ -2486,7 +2597,8 @@ impl SessionView {
         // open step is a card: it keeps a small gap from its neighbours so
         // two cards never touch.
         let tight = matches!(row, Row::Item(i)
-            if follows_step(&self.transcript.items, i, self.list.thinking()));
+            if follows_step(&self.transcript.items, i, self.list.thinking()))
+            || matches!(row, Row::ItemChunk { chunk, .. } if chunk > 0);
         let card_gap = match row {
             Row::Item(i) if tight => {
                 let items = &self.transcript.items;
