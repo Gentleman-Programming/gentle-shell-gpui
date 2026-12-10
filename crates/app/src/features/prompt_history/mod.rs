@@ -13,6 +13,7 @@ use gpui_kit::*;
 
 mod init;
 mod policy;
+mod roots;
 mod store;
 
 /// Remember a prompt just sent from `cwd`, when capture is on. The files
