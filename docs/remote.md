@@ -501,6 +501,8 @@ Windows: `irm https://raw.githubusercontent.com/Gentleman-Programming/gentle-she
 
 Then in the app: Configuration → Remote access → Machines → **Add a machine** → `ssh://user@host` or `tailscale://host` → **Add**.
 
+For a machine on your tailnet, **Find machines** (next to **Add**) does the typing: on that click only, it asks Tailscale for your other online devices (`tailscale status --json`: yours, not tagged ones), tries each on the tailnet port (47471) in parallel, and lists those that answer as a Gentle Shell server, each with **Add**. A machine with **Reachable from the tailnet** off, or on another port, doesn't show; nothing is saved or connected until **Add**.
+
 ### Terminals on the server
 
 A server on Linux or macOS opens interactive shells for whoever may run a program on it (`exec`): this machine's programs and SSH as that account, a paired device, the owner over the tailnet. There is no option to switch them on or off. Allowing other identified tailnet users to connect does not give them terminals, and phone access can't reach them. A server on Windows has none.

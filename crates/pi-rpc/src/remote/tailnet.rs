@@ -39,7 +39,17 @@ pub fn is_tailnet(ip: IpAddr) -> bool {
 /// Connect to the server at `host` (a MagicDNS name or a tailnet address)
 /// on `port`, with the server's `hello`.
 pub fn connect(host: &str, port: u16) -> Result<(Connection, Value)> {
-    let deadline = Instant::now() + DEADLINE;
+    connect_within(host, port, DEADLINE)
+}
+
+/// Whether a Gentle Shell server answers at `host:port` within `within`:
+/// the same connection and `hello` as [`connect`], dropped at once.
+pub fn answers(host: &str, port: u16, within: Duration) -> bool {
+    connect_within(host, port, within).is_ok()
+}
+
+fn connect_within(host: &str, port: u16, within: Duration) -> Result<(Connection, Value)> {
+    let deadline = Instant::now() + within;
     let resolved: Vec<SocketAddr> = (host, port)
         .to_socket_addrs()
         .with_context(|| {

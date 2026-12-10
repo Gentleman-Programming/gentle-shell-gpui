@@ -14,14 +14,9 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Duration;
 
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use serde_json::Value;
-
-/// How long a `tailscale` command may take.
-const CLI_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Whether the server listens on the tailnet, and on which port, as this
 /// machine's programs last switched it: `{"enabled":bool,"port":n}`. Phone
@@ -115,27 +110,18 @@ impl Status {
 }
 
 impl Tailscale {
-    /// `$GENTLE_SHELL_TAILSCALE`, else `tailscale` on the PATH, else the
-    /// macOS app's CLI.
+    /// This machine's Tailscale CLI (`pi_rpc::remote::tailscale::find`).
     pub fn find() -> Result<Self> {
-        let program = std::env::var_os("GENTLE_SHELL_TAILSCALE")
-            .filter(|program| !program.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| pi_rpc::find_program("tailscale"))
-            .or_else(|| {
-                let app = PathBuf::from("/Applications/Tailscale.app/Contents/MacOS/Tailscale");
-                app.is_file().then_some(app)
-            })
-            .ok_or_else(|| {
-                // The PATH is the one the server started with: Tailscale
-                // installed since is found only once it starts again.
-                anyhow!(
-                    "--tailnet needs Tailscale on this machine, and its tailscale CLI was not \
-                     found. Installed since this server started? Restart the server \
-                     (`gentle-shell-server stop`, then start it or reopen Gentle Shell Desktop), or set \
-                     GENTLE_SHELL_TAILSCALE to the CLI's path"
-                )
-            })?;
+        let program = pi_rpc::remote::tailscale::find().ok_or_else(|| {
+            // The PATH is the one the server started with: Tailscale
+            // installed since is found only once it starts again.
+            anyhow!(
+                "--tailnet needs Tailscale on this machine, and its tailscale CLI was not \
+                 found. Installed since this server started? Restart the server \
+                 (`gentle-shell-server stop`, then start it or reopen Gentle Shell Desktop), or set \
+                 GENTLE_SHELL_TAILSCALE to the CLI's path"
+            )
+        })?;
         Ok(Self { program })
     }
 
@@ -148,23 +134,7 @@ impl Tailscale {
     }
 
     fn json(&self, args: &[&str]) -> Result<Value> {
-        let mut command = Command::new(&self.program);
-        // Its complaints go to the server's log.
-        command
-            .args(args)
-            .stdin(Stdio::null())
-            .stderr(Stdio::inherit());
-        let (ok, out) = pi_rpc::output_within(&mut command, CLI_DEADLINE).ok_or_else(|| {
-            anyhow!(
-                "{} did not answer within {CLI_DEADLINE:?}",
-                self.program.display()
-            )
-        })?;
-        if !ok {
-            bail!("tailscale {} failed; see the server's log", args[0]);
-        }
-        serde_json::from_str(&out)
-            .with_context(|| format!("tailscale {} did not print JSON", args[0]))
+        pi_rpc::remote::tailscale::json(&self.program, args)
     }
 }
 

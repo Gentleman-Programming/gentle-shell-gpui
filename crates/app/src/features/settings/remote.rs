@@ -82,6 +82,15 @@ impl Field {
     }
 }
 
+/// Find machines: the owner's other tailnet devices that answer as a
+/// Gentle Shell server.
+enum Finding {
+    Idle,
+    Searching,
+    Found(Vec<pi_rpc::remote::tailscale::Peer>),
+    Failed(String),
+}
+
 pub(super) struct RemoteUi {
     /// One input per [`Field`], in its order.
     inputs: [Entity<InputState>; Field::ALL.len()],
@@ -99,6 +108,9 @@ pub(super) struct RemoteUi {
     name_refused: Option<&'static str>,
     /// The add count last seen: a newer one clears `machine_add`.
     seen_adds: u64,
+    /// What Find machines last found on the tailnet.
+    finding: Finding,
+    _finding: Option<Task<()>>,
     /// ntfy's topic URL and access token, as typed.
     ntfy_url: Entity<InputState>,
     ntfy_token: Entity<InputState>,
@@ -203,6 +215,8 @@ impl RemoteUi {
             renaming: None,
             name_refused: None,
             seen_adds: remote::get(cx).map_or(0, |state| state.adds()),
+            finding: Finding::Idle,
+            _finding: None,
             ntfy_url,
             ntfy_token,
             ntfy_refused: None,
@@ -952,6 +966,37 @@ impl SettingsView {
 impl SettingsView {
     /// Add the machine typed in Add a machine: pair with it from its link,
     /// or reach it at its server's address.
+    /// Ask Tailscale for the owner's other devices and try each on the
+    /// tailnet port; only on this click, never by itself.
+    fn find_machines(&mut self, cx: &mut Context<Self>) {
+        self.remote.finding = Finding::Searching;
+        self.remote._finding = Some(cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async {
+                    pi_rpc::remote::tailscale::find_servers(
+                        pi_rpc::remote::tailnet::DEFAULT_PORT,
+                        std::time::Duration::from_secs(4),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.remote.finding = match found {
+                    Ok(peers) => Finding::Found(peers),
+                    Err(error) => Finding::Failed(format!("{error:#}")),
+                };
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Add a machine Find machines found, as if its address were typed.
+    fn add_found(&mut self, host: &str, cx: &mut Context<Self>) {
+        remote::add_machine(&format!("tailscale://{host}"), "", cx);
+        cx.notify();
+    }
+
     fn add_machine(&mut self, cx: &mut Context<Self>) {
         let text = self.remote.machine_add.read(cx).value().to_string();
         let device = self.remote.machine_device.read(cx).value().to_string();
@@ -1005,6 +1050,12 @@ impl SettingsView {
             })
             .collect();
         let adding = state.adding_machine();
+        let searching = matches!(self.remote.finding, Finding::Searching);
+        // Addresses already in the list: Find machines doesn't offer them again.
+        let known: Vec<String> = machines
+            .iter()
+            .filter_map(|(saved, ..)| saved.tailnet().map(|address| address.host))
+            .collect();
         // While the other machine's owner confirms this computer.
         let confirming = state.confirming().map(|code| {
             status_line(
@@ -1069,8 +1120,21 @@ impl SettingsView {
                             .loading(adding)
                             .disabled(adding)
                             .on_click(cx.listener(|this, _, _, cx| this.add_machine(cx))),
+                    )
+                    .child(
+                        Button::new("remote-find-machines")
+                            .ghost()
+                            .small()
+                            .flex_none()
+                            .icon(Icon::new(IconName::Search))
+                            .label(language::text(cx, "settings.remote.machines.find"))
+                            .loading(searching)
+                            .disabled(searching)
+                            .tooltip(language::text(cx, "settings.remote.machines.find_tip"))
+                            .on_click(cx.listener(|this, _, _, cx| this.find_machines(cx))),
                     ),
             )
+            .children(self.found_rows(&known, cx))
             .when(pairing, |add| {
                 add.child(
                     v_flex()
@@ -1107,6 +1171,74 @@ impl SettingsView {
                 None,
                 add,
             ))
+    }
+
+    /// What Find machines found, under the field: one row per device not in
+    /// the list yet, with Add; or why there is none.
+    fn found_rows(&self, known: &[String], cx: &mut Context<Self>) -> Option<Div> {
+        let peers = match &self.remote.finding {
+            Finding::Idle => return None,
+            Finding::Searching => {
+                return Some(
+                    div()
+                        .text_xs()
+                        .text_color(ui::muted())
+                        .child(language::text(
+                            cx,
+                            "settings.remote.machines.find_searching",
+                        )),
+                );
+            }
+            Finding::Failed(error) => {
+                return Some(status_line(
+                    IconName::CircleAlert,
+                    ui::danger(),
+                    error.clone(),
+                ));
+            }
+            Finding::Found(peers) => peers,
+        };
+        let new: Vec<_> = peers
+            .iter()
+            .filter(|peer| !known.contains(&peer.host))
+            .collect();
+        if new.is_empty() {
+            return Some(
+                div()
+                    .text_xs()
+                    .text_color(ui::muted())
+                    .child(language::text(cx, "settings.remote.machines.find_none")),
+            );
+        }
+        Some(
+            v_flex()
+                .gap_1()
+                .children(new.into_iter().enumerate().map(|(ix, peer)| {
+                    let host = peer.host.clone();
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(div().text_color(ui::fg()).child(peer.name.clone()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(ui::muted())
+                                .child(peer.os.clone()),
+                        )
+                        .child(
+                            Button::new(("remote-found-add", ix))
+                                .ghost()
+                                .small()
+                                .flex_none()
+                                .icon(Icon::new(IconName::Plus))
+                                .label(language::text(cx, "settings.remote.machines.add"))
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.add_found(&host, cx)),
+                                ),
+                        )
+                })),
+        )
     }
 
     /// Under a machine: New session, which opens the folder explorer on that

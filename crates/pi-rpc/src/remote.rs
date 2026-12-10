@@ -50,6 +50,7 @@ pub mod relay;
 mod session;
 pub mod ssh;
 pub mod tailnet;
+pub mod tailscale;
 #[cfg(test)]
 mod tests;
 mod tls;
