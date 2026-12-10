@@ -390,9 +390,10 @@ impl GearMenu {
             .item(
                 PopupMenuItem::new(self.line_numbers_label.clone())
                     .checked(line_numbers)
-                    .on_click(move |_, _, cx| {
+                    .on_click(move |_, window, cx| {
                         let _ = numbers.update(cx, |this, cx| {
                             this.line_numbers = !line_numbers;
+                            this.apply_compare_appearance(window, cx);
                             cx.notify();
                         });
                     }),
@@ -400,9 +401,10 @@ impl GearMenu {
             .item(
                 PopupMenuItem::new(self.wrap_label.clone())
                     .checked(wraps)
-                    .on_click(move |_, _, cx| {
+                    .on_click(move |_, window, cx| {
                         let _ = wrap.update(cx, |this, cx| {
                             this.diff_wrap = Some(!wraps);
+                            this.apply_compare_appearance(window, cx);
                             cx.notify();
                         });
                     }),
@@ -1174,8 +1176,12 @@ impl FileView {
     /// Highlight changed lines whole, by word or by character, or not at all.
     fn set_highlight(&mut self, highlight: Highlight, cx: &mut Context<Self>) {
         self.highlight = highlight;
-        if let Body::Diff(state) = &self.body {
-            state.update(cx, |state, cx| state.set_inline_unit(highlight.unit(), cx));
+        match &self.body {
+            Body::Diff(state) => {
+                state.update(cx, |state, cx| state.set_inline_unit(highlight.unit(), cx));
+            }
+            Body::Compare(compare) => compare.paint(&self.changes, highlight, cx),
+            _ => {}
         }
         cx.notify();
     }
