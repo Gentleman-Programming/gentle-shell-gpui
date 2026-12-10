@@ -21,7 +21,7 @@ use super::{
 
 /// How many prompts a folder is seeded with, at most.
 const SEED_TARGET: usize = 500;
-const GLOBAL_SEED: &str = "history-global.jsonl";
+pub(super) const GLOBAL_SEED: &str = "history-global.jsonl";
 const SEED: &str = "seed.jsonl";
 const LEGACY_ARRAY: &str = "editor-history.json";
 const LEGACY_LINES: &str = "editor-history.jsonl";
