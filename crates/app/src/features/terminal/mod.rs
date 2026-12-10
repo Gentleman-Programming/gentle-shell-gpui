@@ -42,6 +42,10 @@ use crate::platform::shell_idle::ShellIdle;
 use crate::shared::language;
 use crate::shared::ui;
 
+/// Lines of scrollback the pane keeps: alacritty's default, which the pane
+/// always had.
+const SCROLLBACK_LINES: usize = 10_000;
+
 /// Font size and padding in px at 100 %; they follow the interface size.
 const FONT_SIZE: f32 = 13.;
 const LINE_HEIGHT: f32 = 1.3;
@@ -474,8 +478,7 @@ impl TerminalView {
             listener.clone(),
             WindowId::from(0),
             0,
-            // No scrollback: the pane never had one.
-            0,
+            SCROLLBACK_LINES,
         )));
         // One cell per code point, as the pane always laid text out; the
         // engine clusters graphemes until told otherwise.
@@ -1924,10 +1927,12 @@ impl Render for TerminalView {
 #[cfg(test)]
 mod tests {
     use super::{
-        BACKSLASH, CellMetrics, Geometry, Listener, build_frame, same_advance, windows_argv,
+        BACKSLASH, CellMetrics, Geometry, Listener, SCROLLBACK_LINES, build_frame, same_advance,
+        windows_argv,
     };
     use gpui_kit::{point, px, size};
     use rio_vt::ansi::CursorShape;
+    use rio_vt::crosswords::grid::Scroll;
     use rio_vt::crosswords::pos::Side;
     use rio_vt::crosswords::{Crosswords, CrosswordsSize};
     use rio_vt::event::{RioEvent, WindowId};
@@ -2159,8 +2164,8 @@ mod tests {
         use std::sync::Arc;
         use std::time::{Duration, Instant};
 
-        use rio_vt::event::WindowSize;
         use rio_vt::event::Msg;
+        use rio_vt::event::WindowSize;
         use rio_vt::event::sync::FairMutex;
 
         let dir = std::env::temp_dir().join(format!("gentle-pty-cwd-{}", std::process::id()));
@@ -2216,10 +2221,13 @@ mod tests {
         let mut term = Crosswords::new(
             CrosswordsSize::new(20, 4),
             CursorShape::Block,
-            Listener { events: tx, relay: false },
+            Listener {
+                events: tx,
+                relay: false,
+            },
             WindowId::from(0),
             0,
-            0,
+            SCROLLBACK_LINES,
         );
         term.set_grapheme_clustering(false);
         Processor::default().advance(&mut term, bytes);
@@ -2228,7 +2236,6 @@ mod tests {
 
     #[test]
     fn relay_terminal_blocks_both_clipboard_events_but_keeps_emulator_replies() {
-
         for relay in [true, false] {
             let (events, rx) = async_channel::unbounded();
             let mut term = Crosswords::new(
@@ -2391,6 +2398,42 @@ mod tests {
                 "<q><q>".to_string(),
             ]
         );
+    }
+
+    /// The wheel scrolls back through history and input returns to the
+    /// prompt, as the pane always did with its 10 000 lines of scrollback.
+    #[test]
+    fn the_wheel_scrolls_back_through_history() {
+        let (cr, lf) = (char::from(13), char::from(10));
+        let mut lines = String::new();
+        for n in 0..10 {
+            lines.push_str(&n.to_string());
+            lines.push(cr);
+            lines.push(lf);
+        }
+        let mut term = term_with(lines.as_bytes());
+        assert_eq!(term.display_offset(), 0);
+        assert_eq!(
+            term.history_size(),
+            7,
+            "the ten lines and the blank one after them leave seven above the screen"
+        );
+        // Three rows up: the last three lines of history come into view, so
+        // the first row shows the line before the screen's.
+        term.scroll_display(Scroll::Delta(3));
+        assert_eq!(term.display_offset(), 3);
+        let frame = build_frame(&mut term, point(px(0.), px(0.)), cell(true), true);
+        let first = frame
+            .batches
+            .iter()
+            .find(|batch| batch.row == 0)
+            .expect("the first row has text");
+        assert_eq!(first.text, "4");
+        // Input jumps back to the prompt; below the screen it stays put.
+        term.scroll_display(Scroll::Bottom);
+        assert_eq!(term.display_offset(), 0);
+        term.scroll_display(Scroll::Delta(-2));
+        assert_eq!(term.display_offset(), 0);
     }
 
     #[test]
