@@ -8025,6 +8025,10 @@ fn checked_pane_guidance(scratch: &Scratch) -> PathBuf {
     let file = scratch.0.join("state").join("pane-instructions.md");
     let text = std::fs::read_to_string(&file).unwrap();
     assert!(text.contains("`gentle-pane split --terminal`"), "{text}");
+    assert!(
+        text.contains("`in a tab of its own`, that pane is outside your tab"),
+        "{text}"
+    );
     file
 }
 

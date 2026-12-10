@@ -408,6 +408,7 @@ sequenceDiagram
 | `<id> is not a terminal` | `read`, `wait`, `run` or `keys` on an agent or another kind of pane. |
 | `an agent can't close its own pane` | `close` named the agent's own pane. |
 | `the person was asked to confirm closing <id>` | Closing it needs a confirmation (an agent at work, unsaved edits); the app asked, and the pane stays unless the person confirms. |
+| `<id> didn't close` | `close` on a pane of this computer that stayed open with nobody asked to confirm. |
 | `<id>'s terminal has exited` | `run` or `keys` on a terminal whose shell has ended. |
 | `<id>'s terminal didn't end` | `close` on another machine's terminal that machine didn't end in time. |
 | `<text> didn't appear in <id> within <s> seconds` | `wait` timed out. |

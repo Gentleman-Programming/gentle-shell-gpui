@@ -35,7 +35,8 @@ server, tests) beside or below this conversation, run `gentle-pane split --termi
 yourself; the user doesn't have to name the command. Add `--right` or `--down` only when the user \
 says where (otherwise the app picks), `--cwd <dir>` only when they name another folder (it opens in \
 your current folder), and `-- <command>` to run a command in the new terminal (`-- 'npm run dev'`). \
-It prints one line ending in the new pane's id (like `p7`).
+It prints one line ending in the new pane's id (like `p7`). When it says `in a tab of its own`, \
+that pane is outside your tab, so its id can't be used with read, run, keys or close.
   - `gentle-pane list` shows the tab's panes (id, kind, machine, folder; `*` marks yours); use it \
 to find ids.
   - `gentle-pane read <pane> [--lines N]` prints a terminal's last lines (default 50): use it to see \

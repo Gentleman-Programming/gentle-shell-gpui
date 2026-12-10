@@ -286,7 +286,9 @@ impl Workspace {
     /// once the pane is gone: now for one of this computer; for another
     /// machine's shell once that machine ended it (else why not, before its
     /// server stops waiting). When the × asks the person first (unsaved
-    /// edits, an agent at work), the agent hears so: the person decides.
+    /// edits, an agent at work), the agent hears so right away: the person
+    /// decides. A pane of this computer still there with no one asked
+    /// didn't close.
     fn close_for_agent(
         &mut self,
         asking: PaneId,
@@ -311,8 +313,11 @@ impl Workspace {
         if !self.panes.contains_key(&pane) {
             return answer.send(Ok(json!({})));
         }
-        if !relay {
+        if window.has_active_dialog(cx) {
             return answer.send(Err(format!("the person was asked to confirm closing {id}")));
+        }
+        if !relay {
+            return answer.send(Err(format!("{id} didn't close")));
         }
         let id = id.to_string();
         cx.spawn(async move |this, cx| {
@@ -1603,5 +1608,141 @@ mod tests {
                     "cwd":shell_folder, "self":false},
             ])
         );
+    }
+
+    /// A terminal and an agent pane of the tab with no view yet are
+    /// listed too: their kind, this computer and their pane's folder.
+    #[gpui_kit::test]
+    fn panes_with_no_view_yet_are_listed_on_this_computer_in_their_folder(cx: &mut TestAppContext) {
+        let dir = Scratch::new("list-viewless");
+        let (workspace, mut cx, agent, desktop, server) = with_served_agent(cx, &dir);
+        let (terminal_dir, agent_dir) = (dir.0.join("t"), dir.0.join("a"));
+        let added = cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                [
+                    (PaneKind::Terminal, terminal_dir.clone()),
+                    (PaneKind::Agent, agent_dir.clone()),
+                ]
+                .map(|(kind, cwd)| {
+                    let item = PaneItem {
+                        kind,
+                        view: cx.new(|_| Invisible).into(),
+                        focus: cx.focus_handle(),
+                        title: Rc::new(|_| "Stand-in".into()),
+                        unsaved: None,
+                    };
+                    let pane = ws.register_built_pane(item, cwd, None, cx);
+                    assert!(ws.panes[&pane].terminal_view().is_none());
+                    assert!(ws.panes[&pane].session.is_none());
+                    let (space, tab) = ws.pane_location(agent).unwrap();
+                    let tree = ws.spaces[space].tabs[tab].built_tree_mut().unwrap();
+                    assert!(tree.insert(&agent, pane, SplitAxis::Horizontal, false));
+                    format!("p{pane}")
+                })
+            })
+        });
+        let listed = ask_here(&workspace, &desktop, &server, "r1", PaneOp::List, &mut cx);
+        let panes = listed["ok"]["panes"].as_array().unwrap().clone();
+        let entry = |id: &str| panes.iter().find(|pane| pane["id"] == id).cloned();
+        assert_eq!(
+            entry(&added[0]),
+            Some(
+                json!({"id":added[0], "kind":"terminal", "machine":"this computer",
+                "cwd":terminal_dir.to_str().unwrap(), "self":false})
+            )
+        );
+        assert_eq!(
+            entry(&added[1]),
+            Some(
+                json!({"id":added[1], "kind":"agent", "machine":"this computer",
+                "cwd":agent_dir.to_str().unwrap(), "self":false})
+            )
+        );
+    }
+
+    /// `read` asking for more lines than [`pane::MAX_READ_LINES`] gets that
+    /// many at most: the last ones.
+    #[gpui_kit::test]
+    fn read_gives_at_most_the_protocols_lines(cx: &mut TestAppContext) {
+        let dir = Scratch::new("read-most");
+        let hello = json!({"type":"hello", "version":1, "terminalSessions":true});
+        let (workspace, mut cx, server) = with_studio(cx, &dir, &hello);
+        studio_tab(&workspace, &mut cx, "s1");
+        let shell = queue_terminal(&mut cx, &hello);
+        let terminal = terminal_beside(&mut cx, &server, &shell);
+
+        let most = super::pane::MAX_READ_LINES as usize;
+        let written = most + 500;
+        let output: Vec<u8> = (1..=written)
+            .flat_map(|n| format!("{n}\r\n").into_bytes())
+            .collect();
+        // Each message within what a terminal's output may carry.
+        for chunk in output.chunks(4096) {
+            shell
+                .send(&json!({"type":"terminal_output", "terminal":"t1",
+                    "data": STANDARD.encode(chunk)}))
+                .unwrap();
+        }
+        let last = written.to_string();
+        let wait = PaneOp::Wait {
+            pane: terminal.clone(),
+            text: last.clone(),
+            timeout_secs: 5,
+        };
+        assert_eq!(
+            ask_there(&server, "r2", wait, &mut cx)["ok"],
+            json!({"found":true})
+        );
+        let read = PaneOp::Read {
+            pane: terminal.clone(),
+            lines: super::pane::MAX_READ_LINES * 3,
+        };
+        let text = ask_there(&server, "r3", read, &mut cx)["ok"]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), most);
+        assert_eq!(lines.last(), Some(&last.as_str()));
+        assert_eq!(
+            lines.first(),
+            Some(&(written - most + 1).to_string().as_str())
+        );
+    }
+
+    /// Another machine's agent closes the terminal beside it and that
+    /// machine never ends it: the agent hears the terminal didn't end
+    /// before its server stops waiting, and the pane stays.
+    #[gpui_kit::test]
+    fn closing_a_remote_terminal_its_machine_never_ends_says_so_in_time(cx: &mut TestAppContext) {
+        let dir = Scratch::new("remote-close-late");
+        let hello = json!({"type":"hello", "version":1, "terminalSessions":true});
+        let (workspace, mut cx, server) = with_studio(cx, &dir, &hello);
+        studio_tab(&workspace, &mut cx, "s1");
+        let shell = queue_terminal(&mut cx, &hello);
+        let terminal = terminal_beside(&mut cx, &server, &shell);
+        let pane: super::PaneId = terminal[1..].parse().unwrap();
+
+        let close = PaneOp::Close {
+            pane: terminal.clone(),
+        };
+        let asked = cx.executor().now();
+        server
+            .send(&wire::pane_request("r2", "s1", &close))
+            .unwrap();
+        assert_eq!(next_of(&mut cx, &shell, "terminal_close")["terminal"], "t1");
+        // No `terminal_closed`: the app's clock runs until it answers.
+        assert_eq!(
+            next_of(&mut cx, &server, "pane_result"),
+            json!({"type":"pane_result", "id":"r2",
+                "error":format!("{terminal}'s terminal didn't end")})
+        );
+        let answered = cx.executor().now().saturating_duration_since(asked);
+        assert!(
+            answered < wire::pane_wait(&close),
+            "answered after its server stopped waiting: {answered:?}"
+        );
+        workspace.read_with(&cx, |ws, _| assert!(ws.panes.contains_key(&pane)));
+        assert_eq!(answers_after(&mut cx, &server), Vec::<Value>::new());
     }
 }
