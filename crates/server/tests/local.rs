@@ -164,7 +164,8 @@ fn terminal_sessions_survive_disconnect_and_end_on_close_exit_or_stop() {
     start
         .env("SHELL", "/bin/sh")
         .env("HOME", &state.0)
-        .env_remove("ENV");
+        .env_remove("ENV")
+        .env_remove("TERM_PROGRAM");
     let started = finish(start).expect("start returned");
     assert!(started.status.success(), "{started:?}");
     assert!(String::from_utf8_lossy(&started.stdout).starts_with("started; endpoint "));
@@ -225,11 +226,13 @@ fn terminal_sessions_survive_disconnect_and_end_on_close_exit_or_stop() {
     first
         .send(&input(
             terminal,
-            "stty size; pwd; printf 'initial-%s\\n' done\n",
+            "stty size; pwd; printf 'tp=%s\\n' \"$TERM_PROGRAM\"; printf 'initial-%s\\n' done\n",
         ))
         .unwrap();
     let initial = terminal_output_until(&first, terminal, b"initial-done\r\n");
     assert!(String::from_utf8_lossy(&initial).contains(&format!("24 80\r\n{}\r\n", cwd.display())));
+    // A shell config can tell a Gentle Shell pane apart, as a local one.
+    assert!(String::from_utf8_lossy(&initial).contains("tp=GentleShell\r\n"));
     first.send(&resize(32, 99)).unwrap();
     first
         .send(&input(terminal, "stty size; printf 'resized-%s\\n' done\n"))
