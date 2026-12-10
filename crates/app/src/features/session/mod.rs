@@ -634,14 +634,17 @@ impl SessionView {
     }
 
     /// A tab following another machine's session `at`; `cwd` is the
-    /// workspace's folder. It attaches when first shown.
+    /// workspace's folder. It attaches when first shown, and sends the
+    /// prompt the session was started with, if it was
+    /// ([`crate::features::remote::open_session_with_prompt`]).
     pub fn new_remote(
         cwd: PathBuf,
         at: crate::features::remote::SessionRef,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut this = Self::new(cwd, None, window, cx, false);
+        let prompt = crate::features::remote::take_first_prompt(&at, cx);
+        let mut this = Self::new(cwd, prompt, window, cx, false);
         this.remote = Some(at);
         this
     }
