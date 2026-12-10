@@ -115,6 +115,9 @@ impl Workspace {
             }
         }
         if self.ask_for_workspace(window, cx) {
+            // No tab follows it now: a later one opened by hand must not
+            // send the prompt it was started with.
+            crate::features::remote::take_first_prompt(&at, cx);
             return;
         }
         let cwd = listed_cwd.map_or_else(|| self.root(), PathBuf::from);

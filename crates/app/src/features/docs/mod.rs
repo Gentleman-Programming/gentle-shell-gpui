@@ -457,7 +457,8 @@ fn list_docs(folder: &Folder, words: &Words) -> Result<Walk, String> {
         return Ok(walk);
     };
     let listing = machine.list(folder.path(), true).map_err(failed)?;
-    match listing.entries.iter().any(|entry| entry.name == "docs") {
+    // A cut-short listing can't tell `docs/` is missing.
+    match listing.truncated || listing.entries.iter().any(|entry| entry.name == "docs") {
         true => Err(failed(why)),
         false => Ok(Walk::default()),
     }
