@@ -114,6 +114,9 @@ pub struct FileView {
     current: Option<usize>,
     /// The diff file's path in the kit's document, to address its lines.
     diff_key: SharedString,
+    /// Repaints the pane when the diff finishes its background syntax and
+    /// inline colours (the kit's `Diff` only draws what the view asks it to).
+    _diff_ready: Option<Subscription>,
     /// The work tree diff's short HEAD hash; `None` without a commit.
     head: Option<String>,
     /// What inline highlighting marks inside a changed line: `None` is whole
@@ -287,6 +290,7 @@ impl FileView {
             changes: Vec::new(),
             current: None,
             diff_key: SharedString::default(),
+            _diff_ready: None,
             head: None,
             inline_unit: Some(DiffInlineUnit::Word),
             remote: None,
@@ -332,6 +336,7 @@ impl FileView {
             changes: Vec::new(),
             current: None,
             diff_key: SharedString::default(),
+            _diff_ready: None,
             head: None,
             inline_unit: Some(DiffInlineUnit::Word),
             remote: Some(Remote {
@@ -634,6 +639,7 @@ impl FileView {
             changes: Vec::new(),
             current: None,
             diff_key: SharedString::default(),
+            _diff_ready: None,
             head: None,
             inline_unit: Some(DiffInlineUnit::Word),
             remote: None,
@@ -917,11 +923,13 @@ impl FileView {
                     file
                 };
                 let (mode, unit) = (self.diff_mode, self.inline_unit);
-                self.body = Body::Diff(cx.new(|cx| {
+                let state = cx.new(|cx| {
                     DiffState::new([file], cx)
                         .with_mode(mode)
                         .with_inline_unit(unit)
-                }));
+                });
+                self._diff_ready = Some(cx.observe(&state, |_, _, cx| cx.notify()));
+                self.body = Body::Diff(state);
             }
             Err(notice) => self.show_notice(notice, cx),
         }
@@ -3338,6 +3346,40 @@ Binary files a/logo.png and b/logo.png differ
                 assert!(!view.patch.as_ref().unwrap().root.is_remote());
             });
         }
+        let _ = fs::remove_dir_all(dir.path());
+    }
+
+    /// Changing the highlighting recomputes the syntax and inline colours in
+    /// the background: the pane repaints when that lands, not only when the
+    /// next event does.
+    #[gpui::test]
+    fn highlighting_change_repaints_the_pane_when_ready(cx: &mut gpui_kit::TestAppContext) {
+        use crate::features::git;
+        use gpui_kit::component::diff::DiffInlineUnit;
+        use std::{cell::Cell, rc::Rc};
+
+        let Some(dir) = git::tests::stat_dirty_repo("viewer-repaint") else {
+            return;
+        };
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let root = dir.to_path_buf();
+        let (view, cx) = cx.add_window_view(move |window, cx| {
+            super::FileView::diff(root.clone(), root.join("edit.txt"), window, cx)
+        });
+        assert!(shown(&view, cx).is_ok());
+        let repaints = Rc::new(Cell::new(0));
+        let seen = repaints.clone();
+        let _watch = cx.update(|_, cx| cx.observe(&view, move |_, _| seen.set(seen.get() + 1)));
+        view.update(cx, |view, cx| {
+            view.set_inline_unit(Some(DiffInlineUnit::Character), cx)
+        });
+        let at_once = repaints.get();
+        cx.run_until_parked();
+        assert!(
+            repaints.get() > at_once,
+            "the pane was not repainted once the new highlighting was ready"
+        );
         let _ = fs::remove_dir_all(dir.path());
     }
 
