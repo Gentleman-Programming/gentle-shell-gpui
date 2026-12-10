@@ -7,8 +7,10 @@
 //! button crosses to Windows folders and back.
 //! ⌘↵ / Ctrl+↵ opens an agent tab in the selected folder (or the one shown),
 //! ⌥↵ / Alt+↵ a terminal; both show the workspace rooted there, creating it,
-//! like `gsd <folder>`. The folders last opened or closed as workspaces top
-//! the folder it opens on while nothing is typed.
+//! like `gsd <folder>`. Recent workspaces live beside the directory, or in a
+//! Shortcuts disclosure when space is tight. Tab moves between the directory
+//! and shortcuts without changing the directory selection; Esc returns from
+//! shortcuts before clearing the filter or closing. Alt+S switches WSL/Local.
 //! On a machine running `gentle-shell-server` ([`ExplorerView::remote`]) it
 //! browses that machine's folders through its connection instead, and
 //! opening a folder starts a session there. Opened for a tab working on
@@ -20,8 +22,10 @@
 //! ([`ExplorerEvent::Pick`]) and nothing opens.
 
 use crate::shared::button::ActionButton;
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -67,14 +71,16 @@ struct RemoteMachine {
 }
 
 pub struct ExplorerView {
-    /// The folder it opened on: the recent folders show there.
-    start: PathBuf,
     /// Folders last opened or closed as workspaces, most recent first.
     recent: Vec<PathBuf>,
-    /// How many of `recent` show now, before the entries: all of them on
-    /// `start` with nothing typed, else none. Selection indices count them
-    /// first.
-    recent_shown: usize,
+    /// Shortcuts have their own cursor; they never offset directory indices.
+    recent_selected: usize,
+    shortcuts_focused: bool,
+    recent_scroll: UniformListScrollHandle,
+    /// Allocated panel width, independent of the rail/disclosure presentation.
+    panel_width: Rc<Cell<f32>>,
+    /// The row scale used by the virtual lists' current pixel offsets.
+    list_rem_size: Pixels,
     /// Where agents run: in a WSL distro the explorer starts in its tree,
     /// and a Linux path typed on Windows is in it.
     backend: Backend,
@@ -107,7 +113,7 @@ pub struct ExplorerView {
 }
 
 impl ExplorerView {
-    /// Opens on `dir`, with `recent` folders (most recent first) on top of
+    /// Opens on `dir`, with `recent` folders (most recent first) beside
     /// it; `dir` itself is left out of them, as Open here opens it. `backend`
     /// is where agents run.
     pub fn new(
@@ -121,16 +127,11 @@ impl ExplorerView {
         recent.retain(|folder| *folder != shown);
         // Agents in a WSL distro: browse its tree, unless the folder it opens
         // on is already there. The distro's home is found off the UI thread,
-        // and the folder first shown becomes the start.
+        // before the first listing is shown.
         let to_distro = cfg!(windows)
             && matches!(backend, Backend::Wsl { .. })
             && backend.distro_path(&dir.to_string_lossy()).is_none();
-        let start = if to_distro {
-            PathBuf::new()
-        } else {
-            dir.clone()
-        };
-        let mut this = Self::empty(start, recent, backend, None, window, cx);
+        let mut this = Self::empty(recent, backend, None, window, cx);
         if to_distro {
             this.go_distro(window, cx);
         } else {
@@ -155,14 +156,7 @@ impl ExplorerView {
             name,
             for_tab: tab.is_some(),
         };
-        let mut this = Self::empty(
-            PathBuf::new(),
-            Vec::new(),
-            Backend::default(),
-            Some(remote),
-            window,
-            cx,
-        );
+        let mut this = Self::empty(Vec::new(), Backend::default(), Some(remote), window, cx);
         this.list_remote(tab.unwrap_or_else(|| "~".into()), None, window, cx);
         this
     }
@@ -176,7 +170,6 @@ impl ExplorerView {
 
     /// Nothing read yet, the filter focused.
     fn empty(
-        start: PathBuf,
         recent: Vec<PathBuf>,
         backend: Backend,
         remote: Option<RemoteMachine>,
@@ -200,9 +193,12 @@ impl ExplorerView {
             },
         );
         Self {
-            start,
             recent,
-            recent_shown: 0,
+            recent_selected: 0,
+            shortcuts_focused: false,
+            recent_scroll: UniformListScrollHandle::new(),
+            panel_width: Rc::default(),
+            list_rem_size: window.rem_size(),
             backend,
             remote,
             pick: false,
@@ -357,9 +353,6 @@ impl ExplorerView {
             Ok((entries, repos)) => (entries, repos, None),
             Err(error) => (Vec::new(), HashSet::new(), Some(error.to_string())),
         };
-        if self.start.as_os_str().is_empty() {
-            self.start = dir.clone();
-        }
         self.dir = dir;
         self.entries = entries;
         self.repos = repos;
@@ -400,16 +393,13 @@ impl ExplorerView {
             }
             (true, None) => Vec::new(),
         };
-        self.recent_shown = if filter.is_empty() && self.dir == self.start {
-            self.recent.len()
-        } else {
-            0
-        };
+        self.shortcuts_focused = false;
+        self.recent_selected = 0;
         self.selected = select
             .and_then(|name| self.shown.iter().position(|e| e.name == name))
-            .map_or(0, |i| i + self.recent_shown);
+            .unwrap_or(0);
         self.scroll
-            .scroll_to_item(self.list_index(self.selected), ScrollStrategy::Nearest);
+            .scroll_to_item(self.selected, ScrollStrategy::Nearest);
         cx.notify();
     }
 
@@ -436,28 +426,45 @@ impl ExplorerView {
         self.refilter(None, window, cx);
     }
 
-    /// Selectable rows: the recent folders shown, then the entries.
+    /// Directory indices are independent of shortcut visibility and focus.
     fn rows(&self) -> usize {
-        self.recent_shown + self.shown.len()
-    }
-
-    /// Where selectable row `row` draws in the list: the recent folders sit
-    /// under a Recent header, the entries under one of their own.
-    fn list_index(&self, row: usize) -> usize {
-        match self.recent_shown {
-            0 => row,
-            recent if row < recent => row + 1,
-            _ => row + 2,
-        }
+        self.shown.len()
     }
 
     fn selected_recent(&self) -> Option<&PathBuf> {
-        self.recent[..self.recent_shown].get(self.selected)
+        self.recent
+            .get(self.recent_selected)
+            .filter(|_| self.shortcuts_focused)
     }
 
     fn selected_entry(&self) -> Option<&Entry> {
-        self.shown
-            .get(self.selected.checked_sub(self.recent_shown)?)
+        self.shown.get(self.selected)
+    }
+
+    fn toggle_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.recent.is_empty() {
+            return;
+        }
+        self.shortcuts_focused = !self.shortcuts_focused;
+        if self.shortcuts_focused {
+            self.recent_scroll
+                .scroll_to_item(self.recent_selected, ScrollStrategy::Nearest);
+        } else {
+            self.filter.update(cx, |state, cx| state.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Use the same tree switch for its visible button and Alt+S.
+    fn switch_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.remote.is_some() || !matches!(self.backend, Backend::Wsl { .. }) {
+            return;
+        }
+        if self.in_distro() {
+            self.go_local_home(window, cx);
+        } else {
+            self.go_distro(window, cx);
+        }
     }
 
     /// The folder an "open here" acts on: the selected recent folder or
@@ -468,14 +475,14 @@ impl ExplorerView {
         if self.dir.as_os_str().is_empty() {
             return None;
         }
+        if let Some(folder) = self.selected_recent() {
+            return Some(folder.clone());
+        }
         if self.typed.is_some() {
             return self
                 .selected_entry()
                 .filter(|entry| entry.is_dir)
                 .map(|entry| self.dir.join(&entry.name));
-        }
-        if let Some(folder) = self.selected_recent() {
-            return Some(folder.clone());
         }
         Some(match self.selected_entry() {
             Some(entry) if entry.is_dir => self.dir.join(&entry.name),
@@ -484,28 +491,30 @@ impl ExplorerView {
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.shortcuts_focused {
+            let len = self.recent.len() as isize;
+            if len > 0 {
+                self.recent_selected =
+                    (self.recent_selected as isize + delta).rem_euclid(len) as usize;
+                self.recent_scroll
+                    .scroll_to_item(self.recent_selected, ScrollStrategy::Nearest);
+                cx.notify();
+            }
+            return;
+        }
         if self.rows() == 0 {
             return;
         }
         let len = self.rows() as isize;
         self.selected = (self.selected as isize + delta).rem_euclid(len) as usize;
         self.scroll
-            .scroll_to_item(self.list_index(self.selected), ScrollStrategy::Nearest);
+            .scroll_to_item(self.selected, ScrollStrategy::Nearest);
         cx.notify();
     }
 
-    /// Enter selectable row `index`: browse into a recent folder or a
-    /// folder, open a file.
+    /// Enter a directory row: browse a folder or open a local file.
     fn enter(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(folder) = self.recent[..self.recent_shown].get(index).cloned() {
-            self.load(folder, None, window, cx);
-            return;
-        }
-        let Some(entry) = index
-            .checked_sub(self.recent_shown)
-            .and_then(|i| self.shown.get(i))
-            .cloned()
-        else {
+        let Some(entry) = self.shown.get(index).cloned() else {
             return;
         };
         let path = self.dir.join(&entry.name);
@@ -596,6 +605,7 @@ impl ExplorerView {
         };
         let typed = !self.filter.read(cx).value().is_empty();
         match keystroke.key.as_str() {
+            "escape" if self.shortcuts_focused => self.toggle_shortcuts(window, cx),
             "escape" if typed => {
                 self.filter
                     .update(cx, |state, cx| state.set_value("", window, cx));
@@ -604,6 +614,11 @@ impl ExplorerView {
             "escape" => cx.emit(ExplorerEvent::Close),
             "enter" if secondary => self.open_agent(cx),
             "enter" if m.alt => self.open_terminal(cx),
+            "enter" | "right" if self.shortcuts_focused => {
+                if let Some(folder) = self.selected_recent().cloned() {
+                    self.load(folder, None, window, cx);
+                }
+            }
             // A typed path: into the folder it completes to, else there.
             "enter" => match self.typed.clone() {
                 Some(_) if self.selected_entry().is_some_and(|e| e.is_dir) => {
@@ -614,15 +629,16 @@ impl ExplorerView {
             },
             // ⇥ completes a typed path to the folder selected.
             "tab" if self.typed.is_some() => self.complete(window, cx),
+            "tab" if !m.control && !m.platform && !m.alt && !self.recent.is_empty() => {
+                self.toggle_shortcuts(window, cx)
+            }
+            "s" if m.alt && !m.control && !m.platform => self.switch_tree(window, cx),
+            "up" if m.alt => self.go_up(window, cx),
             "up" => self.move_selection(-1, cx),
             "down" => self.move_selection(1, cx),
             "p" if m.control => self.move_selection(-1, cx),
             "n" if m.control => self.move_selection(1, cx),
-            "right"
-                if !typed
-                    && (self.selected_recent().is_some()
-                        || self.selected_entry().is_some_and(|e| e.is_dir)) =>
-            {
+            "right" if !typed && self.selected_entry().is_some_and(|e| e.is_dir) => {
                 self.enter(self.selected, window, cx)
             }
             "left" | "backspace" if !typed && !m.modified() => self.go_up(window, cx),
@@ -731,9 +747,12 @@ impl ExplorerView {
     }
 
     /// A list header: "Recent", or the folder shown above its entries.
-    fn render_header(&self, recent: bool) -> Stateful<Div> {
+    fn render_header(&self, recent: bool, cx: &App) -> Stateful<Div> {
         let (id, label) = if recent {
-            ("explorer-recent-header", "Recent".to_string())
+            (
+                "explorer-recent-header",
+                crate::shared::language::text(cx, "explorer.recent"),
+            )
         } else {
             (
                 "explorer-entries-header",
@@ -744,7 +763,7 @@ impl ExplorerView {
             .id(id)
             .debug_selector(move || id.into())
             .w_full()
-            .h(px(32.))
+            .h(rems(32. / 16.))
             .flex_none()
             .items_end()
             .px_3()
@@ -758,34 +777,35 @@ impl ExplorerView {
     /// Recent folder `i` (also its selectable row): its name, and where it is.
     fn render_recent(&self, i: usize, folder: &Path, cx: &mut Context<Self>) -> Stateful<Div> {
         let (parent, name) = ui::split_path(&self.display_path(folder));
-        self.row_frame(
+        let full = SharedString::from(self.display_path(folder).display().to_string());
+        let folder = folder.to_path_buf();
+        ui::option_row(
             ("explorer-recent", i),
-            format!("explorer-recent-{i}"),
-            i,
-            cx,
+            self.shortcuts_focused && self.recent_selected == i,
         )
+        .debug_selector(move || format!("explorer-recent-{i}"))
+        .h(rems(48. / 16.))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.load(folder.clone(), None, window, cx);
+        }))
+        .tooltip(move |window, cx| ui::tooltip(full.clone()).build(window, cx))
         .child(
             Icon::new(IconName::FolderClock)
                 .small()
                 .text_color(ui::accent()),
         )
         .child(
-            div()
-                .flex_none()
-                .max_w(relative(0.6))
-                .truncate()
-                .text_size(px(14.))
-                .text_color(ui::fg())
-                .child(format!("{name}/")),
-        )
-        .child(
-            div()
+            v_flex()
                 .flex_1()
                 .min_w_0()
-                .truncate()
-                .text_xs()
-                .text_color(ui::muted())
-                .child(parent),
+                .child(div().truncate().text_sm().text_color(ui::fg()).child(name))
+                .child(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .text_color(ui::muted())
+                        .child(parent),
+                ),
         )
     }
 
@@ -803,7 +823,7 @@ impl ExplorerView {
             .id(id)
             .debug_selector(move || selector)
             .w_full()
-            .h(px(32.))
+            .h(rems(32. / 16.))
             .flex_none()
             .px_3()
             .gap_2()
@@ -812,6 +832,7 @@ impl ExplorerView {
             .when(selected, |d| d.bg(ui::raised()))
             .when(!selected, |d| d.hover(|s| s.bg(ui::surface_hover())))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                this.shortcuts_focused = false;
                 this.selected = row;
                 if event.click_count() > 1 {
                     this.enter(row, window, cx);
@@ -847,7 +868,7 @@ impl ExplorerView {
                     .overflow_hidden()
                     .text_ellipsis()
                     .whitespace_nowrap()
-                    .text_size(px(14.))
+                    .text_size(rems(14. / 16.))
                     .text_color(if entry.is_dir { ui::fg() } else { ui::muted() })
                     .child(if entry.is_dir {
                         format!("{}/", entry.name)
@@ -860,10 +881,86 @@ impl ExplorerView {
             })
     }
 
+    /// One shortcut list and scroll handle, shared by the rail and drawer.
+    fn render_shortcuts(&self, drawer: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let selector = if drawer {
+            "explorer-shortcuts-drawer"
+        } else {
+            "explorer-shortcuts-rail"
+        };
+        v_flex()
+            .id(selector)
+            .debug_selector(move || selector.into())
+            .w(rems(if drawer { 336. / 16. } else { 208. / 16. }))
+            .max_w_full()
+            .flex_none()
+            .min_w_0()
+            .min_h_0()
+            .rounded_lg()
+            .bg(ui::surface())
+            .when(drawer, |rail| {
+                rail.absolute()
+                    .right_0()
+                    .top_0()
+                    .bottom_0()
+                    .occlude()
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .px_3()
+                            .py_1()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(crate::shared::language::text(cx, "explorer.shortcuts")),
+                            )
+                            .child(
+                                ActionButton::new("explorer-shortcuts-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(IconName::X))
+                                    .tooltip(crate::shared::language::text(
+                                        cx,
+                                        "explorer.close_shortcuts",
+                                    ))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_shortcuts(window, cx)
+                                    })),
+                            ),
+                    )
+            })
+            .child(self.render_header(true, cx))
+            .child(
+                v_flex()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        uniform_list(
+                            "explorer-shortcuts-list",
+                            self.recent.len(),
+                            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                                range
+                                    .map(|i| this.render_recent(i, &this.recent[i], cx))
+                                    .collect::<Vec<_>>()
+                            }),
+                        )
+                        .flex_1()
+                        .min_h_0()
+                        .p_2()
+                        .track_scroll(&self.recent_scroll),
+                    )
+                    .vertical_scrollbar(&self.recent_scroll),
+            )
+    }
+
     /// With agents in a WSL distro, the button that crosses trees: to this
     /// computer's folders from the distro's, to the distro's from anywhere
     /// else. On a remote machine, its name instead.
-    fn render_switch(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_switch(&self, compact: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         if let Some(machine) = &self.remote {
             return Some(
                 h_flex()
@@ -903,15 +1000,9 @@ impl ExplorerView {
                 .flex_none()
                 .debug_selector(|| "explorer-switch".into())
                 .icon(Icon::new(icon))
-                .label(label)
+                .when(!compact, |button| button.label(label))
                 .tooltip(tooltip)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if this.in_distro() {
-                        this.go_local_home(window, cx);
-                    } else {
-                        this.go_distro(window, cx);
-                    }
-                }))
+                .on_click(cx.listener(|this, _, window, cx| this.switch_tree(window, cx)))
                 .into_any_element(),
         )
     }
@@ -945,7 +1036,25 @@ fn read_dir(dir: &Path) -> std::io::Result<(Vec<Entry>, HashSet<String>)> {
 }
 
 impl Render for ExplorerView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.list_rem_size != window.rem_size() {
+            self.list_rem_size = window.rem_size();
+            // Uniform lists retain pixel offsets, not logical row anchors.
+            // Reapply the cursors at the new row scale so zoom cannot leave
+            // a selected row outside the virtualized range. Drawer toggles
+            // and width-only changes keep the existing scroll untouched.
+            self.scroll
+                .scroll_to_item(self.selected, ScrollStrategy::Nearest);
+            self.recent_scroll
+                .scroll_to_item(self.recent_selected, ScrollStrategy::Nearest);
+        }
+        // 208px shortcuts + 336px directory/action minimum + 32px insets,
+        // scaled with text. The rail yields before the directory gets squeezed.
+        // Measure the allocated panel, not a column whose width changes.
+        let compact = self.panel_width.get() > 0.
+            && self.panel_width.get() < f32::from(rems(576. / 16.).to_pixels(window.rem_size()));
+        let width = self.panel_width.clone();
+        let view = cx.entity_id();
         let list = if self.rows() == 0 {
             let text = match (&self.typed, &self.error) {
                 (_, Some(error)) => format!("Can't read this folder: {error}"),
@@ -971,32 +1080,12 @@ impl Render for ExplorerView {
                 })
                 .into_any_element()
         } else {
-            // With recent folders: their header, them, the folder's header
-            // (when it has entries to show) and its entries.
-            let recent = self.recent_shown;
-            let len = match recent {
-                0 => self.shown.len(),
-                _ if self.shown.is_empty() => recent + 1,
-                _ => recent + 2 + self.shown.len(),
-            };
             uniform_list(
                 "explorer-list",
-                len,
+                self.shown.len(),
                 cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                     range
-                        .map(|at| match at.checked_sub(usize::from(recent > 0)) {
-                            _ if recent == 0 => this.render_row(at, at, &this.shown[at], cx),
-                            None => this.render_header(true),
-                            Some(i) if i < recent => {
-                                let folder = this.recent[i].clone();
-                                this.render_recent(i, &folder, cx)
-                            }
-                            Some(i) if i == recent => this.render_header(false),
-                            Some(_) => {
-                                let i = at - recent - 2;
-                                this.render_row(i + recent, i, &this.shown[i], cx)
-                            }
-                        })
+                        .map(|i| this.render_row(i, i, &this.shown[i], cx))
                         .collect::<Vec<_>>()
                 }),
             )
@@ -1063,15 +1152,15 @@ impl Render for ExplorerView {
         let panel = v_flex()
             .id("explorer")
             .debug_selector(|| "explorer".into())
-            .w(rems(680. / 16.))
-            .h(rems(560. / 16.))
+            .w(rems(896. / 16.))
+            .h(rems(656. / 16.))
+            .min_w_0()
             .max_w_full()
             .max_h_full()
             .rounded_2xl()
             .border_1()
             .border_color(ui::border_strong())
             .bg(ui::screen_bg())
-            .shadow_2xl()
             .overflow_hidden()
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(
@@ -1091,7 +1180,7 @@ impl Render for ExplorerView {
                             .on_click(cx.listener(|this, _, window, cx| this.go_up(window, cx))),
                     )
                     .child(self.render_crumbs(cx))
-                    .children(self.render_switch(cx))
+                    .children(self.render_switch(compact, cx))
                     .children(show_in_tab)
                     .child(
                         open_here
@@ -1119,29 +1208,70 @@ impl Render for ExplorerView {
             )
             .child(
                 h_flex()
-                    .h(px(44.))
+                    .h(rems(44. / 16.))
+                    .min_w_0()
                     .flex_none()
                     .px_4()
                     .gap_3()
-                    .border_b_1()
-                    .border_color(ui::border())
                     .child(Icon::new(IconName::Search).text_color(ui::muted()))
                     .child(
                         div()
                             .flex_1()
-                            .text_size(px(14.))
+                            .min_w_0()
+                            .text_size(rems(14. / 16.))
                             .child(Input::new(&self.filter).appearance(false)),
-                    ),
+                    )
+                    .when(compact && !self.recent.is_empty(), |row| {
+                        row.child(
+                            ActionButton::new("explorer-shortcuts-toggle")
+                                .ghost()
+                                .xsmall()
+                                .flex_none()
+                                .debug_selector(|| "explorer-shortcuts-toggle".into())
+                                .icon(Icon::new(IconName::FolderClock))
+                                .label(crate::shared::language::text(cx, "explorer.shortcuts"))
+                                .tooltip(crate::shared::language::text(
+                                    cx,
+                                    "explorer.shortcuts_tip",
+                                ))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_shortcuts(window, cx)
+                                })),
+                        )
+                    }),
             )
             .child(
-                div()
+                h_flex()
                     .relative()
+                    .items_stretch()
                     .flex_1()
                     .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .child(list)
-                    .vertical_scrollbar(&self.scroll),
+                    .min_w_0()
+                    .mx_3()
+                    .mb_3()
+                    .rounded_lg()
+                    .bg(ui::well())
+                    .when(!compact && !self.recent.is_empty(), |body| {
+                        body.child(self.render_shortcuts(false, cx))
+                    })
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .child(self.render_header(false, cx))
+                            .child(
+                                v_flex()
+                                    .relative()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .child(list)
+                                    .vertical_scrollbar(&self.scroll),
+                            ),
+                    )
+                    .when(compact && self.shortcuts_focused, |body| {
+                        body.child(self.render_shortcuts(true, cx))
+                    }),
             )
             .child(
                 h_flex()
@@ -1175,14 +1305,44 @@ impl Render for ExplorerView {
                                 ),
                             ]
                             .into_iter()
-                            .take(if remote.is_some() || pick { 4 } else { 5 }),
+                            .take(if remote.is_some() || pick { 4 } else { 5 })
+                            .chain((!self.recent.is_empty()).then(|| {
+                                ui::hint(
+                                    [ui::kbd(crate::shared::language::text(
+                                        cx,
+                                        "explorer.shortcuts_key",
+                                    ))],
+                                    crate::shared::language::text(cx, "explorer.shortcuts"),
+                                )
+                            }))
+                            .chain(
+                                (remote.is_none() && matches!(self.backend, Backend::Wsl { .. }))
+                                    .then(|| {
+                                        ui::hint(
+                                            [ui::kbd(crate::shared::language::text(
+                                                cx,
+                                                "explorer.switch_tree_key",
+                                            ))],
+                                            crate::shared::language::text(
+                                                cx,
+                                                "explorer.switch_tree",
+                                            ),
+                                        )
+                                    }),
+                            ),
                         )
                         .debug_selector(|| "explorer-hints".into()),
                     )
                     .child(ui::hint(
                         [ui::key_button("explorer-close", "esc")
                             .debug_selector(|| "explorer-close".into())
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ExplorerEvent::Close)))],
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.shortcuts_focused {
+                                    this.toggle_shortcuts(window, cx);
+                                } else {
+                                    cx.emit(ExplorerEvent::Close);
+                                }
+                            }))],
                         "close",
                     )),
             );
@@ -1200,7 +1360,27 @@ impl Render for ExplorerView {
             .on_click(cx.listener(|_, _, _, cx| cx.emit(ExplorerEvent::Close)))
             .child(ui::pop_in(
                 "explorer-in",
-                div().flex().max_w_full().max_h_full().child(panel),
+                div()
+                    .relative()
+                    .flex()
+                    .min_w_0()
+                    .max_w_full()
+                    .max_h_full()
+                    .child(
+                        canvas(
+                            move |bounds, _, cx| {
+                                let measured = f32::from(bounds.size.width);
+                                if (measured - width.get()).abs() > 0.1 {
+                                    width.set(measured);
+                                    cx.notify(view);
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .child(panel),
             ))
     }
 }

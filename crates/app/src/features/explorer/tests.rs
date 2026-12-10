@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
-use gpui_kit::{Bounds, Entity, Pixels, TestAppContext, VisualTestContext, point, px, rems, size};
+use gpui_kit::{Bounds, Entity, Pixels, TestAppContext, VisualTestContext, px, rems, size};
 
 use gentle_core::backend::Backend;
 
@@ -280,14 +280,10 @@ fn a_long_folder_draws_the_rows_in_view_and_follows_the_selection(cx: &mut TestA
     }
     let (view, cx) = open(cx, root.0.clone());
 
-    // Rows keep their place and size (as drawn before the list was virtual).
-    assert_eq!(
-        cx.debug_bounds(row(0)),
-        Some(gpui_kit::Bounds::new(
-            point(px(629.), px(361.)),
-            size(px(662.), px(32.))
-        ))
-    );
+    // The virtualized directory keeps a full-width, text-scaled first row.
+    let first = bounds(row(0), cx);
+    assert_eq!(first.size.height, px(32.));
+    assert!(inside(first, bounds("explorer", cx)));
     assert!(cx.debug_bounds(row(299)).is_none());
 
     // ↑ from the first row wraps to the last, scrolled into view.
@@ -318,12 +314,10 @@ fn drawn(selector: &'static str, cx: &mut VisualTestContext) -> bool {
     cx.debug_bounds(selector).is_some()
 }
 
-/// The recent folders top the folder the explorer opened on while nothing is
-/// typed, under a Recent header, the first one selected: ⌘↵ opens it and ↵
-/// browses into it. Typing or browsing elsewhere lists only the folder's
-/// entries; coming back brings them again, keeping the folder left selected.
+/// Shortcuts stay beside the directory, never displacing its selection.
+/// Tab reaches their independent keyboard cursor; Enter browses a shortcut.
 #[gpui_kit::test]
-fn recent_folders_top_the_folder_it_opened_on(cx: &mut TestAppContext) {
+fn recent_shortcuts_are_separate_from_folder_selection(cx: &mut TestAppContext) {
     let root = temp("recent");
     project(&root.0);
     let elsewhere = temp("recent-elsewhere");
@@ -340,36 +334,33 @@ fn recent_folders_top_the_folder_it_opened_on(cx: &mut TestAppContext) {
     assert!(drawn("explorer-recent-1", cx));
     assert!(!drawn("explorer-recent-2", cx));
     assert!(drawn("explorer-row-0", cx), "the folder's entries follow");
-    // The recent rows draw above the entries.
-    assert!(bounds("explorer-recent-1", cx).bottom() <= bounds("explorer-row-0", cx).top());
-    assert_eq!(opens(&view, cx), std::slice::from_ref(&elsewhere.0));
-
-    // ↓ moves to the second recent folder, then into the entries.
-    cx.simulate_keystrokes("down");
-    assert_eq!(opens(&view, cx), std::slice::from_ref(&other));
-    cx.simulate_keystrokes("down");
+    assert!(bounds("explorer-recent-1", cx).right() <= bounds("explorer-row-0", cx).left());
     let first_entry = shown(&view, cx)[0].trim_end_matches('/').to_string();
     assert_eq!(opens(&view, cx), [root.0.join(&first_entry)]);
 
-    // Typing filters the entries only.
+    cx.simulate_keystrokes("tab");
+    assert_eq!(opens(&view, cx), std::slice::from_ref(&elsewhere.0));
+    cx.simulate_keystrokes("down");
+    assert_eq!(opens(&view, cx), std::slice::from_ref(&other));
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(opens(&view, cx), [root.0.join(&first_entry)]);
+
+    // Typing filters only the directory, not the shortcuts.
     cx.simulate_input("src");
-    assert!(!drawn("explorer-recent-0", cx));
-    assert!(!drawn("explorer-recent-header", cx));
+    assert!(drawn("explorer-recent-0", cx));
+    assert!(drawn("explorer-recent-header", cx));
     assert_eq!(shown(&view, cx), ["src/"]);
     assert_eq!(opens(&view, cx), [root.0.join("src")]);
     // Esc clears the filter and they come back.
     cx.simulate_keystrokes("escape");
     assert!(drawn("explorer-recent-0", cx));
 
-    // ↵ on a recent folder browses into it, without the recent rows.
-    view.update_in(cx, |this, window, cx| {
-        this.selected = 0;
-        this.enter(0, window, cx)
-    });
+    // Enter on a shortcut browses it; shortcuts remain available.
+    cx.simulate_keystrokes("tab enter");
     cx.run_until_parked();
     assert_eq!(dir(&view, cx), elsewhere.0);
     assert_eq!(shown(&view, cx), ["inner/"]);
-    assert!(!drawn("explorer-recent-0", cx));
+    assert!(drawn("explorer-recent-0", cx));
     assert_eq!(opens(&view, cx), [elsewhere.0.join("inner")]);
 
     // Back on the folder it opened on, from `src`: they show again and
@@ -380,6 +371,38 @@ fn recent_folders_top_the_folder_it_opened_on(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(drawn("explorer-recent-0", cx));
     assert_eq!(opens(&view, cx), [root.0.join("src")]);
+}
+
+#[gpui_kit::test]
+fn shortcuts_compact_at_the_panel_width_and_restore_selection(cx: &mut TestAppContext) {
+    let root = temp("compact");
+    for i in 0..300 {
+        std::fs::write(root.0.join(format!("file-{i:03}")), "").unwrap();
+    }
+    let elsewhere = temp("compact-recent");
+    let (view, cx) = open_with(cx, root.0.clone(), vec![elsewhere.0.clone()]);
+    cx.simulate_keystrokes("up");
+    for rem in [12.8, 16., 24.] {
+        // 576 rem-scaled panel pixels plus the overlay's 64px margin.
+        for (panel_width, wide) in [(577., true), (575., false), (576., true), (575., false)] {
+            zoom(&view, rem, panel_width * rem / 16. + 64., cx);
+            assert_eq!(drawn("explorer-shortcuts-rail", cx), wide);
+            assert_eq!(drawn("explorer-shortcuts-toggle", cx), !wide);
+            assert_eq!(view.read_with(cx, |this, _| this.selected), 299);
+            assert!(drawn(row(299), cx));
+            if !wide {
+                cx.simulate_keystrokes("tab");
+                assert!(drawn("explorer-shortcuts-drawer", cx));
+                assert_eq!(
+                    opens(&view, cx).as_slice(),
+                    std::slice::from_ref(&elsewhere.0)
+                );
+                cx.simulate_keystrokes("escape");
+                assert!(!drawn("explorer-shortcuts-drawer", cx));
+                assert_eq!(view.read_with(cx, |this, _| this.selected), 299);
+            }
+        }
+    }
 }
 
 /// With no recent folder the list is the folder's entries alone.
