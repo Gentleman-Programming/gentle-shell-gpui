@@ -30,7 +30,7 @@ pub(super) fn is_space(c: char) -> bool {
 }
 
 /// `text` without its leading and trailing whitespace, as the extension trims.
-pub(super) fn trim(text: &str) -> &str {
+pub fn trim(text: &str) -> &str {
     text.trim_matches(is_space)
 }
 

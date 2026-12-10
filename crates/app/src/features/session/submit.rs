@@ -263,6 +263,7 @@ impl SessionView {
         let files = std::mem::take(&mut self.files);
         // What the prompt says: the text, then where the agent reads the files.
         let message = self.prompt_message(&text, &files);
+        crate::features::prompt_history::capture(self.cwd.clone(), text, cx);
         self.send_prompt_with(message, images, cx);
         cx.notify();
     }
