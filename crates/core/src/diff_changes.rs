@@ -50,17 +50,18 @@ impl Change {
 }
 
 /// The change a previous/next step reaches from `current` among `len`
-/// changes, wrapping at both ends. With no current change, next is the first
-/// and previous the last. `None` when there are no changes.
+/// changes, wrapping at both ends. With no current change the first one is
+/// current (the diff opens showing it), so next is the second and previous
+/// the last. `None` when there are no changes.
 pub fn step(current: Option<usize>, len: usize, forward: bool) -> Option<usize> {
     if len == 0 {
         return None;
     }
-    Some(match (current, forward) {
-        (None, true) => 0,
-        (None, false) => len - 1,
-        (Some(at), true) => (at + 1) % len,
-        (Some(at), false) => (at.min(len - 1) + len - 1) % len,
+    let at = current.unwrap_or(0).min(len - 1);
+    Some(if forward {
+        (at + 1) % len
+    } else {
+        (at + len - 1) % len
     })
 }
 
@@ -332,8 +333,11 @@ mod tests {
     #[test]
     fn stepping_wraps_and_starts_at_the_ends() {
         assert_eq!(step(None, 0, true), None);
-        assert_eq!(step(None, 3, true), Some(0));
+        // The first change is current before any step: the diff shows it.
+        assert_eq!(step(None, 3, true), Some(1));
         assert_eq!(step(None, 3, false), Some(2));
+        assert_eq!(step(None, 1, true), Some(0));
+        assert_eq!(step(None, 1, false), Some(0));
         assert_eq!(step(Some(2), 3, true), Some(0));
         assert_eq!(step(Some(0), 3, false), Some(2));
         assert_eq!(step(Some(1), 3, true), Some(2));
