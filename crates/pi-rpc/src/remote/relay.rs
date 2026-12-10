@@ -2860,11 +2860,12 @@ mod tests {
 
     #[test]
     fn pane_split_round_trips_and_refuses_what_it_cannot_open() {
+        let w = if cfg!(windows) { r"C:\w" } else { "/w" };
         use super::super::pane::{Direction, PaneKind, PaneSplit};
         let split = PaneSplit {
             kind: PaneKind::Terminal,
             direction: Some(Direction::Down),
-            cwd: Some("/w/app".into()),
+            cwd: Some(std::path::Path::new(w).join("app")),
             command: vec!["cargo".into(), "test".into()],
         };
         match DeviceMessage::parse(&pane_split("1", "s", "tok", &split)) {
@@ -2892,19 +2893,19 @@ mod tests {
             "split's cwd must be an absolute folder"
         );
         assert_eq!(
-            refused(json!({"kind": "agent", "cwd": "/w", "command": ["ls"]})),
+            refused(json!({"kind": "agent", "cwd": w, "command": ["ls"]})),
             "only a terminal runs a command"
         );
         assert_eq!(
             refused(
-                json!({"kind": "terminal", "cwd": "/w", "command": ["x".repeat(PANE_COMMAND_LIMIT + 1)]})
+                json!({"kind": "terminal", "cwd": w, "command": ["x".repeat(PANE_COMMAND_LIMIT + 1)]})
             ),
             format!("the command may take at most {PANE_COMMAND_LIMIT} bytes")
         );
         for bad in [
-            json!({"kind": "window", "cwd": "/w"}),
-            json!({"kind": "terminal", "cwd": "/w", "direction": "left"}),
-            json!({"kind": "terminal", "cwd": "/w", "direction": "tab"}),
+            json!({"kind": "window", "cwd": w}),
+            json!({"kind": "terminal", "cwd": w, "direction": "left"}),
+            json!({"kind": "terminal", "cwd": w, "direction": "tab"}),
             json!(null),
         ] {
             assert!(
@@ -2912,7 +2913,7 @@ mod tests {
                 "{bad}"
             );
         }
-        assert!(DeviceMessage::parse(&json!({"type": "pane_split", "id": "1", "session": "s", "split": {"kind": "agent", "cwd": "/w"}})).is_err());
+        assert!(DeviceMessage::parse(&json!({"type": "pane_split", "id": "1", "session": "s", "split": {"kind": "agent", "cwd": w}})).is_err());
     }
 
     #[test]
