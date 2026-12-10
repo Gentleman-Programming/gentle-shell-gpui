@@ -132,13 +132,6 @@ impl Options {
                         proxy.host = Some(given.to_ascii_lowercase());
                         proxied = true;
                     } else if let Some(given) = other.strip_prefix("--web-socket=") {
-                        // The service files the options go to don't quote them.
-                        if !given
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte))
-                        {
-                            bail!("--web-socket: a path has only letters, digits and / . _ -");
-                        }
                         proxy.socket = Some(PathBuf::from(given));
                         proxied = true;
                     } else {
@@ -5954,7 +5947,7 @@ mod tests {
             .unwrap_err();
             assert_eq!(
                 error.to_string(),
-                "--web-socket: a path has only letters, digits and / . _ -",
+                "the socket path has only letters, digits and / . _ -",
                 "{path:?}"
             );
         }
