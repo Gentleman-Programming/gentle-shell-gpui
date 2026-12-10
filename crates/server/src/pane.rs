@@ -105,12 +105,30 @@ fn run(mut op: PaneOp, json: bool) -> Result<String, String> {
         split.cwd = Some(dunce::canonicalize(&cwd).map_err(|error| format!("{error}"))?);
     }
     let ok = ask(&session, &token, &op)?;
-    output(&op, json, &ok).ok_or_else(|| format!("the app answered {ok}"))
+    output(&op, json, &ok)
+}
+
+/// What to print for `op` done, given the app's `ok`, or why it failed: a
+/// `wait` whose text wasn't found, or an `ok` that isn't what the op answers.
+fn output(op: &PaneOp, json: bool, ok: &Value) -> Result<String, String> {
+    if let PaneOp::Wait {
+        pane,
+        text,
+        timeout_secs,
+    } = op
+    {
+        if ok["found"] != true {
+            return Err(format!(
+                "{text} didn't appear in {pane} within {timeout_secs} seconds"
+            ));
+        }
+    }
+    printed(op, json, ok).ok_or_else(|| format!("the app answered {ok}"))
 }
 
 /// What to print for `op` done, given the app's `ok`; `None` when it
 /// isn't what the op answers.
-fn output(op: &PaneOp, json: bool, ok: &Value) -> Option<String> {
+fn printed(op: &PaneOp, json: bool, ok: &Value) -> Option<String> {
     Some(match op {
         PaneOp::Split(split) => {
             let id = ok["pane"].as_str().filter(|id| pane::is_pane_id(id))?;
@@ -243,8 +261,14 @@ mod tests {
             format!("{}\n", ok["panes"])
         );
         let missing = json!({"panes": [{"id": "p1", "kind": "agent", "cwd": "/w", "self": true}]});
-        assert_eq!(output(&PaneOp::List, false, &missing), None);
-        assert_eq!(output(&PaneOp::List, true, &json!({})), None);
+        assert_eq!(
+            output(&PaneOp::List, false, &missing),
+            Err(format!("the app answered {missing}"))
+        );
+        assert_eq!(
+            output(&PaneOp::List, true, &json!({})),
+            Err("the app answered {}".into())
+        );
     }
 
     /// `read` prints the text exactly; the ops that only act print nothing.
@@ -258,11 +282,33 @@ mod tests {
             output(&read, false, &json!({"text": "a\n  b"})).unwrap(),
             "a\n  b"
         );
-        assert_eq!(output(&read, false, &json!({})), None);
+        assert_eq!(
+            output(&read, false, &json!({})),
+            Err("the app answered {}".into())
+        );
         assert_eq!(
             output(&PaneOp::Close { pane: "p3".into() }, false, &json!({})).unwrap(),
             ""
         );
+    }
+
+    /// `wait` succeeds, printing nothing, only when the app found the
+    /// text; any other answer says it didn't appear.
+    #[test]
+    fn wait_succeeds_only_when_the_text_was_found() {
+        let wait = PaneOp::Wait {
+            pane: "p2".into(),
+            text: "ready".into(),
+            timeout_secs: 30,
+        };
+        assert_eq!(output(&wait, false, &json!({"found": true})).unwrap(), "");
+        for ok in [json!({"found": false}), json!({}), json!({"found": "yes"})] {
+            assert_eq!(
+                output(&wait, false, &ok),
+                Err("ready didn't appear in p2 within 30 seconds".into()),
+                "{ok}"
+            );
+        }
     }
 
     /// No endpoint, or one nobody listens on, is a server that isn't

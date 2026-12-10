@@ -1506,7 +1506,10 @@ impl Server {
         }
         let reply = match DeviceMessage::parse(message) {
             Ok(parsed) => self.act(number, parsed),
-            Err(reason) => Err(reason),
+            Err(reason) => {
+                self.unreadable_pane_result(number, message);
+                Err(reason)
+            }
         };
         let reply = match reply {
             Ok(None) => return true,
@@ -1517,6 +1520,28 @@ impl Server {
             let _ = client.connection.send(&reply);
         }
         true
+    }
+
+    /// When `message`, which didn't parse, is a `pane_result` for a request
+    /// asked of client `number`, end that request now with why, rather than
+    /// leave the command waiting out the op's whole wait.
+    fn unreadable_pane_result(&self, number: u64, message: &Value) {
+        if message["type"] != "pane_result" {
+            return;
+        }
+        let Some(id) = message["id"].as_str() else {
+            return;
+        };
+        let mut panes = self.panes.lock().unwrap();
+        if !panes.get(id).is_some_and(|(asked, _)| *asked == number) {
+            return;
+        }
+        if let Some((_, wait)) = panes.remove(id) {
+            let _ = wait.send(Err(
+                "the app sent an answer this server can't read (update Gentle Shell Desktop)"
+                    .into(),
+            ));
+        }
     }
 
     fn act(self: &Arc<Self>, number: u64, message: DeviceMessage) -> Result<Option<Value>, String> {
@@ -3135,6 +3160,54 @@ mod tests {
         );
         assert!(server.panes.lock().unwrap().is_empty());
         for (connection, task) in [(app, app_task), (cli, cli_task)] {
+            drop(connection);
+            task.join().unwrap();
+        }
+        process.shutdown(STOP_GRACE);
+    }
+
+    /// A `pane_result` the server can't read, from the client asked, ends
+    /// the request at once with why; from any other client it ends nothing.
+    /// Either sender hears its message was refused.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_pane_result_ends_the_request_at_once() {
+        let server = test_server("pane-unreadable", None);
+        let process = quiet_session(&server, "s1", "tok");
+        let (app, app_number, app_task) = joined(&server, Via::Local);
+        let (other, _, other_task) = joined(&server, Via::Local);
+        let (cli, _, cli_task) = joined(&server, Via::Local);
+        attached(&server, app_number, "s1", true, Instant::now());
+        let read = PaneOp::Read {
+            pane: "p3".into(),
+            lines: 20,
+        };
+        cli.send(&wire::pane("cli", "s1", "tok", &read)).unwrap();
+        let request = plain::first_message(&app, HELLO_DEADLINE).unwrap();
+        let id = request["id"].as_str().unwrap();
+        // The old split answer's shape.
+        let unreadable = json!({"type": "pane_result", "id": id, "direction": "right"});
+
+        other.send(&unreadable).unwrap();
+        assert_eq!(
+            plain::first_message(&other, HELLO_DEADLINE).unwrap()["type"],
+            "error"
+        );
+        // Refused before the reply went out: the request still waits.
+        assert!(server.panes.lock().unwrap().contains_key(id));
+
+        app.send(&unreadable).unwrap();
+        assert_eq!(
+            plain::first_message(&app, HELLO_DEADLINE).unwrap()["type"],
+            "error"
+        );
+        assert_eq!(
+            plain::first_message(&cli, Duration::from_secs(2)).unwrap(),
+            json!({"type": "error", "id": "cli", "message":
+                "the app sent an answer this server can't read (update Gentle Shell Desktop)"})
+        );
+        assert!(server.panes.lock().unwrap().is_empty());
+        for (connection, task) in [(app, app_task), (other, other_task), (cli, cli_task)] {
             drop(connection);
             task.join().unwrap();
         }

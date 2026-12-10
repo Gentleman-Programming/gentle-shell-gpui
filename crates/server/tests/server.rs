@@ -4911,6 +4911,18 @@ fn an_agent_controls_its_panes_through_the_app_that_used_its_session_last() {
     );
     assert_eq!(
         answered(
+            &["wait", "p2", "ready", "--timeout", "3"],
+            json!({"op": "wait", "pane": "p2", "text": "ready", "timeout_secs": 3}),
+            Ok(json!({"found": false}))
+        ),
+        (
+            Some(1),
+            String::new(),
+            "Error: ready didn't appear in p2 within 3 seconds\n".into()
+        )
+    );
+    assert_eq!(
+        answered(
             &["wait", "p2", "ready"],
             json!({"op": "wait", "pane": "p2", "text": "ready", "timeout_secs": 30}),
             Err("ready didn't appear in p2 within 30 seconds".into())
