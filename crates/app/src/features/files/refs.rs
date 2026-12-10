@@ -373,6 +373,9 @@ impl RefsView {
         job: impl FnOnce(&Folder) -> Result<Option<Folder>, String> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
+        if self.busy {
+            return;
+        }
         let Some(toplevel) = self.snapshot().map(|repo| repo.toplevel.clone()) else {
             return;
         };
@@ -564,6 +567,63 @@ impl RefsView {
                                 }
                                 None => remove(window, cx),
                             }
+                            true
+                        })
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn head_target(&self) -> String {
+        self.snapshot()
+            .and_then(|repo| repo.refs.head.branch.clone())
+            .unwrap_or_else(|| "HEAD".into())
+    }
+
+    fn confirm_delete_branch(
+        &mut self,
+        branch: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        let Some(toplevel) = self.snapshot().map(|repo| repo.toplevel.clone()) else {
+            return;
+        };
+        let target = self.head_target();
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let check_branch = branch.clone();
+            let check = cx
+                .background_executor()
+                .spawn(async move { git::ops::branch_delete_check(&toplevel, &check_branch) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                cx.notify();
+                let prompt = check.prompt(&branch, &target, &|key| language::text(cx, key));
+                let this = cx.entity().downgrade();
+                window.open_alert_dialog(cx, move |alert, _, _| {
+                    let (this, branch) = (this.clone(), branch.clone());
+                    alert
+                        .title(prompt.title.clone())
+                        .description(prompt.description.clone())
+                        .ok_text(prompt.ok.clone())
+                        .ok_variant(ButtonVariant::Danger)
+                        .show_cancel(true)
+                        .on_ok(move |_, _, cx| {
+                            let branch = branch.clone();
+                            let _ = this.update(cx, |this, cx| {
+                                this.git_op(
+                                    move |top| git::ops::delete_branch(top, &branch, prompt.force),
+                                    cx,
+                                )
+                            });
                             true
                         })
                 });
@@ -1106,6 +1166,7 @@ impl RefsView {
         let name = branch.name.clone();
         let menu_name = branch.name.clone();
         let current = branch.current;
+        let busy = self.busy;
         let weak = cx.entity().downgrade();
         row(
             SharedString::from(format!("refs-branch-{}", branch.name)),
@@ -1137,17 +1198,32 @@ impl RefsView {
                     let _ = weak.update(cx, |this, cx| this.new_worktree(name, false, window, cx));
                 }
             };
+            let delete = {
+                let (weak, name) = (weak.clone(), menu_name.clone());
+                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    let name = name.clone();
+                    let _ =
+                        weak.update(cx, |this, cx| this.confirm_delete_branch(name, window, cx));
+                }
+            };
             menu.item(
                 PopupMenuItem::new(language::text(cx, "files.refs.check_out"))
                     .icon(Icon::new(IconName::GitBranch))
-                    .disabled(current)
+                    .disabled(current || busy)
                     .on_click(checkout),
             )
             .item(
                 PopupMenuItem::new(language::text(cx, "files.refs.new_worktree"))
                     .icon(Icon::new(IconName::FolderPlus))
-                    .disabled(current)
+                    .disabled(current || busy)
                     .on_click(worktree),
+            )
+            .separator()
+            .item(
+                PopupMenuItem::new(language::text(cx, "files.refs.delete_branch"))
+                    .icon(Icon::new(IconName::Trash))
+                    .disabled(current || busy)
+                    .on_click(delete),
             )
         })
         .into_any_element()
@@ -1211,6 +1287,12 @@ impl RefsView {
             .item(
                 PopupMenuItem::new(language::text(cx, "files.refs.new_worktree"))
                     .icon(Icon::new(IconName::FolderPlus))
+                    .disabled(true),
+            )
+            .separator()
+            .item(
+                PopupMenuItem::new(language::text(cx, "files.refs.delete_branch"))
+                    .icon(Icon::new(IconName::Trash))
                     .disabled(true),
             )
         })

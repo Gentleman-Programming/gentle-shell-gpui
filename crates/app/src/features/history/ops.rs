@@ -147,6 +147,68 @@ impl HistoryView {
         );
     }
 
+    pub(super) fn delete_branch(&mut self, branch: String, force: bool, cx: &mut Context<Self>) {
+        let done = format!(
+            "{} {branch}",
+            language::text(cx, "history.op.deleted_branch_prefix")
+        );
+        self.run_op(
+            "history.op.deleting_branch",
+            done,
+            move |top| git::ops::delete_branch(top, &branch, force),
+            cx,
+        );
+    }
+
+    pub(super) fn confirm_delete_branch(
+        &mut self,
+        branch: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy.is_some() {
+            return;
+        }
+        let top = self.toplevel.clone();
+        let target = self
+            .read()
+            .and_then(|h| h.current.clone())
+            .unwrap_or_else(|| "HEAD".into());
+        self.busy = Some("history.op.checking_branch");
+        self.outcome = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let check_branch = branch.clone();
+            let check = cx
+                .background_executor()
+                .spawn(async move { git::ops::branch_delete_check(&top, &check_branch) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = None;
+                cx.notify();
+                let prompt = check.prompt(&branch, &target, &|key| language::text(cx, key));
+                let this = cx.entity().downgrade();
+                window.open_alert_dialog(cx, move |alert, _, _| {
+                    let (this, branch) = (this.clone(), branch.clone());
+                    alert
+                        .title(prompt.title.clone())
+                        .description(prompt.description.clone())
+                        .ok_text(prompt.ok.clone())
+                        .ok_variant(ButtonVariant::Danger)
+                        .show_cancel(true)
+                        .on_ok(move |_, _, cx| {
+                            let branch = branch.clone();
+                            let _ = this.update(cx, |this, cx| {
+                                this.delete_branch(branch, prompt.force, cx)
+                            });
+                            true
+                        })
+                });
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn checkout_detached(&mut self, hash: String, cx: &mut Context<Self>) {
         let done = format!(
             "{} {}",
