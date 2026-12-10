@@ -316,12 +316,23 @@ The rules:
    That is, `https://phone.example.com/<prefix>/` goes to `http://192.168.1.10:47472/<prefix>/`. Cloudflare Access sets `Cf-Access-Authenticated-User-Email` on the requests it lets through, overwriting what the client sent, and Caddy passes it on. Make Cloudflare the only way to the proxy (a `cloudflared` tunnel, or a firewall that admits only Cloudflare's addresses); see the warnings below.
 4. `gentle-shell-server phone-url` prints `https://phone.example.com/<prefix>/`. Open it on the phone, sign in at Cloudflare, add it to the home screen and switch **Notify this phone** on.
 
+**Recipe: a host tagged in Tailscale.** A tagged machine has no owner in Tailscale, so the default refuses everyone (`this machine is tagged in Tailscale, so it has no owner to let in`). `tailscale serve` can still be the proxy: name its header and your login, on the default loopback bind.
+
+```sh
+gentle-shell-server install --web --web-identity-header=Tailscale-User-Login \
+  --web-owner=<your login> --web-host=<host>.<tailnet>.ts.net
+```
+
+Then run the `tailscale serve` command the page shows, as without a proxy. Tailscale is then not asked who owns the machine: the login `tailscale serve` sends must be yours.
+
 Web Push works as before, with any publicly trusted certificate on the proxy (Cloudflare's, or Let's Encrypt). Behind a proxy the prefix is in the phone's URL, so keep that address to yourself.
 
 **Read this before you rely on it.**
 
 - The server believes the identity header: whoever can send it as the owner is the owner. So the proxy must remove the header from what clients send and set it itself from the identity layer's answer; a proxy that passes a client's own value through hands Phone access to anyone who can reach it.
 - The proxy must be the only way in. Keep `--web-trusted-proxy` as narrow as you can (the proxy's own address, not its whole network), and let nothing else on that network reach the bind address: any machine inside a trusted range that connects directly can claim to be the owner.
+- A proxy in Docker reaches the server from its container's address, not loopback. Trust only that container's address (give it a fixed one), not the whole Docker network: any other container on it could claim to be the owner.
+- The proxy must keep the public `Host` (`phone.example.com`). Caddy does by default; nginx needs `proxy_set_header Host $host;`. Otherwise pages load but every `POST` gets 403 (`phone access answers only its own pages`), or, forwarding to an address other than loopback, every request does.
 - The server does not verify Cloudflare's `Cf-Access-Jwt-Assertion` token: it trusts the header alone. Checking that signature is future work.
 - The secret path prefix still guards the paths, and the request limits and cross-site checks apply unchanged.
 

@@ -4500,6 +4500,28 @@ fn phone_access_behind_the_owners_proxy_is_set_kept_changed_and_told_by_phone_ur
         ))
         .contains(" 403")
     );
+
+    // A public host with no identity header: phone-url claims no sign-in
+    // through the proxy, and says who it answers to.
+    let bare = WebProxy {
+        host: Some("phone.example.com".into()),
+        ..WebProxy::default()
+    };
+    client.send(&relay::web_proxy(&bare)).unwrap();
+    assert_eq!(web_of(&client).proxy, bare);
+    let url = scratch.command("phone-url").output().unwrap();
+    assert!(url.status.success(), "{url:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&url.stdout),
+        format!(
+            "Forward https://phone.example.com/{prefix}/ on your reverse proxy to \
+             http://127.0.0.1:{port}/{prefix}/\n\
+             Then open https://phone.example.com/{prefix}/ on your phone. With no identity \
+             header it answers to this machine's owner in Tailscale, or, with --web-local, to \
+             anyone your proxy forwards from this machine: then only the secret prefix and \
+             your network protect it.\n"
+        )
+    );
 }
 
 /// A stand-in `ssh` in `scratch`'s `bin` that notes each call in

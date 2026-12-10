@@ -225,11 +225,21 @@ pub fn phone_url(paths: &Paths) -> Result<()> {
             prefix = web.prefix,
             port = web.port
         );
-        println!(
-            "Then open https://{host}/{prefix}/ on your phone, signed in through your proxy as \
-             the owner.",
-            prefix = web.prefix
-        );
+        if web.proxy.identity_header.is_some() {
+            println!(
+                "Then open https://{host}/{prefix}/ on your phone, signed in through your proxy \
+                 as the owner.",
+                prefix = web.prefix
+            );
+        } else {
+            println!(
+                "Then open https://{host}/{prefix}/ on your phone. With no identity header it \
+                 answers to this machine's owner in Tailscale, or, with --web-local, to anyone \
+                 your proxy forwards from this machine: then only the secret prefix and your \
+                 network protect it.",
+                prefix = web.prefix
+            );
+        }
         return Ok(());
     }
     // `tailscale serve --bg` serves HTTPS on this machine's MagicDNS name.
