@@ -285,7 +285,29 @@ pub struct Bound {
 enum Listener {
     Tcp(TcpListener),
     #[cfg(unix)]
-    Unix(std::os::unix::net::UnixListener, std::path::PathBuf),
+    Unix(std::os::unix::net::UnixListener, SocketFile),
+}
+
+/// The file of a socket phone access listens on, removed once dropped while
+/// it is still that socket (its device and inode), never a file another
+/// program put there meanwhile.
+#[cfg(unix)]
+struct SocketFile {
+    path: std::path::PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+impl Drop for SocketFile {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt as _;
+        if std::fs::symlink_metadata(&self.path)
+            .is_ok_and(|found| found.dev() == self.dev && found.ino() == self.ino)
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 impl Listener {
@@ -318,16 +340,7 @@ impl Listener {
                 .ok()
                 .map(|address| address.ip().to_string()),
             #[cfg(unix)]
-            Self::Unix(_, path) => Some(path.display().to_string()),
-        }
-    }
-}
-
-impl Drop for Listener {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Self::Unix(_, path) = self {
-            let _ = std::fs::remove_file(path);
+            Self::Unix(_, file) => Some(file.path.display().to_string()),
         }
     }
 }
@@ -400,6 +413,7 @@ enum Peer {
     Ip(IpAddr),
     /// The Unix socket (`--web-socket`): a trusted proxy, never this
     /// machine.
+    #[cfg(unix)]
     Socket,
 }
 
@@ -480,30 +494,69 @@ pub fn bind(port: u16, state: &Path, proxy: &WebProxy) -> Result<Bound> {
 }
 
 /// Listen on the Unix socket at `path`, owner only, replacing a socket
-/// file nobody answers on; refused while a program answers there, or when
-/// something else is there.
+/// file nobody answers on; refused while a program answers there (or may:
+/// it isn't ours to try), or when something else is there.
 #[cfg(unix)]
 fn listen_on_socket(path: &Path) -> Result<Listener> {
-    use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+    use std::io::ErrorKind;
+    use std::os::unix::fs::{
+        DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, PermissionsExt as _,
+    };
     use std::os::unix::net::{UnixListener, UnixStream};
     match std::fs::symlink_metadata(path) {
         Ok(found) if !found.file_type().is_socket() => {
             anyhow::bail!("{}: exists and is not a socket", path.display())
         }
-        Ok(_) if UnixStream::connect(path).is_ok() => {
-            anyhow::bail!("{}: another program is listening there", path.display())
-        }
-        Ok(_) => std::fs::remove_file(path)
-            .with_context(|| format!("could not remove the stale socket {}", path.display()))?,
+        Ok(_) => match UnixStream::connect(path) {
+            // Nobody answers: a server that is gone left it.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::ConnectionRefused | ErrorKind::NotFound
+                ) =>
+            {
+                std::fs::remove_file(path).with_context(|| {
+                    format!("could not remove the stale socket {}", path.display())
+                })?
+            }
+            _ => anyhow::bail!("{}: another program is listening there", path.display()),
+        },
         Err(_) => {}
     }
-    let listener = UnixListener::bind(path)
-        .with_context(|| format!("could not listen on {}", path.display()))?;
-    // Held first, so the file goes if it can't be made owner only.
-    let listener = Listener::Unix(listener, path.to_path_buf());
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("could not make {} owner only", path.display()))?;
-    Ok(listener)
+    // Made in a folder only this user enters, owner only there, then moved
+    // to `path` whole: it never shows there with the umask's mode, and no
+    // link is followed.
+    let cannot = || format!("could not listen on {}", path.display());
+    let parent = path.parent().with_context(cannot)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.subsec_nanos());
+    let private = parent.join(format!(".{:x}{nanos:x}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&private)
+        .with_context(cannot)?;
+    let inside = private.join("s");
+    let made = (|| {
+        let listener = UnixListener::bind(&inside)?;
+        std::fs::set_permissions(&inside, std::fs::Permissions::from_mode(0o600))?;
+        let found = std::fs::symlink_metadata(&inside)?;
+        std::fs::rename(&inside, path)?;
+        std::io::Result::Ok((listener, found))
+    })();
+    if made.is_err() {
+        let _ = std::fs::remove_file(&inside);
+    }
+    let _ = std::fs::remove_dir(&private);
+    let (listener, found) = made.with_context(cannot)?;
+    Ok(Listener::Unix(
+        listener,
+        SocketFile {
+            path: path.to_path_buf(),
+            dev: found.dev(),
+            ino: found.ino(),
+        },
+    ))
 }
 
 impl Bound {
@@ -699,6 +752,7 @@ fn admit<'a>(
     let here = matches!(peer, Peer::Ip(ip) if ip.to_canonical().is_loopback());
     let trusted = match peer {
         Peer::Ip(ip) => proxy.trusts(ip),
+        #[cfg(unix)]
         Peer::Socket => true,
     };
     if !here && !trusted {
@@ -731,6 +785,11 @@ fn admit<'a>(
             [login] => Err(format!("{} is not phone access's owner", login.trim())),
             _ => Err("phone access answers through your proxy, to its owner".into()),
         };
+    }
+    // Only the proxy's own header names who comes through the socket.
+    #[cfg(unix)]
+    if peer == Peer::Socket {
+        return Err("phone access answers through your proxy, to its owner".into());
     }
     match header("tailscale-user-login").as_slice() {
         &[login] => {
@@ -2062,6 +2121,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_connection_on_the_socket_is_a_trusted_proxy_and_never_this_machine() {
         let proxy = WebProxy {
             bind: None,
@@ -2120,6 +2180,28 @@ mod tests {
                 own
             ),
             Err("phone access answers only as this machine or its own tailnet name".into())
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_connection_on_the_socket_without_an_identity_header_never_gets_in() {
+        // Settings that can't be saved: a socket, and no header to name
+        // the owner. Tailscale's login header is never believed there.
+        let proxy = WebProxy {
+            socket: Some("/run/gentle/phone.sock".into()),
+            ..WebProxy::default()
+        };
+        let own = || machine("me@example.com");
+        let nobody = Err("phone access answers through your proxy, to its owner".to_string());
+        let login = [("Tailscale-User-Login", "me@example.com")];
+        assert_eq!(
+            ask_from(Peer::Socket, Some("localhost"), &login, false, &proxy, own),
+            nobody
+        );
+        assert_eq!(
+            ask_from(Peer::Socket, Some("localhost"), &[], true, &proxy, own),
+            nobody
         );
     }
 
@@ -2276,6 +2358,116 @@ mod tests {
                 if listener.local_addr().unwrap().ip().is_loopback())
         }));
         drop(bound);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The mode of the socket file at `path` each time a watcher saw it
+    /// while `listen` ran.
+    #[cfg(unix)]
+    fn modes_seen(path: &Path, listen: impl FnOnce()) -> Vec<u32> {
+        use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+        let stop = Arc::new(AtomicBool::new(false));
+        let watcher = {
+            let (path, stop) = (path.to_path_buf(), stop.clone());
+            std::thread::spawn(move || {
+                let mut modes = Vec::new();
+                while !stop.load(Ordering::Relaxed) {
+                    if let Ok(found) = std::fs::symlink_metadata(&path)
+                        && found.file_type().is_socket()
+                    {
+                        modes.push(found.permissions().mode() & 0o777);
+                    }
+                }
+                modes
+            })
+        };
+        listen();
+        stop.store(true, Ordering::Relaxed);
+        watcher.join().unwrap()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_socket_is_owner_only_from_the_moment_it_appears_at_its_path() {
+        let dir = scratch("private");
+        let path = dir.join("phone.sock");
+        let modes = modes_seen(&path, || {
+            for _ in 0..300 {
+                drop(listen_on_socket(&path).unwrap());
+            }
+        });
+        assert!(!modes.is_empty());
+        let others: Vec<String> = modes
+            .iter()
+            .filter(|mode| **mode != 0o600)
+            .map(|mode| format!("{mode:o}"))
+            .collect();
+        assert!(others.is_empty(), "seen as {others:?}");
+        // Nothing is left behind next to it.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn something_else_at_the_socket_path_is_left_as_it_is() {
+        let dir = scratch("other");
+        let file = dir.join("file.sock");
+        std::fs::write(&file, "mine").unwrap();
+        // A link to a socket nobody answers on is not that socket.
+        let target = dir.join("target.sock");
+        drop(std::os::unix::net::UnixListener::bind(&target).unwrap());
+        let link = dir.join("link.sock");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        for path in [&file, &link] {
+            let error = listen_on_socket(path).err().unwrap();
+            assert_eq!(
+                format!("{error:#}"),
+                format!("{}: exists and is not a socket", path.display())
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
+        assert_eq!(std::fs::read_link(&link).unwrap(), target);
+        assert!(std::fs::symlink_metadata(&target).is_ok());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_socket_is_replaced_only_when_nobody_can_answer_on_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = scratch("stale");
+        let path = dir.join("phone.sock");
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        // Not ours to open: maybe a program answers there; kept.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let error = listen_on_socket(&path).err().unwrap();
+        assert_eq!(
+            format!("{error:#}"),
+            format!("{}: another program is listening there", path.display())
+        );
+        let kept = std::fs::symlink_metadata(&path).unwrap();
+        assert_eq!(kept.permissions().mode() & 0o777, 0o000);
+        // Nobody answers: replaced.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        drop(listen_on_socket(&path).unwrap());
+        assert!(std::fs::symlink_metadata(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_socket_that_stops_removes_only_its_own_file() {
+        let dir = scratch("own");
+        let path = dir.join("phone.sock");
+        let listener = listen_on_socket(&path).unwrap();
+        // Another program put its own file there meanwhile.
+        let theirs = dir.join("theirs");
+        std::fs::write(&theirs, "theirs").unwrap();
+        std::fs::rename(&theirs, &path).unwrap();
+        drop(listener);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

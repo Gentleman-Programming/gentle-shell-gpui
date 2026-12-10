@@ -8406,6 +8406,28 @@ fn phone_access_on_a_unix_socket_serves_the_proxy_and_no_tcp_port() {
         assert!(path.exists());
     }
 
+    // No public host: the proxy has to send a Host it answers to.
+    let nameless = WebProxy {
+        host: None,
+        ..proxy.clone()
+    };
+    client.send(&relay::web_proxy(&nameless)).unwrap();
+    assert_eq!(web_of(&client).error, None);
+    let url = scratch.command("phone-url").output().unwrap();
+    assert!(url.status.success(), "{url:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&url.stdout),
+        format!(
+            "Forward https://<your proxy's host>/{prefix}/ on your reverse proxy to \
+             unix:{socket} (path /{prefix}/)\n\
+             Your proxy must send a Host this server answers to: set --web-host to its \
+             public name, or have it send Host: localhost.\n\
+             Then open https://<your proxy's host>/{prefix}/ on your phone, signed in \
+             through your proxy as the owner.\n",
+            socket = socket.display()
+        )
+    );
+
     // Back on its socket, then stopped: the file is gone.
     client.send(&relay::web_proxy(&proxy)).unwrap();
     assert_eq!(web_of(&client).error, None);

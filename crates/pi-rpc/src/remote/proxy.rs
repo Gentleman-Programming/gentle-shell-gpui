@@ -125,6 +125,15 @@ impl WebProxy {
             if !socket.is_absolute() {
                 return Err("the socket path must be absolute".into());
             }
+            // The service files the server's options go to don't quote them.
+            if !socket
+                .as_os_str()
+                .as_encoded_bytes()
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(byte))
+            {
+                return Err("the socket path has only letters, digits and / . _ -".into());
+            }
         }
         if let Some(bind) = self.bind {
             if bind.to_canonical().is_unspecified() {
@@ -293,6 +302,16 @@ mod tests {
             wrong(|proxy| proxy.socket = Some("run/phone.sock".into())),
             "the socket path must be absolute"
         );
+        // The service files the path goes to don't quote it.
+        for path in ["/run/my phone.sock", "/run/$HOME", "/run/a;b", "/run/ñ"] {
+            let mut proxy = on_socket();
+            proxy.socket = Some(path.into());
+            assert_eq!(
+                proxy.validate(),
+                Err("the socket path has only letters, digits and / . _ -".into()),
+                "{path:?}"
+            );
+        }
         assert_eq!(
             wrong(|proxy| {
                 proxy.identity_header = None;

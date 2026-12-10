@@ -343,6 +343,12 @@ fn phone_text(web: &relay::WebStatus, name: impl FnOnce() -> Option<String>) -> 
             "Forward https://{host}/{prefix}/ on your reverse proxy to {target}\n",
             prefix = web.prefix
         ));
+        if web.proxy.host.is_none() {
+            text.push_str(
+                "Your proxy must send a Host this server answers to: set --web-host to its \
+                 public name, or have it send Host: localhost.\n",
+            );
+        }
         if web.proxy.identity_header.is_some() {
             text.push_str(&format!(
                 "Then open https://{host}/{prefix}/ on your phone, signed in through your proxy \
@@ -1214,23 +1220,28 @@ mod tests {
                  http://127.0.0.1:47472/abc/"
             )
         );
-        // On a socket: no TCP port to forward to, with or without a host.
+        // On a socket: no TCP port to forward to; without a public host,
+        // which `Host` the proxy must send.
         let mut socket = serving(47472, None, None);
         socket.proxy.socket = Some("/run/gentle/phone.sock".into());
+        socket.proxy.identity_header = Some("X-Auth-Email".into());
+        socket.proxy.owner = Some("me@example.com".into());
         assert_eq!(
-            phone_text(&socket, unasked).lines().next(),
-            Some(
-                "Forward https://<your proxy's host>/abc/ on your reverse proxy to \
-                 unix:/run/gentle/phone.sock (path /abc/)"
-            )
+            phone_text(&socket, unasked),
+            "Forward https://<your proxy's host>/abc/ on your reverse proxy to \
+             unix:/run/gentle/phone.sock (path /abc/)\n\
+             Your proxy must send a Host this server answers to: set --web-host to its \
+             public name, or have it send Host: localhost.\n\
+             Then open https://<your proxy's host>/abc/ on your phone, signed in through \
+             your proxy as the owner.\n"
         );
         socket.proxy.host = Some("phone.example.com".into());
         assert_eq!(
-            phone_text(&socket, unasked).lines().next(),
-            Some(
-                "Forward https://phone.example.com/abc/ on your reverse proxy to \
-                 unix:/run/gentle/phone.sock (path /abc/)"
-            )
+            phone_text(&socket, unasked),
+            "Forward https://phone.example.com/abc/ on your reverse proxy to \
+             unix:/run/gentle/phone.sock (path /abc/)\n\
+             Then open https://phone.example.com/abc/ on your phone, signed in through \
+             your proxy as the owner.\n"
         );
     }
 
