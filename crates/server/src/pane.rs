@@ -116,12 +116,11 @@ fn output(op: &PaneOp, json: bool, ok: &Value) -> Result<String, String> {
         text,
         timeout_secs,
     } = op
+        && ok["found"] != true
     {
-        if ok["found"] != true {
-            return Err(format!(
-                "{text} didn't appear in {pane} within {timeout_secs} seconds"
-            ));
-        }
+        return Err(format!(
+            "{text} didn't appear in {pane} within {timeout_secs} seconds"
+        ));
     }
     printed(op, json, ok).ok_or_else(|| format!("the app answered {ok}"))
 }
