@@ -64,6 +64,42 @@ pub(super) fn drain_from(root: &Path, agent: &Path, scope: Scope, cwd: &Path) ->
     )
 }
 
+/// What deleting a prompt did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Deleted {
+    /// The store could not be listed: nothing was removed and nothing hidden.
+    Failed,
+    /// No file of the scope held it: nothing was removed and nothing hidden.
+    Absent,
+    /// Removed from the files that could be rewritten (`failed` could not);
+    /// `hidden" says whether its tombstone was written.
+    Removed { failed: usize, hidden: bool },
+}
+
+/// Delete `text` from the scope where the backend's extension keeps it.
+/// Reads and rewrites files: keep it off the UI thread.
+pub(super) fn delete(scope: Scope, cwd: &Path, text: &str) -> Deleted {
+    let roots = roots::resolve();
+    delete_from(&roots.store, scope, cwd, text)
+}
+
+/// The same over a store of its own, with the flow of the extension: the
+/// sweep first; nothing found means nothing to hide; the tombstone
+/// always follows a removal, and says so when it fails.
+pub(super) fn delete_from(root: &Path, scope: Scope, cwd: &Path, text: &str) -> Deleted {
+    let Ok(swept) = store::sweep(root, scope, cwd, text) else {
+        return Deleted::Failed;
+    };
+    if swept.removed == 0 && swept.failed == 0 {
+        return Deleted::Absent;
+    }
+    let hidden = store::hide(root, text).is_ok();
+    Deleted::Removed {
+        failed: swept.failed,
+        hidden,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,6 +223,43 @@ mod tests {
             texts(&drain_from(&root, &agent, Scope::Global, &cwd)),
             ["mine", "theirs", "legacy"],
             "every folder by its newest prompt, the old global seed last"
+        );
+        for dir in [root, agent, cwd] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_deleted_prompt_leaves_its_scope_and_stays_hidden() {
+        let root = temp("delete-root");
+        let agent = temp("delete-agent");
+        let cwd = temp("delete-cwd");
+        let dir = store::project_dir(&root, &cwd);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("capture.jsonl"),
+            [
+                store::entry_line(1.0, "gone", Some(1.0)),
+                store::entry_line(1.0, "kept", Some(2.0)),
+            ]
+            .concat(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            delete_from(&root, Scope::Project, &cwd, "  GONE "),
+            Deleted::Removed {
+                failed: 0,
+                hidden: true
+            }
+        );
+        assert_eq!(
+            texts(&drain_from(&root, &agent, Scope::Project, &cwd)),
+            ["kept"]
+        );
+        assert_eq!(
+            delete_from(&root, Scope::Project, &cwd, "never sent"),
+            Deleted::Absent
         );
         for dir in [root, agent, cwd] {
             std::fs::remove_dir_all(dir).unwrap();
