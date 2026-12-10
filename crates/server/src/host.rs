@@ -45,7 +45,7 @@ use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
-use pi_rpc::remote::pane::Direction;
+use pi_rpc::remote::pane::PaneOp;
 use pi_rpc::remote::relay::{self as wire, Activity, DeviceMessage, Launch, SessionInfo};
 use pi_rpc::remote::{Connection, Stream, plain};
 use pi_rpc::{Incoming, PiProcess, UiAnswer, UiRequest};
@@ -252,7 +252,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         terminals,
         logins: Arc::default(),
         panes: Mutex::default(),
-        pane_wait: Duration::from_millis(wire::PANE_TIMEOUT_MS),
+        pane_wait: wire::pane_wait,
         pane_guidance,
         web: Mutex::new(Web {
             switch: web_switch,
@@ -343,7 +343,7 @@ pub fn hello(terminals: bool) -> Value {
 }
 
 /// Write `gentle-pane` in `bin`, the folder each agent finds first on its
-/// PATH: it runs this program's `pane` (`gentle-pane split …`).
+/// PATH: it runs this program's `pane` (`gentle-pane split …`, `list`, …).
 fn write_pane_shim(bin: &std::path::Path) -> Result<()> {
     let exe = crate::service::dunce_exe()?;
     std::fs::create_dir_all(bin)?;
@@ -452,16 +452,16 @@ struct Server {
     /// Each `pane_request` waiting for its `pane_result`, by its id: the
     /// client it was sent to, and where its outcome goes.
     panes: Mutex<HashMap<String, PaneWait>>,
-    /// How long a `pane_request` waits for its `pane_result`
-    /// ([`wire::PANE_TIMEOUT_MS`]; shorter in tests).
-    pane_wait: Duration,
+    /// How long a `pane_request` asking an op waits for its `pane_result`
+    /// ([`wire::pane_wait`]; shorter in tests).
+    pane_wait: fn(&PaneOp) -> Duration,
     /// The `gentle-pane` guidance file each agent gets, when this run
     /// wrote both it and the shim.
     pane_guidance: Option<std::path::PathBuf>,
 }
 
 /// A `pane_request`'s client number and where its outcome goes.
-type PaneWait = (u64, mpsc::Sender<Result<Direction, String>>);
+type PaneWait = (u64, mpsc::Sender<Result<Value, String>>);
 
 /// Phone access: how it is switched, and while it serves, where.
 struct Web {
@@ -582,8 +582,8 @@ struct Session {
     /// Its title is the name its agent gave it, which a prompt never
     /// replaces.
     named: bool,
-    /// What its agent proves it is with when it asks to split the pane
-    /// that shows it (`GENTLE_SHELL_PANE_TOKEN`); kept across restarts.
+    /// What its agent proves it is with when it asks for the panes of the
+    /// tab that shows it (`GENTLE_SHELL_PANE_TOKEN`); kept across restarts.
     pane_token: String,
 }
 
@@ -720,8 +720,8 @@ struct Attachment {
     /// Its forwarder's records: closed when it ends, so a forwarder waiting
     /// on a quiet agent stops now and lets go of the client's connection.
     records: async_channel::Receiver<Value>,
-    /// The client splits the pane that shows the session (`attach` with
-    /// `panes`).
+    /// The client controls the panes of the tab that shows the session
+    /// (`attach` with `panes`).
     panes: bool,
     /// When the client attached, or last sent the session a request or an
     /// answer: the latest gets its agent's `pane_request`.
@@ -1670,15 +1670,14 @@ impl Server {
                 self.attach(number, session, panes).map(|()| None)
             }
             // Only the session's agent has its token, and runs here.
-            DeviceMessage::PaneSplit {
+            DeviceMessage::Pane {
                 id,
                 session,
                 token,
-                split,
+                op,
             } => {
-                only_here("split a session's pane")?;
-                self.pane_split(number, id, &session, &token, &split)
-                    .map(|()| None)
+                only_here("control a session's panes")?;
+                self.pane(number, id, &session, &token, op).map(|()| None)
             }
             DeviceMessage::PaneResult { id, outcome } => {
                 // Answered only by the client it was sent to.
@@ -1959,17 +1958,17 @@ impl Server {
     }
 
     /// Ask the client attached to `session` with `panes` that used it last
-    /// to split the pane showing it as `split` says, when `token` is the
-    /// session's; client `number` is answered `pane_opened` or `error`
-    /// under `id` once that client answers, leaves, or
-    /// [`wire::PANE_TIMEOUT_MS`] pass.
-    fn pane_split(
+    /// to do `op` on the panes of the tab showing it, when `token` is the
+    /// session's; client `number` is answered `pane_done` (the client's
+    /// answer as it sent it) or `error` under `id` once that client
+    /// answers, leaves, or the op's wait ([`wire::pane_wait`]) passes.
+    fn pane(
         self: &Arc<Self>,
         number: u64,
         id: String,
         session: &str,
         token: &str,
-        split: &pi_rpc::remote::pane::PaneSplit,
+        op: PaneOp,
     ) -> Result<(), String> {
         use subtle::ConstantTimeEq as _;
         let host_id = format!("pane-{}", self.next());
@@ -2003,23 +2002,23 @@ impl Server {
             chosen.connection.clone()
         };
         // Sent with the state free: a slow client holds up no one else.
-        if let Err(error) = chosen.send(&wire::pane_request(&host_id, session, split)) {
+        if let Err(error) = chosen.send(&wire::pane_request(&host_id, session, &op)) {
             self.panes.lock().unwrap().remove(&host_id);
             return Err(format!("could not ask the app: {error:#}"));
         }
         let server = self.clone();
         let wait = host_id.clone();
-        let timeout = self.pane_wait;
+        let timeout = (self.pane_wait)(&op);
+        let said = wire::pane_wait(&op).as_secs();
         let spawned = self.answer_apart(number, "pane", move |_| {
             let outcome = waiting.recv_timeout(timeout);
             server.panes.lock().unwrap().remove(&wait);
             let reason = match outcome {
-                Ok(Ok(direction)) => return wire::pane_opened(&id, direction),
+                Ok(Ok(ok)) => return wire::pane_done(&id, &ok),
                 Ok(Err(reason)) => reason,
-                Err(mpsc::RecvTimeoutError::Timeout) => format!(
-                    "the app didn't answer within {} seconds",
-                    wire::PANE_TIMEOUT_MS / 1000
-                ),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    format!("the app didn't answer within {said} seconds")
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     "the app showing this session went away".into()
                 }
@@ -2452,8 +2451,8 @@ impl Server {
 
     /// Attach client `number` to `session`: a tap on its agent, and the
     /// requests whose answers make the snapshot, before any record goes.
-    /// With `panes` it splits the pane that shows the session when its
-    /// agent asks.
+    /// With `panes` it controls the panes of the tab that shows the
+    /// session when its agent asks.
     fn attach(self: &Arc<Self>, number: u64, session: String, panes: bool) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();
         let process = match state.session(&session) {
@@ -2793,7 +2792,7 @@ mod tests {
             terminals,
             logins: Arc::default(),
             panes: Mutex::default(),
-            pane_wait: Duration::from_millis(wire::PANE_TIMEOUT_MS),
+            pane_wait: wire::pane_wait,
             pane_guidance: None,
             web: Mutex::new(Web {
                 switch: tailnet::Switch::read(&paths.dir.join("web.json"), web::DEFAULT_PORT),
@@ -2888,16 +2887,16 @@ mod tests {
         });
     }
 
-    /// A terminal `pane_split` for session `s1` with `token`.
+    /// A terminal `split` for session `s1` with `token`.
     #[cfg(unix)]
     fn split_with(token: &str) -> Value {
-        let split = pi_rpc::remote::pane::PaneSplit {
+        let split = PaneOp::Split(pi_rpc::remote::pane::PaneSplit {
             kind: pi_rpc::remote::pane::PaneKind::Terminal,
             direction: None,
             cwd: Some("/w".into()),
             command: Vec::new(),
-        };
-        wire::pane_split("cli", "s1", token, &split)
+        });
+        wire::pane("cli", "s1", token, &split)
     }
 
     /// Only this machine's programs may ask to split a session's pane: a
@@ -2917,7 +2916,7 @@ mod tests {
             assert_eq!(
                 plain::first_message(&client, HELLO_DEADLINE).unwrap(),
                 json!({"type": "error", "id": "cli", "session": "s1",
-                    "message": "only a client on this machine may split a session's pane"}),
+                    "message": "only a client on this machine may control a session's panes"}),
                 "{via:?}"
             );
             drop(client);
@@ -2969,9 +2968,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_pane_split_nobody_answers_in_time_times_out() {
-        use pi_rpc::remote::pane::Direction;
         let mut server = test_server("pane-timeout", None);
-        Arc::get_mut(&mut server).unwrap().pane_wait = Duration::from_millis(100);
+        Arc::get_mut(&mut server).unwrap().pane_wait = |_| Duration::from_millis(100);
         let process = quiet_session(&server, "s1", "tok");
         let (app, app_number, app_task) = joined(&server, Via::Local);
         let (cli, _, cli_task) = joined(&server, Via::Local);
@@ -2987,7 +2985,7 @@ mod tests {
         assert!(server.panes.lock().unwrap().is_empty());
         app.send(&wire::pane_result(
             request["id"].as_str().unwrap(),
-            &Ok(Direction::Right),
+            &Ok(json!({"pane": "p2", "direction": "right"})),
         ))
         .unwrap();
         assert_eq!(
@@ -3008,7 +3006,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_pane_split_goes_to_the_app_that_used_the_session_last() {
-        use pi_rpc::remote::pane::Direction;
+        let opened = json!({"pane": "p2", "direction": "right"});
         let server = test_server("pane-route", None);
         let process = quiet_session(&server, "s1", "tok");
         let (older, older_number, older_task) = joined(&server, Via::Local);
@@ -3037,28 +3035,31 @@ mod tests {
             let request = plain::first_message(&latest, HELLO_DEADLINE).unwrap();
             assert_eq!(request["type"], "pane_request", "{request}");
             assert_eq!(request["session"], "s1");
-            assert_eq!(request["split"], json!({"kind": "terminal", "cwd": "/w"}));
+            assert_eq!(
+                request["op"],
+                json!({"op": "split", "kind": "terminal", "cwd": "/w"})
+            );
             request["id"].as_str().unwrap().to_string()
         };
 
         let id = asked();
         older
-            .send(&wire::pane_result(&id, &Ok(Direction::Right)))
+            .send(&wire::pane_result(&id, &Ok(opened.clone())))
             .unwrap();
         assert_eq!(
             plain::first_message(&older, HELLO_DEADLINE).unwrap()["message"],
             "there is no such pane request"
         );
         latest
-            .send(&wire::pane_result(&id, &Ok(Direction::Right)))
+            .send(&wire::pane_result(&id, &Ok(opened.clone())))
             .unwrap();
         assert_eq!(
             plain::first_message(&cli, HELLO_DEADLINE).unwrap(),
-            wire::pane_opened("cli", Direction::Right)
+            wire::pane_done("cli", &opened)
         );
         // Answered once.
         latest
-            .send(&wire::pane_result(&id, &Ok(Direction::Right)))
+            .send(&wire::pane_result(&id, &Ok(opened.clone())))
             .unwrap();
         assert_eq!(
             plain::first_message(&latest, HELLO_DEADLINE).unwrap()["message"],
@@ -3092,6 +3093,85 @@ mod tests {
             (stranger, stranger_task),
             (cli, cli_task),
         ] {
+            drop(connection);
+            task.join().unwrap();
+        }
+        process.shutdown(STOP_GRACE);
+    }
+
+    /// Every op goes as a split does, to the app that used the session
+    /// last, and the command gets the app's answer as it sent it.
+    #[cfg(unix)]
+    #[test]
+    fn every_pane_op_goes_to_the_app_and_back_as_it_answered() {
+        let server = test_server("pane-ops", None);
+        let process = quiet_session(&server, "s1", "tok");
+        let (app, app_number, app_task) = joined(&server, Via::Local);
+        let (cli, _, cli_task) = joined(&server, Via::Local);
+        attached(&server, app_number, "s1", true, Instant::now());
+        let read = PaneOp::Read {
+            pane: "p3".into(),
+            lines: 20,
+        };
+        cli.send(&wire::pane("cli", "s1", "tok", &read)).unwrap();
+        let request = plain::first_message(&app, HELLO_DEADLINE).unwrap();
+        assert_eq!(
+            (&request["type"], &request["session"], &request["op"]),
+            (
+                &json!("pane_request"),
+                &json!("s1"),
+                &json!({"op": "read", "pane": "p3", "lines": 20})
+            )
+        );
+        let ok = json!({"text": "$ ls\nsrc\n", "extra": [1]});
+        app.send(&wire::pane_result(
+            request["id"].as_str().unwrap(),
+            &Ok(ok.clone()),
+        ))
+        .unwrap();
+        assert_eq!(
+            plain::first_message(&cli, HELLO_DEADLINE).unwrap(),
+            wire::pane_done("cli", &ok)
+        );
+        assert!(server.panes.lock().unwrap().is_empty());
+        for (connection, task) in [(app, app_task), (cli, cli_task)] {
+            drop(connection);
+            task.join().unwrap();
+        }
+        process.shutdown(STOP_GRACE);
+    }
+
+    /// A `wait` is waited for by its own timeout (and a margin), not the
+    /// others' ten seconds; it says so when nobody answers.
+    #[cfg(unix)]
+    #[test]
+    fn a_pane_wait_has_its_own_timeout() {
+        let mut server = test_server("pane-wait", None);
+        Arc::get_mut(&mut server).unwrap().pane_wait = |op| match op {
+            PaneOp::Wait { .. } => Duration::from_millis(100),
+            other => wire::pane_wait(other),
+        };
+        let process = quiet_session(&server, "s1", "tok");
+        let (app, app_number, app_task) = joined(&server, Via::Local);
+        let (cli, _, cli_task) = joined(&server, Via::Local);
+        attached(&server, app_number, "s1", true, Instant::now());
+        let wait = PaneOp::Wait {
+            pane: "p3".into(),
+            text: "ready".into(),
+            timeout_secs: 30,
+        };
+        cli.send(&wire::pane("cli", "s1", "tok", &wait)).unwrap();
+        assert_eq!(
+            plain::first_message(&app, HELLO_DEADLINE).unwrap()["op"]["op"],
+            "wait"
+        );
+        assert_eq!(
+            plain::first_message(&cli, Duration::from_secs(5)).unwrap(),
+            json!({"type": "error", "id": "cli",
+                "message": "the app didn't answer within 35 seconds"})
+        );
+        assert!(server.panes.lock().unwrap().is_empty());
+        for (connection, task) in [(app, app_task), (cli, cli_task)] {
             drop(connection);
             task.join().unwrap();
         }

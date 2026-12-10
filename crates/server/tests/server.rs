@@ -4745,13 +4745,14 @@ fn outcome(output: std::process::Output) -> (Option<i32>, String, String) {
     )
 }
 
-/// An agent splits the pane that shows its session: its agent was given
-/// the session's id and pane token and `gentle-pane` on its PATH, which
-/// reaches the server; the server asks the app attached with `panes` that
-/// used the session last, and the command says where the pane opened, or
-/// why it didn't. A wrong token is refused before any app is asked.
+/// An agent controls the panes of the tab that shows its session: its
+/// agent was given the session's id and pane token and `gentle-pane` on
+/// its PATH, which reaches the server; the server asks the app attached
+/// with `panes` that used the session last, and the command prints what the
+/// app did (where a split opened and its id, the list, a terminal's text),
+/// or why it didn't. A wrong token is refused before any app is asked.
 #[test]
-fn an_agent_splits_its_pane_through_the_app_that_used_its_session_last() {
+fn an_agent_controls_its_panes_through_the_app_that_used_its_session_last() {
     let scratch = Scratch::new("pane");
     let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
     let first = scratch.client();
@@ -4803,8 +4804,8 @@ fn an_agent_splits_its_pane_through_the_app_that_used_its_session_last() {
     let request = next(&first, "pane_request");
     assert_eq!(request["session"], session.as_str());
     assert_eq!(
-        request["split"],
-        json!({"kind": "terminal", "direction": "down",
+        request["op"],
+        json!({"op": "split", "kind": "terminal", "direction": "down",
             "cwd": project.to_str().unwrap(), "command": ["echo", "hi"]})
     );
     let id = request["id"].as_str().unwrap().to_string();
@@ -4812,7 +4813,7 @@ fn an_agent_splits_its_pane_through_the_app_that_used_its_session_last() {
     second
         .send(&relay::pane_result(
             &id,
-            &Ok(pi_rpc::remote::pane::Direction::Right),
+            &Ok(json!({"pane": "p2", "direction": "right"})),
         ))
         .unwrap();
     assert_eq!(
@@ -4822,16 +4823,135 @@ fn an_agent_splits_its_pane_through_the_app_that_used_its_session_last() {
     first
         .send(&relay::pane_result(
             &id,
-            &Ok(pi_rpc::remote::pane::Direction::Down),
+            &Ok(json!({"pane": "p2", "direction": "down"})),
         ))
         .unwrap();
     assert_eq!(
         outcome(split.wait_with_output().unwrap()),
         (
             Some(0),
-            format!("Opened a terminal pane (below) in {}\n", project.display()),
+            format!(
+                "Opened a terminal pane (below) in {}: p2\n",
+                project.display()
+            ),
             String::new()
         )
+    );
+
+    // Every other op goes the same way; the command prints what the app
+    // answered as the op says.
+    let answered = |args: &[&str], op: Value, answer: Result<Value, String>| {
+        let child = gentle_pane(&scratch, &bin, (&session, &token), &project, args);
+        let request = next(&first, "pane_request");
+        assert_eq!(request["op"], op, "{args:?}");
+        first
+            .send(&relay::pane_result(
+                request["id"].as_str().unwrap(),
+                &answer,
+            ))
+            .unwrap();
+        outcome(child.wait_with_output().unwrap())
+    };
+    let panes = json!([
+        {"id": "p1", "kind": "agent", "machine": "this computer",
+            "cwd": "/w/app", "self": true},
+        {"id": "p2", "kind": "terminal", "machine": "this computer",
+            "cwd": "/w", "self": false},
+    ]);
+    assert_eq!(
+        answered(
+            &["list"],
+            json!({"op": "list"}),
+            Ok(json!({"panes": panes}))
+        ),
+        (
+            Some(0),
+            "ID   KIND      MACHINE        FOLDER\n\
+             p1*  agent     this computer  /w/app\n\
+             p2   terminal  this computer  /w\n"
+                .into(),
+            String::new()
+        )
+    );
+    assert_eq!(
+        answered(
+            &["list", "--json"],
+            json!({"op": "list"}),
+            Ok(json!({"panes": panes}))
+        ),
+        (Some(0), format!("{panes}\n"), String::new())
+    );
+    assert_eq!(
+        answered(
+            &["read", "p2", "--lines", "5"],
+            json!({"op": "read", "pane": "p2", "lines": 5}),
+            Ok(json!({"text": "$ ls\nsrc  Cargo.toml\n"}))
+        ),
+        (Some(0), "$ ls\nsrc  Cargo.toml\n".into(), String::new())
+    );
+    assert_eq!(
+        answered(
+            &["read", "p9"],
+            json!({"op": "read", "pane": "p9", "lines": 50}),
+            Err("no pane p9 in this tab".into())
+        ),
+        (
+            Some(1),
+            String::new(),
+            "Error: no pane p9 in this tab\n".into()
+        )
+    );
+    assert_eq!(
+        answered(
+            &["wait", "p2", "ready", "--timeout", "3"],
+            json!({"op": "wait", "pane": "p2", "text": "ready", "timeout_secs": 3}),
+            Ok(json!({"found": true}))
+        ),
+        (Some(0), String::new(), String::new())
+    );
+    assert_eq!(
+        answered(
+            &["wait", "p2", "ready"],
+            json!({"op": "wait", "pane": "p2", "text": "ready", "timeout_secs": 30}),
+            Err("ready didn't appear in p2 within 30 seconds".into())
+        ),
+        (
+            Some(1),
+            String::new(),
+            "Error: ready didn't appear in p2 within 30 seconds\n".into()
+        )
+    );
+    assert_eq!(
+        answered(
+            &["run", "p2", "--", "npm", "run", "dev"],
+            json!({"op": "run", "pane": "p2", "command": ["npm", "run", "dev"]}),
+            Ok(json!({}))
+        ),
+        (Some(0), String::new(), String::new())
+    );
+    assert_eq!(
+        answered(
+            &["keys", "p2", "ctrl-c", "enter"],
+            json!({"op": "keys", "pane": "p2", "keys": ["ctrl-c", "enter"]}),
+            Ok(json!({}))
+        ),
+        (Some(0), String::new(), String::new())
+    );
+    assert_eq!(
+        answered(
+            &["keys", "p2", "--text", "y"],
+            json!({"op": "keys", "pane": "p2", "text": "y"}),
+            Ok(json!({}))
+        ),
+        (Some(0), String::new(), String::new())
+    );
+    assert_eq!(
+        answered(
+            &["close", "p2"],
+            json!({"op": "close", "pane": "p2"}),
+            Ok(json!({}))
+        ),
+        (Some(0), String::new(), String::new())
     );
 
     // Now the second app uses it; a relative --cwd is the caller's folder's.
@@ -4848,8 +4968,8 @@ fn an_agent_splits_its_pane_through_the_app_that_used_its_session_last() {
     );
     let request = next(&second, "pane_request");
     assert_eq!(
-        request["split"],
-        json!({"kind": "agent", "cwd": project.to_str().unwrap()})
+        request["op"],
+        json!({"op": "split", "kind": "agent", "cwd": project.to_str().unwrap()})
     );
     second
         .send(&relay::pane_result(
@@ -4887,7 +5007,7 @@ fn an_agent_splits_its_pane_through_the_app_that_used_its_session_last() {
 /// mistake, outside a session, or with no server: why, on stderr, with an
 /// exit code a script tells apart; `--help` on stdout.
 #[test]
-fn pane_split_says_what_is_wrong_before_asking_anyone() {
+fn gentle_pane_says_what_is_wrong_before_asking_anyone() {
     let scratch = Scratch::new("panecli");
     let pane = |args: &[&str], vars: &[(&str, &str)]| {
         let mut command = scratch.command("pane");
@@ -4909,14 +5029,54 @@ fn pane_split_says_what_is_wrong_before_asking_anyone() {
             "Error: Choose one of --terminal or --agent. Run gentle-pane --help.\n".into()
         )
     );
-    assert_eq!(
-        pane(&["--help"], &[]),
+    for usage in [
         (
-            Some(0),
-            format!("{}\n", pi_rpc::remote::pane::HELP),
-            String::new()
-        )
-    );
+            &["read", "3"][..],
+            "Error: Pane ids look like p3. Run gentle-pane --help.\n",
+        ),
+        (
+            &["wait", "p3", "ok", "--timeout", "301"],
+            "Error: --timeout needs seconds from 1 to 300. Run gentle-pane --help.\n",
+        ),
+        (
+            &["run", "p3", "ls"],
+            "Error: run needs -- and the command to run. Run gentle-pane --help.\n",
+        ),
+        (
+            &["keys", "p3", "f1", "ctrl-1"],
+            "Error: Unknown keys: f1, ctrl-1 (keys: enter, tab, esc, backspace, up, down, left, right, ctrl-<letter>). Run gentle-pane --help.\n",
+        ),
+        (
+            &["close"],
+            "Error: close needs a pane id (see gentle-pane list). Run gentle-pane --help.\n",
+        ),
+        (
+            &["move", "p3"],
+            "Error: Unknown command: move. Run gentle-pane --help.\n",
+        ),
+    ] {
+        let (args, stderr) = usage;
+        assert_eq!(
+            pane(args, &[]),
+            (Some(2), String::new(), stderr.to_string()),
+            "{args:?}"
+        );
+    }
+    for help in [
+        &["--help"][..],
+        &["list", "--help"],
+        &["keys", "p3", "--help"],
+    ] {
+        assert_eq!(
+            pane(help, &[]),
+            (
+                Some(0),
+                format!("{}\n", pi_rpc::remote::pane::HELP),
+                String::new()
+            ),
+            "{help:?}"
+        );
+    }
     assert_eq!(
         pane(&["split", "--terminal"], &[]),
         (
@@ -4952,14 +5112,17 @@ fn pane_split_says_what_is_wrong_before_asking_anyone() {
             )
         )
     );
-    assert_eq!(
-        pane(&["split", "--terminal"], &inside),
-        (
-            Some(1),
-            String::new(),
-            "Error: gentle-shell-server is not running on this machine\n".into()
-        )
-    );
+    for args in [&["split", "--terminal"][..], &["list"]] {
+        assert_eq!(
+            pane(args, &inside),
+            (
+                Some(1),
+                String::new(),
+                "Error: gentle-shell-server is not running on this machine\n".into()
+            ),
+            "{args:?}"
+        );
+    }
 }
 
 /// The file the server gives every agent it starts with
@@ -5077,7 +5240,7 @@ fn a_restarted_session_keeps_its_pane_token() {
     let request = next(&app, "pane_request");
     app.send(&relay::pane_result(
         request["id"].as_str().unwrap(),
-        &Ok(pi_rpc::remote::pane::Direction::Right),
+        &Ok(json!({"pane": "p2", "direction": "right"})),
     ))
     .unwrap();
     assert_eq!(outcome(split.wait_with_output().unwrap()).0, Some(0));

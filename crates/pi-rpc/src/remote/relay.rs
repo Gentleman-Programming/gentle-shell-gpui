@@ -9,9 +9,9 @@
 //! - `{"type":"list"}`: the host answers `sessions`.
 //! - `{"type":"attach","session":"…"}`: the host sends `snapshot`, then an
 //!   `event` for each record the session's backend writes, in order. With
-//!   `"panes":true` the client says it can split the pane that shows the
-//!   session when its agent asks (`pane_request`); a desktop app sends it,
-//!   never a phone.
+//!   `"panes":true` the client says it controls the panes of the tab that
+//!   shows the session when its agent asks (`pane_request`); a desktop app
+//!   sends it, never a phone.
 //! - `{"type":"detach","session":"…"}`: the host answers `detached`.
 //! - `{"type":"request","session":"…","id":"…","command":{…}}`: any RPC
 //!   command of an attached session; the host answers `response` with the
@@ -150,20 +150,31 @@
 //!   another machine is the host now, at that address. Each is answered
 //!   `machines`, which every client but paired devices also gets on a
 //!   change.
-//! - `{"type":"pane_split","id":"…","session":"…","token":"…","split":{"kind":"terminal","direction":"right","cwd":"/abs","command":["cargo","test"]}}`,
-//!   from this machine's own programs only (`gentle-pane split`, run by the
-//!   session's agent): split the pane that shows `session` with a terminal
-//!   or an agent ([`super::pane::PaneSplit`]; `direction` and `command`
-//!   optional, `command` only for a terminal). `token` is the session's
-//!   `GENTLE_SHELL_PANE_TOKEN`, which only its agent was given. The host
-//!   sends `pane_request` to the client attached with `panes` that used the
-//!   session last and answers `pane_opened` with the device's `id`, or
-//!   `error` when none is attached, it refuses or it doesn't answer in
-//!   [`PANE_TIMEOUT_MS`].
-//! - `{"type":"pane_result","id":"…","direction":"down"}` (or
-//!   `"error":"…"`): a client's answer to `pane_request` `id`: where the
-//!   pane opened (`right`, `down`, or `tab` when it had no room there and
-//!   got a tab of its own), or why it didn't.
+//! - `{"type":"pane","id":"…","session":"…","token":"…","op":{"op":"read","pane":"p3","lines":50}}`,
+//!   from this machine's own programs only (`gentle-pane …`, run by the
+//!   session's agent): one operation on the panes of the tab that shows
+//!   `session` ([`super::pane::PaneOp`], tagged by `op`):
+//!   `{"op":"split","kind":"terminal","direction":"right","cwd":"/abs","command":["cargo","test"]}`
+//!   (`direction` and `command` optional, `command` only for a terminal),
+//!   `{"op":"list"}`, `{"op":"read","pane":"p3","lines":50}` (1 to 2000),
+//!   `{"op":"wait","pane":"p3","text":"…","timeout_secs":30}` (1 to 300),
+//!   `{"op":"run","pane":"p3","command":["npm","run","dev"]}`,
+//!   `{"op":"keys","pane":"p3","keys":["ctrl-c"]}` or
+//!   `{"op":"keys","pane":"p3","text":"…"}`, `{"op":"close","pane":"p3"}`;
+//!   texts and commands take at most [`PANE_TEXT_LIMIT`] bytes. `token` is
+//!   the session's `GENTLE_SHELL_PANE_TOKEN`, which only its agent was
+//!   given. The host sends `pane_request` to the client attached with
+//!   `panes` that used the session last and answers `pane_done` with the
+//!   device's `id`, or `error` when none is attached, it refuses or it
+//!   doesn't answer in [`pane_wait`].
+//! - `{"type":"pane_result","id":"…","ok":{…}}` (or `"error":"…"`): a
+//!   client's answer to `pane_request` `id`: what it did, by op: split
+//!   `{"pane":"p7","direction":"right"}` (`right`, `down`, or `tab` when it
+//!   had no room there and got a tab of its own); list
+//!   `{"panes":[{"id":"p3","kind":"terminal","machine":"this computer","cwd":"/…","self":false}]}`
+//!   (`kind` `terminal` or `agent`, `machine` its name, `self` the asking
+//!   agent's own pane); read `{"text":"…"}`; wait `{"found":true}`; run,
+//!   keys and close `{}`. Or why it didn't.
 //!
 //! The host sends:
 //!
@@ -216,11 +227,10 @@
 //!   a line longer than [`LOGIN_LINE_LIMIT`] isn't relayed);
 //!   `{"type":"login_closed","id":"…"}` once it ended (closed, idle, or
 //!   it exited). Read with [`parse_login_reply`].
-//! - `{"type":"pane_request","id":"…","session":"…","split":{…}}`: to the
-//!   one client chosen for a `pane_split`; it answers `pane_result`.
-//! - `{"type":"pane_opened","id":"…","direction":"right"}`: the pane
-//!   `pane_split` `id` asked for opened there (`right`, `down` or `tab`,
-//!   as the client answered).
+//! - `{"type":"pane_request","id":"…","session":"…","op":{…}}`: to the
+//!   one client chosen for a `pane`; it answers `pane_result`.
+//! - `{"type":"pane_done","id":"…","ok":{…}}`: the client did what `pane`
+//!   `id` asked; `ok` is its `pane_result`'s, as it sent it.
 //! - `{"type":"error","message":"…"}`, with the `session` and `id` of the
 //!   message it refuses when it has them; nothing changed.
 //! - `{"type":"machines","host":true,"hostMoved":null,"machines":[…]}`:
@@ -243,11 +253,29 @@ pub mod listing;
 /// The longest session or request id a device may send.
 const ID_LIMIT: usize = 256;
 
-/// How long the host waits for the client it sent a `pane_request`.
+/// How long the host waits for the client it sent a `pane_request`, but
+/// for a `wait` ([`pane_wait`]).
 pub const PANE_TIMEOUT_MS: u64 = 10_000;
 
-/// The most bytes a `pane_split`'s command may take, its words together.
-const PANE_COMMAND_LIMIT: usize = 64 * 1024;
+/// How much longer than its own timeout the host waits for a `wait`.
+const PANE_WAIT_MARGIN_MS: u64 = 5_000;
+
+/// The most bytes a `pane` op's command (its words together) or text may
+/// take.
+pub const PANE_TEXT_LIMIT: usize = 64 * 1024;
+
+/// How long the host waits for the answer to a `pane_request` asking `op`:
+/// a `wait`'s own timeout and [`PANE_WAIT_MARGIN_MS`], or
+/// [`PANE_TIMEOUT_MS`].
+pub fn pane_wait(op: &super::pane::PaneOp) -> std::time::Duration {
+    use std::time::Duration;
+    match op {
+        super::pane::PaneOp::Wait { timeout_secs, .. } => {
+            Duration::from_secs(*timeout_secs) + Duration::from_millis(PANE_WAIT_MARGIN_MS)
+        }
+        _ => Duration::from_millis(PANE_TIMEOUT_MS),
+    }
+}
 
 /// The longest folder a device may ask a session to start in.
 const PATH_LIMIT: usize = 4096;
@@ -419,7 +447,7 @@ impl Launch {
 #[derive(Debug, Clone)]
 pub enum DeviceMessage {
     List,
-    /// `panes`: it splits panes for the session's agent (`pane_request`).
+    /// `panes`: it controls panes for the session's agent (`pane_request`).
     Attach {
         session: String,
         panes: bool,
@@ -468,17 +496,17 @@ pub enum DeviceMessage {
         session: String,
         undo: Option<u64>,
     },
-    /// `split.cwd` is absolute; `token` is checked by the host.
-    PaneSplit {
+    /// `op` is valid ([`pane_op_of`]); `token` is checked by the host.
+    Pane {
         id: String,
         session: String,
         token: String,
-        split: super::pane::PaneSplit,
+        op: super::pane::PaneOp,
     },
-    /// Where the pane opened, or why not.
+    /// What the client did (a JSON object), or why not.
     PaneResult {
         id: String,
-        outcome: Result<super::pane::Direction, String>,
+        outcome: Result<Value, String>,
     },
     TerminalList {
         id: String,
@@ -1420,19 +1448,18 @@ impl DeviceMessage {
                     Some(_) => return Err("panes must be true or false".into()),
                 },
             },
-            "pane_split" => Self::PaneSplit {
+            "pane" => Self::Pane {
                 id: id(message, "id")?,
                 session: id(message, "session")?,
                 token: id(message, "token")?,
-                split: pane_split_of(&message["split"])?,
+                op: pane_op_of(&message["op"])?,
             },
             "pane_result" => Self::PaneResult {
                 id: id(message, "id")?,
-                outcome: match (message.get("direction"), message["error"].as_str()) {
-                    (None, Some(error)) => Err(error.to_string()),
-                    (Some(direction), None) => Ok(serde_json::from_value(direction.clone())
-                        .map_err(|_| "direction must be right, down or tab")?),
-                    _ => return Err("pane_result needs a direction or an error".into()),
+                outcome: match (message.get("ok"), message.get("error")) {
+                    (Some(ok @ Value::Object(_)), None) => Ok(ok.clone()),
+                    (None, Some(Value::String(error))) => Err(error.clone()),
+                    _ => return Err("pane_result needs an ok object or an error".into()),
                 },
             },
             "detach" => Self::Detach {
@@ -1633,28 +1660,103 @@ impl DeviceMessage {
     }
 }
 
-/// A `pane_split`'s `split`: a known kind and direction, an absolute `cwd`,
-/// and a command of at most [`PANE_COMMAND_LIMIT`] bytes, for a terminal.
-fn pane_split_of(split: &Value) -> Result<super::pane::PaneSplit, String> {
-    use super::pane::{Direction, PaneKind, PaneSplit};
-    const SHAPE: &str = "split must have a kind (terminal or agent), a cwd, and maybe a direction (right or down) and a command (words)";
-    let parsed: PaneSplit = serde_json::from_value(split.clone()).map_err(|_| SHAPE)?;
-    // A tab of its own is the app's answer when there is no room, not a
-    // side to ask for.
-    if parsed.direction == Some(Direction::Tab) {
-        return Err(SHAPE.into());
-    }
-    match &parsed.cwd {
-        Some(cwd) if cwd.is_absolute() => {}
-        _ => return Err("split's cwd must be an absolute folder".into()),
-    }
-    if !parsed.command.is_empty() && parsed.kind != PaneKind::Terminal {
-        return Err("only a terminal runs a command".into());
-    }
-    if parsed.command.iter().map(String::len).sum::<usize>() > PANE_COMMAND_LIMIT {
-        return Err(format!(
-            "the command may take at most {PANE_COMMAND_LIMIT} bytes"
-        ));
+/// A `pane`'s `op`: a known op with its fields; a pane id like `p3`;
+/// `read`'s lines and `wait`'s timeout in bounds; texts and commands not
+/// empty and of at most [`PANE_TEXT_LIMIT`] bytes; for `split`, a known
+/// kind and direction, an absolute `cwd`, and a command only for a
+/// terminal.
+fn pane_op_of(op: &Value) -> Result<super::pane::PaneOp, String> {
+    use super::pane::{Direction, MAX_READ_LINES, MAX_WAIT_SECS, PaneKind, PaneOp, is_pane_id};
+    const SPLIT_SHAPE: &str = "split must have a kind (terminal or agent), a cwd, and maybe a direction (right or down) and a command (words)";
+    const SHAPE: &str =
+        "op must be one of split, list, read, wait, run, keys or close, with its fields";
+    let parsed: PaneOp = serde_json::from_value(op.clone()).map_err(|_| {
+        if op["op"] == "split" {
+            SPLIT_SHAPE
+        } else {
+            SHAPE
+        }
+    })?;
+    let pane = |pane: &str| {
+        if is_pane_id(pane) {
+            Ok(())
+        } else {
+            Err("pane must be an id like p3".to_string())
+        }
+    };
+    let text = |text: &str| {
+        if (1..=PANE_TEXT_LIMIT).contains(&text.len()) {
+            Ok(())
+        } else {
+            Err(format!("text must take 1 to {PANE_TEXT_LIMIT} bytes"))
+        }
+    };
+    let command = |command: &[String]| {
+        if command.iter().map(String::len).sum::<usize>() > PANE_TEXT_LIMIT {
+            Err(format!(
+                "the command may take at most {PANE_TEXT_LIMIT} bytes"
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    match &parsed {
+        PaneOp::Split(split) => {
+            // A tab of its own is the app's answer when there is no room,
+            // not a side to ask for.
+            if split.direction == Some(Direction::Tab) {
+                return Err(SPLIT_SHAPE.into());
+            }
+            match &split.cwd {
+                Some(cwd) if cwd.is_absolute() => {}
+                _ => return Err("split's cwd must be an absolute folder".into()),
+            }
+            if !split.command.is_empty() && split.kind != PaneKind::Terminal {
+                return Err("only a terminal runs a command".into());
+            }
+            command(&split.command)?;
+        }
+        PaneOp::List => {}
+        PaneOp::Read { pane: id, lines } => {
+            pane(id)?;
+            if !(1..=MAX_READ_LINES).contains(lines) {
+                return Err(format!("lines must be from 1 to {MAX_READ_LINES}"));
+            }
+        }
+        PaneOp::Wait {
+            pane: id,
+            text: wanted,
+            timeout_secs,
+        } => {
+            pane(id)?;
+            text(wanted)?;
+            if !(1..=MAX_WAIT_SECS).contains(timeout_secs) {
+                return Err(format!("timeout_secs must be from 1 to {MAX_WAIT_SECS}"));
+            }
+        }
+        PaneOp::Run {
+            pane: id,
+            command: words,
+        } => {
+            pane(id)?;
+            if words.is_empty() {
+                return Err("run needs a command".into());
+            }
+            command(words)?;
+        }
+        PaneOp::Keys {
+            pane: id,
+            keys,
+            text: typed,
+        } => {
+            pane(id)?;
+            match typed {
+                None if !keys.is_empty() => {}
+                Some(typed) if keys.is_empty() => text(typed)?,
+                _ => return Err("keys needs keys or a text, not both".into()),
+            }
+        }
+        PaneOp::Close { pane: id } => pane(id)?,
     }
     Ok(parsed)
 }
@@ -2414,32 +2516,33 @@ pub fn attach(session: &str) -> Value {
     json!({"type": "attach", "session": session})
 }
 
-/// `attach` from a desktop app, which splits panes for the session's agent.
+/// `attach` from a desktop app, which controls panes for the session's agent.
 pub fn attach_with_panes(session: &str) -> Value {
     json!({"type": "attach", "session": session, "panes": true})
 }
 
-/// `pane_split`, from `gentle-pane split` on the session's machine.
-pub fn pane_split(id: &str, session: &str, token: &str, split: &super::pane::PaneSplit) -> Value {
-    json!({"type": "pane_split", "id": id, "session": session, "token": token, "split": split})
+/// `pane`, from `gentle-pane` on the session's machine.
+pub fn pane(id: &str, session: &str, token: &str, op: &super::pane::PaneOp) -> Value {
+    json!({"type": "pane", "id": id, "session": session, "token": token, "op": op})
 }
 
-/// `pane_request`, from the host to the client that splits the pane.
-pub fn pane_request(id: &str, session: &str, split: &super::pane::PaneSplit) -> Value {
-    json!({"type": "pane_request", "id": id, "session": session, "split": split})
+/// `pane_request`, from the host to the client that controls the panes.
+pub fn pane_request(id: &str, session: &str, op: &super::pane::PaneOp) -> Value {
+    json!({"type": "pane_request", "id": id, "session": session, "op": op})
 }
 
-/// `pane_result`, a client's answer to `pane_request` `id`.
-pub fn pane_result(id: &str, outcome: &Result<super::pane::Direction, String>) -> Value {
+/// `pane_result`, a client's answer to `pane_request` `id`: what it did (a
+/// JSON object), or why not.
+pub fn pane_result(id: &str, outcome: &Result<Value, String>) -> Value {
     match outcome {
-        Ok(direction) => json!({"type": "pane_result", "id": id, "direction": direction}),
+        Ok(ok) => json!({"type": "pane_result", "id": id, "ok": ok}),
         Err(error) => json!({"type": "pane_result", "id": id, "error": error}),
     }
 }
 
-/// `pane_opened`, the host's answer to `pane_split` `id`.
-pub fn pane_opened(id: &str, direction: super::pane::Direction) -> Value {
-    json!({"type": "pane_opened", "id": id, "direction": direction})
+/// `pane_done`, the host's answer to `pane` `id`: the client's `ok`.
+pub fn pane_done(id: &str, ok: &Value) -> Value {
+    json!({"type": "pane_done", "id": id, "ok": ok})
 }
 
 /// `detach`, from a device.
@@ -2859,69 +2962,172 @@ mod tests {
     }
 
     #[test]
-    fn pane_split_round_trips_and_refuses_what_it_cannot_open() {
+    fn a_pane_op_round_trips_and_refuses_what_it_cannot_do() {
+        use super::super::pane::{Direction, Key, PaneKind, PaneOp, PaneSplit};
         let w = if cfg!(windows) { r"C:\w" } else { "/w" };
-        use super::super::pane::{Direction, PaneKind, PaneSplit};
-        let split = PaneSplit {
-            kind: PaneKind::Terminal,
-            direction: Some(Direction::Down),
-            cwd: Some(std::path::Path::new(w).join("app")),
-            command: vec!["cargo".into(), "test".into()],
-        };
-        match DeviceMessage::parse(&pane_split("1", "s", "tok", &split)) {
-            Ok(DeviceMessage::PaneSplit {
-                id,
-                session,
-                token,
-                split: parsed,
-            }) => assert_eq!(
-                (id, session, token, parsed),
-                ("1".into(), "s".into(), "tok".into(), split.clone())
-            ),
-            other => panic!("{other:?}"),
+        for op in [
+            PaneOp::Split(PaneSplit {
+                kind: PaneKind::Terminal,
+                direction: Some(Direction::Down),
+                cwd: Some(std::path::Path::new(w).join("app")),
+                command: vec!["cargo".into(), "test".into()],
+            }),
+            PaneOp::List,
+            PaneOp::Read {
+                pane: "p1".into(),
+                lines: 2000,
+            },
+            PaneOp::Wait {
+                pane: "p1".into(),
+                text: "ready".into(),
+                timeout_secs: 300,
+            },
+            PaneOp::Run {
+                pane: "p1".into(),
+                command: vec!["ls".into()],
+            },
+            PaneOp::Keys {
+                pane: "p1".into(),
+                keys: vec![Key::Ctrl('c')],
+                text: None,
+            },
+            PaneOp::Keys {
+                pane: "p1".into(),
+                keys: vec![],
+                text: Some("y".into()),
+            },
+            PaneOp::Close { pane: "p1".into() },
+        ] {
+            match DeviceMessage::parse(&pane("1", "s", "tok", &op)) {
+                Ok(DeviceMessage::Pane {
+                    id,
+                    session,
+                    token,
+                    op: parsed,
+                }) => assert_eq!(
+                    (id, session, token, parsed),
+                    ("1".into(), "s".into(), "tok".into(), op.clone())
+                ),
+                other => panic!("{op:?} → {other:?}"),
+            }
         }
-        let refused = |split: Value| {
-            DeviceMessage::parse(&json!({"type": "pane_split", "id": "1", "session": "s", "token": "t", "split": split}))
-                .unwrap_err()
+        let refused = |op: Value| {
+            DeviceMessage::parse(
+                &json!({"type": "pane", "id": "1", "session": "s", "token": "t", "op": op}),
+            )
+            .unwrap_err()
         };
-        assert_eq!(
-            refused(json!({"kind": "terminal", "cwd": "rel"})),
-            "split's cwd must be an absolute folder"
-        );
-        assert_eq!(
-            refused(json!({"kind": "terminal"})),
-            "split's cwd must be an absolute folder"
-        );
-        assert_eq!(
-            refused(json!({"kind": "agent", "cwd": w, "command": ["ls"]})),
-            "only a terminal runs a command"
-        );
-        assert_eq!(
-            refused(
-                json!({"kind": "terminal", "cwd": w, "command": ["x".repeat(PANE_COMMAND_LIMIT + 1)]})
+        let long = "x".repeat(PANE_TEXT_LIMIT + 1);
+        for (op, why) in [
+            (
+                json!({"op": "split", "kind": "terminal", "cwd": "rel"}),
+                "split's cwd must be an absolute folder".to_string(),
             ),
-            format!("the command may take at most {PANE_COMMAND_LIMIT} bytes")
-        );
+            (
+                json!({"op": "split", "kind": "terminal"}),
+                "split's cwd must be an absolute folder".into(),
+            ),
+            (
+                json!({"op": "split", "kind": "agent", "cwd": w, "command": ["ls"]}),
+                "only a terminal runs a command".into(),
+            ),
+            (
+                json!({"op": "split", "kind": "terminal", "cwd": w, "command": [long]}),
+                format!("the command may take at most {PANE_TEXT_LIMIT} bytes"),
+            ),
+            (
+                json!({"op": "read", "pane": "3", "lines": 5}),
+                "pane must be an id like p3".into(),
+            ),
+            (
+                json!({"op": "read", "pane": "p3", "lines": 0}),
+                "lines must be from 1 to 2000".into(),
+            ),
+            (
+                json!({"op": "read", "pane": "p3", "lines": 2001}),
+                "lines must be from 1 to 2000".into(),
+            ),
+            (
+                json!({"op": "wait", "pane": "p3", "text": "", "timeout_secs": 5}),
+                format!("text must take 1 to {PANE_TEXT_LIMIT} bytes"),
+            ),
+            (
+                json!({"op": "wait", "pane": "p3", "text": long, "timeout_secs": 5}),
+                format!("text must take 1 to {PANE_TEXT_LIMIT} bytes"),
+            ),
+            (
+                json!({"op": "wait", "pane": "p3", "text": "x", "timeout_secs": 0}),
+                "timeout_secs must be from 1 to 300".into(),
+            ),
+            (
+                json!({"op": "wait", "pane": "p3", "text": "x", "timeout_secs": 301}),
+                "timeout_secs must be from 1 to 300".into(),
+            ),
+            (
+                json!({"op": "run", "pane": "p3", "command": []}),
+                "run needs a command".into(),
+            ),
+            (
+                json!({"op": "run", "pane": "p3", "command": [long]}),
+                format!("the command may take at most {PANE_TEXT_LIMIT} bytes"),
+            ),
+            (
+                json!({"op": "keys", "pane": "p3"}),
+                "keys needs keys or a text, not both".into(),
+            ),
+            (
+                json!({"op": "keys", "pane": "p3", "keys": ["enter"], "text": "y"}),
+                "keys needs keys or a text, not both".into(),
+            ),
+            (
+                json!({"op": "keys", "pane": "p3", "text": ""}),
+                format!("text must take 1 to {PANE_TEXT_LIMIT} bytes"),
+            ),
+            (
+                json!({"op": "keys", "pane": "p3", "text": long}),
+                format!("text must take 1 to {PANE_TEXT_LIMIT} bytes"),
+            ),
+            (
+                json!({"op": "close", "pane": "pane"}),
+                "pane must be an id like p3".into(),
+            ),
+        ] {
+            assert_eq!(refused(op.clone()), why, "{op}");
+        }
         for bad in [
-            json!({"kind": "window", "cwd": w}),
-            json!({"kind": "terminal", "cwd": w, "direction": "left"}),
-            json!({"kind": "terminal", "cwd": w, "direction": "tab"}),
-            json!(null),
+            json!({"op": "split", "kind": "window", "cwd": w}),
+            json!({"op": "split", "kind": "terminal", "cwd": w, "direction": "left"}),
+            json!({"op": "split", "kind": "terminal", "cwd": w, "direction": "tab"}),
         ] {
             assert!(
                 refused(bad.clone()).starts_with("split must have a kind"),
                 "{bad}"
             );
         }
-        assert!(DeviceMessage::parse(&json!({"type": "pane_split", "id": "1", "session": "s", "split": {"kind": "agent", "cwd": w}})).is_err());
+        for bad in [
+            json!(null),
+            json!({"op": "move", "pane": "p3"}),
+            json!({"op": "keys", "pane": "p3", "keys": ["f1"]}),
+            json!({"op": "read", "pane": "p3"}),
+        ] {
+            assert!(
+                refused(bad.clone()).starts_with("op must be one of split, list, read"),
+                "{bad}"
+            );
+        }
+        assert!(
+            DeviceMessage::parse(
+                &json!({"type": "pane", "id": "1", "session": "s", "op": {"op": "list"}})
+            )
+            .is_err()
+        );
     }
 
     #[test]
-    fn pane_result_carries_a_direction_or_an_error() {
-        use super::super::pane::Direction;
+    fn pane_result_carries_an_object_or_an_error() {
         for outcome in [
-            Ok(Direction::Right),
-            Ok(Direction::Tab),
+            Ok(json!({"pane": "p7", "direction": "right"})),
+            Ok(json!({})),
             Err("no room".to_string()),
         ] {
             match DeviceMessage::parse(&pane_result("p-1", &outcome)) {
@@ -2934,28 +3140,44 @@ mod tests {
         }
         for bad in [
             json!({"type": "pane_result", "id": "p"}),
-            json!({"type": "pane_result", "id": "p", "direction": "right", "error": "x"}),
-            json!({"type": "pane_result", "id": "p", "direction": "up"}),
+            json!({"type": "pane_result", "id": "p", "ok": {}, "error": "x"}),
+            json!({"type": "pane_result", "id": "p", "ok": "fine"}),
+            json!({"type": "pane_result", "id": "p", "error": 3}),
         ] {
-            assert!(DeviceMessage::parse(&bad).is_err(), "{bad}");
+            assert_eq!(
+                DeviceMessage::parse(&bad).unwrap_err(),
+                "pane_result needs an ok object or an error",
+                "{bad}"
+            );
         }
         assert_eq!(
-            pane_opened("1", Direction::Down),
-            json!({"type": "pane_opened", "id": "1", "direction": "down"})
+            pane_done("1", &json!({"pane": "p7", "direction": "down"})),
+            json!({"type": "pane_done", "id": "1", "ok": {"pane": "p7", "direction": "down"}})
         );
         assert_eq!(
             pane_request(
                 "p",
                 "s",
-                &super::super::pane::PaneSplit {
-                    kind: super::super::pane::PaneKind::Agent,
-                    direction: None,
-                    cwd: Some("/w".into()),
-                    command: vec![]
-                }
+                &super::super::pane::PaneOp::Close { pane: "p2".into() }
             ),
-            json!({"type": "pane_request", "id": "p", "session": "s", "split": {"kind": "agent", "cwd": "/w"}})
+            json!({"type": "pane_request", "id": "p", "session": "s", "op": {"op": "close", "pane": "p2"}})
         );
+    }
+
+    #[test]
+    fn a_wait_is_given_its_own_timeout_and_a_margin() {
+        use super::super::pane::PaneOp;
+        assert_eq!(
+            pane_wait(&PaneOp::Wait {
+                pane: "p1".into(),
+                text: "x".into(),
+                timeout_secs: 30
+            }),
+            std::time::Duration::from_secs(35)
+        );
+        for op in [PaneOp::List, PaneOp::Close { pane: "p1".into() }] {
+            assert_eq!(pane_wait(&op), std::time::Duration::from_secs(10));
+        }
     }
 
     #[test]
