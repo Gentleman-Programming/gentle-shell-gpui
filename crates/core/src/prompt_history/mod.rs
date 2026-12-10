@@ -8,7 +8,7 @@
 //! (whether prompts are captured at all), `drain` (the order of the store's
 //! files and its newest-first listing), `scan` (the prompts of a session
 //! transcript), `picker` (the selector's filter, selection and lazy window)
-//! and `gc` (when the store's files are compacted).
+//! `roots` (where the extension keeps its files) and `gc` (when the store's files are compacted).
 
 pub mod drain;
 pub mod gc;
@@ -16,6 +16,7 @@ pub mod identity;
 pub mod picker;
 pub mod policy;
 pub mod record;
+pub mod roots;
 pub mod scan;
 
 /// The most prompts a tab remembers.
