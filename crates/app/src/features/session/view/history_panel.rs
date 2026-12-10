@@ -34,29 +34,12 @@ use crate::shared::ui;
 const PANEL_HEIGHT: f32 = 560.;
 /// The height of one row of its list.
 const ROW_HEIGHT: f32 = 32.;
-/// The padding of the panel and of its wells.
-const PANEL_PADDING: f32 = 8.;
+/// The padding of the preview well.
 const WELL_PADDING: f32 = 10.;
-/// What the title line, the hint, the search, the legend and the gaps take
-/// of the panel; the list and the preview share the rest.
-const CHROME: f32 = 154.;
 /// One line of the preview's text.
 const LINE: f32 = 20.;
-
-/// The height of the list and of the preview: they are the same.
-fn block_height() -> f32 {
-    ((PANEL_HEIGHT - 2. * PANEL_PADDING - CHROME) / 2.).max(LINE)
-}
-
-/// The height of the preview's text, inside its well.
-fn preview_height() -> f32 {
-    (block_height() - LINE - 4. - 2. * WELL_PADDING).max(LINE)
-}
-
-/// The rows of the preview's text shown at once.
-fn preview_rows() -> usize {
-    (preview_height() / LINE).floor() as usize
-}
+/// The panel's padding on every side (`p_2`), at 100 %.
+const PANEL_PADDING: f32 = 8.;
 
 /// A size in pixels at 100 %, as the interface size shows it.
 fn scaled(rem_size: Pixels, px_at_100: f32) -> Pixels {
@@ -95,6 +78,7 @@ impl HistoryPanel {
 enum Action {
     Close,
     Moved,
+    Page(Way),
     Switch(Scope),
     Pick(Option<String>),
     Preview(Way),
@@ -274,14 +258,8 @@ impl SessionView {
                     panel.selector.move_selection(Way::Down);
                     Action::Moved
                 }
-                "pageup" => {
-                    panel.selector.page(Way::Up);
-                    Action::Moved
-                }
-                "pagedown" => {
-                    panel.selector.page(Way::Down);
-                    Action::Moved
-                }
+                "pageup" => Action::Page(Way::Up),
+                "pagedown" => Action::Page(Way::Down),
                 "delete" if empty_query => Action::Delete(
                     panel
                         .selector
@@ -306,18 +284,12 @@ impl SessionView {
         };
         match action {
             Action::Close => self.close_history_panel(window, cx),
-            Action::Moved => {
-                if let Some(panel) = self.history_panel.as_ref() {
-                    let row = panel.selector.counts().position.saturating_sub(1);
-                    panel.list_scroll.scroll_to_item(row);
-                    panel.preview_scroll.set_offset(point(px(0.), px(0.)));
-                }
-                cx.notify();
-            }
+            Action::Moved => self.history_panel_moved(cx),
+            Action::Page(way) => self.page_history_panel(way, cx),
             Action::Switch(scope) => self.ask_history_panel(scope, window, cx),
             Action::Pick(Some(text)) => self.pick_history_panel(text, window, cx),
             Action::Pick(None) => {}
-            Action::Preview(way) => self.page_history_preview(way, window, cx),
+            Action::Preview(way) => self.page_history_preview(way, cx),
             Action::Delete(text) if !text.is_empty() => {
                 self.confirm_delete_history_prompt(text, window, cx)
             }
@@ -326,31 +298,52 @@ impl SessionView {
         true
     }
 
-    /// Page the preview by its visible rows, from wherever the wheel left it.
-    fn page_history_preview(&mut self, way: Way, window: &mut Window, cx: &mut Context<Self>) {
+    /// A pageful through the list, as the pageup and pagedown keys and the
+    /// legend's caps do it.
+    fn page_history_panel(&mut self, way: Way, cx: &mut Context<Self>) {
         if let Some(panel) = self.history_panel.as_mut() {
-            let total = panel
-                .selector
-                .selected()
-                .map_or(0, |record| record.text.lines().count());
-            let rows = preview_rows();
-            let line = scaled(window.rem_size(), LINE);
-            let shown = ((panel.preview_scroll.offset().y / line).max(0.) as usize).min(total);
-            let offset = panel.selector.preview_offset();
-            // The wheel moved the text without the selector: catch up first.
-            panel
-                .selector
-                .scroll_preview(shown as isize - offset as isize, total, rows);
-            let step = if way == Way::Up {
-                -(rows as isize)
-            } else {
-                rows as isize
-            };
-            panel.selector.scroll_preview(step, total, rows);
-            let top = line * panel.selector.preview_offset() as f32;
-            panel.preview_scroll.set_offset(point(px(0.), top));
+            panel.selector.page(way);
+        }
+        self.history_panel_moved(cx);
+    }
+
+    /// After the selection moved: the row it is on comes into view and the
+    /// preview goes back to its first line.
+    fn history_panel_moved(&mut self, cx: &mut Context<Self>) {
+        if let Some(panel) = self.history_panel.as_ref() {
+            let row = panel.selector.counts().position.saturating_sub(1);
+            panel.list_scroll.scroll_to_item(row);
+            panel.preview_scroll.set_offset(point(px(0.), px(0.)));
         }
         cx.notify();
+    }
+
+    /// Page by the rendered viewport, from wherever the wheel left it.
+    fn page_history_preview(&mut self, way: Way, cx: &mut Context<Self>) {
+        if let Some(panel) = self.history_panel.as_ref() {
+            let scroll = &panel.preview_scroll;
+            let page = scroll.bounds().size.height;
+            let delta = if way == Way::Up { page } else { -page };
+            let mut offset = scroll.offset();
+            offset.y = (offset.y + delta).clamp(-scroll.max_offset().y, px(0.));
+            scroll.set_offset(offset);
+        }
+        cx.notify();
+    }
+
+    /// The selected prompt's text, when one is selected.
+    fn history_panel_selected_prompt(&self) -> Option<String> {
+        self.history_panel
+            .as_ref()
+            .and_then(|panel| panel.selector.selected())
+            .map(|record| record.text.clone())
+    }
+
+    /// A click took the focus from the search: back to it, so the typing
+    /// keeps landing in the search well.
+    fn refocus_history_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.history_panel_search
+            .update(cx, |state, cx| state.focus(window, cx));
     }
     fn close_history_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.history_panel = None;
@@ -493,7 +486,9 @@ impl SessionView {
             .rows()
             .map(|row| {
                 let index = row.index;
-                let text: SharedString = row.record.text.clone().into();
+                let picked = row.record.text.clone();
+                let deletes = picked.clone();
+                let text: SharedString = summary(&picked).into();
                 let age = row
                     .record
                     .ts
@@ -503,11 +498,10 @@ impl SessionView {
                         })
                     })
                     .unwrap_or_default();
-                let picked = text.to_string();
-                let deletes = text.to_string();
                 let color = if row.selected { ui::accent() } else { ui::fg() };
                 h_flex()
                     .id(("history-panel-row", index))
+                    .debug_selector(move || format!("history-panel-row-{index}"))
                     .relative()
                     .w_full()
                     // Rows keep their height when the list scrolls.
@@ -539,6 +533,7 @@ impl SessionView {
                             }))
                             .child(
                                 div()
+                                    .debug_selector(move || format!("history-panel-title-{index}"))
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
@@ -578,7 +573,7 @@ impl SessionView {
                 .w_full()
                 .h(scaled(rem, PANEL_HEIGHT))
                 .gap_2()
-                .p_2()
+                .p(scaled(rem, PANEL_PADDING))
                 .rounded_xl()
                 .border_1()
                 .border_color(ui::border_strong())
@@ -624,9 +619,7 @@ impl SessionView {
                                     Scope::Global
                                 };
                                 this.ask_history_panel(scope, window, cx);
-                                // The click took the focus from the search: back to it.
-                                this.history_panel_search
-                                    .update(cx, |state, cx| state.focus(window, cx));
+                                this.refocus_history_search(window, cx);
                             }),
                         )),
                 )
@@ -641,7 +634,8 @@ impl SessionView {
                     div()
                         .id("history-panel-well")
                         .relative()
-                        .h(scaled(rem, block_height()))
+                        .flex_1()
+                        .min_h_0()
                         .rounded_lg()
                         .bg(ui::well())
                         .border_1()
@@ -664,7 +658,7 @@ impl SessionView {
                 )
                 .child(
                     v_flex()
-                        .h(scaled(rem, block_height()))
+                        .flex_1()
                         .min_h_0()
                         .gap_1()
                         .child(
@@ -677,7 +671,8 @@ impl SessionView {
                         .child(
                             div()
                                 .relative()
-                                .h(scaled(rem, block_height() - LINE - 4.))
+                                .flex_1()
+                                .min_h_0()
                                 .rounded_lg()
                                 .bg(ui::well())
                                 .border_1()
@@ -687,6 +682,7 @@ impl SessionView {
                                 .child(
                                     v_flex()
                                         .id("history-panel-preview")
+                                        .debug_selector(|| "history-panel-preview".into())
                                         .w_full()
                                         .h_full()
                                         .min_h_0()
@@ -703,35 +699,461 @@ impl SessionView {
                                 .vertical_scrollbar(&panel.preview_scroll),
                         ),
                 )
-                .child(h_flex().w_full().justify_center().child(ui::hint_row([
-                    ui::hint(
-                        [
-                            ui::kbd(ui::shortcut("pageup")),
-                            ui::kbd(ui::shortcut("pagedown")),
-                        ],
-                        language::text(cx, "session.history_panel.legend_page"),
-                    ),
-                    ui::hint(
-                        [ui::kbd(ui::shortcut("tab"))],
-                        language::text(cx, "session.history_panel.legend_scope"),
-                    ),
-                    ui::hint(
-                        [ui::kbd(ui::shortcut("enter"))],
-                        language::text(cx, "session.history_panel.legend_select"),
-                    ),
-                    ui::hint(
-                        [
-                            ui::kbd(ui::shortcut("ctrl-shift-up")),
-                            ui::kbd(ui::shortcut("ctrl-shift-down")),
-                        ],
-                        language::text(cx, "session.history_panel.legend_preview"),
-                    ),
-                    ui::hint(
-                        [ui::kbd(ui::shortcut("delete"))],
-                        language::text(cx, "session.history_panel.legend_delete"),
-                    ),
-                ])))
+                .child(
+                    // Distribute the hints across the row, the space before
+                    // the first and after the last equal to the space between
+                    // them: an empty hint at each end takes a share of it.
+                    h_flex()
+                        .id("history-panel-legend")
+                        .debug_selector(|| "history-panel-legend".into())
+                        .w_full()
+                        .min_h(rems(20. / 16.))
+                        .flex_wrap()
+                        .justify_between()
+                        .gap_x(rems(12. / 16.))
+                        .gap_y(rems(4. / 16.))
+                        .child(div().flex_none())
+                        .children([
+                            ui::hint(
+                                [
+                                    ui::key_button(
+                                        "history-panel-page-up",
+                                        language::text(cx, "session.history_panel.key_page_up"),
+                                    )
+                                    .debug_selector(|| "history-panel-page-up".into())
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.page_history_panel(Way::Up, cx);
+                                            this.refocus_history_search(window, cx);
+                                        },
+                                    )),
+                                    ui::key_button(
+                                        "history-panel-page-down",
+                                        language::text(cx, "session.history_panel.key_page_down"),
+                                    )
+                                    .debug_selector(|| "history-panel-page-down".into())
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.page_history_panel(Way::Down, cx);
+                                            this.refocus_history_search(window, cx);
+                                        },
+                                    )),
+                                ],
+                                language::text(cx, "session.history_panel.legend_page"),
+                            )
+                            .debug_selector(|| "history-panel-hint-page".into()),
+                            ui::hint(
+                                [ui::key_button(
+                                    "history-panel-scope",
+                                    language::text(cx, "session.history_panel.key_tab"),
+                                )
+                                .debug_selector(|| "history-panel-scope".into())
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        if let Some(panel) = this.history_panel.as_ref() {
+                                            let scope = panel.selector.other_scope();
+                                            this.ask_history_panel(scope, window, cx);
+                                            this.refocus_history_search(window, cx);
+                                        }
+                                    },
+                                ))],
+                                language::text(cx, "session.history_panel.legend_scope"),
+                            )
+                            .debug_selector(|| "history-panel-hint-scope".into()),
+                            ui::hint(
+                                [ui::key_button("history-panel-enter", "↵")
+                                    .debug_selector(|| "history-panel-enter".into())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if let Some(text) = this.history_panel_selected_prompt() {
+                                            this.pick_history_panel(text, window, cx);
+                                        }
+                                    }))],
+                                language::text(cx, "session.history_panel.legend_select"),
+                            )
+                            .debug_selector(|| "history-panel-hint-select".into()),
+                            ui::hint(
+                                [
+                                    // The chord the arrows stand for; its arrows
+                                    // act, as the whole combination.
+                                    ui::kbd(language::text(cx, "session.history_panel.key_ctrl"))
+                                        .into_any_element(),
+                                    ui::kbd(language::text(cx, "session.history_panel.key_shift"))
+                                        .into_any_element(),
+                                    ui::key_button("history-panel-preview-up", "↑")
+                                        .debug_selector(|| "history-panel-preview-up".into())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.page_history_preview(Way::Up, cx);
+                                            this.refocus_history_search(window, cx);
+                                        }))
+                                        .into_any_element(),
+                                    ui::key_button("history-panel-preview-down", "↓")
+                                        .debug_selector(|| "history-panel-preview-down".into())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.page_history_preview(Way::Down, cx);
+                                            this.refocus_history_search(window, cx);
+                                        }))
+                                        .into_any_element(),
+                                ],
+                                language::text(cx, "session.history_panel.legend_preview"),
+                            )
+                            .debug_selector(|| "history-panel-hint-preview".into()),
+                            ui::hint(
+                                [ui::key_button(
+                                    "history-panel-delete",
+                                    language::text(cx, "session.history_panel.key_delete"),
+                                )
+                                .debug_selector(|| "history-panel-delete".into())
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        if let Some(text) = this.history_panel_selected_prompt() {
+                                            this.confirm_delete_history_prompt(text, window, cx);
+                                        }
+                                    },
+                                ))],
+                                language::text(cx, "session.history_panel.legend_delete"),
+                            )
+                            .debug_selector(|| "history-panel-hint-delete".into()),
+                        ])
+                        .child(div().flex_none()),
+                )
                 .into_any_element(),
         )
+    }
+}
+
+fn summary(text: &str) -> String {
+    text.lines().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HistoryPanel, PANEL_PADDING, Scope, Selector, SessionView, summary};
+    use gentle_core::chat_width::ChatWidth;
+    use gentle_core::prompt_history::picker::PromptRecord;
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::{
+        AppContext as _, Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, px,
+        size,
+    };
+
+    fn panel<'a>(
+        cx: &'a mut TestAppContext,
+        text: &str,
+    ) -> (Entity<SessionView>, &'a mut VisualTestContext) {
+        panel_records(cx, vec![PromptRecord::new(text), PromptRecord::new("next")])
+    }
+
+    /// The same panel over the records given, for the tests that need
+    /// more than `panel`'s two.
+    fn panel_records(
+        cx: &mut TestAppContext,
+        records: Vec<PromptRecord>,
+    ) -> (Entity<SessionView>, &mut VisualTestContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let mut session = None;
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let mut view = SessionView::new(std::env::temp_dir(), None, window, cx, false);
+                view.backend.started = true;
+                view.usage.context_test_ready = true;
+                view.usage.context_stats_received = true;
+                let mut panel = HistoryPanel::new(Scope::Project);
+                panel.selector = Selector::new(records, Scope::Project);
+                panel.filled = true;
+                view.history_panel = Some(panel);
+                view
+            });
+            session = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = session.unwrap();
+        view.update_in(cx, |view, window, cx| {
+            view.history_panel_search
+                .update(cx, |input, cx| input.focus(window, cx));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    #[::gpui::test]
+    fn history_layout_row_and_pick(cx: &mut TestAppContext) {
+        let prompt = "first line\nsecond line\nthird line";
+        let (view, cx) = panel(cx, prompt);
+        let row = cx.debug_bounds("history-panel-row-0").unwrap();
+        let title = cx.debug_bounds("history-panel-title-0").unwrap();
+        assert!(
+            title.top() >= row.top() && title.bottom() <= row.bottom(),
+            "{title:?} outside {row:?}"
+        );
+        cx.simulate_click(title.center(), Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.composer.read(cx).value().to_string(), prompt)
+        });
+    }
+
+    #[::gpui::test]
+    fn history_layout_footer_geometry(cx: &mut TestAppContext) {
+        let (view, cx) = panel(cx, "prompt");
+        let hints = [
+            "history-panel-hint-page",
+            "history-panel-hint-scope",
+            "history-panel-hint-select",
+            "history-panel-hint-preview",
+            "history-panel-hint-delete",
+        ];
+        cx.simulate_resize(size(px(1200.), px(900.)));
+        cx.run_until_parked();
+        let wide = hints.map(|id| cx.debug_bounds(id).unwrap());
+        // The caps make the row wider than the panel now, so the legend
+        // may wrap; hints that share a row still sit between equal gaps.
+        let mut rows: Vec<Vec<Bounds<Pixels>>> = Vec::new();
+        for hint in wide.iter() {
+            match rows
+                .iter_mut()
+                .find(|row| (row[0].top() - hint.top()).abs() <= px(1.))
+            {
+                Some(row) => row.push(*hint),
+                None => rows.push(vec![*hint]),
+            }
+        }
+        for row in &rows {
+            let gaps = (0..row.len().saturating_sub(1))
+                .map(|i| row[i + 1].left() - row[i].right())
+                .collect::<Vec<_>>();
+            for gap in &gaps {
+                assert!(
+                    (*gap - gaps[0]).abs() <= px(1.),
+                    "unequal gaps {gaps:?} in {row:?}"
+                );
+            }
+        }
+        cx.simulate_resize(size(px(420.), px(900.)));
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        let legend = cx.debug_bounds("history-panel-legend").unwrap();
+        let preview = cx.debug_bounds("history-panel-preview").unwrap();
+        let narrow = hints.map(|id| cx.debug_bounds(id).unwrap());
+        assert!(
+            narrow.iter().any(|hint| hint.top() > narrow[0].top()),
+            "did not wrap {narrow:?}"
+        );
+        for hint in narrow {
+            assert!(
+                hint.left() >= legend.left()
+                    && hint.right() <= legend.right()
+                    && hint.top() >= legend.top()
+                    && hint.bottom() <= legend.bottom()
+                    && hint.top() >= preview.bottom(),
+                "hint {hint:?} legend {legend:?} preview {preview:?}"
+            );
+        }
+    }
+
+    /// On one row, the legend spreads its hints with as much space before
+    /// the first and after the last as between them: the conversation as
+    /// wide as the pane lets the row fit.
+    #[::gpui::test]
+    fn history_layout_footer_spreads_space_equally(cx: &mut TestAppContext) {
+        cx.update(|cx| crate::features::session::chat_width::set_width(ChatWidth::Full, cx));
+        let (_view, cx) = panel(cx, "prompt");
+        let hints = [
+            "history-panel-hint-page",
+            "history-panel-hint-scope",
+            "history-panel-hint-select",
+            "history-panel-hint-preview",
+            "history-panel-hint-delete",
+        ];
+        cx.simulate_resize(size(px(1600.), px(900.)));
+        cx.run_until_parked();
+        let row = hints.map(|id| cx.debug_bounds(id).unwrap());
+        assert!(
+            row.iter()
+                .all(|hint| (hint.top() - row[0].top()).abs() <= px(1.)),
+            "the hints did not fit one row: {row:?}"
+        );
+        let panel = cx.debug_bounds("prompt-history-panel").unwrap();
+        // The panel's own padding frames the row; inside it, the row's
+        // space before the first hint and after the last equals the space
+        // between the hints.
+        let (before, after) = (
+            row[0].left() - panel.left() - px(PANEL_PADDING),
+            panel.right() - row[4].right() - px(PANEL_PADDING),
+        );
+        let between = row
+            .windows(2)
+            .map(|w| w[1].left() - w[0].right())
+            .collect::<Vec<_>>();
+        for gap in between.iter().chain([&before, &after]) {
+            assert!(
+                (*gap - between[0]).abs() <= px(1.5),
+                "unequal space: before {before:?} between {between:?} after {after:?}"
+            );
+        }
+    }
+
+    #[::gpui::test]
+    fn history_preview_keys_move_scroll_offset(cx: &mut TestAppContext) {
+        let text = (0..80)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (view, cx) = panel(cx, &text);
+        let scroll = view.read_with(cx, |view, _| {
+            view.history_panel.as_ref().unwrap().preview_scroll.clone()
+        });
+        assert_eq!(scroll.offset().y, px(0.));
+        cx.simulate_keystrokes("ctrl-shift-down");
+        cx.run_until_parked();
+        let down = scroll.offset().y;
+        assert!(down < px(0.), "down did not scroll: {down:?}");
+        cx.simulate_keystrokes("ctrl-shift-up");
+        cx.run_until_parked();
+        assert!(
+            scroll.offset().y > down,
+            "up did not scroll back: {:?}",
+            scroll.offset()
+        );
+    }
+
+    #[test]
+    fn multiline_prompt_summary_keeps_full_record() {
+        let prompt = "first line\nsecond line\r\nthird";
+        let record = gentle_core::prompt_history::picker::PromptRecord::new(prompt);
+        assert_eq!(summary(&record.text), "first line second line third");
+        assert_eq!(record.text, prompt);
+        assert_eq!(summary("single line"), "single line");
+    }
+
+    /// The page caps of the legend page the list as the pageup and
+    /// pagedown keys do: the row moves a pageful, the preview goes back to
+    /// its first line, and the click leaves the typing in the search well.
+    #[::gpui::test]
+    fn history_legend_page_caps_page_the_list_like_the_keys(cx: &mut TestAppContext) {
+        let tall: String = (0..30)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut records = vec![PromptRecord::new(tall)];
+        records.extend((0..11).map(|n| PromptRecord::new(format!("prompt {n}"))));
+        let (view, cx) = panel_records(cx, records);
+        let scroll = view.read_with(cx, |view, _| {
+            view.history_panel.as_ref().unwrap().preview_scroll.clone()
+        });
+        // The preview starts scrolled, as the chord leaves it.
+        cx.simulate_keystrokes("ctrl-shift-down");
+        cx.run_until_parked();
+        assert!(
+            scroll.offset().y < px(0.),
+            "the preview did not scroll: {:?}",
+            scroll.offset()
+        );
+        let page_down = cx.debug_bounds("history-panel-page-down").unwrap();
+        cx.simulate_click(page_down.center(), Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let panel = view.history_panel.as_ref().unwrap();
+            assert_eq!(
+                panel.selector.counts().position,
+                11,
+                "the page down cap did not page"
+            );
+            assert_eq!(
+                scroll.offset().y,
+                px(0.),
+                "the page down cap did not reset the preview"
+            );
+        });
+        // The pageup key still pages back, through the same path.
+        cx.simulate_keystrokes("pageup");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let position = view
+                .history_panel
+                .as_ref()
+                .unwrap()
+                .selector
+                .counts()
+                .position;
+            assert_eq!(position, 1, "the pageup key did not page back");
+        });
+        // The cap's click kept the search well the typing's.
+        cx.simulate_keystrokes("x");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.history_panel_search.read(cx).value().to_string(),
+                "x",
+                "a click on a cap took the typing from the search well"
+            );
+        });
+    }
+
+    /// The enter cap picks the selected prompt: it lands in the composer
+    /// and the panel closes, as the enter key does.
+    #[::gpui::test]
+    fn history_legend_enter_cap_picks_the_selected_prompt(cx: &mut TestAppContext) {
+        let (view, cx) = panel(cx, "first line\nsecond line");
+        let enter = cx.debug_bounds("history-panel-enter").unwrap();
+        cx.simulate_click(enter.center(), Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.composer.read(cx).value().to_string(),
+                "first line\nsecond line"
+            );
+            assert!(view.history_panel.is_none(), "the panel stayed open");
+        });
+    }
+
+    /// The preview caps page the preview a viewport at a time, each one
+    /// the full ctrl+shift+up and ctrl+shift+down chord it stands for.
+    #[::gpui::test]
+    fn history_legend_preview_caps_page_the_preview(cx: &mut TestAppContext) {
+        let text = (0..80)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (view, cx) = panel(cx, &text);
+        let scroll = view.read_with(cx, |view, _| {
+            view.history_panel.as_ref().unwrap().preview_scroll.clone()
+        });
+        let down = cx.debug_bounds("history-panel-preview-down").unwrap();
+        cx.simulate_click(down.center(), Modifiers::none());
+        cx.run_until_parked();
+        let after_down = scroll.offset().y;
+        assert!(
+            after_down < px(0.),
+            "the down cap did not scroll: {after_down:?}"
+        );
+        let up = cx.debug_bounds("history-panel-preview-up").unwrap();
+        cx.simulate_click(up.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            scroll.offset().y > after_down,
+            "the up cap did not scroll back: {:?}",
+            scroll.offset()
+        );
+    }
+
+    /// The delete cap asks first, as the delete key does: the dialog is
+    /// the app's, and the panel stays until it is answered.
+    #[::gpui::test]
+    fn history_legend_delete_cap_asks_first(cx: &mut TestAppContext) {
+        let (view, cx) = panel(cx, "prompt");
+        let del = cx.debug_bounds("history-panel-delete").unwrap();
+        cx.simulate_click(del.center(), Modifiers::none());
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(window.has_active_dialog(cx), "the delete cap did not ask");
+            assert!(
+                view.history_panel.is_some(),
+                "the panel closed before the dialog was answered"
+            );
+        });
     }
 }
