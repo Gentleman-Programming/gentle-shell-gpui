@@ -1,0 +1,488 @@
+//! What runs once before a folder's first capture of a launch, as the
+//! extension's writer does (`store.ts`): the legacy stores move into the
+//! global seed once, and a folder with few prompts is seeded once from its
+//! session transcripts. Each step fails on its own; nothing of it stops a
+//! capture, and a seed is never regenerated, so a deleted prompt cannot
+//! come back from a transcript.
+
+use std::collections::HashSet;
+use std::fs;
+use std::io;
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
+use std::sync::{LazyLock, Mutex, OnceLock};
+
+use gentle_core::prompt_history::{identity, record, scan};
+use serde_json::Value;
+
+use super::{
+    replace_private,
+    store::{self, Hidden},
+};
+
+/// How many prompts a folder is seeded with, at most.
+const SEED_TARGET: usize = 500;
+const GLOBAL_SEED: &str = "history-global.jsonl";
+const SEED: &str = "seed.jsonl";
+const LEGACY_ARRAY: &str = "editor-history.json";
+const LEGACY_LINES: &str = "editor-history.jsonl";
+
+/// The legacy migration ran this launch.
+static MIGRATED: OnceLock<()> = OnceLock::new();
+/// The folders seeded this launch.
+static SEEDED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Run before a folder's first capture of a launch.
+pub(super) fn before_capture(root: &Path, cwd: &Path, agent: &Path) {
+    if MIGRATED.set(()).is_ok() {
+        let _ = migrate(root, agent);
+    }
+    let first = SEEDED.lock().is_ok_and(|mut seeded| {
+        seeded.insert(store::project_dir(root, cwd).to_string_lossy().to_string())
+    });
+    if first {
+        let _ = seed(root, cwd, &agent.join("sessions"));
+    }
+}
+
+/// `path` with `suffix` appended to its name.
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut sibling = path.as_os_str().to_owned();
+    sibling.push(suffix);
+    PathBuf::from(sibling)
+}
+
+/// The legacy stores into the global seed, under a lock folder: whoever
+/// creates it migrates, and one already there means another process is at
+/// it. Returns how many prompts moved.
+fn migrate(root: &Path, agent: &Path) -> io::Result<usize> {
+    store::create_private_dir(root)?;
+    let seed = root.join(GLOBAL_SEED);
+    let lock = sibling(&seed, ".migration-lock");
+    if fs::create_dir(&lock).is_err() {
+        return Ok(0);
+    }
+    let result = migrate_locked(&seed, agent);
+    let _ = fs::remove_dir(&lock);
+    result
+}
+
+fn migrate_locked(seed: &Path, agent: &Path) -> io::Result<usize> {
+    let existing: Vec<record::Record> = if seed.exists() {
+        store::read_records(seed)
+    } else {
+        Vec::new()
+    };
+    let mut known: HashSet<String> = existing
+        .iter()
+        .map(|entry| identity::identity(&entry.text))
+        .collect();
+    let mut collected: Vec<record::Record> = Vec::new();
+
+    // The pre-v1 array, newest first, read exactly once: one that cannot be
+    // parsed is left alone rather than archived half-read.
+    let array = agent.join(LEGACY_ARRAY);
+    if array.exists() {
+        let raw = fs::read_to_string(&array)?;
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the legacy history is not an array",
+            )
+        };
+        let Value::Array(values) = serde_json::from_str(&raw).map_err(|_| invalid())? else {
+            return Err(invalid());
+        };
+        for item in values.into_iter().rev() {
+            let text = match item {
+                Value::String(text) => Some(text),
+                Value::Object(fields) => fields
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                _ => None,
+            };
+            if let Some(text) = text.filter(|text| !text.is_empty()) {
+                collect(
+                    &mut known,
+                    &mut collected,
+                    record::Record {
+                        v: 1.0,
+                        text,
+                        ts: None,
+                    },
+                );
+            }
+        }
+    }
+
+    // The v1 single-file store, chronological; its `.imported` twin first.
+    let lines = agent.join(LEGACY_LINES);
+    for source in [sibling(&lines, ".imported"), lines.clone()] {
+        if source.exists() {
+            for entry in store::read_records(&source) {
+                collect(&mut known, &mut collected, entry);
+            }
+        }
+    }
+
+    if collected.is_empty() {
+        return Ok(0);
+    }
+    let moved = collected.len();
+    let mut all = existing;
+    all.extend(collected);
+    replace_private(seed, &entry_lines(&all))?;
+    // The array is immutable once read; the v1 lines stay live for older writers.
+    if array.exists() {
+        let _ = fs::rename(&array, sibling(&array, ".imported"));
+    }
+    Ok(moved)
+}
+
+/// Take a prompt the seed does not hold yet.
+fn collect(known: &mut HashSet<String>, into: &mut Vec<record::Record>, entry: record::Record) {
+    let key = identity::identity(&entry.text);
+    if known.insert(key) {
+        into.push(entry);
+    }
+}
+
+/// Store lines, one per entry, each ended by a newline.
+fn entry_lines(entries: &[record::Record]) -> String {
+    let mut out = String::new();
+    for entry in entries {
+        out.push_str(&store::entry_line(entry.v, &entry.text, entry.ts));
+    }
+    out
+}
+
+/// How many prompts a folder's files hold, and which ones.
+fn existing_prompts(dir: &Path) -> (usize, HashSet<String>) {
+    let mut known = HashSet::new();
+    let mut count = 0;
+    for file in store::list_files(dir) {
+        for entry in &file.entries {
+            count += 1;
+            known.insert(identity::identity(&entry.text));
+        }
+    }
+    (count, known)
+}
+
+/// Seed a folder with few prompts from its session transcripts, the newest
+/// file first and each prompt once, until it has [`SEED_TARGET`]: never a
+/// command or a hidden one. Written once; an existing seed stays as it is.
+fn seed(root: &Path, cwd: &Path, sessions: &Path) -> io::Result<usize> {
+    let dir = store::project_dir(root, cwd);
+    let (existing, mut known) = existing_prompts(&dir);
+    if existing >= SEED_TARGET {
+        return Ok(0);
+    }
+    let seed = dir.join(SEED);
+    if seed.exists() {
+        return Ok(0);
+    }
+    // A wrongly seeded prompt would be permanent, so an untrusted tombstone
+    // file waits for another launch.
+    let hidden = match store::read_hidden(root) {
+        Hidden::Trusted(keys) => keys,
+        Hidden::Untrusted => return Ok(0),
+    };
+    let mut files = transcripts_for(sessions, cwd);
+    files.sort_by(|a, b| {
+        store::mtime_ms(b)
+            .partial_cmp(&store::mtime_ms(a))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut collected: Vec<record::Record> = Vec::new();
+    'file: for file in &files {
+        let Ok(text) = fs::read_to_string(file) else {
+            continue;
+        };
+        let prompts = scan::extract_prompts(&text, Some(store::mtime_ms(file))).prompts;
+        for prompt in prompts.iter().rev() {
+            if record::is_likely_command(&prompt.text) || store::is_hidden(&hidden, &prompt.text) {
+                continue;
+            }
+            let key = identity::identity(&prompt.text);
+            if !known.insert(key) {
+                continue;
+            }
+            collected.push(record::Record {
+                v: 1.0,
+                text: prompt.text.clone(),
+                ts: prompt.ts,
+            });
+            if collected.len() >= SEED_TARGET - existing {
+                break 'file;
+            }
+        }
+    }
+    if collected.is_empty() {
+        return Ok(0);
+    }
+    let seeded = collected.len();
+    collected.reverse();
+    store::create_private_dir(&dir)?;
+    replace_private(&seed, &entry_lines(&collected))?;
+    Ok(seeded)
+}
+
+/// How the sessions root names a folder's transcripts: the folder's path
+/// without its leading separator, with every separator and colon a hyphen.
+fn folder_marker(cwd: &Path) -> String {
+    let text = cwd.to_string_lossy();
+    let stripped = match text.as_bytes().first() {
+        Some(b'/') | Some(92) => &text[1..],
+        _ => &text,
+    };
+    stripped
+        .bytes()
+        .map(|byte| match byte {
+            b'/' | 92 | b':' => b'-',
+            other => other,
+        })
+        .map(char::from)
+        .collect()
+}
+
+/// The session files that name this folder: one level under the sessions
+/// root, each directory's `*.jsonl`.
+fn transcripts_for(sessions: &Path, cwd: &Path) -> Vec<PathBuf> {
+    let marker = format!("{MAIN_SEPARATOR}--{}--{MAIN_SEPARATOR}", folder_marker(cwd));
+    let Ok(dirs) = fs::read_dir(sessions) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    for dir in dirs.flatten() {
+        if !dir.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Ok(children) = fs::read_dir(dir.path()) else {
+            continue;
+        };
+        for child in children.flatten() {
+            let path = child.path();
+            let a_transcript = child.file_type().is_ok_and(|kind| kind.is_file())
+                && path.extension().is_some_and(|ext| ext == "jsonl");
+            if a_transcript {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
+        .into_iter()
+        .filter(|file| file.to_string_lossy().contains(&marker))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("gs-history-init-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn transcript(prompts: &[(String, u64)]) -> String {
+        let mut text = String::from(r#"{"type":"session","version":3}"#);
+        for (content, timestamp) in prompts {
+            text.push_str(&format!(
+                "\n{{\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":{},\"timestamp\":{timestamp}}}}}",
+                serde_json::to_string(content).unwrap()
+            ));
+        }
+        text.push('\n');
+        text
+    }
+
+    #[test]
+    fn the_legacy_stores_move_into_the_global_seed_once() {
+        let root = temp("migrate-root");
+        let agent = temp("migrate-agent");
+        fs::create_dir_all(&agent).unwrap();
+        fs::write(
+            agent.join(LEGACY_ARRAY),
+            r#"["newest", {"text": "older"}, 5]"#,
+        )
+        .unwrap();
+        fs::write(
+            agent.join(LEGACY_LINES),
+            concat!(
+                "{\"v\":1,\"text\":\"from v1\",\"ts\":7}\n",
+                "{not a line\n",
+                "{\"v\":1,\"text\":\"newest\"}\n",
+            ),
+        )
+        .unwrap();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join(GLOBAL_SEED),
+            "{\"v\":1,\"text\":\"older\",\"ts\":3}\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            migrate(&root, &agent).unwrap(),
+            2,
+            "the seed held one of the three already"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(GLOBAL_SEED)).unwrap(),
+            concat!(
+                "{\"v\":1,\"text\":\"older\",\"ts\":3}\n",
+                "{\"v\":1,\"text\":\"newest\"}\n",
+                "{\"v\":1,\"text\":\"from v1\",\"ts\":7}\n",
+            ),
+            "the existing seed, then the array oldest first, then the v1 lines"
+        );
+        assert!(
+            agent.join(format!("{LEGACY_ARRAY}.imported")).exists(),
+            "the array is archived"
+        );
+        assert!(agent.join(LEGACY_LINES).exists(), "the v1 lines stay live");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "the lock is gone");
+        assert_eq!(
+            migrate(&root, &agent).unwrap(),
+            0,
+            "nothing is left to move"
+        );
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&agent).unwrap();
+    }
+
+    #[test]
+    fn a_lock_that_exists_means_another_process_is_at_it() {
+        let root = temp("lock-root");
+        let agent = temp("lock-agent");
+        fs::create_dir_all(&agent).unwrap();
+        fs::write(agent.join(LEGACY_LINES), "{\"v\":1,\"text\":\"waiting\"}\n").unwrap();
+        fs::create_dir_all(sibling(&root.join(GLOBAL_SEED), ".migration-lock")).unwrap();
+        assert_eq!(migrate(&root, &agent).unwrap(), 0);
+        assert!(!root.join(GLOBAL_SEED).exists());
+        for dir in [root, agent] {
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_array_that_cannot_be_read_is_left_alone() {
+        let root = temp("bad-root");
+        let agent = temp("bad-agent");
+        fs::create_dir_all(&agent).unwrap();
+        fs::write(agent.join(LEGACY_ARRAY), "{not an array").unwrap();
+        assert!(migrate(&root, &agent).is_err());
+        assert!(
+            agent.join(LEGACY_ARRAY).exists(),
+            "nothing half-read is archived"
+        );
+        assert!(!root.join(GLOBAL_SEED).exists());
+        assert_eq!(
+            fs::read_dir(&root).unwrap().count(),
+            0,
+            "the lock is gone all the same"
+        );
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&agent).unwrap();
+    }
+
+    #[test]
+    fn a_folder_with_few_prompts_is_seeded_from_its_newest_transcripts_first() {
+        let root = temp("seed-root");
+        let project = temp("seed-project");
+        let sessions = temp("seed-sessions");
+        fs::create_dir_all(&project).unwrap();
+        let mine = sessions.join(format!("--{}--", folder_marker(&project)));
+        fs::create_dir_all(&mine).unwrap();
+        fs::write(
+            mine.join("older.jsonl"),
+            transcript(&[
+                ("first".to_string(), 10),
+                ("/cmd".to_string(), 11),
+                ("second".to_string(), 12),
+            ]),
+        )
+        .unwrap();
+        fs::write(
+            mine.join("newer.jsonl"),
+            transcript(&[("third".to_string(), 20)]),
+        )
+        .unwrap();
+        let other = sessions.join("--elsewhere--");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(
+            other.join("x.jsonl"),
+            transcript(&[("elsewhere".to_string(), 30)]),
+        )
+        .unwrap();
+        // The folder already holds one prompt.
+        let capture = store::project_dir(&root, &project).join("capture.jsonl");
+        fs::create_dir_all(capture.parent().unwrap()).unwrap();
+        fs::write(&capture, "{\"v\":1,\"text\":\"second\",\"ts\":9}\n").unwrap();
+
+        assert_eq!(seed(&root, &project, &sessions).unwrap(), 2);
+        let seed_file = store::project_dir(&root, &project).join(SEED);
+        assert_eq!(
+            fs::read_to_string(&seed_file).unwrap(),
+            concat!(
+                "{\"v\":1,\"text\":\"first\",\"ts\":10}\n",
+                "{\"v\":1,\"text\":\"third\",\"ts\":20}\n",
+            ),
+            "the newest file first, the known and the command skipped, written oldest first"
+        );
+        let before = fs::read_to_string(&seed_file).unwrap();
+        assert_eq!(
+            seed(&root, &project, &sessions).unwrap(),
+            0,
+            "a seed is never regenerated"
+        );
+        assert_eq!(fs::read_to_string(&seed_file).unwrap(), before);
+        for dir in [root, project, sessions] {
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_hidden_prompt_is_not_seeded_and_an_untrusted_tombstone_file_waits() {
+        let root = temp("hidden-root");
+        let project = temp("hidden-project");
+        let sessions = temp("hidden-sessions");
+        fs::create_dir_all(&project).unwrap();
+        let mine = sessions.join(format!("--{}--", folder_marker(&project)));
+        fs::create_dir_all(&mine).unwrap();
+        fs::write(
+            mine.join("one.jsonl"),
+            transcript(&[("keep".to_string(), 10), ("drop".to_string(), 20)]),
+        )
+        .unwrap();
+
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("hidden.json"), "not json").unwrap();
+        assert_eq!(seed(&root, &project, &sessions).unwrap(), 0);
+        assert!(!store::project_dir(&root, &project).join(SEED).exists());
+
+        fs::write(
+            root.join("hidden.json"),
+            format!(
+                "[{}]",
+                serde_json::to_string(&identity::tombstone_key(&super::super::store::sha256_hex(
+                    identity::identity("drop").as_bytes()
+                )))
+                .unwrap()
+            ),
+        )
+        .unwrap();
+        assert_eq!(seed(&root, &project, &sessions).unwrap(), 1);
+        assert_eq!(
+            fs::read_to_string(store::project_dir(&root, &project).join(SEED)).unwrap(),
+            "{\"v\":1,\"text\":\"keep\",\"ts\":10}\n"
+        );
+        for dir in [root, project, sessions] {
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+}

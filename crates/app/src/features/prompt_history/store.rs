@@ -5,20 +5,22 @@
 //! alone; and nothing here fails a caller: a capture that cannot be written
 //! is dropped, as the extension drops it.
 
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use gentle_core::prompt_history::{identity, record};
+use gentle_core::prompt_history::{drain::Entry, identity, record};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
-use super::{policy, replace_private};
+use super::{init, policy, replace_private};
 
 const ROOT: &str = "history";
 const PROJECTS: &str = "projects";
 const REGISTRY: &str = "registry.json";
+const HIDDEN: &str = "hidden.json";
 
 /// The store's root and the preference's folder: the homes the backend
 /// runs with.
@@ -51,12 +53,27 @@ pub(super) fn capture(cwd: &Path, text: &str) {
     if !policy::resolve(&homes.config).enabled {
         return;
     }
-    let _ = append_capture(&homes.agent.join(ROOT), cwd, text, super::now_ms());
+    let _ = append_capture(
+        &homes.agent.join(ROOT),
+        cwd,
+        &homes.agent,
+        text,
+        super::now_ms(),
+    );
 }
 
 /// The folder's entry in the registry first, then one line in this app's
 /// own file for the folder.
-fn append_capture(root: &Path, cwd: &Path, text: &str, now_ms: u64) -> io::Result<()> {
+fn append_capture(
+    root: &Path,
+    cwd: &Path,
+    agent: &Path,
+    text: &str,
+    now_ms: u64,
+) -> io::Result<()> {
+    // What the extension's writer does before its first line: the legacy
+    // stores move once, the folder is seeded once.
+    init::before_capture(root, cwd, agent);
     ensure_registry_entry(root, cwd)?;
     let path = capture_file(&project_dir(root, cwd));
     append_line(&path, &record::capture_line(text, now_ms))
@@ -116,14 +133,14 @@ fn hash_path(cwd: &Path, chars: usize) -> String {
     sha256_hex(canonical.to_string_lossy().as_bytes())[..chars].to_string()
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
 }
 
-fn project_dir(root: &Path, cwd: &Path) -> PathBuf {
+pub(super) fn project_dir(root: &Path, cwd: &Path) -> PathBuf {
     root.join(PROJECTS).join(project_hash(cwd))
 }
 
@@ -189,6 +206,115 @@ fn json_text(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_default()
 }
 
+/// A store line as the extension writes an entry: `v`, `text`, then `ts` when it has one.
+pub(super) fn entry_line(v: f64, text: &str, ts: Option<f64>) -> String {
+    let mut line = String::from("{\"v\":");
+    line.push_str(&v.to_string());
+    line.push_str(",\"text\":");
+    line.push_str(&serde_json::to_string(text).unwrap_or_default());
+    if let Some(ts) = ts {
+        line.push_str(",\"ts\":");
+        line.push_str(&ts.to_string());
+    }
+    line.push_str("}\n");
+    line
+}
+
+/// The valid lines of a store file, oldest first; a file that cannot be
+/// read holds none.
+pub(super) fn read_records(path: &Path) -> Vec<record::Record> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .split('\n')
+        .filter_map(record::parse_line)
+        .collect()
+}
+
+/// One store file as the readers see it.
+pub(super) struct StoreFile {
+    pub(super) mtime_ms: f64,
+    pub(super) entries: Vec<Entry>,
+}
+
+/// A file's age in milliseconds; 0 when it cannot be known.
+pub(super) fn mtime_ms(path: &Path) -> f64 {
+    fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0.0, |age| age.as_secs_f64() * 1000.0)
+}
+
+/// The `*.jsonl` files of a folder, each with its valid lines, newest
+/// first by age.
+pub(super) fn list_files(dir: &Path) -> Vec<StoreFile> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<StoreFile> = entries
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .map(|path| StoreFile {
+            mtime_ms: mtime_ms(&path),
+            entries: read_entries(&path),
+        })
+        .collect();
+    files.sort_by(|a, b| {
+        b.mtime_ms
+            .partial_cmp(&a.mtime_ms)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    files
+}
+
+fn read_entries(path: &Path) -> Vec<Entry> {
+    read_records(path)
+        .into_iter()
+        .map(|parsed| Entry {
+            text: parsed.text,
+            ts: parsed.ts,
+        })
+        .collect()
+}
+
+/// `hidden.json`: the keys of deleted prompts, when the file can be trusted.
+pub(super) enum Hidden {
+    Trusted(HashSet<String>),
+    Untrusted,
+}
+
+/// A missing file is the empty set. One that cannot be read, or is not an
+/// array of strings, is untrusted: history stays closed until it is
+/// restored or removed, so a hidden prompt never resurfaces.
+pub(super) fn read_hidden(root: &Path) -> Hidden {
+    let raw = match fs::read_to_string(root.join(HIDDEN)) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Hidden::Trusted(HashSet::new()),
+        Err(_) => return Hidden::Untrusted,
+    };
+    let Ok(Value::Array(items)) = serde_json::from_str(&raw) else {
+        return Hidden::Untrusted;
+    };
+    Hidden::Trusted(
+        items
+            .into_iter()
+            .filter_map(|item| {
+                item.as_str()
+                    .filter(|key| !key.is_empty())
+                    .map(str::to_string)
+            })
+            .collect(),
+    )
+}
+
+/// Whether a tombstone hides `text`.
+pub(super) fn is_hidden(hidden: &HashSet<String>, text: &str) -> bool {
+    identity::is_hidden(hidden, text, |key| sha256_hex(key.as_bytes()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,9 +363,11 @@ mod tests {
     fn a_capture_names_the_folder_and_appends_one_private_line() {
         let root = temp("capture-root");
         let project = temp("capture-project");
+        let agent = temp("capture-agent");
+        fs::create_dir_all(&agent).unwrap();
         fs::create_dir_all(&project).unwrap();
-        append_capture(&root, &project, "Fix the test", 5).unwrap();
-        append_capture(&root, &project, "Ship it", 6).unwrap();
+        append_capture(&root, &project, &agent, "Fix the test", 5).unwrap();
+        append_capture(&root, &project, &agent, "Ship it", 6).unwrap();
         let dir = project_dir(&root, &project);
         let mut files: Vec<String> = fs::read_dir(&dir)
             .unwrap()
@@ -274,6 +402,7 @@ mod tests {
         }
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&project).unwrap();
+        fs::remove_dir_all(&agent).unwrap();
     }
 
     #[test]
