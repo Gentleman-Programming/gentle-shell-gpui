@@ -599,6 +599,7 @@ pub fn web_proxy_from_text(
         identity_header: text(identity_header),
         owner: text(owner),
         host: text(host).map(|host| host.to_ascii_lowercase()),
+        socket: None,
     };
     proxy.validate()?;
     Ok(proxy)

@@ -112,14 +112,18 @@ Options (run, start, install):
   --web-owner=LOGIN           The login that header must carry
   --web-host=NAME             The public host name your proxy serves it as
                               (phone-url prints https://NAME/<secret>/)
+  --web-socket=PATH           Listen on this Unix socket (owner only) instead
+                              of any TCP port, for a proxy in a container;
+                              needs --web-identity-header and --web-owner
+                              (not on Windows)
 
 Without --tailnet, the server listens on the tailnet when Gentle Shell Desktop
 on this machine switched it on (Configuration > Remote access > Reachable from
 the tailnet); it keeps that choice across restarts. Phone access is kept the
 same way (Configuration > Remote access > Phone access), in
 <server state>/web.json: install saves the --web, --web-bind,
---web-trusted-proxy, --web-identity-header, --web-owner and --web-host it is
-given there, not in the service's command line, so a later change in Gentle
+--web-trusted-proxy, --web-identity-header, --web-owner, --web-host and
+--web-socket it is given there, not in the service's command line, so a later change in Gentle
 Shell Desktop survives a restart; start passes them to the server it starts,
 which saves them, and changes nothing when a server already runs.
 

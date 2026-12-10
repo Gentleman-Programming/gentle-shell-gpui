@@ -8462,6 +8462,123 @@ fn a_failed_save_is_told_by_status_and_phone_url_while_phone_access_is_off() {
     assert!(scratch.command("stop").output().unwrap().status.success());
 }
 
+/// Phone access on a Unix socket for a proxy in a container: the socket
+/// file replaces a stale one, is owner only, lets in only the owner the
+/// proxy's header names, no TCP port listens, a change serves it again on
+/// the same socket, `phone-url` names it, and it is gone once stopped.
+#[test]
+fn phone_access_on_a_unix_socket_serves_the_proxy_and_no_tcp_port() {
+    use pi_rpc::remote::proxy::WebProxy;
+    use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+    let scratch = Scratch::new("websock");
+    let port = free_port();
+    let socket = scratch.0.join("phone.sock");
+    // A socket file a server that is gone left behind.
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    assert!(socket.exists());
+    let started = scratch
+        .command("start")
+        .args([
+            format!("--web={port}"),
+            format!("--web-socket={}", socket.display()),
+            "--web-identity-header=X-Auth-Email".into(),
+            "--web-owner=me@example.com".into(),
+            "--web-host=phone.example.com".into(),
+        ])
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    let proxy = WebProxy {
+        identity_header: Some("X-Auth-Email".into()),
+        owner: Some("me@example.com".into()),
+        host: Some("phone.example.com".into()),
+        socket: Some(socket.clone()),
+        ..WebProxy::default()
+    };
+    assert_eq!(
+        (web.on, web.error.clone(), web.proxy.clone()),
+        (true, None, proxy.clone())
+    );
+    let prefix = web.prefix;
+    let found = std::fs::symlink_metadata(&socket).unwrap();
+    assert!(found.file_type().is_socket());
+    assert_eq!(found.permissions().mode() & 0o777, 0o600);
+    // No TCP port at all.
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+    let ask = |header: &str| {
+        use std::io::{Read as _, Write as _};
+        let mut stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let request = format!("GET /{prefix}/ HTTP/1.1\r\nHost: phone.example.com\r\n{header}\r\n");
+        let _ = stream.write_all(request.as_bytes());
+        let mut answer = Vec::new();
+        let _ = stream.read_to_end(&mut answer);
+        let answer = String::from_utf8_lossy(&answer).into_owned();
+        answer.lines().next().unwrap_or_default().to_string()
+    };
+    assert!(ask("X-Auth-Email: me@example.com\r\n").contains(" 200"));
+    assert!(ask("X-Auth-Email: you@example.com\r\n").contains(" 403"));
+    assert!(ask("").contains(" 403"));
+
+    let url = scratch.command("phone-url").output().unwrap();
+    assert!(url.status.success(), "{url:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&url.stdout),
+        format!(
+            "Forward https://phone.example.com/{prefix}/ on your reverse proxy to \
+             unix:{socket} (path /{prefix}/)\n\
+             Then open https://phone.example.com/{prefix}/ on your phone, signed in through \
+             your proxy as the owner.\n",
+            socket = socket.display()
+        )
+    );
+
+    // Another owner while serving: on the same socket, the same prefix.
+    let other = WebProxy {
+        owner: Some("you@example.com".into()),
+        ..proxy.clone()
+    };
+    client.send(&relay::web_proxy(&other)).unwrap();
+    let web = web_of(&client);
+    assert_eq!(
+        (web.error, web.prefix.as_str(), web.proxy),
+        (None, prefix.as_str(), other)
+    );
+    assert!(ask("X-Auth-Email: you@example.com\r\n").contains(" 200"));
+    assert!(ask("X-Auth-Email: me@example.com\r\n").contains(" 403"));
+
+    // Something else there, or a program answering there: not served.
+    let file = scratch.0.join("file.sock");
+    std::fs::write(&file, "").unwrap();
+    let taken = scratch.0.join("taken.sock");
+    let _listening = std::os::unix::net::UnixListener::bind(&taken).unwrap();
+    for (path, why) in [
+        (&file, "exists and is not a socket"),
+        (&taken, "another program is listening there"),
+    ] {
+        let elsewhere = WebProxy {
+            socket: Some(path.clone()),
+            ..proxy.clone()
+        };
+        client.send(&relay::web_proxy(&elsewhere)).unwrap();
+        let error = web_of(&client).error.unwrap_or_default();
+        assert_eq!(error, format!("{}: {why}", path.display()));
+        assert!(path.exists());
+    }
+
+    // Back on its socket, then stopped: the file is gone.
+    client.send(&relay::web_proxy(&proxy)).unwrap();
+    assert_eq!(web_of(&client).error, None);
+    assert!(ask("X-Auth-Email: me@example.com\r\n").contains(" 200"));
+    assert!(scratch.command("stop").output().unwrap().status.success());
+    assert!(!socket.exists());
+}
+
 /// A stand-in `ssh` in `scratch`'s `bin` that notes each call in
 /// `bin/ssh.log` and fails, with the login shell the server reads its
 /// search PATH from: the `bin` folder.

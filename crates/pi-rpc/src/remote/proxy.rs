@@ -10,6 +10,7 @@
 
 use std::fmt;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use serde_json::{Value, json};
@@ -30,6 +31,10 @@ pub struct WebProxy {
     /// The name the proxy serves it as, let in as `Host` like the machine's
     /// own MagicDNS name; lowercase, without a port.
     pub host: Option<String>,
+    /// The Unix socket it listens on instead of any TCP port, for a proxy
+    /// in a container that has it mounted; a connection there is a trusted
+    /// proxy's. Not on Windows.
+    pub socket: Option<PathBuf>,
 }
 
 /// An IP address range: an address and how many leading bits count.
@@ -110,6 +115,17 @@ impl fmt::Display for Net {
 impl WebProxy {
     /// Why these settings can't be used together; none when they can.
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(socket) = &self.socket {
+            if cfg!(windows) {
+                return Err("a socket is not available on Windows".into());
+            }
+            if self.bind.is_some() {
+                return Err("a socket and a bind address can't go together; choose one".into());
+            }
+            if !socket.is_absolute() {
+                return Err("the socket path must be absolute".into());
+            }
+        }
         if let Some(bind) = self.bind {
             if bind.to_canonical().is_unspecified() {
                 return Err(
@@ -143,6 +159,9 @@ impl WebProxy {
         if !self.trusted.is_empty() && self.identity_header.is_none() {
             return Err("trusted proxies need an identity header and an owner".into());
         }
+        if self.socket.is_some() && self.identity_header.is_none() {
+            return Err("a socket needs an identity header and an owner".into());
+        }
         if let Some(host) = &self.host
             && !is_host_name(host)
         {
@@ -164,6 +183,7 @@ impl WebProxy {
             "identityHeader": self.identity_header,
             "owner": self.owner,
             "host": self.host,
+            "socket": self.socket.as_ref().map(|socket| socket.display().to_string()),
         })
     }
 
@@ -206,6 +226,7 @@ impl WebProxy {
             identity_header: text("identityHeader")?,
             owner: text("owner")?,
             host: text("host")?.map(|host| host.to_ascii_lowercase()),
+            socket: text("socket")?.map(PathBuf::from),
         };
         proxy.validate()?;
         Ok(proxy)
@@ -240,7 +261,75 @@ mod tests {
             identity_header: Some("Cf-Access-Authenticated-User-Email".into()),
             owner: Some("me@example.com".into()),
             host: Some("phone.example.com".into()),
+            socket: None,
         }
+    }
+
+    /// Behind a proxy in a container, reaching it through a socket file.
+    fn on_socket() -> WebProxy {
+        WebProxy {
+            identity_header: Some("X-Auth-Request-Email".into()),
+            owner: Some("me@example.com".into()),
+            host: Some("phone.example.com".into()),
+            socket: Some("/run/gentle/phone.sock".into()),
+            ..WebProxy::default()
+        }
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn a_socket_needs_an_absolute_path_an_identity_header_and_no_bind_address() {
+        assert_eq!(on_socket().validate(), Ok(()));
+        let wrong = |change: fn(&mut WebProxy)| {
+            let mut proxy = on_socket();
+            change(&mut proxy);
+            proxy.validate().unwrap_err()
+        };
+        assert_eq!(
+            wrong(|proxy| proxy.bind = Some("127.0.0.1".parse().unwrap())),
+            "a socket and a bind address can't go together; choose one"
+        );
+        assert_eq!(
+            wrong(|proxy| proxy.socket = Some("run/phone.sock".into())),
+            "the socket path must be absolute"
+        );
+        assert_eq!(
+            wrong(|proxy| {
+                proxy.identity_header = None;
+                proxy.owner = None;
+            }),
+            "a socket needs an identity header and an owner"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_socket_is_refused_on_windows() {
+        assert_eq!(
+            on_socket().validate(),
+            Err("a socket is not available on Windows".into())
+        );
+    }
+
+    #[test]
+    fn the_socket_goes_to_json_and_back() {
+        let value = on_socket().to_json();
+        assert_eq!(value["socket"], "/run/gentle/phone.sock");
+        assert_eq!(behind_proxy().to_json()["socket"], Value::Null);
+        #[cfg(not(windows))]
+        assert_eq!(WebProxy::from_json(&value), Ok(on_socket()));
+        // An empty path is no socket.
+        let mut empty = value.clone();
+        empty["socket"] = json!(" ");
+        assert_eq!(
+            WebProxy::from_json(&empty).map(|proxy| proxy.socket),
+            Ok(None)
+        );
+        empty["socket"] = json!(3);
+        assert_eq!(
+            WebProxy::from_json(&empty),
+            Err("socket must be text".into())
+        );
     }
 
     #[test]
@@ -386,6 +475,7 @@ mod tests {
                 "identityHeader": "Cf-Access-Authenticated-User-Email",
                 "owner": "me@example.com",
                 "host": "phone.example.com",
+                "socket": null,
             })
         );
         assert_eq!(WebProxy::from_json(&value), Ok(proxy));
