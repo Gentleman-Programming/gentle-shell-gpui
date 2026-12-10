@@ -352,6 +352,9 @@ impl FileView {
     /// The file's own notes and, with annotate on, the way to add one, above
     /// the diff.
     pub(super) fn render_file_notes(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.offers_notes() {
+            return None;
+        }
         let hook = self.notes.as_ref()?;
         let rel = &self.patch.as_ref()?.rel;
         let kinds = review::kinds(cx);
@@ -659,6 +662,41 @@ mod tests {
                 .update(cx, |v, cx| v.render_file_notes(cx))
                 .is_some()
         );
+        let _ = std::fs::remove_dir_all(&rig.root);
+        let _ = std::fs::remove_dir_all(&rig.data);
+    }
+
+    #[gpui::test]
+    fn file_notes_are_not_shown_inside_edit_here_and_come_back(cx: &mut TestAppContext) {
+        let Some((rig, cx)) = rig(cx, "notes-edit-here") else {
+            return;
+        };
+        rig.view.update(cx, |v, cx| v.set_annotate(true, cx));
+        cx.update(|window, cx| {
+            rig.view.update(cx, |v, cx| v.start_file_note(window, cx));
+        });
+        typed_save(&rig, cx, "file note");
+        let shown = |cx: &mut VisualTestContext| {
+            rig.view
+                .update(cx, |v, cx| v.render_file_notes(cx))
+                .is_some()
+        };
+        assert!(shown(cx), "the note shows above the diff");
+        cx.update(|window, cx| {
+            rig.view.update(cx, |v, cx| v.toggle_edit_here(window, cx));
+        });
+        cx.run_until_parked();
+        assert!(
+            rig.view
+                .read_with(cx, |v, _| matches!(v.body, super::super::Body::Compare(_))),
+            "in Edit here"
+        );
+        assert!(!shown(cx), "no file note inside Edit here");
+        cx.update(|window, cx| {
+            rig.view.update(cx, |v, cx| v.toggle_edit_here(window, cx));
+        });
+        cx.run_until_parked();
+        assert!(shown(cx), "the note is back after leaving");
         let _ = std::fs::remove_dir_all(&rig.root);
         let _ = std::fs::remove_dir_all(&rig.data);
     }

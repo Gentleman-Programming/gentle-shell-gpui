@@ -32,13 +32,18 @@ fn default_kinds_in(cx: &App) -> Vec<NoteKind> {
     ])
 }
 
+/// The kinds saved in the settings file at `path`; `None` when there are none
+/// (missing, invalid or empty), which follows the defaults.
+fn saved_kinds(path: &Path) -> Option<Vec<NoteKind>> {
+    themes::read_key(path, KINDS_KEY)
+        .map(|value| parse_kinds(Some(&value), &[]))
+        .filter(|kinds| !kinds.is_empty())
+}
+
 /// The kinds a note can have: the saved ones, else the defaults.
 pub fn kinds(cx: &mut App) -> Vec<NoteKind> {
     if !cx.has_global::<Kinds>() || !cx.global::<Kinds>().1 {
-        let saved = themes::store_path()
-            .and_then(|path| themes::read_key(&path, KINDS_KEY))
-            .map(|value| parse_kinds(Some(&value), &[]))
-            .filter(|kinds| !kinds.is_empty());
+        let saved = themes::store_path().and_then(|path| saved_kinds(&path));
         cx.set_global(Kinds(saved, true));
     }
     cx.global::<Kinds>()
@@ -88,6 +93,8 @@ impl ReviewNotes {
 
     /// [`Self::for_root`] keeping the notes in `dir`.
     pub fn for_root_in(root: &Path, dir: Option<PathBuf>, cx: &mut App) -> Entity<Self> {
+        // One model per repository, however its path is spelled.
+        let root = &root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         if let Some(found) = cx
             .try_global::<Registry>()
             .and_then(|r| r.0.get(root))
@@ -193,5 +200,76 @@ impl ReviewNotes {
             eprintln!("gentle-shell-gpui: could not save the review notes: {err}");
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use gentle_core::review_notes::{self, NoteKind, Side};
+    use gpui_kit::TestAppContext;
+
+    use super::{KINDS_KEY, NewNote, ReviewNotes, saved_kinds};
+    use crate::shared::themes;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("gs-rn-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[gpui::test]
+    fn two_spellings_of_one_repository_share_one_model(cx: &mut TestAppContext) {
+        let base = scratch("spellings");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let link = base.join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&repo, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&repo, &link).unwrap();
+        let data = base.join("data");
+        let (a, b) = cx.update(|cx| {
+            (
+                ReviewNotes::for_root_in(&repo, Some(data.clone()), cx),
+                ReviewNotes::for_root_in(&link, Some(data.clone()), cx),
+            )
+        });
+        assert_eq!(a.entity_id(), b.entity_id());
+        a.update(cx, |m, cx| {
+            m.add(
+                NewNote {
+                    path: None,
+                    side: Side::Modified,
+                    lines: None,
+                    kind: "Problem".into(),
+                    text: "shared".into(),
+                    source: None,
+                },
+                cx,
+            );
+        });
+        assert_eq!(b.read_with(cx, |m, _| m.notes().len()), 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn saved_kinds_read_back_and_bad_values_give_the_defaults() {
+        let dir = scratch("kinds");
+        let file = dir.join("settings.json");
+        let kinds = vec![NoteKind {
+            name: "Bug".into(),
+            color: "danger".into(),
+        }];
+        themes::write_key(&file, KINDS_KEY, review_notes::kinds_to_value(&kinds)).unwrap();
+        assert_eq!(saved_kinds(&file), Some(kinds));
+        for bad in [serde_json::json!([]), serde_json::json!("nope")] {
+            themes::write_key(&file, KINDS_KEY, bad).unwrap();
+            assert_eq!(saved_kinds(&file), None, "follows the defaults");
+        }
+        assert_eq!(saved_kinds(&dir.join("missing.json")), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
