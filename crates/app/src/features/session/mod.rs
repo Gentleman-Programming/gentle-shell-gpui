@@ -513,6 +513,8 @@ impl SessionView {
         // GPUI keeps decoded images until told to drop them.
         cx.on_release(|this, cx| {
             this.close_lent_voice();
+            // The session of this folder ends: its store is compacted.
+            crate::features::prompt_history::collect_garbage(this.cwd.clone(), cx).detach();
             this.image_cache.release_all(cx);
             for attachment in this.attachments.drain(..) {
                 attachment.image.remove_asset(cx);
