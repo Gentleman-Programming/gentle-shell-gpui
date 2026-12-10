@@ -12,6 +12,7 @@
 
 use gentle_core::remote_host::{RemoteHost, parse_listen, parse_port, parse_reach};
 use gentle_core::remote_machines::{HostOffer, NewMachine, THIS_MACHINE};
+use gentle_core::remote_tab_close::RemoteTabClose;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -22,8 +23,9 @@ use gpui_kit::*;
 use pi_rpc::remote::relay::{NotifyChannel, NtfySetting};
 
 use super::SettingsView;
-use super::layout::{control, field, section, setting, stacked};
+use super::layout::{control, field, section, section_described, setting, stacked};
 use crate::features::remote;
+use crate::features::workspace::remote_close;
 use crate::shared::{language, qr, ui};
 
 /// The fields a person types into, in the order shown.
@@ -79,6 +81,15 @@ impl Field {
                 ..setting
             },
         })
+    }
+}
+
+/// The catalog key of a choice's label.
+fn close_choice_label(choice: RemoteTabClose) -> &'static str {
+    match choice {
+        RemoteTabClose::Ask => "settings.remote.close_tab.choice_ask",
+        RemoteTabClose::End => "settings.remote.close_tab.choice_end",
+        RemoteTabClose::Leave => "settings.remote.close_tab.choice_leave",
     }
 }
 
@@ -213,6 +224,33 @@ impl RemoteUi {
 }
 
 impl SettingsView {
+    /// How closing a tab whose agent runs on another machine ends or leaves
+    /// it there: ask every time, end it there, or leave it running.
+    pub(super) fn remote_close_section(&self, cx: &mut Context<Self>) -> Div {
+        let choice = remote_close::choice(cx);
+        let labels: Vec<String> = RemoteTabClose::ALL
+            .iter()
+            .map(|choice| language::text(cx, close_choice_label(*choice)))
+            .collect();
+        let now = language::text(cx, "settings.remote.close_tab.now")
+            .replace("{}", &language::text(cx, close_choice_label(choice)));
+        section_described(
+            IconName::X,
+            language::text(cx, "settings.remote.close_tab.title"),
+            language::text(cx, "settings.remote.close_tab.description"),
+        )
+        .child(div().pt_2().child(ui::segmented(
+            "remote-close-tab",
+            &labels,
+            RemoteTabClose::ALL.iter().position(|each| *each == choice),
+            cx.listener(|_, index: &usize, _, cx| {
+                remote_close::set_choice(RemoteTabClose::ALL[*index], cx);
+                cx.notify();
+            }),
+        )))
+        .child(div().pt_2().text_xs().text_color(ui::muted()).child(now))
+    }
+
     /// Open on Remote access (the title bar's Host chip, the sidebar).
     pub(crate) fn show_remote_access(&mut self, cx: &mut Context<Self>) {
         self.navigate_to(super::navigation::SettingsPage::RemoteAccess, cx);
