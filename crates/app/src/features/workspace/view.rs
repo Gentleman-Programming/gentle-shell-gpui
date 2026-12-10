@@ -60,10 +60,13 @@ impl Workspace {
             .unwrap_or_default()
     }
 
-    /// The shown workspace's chip; none while no workspace is open.
-    pub(super) fn render_workspace_chip(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let space = self.space()?;
-        let name = space.name.clone();
+    /// The workspace and machine selector stays available with no workspace open.
+    pub(super) fn render_workspace_chip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let space = self.space();
+        let name = space.map_or_else(
+            || language::text(cx, "workspace.chip.empty"),
+            |space| space.name.clone(),
+        );
         // Agents in the other workspaces: a dot here, details in the switcher.
         let elsewhere = self.elsewhere_activity();
         let (tip, dot) = if elsewhere.needs_you > 0 {
@@ -79,38 +82,43 @@ impl Workspace {
         } else {
             (language::text(cx, "workspace.chip.switch"), None)
         };
-        let tip = ui::with_action_keys(&tip, &OpenWorkspaces, None, cx);
-        Some(
-            h_flex()
-                .id("workspace-chip")
-                .h(rems(TITLE_ITEM / 16.))
-                .pl(rems(5. / 16.))
-                .pr(rems(6. / 16.))
-                .gap(rems(7. / 16.))
-                .flex_none()
-                // Same shape and hover as a tab, with a lighter backing than the
-                // active tab's: it labels the workspace (as in Tern) without
-                // competing with it, and stays readable over a see-through
-                // window or a busy backdrop.
-                .rounded(rems(8. / 16.))
-                .border_1()
-                .border_color(ui::border().opacity(0.6))
-                .bg(ui::popover_bg().opacity(0.55))
-                .text_size(rems(12.5 / 16.))
-                .cursor_pointer()
-                .hover(|s| s.bg(ui::popover_bg().opacity(0.8)))
-                .when(!self.popups_open(), |chip| {
-                    chip.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                })
-                // Keep clicks on the chip from turning into window drags: `occlude`
-                // hides the title bar's drag area from Windows' hit test, and
-                // stopping the mouse-down keeps TitleBar from starting a move.
-                .occlude()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                    this.open_workspace_selector(event.position(), window, cx)
-                }))
-                .on_mouse_down(
+        let tip = if space.is_some() {
+            ui::with_action_keys(&tip, &OpenWorkspaces, None, cx)
+        } else {
+            name.clone().into()
+        };
+        h_flex()
+            .id("workspace-chip")
+            .debug_selector(|| "workspace-chip".into())
+            .h(rems(TITLE_ITEM / 16.))
+            .pl(rems(5. / 16.))
+            .pr(rems(6. / 16.))
+            .gap(rems(7. / 16.))
+            .flex_none()
+            // Same shape and hover as a tab, with a lighter backing than the
+            // active tab's: it labels the workspace (as in Tern) without
+            // competing with it, and stays readable over a see-through
+            // window or a busy backdrop.
+            .rounded(rems(8. / 16.))
+            .border_1()
+            .border_color(ui::border().opacity(0.6))
+            .bg(ui::popover_bg().opacity(0.55))
+            .text_size(rems(12.5 / 16.))
+            .cursor_pointer()
+            .hover(|s| s.bg(ui::popover_bg().opacity(0.8)))
+            .when(!self.popups_open(), |chip| {
+                chip.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            })
+            // Keep clicks on the chip from turning into window drags: `occlude`
+            // hides the title bar's drag area from Windows' hit test, and
+            // stopping the mouse-down keeps TitleBar from starting a move.
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                this.open_workspace_selector(event.position(), window, cx)
+            }))
+            .when_some(space, |chip, space| {
+                chip.on_mouse_down(
                     MouseButton::Right,
                     cx.listener(|this, event: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
@@ -124,41 +132,46 @@ impl Workspace {
                     }),
                 )
                 .child(workspace_avatar(&Mark::of(space)))
-                .map(|chip| {
-                    if self.renaming_workspace(self.current, WorkspaceMenuSource::Chip) {
-                        chip.child(
-                            div()
-                                .w(rems(160. / 16.))
-                                .child(self.workspace_rename_input(cx)),
-                        )
-                    } else {
-                        chip.child(
-                            div()
-                                .max_w(rems(160. / 16.))
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ui::fg())
-                                .child(name),
-                        )
-                    }
-                })
-                .when_some(dot, |d, color| {
-                    d.child(
+            })
+            .when(space.is_none(), |chip| {
+                chip.child(Icon::new(IconName::Folder).xsmall().text_color(ui::muted()))
+            })
+            .map(|chip| {
+                if space.is_some()
+                    && self.renaming_workspace(self.current, WorkspaceMenuSource::Chip)
+                {
+                    chip.child(
                         div()
-                            .size(rems(6. / 16.))
-                            .flex_none()
-                            .rounded_full()
-                            .bg(color),
+                            .w(rems(160. / 16.))
+                            .child(self.workspace_rename_input(cx)),
                     )
-                })
-                .child(
-                    Icon::new(IconName::ChevronDown)
-                        .xsmall()
-                        .text_color(ui::faint()),
-                ),
-        )
+                } else {
+                    chip.child(
+                        div()
+                            .max_w(rems(160. / 16.))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ui::fg())
+                            .child(name),
+                    )
+                }
+            })
+            .when_some(dot, |d, color| {
+                d.child(
+                    div()
+                        .size(rems(6. / 16.))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(color),
+                )
+            })
+            .child(
+                Icon::new(IconName::ChevronDown)
+                    .xsmall()
+                    .text_color(ui::faint()),
+            )
     }
 
     pub(super) fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1310,6 +1323,7 @@ pub(super) mod tests {
                         tabs_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
                         files_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
                         badge_picker: None,
+                        bots: Default::default(),
                         open_menu: None,
                         workspace_rename: None,
                         tab_selection: None,
@@ -1352,6 +1366,140 @@ pub(super) mod tests {
             workspace,
             gpui_kit::VisualTestContext::from_window(window_handle, cx),
         )
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn review_changes_opens_from_the_composer_during_a_turn(cx: &mut TestAppContext) {
+        use crate::features::git::{self, Folder};
+        use crate::features::session::InertTestBackend;
+        use gpui_kit::{Modifiers, VisualTestContext, px, size};
+        use std::time::{Duration, Instant};
+
+        if isolated(
+            "features::workspace::view::tests::review_changes_opens_from_the_composer_during_a_turn",
+        ) {
+            return;
+        }
+        // The isolated workspace's PATH contains only fixtures. Supply Git
+        // without enabling login profiles or exposing other launchers.
+        std::os::unix::fs::symlink("/usr/bin/git", std::env::temp_dir().join("git")).unwrap();
+        let repo = crate::TestDir::new();
+        let root = Folder::here(dunce::canonicalize(&repo.0).unwrap());
+        let git = |args: &[&str]| {
+            let mut command = vec!["-c", "core.hooksPath=.git/hooks"];
+            command.extend_from_slice(args);
+            git::run(&root, &command).unwrap()
+        };
+        git(&["init", "-q", "-b", "main", "--template="]);
+        for path in ["a.rs", "b.rs", "c.rs"] {
+            std::fs::write(root.join(path), "fn before() {}\n").unwrap();
+        }
+        git(&["add", "--", "a.rs", "b.rs", "c.rs"]);
+        git(&[
+            "-c",
+            "user.name=Review test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "Initial files",
+        ]);
+
+        let script = r#"
+for path in a.rs b.rs c.rs; do printf 'fn after() {}\n' > "$path"; done
+printf '%s\n' '{"type":"agent_start"}' \
+    '{"type":"tool_execution_start","toolCallId":"edit","toolName":"write","args":{"path":"a.rs"}}' \
+    '{"type":"tool_execution_end","toolCallId":"edit"}'
+exec /bin/cat >/dev/null
+"#;
+        let spec = pi_rpc::LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            cwd: root.to_path_buf(),
+            env: Vec::new(),
+            launcher: "/bin/sh".into(),
+            bundled: None,
+        };
+        cx.executor().allow_parking();
+        let (workspace, mut cx) = workspace_window(cx);
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        let session = cx.update(|window, cx| {
+            cx.set_reduce_motion(true);
+            cx.set_global(InertTestBackend(Default::default()));
+            window.activate_window();
+            workspace.update(cx, |ws, cx| {
+                ws.open_tab(PaneKind::Agent, root.to_path_buf(), None, None, window, cx);
+                assert!(ws.overlay.is_none());
+                ws.active_session().expect("local agent tab")
+            })
+        });
+        session.update_in(&mut cx, |view, window, cx| {
+            view.start_stand_in(&spec, window, cx)
+        });
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                _ = window.draw(cx);
+            });
+        };
+        // The stand-in's JSONL and resulting Git read arrive asynchronously.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let at = loop {
+            draw(&mut cx);
+            if let Some(chip) = cx.debug_bounds("review-changes") {
+                break chip.center();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "dirty repository's Review changes chip did not appear"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(session.read_with(&cx, |view, _| view.is_running()));
+        cx.simulate_click(at, Modifiers::none());
+        draw(&mut cx);
+        let review = workspace.read_with(&cx, |ws, _| match &ws.overlay {
+            Some((super::super::Overlay::Review(view), _)) => view.clone(),
+            _ => panic!("the composer click should open the review overlay"),
+        });
+        let shown = |cx: &VisualTestContext, path: &str| {
+            review.read_with(cx, |review, _| {
+                assert_eq!(review.shown_diff(), Some(root.join(path).as_path()));
+            });
+        };
+        shown(&cx, "a.rs");
+        let c = cx.debug_bounds("change-Unstaged-c.rs").expect("c.rs row");
+        cx.simulate_click(c.center(), Modifiers::none());
+        draw(&mut cx);
+        shown(&cx, "c.rs");
+
+        let a = cx.debug_bounds("change-Unstaged-a.rs").expect("a.rs row");
+        cx.simulate_mouse_move(a.center(), None, Modifiers::none());
+        draw(&mut cx);
+        assert!(cx.debug_bounds("change-Unstaged-a.rs-actions").is_some());
+        assert!(cx.debug_bounds("change-Unstaged-b.rs-actions").is_none());
+
+        // A refresh moves another row under the motionless pointer and
+        // changes the count, but must keep the selected file's diff.
+        git(&["add", "--", "a.rs"]);
+        std::fs::write(root.join("d.rs"), "fn added() {}\n").unwrap();
+        cx.executor().advance_clock(Duration::from_secs(3));
+        draw(&mut cx);
+        draw(&mut cx);
+        assert!(cx.debug_bounds("change-Staged-a.rs").is_some());
+        assert!(cx.debug_bounds("change-Untracked-d.rs").is_some());
+        assert!(cx.debug_bounds("change-Unstaged-b.rs-actions").is_some());
+        shown(&cx, "c.rs");
+
+        let b = cx.debug_bounds("change-Unstaged-b.rs").expect("b.rs row");
+        cx.simulate_click(b.center(), Modifiers::none());
+        draw(&mut cx);
+        shown(&cx, "b.rs");
+        assert!(session.read_with(&cx, |view, _| view.is_running()));
+        assert!(session.read_with(&cx, |view, _| view.shutdown_backend()));
     }
 
     /// The workspace's own root focus handle keeps the window-level
@@ -2120,6 +2268,7 @@ pub(super) mod tests {
                             sidebar_compact: false,
                             tabs_sidebar_hidden: false,
                             badge_picker: None,
+                            bots: Default::default(),
                             open_menu: None,
                             workspace_rename: None,
                             tab_selection: None,

@@ -784,6 +784,7 @@ impl SessionView {
         Some(
             h_flex()
                 .id("review-changes")
+                .debug_selector(|| "review-changes".into())
                 .flex_none()
                 // The box of an xsmall ghost button, as its neighbours.
                 .h_5()
