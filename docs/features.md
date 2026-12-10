@@ -135,14 +135,14 @@ To keep Ctrl for terminals and the composer altogether, **Configuration → Keyb
 
 ### Panes the agent opens — Ask for a terminal beside you
 
-Ask the agent to "open a terminal beside us", "start another agent below" or "run the dev server in a pane" and it splits the pane that shows your conversation: a terminal (running the command, if you asked for one) or another agent, in the folder you're working in, on the agent's own machine. Your tab and focus stay where they are.
+Ask the agent to "open a terminal beside us", "start another agent below" or "run the dev server in a pane" and it splits the pane that shows your conversation: a terminal (running the command, if you asked for one) or another agent, in the folder you're working in, on the agent's own machine. When you ask, it can also list the panes of its tab, read what a terminal printed, wait for a server to come up, type a command or keys (Ctrl+C) into a terminal, and close a pane. Your tab and focus stay where they are.
 
 <details>
 <summary><kbd>More</kbd> <strong>How the agent does it</strong></summary>
 
 <br>
 
-The agent runs `gentle-pane split --terminal` or `--agent`, which the server that starts the agent teaches it, on this computer or another one; you don't have to name the command. Say where ("on the right", "below") to choose the side, otherwise the app picks one that fits; when nothing fits, the new pane gets a tab of its own in the same workspace. The pane opens even if the conversation's tab isn't the one shown. A command it passes runs once in the new terminal, without asking. On a remote machine's tab the terminal or agent opens on that machine (a terminal needs its server to offer terminals: Linux or macOS). Agents running in WSL or through a command backend can't do this yet. Details in [Remote work](remote.md#panes-an-agent-opens-gentle-pane).
+The agent runs `gentle-pane` (`split`, `list`, `read`, `wait`, `run`, `keys`, `close`), which the server that starts the agent teaches it, on this computer or another one; you don't have to name the commands. Say where ("on the right", "below") to choose the side, otherwise the app picks one that fits; when nothing fits, the new pane gets a tab of its own in the same workspace. The pane opens even if the conversation's tab isn't the one shown. A command it passes runs once in the new terminal, without asking. It reaches every terminal and agent pane of the conversation's tab, including terminals you opened there: it can read what they print and type into them without asking, and close any of them but its own pane, as its × does. Panes in other tabs are out of its reach. On a remote machine's tab the terminal or agent opens on that machine (a terminal needs its server to offer terminals: Linux or macOS). Agents running in WSL or through a command backend can't do this yet. Details in [Remote work](remote.md#panes-an-agent-opens-and-controls-gentle-pane).
 
 </details>
 
