@@ -6,14 +6,14 @@
 //! is dropped, as the extension drops it.
 
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use gentle_core::prompt_history::{
     drain::{self, Entry},
-    identity, record,
+    gc, identity, record,
     selector::Scope,
 };
 use serde_json::Value;
@@ -63,7 +63,7 @@ fn append_capture(
 
 /// This app's own file for the folder, named once per launch: starting the
 /// app must not litter files, so the first capture creates it.
-fn capture_file(dir: &Path) -> PathBuf {
+pub(super) fn capture_file(dir: &Path) -> PathBuf {
     static LAUNCH_MS: OnceLock<u64> = OnceLock::new();
     let launch = LAUNCH_MS.get_or_init(super::now_ms);
     dir.join(format!("capture-{}-{launch}.jsonl", std::process::id()))
@@ -522,6 +522,191 @@ pub(super) fn is_hidden(hidden: &HashSet<String>, text: &str) -> bool {
     identity::is_hidden(hidden, text, |key| sha256_hex(key.as_bytes()))
 }
 
+/// What a compaction of a folder's files did: how many files merged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Compacted {
+    pub merged: usize,
+}
+
+/// Compact the store of the folder at `cwd` as the extension does when a
+/// session of that folder ends (`store.ts`): past the thresholds, the
+/// oldest files beyond the newest [`gc::KEEP_NEWEST`] merge into one
+/// `compact-<pid>-<ms>.jsonl`, oldest first, without the hidden prompts and
+/// with a malformed line as it was; the seed and the writer's own file
+/// `own` never merge. Nothing happens below the thresholds, with fewer
+/// than two files to merge, or while the hide list cannot be trusted;
+/// nothing here fails a caller.
+pub(super) fn compact(root: &Path, cwd: &Path, own: &Path) -> Compacted {
+    let dir = project_dir(root, cwd);
+    let Ok(paths) = jsonl_files(&dir) else {
+        return Compacted::default();
+    };
+    let files: Vec<StoreFile> = paths.iter().map(|path| read_file(path)).collect();
+    let entries: usize = files.iter().map(|file| file.entries.len()).sum();
+    if !gc::triggered(files.len(), entries, gc::FILE_THRESHOLD, gc::LINE_THRESHOLD) {
+        return Compacted::default();
+    }
+    let Hidden::Trusted(hidden) = read_hidden(root) else {
+        return Compacted::default();
+    };
+    let seed = dir.join(init::SEED);
+    let names: Vec<String> = paths
+        .iter()
+        .map(|path| {
+            path.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    let stats: Vec<gc::FileStat<'_>> = files
+        .iter()
+        .zip(&paths)
+        .zip(&names)
+        .map(|((file, path), name)| gc::FileStat {
+            name,
+            key: drain::file_sort_key(&file.entries, file.mtime_ms),
+            entries: file.entries.len(),
+            keep: *path == seed || *path == *own,
+        })
+        .collect();
+    let tail = gc::merge_tail(&stats, gc::KEEP_NEWEST);
+    if tail.len() < 2 {
+        return Compacted::default();
+    }
+    let tail: Vec<PathBuf> = tail.iter().map(|file| dir.join(file.name)).collect();
+    Compacted {
+        merged: compact_files(&dir, tail, &hidden),
+    }
+}
+
+/// Merge the claimed files into one compact file, oldest first. A claim
+/// is a file under its `gc` name, which every reader still drains while
+/// it lasts; a file that cannot be opened or claimed is left alone.
+fn compact_files(dir: &Path, tail: Vec<PathBuf>, hidden: &HashSet<String>) -> usize {
+    let stamp = format!("{}-{}", std::process::id(), super::now_ms());
+    let mut claimed = Vec::new();
+    for path in tail {
+        let Ok(old) = fs::File::open(&path) else {
+            continue;
+        };
+        let claim = sibling(&path, format!(".gc-{stamp}.jsonl"));
+        if fs::rename(&path, &claim).is_err() {
+            continue;
+        }
+        claimed.push((claim, old));
+    }
+    if claimed.is_empty() {
+        return 0;
+    }
+    let compact = dir.join(format!("compact-{stamp}.jsonl"));
+    let mut merged = String::new();
+    let mut consumed = Vec::with_capacity(claimed.len());
+    for (_, old) in &claimed {
+        let Ok(snapshot) = read_all(old, 0) else {
+            return 0;
+        };
+        let complete = last_line_end(&snapshot);
+        merged.push_str(&keep_visible_lines(
+            &String::from_utf8_lossy(&snapshot[..complete]),
+            hidden,
+        ));
+        consumed.push(complete);
+    }
+    if replace_private(&compact, &merged).is_err() {
+        return 0;
+    }
+    for ((claim, old), used) in claimed.iter().zip(&mut consumed) {
+        let carried = carry_complete_lines(old, used, &compact, hidden).is_ok()
+            && fs::remove_file(claim).is_ok();
+        if !carried {
+            continue;
+        }
+        carry_over(old, *used, &compact, claim, hidden);
+    }
+    claimed.len()
+}
+
+/// Lines appended to the claimed file since its snapshot, the complete
+/// ones, go into the compact file; `used` moves past them.
+fn carry_complete_lines(
+    old: &File,
+    used: &mut usize,
+    compact: &Path,
+    hidden: &HashSet<String>,
+) -> io::Result<()> {
+    let late = read_all(old, *used as u64)?;
+    let complete = last_line_end(&late);
+    if complete == 0 {
+        return Ok(());
+    }
+    let kept = keep_visible_lines(&String::from_utf8_lossy(&late[..complete]), hidden);
+    append_bytes(compact, kept.as_bytes())?;
+    *used += complete;
+    Ok(())
+}
+
+/// What was appended after the last complete line a carry took: into the
+/// compact file with a newline of its own, or back under the claim's name
+/// when that fails, so nothing of it is lost.
+fn carry_over(old: &File, used: usize, compact: &Path, claim: &Path, hidden: &HashSet<String>) {
+    let Ok(late) = read_all(old, used as u64) else {
+        return;
+    };
+    if late.is_empty() {
+        return;
+    }
+    let mut text = String::from_utf8_lossy(&late).into_owned();
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    if append_bytes(compact, keep_visible_lines(&text, hidden).as_bytes()).is_err() {
+        let _ = super::write_new_private(claim, &late);
+    }
+}
+
+/// The lines of `text` worth keeping, each with its newline: a malformed
+/// line as it was, a hidden prompt not at all.
+fn keep_visible_lines(text: &str, hidden: &HashSet<String>) -> String {
+    let mut kept = String::new();
+    for line in text.split('\n') {
+        if line.is_empty() {
+            continue;
+        }
+        if record::parse_line(line).is_some_and(|parsed| is_hidden(hidden, &parsed.text)) {
+            continue;
+        }
+        kept.push_str(line);
+        kept.push('\n');
+    }
+    kept
+}
+
+/// The rest of the file from `at`, through a handle that keeps reading
+/// the inode it opened.
+fn read_all(from: &File, at: u64) -> io::Result<Vec<u8>> {
+    let mut reader = from;
+    reader.seek(SeekFrom::Start(at))?;
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Where the last complete line of `bytes` ends.
+fn last_line_end(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |at| at + 1)
+}
+
+/// The file beside `path` whose name is its name and `suffix".
+fn sibling(path: &Path, suffix: impl AsRef<std::ffi::OsStr>) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -822,6 +1007,157 @@ mod tests {
             fs::read_to_string(root.join(HIDDEN)).unwrap(),
             "{not an array",
             "an untrusted file is never rewritten"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_folder_past_the_thresholds_is_compacted_oldest_first() {
+        let root = temp("gc-root");
+        fs::create_dir_all(&root).unwrap();
+        let cwd = temp("gc-cwd");
+        let dir = project_dir(&root, &cwd);
+        fs::create_dir_all(&dir).unwrap();
+        let own = capture_file(&dir);
+        fs::write(&own, entry_line(1.0, "mine", Some(9000.0))).unwrap();
+        fs::write(dir.join(init::SEED), "seeded").unwrap();
+        for n in 0..52 {
+            let mut lines = entry_line(1.0, &format!("prompt {n:02}"), Some(n as f64 + 1.0));
+            if n == 3 {
+                lines.push_str(&entry_line(1.0, "Hidden one", Some(0.5)));
+            }
+            if n == 5 {
+                lines.push_str("not json\n");
+            }
+            fs::write(dir.join(format!("capture-{n:02}.jsonl")), lines).unwrap();
+        }
+        fs::write(
+            root.join(HIDDEN),
+            serde_json::to_string(&["hidden one"]).unwrap(),
+        )
+        .unwrap();
+
+        let compacted = compact(&root, &cwd, &own);
+
+        assert_eq!(compacted.merged, 42, "the oldest beyond the newest ten");
+        let names: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names.len(),
+            13,
+            "ten kept, the seed, the own file, one compact file"
+        );
+        assert!(
+            names.iter().all(|name| !name.contains(".gc-")),
+            "no claim is left"
+        );
+        assert!(names.iter().any(|name| name == "seed.jsonl"));
+        assert!(
+            names
+                .iter()
+                .any(|name| name == own.file_name().unwrap().to_str().unwrap())
+        );
+        for n in 0..42 {
+            assert!(
+                !names
+                    .iter()
+                    .any(|name| *name == format!("capture-{n:02}.jsonl"))
+            );
+        }
+        for n in 42..52 {
+            assert!(
+                names
+                    .iter()
+                    .any(|name| *name == format!("capture-{n:02}.jsonl"))
+            );
+        }
+        let compact_name = names
+            .iter()
+            .find(|name| name.starts_with("compact-"))
+            .unwrap();
+        let text = fs::read_to_string(dir.join(compact_name)).unwrap();
+        let first = entry_line(1.0, "prompt 00", Some(1.0));
+        let last = entry_line(1.0, "prompt 41", Some(42.0));
+        assert!(text.starts_with(&first), "oldest first");
+        assert!(text.ends_with(&last), "the newest merged last");
+        assert!(!text.contains("prompt 42"));
+        assert!(
+            !text.contains("Hidden one"),
+            "a hidden prompt is not carried over"
+        );
+        assert!(
+            text.contains("not json\n"),
+            "a malformed line is kept as it was"
+        );
+        for dir in [root, cwd] {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn below_the_thresholds_or_with_an_untrusted_hide_list_nothing_moves() {
+        let root = temp("quiet-root");
+        fs::create_dir_all(&root).unwrap();
+        let cwd = temp("quiet-cwd");
+        let dir = project_dir(&root, &cwd);
+        fs::create_dir_all(&dir).unwrap();
+        for n in 0..3 {
+            fs::write(
+                dir.join(format!("capture-{n}.jsonl")),
+                entry_line(1.0, &format!("prompt {n}"), Some(n as f64 + 1.0)),
+            )
+            .unwrap();
+        }
+        let own = capture_file(&dir);
+
+        assert_eq!(compact(&root, &cwd, &own).merged, 0);
+
+        fs::write(root.join(HIDDEN), "{not an array").unwrap();
+        for n in 3..60 {
+            fs::write(
+                dir.join(format!("capture-{n}.jsonl")),
+                entry_line(1.0, &format!("prompt {n}"), Some(n as f64 + 1.0)),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            compact(&root, &cwd, &own).merged,
+            0,
+            "untrusted: nothing moves"
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 60);
+        for dir in [root, cwd] {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn late_complete_lines_are_carried_and_a_torn_tail_is_kept_as_it_was() {
+        let root = temp("late-root");
+        fs::create_dir_all(&root).unwrap();
+        let claimed = root.join("capture.jsonl");
+        let head = [
+            entry_line(1.0, "first", Some(1.0)),
+            entry_line(1.0, "second", Some(2.0)),
+        ]
+        .concat();
+        let late = [entry_line(1.0, "late", Some(3.0)), "{torn".to_string()].concat();
+        fs::write(&claimed, [head.as_str(), late.as_str()].concat()).unwrap();
+        let compact = root.join("compact.jsonl");
+        fs::write(&compact, &head).unwrap();
+        let hidden = HashSet::new();
+        let old = fs::File::open(&claimed).unwrap();
+        let mut used = head.len();
+
+        carry_complete_lines(&old, &mut used, &compact, &hidden).unwrap();
+        carry_over(&old, used, &compact, &claimed, &hidden);
+
+        assert_eq!(
+            fs::read_to_string(&compact).unwrap(),
+            [head.as_str(), late.as_str(), "\n"].concat()
         );
         fs::remove_dir_all(&root).unwrap();
     }
