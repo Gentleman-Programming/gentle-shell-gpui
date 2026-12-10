@@ -17,25 +17,9 @@ use sha2::{Digest as _, Sha256};
 
 use super::{init, policy, replace_private};
 
-const ROOT: &str = "history";
 const PROJECTS: &str = "projects";
 const REGISTRY: &str = "registry.json";
 const HIDDEN: &str = "hidden.json";
-
-/// The store's root and the preference's folder: the homes the backend
-/// runs with.
-struct Homes {
-    agent: PathBuf,
-    config: PathBuf,
-}
-
-fn homes() -> Homes {
-    let homes = pi_rpc::resolve_homes();
-    Homes {
-        agent: homes.agent,
-        config: homes.config,
-    }
-}
 
 /// What the store takes: a prompt with text, not a `/command`.
 fn worth_capturing(text: &str) -> bool {
@@ -49,17 +33,11 @@ pub(super) fn capture(cwd: &Path, text: &str) {
     if !worth_capturing(text) {
         return;
     }
-    let homes = homes();
-    if !policy::resolve(&homes.config).enabled {
+    let roots = super::roots::resolve();
+    if !policy::resolve(&roots.config).enabled {
         return;
     }
-    let _ = append_capture(
-        &homes.agent.join(ROOT),
-        cwd,
-        &homes.agent,
-        text,
-        super::now_ms(),
-    );
+    let _ = append_capture(&roots.store, cwd, &roots.agent, text, super::now_ms());
 }
 
 /// The folder's entry in the registry first, then one line in this app's
