@@ -14,7 +14,7 @@ use gentle_core::prompt_history::{
 };
 
 use super::{
-    init, roots,
+    init, policy, roots,
     store::{self, Hidden},
 };
 
@@ -98,6 +98,23 @@ pub(super) fn delete_from(root: &Path, scope: Scope, cwd: &Path, text: &str) -> 
         failed: swept.failed,
         hidden,
     }
+}
+
+/// Compact the store of `cwd`, as the extension does when a session of
+/// that folder ends: only while capture is on.
+pub(super) fn compact(cwd: &Path) -> usize {
+    let roots = roots::resolve();
+    let on = policy::resolve(&roots.config).enabled;
+    compact_in(&roots.store, cwd, on).merged
+}
+
+/// The same over a store of its own.
+pub(super) fn compact_in(root: &Path, cwd: &Path, on: bool) -> store::Compacted {
+    if !on {
+        return store::Compacted::default();
+    }
+    let own = store::capture_file(&store::project_dir(root, cwd));
+    store::compact(root, cwd, &own)
 }
 
 #[cfg(test)]
@@ -261,6 +278,28 @@ mod tests {
             delete_from(&root, Scope::Project, &cwd, "never sent"),
             Deleted::Absent
         );
+        for dir in [root, agent, cwd] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_store_is_compacted_only_while_capture_is_on() {
+        let root = temp("gc-root");
+        let agent = temp("gc-agent");
+        let cwd = temp("gc-cwd");
+        let dir = store::project_dir(&root, &cwd);
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in 0..60 {
+            std::fs::write(
+                dir.join(format!("capture-{n}.jsonl")),
+                store::entry_line(1.0, &format!("prompt {n}"), Some(n as f64 + 1.0)),
+            )
+            .unwrap();
+        }
+
+        assert_eq!(compact_in(&root, &cwd, false).merged, 0);
+        assert_eq!(compact_in(&root, &cwd, true).merged, 50);
         for dir in [root, agent, cwd] {
             std::fs::remove_dir_all(dir).unwrap();
         }
