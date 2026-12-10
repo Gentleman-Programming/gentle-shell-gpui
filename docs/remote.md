@@ -407,6 +407,9 @@ sequenceDiagram
 | `no pane <id> in this tab` | No pane with that id in the agent's tab (it closed, moved to another tab, or never was). |
 | `<id> is not a terminal` | `read`, `wait`, `run` or `keys` on an agent or another kind of pane. |
 | `an agent can't close its own pane` | `close` named the agent's own pane. |
+| `the person was asked to confirm closing <id>` | Closing it needs a confirmation (an agent at work, unsaved edits); the app asked, and the pane stays unless the person confirms. |
+| `<id>'s terminal has exited` | `run` or `keys` on a terminal whose shell has ended. |
+| `<id>'s terminal didn't end` | `close` on another machine's terminal that machine didn't end in time. |
 | `<text> didn't appear in <id> within <s> seconds` | `wait` timed out. |
 | `this machine's server doesn't offer terminals` | `split --terminal` for another machine whose server has none (Windows, or an older server). |
 | `the pane showing this session isn't open` | Its tab isn't open yet, so the pane couldn't go beside it. |

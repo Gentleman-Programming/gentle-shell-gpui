@@ -849,14 +849,19 @@ impl TerminalView {
     pub(crate) fn last_lines(&self, lines: usize) -> String {
         let term = self.term.lock();
         // The screen's blank rows below the prompt are left out after.
-        let rows = lines.saturating_add(term.screen_lines());
+        let rows = i32::try_from(lines.saturating_add(term.screen_lines())).unwrap_or(i32::MAX);
         let (top, bottom) = (term.topmost_line(), term.bottommost_line());
-        let start = Line((bottom.0 + 1).saturating_sub(rows as i32).max(top.0));
+        let start = Line((bottom.0 + 1).saturating_sub(rows).max(top.0));
         let text = term.bounds_to_string(
             GridPoint::new(start, Column(0)),
             GridPoint::new(bottom, term.last_column()),
         );
         last_lines(&text, lines)
+    }
+
+    /// Whether its shell ended: [`Self::input`] then sends nothing.
+    pub(crate) fn has_exited(&self) -> bool {
+        self.exited
     }
 
     /// User input (or an agent's: `gentle-pane run`, `keys`): jump back to

@@ -94,9 +94,12 @@ impl Workspace {
                 timeout_secs,
             } => return self.wait_for_agent(asking, id, text, *timeout_secs, answer, cx),
             PaneOp::List => self.list_for_agent(asking, cx),
-            PaneOp::Read { pane: id, lines } => self
-                .tab_terminal(asking, id)
-                .map(|terminal| json!({"text": terminal.read(cx).last_lines(*lines as usize)})),
+            PaneOp::Read { pane: id, lines } => {
+                // The protocol's bound, whatever a request says.
+                let lines = (*lines).min(pane::MAX_READ_LINES) as usize;
+                self.tab_terminal(asking, id)
+                    .map(|terminal| json!({"text": terminal.read(cx).last_lines(lines)}))
+            }
             PaneOp::Run { pane: id, command } => {
                 let line = format!("{}\r", pane::command_line(command));
                 self.type_for_agent(asking, id, line.into_bytes(), cx)
@@ -112,17 +115,25 @@ impl Workspace {
                 };
                 self.type_for_agent(asking, id, bytes, cx)
             }
-            PaneOp::Close { pane: id } => self.close_for_agent(asking, id, window, cx),
+            PaneOp::Close { pane: id } => {
+                return self.close_for_agent(asking, id, answer, window, cx);
+            }
         };
         answer.send(done);
     }
 
-    /// The pane named `id` (`p7`) in the tab holding `asking`.
+    /// The terminal or agent pane named `id` (`p7`) in the tab holding
+    /// `asking`: one `list` shows.
     fn tab_pane(&self, asking: PaneId, id: &str) -> Result<PaneId, String> {
         self.pane_location(asking)
             .and_then(|(space, tab)| {
                 let leaves = self.spaces[space].tabs[tab].leaves();
                 leaves.into_iter().find(|pane| pane_name(*pane) == id)
+            })
+            .filter(|pane| {
+                self.panes.get(pane).is_some_and(|pane| {
+                    matches!(pane.item.kind, PaneKind::Terminal | PaneKind::Agent)
+                })
             })
             .ok_or_else(|| format!("no pane {id} in this tab"))
     }
@@ -142,6 +153,9 @@ impl Workspace {
         let (space, tab) = self
             .pane_location(asking)
             .ok_or_else(|| remote::NO_PANE.to_string())?;
+        // A pane with no terminal or agent view yet is one of this
+        // computer: another machine's is built with its view.
+        let here = |pane: &Pane| (THIS_COMPUTER.to_string(), pane.cwd.clone());
         let panes: Vec<Value> = self.spaces[space].tabs[tab]
             .leaves()
             .into_iter()
@@ -149,7 +163,10 @@ impl Workspace {
                 let pane = self.panes.get(&id)?;
                 let (kind, machine, cwd) = match pane.item.kind {
                     PaneKind::Terminal => {
-                        let terminal = pane.terminal_view()?;
+                        let Some(terminal) = pane.terminal_view() else {
+                            let (machine, cwd) = here(pane);
+                            return Some(("terminal", machine, cwd, id));
+                        };
                         let terminal = terminal.read(cx);
                         match terminal.relay_terminal() {
                             Some((machine, shell)) => (
@@ -168,7 +185,11 @@ impl Workspace {
                         }
                     }
                     PaneKind::Agent => {
-                        let session = pane.session.as_ref()?.read(cx);
+                        let Some(session) = pane.session.as_ref() else {
+                            let (machine, cwd) = here(pane);
+                            return Some(("agent", machine, cwd, id));
+                        };
+                        let session = session.read(cx);
                         match session.remote_session() {
                             Some(at) => (
                                 "agent",
@@ -180,13 +201,16 @@ impl Workspace {
                     }
                     _ => return None,
                 };
-                Some(json!({
+                Some((kind, machine, cwd, id))
+            })
+            .map(|(kind, machine, cwd, id)| {
+                json!({
                     "id": pane_name(id),
                     "kind": kind,
                     "machine": machine,
                     "cwd": cwd.to_string_lossy(),
                     "self": id == asking,
-                }))
+                })
             })
             .collect();
         Ok(json!({"panes": panes}))
@@ -202,6 +226,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
         let terminal = self.tab_terminal(asking, id)?;
+        if terminal.read(cx).has_exited() {
+            return Err(format!("{id}'s terminal has exited"));
+        }
         terminal.update(cx, |terminal, cx| terminal.input(bytes, cx));
         Ok(json!({}))
     }
@@ -255,21 +282,53 @@ impl Workspace {
     }
 
     /// Close the pane named `id` in the tab holding `asking` as its × does
-    /// ([`Workspace::close_pane`]: it asks first for unsaved edits or an
-    /// agent at work); never `asking` itself.
+    /// ([`Workspace::close_pane`]); never `asking` itself. `answer` hears
+    /// once the pane is gone: now for one of this computer; for another
+    /// machine's shell once that machine ended it (else why not, before its
+    /// server stops waiting). When the × asks the person first (unsaved
+    /// edits, an agent at work), the agent hears so: the person decides.
     fn close_for_agent(
         &mut self,
         asking: PaneId,
         id: &str,
+        answer: PaneAnswer,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<Value, String> {
-        let pane = self.tab_pane(asking, id)?;
+    ) {
+        let pane = match self.tab_pane(asking, id) {
+            Ok(pane) => pane,
+            Err(why) => return answer.send(Err(why)),
+        };
         if pane == asking {
-            return Err(OWN_PANE.into());
+            return answer.send(Err(OWN_PANE.into()));
         }
+        let relay = self
+            .panes
+            .get(&pane)
+            .and_then(Pane::terminal_view)
+            .is_some_and(|terminal| terminal.read(cx).is_remote());
         self.close_pane(pane, window, cx);
-        Ok(json!({}))
+        if !self.panes.contains_key(&pane) {
+            return answer.send(Ok(json!({})));
+        }
+        if !relay {
+            return answer.send(Err(format!("the person was asked to confirm closing {id}")));
+        }
+        let id = id.to_string();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(WAIT_EVERY).await;
+                match this.update(cx, |this, _| this.panes.contains_key(&pane)) {
+                    Ok(false) => return answer.send(Ok(json!({}))),
+                    Ok(true) => {}
+                    Err(_) => return answer.send(Err(remote::NO_PANE.into())),
+                }
+                if answer.late(cx.background_executor().now()) {
+                    return answer.send(Err(format!("{id}'s terminal didn't end")));
+                }
+            }
+        })
+        .detach();
     }
 
     /// Split pane `target`, which shows a session of the machine whose key
@@ -563,10 +622,12 @@ fn end_unshown_terminal(
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::rc::Rc;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use gpui_kit::component::WindowExt as _;
     use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
     use pi_rpc::remote::pane::{Direction, Key, PaneKind as Kind, PaneOp, PaneSplit};
     use pi_rpc::remote::relay::{self as wire, SessionInfo};
@@ -574,7 +635,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::super::render::tests::drawn_workspace;
-    use super::super::{PaneKind, PaneTree, Space, SplitAxis, Workspace};
+    use super::super::{Invisible, PaneItem, PaneKind, PaneTree, Space, SplitAxis, Workspace};
     use crate::features::remote::{self, PaneAnswer, SavedMachine, SessionRef};
     use crate::features::session::{InertTestBackend, SessionView};
     use gentle_core::remote_machines::THIS_MACHINE;
@@ -1181,6 +1242,163 @@ mod tests {
         }
     }
 
+    /// Ask `studio`'s server end `server`, as its agent of session `s1`, for
+    /// `op` as request `id`; the app's answer.
+    fn ask_there(server: &Connection, id: &str, op: PaneOp, cx: &mut VisualTestContext) -> Value {
+        server.send(&wire::pane_request(id, "s1", &op)).unwrap();
+        let answered = next_of(cx, server, "pane_result");
+        assert_eq!(answered["id"], id);
+        answered
+    }
+
+    /// A terminal `studio` opens (its relay end `shell`, as `t1`) beside
+    /// the pane of its session `s1`, as that agent asked; its pane's id.
+    fn terminal_beside(
+        cx: &mut VisualTestContext,
+        server: &Connection,
+        shell: &Connection,
+    ) -> String {
+        let asked = split(Kind::Terminal, Some(Direction::Right), "/home/me/app", &[]);
+        server
+            .send(&wire::pane_request("r1", "s1", &asked))
+            .unwrap();
+        next_of(cx, shell, "terminal_open");
+        shell
+            .send(&json!({"type":"terminal_opened", "id":"open", "terminal":"t1"}))
+            .unwrap();
+        let opened = up_to_answer(cx, server).pop().unwrap();
+        assert_eq!(opened["ok"]["direction"], "right", "{opened}");
+        opened["ok"]["pane"].as_str().unwrap().to_string()
+    }
+
+    /// A terminal whose shell ended, while its pane is still there (the
+    /// workspace closes it on `Exited`), takes no command or keys, and the
+    /// agent hears so rather than that they were typed.
+    #[gpui_kit::test]
+    fn a_terminal_whose_shell_ended_takes_no_command_or_keys(cx: &mut TestAppContext) {
+        let dir = Scratch::new("remote-exited");
+        let hello = json!({"type":"hello", "version":1, "terminalSessions":true});
+        let (workspace, mut cx, server) = with_studio(cx, &dir, &hello);
+        studio_tab(&workspace, &mut cx, "s1");
+        let shell = queue_terminal(&mut cx, &hello);
+        let terminal = terminal_beside(&mut cx, &server, &shell);
+        let pane: super::PaneId = terminal[1..].parse().unwrap();
+        // Nothing closes its pane when it ends: the moment before that.
+        let view = cx.update(|_, cx| {
+            workspace.update(cx, |ws, _| {
+                let pane = ws.panes.get_mut(&pane).unwrap();
+                pane._subscriptions.clear();
+                pane.terminal_view().unwrap()
+            })
+        });
+        shell
+            .send(&json!({"type":"terminal_exit", "terminal":"t1"}))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !view.read_with(&cx, |view, _| view.has_exited()) {
+            assert!(Instant::now() < deadline, "the shell never ended");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let typed = [
+            PaneOp::Run {
+                pane: terminal.clone(),
+                command: vec!["ls".into()],
+            },
+            PaneOp::Keys {
+                pane: terminal.clone(),
+                keys: vec![Key::Enter],
+                text: None,
+            },
+        ];
+        for op in typed {
+            assert_eq!(
+                ask_there(&server, "r2", op, &mut cx)["error"],
+                format!("{terminal}'s terminal has exited")
+            );
+        }
+    }
+
+    /// This machine's agent closes a pane of its tab as its × does: one
+    /// with nothing to lose goes, and the agent hears so once it's gone;
+    /// for an agent at work the person is asked, the pane stays, and the
+    /// agent hears the person was asked. A pane `list` leaves out (neither
+    /// a terminal nor an agent) is no pane of its tab.
+    #[gpui_kit::test]
+    fn this_machines_agent_closes_a_pane_or_hears_the_person_was_asked(cx: &mut TestAppContext) {
+        let dir = Scratch::new("close-here");
+        let (workspace, mut cx, agent, desktop, server) = with_served_agent(cx, &dir);
+        let cwd = dir.0.to_str().unwrap();
+        let ask = |id: &str, op: PaneOp, cx: &mut VisualTestContext| {
+            ask_here(&workspace, &desktop, &server, id, op, cx)
+        };
+        let opened = |answered: Value| answered["ok"]["pane"].as_str().unwrap().to_string();
+        let terminal = opened(ask(
+            "r1",
+            split(Kind::Terminal, Some(Direction::Right), cwd, &[]),
+            &mut cx,
+        ));
+        let below = opened(ask(
+            "r2",
+            split(Kind::Agent, Some(Direction::Down), cwd, &[]),
+            &mut cx,
+        ));
+        let canvas = cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                let item = PaneItem {
+                    kind: PaneKind::Canvas,
+                    view: cx.new(|_| Invisible).into(),
+                    focus: cx.focus_handle(),
+                    title: Rc::new(|_| "Canvas".into()),
+                    unsaved: None,
+                };
+                let canvas = ws.register_built_pane(item, dir.0.clone(), None, cx);
+                let (space, tab) = ws.pane_location(agent).unwrap();
+                let tree = ws.spaces[space].tabs[tab].built_tree_mut().unwrap();
+                assert!(tree.insert(&agent, canvas, SplitAxis::Horizontal, false));
+                format!("p{canvas}")
+            })
+        });
+
+        let listed = ask("r3", PaneOp::List, &mut cx)["ok"]["panes"].clone();
+        assert!(
+            listed.as_array().unwrap().iter().all(|p| p["id"] != canvas),
+            "{listed}"
+        );
+        let close = |pane: &str| PaneOp::Close { pane: pane.into() };
+        assert_eq!(
+            ask("r4", close(&canvas), &mut cx)["error"],
+            format!("no pane {canvas} in this tab")
+        );
+
+        assert_eq!(ask("r5", close(&terminal), &mut cx)["ok"], json!({}));
+        let gone: super::PaneId = terminal[1..].parse().unwrap();
+        workspace.read_with(&cx, |ws, _| assert!(!ws.panes.contains_key(&gone)));
+
+        // Its agent at work: the × asks the person first.
+        let busy: super::PaneId = below[1..].parse().unwrap();
+        let op = close(&below);
+        let answer = PaneAnswer::new(
+            desktop.clone(),
+            "r6",
+            cx.executor().now(),
+            wire::pane_wait(&op),
+        );
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.panes.get_mut(&busy).unwrap().running = true;
+                ws.pane_op_for_agent(THIS_MACHINE, "s1", &op, answer, window, cx)
+            })
+        });
+        assert_eq!(
+            next_of(&mut cx, &server, "pane_result"),
+            json!({"type":"pane_result", "id":"r6",
+                "error":format!("the person was asked to confirm closing {below}")})
+        );
+        cx.update(|window, cx| assert!(window.has_active_dialog(cx)));
+        workspace.read_with(&cx, |ws, _| assert!(ws.panes.contains_key(&busy)));
+    }
+
     /// Another machine's agent works the terminal it opened beside it: its
     /// tab's panes are listed (ids, kinds, machine, which one is itself);
     /// the terminal's text is waited for and read; a command and keys typed
@@ -1200,25 +1418,10 @@ mod tests {
         let (agent_id, other_id) = (format!("p{agent}"), format!("p{other}"));
 
         let shell = queue_terminal(&mut cx, &hello);
-        let asked = split(Kind::Terminal, Some(Direction::Right), "/home/me/app", &[]);
-        server
-            .send(&wire::pane_request("r1", "s1", &asked))
-            .unwrap();
-        next_of(&mut cx, &shell, "terminal_open");
-        shell
-            .send(&json!({"type":"terminal_opened", "id":"open", "terminal":"t1"}))
-            .unwrap();
-        let opened = up_to_answer(&mut cx, &server).pop().unwrap();
-        assert_eq!(opened["ok"]["direction"], "right", "{opened}");
-        let terminal = opened["ok"]["pane"].as_str().unwrap().to_string();
+        let terminal = terminal_beside(&mut cx, &server, &shell);
         let pane: super::PaneId = terminal[1..].parse().unwrap();
 
-        let ask = |id: &str, op: PaneOp, cx: &mut VisualTestContext| {
-            server.send(&wire::pane_request(id, "s1", &op)).unwrap();
-            let answered = next_of(cx, &server, "pane_result");
-            assert_eq!(answered["id"], id);
-            answered
-        };
+        let ask = |id: &str, op: PaneOp, cx: &mut VisualTestContext| ask_there(&server, id, op, cx);
         assert_eq!(
             ask("r2", PaneOp::List, &mut cx)["ok"],
             json!({"panes":[
@@ -1322,25 +1525,32 @@ mod tests {
             assert_eq!(ask("r8", op, &mut cx)["error"], why);
         }
 
+        // Answered once the shell ended there and its pane went, not before.
         let close = PaneOp::Close {
             pane: terminal.clone(),
         };
-        assert_eq!(ask("r9", close, &mut cx)["ok"], json!({}));
+        server
+            .send(&wire::pane_request("r9", "s1", &close))
+            .unwrap();
         let closing = next_of(&mut cx, &shell, "terminal_close");
         assert_eq!(closing["terminal"], "t1");
+        let early = server.incoming();
+        while let Ok(record) = early.try_recv() {
+            assert_ne!(record["type"], "pane_result", "answered before it closed");
+        }
+        workspace.read_with(&cx, |ws, _| assert!(ws.panes.contains_key(&pane)));
         shell
             .send(&json!({"type":"terminal_closed", "terminal":"t1", "id":closing["id"]}))
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while workspace.read_with(&cx, |ws, _| ws.panes.contains_key(&pane)) {
+        assert_eq!(
+            next_of(&mut cx, &server, "pane_result"),
+            json!({"type":"pane_result", "id":"r9", "ok":{}})
+        );
+        workspace.read_with(&cx, |ws, _| {
             assert!(
-                Instant::now() < deadline,
+                !ws.panes.contains_key(&pane),
                 "the closed terminal's pane stayed"
             );
-            cx.run_until_parked();
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        workspace.read_with(&cx, |ws, _| {
             let (space, tab) = ws.pane_location(agent).unwrap();
             assert_eq!(
                 ws.spaces[space].tabs[tab].built_tree(),
@@ -1374,7 +1584,8 @@ mod tests {
             &mut cx,
         );
         let listed = ask("r3", PaneOp::List, &mut cx)["ok"]["panes"].clone();
-        // The shell's folder as its process tells it, once it wrote.
+        // The shell's folder as its process tells it once it wrote, else
+        // the pane's (a test's terminal runs no shell).
         let shell_folder = listed[2]["cwd"].clone();
         let canonical = folder.canonicalize().unwrap();
         assert!(
