@@ -50,6 +50,7 @@ mod service;
 mod tailnet;
 #[cfg(unix)]
 mod terminal;
+mod theme;
 mod web;
 
 use std::process::ExitCode;

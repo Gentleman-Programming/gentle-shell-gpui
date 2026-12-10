@@ -1,6 +1,8 @@
-/* Gentle Shell on the phone. Tokens: design/system.md (Gentleman-Cute).
+/* Gentle Shell on the phone. The :root values are the built-in fallback
+   palette (Gentleman-Cute): the host's active theme arrives via api/theme
+   and is applied as CSS variables by the bootstrap script in index.html.
    Two tokens are not in system.md:
-   --error is the theme's own `error` color (crates/app/themes/Gentleman-Cute.json);
+   --error is the theme's own `error` color (crates/core/themes/Gentleman-Cute.json);
    it marks a session that stopped with an error and every destructive action.
    --line is the border of a field, a radio, a checkbox and a switch: the text
    color mixed into the raised surface so it keeps 3:1 against every surface

@@ -1,0 +1,294 @@
+//! The host's active terminal theme, served to the phone client (`web.rs`'s
+//! `/api/theme`): resolved the way the app resolves it — the app's
+//! `settings.json` choice, then Pi's, then Gentleman-Cute — over the theme
+//! folders this machine has, with the embedded Gentle themes as the base so
+//! the fallback always resolves. [`vars`] is the base CSS-var roles
+//! `crates/server/web/app.css` consumes; derived mixes stay client-side.
+
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use gentle_core::theme::{
+    Source, Theme, builtin_themes, catalog, chosen_name, embedded_gentle, is_theme_file,
+    parse_pi_theme, pick_default,
+};
+
+/// The app's data folder, as `crates/app/src/shared/data_dir.rs` resolves it:
+/// `GENTLE_SHELL_GPUI_DATA_DIR` when set (an isolated copy beside the
+/// installed one), else the system's `<data dir>/gentle-shell-gpui`.
+fn app_data_dir() -> Option<PathBuf> {
+    const OVERRIDE: &str = "GENTLE_SHELL_GPUI_DATA_DIR";
+    match std::env::var_os(OVERRIDE) {
+        Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
+        _ => dirs::data_dir().map(|dir| dir.join("gentle-shell-gpui")),
+    }
+}
+
+/// The `theme` choice in the settings file at `path`; every failure
+/// (missing file, unreadable, not JSON) is `None`.
+fn setting_theme(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    chosen_name(&serde_json::from_str(&text).ok()?)
+}
+
+/// Every theme file in `dir` (`*.json`, and for the app's own folder shared
+/// `*.gentletheme` files too), sorted by name; unreadable files are skipped.
+/// The app's reader, `crates/app/src/shared/themes.rs`, without backdrops.
+fn read_theme_dir(dir: &Path, source: Source) -> Vec<Theme> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut themes: Vec<Theme> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| is_theme_file(path, source))
+        .filter_map(|path| {
+            let text = std::fs::read_to_string(&path).ok()?;
+            parse_pi_theme(&text, source, Some(&path), |_, _, _| None)
+        })
+        .collect();
+    themes.sort_by_key(|theme| theme.name.to_lowercase());
+    themes
+}
+
+/// The installed `gentle-pi`'s root, resolved once: finding the launcher can
+/// spawn a login shell (as the app's `themes::init` does off the main
+/// thread), so never per request.
+static GENTLE_ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// The active theme, with every path injected so tests use temp dirs: the
+/// app's persisted choice, then Pi's, over the installed Gentle themes, the
+/// user's themes and the popular schemes. The embedded Gentle themes are
+/// the catalog's base, so Gentleman-Cute always exists to fall back to.
+fn resolve(app_dir: Option<&Path>, agent: &Path, gentle_root: Option<&Path>) -> Theme {
+    let persisted = app_dir.and_then(|dir| setting_theme(&dir.join("settings.json")));
+    let pi = setting_theme(&agent.join("settings.json"));
+    let gentle = gentle_root
+        .map(|root| read_theme_dir(&root.join("themes"), Source::Gentle))
+        .unwrap_or_default();
+    let mut user = read_theme_dir(&agent.join("themes"), Source::Pi);
+    if let Some(dir) = app_dir {
+        user.extend(read_theme_dir(&dir.join("themes"), Source::App));
+    }
+    let catalog = catalog(
+        embedded_gentle(),
+        gentle,
+        user.into_iter()
+            .chain(gentle_core::theme::example_themes(|_, _, _| None))
+            .chain(builtin_themes())
+            .collect(),
+    );
+    catalog[pick_default(&catalog, persisted.as_deref(), pi.as_deref())].clone()
+}
+
+/// The host's active theme for the phone client.
+pub fn active() -> Theme {
+    let root = GENTLE_ROOT.get_or_init(|| {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        pi_rpc::resolve_backend(&home)
+            .ok()
+            .and_then(|spec| pi_rpc::gentle_pi_root(&spec))
+    });
+    resolve(
+        app_data_dir().as_deref(),
+        &pi_rpc::resolve_homes().agent,
+        root.as_deref(),
+    )
+}
+
+/// The active theme as the phone's base CSS-var roles: `name`, `light` (which
+/// way the client mixes) and the nine roles `app.css` consumes, as
+/// lowercase `#rrggbb`.
+pub fn vars() -> serde_json::Value {
+    vars_of(&active())
+}
+
+fn vars_of(theme: &Theme) -> serde_json::Value {
+    let hex = |color: u32| format!("#{color:06x}");
+    serde_json::json!({
+        "name": theme.name.clone(),
+        "light": theme.light,
+        "vars": {
+            "bg": hex(theme.bg),
+            "fg": hex(theme.fg),
+            "muted": hex(theme.muted),
+            "petal": hex(theme.accent),
+            "raised": hex(theme.raised),
+            "warning": hex(theme.warning),
+            "success": hex(theme.success),
+            "info": hex(theme.info),
+            "error": hex(theme.danger),
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn scratch(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "gentle-server-theme-{name}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn choose(dir: &Path, theme: &str) {
+        std::fs::write(
+            dir.join("settings.json"),
+            json!({"theme": theme}).to_string(),
+        )
+        .unwrap();
+    }
+
+    fn theme_dir(dir: &Path) -> PathBuf {
+        let dir = dir.join("themes");
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_app_settings_choice_beats_pi_s() {
+        let (app, agent) = (scratch("app-first"), scratch("app-first-pi"));
+        choose(&app, "Nord");
+        choose(&agent, "Dracula");
+        assert_eq!(resolve(Some(&app), &agent, None).name, "Nord");
+        let _ = std::fs::remove_dir_all(app);
+        let _ = std::fs::remove_dir_all(agent);
+    }
+
+    #[test]
+    fn an_unknown_name_falls_back_to_gentleman_cute() {
+        let (app, agent) = (scratch("unknown"), scratch("unknown-pi"));
+        choose(&app, "Gone");
+        choose(&agent, "Also Gone");
+        let theme = resolve(Some(&app), &agent, None);
+        assert_eq!(theme.name, "Gentleman-Cute");
+        assert_eq!((theme.bg, theme.accent), (0x060407, 0xf095c8));
+        let _ = std::fs::remove_dir_all(app);
+        let _ = std::fs::remove_dir_all(agent);
+    }
+
+    #[test]
+    fn corrupt_settings_fall_through_to_pi_then_the_default() {
+        let (app, agent) = (scratch("corrupt"), scratch("corrupt-pi"));
+        std::fs::write(app.join("settings.json"), "{ oops").unwrap();
+        choose(&agent, "Dracula");
+        assert_eq!(resolve(Some(&app), &agent, None).name, "Dracula");
+        std::fs::write(agent.join("settings.json"), "[").unwrap();
+        assert_eq!(resolve(Some(&app), &agent, None).name, "Gentleman-Cute");
+        let _ = std::fs::remove_dir_all(app);
+        let _ = std::fs::remove_dir_all(agent);
+    }
+
+    #[test]
+    fn a_user_theme_resolves_and_shared_files_belong_to_the_app_folder() {
+        let (app, agent) = (scratch("user"), scratch("user-pi"));
+        let pi_themes = theme_dir(&agent);
+        std::fs::write(
+            pi_themes.join("mine.json"),
+            r##"{"name":"Mine","vars":{"bg":"#102030"},"colors":{"text":"#eef"}}"##,
+        )
+        .unwrap();
+        choose(&app, "Mine");
+        let mine = resolve(Some(&app), &agent, None);
+        assert_eq!(
+            (mine.name.as_str(), mine.bg, mine.fg),
+            ("Mine", 0x102030, 0xeeeeff)
+        );
+
+        // A shared .gentletheme file: ignored in Pi's folder, read in the app's.
+        let shared = r##"{"name":"Shared","vars":{"bg":"#010203"},"colors":{"text":"#dde"}}"##;
+        std::fs::write(pi_themes.join("shared.gentletheme"), shared).unwrap();
+        choose(&app, "Shared");
+        assert_eq!(resolve(Some(&app), &agent, None).name, "Gentleman-Cute");
+        let app_themes = theme_dir(&app);
+        std::fs::write(app_themes.join("shared.gentletheme"), shared).unwrap();
+        let shared = resolve(Some(&app), &agent, None);
+        assert_eq!(
+            (shared.name.as_str(), shared.bg, shared.fg),
+            ("Shared", 0x010203, 0xddddee)
+        );
+        let _ = std::fs::remove_dir_all(app);
+        let _ = std::fs::remove_dir_all(agent);
+    }
+
+    #[test]
+    fn vars_is_the_exact_css_roles_with_lowercase_hex() {
+        let (app, agent) = (scratch("vars"), scratch("vars-pi"));
+        // The whole mapping, pinned on Gentleman-Cute's own colors.
+        assert_eq!(
+            vars_of(&resolve(Some(&app), &agent, None)),
+            json!({
+                "name": "Gentleman-Cute",
+                "light": false,
+                "vars": {
+                    "bg": "#060407",
+                    "fg": "#f6eff3",
+                    "muted": "#a78e9b",
+                    "petal": "#f095c8",
+                    "raised": "#2a1523",
+                    "warning": "#f2b86d",
+                    "success": "#b4e7c7",
+                    "info": "#a9c7ee",
+                    "error": "#ff718f"
+                }
+            })
+        );
+        // A light theme: GitHub Light, a shipped scheme.
+        choose(&app, "GitHub Light");
+        let value = vars_of(&resolve(Some(&app), &agent, None));
+        assert_eq!(value["name"], "GitHub Light");
+        assert_eq!(value["light"], true);
+        assert_eq!(value["vars"]["bg"], "#ffffff");
+        assert_eq!(value["vars"]["fg"], "#1f2328");
+        assert_eq!(value["vars"]["petal"], "#0969da");
+        let vars = value["vars"].as_object().unwrap();
+        assert_eq!(vars.len(), 9);
+        for role in vars.values() {
+            let hex = role.as_str().unwrap();
+            let digits = hex.strip_prefix('#').unwrap_or_default();
+            assert!(
+                hex.len() == 7
+                    && digits.len() == 6
+                    && digits
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+                "{hex} is not lowercase #rrggbb"
+            );
+        }
+        let _ = std::fs::remove_dir_all(app);
+        let _ = std::fs::remove_dir_all(agent);
+    }
+
+    #[test]
+    fn a_choice_naming_an_example_theme_resolves_to_it() {
+        let (app, agent) = (scratch("example"), scratch("example-pi"));
+        choose(&app, "Aurora");
+        let theme = resolve(Some(&app), &agent, None);
+        assert_eq!(theme.name, "Aurora");
+        assert_eq!(theme.bg, 0x070a14);
+        assert_ne!(
+            (theme.name.as_str(), theme.bg),
+            ("Gentleman-Cute", 0x060407)
+        );
+        let _ = std::fs::remove_dir_all(app);
+        let _ = std::fs::remove_dir_all(agent);
+    }
+
+    #[test]
+    fn no_settings_anywhere_resolves_gentleman_cute() {
+        let (app, agent) = (scratch("none"), scratch("none-pi"));
+        assert_eq!(resolve(Some(&app), &agent, None).name, "Gentleman-Cute");
+        assert_eq!(resolve(None, &agent, None).name, "Gentleman-Cute");
+        let _ = std::fs::remove_dir_all(app);
+        let _ = std::fs::remove_dir_all(agent);
+    }
+}

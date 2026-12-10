@@ -14,6 +14,29 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon-192.png">
+<script>
+// Applies the host's terminal theme as CSS variables before first paint.
+// app.css holds the built-in fallback palette (Gentleman-Cute): when the
+// theme is missing, the server is old or offline, or storage can't be read
+// (private mode), nothing is applied and that palette stays. No noise, no UI.
+function applyTheme(theme) {
+  if (!theme || !theme.vars) return;
+  for (var key in theme.vars) {
+    if (typeof theme.vars[key] === 'string') document.documentElement.style.setProperty('--' + key, theme.vars[key]);
+  }
+  document.documentElement.style.colorScheme = theme.light ? 'light' : 'dark';
+  var meta = document.querySelector('meta[name="theme-color"]');
+  if (meta && typeof theme.vars.bg === 'string') meta.setAttribute('content', theme.vars.bg);
+  meta = document.querySelector('meta[name="color-scheme"]');
+  if (meta) meta.setAttribute('content', theme.light ? 'light' : 'dark');
+}
+try { applyTheme(JSON.parse(localStorage.getItem('gentle-shell-theme'))); } catch (e) {}
+fetch('api/theme').then(function (response) { return response.ok ? response.json() : null; }).then(function (theme) {
+  if (!theme) return;
+  applyTheme(theme);
+  try { localStorage.setItem('gentle-shell-theme', JSON.stringify(theme)); } catch (e) {}
+}).catch(function () {});
+</script>
 <link rel="stylesheet" href="app.css">
 <script id="bot-text" type="application/json"><!--BOT_TEXT--></script>
 <script type="module" src="app.js"></script>
