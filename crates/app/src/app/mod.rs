@@ -635,6 +635,9 @@ crate::app::shortcuts::define_shortcuts! {
     ("Navigation", "Focus composer", command("cmd-l", "ctrl-shift-l"), FocusComposer, None),
     ("Navigation", "Focus Files", command("cmd-shift-b", "ctrl-shift-b"), FocusFiles, None),
     ("Navigation", "Focus Changes", command("cmd-shift-g", "ctrl-shift-g"), FocusChanges, None),
+    // The Review overlay, as the composer's ± and `/gentle:changes` open it.
+    // ⌘⇧R (Ctrl+Shift+R) was free: neither the terminal nor the browser binds it.
+    ("Navigation", "Open Review", command("cmd-shift-r", "ctrl-shift-r"), workspace::OpenReview, None),
     ("Navigation", "Quit application", command("cmd-q", "ctrl-q"), Quit, None),
     ("Navigation", "Close overlay", "escape", workspace::CloseOverlay, Some("GentleWorkspace")),
     ("Navigation", "Restore maximized browser card", "escape", crate::features::browser::RestoreCard, Some(crate::features::browser::CONTEXT)),

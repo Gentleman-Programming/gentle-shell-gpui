@@ -1589,6 +1589,41 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// S4: the Open Review action opens the Review overlay for the folder
+    /// `/gentle:changes` (and the composer's ±) would, and a second press
+    /// keeps the one that is open.
+    #[gpui::test]
+    fn the_open_review_action_opens_the_review_like_gentle_changes(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("gs-open-review-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let space = Space::new("A".into(), root.clone());
+        with_workspace(cx, vec![space], 0, |ws, window, cx| {
+            let opened = |ws: &super::Workspace, cx: &gpui::App| match &ws.overlay {
+                Some((Overlay::Review(view), _)) => Some(view.read(cx).opened().clone()),
+                _ => None,
+            };
+            assert!(ws.overlay.is_none());
+            ws.on_open_review(&super::super::OpenReview, window, cx);
+            let by_action = opened(ws, cx);
+            assert!(by_action.is_some(), "the action opens the Review overlay");
+            ws.close_overlay(window, cx);
+            assert!(ws.overlay.is_none());
+            ws.run_palette_action(PaletteAction::Screen(Screen::Changes), window, cx);
+            assert_eq!(opened(ws, cx), by_action);
+            // Pressed again over its own review: it stays, not rebuilt.
+            let Some((Overlay::Review(before), _)) = &ws.overlay else {
+                panic!("no review")
+            };
+            let before = before.entity_id();
+            ws.on_open_review(&super::super::OpenReview, window, cx);
+            let Some((Overlay::Review(after), _)) = &ws.overlay else {
+                panic!("no review")
+            };
+            assert_eq!(after.entity_id(), before);
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// A screen over the workspace takes the keyboard from the pane beneath
     /// it, so Esc reaches the workspace's CloseOverlay and never an agent's
     /// Abort (or a terminal); closing it gives the keyboard back to the pane.

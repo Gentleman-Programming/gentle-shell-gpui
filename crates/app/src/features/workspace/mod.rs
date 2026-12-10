@@ -116,6 +116,7 @@ actions!(
         BrowseTabs,
         OpenProviders,
         OpenSessions,
+        OpenReview,
         OpenPalette,
         OpenWorkspaces,
         OpenSettings,

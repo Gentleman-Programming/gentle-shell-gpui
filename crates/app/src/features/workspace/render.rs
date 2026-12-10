@@ -473,6 +473,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_focus_composer))
             .on_action(cx.listener(Self::on_focus_files))
             .on_action(cx.listener(Self::on_focus_changes))
+            .on_action(cx.listener(Self::on_open_review))
             .on_action(cx.listener(Self::on_split_right))
             .on_action(cx.listener(Self::on_tile_pane))
             .on_action(
