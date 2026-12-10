@@ -43,7 +43,7 @@ pub struct Frame {
 }
 
 /// What a scene reads of the shown conversation as `g.app` (`kit.js`).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct AppState {
     /// The share of the context window in use, 0–1.
     pub context: Option<f64>,
@@ -53,6 +53,8 @@ pub struct AppState {
     pub compacting: bool,
     /// One more each time a compaction finishes.
     pub compactions: u64,
+    /// What the shown conversation is called, when something names it.
+    pub title: Option<String>,
 }
 
 /// The latest frame, and whether the window has yet to show it.
@@ -369,6 +371,7 @@ impl Engine {
                     app.window.map(|w| w as f64),
                     app.compacting,
                     app.compactions as f64,
+                    app.title,
                 ))
                 .map_err(|e| js_error(&ctx, e))
         })
@@ -434,7 +437,7 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
         last = Instant::now();
         let app_changed = shared.app_changed.swap(false, Ordering::Relaxed);
         if app_changed {
-            engine.set_app(*shared.app.lock().unwrap())?;
+            engine.set_app(shared.app.lock().unwrap().clone())?;
         }
         // Held still: draw once per size, then rest until the window changes
         // the size, the motion or the conversation, or stops the scene (each
@@ -601,7 +604,7 @@ mod tests {
         // Until the window says otherwise (and always in previews).
         assert_eq!(
             text(&engine),
-            r#"{"context":null,"tokens":null,"window":null,"compacting":false,"compactions":0}"#
+            r#"{"context":null,"tokens":null,"window":null,"compacting":false,"compactions":0,"title":null}"#
         );
         engine
             .set_app(AppState {
@@ -610,11 +613,12 @@ mod tests {
                 window: Some(200_000),
                 compacting: true,
                 compactions: 2,
+                title: Some("Contraste-de-encabezados".into()),
             })
             .unwrap();
         assert_eq!(
             text(&engine),
-            r#"{"context":0.25,"tokens":50000,"window":200000,"compacting":true,"compactions":2}"#
+            r#"{"context":0.25,"tokens":50000,"window":200000,"compacting":true,"compactions":2,"title":"Contraste-de-encabezados"}"#
         );
     }
 
