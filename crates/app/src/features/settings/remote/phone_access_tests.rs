@@ -1,7 +1,8 @@
-use super::{PhoneChecks, phone_outcome};
+use super::{PhoneChecks, phone_check_step, phone_outcome};
+use gpui_kit::component::button::Button;
 use gpui_kit::{
-    ClipboardItem, Context, IntoElement, Modifiers, ParentElement, Render, TestAppContext,
-    VisualTestContext, Window, div,
+    ClipboardItem, Context, IntoElement, Modifiers, Render, TestAppContext, VisualTestContext,
+    Window,
 };
 
 const FIRST: &str = "http://127.0.0.1:47472/fixture-first";
@@ -20,7 +21,11 @@ impl Render for Card {
                 cx.write_to_clipboard(ClipboardItem::new_string(url.to_owned()));
             }
         });
-        div().children(phone_outcome(&self.checks, self.target, copy, cx))
+        phone_check_step(
+            Button::new("test-check-serve"),
+            phone_outcome(&self.checks, self.target, copy, cx),
+            cx,
+        )
     }
 }
 
@@ -44,7 +49,11 @@ fn phone_access_success_renders_qr_and_copies_the_verified_url(cx: &mut TestAppC
         cx.notify();
     });
     cx.run_until_parked();
-    assert!(cx.debug_bounds("remote-phone-qr").is_some());
+    let check = cx.debug_bounds("remote-phone-check-action").unwrap();
+    let qr = cx.debug_bounds("remote-phone-qr").unwrap();
+    let link = cx.debug_bounds("remote-copy-phone-link").unwrap();
+    assert!(qr.origin.y >= check.origin.y + check.size.height);
+    assert!(link.origin.y >= check.origin.y + check.size.height);
     let copy = cx.debug_bounds("remote-copy-phone-link").unwrap().center();
     cx.simulate_click(copy, Modifiers::none());
     cx.run_until_parked();

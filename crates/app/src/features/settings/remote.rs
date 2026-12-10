@@ -151,6 +151,24 @@ impl PhoneChecks {
     }
 }
 
+fn phone_check_step(check: Button, outcome: Option<Div>, cx: &App) -> Div {
+    v_flex()
+        .pt_3()
+        .gap_2()
+        .child(
+            div()
+                .text_xs()
+                .text_color(ui::muted())
+                .child(language::text(cx, "settings.remote.web.check_hint")),
+        )
+        .child(
+            h_flex()
+                .flex_wrap()
+                .child(check.debug_selector(|| "remote-phone-check-action".into())),
+        )
+        .children(outcome)
+}
+
 fn phone_outcome(
     checks: &PhoneChecks,
     target: &str,
@@ -183,6 +201,12 @@ fn phone_outcome(
             v_flex()
                 .flex_1()
                 .min_w_0()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(ui::muted())
+                        .child(language::text(cx, "settings.remote.web.ready_label")),
+                )
                 .child(language::text(cx, "settings.remote.web.ready"))
                 .child(div().text_xs().text_color(ui::muted()).child(url.clone()))
                 .child(
@@ -882,7 +906,7 @@ impl SettingsView {
                 window.push_notification(Notification::success(link_copied.clone()), cx);
             }
         });
-        let rows = rows.children(phone_outcome(&self.remote.phone_checks, &target, copy, cx));
+        let outcome = phone_outcome(&self.remote.phone_checks, &target, copy, cx);
         let check = Button::new("remote-check-phone-link")
             .primary()
             .small()
@@ -932,18 +956,7 @@ impl SettingsView {
                         }),
                 ),
             )
-            .child(
-                v_flex()
-                    .pt_3()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(ui::muted())
-                            .child(language::text(cx, "settings.remote.web.check_hint")),
-                    )
-                    .child(h_flex().flex_wrap().child(check)),
-            ),
+            .child(phone_check_step(check, outcome, cx)),
         )
     }
 
