@@ -293,7 +293,7 @@ impl Link {
                     ));
                 }
                 let allowed = match message["type"].as_str() {
-                    Some("bot_list") => peer.bot_definitions,
+                    Some("bot_list" | "bot_create") => peer.bot_definitions,
                     Some("bot_assignment_list" | "bot_assignment_submit") => peer.bot_assignments,
                     _ => true,
                 };
@@ -440,6 +440,23 @@ impl Hub {
             .find(|link| link.id == machine && !link.itself.load(Ordering::SeqCst))
             .cloned()
             .ok_or_else(|| Failure::Unknown(format!("there is no machine {machine:?}")))
+    }
+
+    /// Create `spec` on `machine`, and answer the definition the machine now
+    /// holds. Only a connection that advertised the private bot API takes it.
+    pub fn bot_create(&self, machine: &str, spec: &wire::BotSpec) -> Result<Value, Failure> {
+        let id = self.next("bot-create");
+        let reply = self.ask_bot(machine, &id, &wire::bot_create(&id, spec))?;
+        let Some(Ok(wire::BotReply::Created(bot))) = wire::parse_bot_reply(&reply, &id) else {
+            return Err(bad_bot_reply());
+        };
+        Ok(json!({
+            "machine": machine,
+            "bot": {
+                "id": bot.id, "name": bot.spec.name,
+                "cwd": bot.spec.cwd, "instructions": bot.spec.instructions,
+            },
+        }))
     }
 
     /// The owner's phone sees each bot's folder and instructions, as validated

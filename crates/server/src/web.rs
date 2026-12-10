@@ -18,6 +18,10 @@
 //! - `GET /api/browse?machine=<id>&path=<path>`: the server's `folder`.
 //! - `POST /api/open` `{machine,cwd}`: `{session}`.
 //! - `GET /api/bots?machine=<id>`: the machine's private bot names and ids.
+//! - `POST /api/bot-create` `{machine,name,cwd,instructions}`: create that bot
+//!   and answer `{machine,bot}` with the definition the machine now holds.
+//!   The machine's own validation decides, so a bad name, folder or set of
+//!   instructions is refused with its reason.
 //! - `GET /api/bot-assignments?machine=<id>&botId=<id>`: the bot's history.
 //! - `POST /api/bot-assignments` `{machine,botId,submissionId,text}`: the
 //!   recorded assignment, not a session or running work.
@@ -70,6 +74,7 @@ use serde_json::{Value, json};
 
 use crate::hub::{Failure, Hub};
 use crate::tailnet::Tailscale;
+use pi_rpc::remote::relay as wire;
 
 /// The port phone access listens on unless told another.
 pub const DEFAULT_PORT: u16 = 47472;
@@ -809,6 +814,7 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         ("POST", "/api/answer") => answer(hub, &request),
         ("GET", "/api/browse") => browse(hub, &request),
         ("GET", "/api/bots") => bots(hub, &request),
+        ("POST", "/api/bot-create") => create_bot(hub, &request),
         ("GET", "/api/bot-assignments") => bot_history(hub, &request),
         ("POST", "/api/bot-assignments") => submit_bot_assignment(hub, &request),
         ("GET", "/api/bot-assignment-replies") => bot_assignment_replies(hub, &request),
@@ -833,7 +839,8 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
             "/api/bot-assignment-replies"
             | "/api/bot-assignment-run"
             | "/api/bot-daily"
-            | "/api/bot-delete",
+            | "/api/bot-delete"
+            | "/api/bot-create",
         )
         | (_, "/api/command" | "/api/answer" | "/api/open" | "/api/desktop")
         | (_, "/api/approve" | "/api/push" | "/api/close") => {
@@ -896,6 +903,24 @@ fn bots(hub: &Hub, request: &Request) -> Answer {
         .query("machine")
         .ok_or((400, "machine is required".into()))?;
     hub.bots(machine).or_else(failed)
+}
+
+fn create_bot(hub: &Hub, request: &Request) -> Answer {
+    let body = body(request)?;
+    if body.as_object().is_none_or(|fields| fields.len() != 4) {
+        return Err((
+            400,
+            "expected only machine, name, cwd and instructions".into(),
+        ));
+    }
+    let fields = json!({
+        "name": text(&body, "name")?,
+        "cwd": text(&body, "cwd")?,
+        "instructions": text(&body, "instructions")?,
+    });
+    let spec = wire::BotSpec::parse(&fields).map_err(|why| (400, why))?;
+    hub.bot_create(text(&body, "machine")?, &spec)
+        .or_else(failed)
 }
 
 fn bot_history(hub: &Hub, request: &Request) -> Answer {

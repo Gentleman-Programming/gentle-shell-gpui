@@ -7812,3 +7812,99 @@ fn phone_private_bot_delete_is_owner_only_and_forwards_to_the_relay() {
     );
     assert_eq!(listed_bots(&relay), [other]);
 }
+
+#[test]
+fn phone_private_bot_create_is_owner_only_and_forwards_to_the_relay() {
+    let scratch = Scratch::new("webcreate");
+    let tailscale = stand_in_tailscale(&scratch);
+    tailnet_status(&scratch, json!(null));
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let relay = scratch.client();
+    let existing = assignment_bot(&scratch, &relay);
+    relay.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&relay);
+    assert_eq!(web.error, None);
+    let phone = (port, web.prefix.as_str());
+    let owner = Some("me@example.com");
+    let mut events = Events::open_with_login(phone, "/api/events", owner);
+    while events.next_of("machines")[0]["status"] != "connected" {}
+
+    let route = "/api/bot-create";
+    let request = bot_create(&scratch, "create-phone");
+    let mut create = request["bot"].clone();
+    create["machine"] = json!("this");
+    let unchanged = listed_bots(&relay);
+    let other_login = Some("user8@example.com");
+    assert_eq!(
+        http(phone, "POST", route, other_login, Some(&create)),
+        (
+            403,
+            json!({"error": "user8@example.com is not this machine's owner in Tailscale"})
+        )
+    );
+    assert_eq!(listed_bots(&relay), unchanged);
+    let mut extra = create.clone();
+    extra["force"] = json!(true);
+    assert_eq!(
+        http(phone, "POST", route, owner, Some(&extra)),
+        (
+            400,
+            json!({"error": "expected only machine, name, cwd and instructions"})
+        )
+    );
+    assert_eq!(
+        http(phone, "GET", route, owner, None),
+        (405, json!({"error": "that method is not served there"}))
+    );
+    let mut unnamed = create.clone();
+    unnamed["name"] = json!("   ");
+    assert_eq!(
+        http(phone, "POST", route, owner, Some(&unnamed)),
+        (
+            400,
+            json!({"error": "name must be nonblank text of up to 128 bytes without control characters"})
+        )
+    );
+    let mut instructionless = create.clone();
+    instructionless["instructions"] = json!("");
+    assert_eq!(
+        http(phone, "POST", route, owner, Some(&instructionless)),
+        (
+            400,
+            json!({"error": "instructions must be nonblank text of up to 8192 bytes without NUL"})
+        )
+    );
+    let mut unknown = create.clone();
+    unknown["machine"] = json!("nope");
+    assert_eq!(
+        http(phone, "POST", route, owner, Some(&unknown)),
+        (404, json!({"error": "there is no machine \"nope\""}))
+    );
+    assert_eq!(listed_bots(&relay), unchanged);
+
+    let (status, answer) = http(phone, "POST", route, owner, Some(&create));
+    assert_eq!(status, 200, "{answer}");
+    let mut bot = request["bot"].clone();
+    let id = answer["bot"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{answer}"));
+    assert_eq!(id.len(), 16);
+    assert!(
+        id.bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    );
+    bot["id"] = json!(id);
+    bot["cwd"] = json!(dunce::canonicalize(bot["cwd"].as_str().unwrap()).unwrap());
+    assert_eq!(answer, json!({"machine": "this", "bot": bot}));
+    let listed = listed_bots(&relay);
+    assert_eq!(listed.len(), unchanged.len() + 1, "{listed:?}");
+    assert!(listed.contains(&json!(id)), "{listed:?}");
+    assert!(listed.contains(&existing), "{listed:?}");
+}

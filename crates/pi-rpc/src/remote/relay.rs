@@ -662,7 +662,9 @@ pub struct BotSpec {
 }
 
 impl BotSpec {
-    fn parse(value: &Value) -> Result<Self, String> {
+    /// The three fields a client can set, validated once for every writer
+    /// that hands an agent a new private bot.
+    pub fn parse(value: &Value) -> Result<Self, String> {
         let text = |field: &str, limit: usize| {
             value[field]
                 .as_str()
