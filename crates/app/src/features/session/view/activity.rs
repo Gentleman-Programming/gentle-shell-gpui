@@ -130,7 +130,7 @@ impl SessionView {
                 this.when_some(since, |this, since| {
                     this.child(self.live_slots.slot("activity-clock", move || {
                         div()
-                            .min_w(rems(40. / 16.))
+                            .min_w(rems(56. / 16.))
                             .font_family(ui::mono())
                             .text_size(ui::code_rems(11.))
                             .text_color(ui::muted())

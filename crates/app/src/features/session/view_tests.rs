@@ -7591,3 +7591,96 @@ fn active_turn_timers_redraw_only_the_live_layer(cx: &mut TestAppContext) {
         after - before
     );
 }
+
+/// With reduced motion enabled, informational elapsed clocks must still tick on
+/// `LiveLayer` (never freezing at 0s) while `SessionView` stays cached.
+#[cfg(unix)]
+#[gpui::test]
+fn active_turn_clocks_still_tick_with_reduce_motion(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Block, Item, ToolStatus};
+    use gpui_kit::StyleRefinement;
+
+    struct CachedPane(Entity<SessionView>);
+    impl Render for CachedPane {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .relative()
+                .child(
+                    self.0
+                        .clone()
+                        .cached(StyleRefinement::default().size_full()),
+                )
+                .child(self.0.read(cx).live_layer())
+        }
+    }
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let cwd = std::env::temp_dir();
+    let (pane, cx) = cx.add_window_view(|window, cx| {
+        CachedPane(cx.new(|cx| {
+            let mut view = SessionView::new(cwd, None, window, cx, false);
+            view.backend.started = true;
+            view.usage.context_test_ready = true;
+            view.usage.context_stats_received = true;
+            view
+        }))
+    });
+    let view = pane.read_with(cx, |p, _| p.0.clone());
+
+    let live_layer = view.read_with(cx, |v, _| v.live_layer());
+    let live_notifies = Rc::new(RefCell::new(0usize));
+    let seen = live_notifies.clone();
+    let _sub = cx.update(|_, cx| {
+        cx.observe(&live_layer, move |_, _| {
+            *seen.borrow_mut() += 1;
+        })
+    });
+
+    view.update(cx, |view, cx| {
+        view.transcript.running = true;
+        view.transcript.items.push(Item::Assistant {
+            blocks: vec![Block::Text(lines(20))],
+            streaming: false,
+            error: None,
+        });
+        view.transcript.items.push(Item::Tool {
+            call_id: "tool-1".into(),
+            name: "bash".into(),
+            args: json!({ "command": "sleep 15" }),
+            output: String::new(),
+            details: Value::Null,
+            images: Vec::new(),
+            status: ToolStatus::Running,
+            duration_ms: None,
+        });
+        view.transcript.touch_all();
+        view.sync_view(cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let renders = || super::view::RENDERS.with(std::cell::Cell::get);
+    let before = renders();
+    *live_notifies.borrow_mut() = 0;
+    // Wait past one 200 ms tool-clock period in real time (request_frame_impl
+    // checks `Instant::elapsed`) and advance the test executor clock.
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    let after = renders();
+
+    assert_eq!(
+        after - before,
+        0,
+        "SessionView must stay cached under reduce_motion"
+    );
+    assert!(
+        *live_notifies.borrow() > 0,
+        "elapsed clocks on LiveLayer must still notify LiveLayer under reduce_motion"
+    );
+}

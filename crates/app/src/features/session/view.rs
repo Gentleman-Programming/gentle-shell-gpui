@@ -3945,12 +3945,12 @@ fn render_duration(
         DisplayDuration::Live(start) => slots
             .slot(key, move || {
                 div()
-                    .min_w(rems(40. / 16.))
+                    .min_w(rems(56. / 16.))
                     .font_family(ui::mono())
                     .text_size(ui::code_rems(11.))
                     .text_color(ui::faint())
                     .child(ui::format_duration(start.elapsed().as_millis() as u64))
-                    .child(ui::frames_every(TICK))
+                    .child(ui::clock_every(TICK))
                     .into_any_element()
             })
             .into_any_element(),
@@ -3988,7 +3988,7 @@ fn working_indicator(
                 .when_some(started, |this, start| {
                     this.child(
                         div()
-                            .min_w(rems(40. / 16.))
+                            .min_w(rems(56. / 16.))
                             .font_family(ui::mono())
                             .text_size(ui::code_rems(11.))
                             .text_color(ui::faint())
