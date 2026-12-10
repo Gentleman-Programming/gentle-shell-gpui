@@ -593,6 +593,12 @@ impl Machine {
         self.state == State::Connected && self.terminal_sessions
     }
 
+    /// The system its server runs on, as its `hello` said (`"windows"`,
+    /// `"linux"`, `"macos"`); `None` from one that doesn't say.
+    pub(crate) fn os(&self) -> Option<&str> {
+        self.os.as_deref()
+    }
+
     /// Whether its row offers Make host.
     pub fn host_offer(&self) -> HostOffer {
         remote_machines::host_offer(&self.saved, self.os.as_deref())

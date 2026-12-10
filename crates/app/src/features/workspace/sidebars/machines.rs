@@ -40,6 +40,7 @@ type Listed = (
     Vec<(String, String, Option<SessionStatus>)>,
     Vec<(PaneId, SharedString)>,
     bool,
+    bool,
     Vec<TerminalInfo>,
     bool,
     Option<String>,
@@ -145,6 +146,7 @@ impl Workspace {
                         sessions,
                         matching_open,
                         machine.supports_terminals(),
+                        machine.os() == Some("windows"),
                         matching_detached,
                         has_terminals,
                         machine
@@ -179,6 +181,7 @@ impl Workspace {
                 sessions,
                 open,
                 can_terminal,
+                windows,
                 detached,
                 has_terminals,
                 terminals_error,
@@ -191,6 +194,7 @@ impl Workspace {
                 &connection,
                 total,
                 can_terminal,
+                windows,
                 cx,
             ));
             let mut guide = v_flex()
@@ -466,7 +470,10 @@ impl Workspace {
     /// A machine as a 26 px row: its icon, name, connection dot and session
     /// count. A click selects it (⌘O then browses its folders) or, selected,
     /// unselects it; a right click opens it in Remote access. A connected
-    /// relay gets a launcher; a connected older machine still offers Agent.
+    /// relay gets a launcher; a connected older machine still offers Agent,
+    /// its Terminal off with the reason: `windows` says its server runs
+    /// there.
+    #[allow(clippy::too_many_arguments)]
     fn machine_sidebar_row(
         &self,
         ix: usize,
@@ -474,6 +481,7 @@ impl Workspace {
         connection: &MachineState,
         sessions: usize,
         can_terminal: bool,
+        windows: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let address = saved.address();
@@ -513,6 +521,23 @@ impl Workspace {
         };
         let can_start = *connection == MachineState::Connected;
         let fingerprint = saved.fingerprint.clone();
+        // What its launcher's Terminal says: a shell there, or why there is
+        // none yet, naming the machine.
+        let terminal_detail = if can_terminal {
+            language::text(cx, "workspace.machines.terminal_home")
+        } else if windows {
+            language::text(cx, "workspace.machines.terminal_unix_only").replacen(
+                "{}",
+                &saved.name,
+                1,
+            )
+        } else {
+            language::text(cx, "workspace.machines.terminal_update_server").replacen(
+                "{}",
+                &saved.name,
+                1,
+            )
+        };
         h_flex()
             .id(("sidebar-machine", ix))
             .debug_selector(|| format!("sidebar-machine-{ix}"))
@@ -591,16 +616,19 @@ impl Workspace {
                                 .debug_selector(|| "machine-launcher".into())
                                 .tooltip(language::text(cx, "workspace.machines.new_session"))
                                 .dropdown_menu(move |menu, window, cx| {
-                                    let item = |icon, label, detail| {
+                                    let item = |icon, label, detail: String| {
                                         let label = language::text(cx, label);
-                                        let detail = language::text(cx, detail);
                                         PopupMenuItem::element(move |_, _| {
-                                            super::super::view::menu_row(
-                                                icon,
-                                                label.clone(),
-                                                detail.clone(),
-                                                None,
-                                            )
+                                            let selected = detail.clone();
+                                            h_flex()
+                                                .w_full()
+                                                .debug_selector(move || selected)
+                                                .child(super::super::view::menu_row(
+                                                    icon,
+                                                    label.clone(),
+                                                    detail.clone(),
+                                                    None,
+                                                ))
                                         })
                                     };
                                     let (agent, terminal) = (weak.clone(), weak.clone());
@@ -611,11 +639,7 @@ impl Workspace {
                                             item(
                                                 IconName::SquareTerminal,
                                                 "workspace.pane_kind.terminal",
-                                                if can_terminal {
-                                                    "workspace.machines.terminal_home"
-                                                } else {
-                                                    "workspace.machines.terminal_unavailable"
-                                                },
+                                                terminal_detail.clone(),
                                             )
                                             .disabled(!can_terminal)
                                             .on_click(
@@ -642,7 +666,10 @@ impl Workspace {
                                             item(
                                                 IconName::Bot,
                                                 "workspace.pane_kind.agent",
-                                                "workspace.machines.agent_folder",
+                                                language::text(
+                                                    cx,
+                                                    "workspace.machines.agent_folder",
+                                                ),
                                             )
                                             .on_click(
                                                 move |_, window, cx| {
@@ -954,6 +981,107 @@ pub(super) mod launcher_tests {
             SavedMachine::over_tailnet(&TailnetAddress::parse("tailscale://127.0.0.1").unwrap());
         cx.executor().allow_parking();
         exercise_launcher(cx, saved, true);
+    }
+
+    #[gpui_kit::test]
+    fn the_launcher_terminal_detail_on_an_old_server_names_the_update(cx: &mut TestAppContext) {
+        use serde_json::json;
+
+        let saved = SavedMachine::over_ssh(&SshAddress::parse("ssh://me@old").unwrap());
+        let hello = json!({"type":"hello", "version":1, "exec":true, "os":"linux"});
+        launcher_terminal_detail(
+            cx,
+            saved,
+            &hello,
+            "workspace.machines.terminal_update_server",
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_launcher_terminal_detail_on_a_windows_server_notes_the_platform(
+        cx: &mut TestAppContext,
+    ) {
+        use serde_json::json;
+
+        let saved = SavedMachine::over_ssh(&SshAddress::parse("ssh://me@win").unwrap());
+        let hello = json!({"type":"hello", "version":1, "exec":true, "os":"windows"});
+        launcher_terminal_detail(cx, saved, &hello, "workspace.machines.terminal_unix_only");
+    }
+
+    #[gpui_kit::test]
+    fn the_launcher_terminal_detail_on_a_fresh_server_keeps_its_home(cx: &mut TestAppContext) {
+        use serde_json::json;
+
+        let saved = SavedMachine::over_ssh(&SshAddress::parse("ssh://me@box").unwrap());
+        let hello = json!({"type":"hello", "version":1, "exec":true, "os":"linux",
+            "terminalSessions":true});
+        launcher_terminal_detail(cx, saved, &hello, "workspace.machines.terminal_home");
+    }
+
+    /// Serves `saved` answering `hello` and opens its `+` launcher: the
+    /// Terminal item's detail is the text of `expected`, its `{}` filled
+    /// with the machine's name, and no other Terminal detail is drawn.
+    fn launcher_terminal_detail(
+        cx: &mut TestAppContext,
+        saved: SavedMachine,
+        hello: &serde_json::Value,
+        expected: &'static str,
+    ) {
+        use crate::shared::language;
+
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-launcher-detail-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let (workspace, mut cx) =
+            drawn_workspace(cx, Space::new("app".into(), scratch.0.clone()), 1280., 1.);
+        let (follower, _follower_peer) = relay_pair();
+        cx.update(|window, cx| {
+            remote::load(
+                Some(scratch.0.join("settings.json")),
+                Some(scratch.0.join("remote")),
+                false,
+                cx,
+            );
+            remote::serve_machine(saved.clone(), follower, hello, vec![], cx);
+            workspace.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx));
+            let _ = window.draw(cx);
+        });
+        let at = cx
+            .debug_bounds("machine-launcher")
+            .expect("the machine's launcher")
+            .center();
+        cx.simulate_click(at, gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let details: Vec<(&'static str, String)> = cx.update(|_, cx| {
+            [
+                "workspace.machines.terminal_home",
+                "workspace.machines.terminal_unix_only",
+                "workspace.machines.terminal_update_server",
+                "workspace.machines.terminal_unavailable",
+            ]
+            .into_iter()
+            .map(|key| (key, language::text(cx, key).replacen("{}", &saved.name, 1)))
+            .collect()
+        });
+        for (key, detail) in details {
+            // `debug_bounds` only takes compile-time strings; one leak per
+            // detail keeps the query exact.
+            let drawn = cx
+                .debug_bounds(Box::leak(detail.clone().into_boxed_str()))
+                .is_some();
+            assert_eq!(
+                drawn,
+                key == expected,
+                "the Terminal detail {:?} ({key})",
+                detail
+            );
+        }
     }
 
     #[gpui_kit::test]

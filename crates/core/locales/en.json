@@ -2243,6 +2243,8 @@
   "workspace.machines.add": "Add a machine",
   "workspace.machines.new_session": "New session on this machine",
   "workspace.machines.terminal_home": "A shell in this machine’s home folder",
+  "workspace.machines.terminal_unix_only": "Terminal sessions need a Linux or macOS server; {} runs Windows",
+  "workspace.machines.terminal_update_server": "Update {}'s gentle-shell-server to open terminals there",
   "workspace.machines.terminal_unavailable": "Terminal sessions are not available on this connection",
   "workspace.machines.terminal_silent": "The machine didn't answer the terminal request in time.",
   "workspace.machines.terminal_list_failed": "Couldn't list its terminals: {}",
