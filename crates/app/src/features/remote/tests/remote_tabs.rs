@@ -221,6 +221,40 @@ fn opening_a_session_shows_its_snapshot_then_its_events(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
+fn an_open_remote_tab_follows_renames_without_reopening(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("tabs-rename");
+    let (machine, _other, server, cx) = paired(&scratch, vec![session(SESSION, "agent")], cx);
+    let tab = remote_tab(&scratch, &machine, cx);
+    assert_eq!(tab.read_with(cx, |tab, _| tab.title()), "agent · studio");
+    until(cx, "the snapshot", |cx| named(&tab, cx).is_some());
+
+    // The host titled the session (a model wrote its title from the first
+    // prompt) and announced its list, which the session itself never says:
+    // the open tab follows.
+    server.send(wire::sessions(&[session(SESSION, "Titled")]));
+    until(cx, "the listed title", |cx| {
+        tab.read_with(cx, |tab, _| tab.title()) == "Titled · studio"
+    });
+
+    // A name the session announces itself (the person or its agent set it)
+    // reaches the open tab too.
+    server.send(renamed("Renamed"));
+    until(cx, "the session's name", |cx| {
+        tab.read_with(cx, |tab, _| tab.title()) == "Renamed · studio"
+    });
+
+    // The name the session said wins over the list: one still carrying the
+    // older title doesn't take it back, and the tab was never reopened.
+    server.send(wire::sessions(&[session(SESSION, "Titled")]));
+    until(cx, "the list to reach the tab", |cx| {
+        tab.read_with(cx, |tab, _| tab.remote_session().map(|at| at.title.clone()))
+            == Some("Titled".to_string())
+    });
+    assert_eq!(tab.read_with(cx, |tab, _| tab.title()), "Renamed · studio");
+    assert_eq!(named(&tab, cx).as_deref(), Some("Renamed"));
+}
+
+#[gpui_kit::test]
 fn a_prompt_from_a_remote_tab_reaches_the_host_and_its_answer_comes_back(cx: &mut TestAppContext) {
     let scratch = Scratch::new("tabs-prompt");
     let (machine, _other, server, cx) = paired(&scratch, vec![session(SESSION, "agent")], cx);
