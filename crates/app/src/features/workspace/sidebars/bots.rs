@@ -271,8 +271,8 @@ impl Workspace {
             Some(language::text(cx, "bots.meta.working").replace("{}", &working.to_string()))
         } else if needs_you {
             Some(language::text(cx, "bots.state.needs_you"))
-        } else if machine.is_some_and(|m| bots::daily_on(m, bot)) {
-            Some(language::text(cx, "bots.meta.daily"))
+        } else if machine.is_some_and(|m| bots::scheduled(m, bot)) {
+            Some(language::text(cx, "bots.meta.scheduled"))
         } else {
             None
         };
@@ -721,9 +721,9 @@ impl Workspace {
         .inset_0()
     }
 
-    /// Read what bot `key` does: its assignments and its daily work, each
-    /// once until its machine reconnects; an expanded one's assignments
-    /// again whenever its machine's sessions change.
+    /// Read what bot `key` does: its assignments, its daily work and its
+    /// schedules, each once until its machine reconnects; an expanded one's
+    /// assignments again whenever its machine's sessions change.
     fn read_bot(&self, key: &BotKey, expanded: bool, cx: &mut Context<Self>) {
         let Some(machine) = bots::machine(&key.0, cx) else {
             return;
@@ -737,7 +737,8 @@ impl Workspace {
             && machine.assignments_online()
             && self.bots.read_with.get(key) != Some(&listed);
         let daily = machine.daily_online() && machine.bot_daily(&key.1).is_none();
-        if !unread && !stale && !daily {
+        let schedules = machine.schedules_online() && machine.bot_schedules(&key.1).is_none();
+        if !unread && !stale && !daily && !schedules {
             return;
         }
         let (key, weak) = (key.clone(), cx.entity().downgrade());
@@ -757,6 +758,9 @@ impl Workspace {
             }
             if daily {
                 let _ = remote::request_bot_daily(&key.0, &key.1, None, cx);
+            }
+            if schedules {
+                let _ = remote::request_bot_schedules(&key.0, &key.1, None, cx);
             }
         });
     }
@@ -2446,6 +2450,662 @@ mod tests {
             deletions(drain(&mut cx, &relay)),
             0,
             "cancelling sends nothing"
+        );
+    }
+
+    fn schedules_hello() -> Value {
+        json!({"botDefinitions": true, "botSchedules": true})
+    }
+
+    fn interval() -> Value {
+        json!({"kind": "interval", "every": 15, "window": {"from": "09:00", "to": "18:00"},
+            "days": [1, 2, 3, 4, 5]})
+    }
+
+    /// A schedule as its server lists it: its next run, no skips, no error.
+    fn listed_schedule(key: &str, text: &str, rule: Value) -> Value {
+        json!({"key": key, "text": text, "rule": rule,
+            "next": [{"at": 1_797_258_600, "id": "at-29954310"}], "skipped": [], "error": null})
+    }
+
+    /// Answer schedule list `request` with `listing` and the machine's clock.
+    fn answer_schedules(relay: &Connection, request: &Value, listing: &Value) {
+        relay
+            .send(&json!({"type": "bot_schedules", "id": request["id"],
+                "botId": request["botId"], "schedules": listing,
+                "clock": {"time": "09:30", "utcOffsetMinutes": -300}}))
+            .unwrap();
+    }
+
+    /// A tall window, so the whole sheet shows, in `language`.
+    fn tall_window(cx: &mut TestAppContext, language: &str) -> VisualTestContext {
+        let (_, mut cx) = window(cx, std::env::temp_dir(), 1280., 1.);
+        cx.simulate_resize(gpui_kit::size(px(1280.), px(1000.)));
+        let language = language.to_owned();
+        cx.update(|_, cx| crate::shared::language::use_for_test(&language, cx));
+        cx
+    }
+
+    /// Whether the app took the answer to bot BOT's last read of its
+    /// daily work (`daily`) or of its schedules: the sheet reads again as
+    /// it opens only once no read is on its way.
+    fn read_in(cx: &mut VisualTestContext, daily: bool) -> bool {
+        cx.update(|_, cx| {
+            crate::features::bots::machine(STUDIO, cx).is_some_and(|m| {
+                if daily {
+                    m.bot_daily(BOT)
+                        .is_some_and(|d| d.rule.is_some() && !d.is_pending())
+                } else {
+                    (m.bot_schedules(BOT)).is_some_and(|s| s.list.is_some() && !s.is_pending())
+                }
+            })
+        })
+    }
+
+    /// Bot BOT of the studio listed with `listing` as its schedules, its
+    /// sheet open and its list read again as it opened.
+    fn open_schedules(cx: &mut VisualTestContext, relay: &Connection, listing: Value) {
+        listed(cx, relay, STUDIO, &[bot(BOT, "Notes", "/srv")]);
+        let first = next_of(cx, relay, "bot_schedule_list");
+        assert_eq!(first["botId"], BOT);
+        answer_schedules(relay, &first, &listing);
+        redraw_until(cx, |cx| read_in(cx, false));
+        open_sheet(cx, STUDIO, BOT);
+        let again = next_of(cx, relay, "bot_schedule_list");
+        answer_schedules(relay, &again, &listing);
+        redraw_until(cx, |cx| read_in(cx, false) && drawn(cx, "bot-schedules"));
+    }
+
+    fn select_all() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        }
+    }
+
+    fn schedule_changes(requests: Vec<Value>) -> usize {
+        requests
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r["type"].as_str(),
+                    Some("bot_schedule_set" | "bot_schedule_remove")
+                )
+            })
+            .count()
+    }
+
+    #[gpui_kit::test]
+    fn schedules_list_their_next_run_skips_and_errors(cx: &mut TestAppContext) {
+        let mut cx = tall_window(cx, "en");
+        let relay = attach(&mut cx, &studio(), &schedules_hello());
+        let mut morning =
+            listed_schedule("morning", "Check the inbox.\nThen the notes.", interval());
+        morning["skipped"] = json!([
+            {"id": "at-1", "at": 60, "reason": "the previous run was still starting"},
+            {"id": "at-2", "at": 120, "reason": "the previous run was still working"},
+        ]);
+        let mut stuck = listed_schedule(
+            "stuck",
+            "Sum up.",
+            json!({"kind": "times", "times": ["18:00"]}),
+        );
+        stuck["error"] = json!({"at": 0, "message": "couldn't save the bot's assignments"});
+        open_schedules(&mut cx, &relay, json!([morning, stuck]));
+        let scheduled = cx.update(|_, cx| {
+            crate::features::bots::machine(STUDIO, cx)
+                .is_some_and(|m| crate::features::bots::scheduled(m, BOT))
+        });
+        assert!(scheduled, "a bot with a schedule says scheduled");
+        for part in [
+            "bot-schedule-morning",
+            "bot-schedule-morning-next",
+            "bot-schedule-morning-skipped",
+            "bot-schedule-stuck",
+            "bot-schedule-stuck-next",
+            "bot-schedule-stuck-error",
+            "bot-schedule-add",
+        ] {
+            assert!(drawn(&mut cx, part), "{part}");
+        }
+        assert!(!drawn(&mut cx, "bot-schedule-morning-error"));
+        assert!(!drawn(&mut cx, "bot-schedule-stuck-skipped"));
+        assert!(
+            !drawn(&mut cx, "bot-daily-hint"),
+            "no daily panel without botActivations"
+        );
+
+        // Editing keeps its key, shows its next runs and sends it back as it was.
+        click(&mut cx, "bot-schedule-edit-morning");
+        redraw_until(&mut cx, |cx| drawn(cx, "bot-schedule-editor"));
+        assert!(drawn(&mut cx, "bot-schedule-key"));
+        assert!(
+            !drawn(&mut cx, "bot-schedule-name"),
+            "a saved key isn't renamed"
+        );
+        assert!(drawn(&mut cx, "bot-schedule-preview"));
+        assert!(
+            !drawn(&mut cx, "bot-schedule-morning"),
+            "the editor takes the list's place"
+        );
+        click(&mut cx, "bot-schedule-save");
+        let saved = next_of(&mut cx, &relay, "bot_schedule_set");
+        assert_eq!(
+            saved,
+            json!({"type": "bot_schedule_set", "id": saved["id"], "botId": BOT,
+                "schedule": {"key": "morning", "text": "Check the inbox.\nThen the notes.",
+                    "rule": interval()}})
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_schedule_is_added_checked_locally_and_a_refusal_keeps_the_editor(cx: &mut TestAppContext) {
+        let mut cx = tall_window(cx, "en");
+        let relay = attach(&mut cx, &studio(), &schedules_hello());
+        open_schedules(&mut cx, &relay, json!([]));
+        assert!(drawn(&mut cx, "bot-schedules-empty"));
+        click(&mut cx, "bot-schedule-add");
+        redraw_until(&mut cx, |cx| drawn(cx, "bot-schedule-editor"));
+        // The name has the keyboard; the key comes from it.
+        cx.simulate_input("Morning");
+        click(&mut cx, "bot-schedule-text");
+        cx.simulate_input("Check the inbox.");
+        // Weekdays only.
+        click(&mut cx, "bot-schedule-day-6");
+        click(&mut cx, "bot-schedule-day-0");
+        // Every 3 minutes is too often: the parser says why, nothing is sent.
+        click(&mut cx, "bot-schedule-every");
+        cx.simulate_keystrokes(select_all());
+        cx.simulate_input("3");
+        redraw_until(&mut cx, |cx| drawn(cx, "bot-schedule-invalid"));
+        click(&mut cx, "bot-schedule-save");
+        assert_eq!(schedule_changes(drain(&mut cx, &relay)), 0);
+        click(&mut cx, "bot-schedule-every");
+        cx.simulate_keystrokes(select_all());
+        cx.simulate_input("15");
+        redraw_until(&mut cx, |cx| !drawn(cx, "bot-schedule-invalid"));
+        assert!(drawn(&mut cx, "bot-schedule-preview"), "its next runs show");
+        click(&mut cx, "bot-schedule-save");
+        let saved = next_of(&mut cx, &relay, "bot_schedule_set");
+        let schedule = json!({"key": "morning", "text": "Check the inbox.",
+            "rule": {"kind": "interval", "every": 15, "days": [1, 2, 3, 4, 5]}});
+        assert_eq!(
+            saved,
+            json!({"type": "bot_schedule_set", "id": saved["id"], "botId": BOT,
+                "schedule": schedule})
+        );
+        let refusal = "schedules must be a list of up to 8, each with its own key";
+        relay
+            .send(&json!({"type": "error", "id": saved["id"], "message": refusal}))
+            .unwrap();
+        redraw_until(&mut cx, |cx| drawn(cx, "bot-schedule-refused"));
+        assert!(
+            drawn(&mut cx, "bot-schedule-editor"),
+            "a refusal keeps the editor"
+        );
+
+        click(&mut cx, "bot-schedule-save");
+        let again = next_of(&mut cx, &relay, "bot_schedule_set");
+        assert_eq!(again["schedule"], schedule);
+        let mut listed = schedule.clone();
+        listed["next"] = json!([{"at": 1_797_258_600, "id": "at-29954310"}]);
+        listed["skipped"] = json!([]);
+        listed["error"] = json!(null);
+        relay
+            .send(
+                &json!({"type": "bot_schedule", "id": again["id"], "botId": BOT,
+                "schedule": listed}),
+            )
+            .unwrap();
+        // Its list is read again once the server confirms it.
+        let read = next_of(&mut cx, &relay, "bot_schedule_list");
+        answer_schedules(&relay, &read, &json!([listed]));
+        redraw_until(&mut cx, |cx| {
+            !drawn(cx, "bot-schedule-editor") && drawn(cx, "bot-schedule-morning")
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_schedule_is_removed_only_after_the_owner_confirms(cx: &mut TestAppContext) {
+        let mut cx = tall_window(cx, "en");
+        let relay = attach(&mut cx, &studio(), &schedules_hello());
+        open_schedules(
+            &mut cx,
+            &relay,
+            json!([listed_schedule("morning", "Check.", interval())]),
+        );
+        click(&mut cx, "bot-schedule-remove-morning");
+        redraw_until(&mut cx, asking);
+        assert_eq!(
+            schedule_changes(drain(&mut cx, &relay)),
+            0,
+            "asking sends nothing"
+        );
+        cx.simulate_keystrokes("escape");
+        redraw_until(&mut cx, |cx| !asking(cx));
+        assert_eq!(
+            schedule_changes(drain(&mut cx, &relay)),
+            0,
+            "cancelling sends nothing"
+        );
+        assert!(drawn(&mut cx, "bot-schedule-morning"));
+
+        click(&mut cx, "bot-schedule-remove-morning");
+        redraw_until(&mut cx, asking);
+        cx.simulate_keystrokes("enter");
+        let request = next_of(&mut cx, &relay, "bot_schedule_remove");
+        assert_eq!(
+            request,
+            json!({"type": "bot_schedule_remove", "id": request["id"], "botId": BOT,
+                "key": "morning"})
+        );
+        relay
+            .send(
+                &json!({"type": "bot_schedule_removed", "id": request["id"], "botId": BOT,
+                "key": "morning"}),
+            )
+            .unwrap();
+        let read = next_of(&mut cx, &relay, "bot_schedule_list");
+        answer_schedules(&relay, &read, &json!([]));
+        redraw_until(&mut cx, |cx| {
+            !drawn(cx, "bot-schedule-morning") && drawn(cx, "bot-schedules-empty")
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_machine_without_schedules_keeps_only_its_daily_panel(cx: &mut TestAppContext) {
+        let mut cx = tall_window(cx, "en");
+        let relay = attach(
+            &mut cx,
+            &studio(),
+            &json!({"botDefinitions": true, "botActivations": true}),
+        );
+        listed(&mut cx, &relay, STUDIO, &[bot(BOT, "Notes", "/srv")]);
+        let mut sent = Vec::new();
+        let mut daily_reads = 0;
+        let mut opened = false;
+        while daily_reads < 2 {
+            let record = next_record(&mut cx, &relay);
+            if record["type"] == "bot_activation_daily_get" {
+                daily_reads += 1;
+                relay
+                    .send(&json!({"type": "bot_activation_daily", "id": record["id"],
+                        "botId": BOT, "daily": null}))
+                    .unwrap();
+                if !opened {
+                    opened = true;
+                    redraw_until(&mut cx, |cx| read_in(cx, true));
+                    open_sheet(&mut cx, STUDIO, BOT);
+                }
+            }
+            sent.push(record);
+        }
+        redraw_until(&mut cx, |cx| drawn(cx, "bot-daily-none"));
+        sent.extend(drain(&mut cx, &relay));
+        assert!(drawn(&mut cx, "bot-daily-save"));
+        assert!(!drawn(&mut cx, "bot-schedules"));
+        assert!(!drawn(&mut cx, "bot-schedule-add"));
+        assert!(
+            sent.iter().all(|r| !r["type"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("bot_schedule")),
+            "{sent:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_sheet_keeps_every_action_inside_its_edge_in_spanish(cx: &mut TestAppContext) {
+        let mut cx = tall_window(cx, "es");
+        let relay = attach(
+            &mut cx,
+            &studio(),
+            &json!({"botDefinitions": true, "botActivations": true, "botSchedules": true,
+                "botDelete": true}),
+        );
+        listed(&mut cx, &relay, STUDIO, &[bot(BOT, "Notes", "/srv")]);
+        // Each read answered, as the bot is listed and as its sheet opens:
+        // the daily work off, no schedules yet.
+        for open in [false, true] {
+            if open {
+                redraw_until(&mut cx, |cx| read_in(cx, true) && read_in(cx, false));
+                open_sheet(&mut cx, STUDIO, BOT);
+            }
+            let read = next_of(&mut cx, &relay, "bot_activation_daily_get");
+            relay
+                .send(&json!({"type": "bot_activation_daily", "id": read["id"],
+                    "botId": BOT, "daily": null}))
+                .unwrap();
+            let list = next_of(&mut cx, &relay, "bot_schedule_list");
+            answer_schedules(&relay, &list, &json!([]));
+        }
+        redraw_until(&mut cx, |cx| {
+            read_in(cx, true)
+                && read_in(cx, false)
+                && drawn(cx, "bot-schedule-add")
+                && drawn(cx, "bot-daily-save")
+        });
+        let inside = |cx: &mut VisualTestContext, part: &str, scrolls: bool| {
+            let sheet = cx.debug_bounds("bot-sheet").unwrap();
+            let bounds = cx.debug_bounds(sel(part.into())).unwrap();
+            // What scrolls with the body only has to fit across.
+            let fits =
+                bounds.right() <= sheet.right() && (scrolls || bounds.bottom() <= sheet.bottom());
+            assert!(fits, "{part} {bounds:?} is outside the sheet {sheet:?}");
+        };
+        for part in ["bot-daily-save", "bot-sheet-delete", "bot-sheet-close"] {
+            inside(&mut cx, part, false);
+        }
+        click(&mut cx, "bot-schedule-add");
+        redraw_until(&mut cx, |cx| drawn(cx, "bot-schedule-editor"));
+        // The editor's actions take the daily work's place, out of the body.
+        assert!(!drawn(&mut cx, "bot-daily-save"));
+        for part in [
+            "bot-schedule-save",
+            "bot-schedule-cancel",
+            "bot-sheet-delete",
+        ] {
+            inside(&mut cx, part, false);
+        }
+        inside(&mut cx, "bot-schedule-kinds", true);
+        click(&mut cx, "bot-schedule-cancel");
+        redraw_until(&mut cx, |cx| drawn(cx, "bot-daily-save"));
+        assert!(!drawn(&mut cx, "bot-schedule-editor"));
+    }
+
+    #[gpui_kit::test]
+    fn a_refused_schedule_read_says_why_and_reads_again(cx: &mut TestAppContext) {
+        let mut cx = tall_window(cx, "en");
+        let relay = attach(&mut cx, &studio(), &schedules_hello());
+        listed(&mut cx, &relay, STUDIO, &[bot(BOT, "Notes", "/srv")]);
+        let first = next_of(&mut cx, &relay, "bot_schedule_list");
+        relay
+            .send(&json!({"type": "error", "id": first["id"],
+                "message": "private bot schedules can't be read"}))
+            .unwrap();
+        redraw_until(&mut cx, |cx| {
+            cx.update(|_, cx| {
+                crate::features::bots::machine(STUDIO, cx)
+                    .and_then(|m| m.bot_schedules(BOT))
+                    .is_some_and(|s| !s.is_pending())
+            })
+        });
+        open_sheet(&mut cx, STUDIO, BOT);
+        let again = next_of(&mut cx, &relay, "bot_schedule_list");
+        relay
+            .send(&json!({"type": "error", "id": again["id"],
+                "message": "private bot schedules can't be read"}))
+            .unwrap();
+        redraw_until(&mut cx, |cx| drawn(cx, "bot-schedules-read-refused"));
+        assert!(!drawn(&mut cx, "bot-schedule-add"), "nothing to add to");
+        click(&mut cx, "bot-schedules-retry");
+        let retry = next_of(&mut cx, &relay, "bot_schedule_list");
+        answer_schedules(&relay, &retry, &json!([]));
+        redraw_until(&mut cx, |cx| {
+            drawn(cx, "bot-schedule-add") && !drawn(cx, "bot-schedules-read-refused")
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_schedule_this_version_cant_read_is_listed_and_counts(cx: &mut TestAppContext) {
+        let mut cx = tall_window(cx, "en");
+        let relay = attach(&mut cx, &studio(), &schedules_hello());
+        let newer = json!({"key": "later", "text": "Sum up.",
+            "rule": {"kind": "cron", "expression": "* * * * *"},
+            "next": [], "skipped": [], "error": null});
+        let mut listing: Vec<Value> = (1..8)
+            .map(|n| listed_schedule(&format!("s{n}"), "Check.", interval()))
+            .collect();
+        listing.push(newer);
+        open_schedules(&mut cx, &relay, json!(listing));
+        assert!(drawn(&mut cx, "bot-schedule-later"));
+        assert!(drawn(&mut cx, "bot-schedule-later-unreadable"));
+        assert!(
+            !drawn(&mut cx, "bot-schedule-edit-later"),
+            "it can't be edited here"
+        );
+        assert!(drawn(&mut cx, "bot-schedule-remove-later"));
+        assert!(!drawn(&mut cx, "bot-schedule-add"), "the server holds 8");
+        assert!(drawn(&mut cx, "bot-schedules-full"));
+        click(&mut cx, "bot-schedule-remove-later");
+        redraw_until(&mut cx, asking);
+        cx.simulate_keystrokes("enter");
+        let request = next_of(&mut cx, &relay, "bot_schedule_remove");
+        assert_eq!(request["key"], "later");
+    }
+
+    #[gpui_kit::test]
+    fn the_delete_dialog_cancelled_keeps_the_sheet_and_deletes_nothing(cx: &mut TestAppContext) {
+        let (_, mut cx) = window(cx, std::env::temp_dir(), 1280., 1.);
+        let relay = attach(
+            &mut cx,
+            &studio(),
+            &json!({"botDefinitions": true, "botDelete": true}),
+        );
+        listed(&mut cx, &relay, STUDIO, &[bot(BOT, "Notes", "/srv")]);
+        open_sheet(&mut cx, STUDIO, BOT);
+        for _ in 0..2 {
+            click(&mut cx, "bot-sheet-delete");
+            redraw_until(&mut cx, asking);
+            // A click inside the confirmation is not a click away from the sheet.
+            let dialog = cx.debug_bounds("dialog-0").unwrap();
+            cx.simulate_click(
+                dialog.origin + gpui_kit::point(px(12.), px(12.)),
+                Modifiers::none(),
+            );
+            cx.run_until_parked();
+            assert!(asking(&mut cx));
+            assert!(
+                drawn(&mut cx, "bot-sheet"),
+                "the sheet stays under its dialog"
+            );
+            cx.simulate_keystrokes("escape");
+            redraw_until(&mut cx, |cx| !asking(cx));
+            assert!(drawn(&mut cx, "bot-sheet"), "cancelling keeps the sheet");
+            assert_eq!(
+                deletions(drain(&mut cx, &relay)),
+                0,
+                "cancelling sends nothing"
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn saving_a_schedule_as_read_sends_the_same_rule(cx: &mut TestAppContext) {
+        let mut cx = tall_window(cx, "en");
+        let relay = attach(&mut cx, &studio(), &schedules_hello());
+        let monthly = json!({"kind": "monthly", "on": {"day": 1}, "times": ["09:00"],
+            "every": 1, "from": "2027-01-01"});
+        let every_day = json!({"kind": "interval", "every": 15, "days": [0, 1, 2, 3, 4, 5, 6]});
+        open_schedules(
+            &mut cx,
+            &relay,
+            json!([
+                listed_schedule("monthly", "Pay.", monthly.clone()),
+                listed_schedule("often", "Look.", every_day.clone()),
+            ]),
+        );
+        for (key, rule) in [("monthly", monthly), ("often", every_day)] {
+            click(&mut cx, &format!("bot-schedule-edit-{key}"));
+            redraw_until(&mut cx, |cx| drawn(cx, "bot-schedule-editor"));
+            if key == "monthly" {
+                assert!(drawn(&mut cx, "bot-schedule-date"), "its start date shows");
+            }
+            click(&mut cx, "bot-schedule-save");
+            let saved = next_of(&mut cx, &relay, "bot_schedule_set");
+            assert_eq!(saved["schedule"]["rule"], rule, "{key}");
+            relay
+                .send(&json!({"type": "error", "id": saved["id"], "message": "no"}))
+                .unwrap();
+            redraw_until(&mut cx, |cx| drawn(cx, "bot-schedule-refused"));
+            click(&mut cx, "bot-schedule-cancel");
+            redraw_until(&mut cx, |cx| !drawn(cx, "bot-schedule-editor"));
+        }
+    }
+
+    fn secondary_enter() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "cmd-enter"
+        } else {
+            "ctrl-enter"
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_new_schedule_retried_after_a_lost_answer_keeps_its_key(cx: &mut TestAppContext) {
+        let mut cx = tall_window(cx, "en");
+        let hello = schedules_hello();
+        let relay = attach(&mut cx, &studio(), &hello);
+        open_schedules(&mut cx, &relay, json!([]));
+        click(&mut cx, "bot-schedule-add");
+        redraw_until(&mut cx, |cx| drawn(cx, "bot-schedule-editor"));
+        cx.simulate_input("Morning");
+        click(&mut cx, "bot-schedule-text");
+        cx.simulate_input("Check the inbox.");
+        click(&mut cx, "bot-schedule-save");
+        let first = next_of(&mut cx, &relay, "bot_schedule_set");
+        assert_eq!(first["schedule"]["key"], "morning");
+        // The answer never comes: the machine comes back on a new connection,
+        // where the server lists the schedule the first Save stored.
+        let _old = relay;
+        let (desktop, relay) = ipc();
+        cx.update(|_, cx| remote::reconnect(&studio().fingerprint, Some(desktop), &hello, cx));
+        let stored = listed_schedule(
+            "morning",
+            "Check the inbox.",
+            json!({"kind": "interval", "every": 15}),
+        );
+        listed(&mut cx, &relay, STUDIO, &[bot(BOT, "Notes", "/srv")]);
+        let read = next_of(&mut cx, &relay, "bot_schedule_list");
+        answer_schedules(&relay, &read, &json!([stored]));
+        redraw_until(&mut cx, |cx| {
+            read_in(cx, false) && drawn(cx, "bot-schedule-editor")
+        });
+        click(&mut cx, "bot-schedule-save");
+        let again = next_of(&mut cx, &relay, "bot_schedule_set");
+        assert_eq!(
+            again["schedule"], first["schedule"],
+            "the retry is the same schedule"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_refused_save_stays_with_its_own_editor(cx: &mut TestAppContext) {
+        let mut cx = tall_window(cx, "en");
+        let relay = attach(&mut cx, &studio(), &schedules_hello());
+        open_schedules(
+            &mut cx,
+            &relay,
+            json!([listed_schedule("morning", "Check.", interval())]),
+        );
+        click(&mut cx, "bot-schedule-add");
+        redraw_until(&mut cx, |cx| drawn(cx, "bot-schedule-editor"));
+        cx.simulate_input("Night");
+        click(&mut cx, "bot-schedule-text");
+        cx.simulate_input("Sum up.");
+        click(&mut cx, "bot-schedule-save");
+        let saved = next_of(&mut cx, &relay, "bot_schedule_set");
+        relay
+            .send(&json!({"type": "error", "id": saved["id"], "message": "disk full"}))
+            .unwrap();
+        redraw_until(&mut cx, |cx| drawn(cx, "bot-schedule-refused"));
+        click(&mut cx, "bot-schedule-cancel");
+        redraw_until(&mut cx, |cx| !drawn(cx, "bot-schedule-editor"));
+        assert!(
+            !drawn(&mut cx, "bot-schedules-refused"),
+            "not in the list after Cancel"
+        );
+        click(&mut cx, "bot-schedule-edit-morning");
+        redraw_until(&mut cx, |cx| drawn(cx, "bot-schedule-editor"));
+        assert!(
+            !drawn(&mut cx, "bot-schedule-refused"),
+            "not in another schedule's editor"
+        );
+        click(&mut cx, "bot-schedule-cancel");
+        click(&mut cx, "bot-schedule-add");
+        redraw_until(&mut cx, |cx| drawn(cx, "bot-schedule-editor"));
+        assert!(
+            !drawn(&mut cx, "bot-schedule-refused"),
+            "not in a new editor"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn closing_the_editor_leaves_the_keyboard_on_the_sheet_with_eight_schedules(
+        cx: &mut TestAppContext,
+    ) {
+        let mut cx = tall_window(cx, "en");
+        let relay = attach(&mut cx, &studio(), &schedules_hello());
+        let listing: Vec<Value> = (1..=8)
+            .map(|n| listed_schedule(&format!("s{n}"), "Check.", interval()))
+            .collect();
+        open_schedules(&mut cx, &relay, json!(listing));
+        assert!(!drawn(&mut cx, "bot-schedule-add"));
+        click(&mut cx, "bot-schedule-edit-s3");
+        redraw_until(&mut cx, |cx| drawn(cx, "bot-schedule-editor"));
+        cx.simulate_keystrokes("escape");
+        redraw_until(&mut cx, |cx| !drawn(cx, "bot-schedule-editor"));
+        assert!(
+            drawn(&mut cx, "bot-sheet"),
+            "Escape leaves the editor, not the sheet"
+        );
+        // The keyboard is on a row still there: Enter edits the first schedule.
+        cx.simulate_keystrokes("enter");
+        redraw_until(&mut cx, |cx| drawn(cx, "bot-schedule-editor"));
+        assert!(drawn(&mut cx, "bot-schedule-key"));
+        cx.simulate_keystrokes("escape");
+        redraw_until(&mut cx, |cx| !drawn(cx, "bot-schedule-editor"));
+        // Tab moves on from it (to its Remove, which asks), and Escape still
+        // closes the sheet.
+        cx.simulate_keystrokes("tab enter");
+        redraw_until(&mut cx, asking);
+        cx.simulate_keystrokes("escape");
+        redraw_until(&mut cx, |cx| !asking(cx));
+        assert!(drawn(&mut cx, "bot-sheet"));
+        assert_eq!(schedule_changes(drain(&mut cx, &relay)), 0);
+    }
+
+    #[gpui_kit::test]
+    fn the_schedules_work_from_the_keyboard(cx: &mut TestAppContext) {
+        let mut cx = tall_window(cx, "en");
+        let relay = attach(&mut cx, &studio(), &schedules_hello());
+        open_schedules(
+            &mut cx,
+            &relay,
+            json!([listed_schedule("morning", "Check.", interval())]),
+        );
+        // The sheet opens on Close; Tab reaches the first schedule's Edit,
+        // and Enter opens it.
+        cx.simulate_keystrokes("tab enter");
+        redraw_until(&mut cx, |cx| drawn(cx, "bot-schedule-editor"));
+        // ⌘↵ (Ctrl+↵) saves it from its text.
+        cx.simulate_keystrokes(secondary_enter());
+        let saved = next_of(&mut cx, &relay, "bot_schedule_set");
+        assert_eq!(saved["schedule"]["key"], "morning");
+        relay
+            .send(&json!({"type": "error", "id": saved["id"], "message": "no"}))
+            .unwrap();
+        redraw_until(&mut cx, |cx| drawn(cx, "bot-schedule-refused"));
+        // Escape closes the editor and keeps the sheet; the keyboard is on
+        // Add schedule, which Space opens.
+        cx.simulate_keystrokes("escape");
+        redraw_until(&mut cx, |cx| !drawn(cx, "bot-schedule-editor"));
+        assert!(drawn(&mut cx, "bot-sheet"));
+        cx.simulate_keystrokes("space");
+        redraw_until(&mut cx, |cx| drawn(cx, "bot-schedule-name"));
+        // Tab goes from the name to the text.
+        cx.simulate_input("Night");
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("Sum up.");
+        cx.simulate_keystrokes(secondary_enter());
+        let saved = next_of(&mut cx, &relay, "bot_schedule_set");
+        assert_eq!(
+            (
+                saved["schedule"]["key"].as_str(),
+                saved["schedule"]["text"].as_str()
+            ),
+            (Some("night"), Some("Sum up."))
         );
     }
 }

@@ -46,6 +46,7 @@ use pi_rpc::remote::relay::{
     self as wire, BOT_ASSIGNMENT_LIMIT, BotAssignment, BotDailyActivation, BotDefinition, BotReply,
     BotSpec, DeviceMessage, MachineClock, MachineList, SessionInfo,
 };
+use pi_rpc::remote::schedule::BotSchedule;
 use pi_rpc::remote::{Connection, Execs, Identity, PairingLink, RemoteSession, plain};
 use serde_json::{Value, json};
 
@@ -114,6 +115,8 @@ pub struct Machine {
     activations_supported: bool,
     delete_supported: bool,
     daily: HashMap<String, BotDaily>,
+    schedules_supported: bool,
+    schedules: HashMap<String, BotSchedules>,
     /// Counts the session lists it sent, so a view can tell its sessions
     /// changed since it last read what bots do.
     sessions_listed: u64,
@@ -495,6 +498,121 @@ impl BotDaily {
     }
 }
 
+/// A bot's schedules as its server last listed them, and the one request
+/// (a read or a change) waiting for an answer.
+#[derive(Default)]
+pub(crate) struct BotSchedules {
+    /// `None` until the first list answer.
+    pub(crate) list: Option<Vec<ListedSchedule>>,
+    /// The machine's clock as its last list answer reported it.
+    pub(crate) clock: Option<MachineClock>,
+    /// The request waiting for its answer.
+    request: Option<ScheduleRequest>,
+    /// Why the server refused the last change.
+    pub(crate) refused: Option<String>,
+    /// Why the server refused the last read, until one goes through.
+    pub(crate) read_refused: Option<String>,
+    /// How many changes its server confirmed, so an editor can tell its
+    /// own went through.
+    pub(crate) changed: u64,
+}
+
+impl BotSchedules {
+    pub(crate) fn is_pending(&self) -> bool {
+        self.request.is_some()
+    }
+}
+
+/// A schedule request on its way, by its id.
+enum ScheduleRequest {
+    Read(String),
+    Change(String),
+}
+
+impl ScheduleRequest {
+    fn id(&self) -> &str {
+        match self {
+            Self::Read(id) | Self::Change(id) => id,
+        }
+    }
+}
+
+/// One of a bot's schedules as its server lists it: the schedule, its next
+/// runs, its recent skips and what stops it, if anything does.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ListedSchedule {
+    /// Its key as listed (empty when it names none).
+    pub(crate) key: String,
+    /// `None` when this version can't read it (a newer kind of rule): it is
+    /// still listed, counts toward the limit and can be removed.
+    pub(crate) schedule: Option<BotSchedule>,
+    /// Soonest first.
+    pub(crate) next: Vec<ScheduleRun>,
+    /// How many runs it skipped lately, and why the latest was.
+    pub(crate) skipped: usize,
+    pub(crate) last_skip: Option<String>,
+    pub(crate) error: Option<String>,
+}
+
+impl ListedSchedule {
+    /// A listed schedule, whatever this version can read of it: what it
+    /// can't is left out, never the schedule.
+    fn parse(item: &Value) -> Self {
+        let fields = item.as_object();
+        let field = |name: &str| fields.and_then(|fields| fields.get(name));
+        let schedule = ["key", "text", "rule"]
+            .iter()
+            .map(|name| Some((name.to_string(), field(name)?.clone())))
+            .collect::<Option<serde_json::Map<_, _>>>()
+            .and_then(|schedule| BotSchedule::parse(&Value::Object(schedule)).ok());
+        let list = |name: &str| {
+            field(name)
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let next = (list("next").iter())
+            .filter_map(|run| {
+                Some(ScheduleRun {
+                    at: run["at"].as_i64()?,
+                    // From a server that sends it, minutes east at that run.
+                    offset: (run["offset"].as_i64())
+                        .filter(|offset| offset.abs() <= 24 * 60)
+                        .map(|offset| offset as i32),
+                })
+            })
+            .collect();
+        let skipped = list("skipped");
+        Self {
+            key: field("key")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            schedule,
+            next,
+            skipped: skipped.len(),
+            last_skip: (skipped.last()).and_then(|skip| skip["reason"].as_str().map(str::to_owned)),
+            error: field("error").and_then(|error| error["message"].as_str().map(str::to_owned)),
+        }
+    }
+}
+
+/// One of a schedule's next runs: unix seconds, and the machine's UTC offset
+/// (minutes east) at that moment, where its server sends it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ScheduleRun {
+    pub(crate) at: i64,
+    pub(crate) offset: Option<i32>,
+}
+
+/// A change to one of a bot's schedules.
+pub(crate) enum ScheduleChange {
+    /// Add it, or replace the one with its key.
+    Set(BotSchedule),
+    /// Remove the one with this key.
+    Remove(String),
+}
+
 pub(crate) enum BotCreateError {
     Unavailable,
     Busy,
@@ -585,9 +703,20 @@ impl Machine {
         self.daily.get(bot)
     }
 
+    /// Whether its server keeps a bot's schedules: the owner's connection
+    /// says so in its `hello` (`botSchedules`).
+    pub(crate) fn schedules_online(&self) -> bool {
+        self.bots_online() && self.schedules_supported
+    }
+
+    pub(crate) fn bot_schedules(&self, bot: &str) -> Option<&BotSchedules> {
+        self.schedules.get(bot)
+    }
+
     fn reset_assignment_connection(&mut self) {
         self.assignment_runs.clear();
         self.daily.clear();
+        self.schedules.clear();
         for state in self.assignments.values_mut() {
             state.reset_connection();
         }
@@ -682,6 +811,8 @@ impl Machine {
             activations_supported: false,
             delete_supported: false,
             daily: HashMap::new(),
+            schedules_supported: false,
+            schedules: HashMap::new(),
             sessions_listed: 0,
             terminals: None,
             terminals_error: None,
@@ -1020,6 +1151,7 @@ fn receive_bot_deleted(fingerprint: &str, message: &Value, cx: &mut App) -> bool
         machine.assignments.remove(&bot);
         machine.assignment_runs.remove(&bot);
         machine.daily.remove(&bot);
+        machine.schedules.remove(&bot);
         // The list as the server has it now, in case another client changed it.
         machine.bots.listing = None;
         refresh_bots(fingerprint, cx);
@@ -1304,6 +1436,134 @@ fn receive_bot_daily(fingerprint: &str, message: &Value, cx: &mut App) -> bool {
         return false;
     }
     state.request = None;
+    cx.refresh_windows();
+    true
+}
+
+/// Read the bot's schedules (`change` is `None`), or change one. Once its
+/// server confirms a change, the list is read again.
+pub(crate) fn request_bot_schedules(
+    fingerprint: &str,
+    bot: &str,
+    change: Option<ScheduleChange>,
+    cx: &mut App,
+) -> Result<(), &'static str> {
+    let machine = machine(fingerprint, cx)
+        .filter(|m| {
+            m.schedules_online()
+                && m.bots
+                    .listed
+                    .as_ref()
+                    .is_some_and(|bots| bots.iter().any(|b| b.id == bot))
+        })
+        .ok_or("bots.schedules.unavailable")?;
+    // A read on its way brings the list anyway; a change waits its turn.
+    if machine
+        .schedules
+        .get(bot)
+        .is_some_and(BotSchedules::is_pending)
+    {
+        return match change {
+            None => Ok(()),
+            Some(_) => Err("bots.schedules.busy"),
+        };
+    }
+    let id = bot_request_id();
+    let read = change.is_none();
+    let request = match change {
+        None => json!({"type": "bot_schedule_list", "id": id, "botId": bot}),
+        Some(ScheduleChange::Set(schedule)) => {
+            json!({"type": "bot_schedule_set", "id": id, "botId": bot, "schedule": schedule})
+        }
+        Some(ScheduleChange::Remove(key)) => {
+            json!({"type": "bot_schedule_remove", "id": id, "botId": bot, "key": key})
+        }
+    };
+    DeviceMessage::parse(&request).map_err(|_| "bots.schedules.unavailable")?;
+    machine
+        .connection
+        .as_ref()
+        .unwrap()
+        .send(&request)
+        .map_err(|_| "bots.not_sent")?;
+    // Only a request that went out marks the bot: one that didn't leaves
+    // it unread, so the next read is sent.
+    let state = machine.schedules.entry(bot.to_owned()).or_default();
+    if read {
+        state.read_refused = None;
+        state.request = Some(ScheduleRequest::Read(id));
+    } else {
+        state.request = Some(ScheduleRequest::Change(id));
+    }
+    state.refused = None;
+    cx.refresh_windows();
+    Ok(())
+}
+
+fn receive_bot_schedules(fingerprint: &str, message: &Value, cx: &mut App) -> bool {
+    let Some(id) = message["id"].as_str() else {
+        return false;
+    };
+    let Some(machine) = machine(fingerprint, cx).filter(|m| m.schedules_online()) else {
+        return false;
+    };
+    let Some((bot, state)) = machine
+        .schedules
+        .iter_mut()
+        .find(|(_, state)| state.request.as_ref().is_some_and(|sent| sent.id() == id))
+    else {
+        return false;
+    };
+    let bot = bot.clone();
+    let read = matches!(state.request, Some(ScheduleRequest::Read(_)));
+    let ours = message["botId"].as_str() == Some(bot.as_str());
+    let mut changed = false;
+    match message["type"].as_str() {
+        Some("error") => {
+            let Some(why) = message["message"].as_str() else {
+                return false;
+            };
+            if read {
+                state.read_refused = Some(why.to_owned());
+            } else {
+                state.refused = Some(why.to_owned());
+            }
+        }
+        Some("bot_schedules") if ours => {
+            let Some(items) = message["schedules"].as_array() else {
+                return false;
+            };
+            // One this version can't read is listed as such, never left out.
+            state.list = Some(items.iter().map(ListedSchedule::parse).collect());
+            state.read_refused = None;
+            if let Some(clock) = MachineClock::parse(&message["clock"]) {
+                state.clock = Some(clock);
+            }
+        }
+        Some("bot_schedule") if ours => {
+            // Shown at once; the list read next brings what the server has.
+            let saved = ListedSchedule::parse(&message["schedule"]);
+            if let Some(list) = state.list.as_mut().filter(|_| !saved.key.is_empty()) {
+                match list.iter_mut().find(|s| s.key == saved.key) {
+                    Some(listed) => *listed = saved,
+                    None => list.push(saved),
+                }
+            }
+            changed = true;
+        }
+        Some("bot_schedule_removed") if ours => {
+            if let (Some(list), Some(key)) = (state.list.as_mut(), message["key"].as_str()) {
+                list.retain(|s| s.key != key);
+            }
+            changed = true;
+        }
+        _ => return false,
+    }
+    state.request = None;
+    if changed {
+        state.changed += 1;
+        let _ = request_bot_schedules(fingerprint, &bot, None, cx);
+    }
     cx.refresh_windows();
     true
 }
@@ -1867,9 +2127,13 @@ async fn serve(
                     matches!(kind, Some("bot_assignments" | "bot_assignment_submitted"));
                 let run = kind == Some("bot_assignment_run");
                 let daily = kind == Some("bot_activation_daily");
+                let schedule = matches!(
+                    kind,
+                    Some("bot_schedules" | "bot_schedule" | "bot_schedule_removed")
+                );
                 let idle_timeout = kind == Some("idle_timeout");
                 let error = kind == Some("error");
-                if (assignment || run || daily || idle_timeout || error)
+                if (assignment || run || daily || schedule || idle_timeout || error)
                     && is_current_connection(fingerprint, source, cx)
                 {
                     if (idle_timeout || error) && receive_idle_timeout(fingerprint, &message, cx) {
@@ -1885,8 +2149,11 @@ async fn serve(
                     if (daily || error) && receive_bot_daily(fingerprint, &message, cx) {
                         return;
                     }
+                    if (schedule || error) && receive_bot_schedules(fingerprint, &message, cx) {
+                        return;
+                    }
                 }
-                if !assignment && !run && !daily {
+                if !assignment && !run && !daily && !schedule {
                     route(fingerprint, &message, cx);
                 }
             });
@@ -1973,6 +2240,7 @@ fn attached(
     machine.runs_supported = wire::supports_bot_assignment_runs(hello);
     machine.activations_supported = hello["botActivations"] == true;
     machine.delete_supported = wire::supports_bot_delete(hello);
+    machine.schedules_supported = wire::supports_bot_schedules(hello);
     machine.reset_assignment_connection();
     machine.state = State::Connected;
     machine.last_seen = None;
@@ -2706,6 +2974,8 @@ fn unreached(saved: Saved, state: State) -> Machine {
         activations_supported: false,
         delete_supported: false,
         daily: HashMap::new(),
+        schedules_supported: false,
+        schedules: HashMap::new(),
         sessions_listed: 0,
         terminals: None,
         terminals_error: None,
@@ -3410,4 +3680,109 @@ fn write(dir: &Path, file: &str, list: &[Saved]) -> Result<(), String> {
         let _ = std::fs::remove_file(&temp);
         format!("Couldn't save {}: {e}", path.display())
     })
+}
+
+#[cfg(test)]
+mod listed_schedule_tests {
+    use super::{ListedSchedule, ScheduleRun};
+    use serde_json::json;
+
+    /// A read or change that didn't go out leaves the bot unread, so the
+    /// next read is sent.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_schedule_request_that_isnt_sent_leaves_the_bot_unread(cx: &mut gpui_kit::TestAppContext) {
+        use super::ScheduleChange;
+        use pi_rpc::remote::relay::{BotDefinition, BotSpec};
+        use pi_rpc::remote::{Connection, Stream};
+        let (desktop, relay) = std::os::unix::net::UnixStream::pair().unwrap();
+        let desktop = Connection::plain(Stream::Unix(desktop), "relay".into()).unwrap();
+        let relay = Connection::plain(Stream::Unix(relay), "desktop".into()).unwrap();
+        let saved = gentle_core::remote_machines::Machine::over_ssh(
+            &gentle_core::remote_machines::SshAddress::parse("ssh://me@studio").unwrap(),
+        );
+        let target = saved.fingerprint.clone();
+        cx.update(|cx| {
+            super::super::load(None, None, false, cx);
+            super::serve_machine(saved, desktop, &json!({}), Vec::new(), cx);
+            let machine = super::machine(&target, cx).unwrap();
+            machine.bots.supported = true;
+            machine.schedules_supported = true;
+            machine.bots.listed = Some(vec![BotDefinition {
+                id: "0000000000000001".into(),
+                spec: BotSpec {
+                    name: "Notes".into(),
+                    instructions: "Notes".into(),
+                    cwd: "/srv".into(),
+                },
+            }]);
+            // A change the relay would refuse is never sent.
+            let bad = Some(ScheduleChange::Remove("not a key!".into()));
+            assert!(super::request_bot_schedules(&target, "0000000000000001", bad, cx).is_err());
+            assert!(
+                super::machine(&target, cx)
+                    .unwrap()
+                    .bot_schedules("0000000000000001")
+                    .is_none()
+            );
+            // Nor one the connection can't take.
+            let machine = super::machine(&target, cx).unwrap();
+            machine.connection.as_ref().unwrap().finish();
+            assert_eq!(
+                super::request_bot_schedules(&target, "0000000000000001", None, cx),
+                Err("bots.not_sent")
+            );
+            assert!(
+                super::machine(&target, cx)
+                    .unwrap()
+                    .bot_schedules("0000000000000001")
+                    .is_none()
+            );
+        });
+        drop(relay);
+    }
+
+    #[test]
+    fn a_listed_schedule_keeps_each_runs_offset_and_one_it_cant_read() {
+        let rule = json!({"kind": "times", "times": ["01:30"]});
+        let listed = ListedSchedule::parse(&json!({"key": "night", "text": "Sum up.",
+            "rule": rule, "skipped": [], "error": null,
+            "next": [{"at": 1_805_005_800, "id": "at-1", "offset": -300},
+                {"at": 1_805_610_600, "id": "at-2", "offset": -240}]}));
+        assert_eq!(listed.key, "night");
+        assert!(listed.schedule.is_some());
+        assert_eq!(
+            listed.next,
+            [
+                ScheduleRun {
+                    at: 1_805_005_800,
+                    offset: Some(-300)
+                },
+                ScheduleRun {
+                    at: 1_805_610_600,
+                    offset: Some(-240)
+                },
+            ]
+        );
+        // An older server sends no offset.
+        let older = ListedSchedule::parse(&json!({"key": "night", "text": "Sum up.",
+            "rule": rule, "next": [{"at": 1_805_005_800, "id": "at-1"}], "skipped": [],
+            "error": null}));
+        assert_eq!(
+            older.next,
+            [ScheduleRun {
+                at: 1_805_005_800,
+                offset: None
+            }]
+        );
+        // A rule this version doesn't know is still listed, by its key.
+        let newer = ListedSchedule::parse(&json!({"key": "later", "text": "Sum up.",
+            "rule": {"kind": "cron", "expression": "* * * * *"}, "next": [],
+            "skipped": [{"id": "at-1", "at": 60, "reason": "the previous run was still working"}],
+            "error": {"at": 0, "message": "stopped"}}));
+        assert_eq!(newer.key, "later");
+        assert!(newer.schedule.is_none());
+        assert_eq!(newer.skipped, 1);
+        assert_eq!(newer.error.as_deref(), Some("stopped"));
+    }
 }

@@ -41,6 +41,15 @@
 //!   machine's server reports it.
 //! - `POST /api/bot-daily` `{machine,botId,daily}`: set that rule, or turn it
 //!   off with `null`; the same answer.
+//! - `GET /api/bot-schedules?machine=<id>&botId=<id>`:
+//!   `{machine,botId,schedules}`, each as the machine lists it (`{key,text,rule}`
+//!   with its `next` runs, `skipped` and `error`; one of a newer kind passed
+//!   on as listed), and `clock` when the machine's server reports it.
+//! - `POST /api/bot-schedules` `{machine,botId,schedule}`: add that schedule
+//!   or replace the one with its key, as the machine's own parser decides;
+//!   `{machine,botId,schedule}` as saved.
+//! - `POST /api/bot-schedule-remove` `{machine,botId,key}`: remove it (work it
+//!   queued stays); `{machine,botId,key,removed:true}`.
 //!
 //! Who gets in ([`admit`]): only connections from this machine, naming it
 //! (`127.0.0.1`, `localhost`, `::1`) or its own MagicDNS name as the host,
@@ -218,6 +227,7 @@ fn localized_index(template: &[u8]) -> &[u8] {
                     key.starts_with("phone.bots.")
                         || key.starts_with("phone.ui.")
                         || key.starts_with("bots.status.")
+                        || key.starts_with("bots.schedules.")
                         || matches!(
                             key.as_str(),
                             "bots.title"
@@ -823,6 +833,9 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         ("POST", "/api/bot-assignment-run") => start_bot_assignment(hub, &request),
         ("GET", "/api/bot-daily") => bot_daily(hub, &request),
         ("POST", "/api/bot-daily") => set_bot_daily(hub, &request),
+        ("GET", "/api/bot-schedules") => bot_schedules(hub, &request),
+        ("POST", "/api/bot-schedules") => set_bot_schedule(hub, &request),
+        ("POST", "/api/bot-schedule-remove") => remove_bot_schedule(hub, &request),
         ("POST", "/api/bot-delete") => delete_bot(hub, &request),
         ("POST", "/api/open") => open(hub, &request),
         ("POST", "/api/desktop") => desktop(hub, &request),
@@ -839,6 +852,8 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
             "/api/bot-assignment-replies"
             | "/api/bot-assignment-run"
             | "/api/bot-daily"
+            | "/api/bot-schedules"
+            | "/api/bot-schedule-remove"
             | "/api/bot-delete"
             | "/api/bot-create",
         )
@@ -1030,6 +1045,42 @@ fn set_bot_daily(hub: &Hub, request: &Request) -> Answer {
     };
     hub.bot_daily(text(&body, "machine")?, text(&body, "botId")?, Some(daily))
         .or_else(failed)
+}
+
+fn bot_schedules(hub: &Hub, request: &Request) -> Answer {
+    let machine = request
+        .query("machine")
+        .ok_or((400, "machine is required".into()))?;
+    let bot = request
+        .query("botId")
+        .ok_or((400, "botId is required".into()))?;
+    hub.bot_schedules(machine, bot).or_else(failed)
+}
+
+fn set_bot_schedule(hub: &Hub, request: &Request) -> Answer {
+    let body = body(request)?;
+    if body.as_object().is_none_or(|fields| fields.len() != 3) || body.get("schedule").is_none() {
+        return Err((400, "expected only machine, botId and schedule".into()));
+    }
+    hub.bot_schedule_set(
+        text(&body, "machine")?,
+        text(&body, "botId")?,
+        &body["schedule"],
+    )
+    .or_else(failed)
+}
+
+fn remove_bot_schedule(hub: &Hub, request: &Request) -> Answer {
+    let body = body(request)?;
+    if body.as_object().is_none_or(|fields| fields.len() != 3) {
+        return Err((400, "expected only machine, botId and key".into()));
+    }
+    hub.bot_schedule_remove(
+        text(&body, "machine")?,
+        text(&body, "botId")?,
+        text(&body, "key")?,
+    )
+    .or_else(failed)
 }
 
 fn delete_bot(hub: &Hub, request: &Request) -> Answer {
@@ -1384,6 +1435,15 @@ mod tests {
             owner: owner.into(),
             name: Some("box.tail1.ts.net".into()),
         })
+    }
+
+    #[test]
+    fn a_reply_the_machine_does_not_confirm_is_a_502() {
+        let why = "the machine did not confirm the private bot request";
+        assert_eq!(
+            failed(Failure::Unreachable(why.into())),
+            Err((502, why.to_string()))
+        );
     }
 
     #[test]

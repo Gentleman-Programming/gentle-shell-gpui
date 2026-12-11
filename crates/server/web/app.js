@@ -25,8 +25,14 @@ export function useTexts(catalog) {
   setCopyLabels({ copy: ui('copy_code'), copied: ui('copied') });
 }
 function ui(name, vars = {}) {
-  const text = (words || botTexts)?.[`phone.ui.${name}`] ?? name;
-  return Object.entries(vars).reduce((out, [k, v]) => out.replaceAll(`{${k}}`, String(v)), text);
+  return fillIn((words || botTexts)?.[`phone.ui.${name}`] ?? name, vars);
+}
+// A catalog text with each placeholder (`{name}`, or `{}` for the name '')
+// replaced by its value as it is, in one pass: a value never fills another
+// placeholder, and `$&`, `$'` in a machine's words stay as they are (a string
+// given to `replace` would read them as patterns).
+function fillIn(text, values) {
+  return text.replace(/\{(\w*)\}/g, (mark, name) => (Object.hasOwn(values, name) ? String(values[name]) : mark));
 }
 
 // ---------------------------------------------------------------------------
@@ -2748,13 +2754,13 @@ function botDailyPanel(root, target, t, field) {
     chosen = new Set(rule?.days ?? WEEK);
     note.textContent = t(rule ? 'daily_on' : 'daily_off');
     when.textContent = !clock || (rule && !rule.time) ? t('daily_hint')
-      : rule ? t('daily_when').replace('{days}', daysText(rule.days, t)).replace('{time}', rule.time) : '';
+      : rule ? fillIn(t('daily_when'), { days: daysText(rule.days, t), time: rule.time }) : '';
     when.hidden = !when.textContent;
     if (clock) {
       const minutes = Math.abs(clock.utcOffsetMinutes);
       const pad = (n) => String(n).padStart(2, '0');
       const offset = `${clock.utcOffsetMinutes < 0 ? '-' : '+'}${pad(Math.floor(minutes / 60))}:${pad(minutes % 60)}`;
-      now.textContent = t('daily_clock').replace('{time}', clock.time).replace('{offset}', offset);
+      now.textContent = fillIn(t('daily_clock'), { time: clock.time, offset });
     }
   }
 
@@ -2799,6 +2805,534 @@ function botDailyPanel(root, target, t, field) {
     }
     busy = false;
     if (active) draw();
+  }
+
+  return { load, close() { active = false; root.replaceChildren(); } };
+}
+
+// A bot's schedules (`botSchedules`), beside its daily rule: up to eight, each
+// with its own key, text and rule, kept and run by the bot's machine. The
+// words are the desktop's (`bots.schedules.*`); the machine's own parser
+// decides what is valid and says why, so the phone only checks what it must.
+const SCHEDULE_LIMIT = 8;
+// The longest interval the machine takes is a week, in minutes; one given in
+// hours is checked here in hours, so its error speaks of hours.
+const INTERVAL_MAX_MINUTES = 10080;
+const INTERVAL_MIN_HOURS = 1;
+const INTERVAL_MAX_HOURS = INTERVAL_MAX_MINUTES / 60;
+// What the machine takes as a schedule's text, in UTF-8 bytes. The field's
+// `maxlength` counts UTF-16 code units, so it only stops the obvious; Save
+// counts the bytes.
+const TEXT_LIMIT = 8192;
+const SCHEDULE_KINDS = ['interval', 'times', 'every_days', 'weekly', 'monthly', 'random'];
+const SCHEDULE_NTHS = [1, 2, 3, 4, -1];
+const EVERY_DAY = [0, 1, 2, 3, 4, 5, 6];
+const isDate = (text) => typeof text === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(text);
+const isCount = (n) => Number.isInteger(n) && n > 0;
+const validWindow = (part) => !!part && typeof part === 'object' && Object.keys(part).length === 2 && isTime(part.from) && isTime(part.to);
+const validTimes = (times) => Array.isArray(times) && times.length > 0 && times.every(isTime);
+const validOn = (on) => on === 'last' || (!!on && typeof on === 'object' &&
+  ((Object.keys(on).length === 1 && isCount(on.day)) ||
+    (Object.keys(on).length === 2 && SCHEDULE_NTHS.includes(on.nth) && Number.isInteger(on.weekday) && on.weekday >= 0 && on.weekday < 7)));
+// A rule has its kind's required fields and nothing beyond its optional ones.
+const ruleFields = (rule, required, optional = []) => required.every((name) => name in rule) &&
+  Object.keys(rule).every((name) => name === 'kind' || required.includes(name) || optional.includes(name));
+
+// A rule this version can show and edit: a kind it knows, with that kind's
+// fields. Any other (a newer server's) is listed as one it can't show.
+function readableRule(rule) {
+  if (!rule || typeof rule !== 'object') return false;
+  const days = rule.days === undefined || validDays(rule.days);
+  switch (rule.kind) {
+    case 'interval':
+      return ruleFields(rule, ['every'], ['window', 'days']) && isCount(rule.every) && (rule.window === undefined || validWindow(rule.window)) && days;
+    case 'times':
+      return ruleFields(rule, ['times'], ['days']) && validTimes(rule.times) && days;
+    case 'every_days':
+      return ruleFields(rule, ['every', 'from', 'times']) && isCount(rule.every) && isDate(rule.from) && validTimes(rule.times);
+    case 'weekly':
+      return ruleFields(rule, ['every', 'days', 'times', 'from']) && isCount(rule.every) && validDays(rule.days) && validTimes(rule.times) && isDate(rule.from);
+    case 'monthly':
+      return ruleFields(rule, ['on', 'times'], ['every', 'from']) && ('every' in rule) === ('from' in rule) && validOn(rule.on) &&
+        validTimes(rule.times) && (rule.every === undefined || (isCount(rule.every) && isDate(rule.from)));
+    case 'random':
+      return ruleFields(rule, ['window', 'count'], ['days']) && validWindow(rule.window) && isCount(rule.count) && days;
+    default:
+      return false;
+  }
+}
+const readableSchedule = (item) => typeof item?.key === 'string' && typeof item.text === 'string' && readableRule(item.rule);
+
+// When `rule` runs, in one line ("Every 15 min, 09:00–18:00, Mon–Fri"), as
+// the desktop says it. `t` reads `phone.bots.*`, `words` `bots.schedules.*`.
+export function scheduleSummary(rule, t, words) {
+  const fill = (key, fields) => fillIn(words(key), fields);
+  const someDays = (days) => (days && days.length < 7 ? `, ${daysText(days, t)}` : '');
+  const times = rule.times?.join(', ');
+  let text;
+  switch (rule.kind) {
+    case 'interval': {
+      const every = rule.every === 60 ? words('summary.hour')
+        : rule.every % 60 === 0 ? fill('summary.hours', { n: rule.every / 60 }) : fill('summary.minutes', { n: rule.every });
+      text = `${every}${rule.window ? `, ${rule.window.from}–${rule.window.to}` : ''}${someDays(rule.days)}`;
+      break;
+    }
+    case 'times':
+      text = rule.days && rule.days.length < 7 ? fill('summary.days_times', { days: daysText(rule.days, t), times })
+        : fill('summary.daily_times', { times });
+      break;
+    case 'every_days':
+      text = fill(rule.every === 1 ? 'summary.every_day_from' : 'summary.every_days', { n: rule.every, date: rule.from, times });
+      break;
+    case 'weekly': {
+      const all = rule.days.length === 7;
+      const key = all ? (rule.every === 1 ? 'summary.daily_times' : 'summary.weeks_daily') : rule.every === 1 ? 'summary.weekly' : 'summary.weeks';
+      text = fill(key, { n: rule.every, days: daysText(rule.days, t), date: rule.from, times });
+      break;
+    }
+    case 'monthly': {
+      const on = rule.on === 'last' ? words('summary.on_last')
+        : rule.on.day !== undefined ? fill('summary.on_day', { '': rule.on.day })
+          : fill('summary.on_nth', { nth: words(`nth.${rule.on.nth === -1 ? 'last' : rule.on.nth}`), weekday: words(`weekday.${rule.on.weekday}`) });
+      text = rule.every === undefined ? fill('summary.monthly', { on, times })
+        : fill(rule.every === 1 ? 'summary.month_from' : 'summary.months', { n: rule.every, on, date: rule.from, times });
+      break;
+    }
+    case 'random': {
+      const fields = { n: rule.count, from: rule.window.from, to: rule.window.to };
+      text = `${fill(rule.count === 1 ? 'summary.random_one' : 'summary.random', fields)}${someDays(rule.days)}`;
+      break;
+    }
+    default:
+      // Only a rule readableRule took reaches here.
+      throw new Error(`no words for a ${rule.kind} rule`);
+  }
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+// Unix seconds `at` on a clock `offset` minutes east of UTC: its weekday, date and time.
+function machineMoment(at, offset) {
+  const moment = new Date((at + offset * 60) * 1000);
+  const pad = (n, width = 2) => String(n).padStart(width, '0');
+  return { weekday: moment.getUTCDay(), date: `${pad(moment.getUTCFullYear(), 4)}-${pad(moment.getUTCMonth() + 1)}-${pad(moment.getUTCDate())}`,
+    time: `${pad(moment.getUTCHours())}:${pad(moment.getUTCMinutes())}` };
+}
+// As a run reads: "Mon 2026-12-14 09:30".
+function machineWhen(at, offset, t) {
+  const { weekday, date, time } = machineMoment(at, offset);
+  return `${t(`day_${weekday}`)} ${date} ${time}`;
+}
+
+// The key for a new schedule named `name` that none of `taken` has, as the
+// desktop makes it: the name's letters and digits in lowercase ASCII (accents
+// dropped), every other run as one `-`, at most 64; `schedule-N` when the
+// name gives none; `-2`, `-3`… after it when that key is taken.
+const UNACCENTED = { á: 'a', à: 'a', â: 'a', ä: 'a', ã: 'a', å: 'a', é: 'e', è: 'e', ê: 'e', ë: 'e', í: 'i', ì: 'i', î: 'i', ï: 'i',
+  ó: 'o', ò: 'o', ô: 'o', ö: 'o', õ: 'o', ú: 'u', ù: 'u', û: 'u', ü: 'u', ñ: 'n', ç: 'c' };
+export function scheduleKey(name, taken) {
+  let slug = '';
+  for (const c of [...name.toLowerCase()].map((c) => UNACCENTED[c] ?? c)) {
+    if (/^[a-z0-9]$/.test(c)) slug += c;
+    else if (slug && !slug.endsWith('-')) slug += '-';
+  }
+  const free = (key) => !taken.includes(key);
+  const cut = (text, limit) => text.slice(0, limit).replace(/-+$/, '');
+  const base = cut(slug, 64);
+  if (!base) {
+    for (let n = 1; ; n++) if (free(`schedule-${n}`)) return `schedule-${n}`;
+  }
+  if (free(base)) return base;
+  for (let n = 2; ; n++) {
+    const key = `${cut(base, 64 - `-${n}`.length)}-${n}`;
+    if (free(key)) return key;
+  }
+}
+
+// The editor's fields for `rule` (a new schedule's when there is none: every
+// 15 minutes, every day, the other kinds ready at 09:00 from `today`). Each
+// kind keeps its own "every". What the rule read named stays named: its days,
+// every one of them included, and a monthly count of one from a date.
+export function scheduleForm(rule, today) {
+  const form = { kind: 'interval', every: { interval: '15', every_days: '15', weekly: '1', monthly: '1' }, hours: false,
+    fromTime: '', toTime: '', times: '09:00', date: today, count: '3', on: 'day', day: '1', nth: 1, weekday: 1,
+    days: new Set(EVERY_DAY), keepDays: false, keepCycle: false };
+  if (!rule) return form;
+  form.kind = rule.kind;
+  if (rule.times) form.times = rule.times.join(', ');
+  if (rule.window) [form.fromTime, form.toTime] = [rule.window.from, rule.window.to];
+  if (rule.days) form.days = new Set(rule.days);
+  form.keepDays = rule.kind !== 'weekly' && rule.days !== undefined;
+  if (rule.from) form.date = rule.from;
+  switch (rule.kind) {
+    case 'interval':
+      form.hours = rule.every % 60 === 0;
+      form.every.interval = String(form.hours ? rule.every / 60 : rule.every);
+      break;
+    case 'every_days':
+    case 'weekly':
+      form.every[rule.kind] = String(rule.every);
+      break;
+    case 'monthly':
+      if (rule.on === 'last') form.on = 'last';
+      else if (rule.on.day !== undefined) form.day = String(rule.on.day);
+      else Object.assign(form, { on: 'nth', nth: rule.on.nth, weekday: rule.on.weekday });
+      form.keepCycle = rule.every !== undefined;
+      if (form.keepCycle) form.every.monthly = String(rule.every);
+      break;
+    case 'random':
+      form.count = String(rule.count);
+      break;
+  }
+  return form;
+}
+
+// A monthly rule counts its months from a date past one month, or when the rule read did.
+const countsMonths = (form) => form.keepCycle || !['', '1'].includes(form.every.monthly.trim());
+
+// The rule the fields make, for the machine's parser: what can't be read as
+// a number goes as typed, so the parser says what is wrong.
+export function scheduleRule(form) {
+  const number = (text) => (/^\d+$/.test(text.trim()) ? Number(text.trim()) : text.trim());
+  const times = form.times.split(',').map((time) => time.trim()).filter(Boolean);
+  const days = EVERY_DAY.filter((day) => form.days.has(day));
+  const window = { from: form.fromTime.trim(), to: form.toTime.trim() };
+  let rule;
+  switch (form.kind) {
+    case 'interval': {
+      const every = form.every.interval.trim();
+      rule = { kind: 'interval', every: form.hours && /^\d+$/.test(every) ? Number(every) * 60 : number(every) };
+      if (window.from || window.to) rule.window = window;
+      break;
+    }
+    case 'times':
+      rule = { kind: 'times', times };
+      break;
+    case 'every_days':
+      rule = { kind: 'every_days', every: number(form.every.every_days), from: form.date.trim(), times };
+      break;
+    case 'weekly':
+      rule = { kind: 'weekly', every: number(form.every.weekly), days, times, from: form.date.trim() };
+      break;
+    case 'monthly':
+      rule = { kind: 'monthly', on: form.on === 'day' ? { day: number(form.day) } : form.on === 'last' ? 'last' : { nth: form.nth, weekday: form.weekday }, times };
+      if (countsMonths(form)) Object.assign(rule, { every: number(form.every.monthly), from: form.date.trim() });
+      break;
+    case 'random':
+      rule = { kind: 'random', window, count: number(form.count) };
+      break;
+    default:
+      throw new Error(`no ${form.kind} rule`);
+  }
+  // Every day is the same as no days; none at all is for the parser to refuse.
+  if (['interval', 'times', 'random'].includes(form.kind) && (days.length < 7 || form.keepDays)) rule.days = days;
+  return rule;
+}
+
+function botSchedulesPanel(root, target, t, texts, place) {
+  const path = 'api/bot-schedules';
+  const words = (key) => texts[`bots.schedules.${key}`];
+  const validClock = (value) => value === undefined ||
+    (isTime(value?.time) && Number.isInteger(value.utcOffsetMinutes) && Math.abs(value.utcOffsetMinutes) <= 1440 && Object.keys(value).length === 2);
+  let active = true;
+  let busy = false;
+  let list; // as the machine last listed them
+  let clock;
+  let readError = ''; // why the last read failed
+  let note = null; // why the last change did not go through
+  let asking = null; // the key whose removal waits for its confirmation
+  let editor = null;
+  const heading = h('h2', { class: 'label eyebrow' }, words('title'));
+  const body = h('div', { class: 'bot-history' });
+  root.className = 'bot-history schedules';
+  // Shown while it is read, as the daily work is; a machine that keeps no
+  // schedules (501) hides it.
+  root.replaceChildren(heading, body);
+
+  const offset = () => clock?.utcOffsetMinutes ?? 0;
+  const today = () => machineMoment(Math.floor(Date.now() / 1000), offset()).date;
+  const keys = () => (list || []).map((item) => item.key);
+  // Why a change did not go through, and why a read did not.
+  const failure = (error) => [h('p', {}, error.status === 501 ? words('unavailable')
+    : error.refused ? fillIn(words('refused'), { '': error.message }) : t('schedules_failed'))];
+  const readFailure = (error) => error.status === 501 ? words('unavailable')
+    : error.refused ? fillIn(words('read_refused'), { '': error.message }) : t('schedules_read_failed');
+
+  function row(item) {
+    const readable = readableSchedule(item);
+    const lines = readable
+      ? [h('span', { class: 'ct' }, scheduleSummary(item.rule, t, words)), h('span', { class: 'ca' }, firstLine(item.text.split('\n').find((line) => line.trim()) ?? '').replace(/\s+/g, ' '))]
+      : [h('span', { class: 'ca' }, fillIn(words('unreadable'), { '': item.key }))];
+    // The next run on the machine's clock: on that run's own offset, where its server sends one.
+    const next = Array.isArray(item.next) ? item.next[0] : null;
+    if (Number.isInteger(next?.at)) {
+      const runOffset = Number.isInteger(next.offset) && Math.abs(next.offset) <= 1440 ? next.offset : offset();
+      lines.push(h('span', { class: 'ca' }, fillIn(words('next'), { '': machineWhen(next.at, runOffset, t) })));
+    }
+    const skipped = Array.isArray(item.skipped) ? item.skipped : [];
+    if (skipped.length && typeof skipped.at(-1)?.reason === 'string') {
+      lines.push(h('span', { class: 'ca warn' }, fillIn(words('skipped'), { count: skipped.length, reason: skipped.at(-1).reason })));
+    }
+    if (typeof item.error?.message === 'string') lines.push(h('span', { class: 'ca err' }, fillIn(words('error'), { '': item.error.message })));
+    const actions = asking === item.key
+      ? [h('p', { class: 'hint' }, fillIn(words('remove_title'), { '': item.key })),
+        h('p', { class: 'hint' }, fillIn(words('remove_why'), { '': place() })),
+        h('span', { class: 'acts' },
+          h('button', { type: 'button', class: 'btn danger small', disabled: busy, onclick: () => remove(item.key) }, words('remove_ok')),
+          h('button', { type: 'button', class: 'btn sec small', onclick: () => { asking = null; draw(); } }, words('cancel')))]
+      : [h('span', { class: 'acts' },
+        readable ? h('button', { type: 'button', class: 'btn sec small', disabled: busy, onclick: () => edit(item) }, words('edit')) : null,
+        h('button', { type: 'button', class: 'btn sec small warn', disabled: busy, onclick: () => { asking = item.key; note = null; draw(); } }, words('remove')))];
+    return h('div', { class: 'schedule', 'data-key': `schedule-${item.key}` }, h('span', { class: 'rb' }, lines), actions);
+  }
+
+  function draw() {
+    if (editor) {
+      // Put back only when it isn't there: moving it would take the keyboard from its field.
+      if (body.childNodes.length !== 1 || body.childNodes[0] !== editor.el) body.replaceChildren(editor.el);
+      editor.draw();
+      return;
+    }
+    const nodes = [];
+    if (readError) {
+      nodes.push(h('p', { class: 'hint', role: 'status' }, readError),
+        h('button', { type: 'button', class: 'btn sec small', disabled: busy, onclick: load }, words('retry')));
+    }
+    if (list) {
+      if (!list.length) nodes.push(h('p', { class: 'hint' }, words('empty')));
+      nodes.push(...list.map(row));
+      if (list.length < SCHEDULE_LIMIT) {
+        if (!readError) nodes.push(h('button', { type: 'button', class: 'btn sec small', disabled: busy, onclick: () => edit(null) }, words('add')));
+      } else {
+        nodes.push(h('p', { class: 'hint' }, words('full')));
+      }
+    } else if (busy) {
+      nodes.push(h('p', { class: 'hint', role: 'status' }, words('loading')));
+    }
+    if (note) nodes.push(h('div', { class: 'err', role: 'alert' }, note));
+    body.replaceChildren(...nodes);
+  }
+
+  // The list as the machine holds it now; it throws when it can't be read.
+  async function readList() {
+    const data = await request(`${path}?${new URLSearchParams(target)}`);
+    if (!active) return;
+    if (data?.machine !== target.machine || data.botId !== target.botId || !Array.isArray(data.schedules) ||
+        !data.schedules.every((item) => typeof item?.key === 'string') || !validClock(data.clock)) throw new Error();
+    list = data.schedules;
+    clock = data.clock ?? clock;
+  }
+
+  async function load() {
+    busy = true;
+    draw();
+    try {
+      await readList();
+      if (!active) return;
+      readError = '';
+    } catch (error) {
+      if (!active) return;
+      // A machine that keeps no schedules shows none: no section at all.
+      if (error.status === 501) {
+        root.hidden = true;
+        busy = false;
+        return;
+      }
+      readError = readFailure(error);
+    }
+    busy = false;
+    draw();
+  }
+
+  async function remove(key) {
+    if (busy) return;
+    busy = true;
+    note = null;
+    draw();
+    try {
+      const data = await request('api/bot-schedule-remove', { ...target, key });
+      if (data?.machine !== target.machine || data.botId !== target.botId || data.key !== key || data.removed !== true) throw new Error();
+    } catch (error) {
+      if (!active) return;
+      busy = false;
+      asking = null;
+      note = failure(error);
+      draw();
+      return;
+    }
+    if (!active) return;
+    busy = false;
+    asking = null;
+    await load();
+  }
+
+  // The editor in the list's place: only the chosen kind's fields show; Save
+  // sends what they make, and a refusal keeps them as typed with the reason.
+  function edit(listed) {
+    if (busy) return;
+    asking = null;
+    note = null;
+    const form = scheduleForm(listed?.rule, today());
+    let status = null;
+    const field = (label, ...inputs) => h('label', { class: 'field' }, h('span', { class: 'flabel' }, label), ...inputs);
+    const select = (key, options, value, label) => {
+      const el = h('select', { 'data-key': key, 'aria-label': label, onchange: change },
+        options.map(([option, text]) => h('option', { value: option }, text)));
+      el.value = String(value);
+      return el;
+    };
+    const input = (key, value, attrs = {}) => {
+      const el = h('input', { 'data-key': key, autocomplete: 'off', oninput: change, ...attrs });
+      el.value = value;
+      return el;
+    };
+    const numeric = { type: 'text', inputmode: 'numeric' };
+    const name = input('schedule-name', '', { type: 'text', placeholder: words('name_placeholder') });
+    const keyLine = h('p', { class: 'hint' });
+    const text = h('textarea', { rows: 3, maxlength: TEXT_LIMIT, 'data-key': 'schedule-text', placeholder: words('text_placeholder'), oninput: change });
+    text.value = listed?.text ?? '';
+    const kind = select('schedule-kind', SCHEDULE_KINDS.map((k) => [k, words(`kind.${k}`)]), form.kind, words('kind'));
+    const every = input('schedule-every', form.every[form.kind] ?? form.every.interval, numeric);
+    const unit = select('schedule-unit', [['minutes', words('unit.minutes')], ['hours', words('unit.hours')]], form.hours ? 'hours' : 'minutes', words('every_minutes'));
+    const everyLabel = h('span', { class: 'flabel' });
+    const everyField = h('label', { class: 'field' }, everyLabel, h('span', { class: 'schedule-row' }, every, unit));
+    const fromTime = input('schedule-from-time', form.fromTime, { type: 'time' });
+    const toTime = input('schedule-to-time', form.toTime, { type: 'time' });
+    const windowLabel = h('span', { class: 'flabel' });
+    const windowField = h('label', { class: 'field' }, windowLabel, h('span', { class: 'schedule-row' }, fromTime, h('span', { 'aria-hidden': 'true' }, '–'), toTime));
+    const times = input('schedule-times', form.times, { type: 'text', placeholder: '09:00, 18:00' });
+    const timesField = field(words('times'), times);
+    const date = input('schedule-date', form.date, { type: 'date' });
+    const dateField = field(words('from'), date);
+    const count = input('schedule-count', form.count, numeric);
+    const countField = field(words('count'), count);
+    const on = select('schedule-on', [['day', words('on.day')], ['last', words('on.last')], ['nth', words('on.nth')]], form.on, words('on'));
+    const day = input('schedule-day', form.day, { ...numeric, 'aria-label': words('on.day') });
+    const nth = select('schedule-nth', SCHEDULE_NTHS.map((n) => [String(n), words(`nth_short.${n === -1 ? 'last' : n}`)]), form.nth, t('schedules_nth'));
+    const weekday = select('schedule-weekday', WEEK.map((d) => [String(d), words(`weekday.${d}`)]), form.weekday, t('schedules_weekday'));
+    const onField = h('div', { class: 'field' }, field(words('on'), on), h('span', { class: 'schedule-row' }, day, nth, weekday));
+    const dayButtons = WEEK.map((d) => h('button', { type: 'button', class: 'chip-btn', 'aria-pressed': 'false', onclick: () => {
+      if (!form.days.delete(d)) form.days.add(d);
+      draw();
+    } }, h('span', { class: 'pill' }, t(`day_${d}`))));
+    const daysField = h('div', { class: 'field' }, h('span', { class: 'flabel' }, words('days')),
+      h('div', { class: 'bot-days', role: 'group', 'aria-label': words('days') }, dayButtons));
+    const fields = h('div', { class: 'gform' });
+    const clockLine = h('p', { class: 'hint' });
+    const invalid = h('p', { class: 'err', role: 'status' });
+    const statusLine = h('div', { class: 'hint bot-work', role: 'status' });
+    const save = h('button', { type: 'button', class: 'btn primary', onclick: send }, words('save'));
+    const cancel = h('button', { type: 'button', class: 'btn sec small', onclick: close }, words('cancel'));
+    const el = h('div', { class: 'gform schedule-editor' },
+      h('p', { class: 'flabel' }, listed ? words('edit') : words('new')),
+      listed ? null : field(words('name'), name), keyLine, field(words('text_placeholder'), text), field(words('kind'), kind),
+      fields, clockLine, invalid, statusLine, h('span', { class: 'acts' }, cancel, save));
+    // Each kind's fields, in the order the desktop shows them.
+    const ORDER = {
+      interval: [everyField, windowField, daysField], times: [timesField, daysField], every_days: [everyField, dateField, timesField],
+      weekly: [everyField, dateField, timesField, daysField], monthly: [onField, timesField, everyField, dateField],
+      random: [windowField, countField, daysField],
+    };
+    let arranged = null;
+    // A new schedule's key, fixed at its first Save: a retry after a lost
+    // answer replaces what that Save stored, never adds a second one.
+    let pinned = null;
+
+    const key = () => listed?.key ?? pinned ?? scheduleKey(name.value, keys());
+    // What the fields hold now.
+    function read() {
+      if (kind.value !== form.kind) form.kind = kind.value;
+      else if (form.kind in form.every) form.every[form.kind] = every.value;
+      Object.assign(form, { hours: unit.value === 'hours', fromTime: fromTime.value ?? '', toTime: toTime.value ?? '', times: times.value ?? '',
+        date: date.value ?? '', count: count.value ?? '', on: on.value, day: day.value ?? '', nth: Number(nth.value), weekday: Number(weekday.value) });
+    }
+    // The interval in hours is checked in hours; the rest is the machine's to check.
+    function problem() {
+      const hours = form.every.interval.trim();
+      const inRange = /^\d+$/.test(hours) && Number(hours) >= INTERVAL_MIN_HOURS && Number(hours) <= INTERVAL_MAX_HOURS;
+      return form.kind === 'interval' && form.hours && !inRange ? words('hours_range') : '';
+    }
+    function change() {
+      read();
+      draw();
+    }
+    function redraw() {
+      if (arranged !== form.kind) {
+        arranged = form.kind;
+        every.value = form.every[form.kind] ?? '';
+        fields.replaceChildren(...ORDER[form.kind]);
+      }
+      everyLabel.textContent = words({ interval: 'every_minutes', every_days: 'every_days', weekly: 'every_weeks', monthly: 'every_months' }[form.kind] ?? 'every_minutes');
+      unit.hidden = form.kind !== 'interval';
+      windowLabel.textContent = words(form.kind === 'random' ? 'window_required' : 'window');
+      day.hidden = form.on !== 'day';
+      nth.hidden = weekday.hidden = form.on !== 'nth';
+      dateField.hidden = form.kind === 'monthly' && !countsMonths(form);
+      WEEK.forEach((d, i) => {
+        dayButtons[i].setAttribute('aria-pressed', String(form.days.has(d)));
+        dayButtons[i].className = form.days.has(d) ? 'chip-btn live' : 'chip-btn';
+      });
+      keyLine.textContent = fillIn(words('key'), { '': key() });
+      if (clock) {
+        const minutes = Math.abs(clock.utcOffsetMinutes);
+        const pad = (n) => String(n).padStart(2, '0');
+        clockLine.textContent = fillIn(t('daily_clock'),
+          { time: clock.time, offset: `${clock.utcOffsetMinutes < 0 ? '-' : '+'}${pad(Math.floor(minutes / 60))}:${pad(minutes % 60)}` });
+      }
+      const why = problem();
+      invalid.textContent = why ? fillIn(words('invalid'), { '': why }) : '';
+      statusLine.replaceChildren(...(status || []));
+      save.disabled = busy || !!why || !text.value.trim();
+      for (const control of [name, text, kind, every, unit, fromTime, toTime, times, date, count, on, day, nth, weekday, ...dayButtons]) control.disabled = busy;
+    }
+    function close() {
+      editor = null;
+      draw();
+    }
+    async function send() {
+      if (busy || save.disabled) return;
+      read();
+      const value = text.value;
+      if (value.includes('\0') || new TextEncoder().encode(value).length > TEXT_LIMIT) {
+        status = [h('p', {}, t('text_limit'))];
+        draw();
+        return;
+      }
+      busy = true;
+      status = [h('p', {}, words('pending'))];
+      draw();
+      // A new schedule's key comes from the list as it is now, so it never
+      // replaces one another client added since the list was read.
+      if (!listed && !pinned) {
+        try {
+          await readList();
+        } catch (error) {
+          if (!active) return;
+          busy = false;
+          status = [h('p', {}, readFailure(error))];
+          draw();
+          return;
+        }
+        if (!active) return;
+        pinned = scheduleKey(name.value, keys());
+      }
+      const schedule = { key: key(), text: value, rule: scheduleRule(form) };
+      try {
+        const data = await request(path, { ...target, schedule });
+        if (data?.machine !== target.machine || data.botId !== target.botId || data.schedule?.key !== schedule.key) throw new Error();
+      } catch (error) {
+        if (!active) return;
+        busy = false;
+        status = failure(error);
+        draw();
+        return;
+      }
+      if (!active) return;
+      busy = false;
+      editor = null;
+      await load();
+    }
+    editor = { el, draw: redraw };
+    draw();
   }
 
   return { load, close() { active = false; root.replaceChildren(); } };
@@ -2961,7 +3495,7 @@ function newBotSheet(texts, machines) {
     const dirs = (pick.entries || [])
       .filter((entry) => entry?.dir && entry.name && !entry.name.startsWith('.'))
       .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
-    const on = t('new_folder_on').replace('{machine}', machine?.name || '');
+    const on = fillIn(t('new_folder_on'), { machine: machine?.name || '' });
     const children = [
       h('h2', { class: 'label eyebrow' }, on),
       h('div', { class: 'where-row' },
@@ -3192,6 +3726,7 @@ export function botsScreen(root, texts, target) {
   let again = false;
   let left = false;
   let settings = null; // the open settings' daily panel
+  let scheduled = null; // and its schedules
   let followedSubmission = null;
   const notes = new Map(); // assignment id -> why its start did not go through
   const expanded = new Set(); // cards whose whole text the reader opened
@@ -3378,7 +3913,7 @@ export function botsScreen(root, texts, target) {
     if (!ready() || daily.state !== 'ready') return null;
     const rule = daily.rule;
     const when = !rule ? t('daily_none')
-      : rule.time ? t('daily_at').replace('{days}', daysText(rule.days, t)).replace('{time}', rule.time)
+      : rule.time ? fillIn(t('daily_at'), { days: daysText(rule.days, t), time: rule.time })
         : t('daily_every_day');
     return h('button', { class: 'daily', type: 'button', 'data-key': 'daily', onclick: openSettings },
       h('span', { class: 'rb' }, h('span', { class: 'ct' }, t('daily')), h('span', { class: 'ca' }, when)),
@@ -3430,7 +3965,7 @@ export function botsScreen(root, texts, target) {
     const attempt = pendingBots.get(scope);
     input.disabled = !ready();
     input.readOnly = !!attempt?.sending;
-    input.setAttribute('placeholder', bot ? t('compose').replace('{}', bot.name) : '');
+    input.setAttribute('placeholder', bot ? fillIn(t('compose'), { '': bot.name }) : '');
     sendButton.disabled = !ready() || !!attempt?.sending || !input.value?.trim();
     sendButton.setAttribute('aria-label', attempt?.sending ? t('submitting') : t('send'));
   }
@@ -3500,6 +4035,7 @@ export function botsScreen(root, texts, target) {
   function openSettings() {
     if (!bot || settings) return;
     const daily = h('div', { class: 'gform' });
+    const schedules = h('section', {});
     const heading = h('h1', { tabindex: '-1' }, t('settings_title'));
     // Once deleted, the Bots tab reads the machine again; nothing here depends on that read.
     // Its page replaces this bot's in the history: Back never reopens a bot the machine no longer lists.
@@ -3509,16 +4045,19 @@ export function botsScreen(root, texts, target) {
       h('main', {}, h('div', { class: 'scroll bot-scroll' }, h('section', { class: 'bot-history' },
         ...[['folder', bot.cwd], ['instructions', bot.instructions]].flatMap(([name, value]) => typeof value === 'string' && value
           ? [h('h2', { class: 'label eyebrow' }, t(name)), h('p', { class: 'bot-readonly' }, value)] : []),
-        h('h2', { class: 'label eyebrow' }, t('daily')), daily, removal?.el))));
+        h('h2', { class: 'label eyebrow' }, t('daily')), daily, schedules, removal?.el))));
     removal?.sync();
     heading.focus();
     settings = botDailyPanel(daily, { machine: machineId, botId }, t, field);
-    return settings.load();
+    scheduled = botSchedulesPanel(schedules, { machine: machineId, botId }, t, texts, () => machine?.name || machineId);
+    return Promise.all([settings.load(), scheduled.load()]);
   }
 
   function closeSettings() {
     settings?.close();
+    scheduled?.close();
     settings = null;
+    scheduled = null;
     daily = { state: 'idle', rule: null }; // it may have changed there
     root.replaceChildren(header, main);
     draw();
@@ -3549,6 +4088,7 @@ export function botsScreen(root, texts, target) {
       left = true;
       followSubmission(null);
       settings?.close();
+      scheduled?.close();
     },
   };
 }
