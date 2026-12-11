@@ -1746,6 +1746,7 @@ impl SessionView {
             Helper::Structured(agent, _) => {
                 let color = status_color(&agent.status);
                 v_flex()
+                    .debug_selector(|| "agent-detail-card".into())
                     .gap_4()
                     .child(
                         v_flex().gap_1().child(
