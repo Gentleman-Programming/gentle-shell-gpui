@@ -826,7 +826,7 @@ fn valid_assignment_text(text: &str) -> bool {
     !text.trim().is_empty() && text.len() <= ASSIGNMENT_TEXT_LIMIT && !text.contains('\0')
 }
 
-fn assignment_text(message: &Value) -> Result<String, String> {
+pub(super) fn assignment_text(message: &Value) -> Result<String, String> {
     message["text"]
         .as_str()
         .filter(|text| valid_assignment_text(text))
@@ -890,19 +890,7 @@ impl BotDailyActivation {
                     .ok_or("time must be HH:MM, from 00:00 to 23:59")
             })
             .transpose()?;
-        let days = daily
-            .get("days")
-            .map(|days| {
-                days.as_array()
-                    .and_then(|days| {
-                        days.iter()
-                            .map(|day| day.as_u64().filter(|day| *day < 7).map(|day| day as u8))
-                            .collect::<Option<Vec<u8>>>()
-                    })
-                    .filter(|days| !days.is_empty() && days.windows(2).all(|w| w[0] < w[1]))
-                    .ok_or("days must be weekdays from 0 (Sunday) to 6, ascending, at least one")
-            })
-            .transpose()?;
+        let days = daily.get("days").map(weekdays).transpose()?;
         if days.is_some() && time.is_none() {
             return Err("days needs a time".into());
         }
@@ -913,6 +901,18 @@ impl BotDailyActivation {
             days,
         })
     }
+}
+
+/// A rule's weekdays: ascending, at least one, 0 being Sunday.
+pub(super) fn weekdays(days: &Value) -> Result<Vec<u8>, String> {
+    days.as_array()
+        .and_then(|days| {
+            days.iter()
+                .map(|day| day.as_u64().filter(|day| *day < 7).map(|day| day as u8))
+                .collect::<Option<Vec<u8>>>()
+        })
+        .filter(|days| !days.is_empty() && days.windows(2).all(|w| w[0] < w[1]))
+        .ok_or_else(|| "days must be weekdays from 0 (Sunday) to 6, ascending, at least one".into())
 }
 
 /// The minutes since midnight of an `HH:MM` time of day.
@@ -951,7 +951,7 @@ impl MachineClock {
     }
 }
 
-fn activation_key(message: &Value, field: &str) -> Result<String, String> {
+pub(super) fn activation_key(message: &Value, field: &str) -> Result<String, String> {
     message[field]
         .as_str()
         .filter(|key| {
