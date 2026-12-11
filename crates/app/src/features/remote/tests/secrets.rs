@@ -78,7 +78,7 @@ fn at(machine: &str, session: &str) -> SessionRef {
 /// A tab of this machine's server takes its secrets, and so
 /// does a tab following another machine's session (over SSH, the tailnet
 /// or a pairing link): every attach says so, a reattach after the machine
-/// came back too.
+/// came back too, once it is reattached.
 #[gpui_kit::test]
 fn every_tab_following_a_servers_session_takes_its_secrets(cx: &mut TestAppContext) {
     let scratch = Scratch::new("secrets-take");
@@ -100,6 +100,10 @@ fn every_tab_following_a_servers_session_takes_its_secrets(cx: &mut TestAppConte
     let (there, from_there) = recorded();
     let hello = json!({"type": "hello", "version": 1, "closeUndo": true});
     cx.update(|cx| machines::reconnect(&other.fingerprint, Some(there), &hello, cx));
+    // It reattaches once the machine lists its sessions, or after a short
+    // wait when it never does (this one doesn't).
+    cx.executor().advance_clock(Duration::from_secs(5));
+    cx.run_until_parked();
     assert_eq!(
         sent(&from_there, "attach"),
         Some(wire::attach_taking_secrets("s1"))
