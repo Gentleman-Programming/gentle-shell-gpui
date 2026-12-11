@@ -1586,9 +1586,18 @@ test('phone views: Spaces groups by machine and full folder, searches sessions, 
   assert.deepEqual(byTag(root, 'DETAILS').map((group) => group.hasAttribute('open')), [false, false, true]);
   await buttonNamed(root, 'vps · Offline').click();
   assert.deepEqual(folders(), [allFolders[2]]);
+  const checkGlobalBadge = () => {
+    const tab = linkByHref(root, '#/');
+    const [badge] = ofClass(tab, 'ct');
+    assert.equal(badge.hidden, false, 'machine selection does not hide the global Inbox badge');
+    assert.equal(badge.textContent, '1');
+    assert.equal(tab.getAttribute('aria-label'), 'Inbox, 1 needs you');
+  };
+  checkGlobalBadge();
   go(linkByHref(root, '#/').getAttribute('href'));
   assert.equal(buttonNamed(root, 'vps · Offline').getAttribute('aria-pressed'), 'true');
   assert.deepEqual(sessionLinks(root), [remote]);
+  checkGlobalBadge();
   go(linkByHref(root, '#/spaces').getAttribute('href'));
   assert.deepEqual(folders(), [allFolders[2]]);
   await buttonNamed(root, 'All').click();
@@ -1656,7 +1665,7 @@ test('Spaces reads the saved host catalog, keeps its order and aliases, and filt
   await buttonNamed(root, 'Remote').click();
   assert.deepEqual(spaceRows(root), []);
   assert.equal(summaryOf(root), '0 spaces · 0 sessions');
-  assert.equal(linkByHref(root, '#/').getAttribute('aria-label'), 'Inbox');
+  assert.equal(linkByHref(root, '#/').getAttribute('aria-label'), 'Inbox, 1 needs you');
   await searchSessions(root, '');
   assert.deepEqual(sessionLinks(root), ['#/s/remote/remote']);
   await buttonNamed(root, 'studio').click();
@@ -1664,6 +1673,51 @@ test('Spaces reads the saved host catalog, keeps its order and aliases, and filt
   assert.equal(summaryOf(root), '9 spaces · 2 sessions');
   sources[0].fire('machines', [{ ...local, status: 'unreachable', sessions: [] }, remote]);
   assert.ok(spaceRows(root).every(({ count }) => count === '—'), 'the last snapshot cannot establish a live zero');
+});
+
+test('Spaces preserves same-root aliases and shows their folder sessions only once', async (t) => {
+  const sharedRoot = '/fixture/shared';
+  const saved = [
+    { root: sharedRoot, name: 'Red team', color: 'danger' },
+    { root: '/fixture/other', name: 'Other', color: 'info' },
+    { root: sharedRoot, name: 'Blue team', color: 'teal' },
+  ];
+  const { root, sources, go } = await phoneViews(t, 'en-NZ', () => answer({ workspaces: saved }));
+  const host = (sessions) => studio(sessions, { sessionsKnown: true });
+  sources[0].fire('machines', [host([{ id: 'live', cwd: sharedRoot, title: 'Draft memo', state: 'idle' }])]);
+  go('#/spaces');
+  await nextTurn();
+
+  const rows = () => spaceRows(root).map(({ name, color, count }) => [name, color, count]);
+  const red = ['Red team', 'danger', '—'];
+  const blue = ['Blue team', 'teal', '—'];
+  const other = ['Other', 'info', '0'];
+  const shared = ['Sessions in shared folder: shared', null, '1'];
+  const session = '#/s/m/live';
+  assert.deepEqual(rows(), [red, other, blue, shared]);
+  assert.equal(summaryOf(root), '3 spaces · 1 session');
+  assert.deepEqual(sessionLinks(root), [session]);
+  const [disclosure] = byTag(root, 'DETAILS');
+  assert.equal(byTag(disclosure, 'STRONG')[0].textContent, shared[0]);
+  assert.deepEqual(sessionLinks(disclosure), [session], 'the live link is not attributed to either alias');
+  assert.ok(byTag(root, 'P').every((p) => !textOf(p).includes('Couldn’t load')));
+
+  for (const [search, visible, summary] of [
+    ['Red team', [red, shared], '1 space · 1 session'],
+    ['Blue team', [blue, shared], '1 space · 1 session'],
+    [sharedRoot, [red, blue, shared], '2 spaces · 1 session'],
+    ['Draft memo', [shared], '0 spaces · 1 session'],
+  ]) {
+    await searchSessions(root, search);
+    assert.deepEqual(rows(), visible);
+    assert.equal(summaryOf(root), summary);
+    assert.deepEqual(sessionLinks(root), [session]);
+  }
+  await searchSessions(root, '');
+  sources[0].fire('machines', [host([])]);
+  assert.deepEqual(rows(), [[red[0], red[1], '0'], other, [blue[0], blue[1], '0']]);
+  assert.equal(summaryOf(root), '3 spaces · 0 sessions');
+  assert.deepEqual(sessionLinks(root), []);
 });
 
 test('Spaces keeps sessions while the saved catalog is pending or incomplete and never displays server error details', async (t) => {

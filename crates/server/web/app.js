@@ -589,8 +589,9 @@ export function inbox(spaces = false) {
     const selected = listed.find((m) => m.id === state.filter);
     if (!selected) state.filter = null;
     const machines = selected ? [selected] : listed;
-    const all = machines.flatMap((machine) => (machine.sessions || []).map((session) => ({ machine, session })));
-    const need = all.filter((x) => x.session.state === 'waiting').length;
+    const everything = listed.flatMap((machine) => (machine.sessions || []).map((session) => ({ machine, session })));
+    const all = selected ? everything.filter((x) => x.machine === selected) : everything;
+    const need = everything.filter((x) => x.session.state === 'waiting').length;
     badge.hidden = need === 0;
     badge.textContent = String(need);
     inboxLink.setAttribute('aria-label', need ? `${ui('nav_inbox')}, ${ui(need === 1 ? 'need_one' : 'need_many', { n: need })}` : ui('nav_inbox'));
@@ -608,7 +609,7 @@ export function inbox(spaces = false) {
       const saved = showCatalog ? catalog?.workspaces || [] : [];
       const catalogStatus = showCatalog && (catalog ? catalog.notice : 'loading_spaces');
       const projects = spaceGroups(machines, all, saved, query);
-      const n = projects.reduce((total, { folders }) => total + folders.length, 0);
+      const n = projects.reduce((total, { folders }) => total + folders.filter((folder) => !folder.aliases).length, 0);
       const sessions = projects.reduce((total, { folders }) => total + folders.reduce((sum, folder) => sum + folder.items.length, 0), 0);
       const unknown = !state.machines || machines.some((machine) => !sessionsKnown(machine, stale)) || (saved.length && !machines.some((machine) => machine.host === true));
       const text = [n || !catalogStatus ? ui(n === 1 ? 'space_count_one' : 'space_count_many', { n }) : null,
@@ -680,14 +681,10 @@ const SPACE_COLORS = new Set(['accent', 'info', 'teal', 'success', 'champagne', 
 async function readWorkspaces() {
   const data = await request('api/workspaces').catch(() => null);
   if (!Array.isArray(data?.workspaces)) return { workspaces: [], notice: 'spaces_unavailable' };
-  const workspaces = new Map();
-  for (const row of data.workspaces) {
-    if (typeof row?.root !== 'string' || !row.root.trim() || typeof row.name !== 'string' || !row.name.trim() ||
-        !SPACE_COLORS.has(row.color) || workspaces.has(row.root)) continue;
-    workspaces.set(row.root, row);
-  }
-  const notice = workspaces.size === data.workspaces.length ? null : workspaces.size ? 'spaces_partial' : 'spaces_unavailable';
-  return { workspaces: [...workspaces.values()], notice };
+  const workspaces = data.workspaces.filter((row) => typeof row?.root === 'string' && row.root.trim() &&
+    typeof row.name === 'string' && row.name.trim() && SPACE_COLORS.has(row.color));
+  const notice = workspaces.length === data.workspaces.length ? null : workspaces.length ? 'spaces_partial' : 'spaces_unavailable';
+  return { workspaces, notice };
 }
 
 // A connected machine can have an empty placeholder before its first list.
@@ -698,7 +695,12 @@ const sessionsKnown = (machine, stale) => !stale && machine?.status === 'connect
 function spaceGroups(machines, sessions, saved, query) {
   const host = machines.find((machine) => machine.host === true) || null;
   const perMachine = new Map(machines.map((machine) => [machine, new Map()]));
-  if (saved.length) perMachine.set(host, new Map(saved.map((row) => [row.root, { ...row, items: [] }])));
+  if (saved.length && !host) perMachine.set(null, new Map());
+  const aliasesByRoot = new Map();
+  for (const { root, name } of saved) {
+    if (!aliasesByRoot.has(root)) aliasesByRoot.set(root, []);
+    aliasesByRoot.get(root).push(name);
+  }
   // Only exact working directories belong to a saved row. Descendants can
   // already be workspaces of their own, and another machine can share a path.
   for (const item of sessions) {
@@ -708,20 +710,31 @@ function spaceGroups(machines, sessions, saved, query) {
     folders.get(root).items.push(item);
   }
   const matches = (text) => text?.toLowerCase().includes(query);
-  return [...perMachine].flatMap(([machine, all]) => {
-    const folders = [...all.values()].flatMap((folder) => {
-      if (!query || matches(folder.name) || matches(folder.root)) return [folder];
+  return [...perMachine].flatMap(([machine, byRoot]) => {
+    const folders = machine === host ? saved.map(({ root, name, color }) => {
+      const items = byRoot.get(root)?.items || [];
+      const shared = items.length > 0 && aliasesByRoot.get(root).length > 1;
+      return { root, name, color, items: shared ? [] : items, shared };
+    }) : [];
+    for (const folder of byRoot.values()) {
+      const aliases = machine === host ? aliasesByRoot.get(folder.root) : null;
+      if (!aliases) folders.push(folder);
+      // A cwd identifies this folder, not which of its saved aliases owns it.
+      else if (aliases.length > 1) folders.push({ ...folder, aliases, name: ui('space_shared_folder', { folder: folder.name }) });
+    }
+    const visible = folders.flatMap((folder) => {
+      if (!query || matches(folder.name) || matches(folder.root) || folder.aliases?.some(matches)) return [folder];
       const items = folder.items.filter(({ session }) => matches(sessionTitle(session)));
       return items.length ? [{ ...folder, items }] : [];
     });
-    return folders.length ? [{ machine, folders }] : [];
+    return visible.length ? [{ machine, folders: visible }] : [];
   });
 }
 
-function spaceFolder(machine, { root, name, color, items }, first, stale, query, expanded, duplicate) {
+function spaceFolder(machine, { root, name, color, items, shared }, first, stale, query, expanded, duplicate) {
   const n = items.length;
-  const known = n > 0 || sessionsKnown(machine, stale);
-  const label = known ? sessionCount(n) : ui('space_sessions_unknown');
+  const known = !shared && (n > 0 || sessionsKnown(machine, stale));
+  const label = known ? sessionCount(n) : ui(shared ? 'space_sessions_shared' : 'space_sessions_unknown');
   const row = [h('span', { class: 'project-icon', 'data-color': color, 'aria-hidden': 'true' },
     name.match(/[\p{L}\p{N}]/u)?.[0].toUpperCase() || '·'),
   h('span', { class: 'session-copy' }, h('strong', { title: root || null }, name),

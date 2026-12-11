@@ -122,7 +122,7 @@ struct Seen {
     /// when its connection was found gone.
     last_seen: Option<u64>,
     os: Option<String>,
-    /// Whether this machine has sent its first session listing, even an empty one.
+    /// Whether the current connection has listed sessions, even an empty list.
     sessions_known: bool,
     /// Its sessions as it last listed them, those closed with undo left out.
     sessions: Vec<SessionInfo>,
@@ -159,6 +159,7 @@ impl Seen {
             self.last_seen = Some(now);
         }
         self.status = Status::Unreachable;
+        self.sessions_known = false;
     }
 
     /// The phone's entry for it (`/api/events`).
@@ -1335,11 +1336,19 @@ mod tests {
         seen.listed(vec![]);
         assert_eq!(entry(&seen)["sessionsKnown"], true);
         assert_eq!(entry(&seen)["sessions"], json!([]));
+        seen.connected(1_500, Some("linux".into()));
+        assert_eq!(entry(&seen)["sessionsKnown"], true);
+
         seen.lost(2_000);
         assert_eq!(entry(&seen)["status"], "unreachable");
-        assert_eq!(entry(&seen)["sessionsKnown"], true);
+        assert_eq!(entry(&seen)["sessionsKnown"], false);
         seen.connected(3_000, None);
+        assert_eq!(entry(&seen)["status"], "connected");
+        assert_eq!(entry(&seen)["sessionsKnown"], false);
+        assert_eq!(entry(&seen)["sessions"], json!([]));
+        seen.listed(vec![]);
         assert_eq!(entry(&seen)["sessionsKnown"], true);
+        assert_eq!(entry(&seen)["sessions"], json!([]));
     }
 
     #[test]
