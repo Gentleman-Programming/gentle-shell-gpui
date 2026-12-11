@@ -715,20 +715,7 @@ impl Hub {
             &id,
             &json!({"type": "bot_schedule_list", "id": id, "botId": bot}),
         )?;
-        let schedules = &reply["schedules"];
-        let listed = schedules.as_array().is_some_and(|items| {
-            items
-                .iter()
-                .all(|item| item.is_object() && item["key"].is_string())
-        });
-        if reply["type"] != "bot_schedules" || reply["botId"] != bot || !listed {
-            return Err(bad_bot_reply());
-        }
-        let mut answer = json!({"machine": machine, "botId": bot, "schedules": schedules});
-        if let Some(clock) = wire::MachineClock::parse(&reply["clock"]) {
-            answer["clock"] = json!(clock);
-        }
-        Ok(answer)
+        schedules_answer(&reply, machine, bot)
     }
 
     /// Add the bot's `schedule`, or replace the one with its key; the
@@ -745,21 +732,7 @@ impl Hub {
             &id,
             &json!({"type": "bot_schedule_set", "id": id, "botId": bot, "schedule": schedule}),
         )?;
-        let shown = &reply["schedule"];
-        // The schedule itself, without what the list adds to it.
-        let saved = shown.as_object().map(|fields| {
-            ["key", "text", "rule"]
-                .iter()
-                .filter_map(|name| Some((name.to_string(), fields.get(*name)?.clone())))
-                .collect::<serde_json::Map<_, _>>()
-        });
-        let valid = saved
-            .and_then(|saved| BotSchedule::parse(&Value::Object(saved)).ok())
-            .is_some_and(|saved| schedule["key"] == saved.key.as_str());
-        if reply["type"] != "bot_schedule" || reply["botId"] != bot || !valid {
-            return Err(bad_bot_reply());
-        }
-        Ok(json!({"machine": machine, "botId": bot, "schedule": shown}))
+        schedule_set_answer(&reply, machine, bot, schedule)
     }
 
     /// Remove the bot's schedule `key`; work it queued stays.
@@ -775,10 +748,7 @@ impl Hub {
             &id,
             &json!({"type": "bot_schedule_remove", "id": id, "botId": bot, "key": key}),
         )?;
-        if reply != json!({"type": "bot_schedule_removed", "id": id, "botId": bot, "key": key}) {
-            return Err(bad_bot_reply());
-        }
-        Ok(json!({"machine": machine, "botId": bot, "key": key, "removed": true}))
+        schedule_removed_answer(&reply, &id, machine, bot, key)
     }
 
     fn ask_bot(&self, machine: &str, id: &str, message: &Value) -> Result<Value, Failure> {
@@ -1118,6 +1088,65 @@ fn parse_bot_assignment_reply(
         return Err(bad_bot_reply());
     }
     Ok(reply)
+}
+
+/// A machine's `bot_schedules` for `bot`, as the phone gets it: each
+/// schedule as listed, so one of a kind this version can't read (a newer
+/// server's) still shows; only a list of objects with string keys is taken.
+fn schedules_answer(reply: &Value, machine: &str, bot: &str) -> Result<Value, Failure> {
+    let schedules = &reply["schedules"];
+    let listed = schedules.as_array().is_some_and(|items| {
+        items
+            .iter()
+            .all(|item| item.is_object() && item["key"].is_string())
+    });
+    if reply["type"] != "bot_schedules" || reply["botId"] != bot || !listed {
+        return Err(bad_bot_reply());
+    }
+    let mut answer = json!({"machine": machine, "botId": bot, "schedules": schedules});
+    if let Some(clock) = wire::MachineClock::parse(&reply["clock"]) {
+        answer["clock"] = json!(clock);
+    }
+    Ok(answer)
+}
+
+/// A machine's `bot_schedule` for `bot`, answering `sent`: the schedule it
+/// saved must be valid and keep the key sent.
+fn schedule_set_answer(
+    reply: &Value,
+    machine: &str,
+    bot: &str,
+    sent: &Value,
+) -> Result<Value, Failure> {
+    let shown = &reply["schedule"];
+    // The schedule itself, without what the list adds to it.
+    let saved = shown.as_object().map(|fields| {
+        ["key", "text", "rule"]
+            .iter()
+            .filter_map(|name| Some((name.to_string(), fields.get(*name)?.clone())))
+            .collect::<serde_json::Map<_, _>>()
+    });
+    let valid = saved
+        .and_then(|saved| BotSchedule::parse(&Value::Object(saved)).ok())
+        .is_some_and(|saved| sent["key"] == saved.key.as_str());
+    if reply["type"] != "bot_schedule" || reply["botId"] != bot || !valid {
+        return Err(bad_bot_reply());
+    }
+    Ok(json!({"machine": machine, "botId": bot, "schedule": shown}))
+}
+
+/// A machine's `bot_schedule_removed`, exactly as request `id` asked.
+fn schedule_removed_answer(
+    reply: &Value,
+    id: &str,
+    machine: &str,
+    bot: &str,
+    key: &str,
+) -> Result<Value, Failure> {
+    if *reply != json!({"type": "bot_schedule_removed", "id": id, "botId": bot, "key": key}) {
+        return Err(bad_bot_reply());
+    }
+    Ok(json!({"machine": machine, "botId": bot, "key": key, "removed": true}))
 }
 
 fn bad_bot_reply() -> Failure {
@@ -1561,5 +1590,89 @@ mod tests {
         );
         assert_eq!(Target::of(&entry("10.0.0.2", 47470, "SHA256:abc")), None);
         assert_eq!(Target::of(&entry("", 0, THIS_MACHINE)), None);
+    }
+
+    #[test]
+    fn a_schedule_reply_the_machine_does_not_confirm_is_not_passed_on() {
+        let bad = Err(bad_bot_reply());
+        let clock = json!({"time": "14:05", "utcOffsetMinutes": -300});
+        let often = json!({"key": "often", "text": "Check.", "rule": {"kind": "interval", "every": 30},
+            "next": [], "skipped": [], "error": null});
+        // A newer server's kind of rule is passed on as listed.
+        let newer = json!({"key": "future", "text": "Later.", "rule": {"kind": "cron"}});
+        let list = |schedules: Value| json!({"type": "bot_schedules", "id": "l", "botId": "b", "schedules": schedules, "clock": clock});
+        assert_eq!(
+            schedules_answer(&list(json!([often, newer])), "m", "b"),
+            Ok(json!({"machine": "m", "botId": "b", "schedules": [often, newer], "clock": clock}))
+        );
+        let mut other_bot = list(json!([]));
+        other_bot["botId"] = json!("c");
+        let mut other_type = list(json!([]));
+        other_type["type"] = json!("bot_schedule");
+        for broken in [
+            list(json!(null)),
+            list(json!({"often": often})),
+            list(json!([{"text": "No key.", "rule": {"kind": "interval", "every": 30}}])),
+            list(json!([{"key": 7, "text": "Number.", "rule": {"kind": "interval", "every": 30}}])),
+            list(json!(["often"])),
+            other_bot,
+            other_type,
+        ] {
+            assert_eq!(schedules_answer(&broken, "m", "b"), bad, "{broken}");
+        }
+
+        let sent =
+            json!({"key": "often", "text": "Check.", "rule": {"kind": "interval", "every": 30}});
+        let set = |schedule: Value| json!({"type": "bot_schedule", "id": "s", "botId": "b", "schedule": schedule});
+        assert_eq!(
+            schedule_set_answer(&set(often.clone()), "m", "b", &sent),
+            Ok(json!({"machine": "m", "botId": "b", "schedule": often}))
+        );
+        let with = |field: &str, value: Value| {
+            let mut schedule = often.clone();
+            schedule[field] = value;
+            set(schedule)
+        };
+        let mut other_bot = set(often.clone());
+        other_bot["botId"] = json!("c");
+        let mut no_rule = often.clone();
+        no_rule.as_object_mut().unwrap().remove("rule");
+        for broken in [
+            with("key", json!("morning")),
+            with("rule", json!({"kind": "interval", "every": 4})),
+            with("rule", json!({"kind": "cron"})),
+            set(no_rule),
+            set(json!(null)),
+            other_bot,
+            json!({"type": "bot_schedules", "id": "s", "botId": "b", "schedule": often}),
+        ] {
+            assert_eq!(
+                schedule_set_answer(&broken, "m", "b", &sent),
+                bad,
+                "{broken}"
+            );
+        }
+
+        let removed =
+            json!({"type": "bot_schedule_removed", "id": "r", "botId": "b", "key": "often"});
+        assert_eq!(
+            schedule_removed_answer(&removed, "r", "m", "b", "often"),
+            Ok(json!({"machine": "m", "botId": "b", "key": "often", "removed": true}))
+        );
+        for (field, value) in [
+            ("key", json!("morning")),
+            ("id", json!("other")),
+            ("botId", json!("c")),
+            ("type", json!("bot_schedule")),
+            ("removed", json!(true)),
+        ] {
+            let mut broken = removed.clone();
+            broken[field] = value;
+            assert_eq!(
+                schedule_removed_answer(&broken, "r", "m", "b", "often"),
+                bad,
+                "{broken}"
+            );
+        }
     }
 }

@@ -1059,14 +1059,15 @@ fn bot_schedules(hub: &Hub, request: &Request) -> Answer {
 
 fn set_bot_schedule(hub: &Hub, request: &Request) -> Answer {
     let body = body(request)?;
-    let Some(schedule) = body
-        .get("schedule")
-        .filter(|_| body.as_object().is_some_and(|fields| fields.len() == 3))
-    else {
+    if body.as_object().is_none_or(|fields| fields.len() != 3) || body.get("schedule").is_none() {
         return Err((400, "expected only machine, botId and schedule".into()));
-    };
-    hub.bot_schedule_set(text(&body, "machine")?, text(&body, "botId")?, schedule)
-        .or_else(failed)
+    }
+    hub.bot_schedule_set(
+        text(&body, "machine")?,
+        text(&body, "botId")?,
+        &body["schedule"],
+    )
+    .or_else(failed)
 }
 
 fn remove_bot_schedule(hub: &Hub, request: &Request) -> Answer {
@@ -1434,6 +1435,15 @@ mod tests {
             owner: owner.into(),
             name: Some("box.tail1.ts.net".into()),
         })
+    }
+
+    #[test]
+    fn a_reply_the_machine_does_not_confirm_is_a_502() {
+        let why = "the machine did not confirm the private bot request";
+        assert_eq!(
+            failed(Failure::Unreachable(why.into())),
+            Err((502, why.to_string()))
+        );
     }
 
     #[test]
