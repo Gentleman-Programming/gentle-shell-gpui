@@ -30,6 +30,12 @@ pub(super) struct Schedules {
     /// Each listed schedule's Edit and Remove, in the list's order.
     row_focus: Vec<(FocusHandle, FocusHandle)>,
     send_error: Option<&'static str>,
+    /// The changes its server had confirmed when a Remove went out, until
+    /// its answer comes.
+    removing: Option<u64>,
+    /// Why the server refused the last Remove: the list's own refusal, as
+    /// an editor keeps its Save's.
+    refused: Option<String>,
 }
 
 impl Schedules {
@@ -40,6 +46,8 @@ impl Schedules {
             retry_focus: cx.focus_handle(),
             row_focus: Vec::new(),
             send_error: None,
+            removing: None,
+            refused: None,
         }
     }
 
@@ -196,14 +204,37 @@ impl BotSheet {
         editor.first_focus(window, cx);
         self.schedules.editor = Some(editor);
         self.schedules.send_error = None;
+        self.schedules.refused = None;
         cx.notify();
     }
 
     pub(super) fn close_schedule_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.schedules.editor = None;
         self.schedules.send_error = None;
-        self.schedules.add_focus.focus(window, cx);
+        self.focus_after_editor(window, cx);
         cx.notify();
+    }
+
+    /// Where the keyboard goes once the editor closes: to Add schedule, else
+    /// Read again, else the first schedule's first button, else the sheet's
+    /// Close; always something the sheet shows.
+    fn focus_after_editor(&self, window: &mut Window, cx: &mut App) {
+        let state = self.schedules_state(cx);
+        let first = state
+            .and_then(|s| s.list.as_ref()?.first())
+            .zip(self.schedules.row_focus.first())
+            .map(|(listed, (edit, remove))| match listed.schedule {
+                Some(_) => edit,
+                None => remove,
+            });
+        let target = if self.can_add(cx) {
+            &self.schedules.add_focus
+        } else if state.is_some_and(|s| s.read_refused.is_some()) {
+            &self.schedules.retry_focus
+        } else {
+            first.unwrap_or(&self.close_focus)
+        };
+        target.clone().focus(window, cx);
     }
 
     /// Today's date on the machine's clock, as the list last reported its
@@ -247,6 +278,9 @@ impl BotSheet {
                     let change = Some(ScheduleChange::Remove(key.clone()));
                     let sent = remote::request_bot_schedules(&target, &bot, change, cx);
                     let _ = sheet.update(cx, |sheet, cx| {
+                        let changed = sheet.schedules_state(cx).map_or(0, |s| s.changed);
+                        sheet.schedules.removing = sent.is_ok().then_some(changed);
+                        sheet.schedules.refused = None;
                         sheet.schedules.send_error = sent.err();
                         cx.notify();
                     });
@@ -279,20 +313,10 @@ impl BotSheet {
         }
         let state = self.schedules_state(cx);
         let pending = state.is_some_and(BotSchedules::is_pending);
-        let refused = state.and_then(|s| s.refused.clone());
         let read_refused = state.and_then(|s| s.read_refused.clone());
         let list = state.and_then(|s| s.list.clone());
         let offset = self.machine_offset(cx).unwrap_or(0);
         let can_add = self.can_add(cx);
-        let line = |tag: String, color: Hsla, text: String| {
-            div()
-                .min_w_0()
-                .text_xs()
-                .text_color(color)
-                .whitespace_normal()
-                .debug_selector(move || tag)
-                .child(text)
-        };
         let mut section = section;
         // A read the server refused says why, and offers to read again.
         if let Some(why) = read_refused {
@@ -485,20 +509,28 @@ impl BotSheet {
                 t("bots.schedules.full"),
             ));
         }
-        let error = refused
-            .map(|why| t("bots.daily.refused").replace("{}", &why))
+        let error = (self.schedules.refused.as_ref())
+            .map(|why| t("bots.schedules.refused").replace("{}", why))
             .or_else(|| self.schedules.send_error.map(t));
         let error = error.map(|error| line("bot-schedules-refused".into(), ui::warning(), error));
         Some((section.children(error), None))
     }
 
     /// Close the editor once its server confirmed what it saved (the
-    /// keyboard it had goes to Add schedule); let it save again once an
-    /// answer came that didn't.
+    /// keyboard it had stays on the sheet); let it save again, with the
+    /// server's reason, once an answer came that didn't. A Remove's refusal
+    /// goes to the list the same way. A refusal reaches only what sent it.
     fn settle_schedule_save(&mut self, window: &mut Window, cx: &mut App) {
         let state = self.schedules_state(cx);
         let pending = state.is_some_and(BotSchedules::is_pending);
         let changed = state.map_or(0, |s| s.changed);
+        let refused = state.and_then(|s| s.refused.clone());
+        if let Some(at) = self.schedules.removing.filter(|_| !pending) {
+            self.schedules.removing = None;
+            if changed <= at {
+                self.schedules.refused = refused.clone();
+            }
+        }
         let Some(editor) = &mut self.schedules.editor else {
             return;
         };
@@ -507,13 +539,27 @@ impl BotSheet {
                 let had = (editor.stops(cx).iter()).any(|stop| stop.contains_focused(window, cx));
                 self.schedules.editor = None;
                 if had {
-                    self.schedules.add_focus.focus(window, cx);
+                    self.focus_after_editor(window, cx);
                 }
             }
-            Some(_) if !pending => editor.saving = None,
+            Some(_) if !pending => {
+                editor.saving = None;
+                editor.refused = refused;
+            }
             _ => {}
         }
     }
+}
+
+/// A line of small text, found in tests by `tag`.
+fn line(tag: String, color: Hsla, text: String) -> Div {
+    div()
+        .min_w_0()
+        .text_xs()
+        .text_color(color)
+        .whitespace_normal()
+        .debug_selector(move || tag)
+        .child(text)
 }
 
 /// A focus ring around a button the keyboard can reach.

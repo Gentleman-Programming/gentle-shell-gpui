@@ -1595,7 +1595,7 @@ fn read_schedules(client: &Connection, bot: &Value) -> Vec<Value> {
         let expected = |from: i64| -> Value {
             upcoming(&rule, &seed, from, 3, &machine_offset)
                 .into_iter()
-                .map(|o| json!({"at": o.at, "id": o.id}))
+                .map(|o| json!({"at": o.at, "id": o.id, "offset": machine_offset(o.at) / 60}))
                 .collect()
         };
         assert!(

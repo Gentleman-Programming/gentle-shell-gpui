@@ -506,8 +506,8 @@ pub(crate) struct BotSchedules {
     pub(crate) list: Option<Vec<ListedSchedule>>,
     /// The machine's clock as its last list answer reported it.
     pub(crate) clock: Option<MachineClock>,
-    /// The request waiting for its answer, and whether it is a read.
-    request: Option<(String, bool)>,
+    /// The request waiting for its answer.
+    request: Option<ScheduleRequest>,
     /// Why the server refused the last change.
     pub(crate) refused: Option<String>,
     /// Why the server refused the last read, until one goes through.
@@ -520,6 +520,20 @@ pub(crate) struct BotSchedules {
 impl BotSchedules {
     pub(crate) fn is_pending(&self) -> bool {
         self.request.is_some()
+    }
+}
+
+/// A schedule request on its way, by its id.
+enum ScheduleRequest {
+    Read(String),
+    Change(String),
+}
+
+impl ScheduleRequest {
+    fn id(&self) -> &str {
+        match self {
+            Self::Read(id) | Self::Change(id) => id,
+        }
     }
 }
 
@@ -1443,9 +1457,12 @@ pub(crate) fn request_bot_schedules(
                     .is_some_and(|bots| bots.iter().any(|b| b.id == bot))
         })
         .ok_or("bots.schedules.unavailable")?;
-    let state = machine.schedules.entry(bot.to_owned()).or_default();
     // A read on its way brings the list anyway; a change waits its turn.
-    if state.is_pending() {
+    if machine
+        .schedules
+        .get(bot)
+        .is_some_and(BotSchedules::is_pending)
+    {
         return match change {
             None => Ok(()),
             Some(_) => Err("bots.schedules.busy"),
@@ -1469,10 +1486,15 @@ pub(crate) fn request_bot_schedules(
         .unwrap()
         .send(&request)
         .map_err(|_| "bots.not_sent")?;
+    // Only a request that went out marks the bot: one that didn't leaves
+    // it unread, so the next read is sent.
+    let state = machine.schedules.entry(bot.to_owned()).or_default();
     if read {
         state.read_refused = None;
+        state.request = Some(ScheduleRequest::Read(id));
+    } else {
+        state.request = Some(ScheduleRequest::Change(id));
     }
-    state.request = Some((id, read));
     state.refused = None;
     cx.refresh_windows();
     Ok(())
@@ -1488,12 +1510,12 @@ fn receive_bot_schedules(fingerprint: &str, message: &Value, cx: &mut App) -> bo
     let Some((bot, state)) = machine
         .schedules
         .iter_mut()
-        .find(|(_, state)| state.request.as_ref().is_some_and(|(sent, _)| sent == id))
+        .find(|(_, state)| state.request.as_ref().is_some_and(|sent| sent.id() == id))
     else {
         return false;
     };
     let bot = bot.clone();
-    let read = state.request.as_ref().is_some_and(|(_, read)| *read);
+    let read = matches!(state.request, Some(ScheduleRequest::Read(_)));
     let ours = message["botId"].as_str() == Some(bot.as_str());
     let mut changed = false;
     match message["type"].as_str() {
@@ -3664,6 +3686,61 @@ fn write(dir: &Path, file: &str, list: &[Saved]) -> Result<(), String> {
 mod listed_schedule_tests {
     use super::{ListedSchedule, ScheduleRun};
     use serde_json::json;
+
+    /// A read or change that didn't go out leaves the bot unread, so the
+    /// next read is sent.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_schedule_request_that_isnt_sent_leaves_the_bot_unread(cx: &mut gpui_kit::TestAppContext) {
+        use super::ScheduleChange;
+        use pi_rpc::remote::relay::{BotDefinition, BotSpec};
+        use pi_rpc::remote::{Connection, Stream};
+        let (desktop, relay) = std::os::unix::net::UnixStream::pair().unwrap();
+        let desktop = Connection::plain(Stream::Unix(desktop), "relay".into()).unwrap();
+        let relay = Connection::plain(Stream::Unix(relay), "desktop".into()).unwrap();
+        let saved = gentle_core::remote_machines::Machine::over_ssh(
+            &gentle_core::remote_machines::SshAddress::parse("ssh://me@studio").unwrap(),
+        );
+        let target = saved.fingerprint.clone();
+        cx.update(|cx| {
+            super::super::load(None, None, false, cx);
+            super::serve_machine(saved, desktop, &json!({}), Vec::new(), cx);
+            let machine = super::machine(&target, cx).unwrap();
+            machine.bots.supported = true;
+            machine.schedules_supported = true;
+            machine.bots.listed = Some(vec![BotDefinition {
+                id: "0000000000000001".into(),
+                spec: BotSpec {
+                    name: "Notes".into(),
+                    instructions: "Notes".into(),
+                    cwd: "/srv".into(),
+                },
+            }]);
+            // A change the relay would refuse is never sent.
+            let bad = Some(ScheduleChange::Remove("not a key!".into()));
+            assert!(super::request_bot_schedules(&target, "0000000000000001", bad, cx).is_err());
+            assert!(
+                super::machine(&target, cx)
+                    .unwrap()
+                    .bot_schedules("0000000000000001")
+                    .is_none()
+            );
+            // Nor one the connection can't take.
+            let machine = super::machine(&target, cx).unwrap();
+            machine.connection.as_ref().unwrap().finish();
+            assert_eq!(
+                super::request_bot_schedules(&target, "0000000000000001", None, cx),
+                Err("bots.not_sent")
+            );
+            assert!(
+                super::machine(&target, cx)
+                    .unwrap()
+                    .bot_schedules("0000000000000001")
+                    .is_none()
+            );
+        });
+        drop(relay);
+    }
 
     #[test]
     fn a_listed_schedule_keeps_each_runs_offset_and_one_it_cant_read() {

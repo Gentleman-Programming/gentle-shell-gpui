@@ -272,7 +272,7 @@ impl Workspace {
         } else if needs_you {
             Some(language::text(cx, "bots.state.needs_you"))
         } else if machine.is_some_and(|m| bots::scheduled(m, bot)) {
-            Some(language::text(cx, "bots.meta.daily"))
+            Some(language::text(cx, "bots.meta.scheduled"))
         } else {
             None
         };
@@ -2942,5 +2942,170 @@ mod tests {
             click(&mut cx, "bot-schedule-cancel");
             redraw_until(&mut cx, |cx| !drawn(cx, "bot-schedule-editor"));
         }
+    }
+
+    fn secondary_enter() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "cmd-enter"
+        } else {
+            "ctrl-enter"
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_new_schedule_retried_after_a_lost_answer_keeps_its_key(cx: &mut TestAppContext) {
+        let mut cx = tall_window(cx, "en");
+        let hello = schedules_hello();
+        let relay = attach(&mut cx, &studio(), &hello);
+        open_schedules(&mut cx, &relay, json!([]));
+        click(&mut cx, "bot-schedule-add");
+        redraw_until(&mut cx, |cx| drawn(cx, "bot-schedule-editor"));
+        cx.simulate_input("Morning");
+        click(&mut cx, "bot-schedule-text");
+        cx.simulate_input("Check the inbox.");
+        click(&mut cx, "bot-schedule-save");
+        let first = next_of(&mut cx, &relay, "bot_schedule_set");
+        assert_eq!(first["schedule"]["key"], "morning");
+        // The answer never comes: the machine comes back on a new connection,
+        // where the server lists the schedule the first Save stored.
+        let _old = relay;
+        let (desktop, relay) = ipc();
+        cx.update(|_, cx| remote::reconnect(&studio().fingerprint, Some(desktop), &hello, cx));
+        let stored = listed_schedule(
+            "morning",
+            "Check the inbox.",
+            json!({"kind": "interval", "every": 15}),
+        );
+        listed(&mut cx, &relay, STUDIO, &[bot(BOT, "Notes", "/srv")]);
+        let read = next_of(&mut cx, &relay, "bot_schedule_list");
+        answer_schedules(&relay, &read, &json!([stored]));
+        redraw_until(&mut cx, |cx| {
+            read_in(cx, false) && drawn(cx, "bot-schedule-editor")
+        });
+        click(&mut cx, "bot-schedule-save");
+        let again = next_of(&mut cx, &relay, "bot_schedule_set");
+        assert_eq!(
+            again["schedule"], first["schedule"],
+            "the retry is the same schedule"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_refused_save_stays_with_its_own_editor(cx: &mut TestAppContext) {
+        let mut cx = tall_window(cx, "en");
+        let relay = attach(&mut cx, &studio(), &schedules_hello());
+        open_schedules(
+            &mut cx,
+            &relay,
+            json!([listed_schedule("morning", "Check.", interval())]),
+        );
+        click(&mut cx, "bot-schedule-add");
+        redraw_until(&mut cx, |cx| drawn(cx, "bot-schedule-editor"));
+        cx.simulate_input("Night");
+        click(&mut cx, "bot-schedule-text");
+        cx.simulate_input("Sum up.");
+        click(&mut cx, "bot-schedule-save");
+        let saved = next_of(&mut cx, &relay, "bot_schedule_set");
+        relay
+            .send(&json!({"type": "error", "id": saved["id"], "message": "disk full"}))
+            .unwrap();
+        redraw_until(&mut cx, |cx| drawn(cx, "bot-schedule-refused"));
+        click(&mut cx, "bot-schedule-cancel");
+        redraw_until(&mut cx, |cx| !drawn(cx, "bot-schedule-editor"));
+        assert!(
+            !drawn(&mut cx, "bot-schedules-refused"),
+            "not in the list after Cancel"
+        );
+        click(&mut cx, "bot-schedule-edit-morning");
+        redraw_until(&mut cx, |cx| drawn(cx, "bot-schedule-editor"));
+        assert!(
+            !drawn(&mut cx, "bot-schedule-refused"),
+            "not in another schedule's editor"
+        );
+        click(&mut cx, "bot-schedule-cancel");
+        click(&mut cx, "bot-schedule-add");
+        redraw_until(&mut cx, |cx| drawn(cx, "bot-schedule-editor"));
+        assert!(
+            !drawn(&mut cx, "bot-schedule-refused"),
+            "not in a new editor"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn closing_the_editor_leaves_the_keyboard_on_the_sheet_with_eight_schedules(
+        cx: &mut TestAppContext,
+    ) {
+        let mut cx = tall_window(cx, "en");
+        let relay = attach(&mut cx, &studio(), &schedules_hello());
+        let listing: Vec<Value> = (1..=8)
+            .map(|n| listed_schedule(&format!("s{n}"), "Check.", interval()))
+            .collect();
+        open_schedules(&mut cx, &relay, json!(listing));
+        assert!(!drawn(&mut cx, "bot-schedule-add"));
+        click(&mut cx, "bot-schedule-edit-s3");
+        redraw_until(&mut cx, |cx| drawn(cx, "bot-schedule-editor"));
+        cx.simulate_keystrokes("escape");
+        redraw_until(&mut cx, |cx| !drawn(cx, "bot-schedule-editor"));
+        assert!(
+            drawn(&mut cx, "bot-sheet"),
+            "Escape leaves the editor, not the sheet"
+        );
+        // The keyboard is on a row still there: Enter edits the first schedule.
+        cx.simulate_keystrokes("enter");
+        redraw_until(&mut cx, |cx| drawn(cx, "bot-schedule-editor"));
+        assert!(drawn(&mut cx, "bot-schedule-key"));
+        cx.simulate_keystrokes("escape");
+        redraw_until(&mut cx, |cx| !drawn(cx, "bot-schedule-editor"));
+        // Tab moves on from it (to its Remove, which asks), and Escape still
+        // closes the sheet.
+        cx.simulate_keystrokes("tab enter");
+        redraw_until(&mut cx, asking);
+        cx.simulate_keystrokes("escape");
+        redraw_until(&mut cx, |cx| !asking(cx));
+        assert!(drawn(&mut cx, "bot-sheet"));
+        assert_eq!(schedule_changes(drain(&mut cx, &relay)), 0);
+    }
+
+    #[gpui_kit::test]
+    fn the_schedules_work_from_the_keyboard(cx: &mut TestAppContext) {
+        let mut cx = tall_window(cx, "en");
+        let relay = attach(&mut cx, &studio(), &schedules_hello());
+        open_schedules(
+            &mut cx,
+            &relay,
+            json!([listed_schedule("morning", "Check.", interval())]),
+        );
+        // The sheet opens on Close; Tab reaches the first schedule's Edit,
+        // and Enter opens it.
+        cx.simulate_keystrokes("tab enter");
+        redraw_until(&mut cx, |cx| drawn(cx, "bot-schedule-editor"));
+        // ⌘↵ (Ctrl+↵) saves it from its text.
+        cx.simulate_keystrokes(secondary_enter());
+        let saved = next_of(&mut cx, &relay, "bot_schedule_set");
+        assert_eq!(saved["schedule"]["key"], "morning");
+        relay
+            .send(&json!({"type": "error", "id": saved["id"], "message": "no"}))
+            .unwrap();
+        redraw_until(&mut cx, |cx| drawn(cx, "bot-schedule-refused"));
+        // Escape closes the editor and keeps the sheet; the keyboard is on
+        // Add schedule, which Space opens.
+        cx.simulate_keystrokes("escape");
+        redraw_until(&mut cx, |cx| !drawn(cx, "bot-schedule-editor"));
+        assert!(drawn(&mut cx, "bot-sheet"));
+        cx.simulate_keystrokes("space");
+        redraw_until(&mut cx, |cx| drawn(cx, "bot-schedule-name"));
+        // Tab goes from the name to the text.
+        cx.simulate_input("Night");
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("Sum up.");
+        cx.simulate_keystrokes(secondary_enter());
+        let saved = next_of(&mut cx, &relay, "bot_schedule_set");
+        assert_eq!(
+            (
+                saved["schedule"]["key"].as_str(),
+                saved["schedule"]["text"].as_str()
+            ),
+            (Some("night"), Some("Sum up."))
+        );
     }
 }

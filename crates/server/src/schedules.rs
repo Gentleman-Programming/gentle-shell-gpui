@@ -96,8 +96,10 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// What a client reads: the schedule, its next 3 runs, its recent skips
-    /// and what stops it, if anything does.
+    /// What a client reads: the schedule, its next 3 runs (each with the
+    /// clock's UTC offset at that run, in minutes east, so a run past a
+    /// daylight saving change reads right), its recent skips and what stops
+    /// it, if anything does.
     pub fn wire(&self, bot_id: &str, now: i64, offset_at: &dyn Fn(i64) -> i64) -> Value {
         let BotSchedule { key, rule, .. } = &self.schedule;
         // Nothing at or before the checkpoint runs, should the clock go back.
@@ -109,7 +111,10 @@ impl Entry {
             offset_at,
         )
         .into_iter()
-        .map(|occurrence| json!({"at": occurrence.at, "id": occurrence.id}))
+        .map(|occurrence| {
+            let offset = offset_at(occurrence.at) / 60;
+            json!({"at": occurrence.at, "id": occurrence.id, "offset": offset})
+        })
         .collect();
         let mut shown = self.schedule.to_value();
         shown["next"] = next.into();
@@ -498,6 +503,42 @@ mod tests {
 
     fn times(times: &[&str]) -> Value {
         json!({"kind": "times", "times": times})
+    }
+
+    #[test]
+    fn each_listed_run_carries_the_clocks_offset_at_that_run() {
+        let bot = Bot::new("offsets");
+        let now = at(0, "00:00");
+        // UTC-5 until Tuesday 12:00 UTC, then UTC-4: 09:00 local moves an
+        // hour earlier in UTC, and each run says which offset it is on.
+        let switch = at(1, "12:00");
+        let shifting = move |instant: i64| {
+            if instant < switch {
+                -5 * 3600
+            } else {
+                -4 * 3600
+            }
+        };
+        let entry = bot
+            .set("morning", "Review.", times(&["09:00"]), now)
+            .unwrap();
+        let shown = entry.wire(&bot.1, now, &shifting);
+        let runs: Vec<(i64, i64)> = (shown["next"].as_array().unwrap().iter())
+            .map(|run| (run["at"].as_i64().unwrap(), run["offset"].as_i64().unwrap()))
+            .collect();
+        assert_eq!(
+            runs,
+            [
+                (at(0, "14:00"), -300),
+                (at(1, "13:00"), -240),
+                (at(2, "13:00"), -240)
+            ]
+        );
+        assert_eq!(
+            shown["next"][0],
+            json!({"at": at(0, "14:00"), "id": format!("at-{}", at(0, "14:00") / 60),
+                "offset": -300})
+        );
     }
 
     #[test]
