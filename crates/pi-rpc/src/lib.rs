@@ -168,6 +168,7 @@ impl PiProcess {
             use std::os::unix::process::CommandExt as _;
             command.process_group(0);
         }
+        launch::without_agent_child_env(&mut command);
         for (key, value) in &spec.env {
             command.env(key, value);
         }

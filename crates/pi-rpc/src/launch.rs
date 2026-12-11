@@ -74,6 +74,28 @@ fn system_dir() -> Option<PathBuf> {
     (len > 0 && len < buffer.len()).then(|| PathBuf::from(String::from_utf16_lossy(&buffer[..len])))
 }
 
+/// Drops from `command` the `GENTLE_PI_AGENTS_*` flags `parent` (the names of
+/// the app's own environment) carries. They mark a Gentle subagent's process:
+/// an app started from one (a worker trying a build) would otherwise hand
+/// them to every backend, and a backend that believes it is a subagent never
+/// registers the Desktop usage and permission owners, so it answers
+/// `usage_unavailable` and `permission_unavailable`.
+pub(crate) fn clear_agent_child_env(
+    command: &mut std::process::Command,
+    parent: impl IntoIterator<Item = OsString>,
+) {
+    for name in parent {
+        if name.to_string_lossy().starts_with("GENTLE_PI_AGENTS_") {
+            command.env_remove(name);
+        }
+    }
+}
+
+/// [`clear_agent_child_env`] against this process's environment.
+pub(crate) fn without_agent_child_env(command: &mut std::process::Command) {
+    clear_agent_child_env(command, std::env::vars_os().map(|(name, _)| name));
+}
+
 /// How to start one RPC backend process.
 #[derive(Debug, Clone)]
 pub struct LaunchSpec {
@@ -104,6 +126,7 @@ impl LaunchSpec {
             .args(self.args.iter().take_while(|a| *a != "--mode"))
             .args(sub)
             .current_dir(&self.cwd);
+        without_agent_child_env(&mut command);
         for (key, value) in &self.env {
             command.env(key, value);
         }
@@ -129,6 +152,7 @@ impl LaunchSpec {
             .args(sub)
             .current_dir(&self.cwd)
             .env_remove(HOST);
+        without_agent_child_env(&mut command);
         for (key, value) in self.env.iter().filter(|(key, _)| key != HOST) {
             command.env(key, value);
         }
@@ -150,6 +174,7 @@ impl LaunchSpec {
             .current_dir(&self.cwd)
             .stdin(Stdio::null())
             .stderr(Stdio::null());
+        without_agent_child_env(&mut command);
         for (key, value) in &self.env {
             command.env(key, value);
         }
@@ -3514,5 +3539,45 @@ mod managed_tests {
         );
         assert_eq!(reg_value("    Path    REG_DWORD    0x1\r\n", "Path"), None);
         assert_eq!(expand_vars("50% off", lookup), "50% off");
+    }
+}
+
+#[cfg(test)]
+mod agent_child_env_tests {
+    use super::*;
+
+    fn removed(command: &std::process::Command) -> Vec<String> {
+        command
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_backend_started_from_an_agent_child_does_not_inherit_its_flags() {
+        let parent = [
+            "PATH",
+            "GENTLE_PI_AGENTS_CHILD",
+            "GENTLE_PI_AGENTS_OWNED_IPC",
+            "GENTLE_SHELL_HOME",
+        ]
+        .map(OsString::from);
+        let mut command = command("gentle-shell");
+        clear_agent_child_env(&mut command, parent);
+        assert_eq!(
+            removed(&command),
+            ["GENTLE_PI_AGENTS_CHILD", "GENTLE_PI_AGENTS_OWNED_IPC"]
+        );
+    }
+
+    #[test]
+    fn a_backend_started_outside_an_agent_keeps_its_environment() {
+        let mut command = command("gentle-shell");
+        clear_agent_child_env(
+            &mut command,
+            ["PATH", "GENTLE_PI_SHELL"].map(OsString::from),
+        );
+        assert!(removed(&command).is_empty());
     }
 }
