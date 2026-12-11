@@ -536,18 +536,20 @@ fn bot_event_admits_an_occurrence_once_and_starts_it() {
             "id": id, "botId": bot, "submissionId": "activation:upstream:rev-0123abcd",
             "text": "Review the change.", "state": "queued"}})
     );
-    // The server started it once: here, the workspace is gone.
-    let started = format!(
-        "assignment {id} (submission activation:upstream:rev-0123abcd): notDelivered  the bot \
-         workspace is unavailable\n"
-    );
+    // The server started it once, before answering: here, the workspace is
+    // gone.
     assert_eq!(
         scratch.ok(&["bot", "status", &bot, &id]),
         format!("{id}  notDelivered  the bot workspace is unavailable\n")
     );
 
-    // The same occurrence again, even with other text, is the same work.
-    assert_eq!(event("Other text.", false), (0, started, String::new()));
+    // The same occurrence again, even with other text, is the same work,
+    // and says how its run stands.
+    let replayed = format!(
+        "assignment {id} (submission activation:upstream:rev-0123abcd): notDelivered  the bot \
+         workspace is unavailable\n"
+    );
+    assert_eq!(event("Other text.", false), (0, replayed, String::new()));
     let listed = scratch.json(&["bot", "assignments", &bot, "--json"]);
     assert_eq!(listed["assignments"], json!([queued["assignment"]]));
 
