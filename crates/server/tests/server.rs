@@ -7058,6 +7058,139 @@ fn phone_private_bot_daily_rule_is_owner_only_and_forwards_to_the_relay() {
 }
 
 #[test]
+fn phone_private_bot_schedules_are_owner_only_and_forward_to_the_relay() {
+    let scratch = Scratch::new("webschedules");
+    let tailscale = stand_in_tailscale(&scratch);
+    tailnet_status(&scratch, json!(null));
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let relay = scratch.client();
+    let bot = assignment_bot(&scratch, &relay);
+    relay.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&relay);
+    assert_eq!(web.error, None);
+    let phone = (port, web.prefix.as_str());
+    let owner = Some("me@example.com");
+    let mut events = Events::open_with_login(phone, "/api/events", owner);
+    while events.next_of("machines")[0]["status"] != "connected" {}
+
+    let route = "/api/bot-schedules";
+    let removal = "/api/bot-schedule-remove";
+    let query = format!("{route}?machine=this&botId={}", bot.as_str().unwrap());
+    // Each listed schedule's next runs (which the relay tests check) taken out.
+    let without_next = |schedule: &mut Value| {
+        let next = schedule.as_object_mut().unwrap().remove("next");
+        assert_eq!(next.and_then(|next| next.as_array().map(Vec::len)), Some(3));
+    };
+    // A read also carries the machine's clock.
+    let read = || {
+        let (status, answer) = http(phone, "GET", &query, owner, None);
+        let mut answer = without_clock(answer);
+        for schedule in answer["schedules"].as_array_mut().unwrap() {
+            without_next(schedule);
+        }
+        (status, answer)
+    };
+    let listed = |schedules: &[Value]| {
+        (
+            200,
+            json!({"machine": "this", "botId": bot, "schedules": schedules}),
+        )
+    };
+    let set = |schedule: &Value| json!({"machine": "this", "botId": bot, "schedule": schedule});
+    let remove = |key: &str| json!({"machine": "this", "botId": bot, "key": key});
+    // Hours away from now: nothing comes due while the test runs.
+    let morning = schedule_item(
+        "morning",
+        "Review the notes.",
+        json!({"kind": "times", "times": times_away(&[-12]), "days": [1, 2, 3, 4, 5]}),
+    );
+    assert_eq!(read(), listed(&[]));
+
+    let other = Some("user8@example.com");
+    let denied = (
+        403,
+        json!({"error": "user8@example.com is not this machine's owner in Tailscale"}),
+    );
+    assert_eq!(http(phone, "GET", &query, other, None), denied);
+    assert_eq!(
+        http(phone, "POST", route, other, Some(&set(&morning))),
+        denied
+    );
+    assert_eq!(
+        http(phone, "POST", removal, other, Some(&remove("morning"))),
+        denied
+    );
+    let mut invalid = set(&morning);
+    invalid["runNow"] = json!(true);
+    assert_eq!(
+        http(phone, "POST", route, owner, Some(&invalid)),
+        (
+            400,
+            json!({"error": "expected only machine, botId and schedule"})
+        )
+    );
+    let mut invalid = remove("morning");
+    invalid["schedule"] = morning.clone();
+    assert_eq!(
+        http(phone, "POST", removal, owner, Some(&invalid)),
+        (
+            400,
+            json!({"error": "expected only machine, botId and key"})
+        )
+    );
+    assert_eq!(
+        http(phone, "GET", &format!("{route}?machine=this"), owner, None),
+        (400, json!({"error": "botId is required"}))
+    );
+    assert_eq!(
+        http(phone, "PUT", route, owner, None),
+        (405, json!({"error": "that method is not served there"}))
+    );
+    assert_eq!(
+        http(phone, "GET", removal, owner, None),
+        (405, json!({"error": "that method is not served there"}))
+    );
+    // The machine's own parser decides, and says why.
+    let short = schedule_item("often", "Check.", json!({"kind": "interval", "every": 4}));
+    assert_eq!(
+        http(phone, "POST", route, owner, Some(&set(&short))),
+        (200, json!({"error": "every must be 5 to 10080 minutes"}))
+    );
+    assert_eq!(read(), listed(&[]));
+
+    let (status, mut saved) = http(phone, "POST", route, owner, Some(&set(&morning)));
+    assert_eq!(status, 200);
+    without_next(&mut saved["schedule"]);
+    assert_eq!(
+        saved,
+        json!({"machine": "this", "botId": bot, "schedule": shown_schedule(&morning)})
+    );
+    assert_eq!(read(), listed(&[shown_schedule(&morning)]));
+    assert_eq!(read_schedules(&relay, &bot), [shown_schedule(&morning)]);
+    assert_eq!(
+        http(phone, "POST", removal, owner, Some(&remove("morning"))),
+        (
+            200,
+            json!({"machine": "this", "botId": bot, "key": "morning", "removed": true})
+        )
+    );
+    assert_eq!(
+        http(phone, "POST", removal, owner, Some(&remove("morning"))),
+        (200, json!({"error": "private bot schedule not found"}))
+    );
+    assert_eq!(read(), listed(&[]));
+    // Saving one never runs it.
+    assert_assignment_list(&relay, &bot, &[]);
+}
+
+#[test]
 fn phone_private_bot_replies_are_owner_only_ordered_and_safe_to_retry() {
     use std::io::Write as _;
     use std::net::TcpStream;
@@ -8022,6 +8155,56 @@ fn the_host_follows_its_machines_over_ssh_and_keeps_the_last_known_when_one_goes
             Some(&json!({"machine": "ssh://me@legacy", "botId": remote_bot, "daily": null}))
         ),
         unsupported_daily
+    );
+    let unsupported_schedules = (
+        501,
+        json!({"error": "private bot schedules are not available on this connection"}),
+    );
+    let schedules_query = format!(
+        "/api/bot-schedules?machine={legacy}&botId={}",
+        remote_bot.as_str().unwrap()
+    );
+    assert_eq!(
+        http(port, "GET", &schedules_query, None, None),
+        unsupported_schedules
+    );
+    let schedule = json!({"key": "often", "text": "Check.",
+        "rule": {"kind": "interval", "every": 30}});
+    assert_eq!(
+        http(
+            port,
+            "POST",
+            "/api/bot-schedules",
+            None,
+            Some(&json!({"machine": "ssh://me@legacy", "botId": remote_bot, "schedule": schedule}))
+        ),
+        unsupported_schedules
+    );
+    assert_eq!(
+        http(
+            port,
+            "POST",
+            "/api/bot-schedule-remove",
+            None,
+            Some(&json!({"machine": "ssh://me@legacy", "botId": remote_bot, "key": "often"}))
+        ),
+        unsupported_schedules
+    );
+    assert_eq!(
+        {
+            let (status, answer) = http(
+                port,
+                "GET",
+                &schedules_query.replace(legacy, remote),
+                None,
+                None,
+            );
+            (status, without_clock(answer))
+        },
+        (
+            200,
+            json!({"machine": "ssh://me@box", "botId": remote_bot, "schedules": []})
+        )
     );
     assert_eq!(
         {

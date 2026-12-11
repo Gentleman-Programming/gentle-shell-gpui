@@ -41,6 +41,15 @@
 //!   machine's server reports it.
 //! - `POST /api/bot-daily` `{machine,botId,daily}`: set that rule, or turn it
 //!   off with `null`; the same answer.
+//! - `GET /api/bot-schedules?machine=<id>&botId=<id>`:
+//!   `{machine,botId,schedules}`, each as the machine lists it (`{key,text,rule}`
+//!   with its `next` runs, `skipped` and `error`; one of a newer kind passed
+//!   on as listed), and `clock` when the machine's server reports it.
+//! - `POST /api/bot-schedules` `{machine,botId,schedule}`: add that schedule
+//!   or replace the one with its key, as the machine's own parser decides;
+//!   `{machine,botId,schedule}` as saved.
+//! - `POST /api/bot-schedule-remove` `{machine,botId,key}`: remove it (work it
+//!   queued stays); `{machine,botId,key,removed:true}`.
 //!
 //! Who gets in ([`admit`]): only connections from this machine, naming it
 //! (`127.0.0.1`, `localhost`, `::1`) or its own MagicDNS name as the host,
@@ -824,6 +833,9 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         ("GET", "/api/bot-daily") => bot_daily(hub, &request),
         ("POST", "/api/bot-daily") => set_bot_daily(hub, &request),
         ("POST", "/api/bot-delete") => delete_bot(hub, &request),
+        ("GET", "/api/bot-schedules") => bot_schedules(hub, &request),
+        ("POST", "/api/bot-schedules") => set_bot_schedule(hub, &request),
+        ("POST", "/api/bot-schedule-remove") => remove_bot_schedule(hub, &request),
         ("POST", "/api/open") => open(hub, &request),
         ("POST", "/api/desktop") => desktop(hub, &request),
         ("POST", "/api/approve") => approve(hub, &request),
@@ -840,6 +852,8 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
             | "/api/bot-assignment-run"
             | "/api/bot-daily"
             | "/api/bot-delete"
+            | "/api/bot-schedules"
+            | "/api/bot-schedule-remove"
             | "/api/bot-create",
         )
         | (_, "/api/command" | "/api/answer" | "/api/open" | "/api/desktop")
@@ -1033,6 +1047,41 @@ fn set_bot_daily(hub: &Hub, request: &Request) -> Answer {
 }
 
 fn delete_bot(hub: &Hub, request: &Request) -> Answer {
+fn bot_schedules(hub: &Hub, request: &Request) -> Answer {
+    let machine = request
+        .query("machine")
+        .ok_or((400, "machine is required".into()))?;
+    let bot = request
+        .query("botId")
+        .ok_or((400, "botId is required".into()))?;
+    hub.bot_schedules(machine, bot).or_else(failed)
+}
+
+fn set_bot_schedule(hub: &Hub, request: &Request) -> Answer {
+    let body = body(request)?;
+    let Some(schedule) = body
+        .get("schedule")
+        .filter(|_| body.as_object().is_some_and(|fields| fields.len() == 3))
+    else {
+        return Err((400, "expected only machine, botId and schedule".into()));
+    };
+    hub.bot_schedule_set(text(&body, "machine")?, text(&body, "botId")?, schedule)
+        .or_else(failed)
+}
+
+fn remove_bot_schedule(hub: &Hub, request: &Request) -> Answer {
+    let body = body(request)?;
+    if body.as_object().is_none_or(|fields| fields.len() != 3) {
+        return Err((400, "expected only machine, botId and key".into()));
+    }
+    hub.bot_schedule_remove(
+        text(&body, "machine")?,
+        text(&body, "botId")?,
+        text(&body, "key")?,
+    )
+    .or_else(failed)
+}
+
     let body = body(request)?;
     if body.as_object().is_none_or(|fields| fields.len() != 2) {
         return Err((400, "expected only machine and botId".into()));

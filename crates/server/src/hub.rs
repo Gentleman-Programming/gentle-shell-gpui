@@ -30,6 +30,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
 use pi_rpc::remote::relay::{self as wire, Activity, SessionInfo};
+use pi_rpc::remote::schedule::BotSchedule;
 use pi_rpc::remote::{Connection, plain};
 use serde_json::{Value, json};
 
@@ -225,6 +226,7 @@ struct Peer {
     bot_assignment_replies: bool,
     bot_assignment_runs: bool,
     bot_activations: bool,
+    bot_schedules: bool,
     bot_delete: bool,
 }
 
@@ -288,6 +290,16 @@ impl Link {
                     self.pending.lock().unwrap().remove(id);
                     return Err(Failure::Unsupported(
                         "private bot activations are not available on this connection".into(),
+                    ));
+                }
+                if matches!(
+                    message["type"].as_str(),
+                    Some("bot_schedule_list" | "bot_schedule_set" | "bot_schedule_remove")
+                ) && !peer.bot_schedules
+                {
+                    self.pending.lock().unwrap().remove(id);
+                    return Err(Failure::Unsupported(
+                        "private bot schedules are not available on this connection".into(),
                     ));
                 }
                 if message["type"] == "bot_delete" && !peer.bot_delete {
@@ -693,6 +705,82 @@ impl Hub {
         Ok(answer)
     }
 
+    /// The bot's schedules as its machine lists them, with the machine's
+    /// clock. A schedule this version can't read (a newer kind of rule) is
+    /// passed on as listed, for the client to show it can't read it.
+    pub fn bot_schedules(&self, machine: &str, bot: &str) -> Result<Value, Failure> {
+        let id = self.next("bot-schedules");
+        let reply = self.ask_bot(
+            machine,
+            &id,
+            &json!({"type": "bot_schedule_list", "id": id, "botId": bot}),
+        )?;
+        let schedules = &reply["schedules"];
+        let listed = schedules.as_array().is_some_and(|items| {
+            items
+                .iter()
+                .all(|item| item.is_object() && item["key"].is_string())
+        });
+        if reply["type"] != "bot_schedules" || reply["botId"] != bot || !listed {
+            return Err(bad_bot_reply());
+        }
+        let mut answer = json!({"machine": machine, "botId": bot, "schedules": schedules});
+        if let Some(clock) = wire::MachineClock::parse(&reply["clock"]) {
+            answer["clock"] = json!(clock);
+        }
+        Ok(answer)
+    }
+
+    /// Add the bot's `schedule`, or replace the one with its key; the
+    /// machine's own parser decides whether it is valid.
+    pub fn bot_schedule_set(
+        &self,
+        machine: &str,
+        bot: &str,
+        schedule: &Value,
+    ) -> Result<Value, Failure> {
+        let id = self.next("bot-schedule");
+        let reply = self.ask_bot(
+            machine,
+            &id,
+            &json!({"type": "bot_schedule_set", "id": id, "botId": bot, "schedule": schedule}),
+        )?;
+        let shown = &reply["schedule"];
+        // The schedule itself, without what the list adds to it.
+        let saved = shown.as_object().map(|fields| {
+            ["key", "text", "rule"]
+                .iter()
+                .filter_map(|name| Some((name.to_string(), fields.get(*name)?.clone())))
+                .collect::<serde_json::Map<_, _>>()
+        });
+        let valid = saved
+            .and_then(|saved| BotSchedule::parse(&Value::Object(saved)).ok())
+            .is_some_and(|saved| schedule["key"] == saved.key.as_str());
+        if reply["type"] != "bot_schedule" || reply["botId"] != bot || !valid {
+            return Err(bad_bot_reply());
+        }
+        Ok(json!({"machine": machine, "botId": bot, "schedule": shown}))
+    }
+
+    /// Remove the bot's schedule `key`; work it queued stays.
+    pub fn bot_schedule_remove(
+        &self,
+        machine: &str,
+        bot: &str,
+        key: &str,
+    ) -> Result<Value, Failure> {
+        let id = self.next("bot-unschedule");
+        let reply = self.ask_bot(
+            machine,
+            &id,
+            &json!({"type": "bot_schedule_remove", "id": id, "botId": bot, "key": key}),
+        )?;
+        if reply != json!({"type": "bot_schedule_removed", "id": id, "botId": bot, "key": key}) {
+            return Err(bad_bot_reply());
+        }
+        Ok(json!({"machine": machine, "botId": bot, "key": key, "removed": true}))
+    }
+
     fn ask_bot(&self, machine: &str, id: &str, message: &Value) -> Result<Value, Failure> {
         let reply = self.link(machine)?.ask(id, message)?;
         if reply["type"] == "error" && reply["message"].is_string() {
@@ -1083,6 +1171,7 @@ fn keep(hub: &Weak<Hub>, link: &Arc<Link>, woken: &mpsc::Receiver<()>) {
                     bot_assignment_replies: hello["botAssignmentReplies"] == true,
                     bot_assignment_runs: wire::supports_bot_assignment_runs(&hello),
                     bot_activations: hello["botActivations"] == true,
+                    bot_schedules: wire::supports_bot_schedules(&hello),
                     bot_delete: wire::supports_bot_delete(&hello),
                 });
                 if link.stopped.load(Ordering::SeqCst) {
