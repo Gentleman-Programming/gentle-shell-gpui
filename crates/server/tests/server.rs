@@ -164,6 +164,7 @@ if [ "$#" -gt 2 ]; then
   printf 'resume\n' >> bot-launches
 fi
 [ ! -f wrong-home ] || file="$PWD/outside.jsonl"
+[ ! -f slow-start ] || sleep 7
 while IFS= read -r line; do
   case "$line" in
     *'"type":"extension_ui_response"'*) printf '%s\n' "$line" >> bot-answers; continue ;;
@@ -698,6 +699,37 @@ fn bot_run_delivers_only_on_owner_start_and_resumes_as_a_normal_session() {
     assert_eq!(
         std::fs::read_to_string(project.join("bot-prompts")).unwrap(),
         commands
+    );
+}
+
+#[test]
+fn bot_run_waits_for_an_agent_that_starts_slowly() {
+    let scratch = Scratch::new("br-slow");
+    let project = scratch.0.join("project");
+    bot_launcher(&scratch);
+    // Longer than the 5 s an agent has to name its conversation file once
+    // it runs: a cold start on Windows or WSL takes that long.
+    std::fs::write(project.join("slow-start"), "").unwrap();
+    let client = scratch.client();
+    let bot = assignment_bot(&scratch, &client);
+    let assignment = submitted_assignment(
+        &client,
+        &assignment_submit(&bot, "submit", "manual", "do work"),
+    );
+    let start = bot_run("bot_assignment_start", &bot, &assignment);
+    let started = run_request(&client, &start);
+    let session = started["sessionId"].clone();
+    assert_eq!(started, bot_run_status(&start, "delivered", &session));
+    assert_eq!(
+        std::fs::read_to_string(project.join("bot-launches")).unwrap(),
+        "launch\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join("bot-prompts"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
     );
 }
 
