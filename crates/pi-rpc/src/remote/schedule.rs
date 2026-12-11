@@ -152,6 +152,10 @@ impl Rule {
                 let shape = "interval rule must contain every, and optionally window and days";
                 fields(rule, &["every"], &["window", "days"], shape)?;
                 Ok(Self::Interval {
+                    // At least 5 minutes: a run is an agent session that
+                    // takes minutes, and a run due while the schedule's
+                    // previous one still works is skipped, so a shorter
+                    // interval would mostly record skips. At most a week.
                     every: every(rule, 5, 10_080, "minutes")?,
                     window: rule.get("window").map(window).transpose()?,
                     days: days()?,
