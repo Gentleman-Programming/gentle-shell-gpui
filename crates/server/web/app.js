@@ -25,8 +25,14 @@ export function useTexts(catalog) {
   setCopyLabels({ copy: ui('copy_code'), copied: ui('copied') });
 }
 function ui(name, vars = {}) {
-  const text = (words || botTexts)?.[`phone.ui.${name}`] ?? name;
-  return Object.entries(vars).reduce((out, [k, v]) => out.replaceAll(`{${k}}`, String(v)), text);
+  return fillIn((words || botTexts)?.[`phone.ui.${name}`] ?? name, vars);
+}
+// A catalog text with each placeholder (`{name}`, or `{}` for the name '')
+// replaced by its value as it is, in one pass: a value never fills another
+// placeholder, and `$&`, `$'` in a machine's words stay as they are (a string
+// given to `replace` would read them as patterns).
+function fillIn(text, values) {
+  return text.replace(/\{(\w*)\}/g, (mark, name) => (Object.hasOwn(values, name) ? String(values[name]) : mark));
 }
 
 // ---------------------------------------------------------------------------
@@ -2748,13 +2754,13 @@ function botDailyPanel(root, target, t, field) {
     chosen = new Set(rule?.days ?? WEEK);
     note.textContent = t(rule ? 'daily_on' : 'daily_off');
     when.textContent = !clock || (rule && !rule.time) ? t('daily_hint')
-      : rule ? t('daily_when').replace('{days}', daysText(rule.days, t)).replace('{time}', rule.time) : '';
+      : rule ? fillIn(t('daily_when'), { days: daysText(rule.days, t), time: rule.time }) : '';
     when.hidden = !when.textContent;
     if (clock) {
       const minutes = Math.abs(clock.utcOffsetMinutes);
       const pad = (n) => String(n).padStart(2, '0');
       const offset = `${clock.utcOffsetMinutes < 0 ? '-' : '+'}${pad(Math.floor(minutes / 60))}:${pad(minutes % 60)}`;
-      now.textContent = t('daily_clock').replace('{time}', clock.time).replace('{offset}', offset);
+      now.textContent = fillIn(t('daily_clock'), { time: clock.time, offset });
     }
   }
 
@@ -2809,6 +2815,15 @@ function botDailyPanel(root, target, t, field) {
 // words are the desktop's (`bots.schedules.*`); the machine's own parser
 // decides what is valid and says why, so the phone only checks what it must.
 const SCHEDULE_LIMIT = 8;
+// The longest interval the machine takes is a week, in minutes; one given in
+// hours is checked here in hours, so its error speaks of hours.
+const INTERVAL_MAX_MINUTES = 10080;
+const INTERVAL_MIN_HOURS = 1;
+const INTERVAL_MAX_HOURS = INTERVAL_MAX_MINUTES / 60;
+// What the machine takes as a schedule's text, in UTF-8 bytes. The field's
+// `maxlength` counts UTF-16 code units, so it only stops the obvious; Save
+// counts the bytes.
+const TEXT_LIMIT = 8192;
 const SCHEDULE_KINDS = ['interval', 'times', 'every_days', 'weekly', 'monthly', 'random'];
 const SCHEDULE_NTHS = [1, 2, 3, 4, -1];
 const EVERY_DAY = [0, 1, 2, 3, 4, 5, 6];
@@ -2851,13 +2866,14 @@ const readableSchedule = (item) => typeof item?.key === 'string' && typeof item.
 // When `rule` runs, in one line ("Every 15 min, 09:00–18:00, Mon–Fri"), as
 // the desktop says it. `t` reads `phone.bots.*`, `words` `bots.schedules.*`.
 export function scheduleSummary(rule, t, words) {
-  const fill = (key, fields) => Object.entries(fields).reduce((text, [name, value]) => text.replaceAll(`{${name}}`, String(value)), words(key));
+  const fill = (key, fields) => fillIn(words(key), fields);
   const someDays = (days) => (days && days.length < 7 ? `, ${daysText(days, t)}` : '');
   const times = rule.times?.join(', ');
   let text;
   switch (rule.kind) {
     case 'interval': {
-      const every = rule.every % 60 === 0 ? fill('summary.hours', { n: rule.every / 60 }) : fill('summary.minutes', { n: rule.every });
+      const every = rule.every === 60 ? words('summary.hour')
+        : rule.every % 60 === 0 ? fill('summary.hours', { n: rule.every / 60 }) : fill('summary.minutes', { n: rule.every });
       text = `${every}${rule.window ? `, ${rule.window.from}–${rule.window.to}` : ''}${someDays(rule.days)}`;
       break;
     }
@@ -2876,16 +2892,20 @@ export function scheduleSummary(rule, t, words) {
     }
     case 'monthly': {
       const on = rule.on === 'last' ? words('summary.on_last')
-        : rule.on.day !== undefined ? words('summary.on_day').replaceAll('{}', String(rule.on.day))
+        : rule.on.day !== undefined ? fill('summary.on_day', { '': rule.on.day })
           : fill('summary.on_nth', { nth: words(`nth.${rule.on.nth === -1 ? 'last' : rule.on.nth}`), weekday: words(`weekday.${rule.on.weekday}`) });
       text = rule.every === undefined ? fill('summary.monthly', { on, times })
         : fill(rule.every === 1 ? 'summary.month_from' : 'summary.months', { n: rule.every, on, date: rule.from, times });
       break;
     }
-    default: {
+    case 'random': {
       const fields = { n: rule.count, from: rule.window.from, to: rule.window.to };
       text = `${fill(rule.count === 1 ? 'summary.random_one' : 'summary.random', fields)}${someDays(rule.days)}`;
+      break;
     }
+    default:
+      // Only a rule readableRule took reaches here.
+      throw new Error(`no words for a ${rule.kind} rule`);
   }
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
@@ -2997,8 +3017,11 @@ export function scheduleRule(form) {
       rule = { kind: 'monthly', on: form.on === 'day' ? { day: number(form.day) } : form.on === 'last' ? 'last' : { nth: form.nth, weekday: form.weekday }, times };
       if (countsMonths(form)) Object.assign(rule, { every: number(form.every.monthly), from: form.date.trim() });
       break;
-    default:
+    case 'random':
       rule = { kind: 'random', window, count: number(form.count) };
+      break;
+    default:
+      throw new Error(`no ${form.kind} rule`);
   }
   // Every day is the same as no days; none at all is for the parser to refuse.
   if (['interval', 'times', 'random'].includes(form.kind) && (days.length < 7 || form.keepDays)) rule.days = days;
@@ -3021,37 +3044,41 @@ function botSchedulesPanel(root, target, t, texts, place) {
   const heading = h('h2', { class: 'label eyebrow' }, words('title'));
   const body = h('div', { class: 'bot-history' });
   root.className = 'bot-history schedules';
-  root.hidden = true; // until its machine says it keeps schedules
+  // Shown while it is read, as the daily work is; a machine that keeps no
+  // schedules (501) hides it.
   root.replaceChildren(heading, body);
 
   const offset = () => clock?.utcOffsetMinutes ?? 0;
   const today = () => machineMoment(Math.floor(Date.now() / 1000), offset()).date;
   const keys = () => (list || []).map((item) => item.key);
-  const failure = (error) => error.status === 501 ? [h('p', {}, words('unavailable'))]
-    : error.refused ? [h('p', {}, t('daily_refused')), h('p', {}, error.message)] : [h('p', {}, t('schedules_failed'))];
+  // Why a change did not go through, and why a read did not.
+  const failure = (error) => [h('p', {}, error.status === 501 ? words('unavailable')
+    : error.refused ? fillIn(words('refused'), { '': error.message }) : t('schedules_failed'))];
+  const readFailure = (error) => error.status === 501 ? words('unavailable')
+    : error.refused ? fillIn(words('read_refused'), { '': error.message }) : t('schedules_read_failed');
 
   function row(item) {
     const readable = readableSchedule(item);
     const lines = readable
       ? [h('span', { class: 'ct' }, scheduleSummary(item.rule, t, words)), h('span', { class: 'ca' }, firstLine(item.text.split('\n').find((line) => line.trim()) ?? '').replace(/\s+/g, ' '))]
-      : [h('span', { class: 'ca' }, words('unreadable').replace('{}', item.key))];
+      : [h('span', { class: 'ca' }, fillIn(words('unreadable'), { '': item.key }))];
     // The next run on the machine's clock: on that run's own offset, where its server sends one.
     const next = Array.isArray(item.next) ? item.next[0] : null;
     if (Number.isInteger(next?.at)) {
-      const at = Number.isInteger(next.offset) && Math.abs(next.offset) <= 1440 ? next.offset : offset();
-      lines.push(h('span', { class: 'ca' }, words('next').replace('{}', machineWhen(next.at, at, t))));
+      const runOffset = Number.isInteger(next.offset) && Math.abs(next.offset) <= 1440 ? next.offset : offset();
+      lines.push(h('span', { class: 'ca' }, fillIn(words('next'), { '': machineWhen(next.at, runOffset, t) })));
     }
     const skipped = Array.isArray(item.skipped) ? item.skipped : [];
     if (skipped.length && typeof skipped.at(-1)?.reason === 'string') {
-      lines.push(h('span', { class: 'ca warn' }, words('skipped').replace('{count}', String(skipped.length)).replace('{reason}', skipped.at(-1).reason)));
+      lines.push(h('span', { class: 'ca warn' }, fillIn(words('skipped'), { count: skipped.length, reason: skipped.at(-1).reason })));
     }
-    if (typeof item.error?.message === 'string') lines.push(h('span', { class: 'ca err' }, words('error').replace('{}', item.error.message)));
+    if (typeof item.error?.message === 'string') lines.push(h('span', { class: 'ca err' }, fillIn(words('error'), { '': item.error.message })));
     const actions = asking === item.key
-      ? [h('p', { class: 'hint' }, words('remove_title').replace('{}', item.key)),
-        h('p', { class: 'hint' }, words('remove_why').replace('{}', place())),
+      ? [h('p', { class: 'hint' }, fillIn(words('remove_title'), { '': item.key })),
+        h('p', { class: 'hint' }, fillIn(words('remove_why'), { '': place() })),
         h('span', { class: 'acts' },
           h('button', { type: 'button', class: 'btn danger small', disabled: busy, onclick: () => remove(item.key) }, words('remove_ok')),
-          h('button', { type: 'button', class: 'btn sec small', onclick: () => { asking = null; draw(); } }, t('delete_cancel')))]
+          h('button', { type: 'button', class: 'btn sec small', onclick: () => { asking = null; draw(); } }, words('cancel')))]
       : [h('span', { class: 'acts' },
         readable ? h('button', { type: 'button', class: 'btn sec small', disabled: busy, onclick: () => edit(item) }, words('edit')) : null,
         h('button', { type: 'button', class: 'btn sec small warn', disabled: busy, onclick: () => { asking = item.key; note = null; draw(); } }, words('remove')))];
@@ -3085,18 +3112,23 @@ function botSchedulesPanel(root, target, t, texts, place) {
     body.replaceChildren(...nodes);
   }
 
+  // The list as the machine holds it now; it throws when it can't be read.
+  async function readList() {
+    const data = await request(`${path}?${new URLSearchParams(target)}`);
+    if (!active) return;
+    if (data?.machine !== target.machine || data.botId !== target.botId || !Array.isArray(data.schedules) ||
+        !data.schedules.every((item) => typeof item?.key === 'string') || !validClock(data.clock)) throw new Error();
+    list = data.schedules;
+    clock = data.clock ?? clock;
+  }
+
   async function load() {
     busy = true;
     draw();
     try {
-      const data = await request(`${path}?${new URLSearchParams(target)}`);
+      await readList();
       if (!active) return;
-      if (data?.machine !== target.machine || data.botId !== target.botId || !Array.isArray(data.schedules) ||
-          !data.schedules.every((item) => typeof item?.key === 'string') || !validClock(data.clock)) throw new Error();
-      list = data.schedules;
-      clock = data.clock ?? clock;
       readError = '';
-      root.hidden = false;
     } catch (error) {
       if (!active) return;
       // A machine that keeps no schedules shows none: no section at all.
@@ -3105,8 +3137,7 @@ function botSchedulesPanel(root, target, t, texts, place) {
         busy = false;
         return;
       }
-      readError = error.refused ? words('read_refused').replace('{}', error.message) : t('schedules_read_failed');
-      root.hidden = false;
+      readError = readFailure(error);
     }
     busy = false;
     draw();
@@ -3157,7 +3188,7 @@ function botSchedulesPanel(root, target, t, texts, place) {
     const numeric = { type: 'text', inputmode: 'numeric' };
     const name = input('schedule-name', '', { type: 'text', placeholder: words('name_placeholder') });
     const keyLine = h('p', { class: 'hint' });
-    const text = h('textarea', { rows: 3, maxlength: 8192, 'data-key': 'schedule-text', placeholder: words('text_placeholder'), oninput: change });
+    const text = h('textarea', { rows: 3, maxlength: TEXT_LIMIT, 'data-key': 'schedule-text', placeholder: words('text_placeholder'), oninput: change });
     text.value = listed?.text ?? '';
     const kind = select('schedule-kind', SCHEDULE_KINDS.map((k) => [k, words(`kind.${k}`)]), form.kind, words('kind'));
     const every = input('schedule-every', form.every[form.kind] ?? form.every.interval, numeric);
@@ -3176,21 +3207,21 @@ function botSchedulesPanel(root, target, t, texts, place) {
     const countField = field(words('count'), count);
     const on = select('schedule-on', [['day', words('on.day')], ['last', words('on.last')], ['nth', words('on.nth')]], form.on, words('on'));
     const day = input('schedule-day', form.day, { ...numeric, 'aria-label': words('on.day') });
-    const nth = select('schedule-nth', SCHEDULE_NTHS.map((n) => [String(n), words(`nth_short.${n === -1 ? 'last' : n}`)]), form.nth, words('on.nth'));
-    const weekday = select('schedule-weekday', WEEK.map((d) => [String(d), words(`weekday.${d}`)]), form.weekday, words('on.nth'));
+    const nth = select('schedule-nth', SCHEDULE_NTHS.map((n) => [String(n), words(`nth_short.${n === -1 ? 'last' : n}`)]), form.nth, t('schedules_nth'));
+    const weekday = select('schedule-weekday', WEEK.map((d) => [String(d), words(`weekday.${d}`)]), form.weekday, t('schedules_weekday'));
     const onField = h('div', { class: 'field' }, field(words('on'), on), h('span', { class: 'schedule-row' }, day, nth, weekday));
     const dayButtons = WEEK.map((d) => h('button', { type: 'button', class: 'chip-btn', 'aria-pressed': 'false', onclick: () => {
       if (!form.days.delete(d)) form.days.add(d);
       draw();
     } }, h('span', { class: 'pill' }, t(`day_${d}`))));
-    const daysField = h('div', { class: 'field' }, h('span', { class: 'flabel' }, t('daily_days')),
-      h('div', { class: 'bot-days', role: 'group', 'aria-label': t('daily_days') }, dayButtons));
+    const daysField = h('div', { class: 'field' }, h('span', { class: 'flabel' }, words('days')),
+      h('div', { class: 'bot-days', role: 'group', 'aria-label': words('days') }, dayButtons));
     const fields = h('div', { class: 'gform' });
     const clockLine = h('p', { class: 'hint' });
     const invalid = h('p', { class: 'err', role: 'status' });
     const statusLine = h('div', { class: 'hint bot-work', role: 'status' });
-    const save = h('button', { type: 'button', class: 'btn primary', onclick: send }, t('schedules_save'));
-    const cancel = h('button', { type: 'button', class: 'btn sec small', onclick: close }, t('new_cancel'));
+    const save = h('button', { type: 'button', class: 'btn primary', onclick: send }, words('save'));
+    const cancel = h('button', { type: 'button', class: 'btn sec small', onclick: close }, words('cancel'));
     const el = h('div', { class: 'gform schedule-editor' },
       h('p', { class: 'flabel' }, listed ? words('edit') : words('new')),
       listed ? null : field(words('name'), name), keyLine, field(words('text_placeholder'), text), field(words('kind'), kind),
@@ -3202,8 +3233,11 @@ function botSchedulesPanel(root, target, t, texts, place) {
       random: [windowField, countField, daysField],
     };
     let arranged = null;
+    // A new schedule's key, fixed at its first Save: a retry after a lost
+    // answer replaces what that Save stored, never adds a second one.
+    let pinned = null;
 
-    const key = () => listed?.key ?? scheduleKey(name.value, keys());
+    const key = () => listed?.key ?? pinned ?? scheduleKey(name.value, keys());
     // What the fields hold now.
     function read() {
       if (kind.value !== form.kind) form.kind = kind.value;
@@ -3214,7 +3248,8 @@ function botSchedulesPanel(root, target, t, texts, place) {
     // The interval in hours is checked in hours; the rest is the machine's to check.
     function problem() {
       const hours = form.every.interval.trim();
-      return form.kind === 'interval' && form.hours && !(/^\d+$/.test(hours) && Number(hours) >= 1 && Number(hours) <= 168) ? words('hours_range') : '';
+      const inRange = /^\d+$/.test(hours) && Number(hours) >= INTERVAL_MIN_HOURS && Number(hours) <= INTERVAL_MAX_HOURS;
+      return form.kind === 'interval' && form.hours && !inRange ? words('hours_range') : '';
     }
     function change() {
       read();
@@ -3236,15 +3271,15 @@ function botSchedulesPanel(root, target, t, texts, place) {
         dayButtons[i].setAttribute('aria-pressed', String(form.days.has(d)));
         dayButtons[i].className = form.days.has(d) ? 'chip-btn live' : 'chip-btn';
       });
-      keyLine.textContent = words('key').replace('{}', key());
+      keyLine.textContent = fillIn(words('key'), { '': key() });
       if (clock) {
         const minutes = Math.abs(clock.utcOffsetMinutes);
         const pad = (n) => String(n).padStart(2, '0');
-        clockLine.textContent = t('daily_clock').replace('{time}', clock.time)
-          .replace('{offset}', `${clock.utcOffsetMinutes < 0 ? '-' : '+'}${pad(Math.floor(minutes / 60))}:${pad(minutes % 60)}`);
+        clockLine.textContent = fillIn(t('daily_clock'),
+          { time: clock.time, offset: `${clock.utcOffsetMinutes < 0 ? '-' : '+'}${pad(Math.floor(minutes / 60))}:${pad(minutes % 60)}` });
       }
       const why = problem();
-      invalid.textContent = why ? words('invalid').replace('{}', why) : '';
+      invalid.textContent = why ? fillIn(words('invalid'), { '': why }) : '';
       statusLine.replaceChildren(...(status || []));
       save.disabled = busy || !!why || !text.value.trim();
       for (const control of [name, text, kind, every, unit, fromTime, toTime, times, date, count, on, day, nth, weekday, ...dayButtons]) control.disabled = busy;
@@ -3257,15 +3292,30 @@ function botSchedulesPanel(root, target, t, texts, place) {
       if (busy || save.disabled) return;
       read();
       const value = text.value;
-      if (value.includes('\0') || new TextEncoder().encode(value).length > 8192) {
+      if (value.includes('\0') || new TextEncoder().encode(value).length > TEXT_LIMIT) {
         status = [h('p', {}, t('text_limit'))];
         draw();
         return;
       }
-      const schedule = { key: key(), text: value, rule: scheduleRule(form) };
       busy = true;
-      status = [h('p', {}, t('submitting'))];
+      status = [h('p', {}, words('pending'))];
       draw();
+      // A new schedule's key comes from the list as it is now, so it never
+      // replaces one another client added since the list was read.
+      if (!listed && !pinned) {
+        try {
+          await readList();
+        } catch (error) {
+          if (!active) return;
+          busy = false;
+          status = [h('p', {}, readFailure(error))];
+          draw();
+          return;
+        }
+        if (!active) return;
+        pinned = scheduleKey(name.value, keys());
+      }
+      const schedule = { key: key(), text: value, rule: scheduleRule(form) };
       try {
         const data = await request(path, { ...target, schedule });
         if (data?.machine !== target.machine || data.botId !== target.botId || data.schedule?.key !== schedule.key) throw new Error();
@@ -3445,7 +3495,7 @@ function newBotSheet(texts, machines) {
     const dirs = (pick.entries || [])
       .filter((entry) => entry?.dir && entry.name && !entry.name.startsWith('.'))
       .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
-    const on = t('new_folder_on').replace('{machine}', machine?.name || '');
+    const on = fillIn(t('new_folder_on'), { machine: machine?.name || '' });
     const children = [
       h('h2', { class: 'label eyebrow' }, on),
       h('div', { class: 'where-row' },
@@ -3863,7 +3913,7 @@ export function botsScreen(root, texts, target) {
     if (!ready() || daily.state !== 'ready') return null;
     const rule = daily.rule;
     const when = !rule ? t('daily_none')
-      : rule.time ? t('daily_at').replace('{days}', daysText(rule.days, t)).replace('{time}', rule.time)
+      : rule.time ? fillIn(t('daily_at'), { days: daysText(rule.days, t), time: rule.time })
         : t('daily_every_day');
     return h('button', { class: 'daily', type: 'button', 'data-key': 'daily', onclick: openSettings },
       h('span', { class: 'rb' }, h('span', { class: 'ct' }, t('daily')), h('span', { class: 'ca' }, when)),
@@ -3915,7 +3965,7 @@ export function botsScreen(root, texts, target) {
     const attempt = pendingBots.get(scope);
     input.disabled = !ready();
     input.readOnly = !!attempt?.sending;
-    input.setAttribute('placeholder', bot ? t('compose').replace('{}', bot.name) : '');
+    input.setAttribute('placeholder', bot ? fillIn(t('compose'), { '': bot.name }) : '');
     sendButton.disabled = !ready() || !!attempt?.sending || !input.value?.trim();
     sendButton.setAttribute('aria-label', attempt?.sending ? t('submitting') : t('send'));
   }

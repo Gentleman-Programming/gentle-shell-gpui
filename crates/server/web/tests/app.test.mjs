@@ -1215,7 +1215,7 @@ const listedSchedules = () => [
 ];
 
 // The bot Notes with `schedules` on its machine; `change` answers each POST.
-async function openSchedules(t, { schedules = listedSchedules(), read, change = () => assert.fail('no change expected') } = {}) {
+async function openSchedules(t, { schedules = listedSchedules(), read, change = () => assert.fail('no change expected'), wait = true } = {}) {
   const view = openBot(t, {
     list: ({ machine, botId }) => answer({ machine, botId, assignments: [] }),
     other: async (path, request) => {
@@ -1226,7 +1226,8 @@ async function openSchedules(t, { schedules = listedSchedules(), read, change = 
     },
   });
   await settle();
-  await buttonNamed(view.root, 'Bot settings').click();
+  const opening = buttonNamed(view.root, 'Bot settings').click();
+  if (wait) await opening;
   await settle();
   return view;
 }
@@ -1289,7 +1290,7 @@ test('editing a schedule and saving it unchanged sends it back exactly as it was
     assert.equal(shown(panel, 'schedule-name'), false, 'a saved schedule keeps its key');
     assert.equal(keyed(panel, 'schedule-text').value, schedule.text);
     assert.equal(keyed(panel, 'schedule-kind').value, schedule.rule.kind);
-    await buttonNamed(panel, 'Save schedule').click();
+    await buttonNamed(panel, 'Save').click();
     await settle();
     assert.deepEqual(sent.at(-1), { machine: two, botId: thisBot, schedule });
     assert.equal(ofClass(panelOf(view.root), 'schedule').length, 3, 'the editor closes once saved');
@@ -1303,9 +1304,9 @@ test('editing a schedule and saving it unchanged sends it back exactly as it was
   await type(panel, 'schedule-unit', 'hours');
   await type(panel, 'schedule-every', '200');
   assert.match(panel.textContent, /Not valid yet: every must be 1 to 168 hours/);
-  assert.equal(buttonNamed(panel, 'Save schedule').disabled, true);
+  assert.equal(buttonNamed(panel, 'Save').disabled, true);
   await type(panel, 'schedule-every', '2');
-  await buttonNamed(panel, 'Save schedule').click();
+  await buttonNamed(panel, 'Save').click();
   assert.deepEqual(sent.at(-1).schedule.rule, { ...often.rule, every: 120 });
 });
 
@@ -1320,16 +1321,16 @@ test('Add makes a schedule of the chosen kind’s fields only, and a refusal kee
   await buttonNamed(panelOf(view.root), 'Add schedule').click();
   const panel = panelOf(view.root);
   assert.match(panel.textContent, /New schedule/);
-  assert.equal(buttonNamed(panel, 'Save schedule').disabled, true, 'nothing to do yet');
+  assert.equal(buttonNamed(panel, 'Save').disabled, true, 'nothing to do yet');
   await type(panel, 'schedule-name', 'Morning review');
   assert.match(panel.textContent, /Key: morning-review/);
   await type(panel, 'schedule-text', 'Review the notes.');
   await type(panel, 'schedule-every', '4');
-  await buttonNamed(panel, 'Save schedule').click();
+  await buttonNamed(panel, 'Save').click();
   await settle();
   assert.deepEqual(sent[0], { machine: two, botId: thisBot,
     schedule: { key: 'morning-review', text: 'Review the notes.', rule: { kind: 'interval', every: 4 } } });
-  assert.match(panelOf(view.root).textContent, /The server refused the change\.every must be 5 to 10080 minutes/);
+  assert.match(panelOf(view.root).textContent, /The server refused: every must be 5 to 10080 minutes/);
   assert.equal(keyed(panelOf(view.root), 'schedule-text').value, 'Review the notes.', 'the editor stays as typed');
 
   // Only the chosen kind's fields show, and go.
@@ -1337,7 +1338,7 @@ test('Add makes a schedule of the chosen kind’s fields only, and a refusal kee
   assert.equal(shown(panel, 'schedule-every'), false);
   await type(panel, 'schedule-times', '09:00, 18:00');
   for (const name of ['Sat', 'Sun']) await buttonNamed(panel, name).click();
-  await buttonNamed(panel, 'Save schedule').click();
+  await buttonNamed(panel, 'Save').click();
   await settle();
   assert.deepEqual(sent[1].schedule, { key: 'morning-review', text: 'Review the notes.',
     rule: { kind: 'times', times: ['09:00', '18:00'], days: [1, 2, 3, 4, 5] } });
@@ -1356,7 +1357,7 @@ test('Add makes a schedule of the chosen kind’s fields only, and a refusal kee
   await type(monthly, 'schedule-every', '3');
   assert.equal(shown(monthly, 'schedule-date'), true, 'every 3 months counts from a date');
   await type(monthly, 'schedule-date', '2027-01-01');
-  await buttonNamed(monthly, 'Save schedule').click();
+  await buttonNamed(monthly, 'Save').click();
   assert.deepEqual(sent[2].schedule, { key: 'schedule-1', text: 'Close the month.',
     rule: { kind: 'monthly', on: { nth: -1, weekday: 5 }, times: ['17:00'], every: 3, from: '2027-01-01' } });
 });
@@ -1388,6 +1389,252 @@ test('a server without schedules shows no Schedules section', async (t) => {
   assert.equal(panelOf(view.root).hidden, true);
   assert.equal(buttonNamed(view.root, 'Add schedule'), undefined);
   assert.match(view.root.textContent, /Scheduled work/, 'the daily work stays');
+});
+
+test('the Schedules section says it is loading while its first read is out', async (t) => {
+  let answerRead;
+  const view = await openSchedules(t, { read: () => new Promise((resolve) => { answerRead = resolve; }), wait: false });
+  assert.equal(panelOf(view.root).hidden, false);
+  assert.match(panelOf(view.root).textContent, /Loading schedules…/);
+  answerRead(answer({ machine: two, botId: thisBot, schedules: listedSchedules(), clock: machineClock }));
+  await settle();
+  assert.doesNotMatch(panelOf(view.root).textContent, /Loading schedules/);
+  assert.equal(ofClass(panelOf(view.root), 'schedule').length, 3);
+});
+
+test('a machine’s words go into the texts as they are, `$&` and all', async (t) => {
+  const odd = 'cost $& and $\' end';
+  const sent = [];
+  const view = await openSchedules(t, {
+    schedules: [{ ...often, skipped: [{ id: 'at-1', at: 1, reason: odd }], error: { at: 2, message: odd }, next: [] },
+      { key: 'odd$&key', text: 7, rule: often.rule, next: [], skipped: [], error: null }],
+    change: (path, body) => {
+      sent.push(body);
+      return answer({ error: odd });
+    },
+  });
+  const panel = panelOf(view.root);
+  assert.match(panel.textContent, /Runs skipped: 1\. Last: cost \$& and \$' end/);
+  assert.match(panel.textContent, /Stopped: cost \$& and \$' end/);
+  assert.match(panel.textContent, /can’t show the schedule “odd\$&key”/);
+  await buttonNamed(ofClass(panel, 'schedule')[1], 'Remove schedule…').click();
+  assert.match(panel.textContent, /Remove the schedule “odd\$&key”\?/);
+  await buttonNamed(ofClass(panel, 'schedule')[1], 'Remove').click();
+  await settle();
+  assert.match(panelOf(view.root).textContent, /The server refused: cost \$& and \$' end/);
+  await buttonNamed(ofClass(panelOf(view.root), 'schedule')[0], 'Edit schedule').click();
+  await buttonNamed(panelOf(view.root), 'Save').click();
+  await settle();
+  assert.match(panelOf(view.root).textContent, /The server refused: cost \$& and \$' end/);
+  delete globalThis.document; delete globalThis.Node;
+
+  // The composer names the bot as it is named.
+  const named = openBot(t, { list: ({ machine, botId }) => answer({ machine, botId, assignments: [] }),
+    bots: (machine) => answer({ machine, bots: [{ id: thisBot, name: 'Notes $& co' }] }) });
+  await settle();
+  assert.equal(byTag(named.root, 'TEXTAREA')[0].getAttribute('placeholder'), 'Give Notes $& co work…');
+});
+
+test('a new schedule’s key is made from a fresh list, so it never replaces one added elsewhere, and a retry keeps it', async (t) => {
+  let listed = listedSchedules();
+  const posts = [];
+  let lose = true;
+  const view = await openSchedules(t, {
+    read: () => answer({ machine: two, botId: thisBot, schedules: listed, clock: machineClock }),
+    change: (path, body) => {
+      posts.push(body.schedule.key);
+      if (lose) {
+        lose = false;
+        listed = [...listed, { ...body.schedule, next: [], skipped: [], error: null }];
+        return Promise.reject(new Error('dropped'));
+      }
+      return answer({ machine: two, botId: thisBot, schedule: { ...body.schedule, next: [], skipped: [], error: null } });
+    },
+  });
+  await buttonNamed(panelOf(view.root), 'Add schedule').click();
+  const panel = panelOf(view.root);
+  await type(panel, 'schedule-name', 'Morning');
+  await type(panel, 'schedule-text', 'Review the notes.');
+  assert.match(panel.textContent, /Key: morning/);
+  // Meanwhile another client adds "morning".
+  listed = [...listed, { key: 'morning', text: 'Theirs.', rule: often.rule, next: [], skipped: [], error: null }];
+  const reads = scheduleReads(view.calls);
+  await buttonNamed(panel, 'Save').click();
+  await settle();
+  assert.equal(scheduleReads(view.calls), reads + 1, 'the list is read just before a new schedule is saved');
+  assert.deepEqual(posts, ['morning-2'], 'never the key another client took');
+  assert.match(panelOf(view.root).textContent, /Couldn’t confirm the change/);
+  assert.match(panel.textContent, /Key: morning-2/);
+  // The answer was lost, but it was saved: the retry replaces it, never adds morning-3.
+  await buttonNamed(panel, 'Save').click();
+  await settle();
+  assert.deepEqual(posts, ['morning-2', 'morning-2']);
+  assert.equal(keyed(panelOf(view.root), 'schedule-text'), undefined, 'confirmed: the list is back');
+});
+
+test('the monthly weekday picker has a name of its own', async (t) => {
+  const view = await openSchedules(t);
+  await buttonNamed(panelOf(view.root), 'Add schedule').click();
+  const panel = panelOf(view.root);
+  await type(panel, 'schedule-kind', 'monthly');
+  await type(panel, 'schedule-on', 'nth');
+  const names = ['schedule-nth', 'schedule-weekday'].map((key) => keyed(panel, key).getAttribute('aria-label'));
+  assert.deepEqual(names, ['Which week of the month', 'Day of the week']);
+});
+
+test('a read that fails says why and offers Read again instead of Add; a refused one gives the server’s reason', async (t) => {
+  let reply = () => answer({ error: 'machine gone' }, 502);
+  const view = await openSchedules(t, { read: () => reply() });
+  let panel = panelOf(view.root);
+  assert.equal(panel.hidden, false);
+  assert.match(panel.textContent, /Couldn’t read the schedules\./);
+  assert.equal(buttonNamed(panel, 'Add schedule'), undefined);
+  reply = () => answer({ error: 'private bot not found' });
+  await buttonNamed(panel, 'Read again').click();
+  await settle();
+  assert.match(panelOf(view.root).textContent, /Couldn’t read the schedules: private bot not found/);
+  // An answer of the wrong shape is a failed read too.
+  reply = () => answer({ machine: two, botId: thisBot, schedules: { payday } });
+  await buttonNamed(panelOf(view.root), 'Read again').click();
+  await settle();
+  assert.match(panelOf(view.root).textContent, /Couldn’t read the schedules\./);
+  reply = () => Promise.reject(new Error('offline'));
+  await buttonNamed(panelOf(view.root), 'Read again').click();
+  await settle();
+  assert.match(panelOf(view.root).textContent, /Couldn’t read the schedules\./);
+  reply = () => answer({ machine: two, botId: thisBot, schedules: listedSchedules(), clock: machineClock });
+  await buttonNamed(panelOf(view.root), 'Read again').click();
+  await settle();
+  panel = panelOf(view.root);
+  assert.equal(ofClass(panel, 'schedule').length, 3);
+  assert.equal(buttonNamed(panel, 'Read again'), undefined);
+  assert.ok(buttonNamed(panel, 'Add schedule'));
+});
+
+test('a refused or lost removal keeps the list and says so', async (t) => {
+  let reply;
+  const view = await openSchedules(t, { change: () => reply() });
+  const row = () => ofClass(panelOf(view.root), 'schedule')[1];
+  const remove = async () => {
+    await buttonNamed(row(), 'Remove schedule…').click();
+    await buttonNamed(row(), 'Cancel').click();
+    await buttonNamed(row(), 'Remove schedule…').click();
+    await buttonNamed(row(), 'Remove').click();
+    await settle();
+  };
+  reply = () => answer({ error: 'private bot schedule not found' });
+  await remove();
+  assert.equal(ofClass(panelOf(view.root), 'schedule').length, 3);
+  assert.match(panelOf(view.root).textContent, /The server refused: private bot schedule not found/);
+  for (const lost of [() => Promise.reject(new Error('dropped')), () => answer({ error: 'down' }, 502),
+    () => answer({ machine: two, botId: thisBot, key: 'payday', removed: true })]) {
+    reply = lost;
+    await remove();
+    assert.equal(ofClass(panelOf(view.root), 'schedule').length, 3);
+    assert.match(panelOf(view.root).textContent, /Couldn’t confirm the change/);
+  }
+  assert.equal(view.calls.filter(([path]) => path === removalPath).length, 4, 'Cancel sends nothing');
+});
+
+test('a save whose answer names another key is not taken as done', async (t) => {
+  const view = await openSchedules(t, { change: () => answer({ machine: two, botId: thisBot, schedule: { ...payday, key: 'other' } }) });
+  await buttonNamed(ofClass(panelOf(view.root), 'schedule')[0], 'Edit schedule').click();
+  await buttonNamed(panelOf(view.root), 'Save').click();
+  await settle();
+  assert.match(panelOf(view.root).textContent, /Couldn’t confirm the change/);
+  assert.ok(keyed(panelOf(view.root), 'schedule-text'), 'the editor stays');
+});
+
+test('summaries say one of a thing naturally and never leave a placeholder, in English and Spanish', () => {
+  const spanish = { ...botCatalog, ...JSON.parse(readFileSync(new URL('../../../core/locales/es.json', import.meta.url), 'utf8')) };
+  const said = (catalog) => (rule) => app.scheduleSummary(rule, (name) => catalog[`phone.bots.${name}`], (key) => catalog[`bots.schedules.${key}`]);
+  const all = [0, 1, 2, 3, 4, 5, 6];
+  for (const [rule, en, es] of [
+    [{ kind: 'every_days', every: 1, from: '2026-12-01', times: ['09:00'] }, 'Every day from 2026-12-01 at 09:00', 'Todos los días desde el 2026-12-01 a las 09:00'],
+    [{ kind: 'weekly', every: 1, days: all, times: ['09:00'], from: '2026-12-01' }, 'Every day at 09:00', 'Todos los días a las 09:00'],
+    [{ kind: 'weekly', every: 1, days: [1], times: ['09:00'], from: '2026-12-01' }, 'Every week on Mon at 09:00', 'Cada semana los lun a las 09:00'],
+    [{ kind: 'monthly', on: { day: 1 }, times: ['09:00'], every: 1, from: '2027-01-01' }, 'Every month on day 1 from 2027-01-01 at 09:00',
+      'Cada mes el día 1 desde el 2027-01-01 a las 09:00'],
+    [{ kind: 'random', window: { from: '10:00', to: '20:00' }, count: 1 }, '1 random time 10:00–20:00', '1 vez al azar, 10:00–20:00'],
+    [{ kind: 'interval', every: 60 }, 'Every hour', 'Cada hora'],
+    [{ kind: 'interval', every: 60, window: { from: '09:00', to: '18:00' } }, 'Every hour, 09:00–18:00', 'Cada hora, 09:00–18:00'],
+    [{ kind: 'interval', every: 10, days: all }, 'Every 10 min', 'Cada 10 min'],
+  ]) {
+    assert.equal(said(botCatalog)(rule), en);
+    assert.equal(said(spanish)(rule), es);
+  }
+  const rules = [{ kind: 'interval', every: 5, window: { from: '09:00', to: '10:00' }, days: [2] }, { kind: 'interval', every: 180 },
+    { kind: 'times', times: ['09:00'], days: [0, 6] }, { kind: 'every_days', every: 3, from: '2026-01-01', times: ['09:00'] },
+    { kind: 'weekly', every: 2, days: [1, 2, 3], times: ['09:00'], from: '2026-01-01' },
+    { kind: 'weekly', every: 3, days: all, times: ['09:00'], from: '2026-01-01' },
+    { kind: 'random', window: { from: '10:00', to: '20:00' }, count: 4, days: [5] }];
+  for (const on of [{ day: 31 }, 'last', ...[1, 2, 3, 4, -1].flatMap((nth) => all.map((weekday) => ({ nth, weekday })))]) {
+    rules.push({ kind: 'monthly', on, times: ['09:00'] }, { kind: 'monthly', on, times: ['09:00'], every: 2, from: '2027-01-01' });
+  }
+  for (const catalog of [botCatalog, spanish]) {
+    for (const rule of rules) assert.doesNotMatch(said(catalog)(rule), /[{}]|undefined/, JSON.stringify(rule));
+  }
+});
+
+test('a run’s own offset counts only when it is a whole number of minutes within a day', async (t) => {
+  const at = 1805005800; // 2027-03-14 06:30 UTC
+  const run = (offset) => ({ ...often, key: `k${String(offset).replace(/\W/g, '')}`, next: [{ at, id: 'at-1', ...(offset !== undefined && { offset }) }],
+    skipped: [], error: null });
+  const view = await openSchedules(t, { schedules: [run(-240), run(undefined), run('60'), run(2000), run(1.5)] });
+  const nexts = ofClass(panelOf(view.root), 'schedule').map((row) => row.textContent.match(/Next: (.*?\d\d:\d\d)/)[1]);
+  assert.deepEqual(nexts, ['Sun 2027-03-14 02:30', 'Sun 2027-03-14 01:30', 'Sun 2027-03-14 01:30', 'Sun 2027-03-14 01:30', 'Sun 2027-03-14 01:30']);
+});
+
+test('a machine’s text is shown as text, and a schedule whose text isn’t text can only be removed', async (t) => {
+  const markup = '<img src=x onerror=alert(1)>';
+  const view = await openSchedules(t, { schedules: [
+    { ...often, text: markup, skipped: [{ id: 'at-1', at: 1, reason: markup }], error: { at: 2, message: markup }, next: [] },
+    { key: 'numbered', text: 42, rule: often.rule, next: [], skipped: [], error: null },
+  ] });
+  const [shown, numbered] = ofClass(panelOf(view.root), 'schedule');
+  assert.equal(shown.textContent.split(markup).length, 4, 'the text, the skip and the error, word for word');
+  assert.equal(byTag(view.root, 'IMG').length, 0);
+  assert.match(numbered.textContent, /can’t show the schedule “numbered”/);
+  assert.equal(buttonNamed(numbered, 'Edit schedule'), undefined);
+  assert.ok(buttonNamed(numbered, 'Remove schedule…'));
+});
+
+test('eight schedules, three of them unreadable, leave no Add', async (t) => {
+  const readable = [1, 2, 3, 4, 5].map((n) => ({ ...often, key: `often-${n}`, next: [], skipped: [], error: null }));
+  const unreadable = [1, 2, 3].map((n) => ({ ...future, key: `future-${n}`, next: [], skipped: [], error: null }));
+  const view = await openSchedules(t, { schedules: [...readable, ...unreadable] });
+  const panel = panelOf(view.root);
+  assert.equal(buttonNamed(panel, 'Add schedule'), undefined);
+  assert.match(panel.textContent, /most schedules it can have \(8\)/);
+  const rows = ofClass(panel, 'schedule');
+  assert.deepEqual(rows.map((row) => [!!buttonNamed(row, 'Edit schedule'), !!buttonNamed(row, 'Remove schedule…')]),
+    [...readable.map(() => [true, true]), ...unreadable.map(() => [false, true])]);
+});
+
+test('each kind keeps its own “every” while the kind changes, and a weekly rule sends its days', async (t) => {
+  const sent = [];
+  const view = await openSchedules(t, { change: (path, body) => {
+    sent.push(body.schedule);
+    return answer({ machine: two, botId: thisBot, schedule: { ...body.schedule, next: [], skipped: [], error: null } });
+  } });
+  await buttonNamed(panelOf(view.root), 'Add schedule').click();
+  const panel = panelOf(view.root);
+  await type(panel, 'schedule-text', 'Water the plants.');
+  await type(panel, 'schedule-every', '45');
+  await type(panel, 'schedule-kind', 'every_days');
+  assert.equal(keyed(panel, 'schedule-every').value, '15', 'every N days starts at its own 15');
+  await type(panel, 'schedule-every', '3');
+  await type(panel, 'schedule-kind', 'interval');
+  assert.equal(keyed(panel, 'schedule-every').value, '45');
+  await type(panel, 'schedule-kind', 'every_days');
+  assert.equal(keyed(panel, 'schedule-every').value, '3');
+  await type(panel, 'schedule-kind', 'weekly');
+  await type(panel, 'schedule-every', '2');
+  await type(panel, 'schedule-date', '2026-12-07');
+  await type(panel, 'schedule-times', '08:00');
+  for (const name of ['Mon', 'Tue', 'Wed', 'Thu', 'Fri']) await buttonNamed(panel, name).click();
+  await buttonNamed(panel, 'Save').click();
+  assert.deepEqual(sent[0].rule, { kind: 'weekly', every: 2, days: [0, 6], times: ['08:00'], from: '2026-12-07' });
 });
 
 test('each kind of schedule reads as one line, in English and in Spanish, as the desktop says it', () => {
