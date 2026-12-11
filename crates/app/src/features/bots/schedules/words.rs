@@ -45,6 +45,16 @@ impl Kind {
             Kind::Random => t("bots.schedules.kind.random"),
         }
     }
+
+    /// The "every" a new rule of this kind starts with: 15 minutes, every
+    /// 15 days, every week, every month. Times and random rules have none.
+    pub(super) fn default_every(self) -> &'static str {
+        match self {
+            Kind::Interval | Kind::EveryDays => "15",
+            Kind::Weekly | Kind::Monthly => "1",
+            Kind::Times | Kind::Random => "",
+        }
+    }
 }
 
 /// Which day a monthly rule runs, as the editor chooses it.
@@ -53,6 +63,20 @@ pub(super) enum On {
     Day,
     Last,
     Nth,
+}
+
+/// The monthly choices the editor offers, in its picker's order.
+pub(super) const ONS: [On; 3] = [On::Day, On::Last, On::Nth];
+
+impl On {
+    /// Its name in the picker.
+    pub(super) fn name(self, t: Text) -> String {
+        match self {
+            On::Day => t("bots.schedules.on.day"),
+            On::Last => t("bots.schedules.on.last"),
+            On::Nth => t("bots.schedules.on.nth"),
+        }
+    }
 }
 
 /// The `nth` values the editor offers, in order.
@@ -94,7 +118,7 @@ impl Form {
     pub(super) fn new(today: String) -> Self {
         Self {
             kind: Kind::Interval,
-            every: "15".into(),
+            every: Kind::Interval.default_every().into(),
             hours: false,
             from_time: String::new(),
             to_time: String::new(),
@@ -285,7 +309,9 @@ pub(super) fn summary(rule: &Rule, t: Text) -> String {
             window,
             days: chosen,
         } => {
-            let every = if every % 60 == 0 {
+            let every = if *every == 60 {
+                t("bots.schedules.summary.hour")
+            } else if every % 60 == 0 {
                 fill(
                     "bots.schedules.summary.hours",
                     &[("n", (every / 60).to_string())],
@@ -807,7 +833,16 @@ mod tests {
         );
         assert_eq!(
             both(json!({"kind": "interval", "every": 60})),
-            ("Every 1 h".into(), "Cada 1 h".into())
+            ("Every hour".into(), "Cada hora".into())
+        );
+        assert_eq!(
+            both(
+                json!({"kind": "interval", "every": 60, "window": {"from": "09:00", "to": "18:00"}})
+            ),
+            (
+                "Every hour, 09:00–18:00".into(),
+                "Cada hora, 09:00–18:00".into()
+            )
         );
         assert_eq!(
             both(json!({"kind": "interval", "every": 10, "days": all})),
@@ -835,7 +870,7 @@ mod tests {
             );
             assert_eq!(
                 problem(&form, &spanish).as_deref(),
-                Some("El intervalo debe ser de 1 a 168 horas"),
+                Some("el intervalo debe ser de 1 a 168 horas"),
             );
         }
         form.every = "168".into();

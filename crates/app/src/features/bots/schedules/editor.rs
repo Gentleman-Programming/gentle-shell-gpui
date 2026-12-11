@@ -3,7 +3,9 @@
 //! kind and only that kind's fields, checked as they are typed with the
 //! rule's own parser, whose reason shows as it is; the next runs on the
 //! machine's clock while the rule is valid. Save sends it; a refusal keeps
-//! the editor with the server's reason.
+//! the editor with the server's reason. A new schedule's key is fixed at
+//! its first Save, so a retry replaces what that Save stored (the server
+//! keeps one schedule per key) instead of adding another.
 
 use gentle_core::bots::schedule_key;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -14,8 +16,8 @@ use serde_json::json;
 
 use super::super::daily::{DAY_NAMES, WEEK, offset_text};
 use super::super::settings::BotSheet;
-use super::words::{self, Form, KINDS, Kind, NTHS, On};
-use super::{BotSchedules, ring};
+use super::words::{self, Form, KINDS, Kind, NTHS, ONS, On};
+use super::{BotSchedules, line, ring};
 use crate::features::remote::ScheduleChange;
 use crate::shared::{button::ActionButton, language, ui};
 
@@ -23,6 +25,10 @@ use crate::shared::{button::ActionButton, language, ui};
 pub(super) struct Editor {
     /// The listed schedule it changes; `None` while it is a new one.
     from: Option<BotSchedule>,
+    /// A new schedule's key from its first Save on.
+    pinned: Option<String>,
+    /// Why the server refused this editor's last Save.
+    pub(super) refused: Option<String>,
     name: Entity<InputState>,
     text: Entity<TextareaState>,
     kind: Kind,
@@ -54,6 +60,23 @@ pub(super) struct Editor {
     pub(super) cancel_focus: FocusHandle,
     pub(super) save_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
+}
+
+/// What the editor shows for its kind, in order: each draws its caption and
+/// controls, and gives its fields to Tab ([`Editor::parts`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part {
+    /// The kind's "every" (with minutes or hours for an interval).
+    Every,
+    Window,
+    Times,
+    Date,
+    Count,
+    /// Which day of the month: a day, the last, or the nth weekday.
+    On,
+    DayOfMonth,
+    Nth,
+    Days,
 }
 
 /// A field's change draws the editor again.
@@ -88,12 +111,9 @@ impl Editor {
                 otherwise.to_string()
             }
         };
-        let (minutes, days, weeks, months) = (
-            every(Kind::Interval, "15"),
-            every(Kind::EveryDays, "15"),
-            every(Kind::Weekly, "1"),
-            every(Kind::Monthly, "1"),
-        );
+        let [minutes, days, weeks, months] =
+            [Kind::Interval, Kind::EveryDays, Kind::Weekly, Kind::Monthly]
+                .map(|kind| every(kind, kind.default_every()));
         let name = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(language::text(cx, "bots.schedules.name_placeholder"))
@@ -109,6 +129,8 @@ impl Editor {
         });
         let mut editor = Self {
             from: listed,
+            pinned: None,
+            refused: None,
             name,
             text,
             kind: form.kind,
@@ -195,38 +217,42 @@ impl Editor {
         }
     }
 
-    /// A monthly rule counts its months from a date past one month, or when
-    /// the rule read did ([`Form::counts_months`]).
-    fn counts_months(&self, cx: &App) -> bool {
-        self.keep_cycle || !matches!(Self::value(&self.every_months, cx).trim(), "" | "1")
-    }
-
-    fn shows_days(&self) -> bool {
-        matches!(
-            self.kind,
-            Kind::Interval | Kind::Times | Kind::Weekly | Kind::Random
-        )
-    }
-
-    /// The kind's fields, in the order they show.
-    fn shown_fields(&self, cx: &App) -> Vec<&Entity<InputState>> {
+    /// The kind's parts, in the order they show: one list for drawing them
+    /// and for Tab's order.
+    fn parts(&self, cx: &App) -> Vec<Part> {
+        use Part::*;
         match self.kind {
-            Kind::Interval => vec![&self.every_minutes, &self.from_time, &self.to_time],
-            Kind::Times => vec![&self.times],
-            Kind::EveryDays => vec![&self.every_days, &self.date, &self.times],
-            Kind::Weekly => vec![&self.every_weeks, &self.date, &self.times],
+            Kind::Interval => vec![Every, Window, Days],
+            Kind::Times => vec![Times, Days],
+            Kind::EveryDays => vec![Every, Date, Times],
+            Kind::Weekly => vec![Every, Date, Times, Days],
             Kind::Monthly => {
-                let mut shown = Vec::new();
-                if self.on == On::Day {
-                    shown.push(&self.day);
+                let mut parts = vec![On];
+                parts.extend(match self.on {
+                    words::On::Day => Some(DayOfMonth),
+                    words::On::Last => None,
+                    words::On::Nth => Some(Nth),
+                });
+                parts.extend([Times, Every]);
+                if self.form(cx).counts_months() {
+                    parts.push(Date);
                 }
-                shown.extend([&self.times, &self.every_months]);
-                if self.counts_months(cx) {
-                    shown.push(&self.date);
-                }
-                shown
+                parts
             }
-            Kind::Random => vec![&self.from_time, &self.to_time, &self.count],
+            Kind::Random => vec![Window, Count, Days],
+        }
+    }
+
+    /// The fields of `part` that take the keyboard, in order.
+    fn part_fields(&self, part: Part) -> Vec<&Entity<InputState>> {
+        match part {
+            Part::Every => vec![self.every()],
+            Part::Window => vec![&self.from_time, &self.to_time],
+            Part::Times => vec![&self.times],
+            Part::Date => vec![&self.date],
+            Part::Count => vec![&self.count],
+            Part::DayOfMonth => vec![&self.day],
+            Part::On | Part::Nth | Part::Days => Vec::new(),
         }
     }
 
@@ -237,11 +263,12 @@ impl Editor {
             stops.push(self.name.read(cx).focus_handle(cx));
         }
         stops.push(self.text.read(cx).focus_handle(cx));
-        stops.extend(
-            (self.shown_fields(cx).into_iter()).map(|input| input.read(cx).focus_handle(cx)),
-        );
-        if self.shows_days() {
-            stops.extend(self.day_focus.iter().cloned());
+        for part in self.parts(cx) {
+            let fields = self.part_fields(part).into_iter();
+            stops.extend(fields.map(|input| input.read(cx).focus_handle(cx)));
+            if part == Part::Days {
+                stops.extend(self.day_focus.iter().cloned());
+            }
         }
         stops.extend([self.cancel_focus.clone(), self.save_focus.clone()]);
         stops
@@ -271,12 +298,13 @@ impl Editor {
         }
     }
 
-    /// Its key: the one it was saved with, else one from its name that
-    /// none of `taken` has.
+    /// Its key: the one it was listed with, else the one its first Save
+    /// sent, else one from its name that none of `taken` has.
     fn key(&self, taken: &[String], cx: &App) -> String {
-        match &self.from {
-            Some(listed) => listed.key.clone(),
-            None => {
+        match (&self.from, &self.pinned) {
+            (Some(listed), _) => listed.key.clone(),
+            (None, Some(pinned)) => pinned.clone(),
+            (None, None) => {
                 let taken: Vec<&str> = taken.iter().map(String::as_str).collect();
                 schedule_key(&Self::value(&self.name, cx), &taken)
             }
@@ -315,11 +343,14 @@ impl BotSheet {
         {
             return;
         }
+        let key = schedule.key.clone();
         self.request_schedules(Some(ScheduleChange::Set(schedule)), cx);
         if self.schedules.send_error.is_none()
             && let Some(editor) = &mut self.schedules.editor
         {
             editor.saving = Some(changed);
+            editor.refused = None;
+            editor.pinned.get_or_insert(key);
         }
         cx.notify();
     }
@@ -347,7 +378,6 @@ impl BotSheet {
         let checked = self.edited_schedule(cx);
         let state = self.schedules_state(cx);
         let pending = state.is_some_and(BotSchedules::is_pending);
-        let refused = state.and_then(|s| s.refused.clone());
         let clock = state.and_then(|s| s.clock.clone());
         let taken = self.listed_keys(cx);
         let Some(editor) = &self.schedules.editor else {
@@ -360,15 +390,6 @@ impl BotSheet {
                 .text_xs()
                 .text_color(ui::muted())
                 .child(language::text(cx, key))
-        };
-        let line = |tag: &'static str, color: Hsla, text: String| {
-            div()
-                .min_w_0()
-                .text_xs()
-                .text_color(color)
-                .whitespace_normal()
-                .debug_selector(move || tag.into())
-                .child(text)
         };
         let input = |state: &Entity<InputState>, tag: &'static str, width: Option<f32>| {
             let field = ui::field()
@@ -397,7 +418,7 @@ impl BotSheet {
         }
         body = body
             .child(line(
-                "bot-schedule-key",
+                "bot-schedule-key".into(),
                 ui::faint(),
                 t("bots.schedules.key").replace("{}", &key),
             ))
@@ -423,165 +444,136 @@ impl BotSheet {
                     .flex_wrap(),
                 ),
             );
-        let span = |tag: &'static str| {
-            h_flex()
-                .min_w_0()
-                .gap_1()
-                .child(input(
-                    &editor.from_time,
-                    "bot-schedule-from-time",
-                    Some(84.),
-                ))
-                .child(div().text_xs().text_color(ui::muted()).child("–"))
-                .child(input(&editor.to_time, "bot-schedule-to-time", Some(84.)))
-                .debug_selector(move || tag.into())
-        };
-        let times = |body: Div| {
-            body.child(caption("bots.schedules.times"))
-                .child(h_flex().child(input(&editor.times, "bot-schedule-times", None)))
-        };
-        let date = |body: Div| {
-            body.child(caption("bots.schedules.from"))
-                .child(h_flex().child(input(&editor.date, "bot-schedule-date", Some(120.))))
-        };
-        let every = |body: Div, key: &'static str| {
-            body.child(caption(key)).child(h_flex().child(input(
-                editor.every(),
-                "bot-schedule-every",
-                Some(72.),
-            )))
-        };
-        match editor.kind {
-            Kind::Interval => {
-                let units = [
-                    t("bots.schedules.unit.minutes"),
-                    t("bots.schedules.unit.hours"),
-                ];
-                body = body
-                    .child(caption("bots.schedules.every_minutes"))
-                    .child(
+        for part in editor.parts(cx) {
+            body = match part {
+                Part::Every => {
+                    let caption_key = match editor.kind {
+                        Kind::EveryDays => "bots.schedules.every_days",
+                        Kind::Weekly => "bots.schedules.every_weeks",
+                        Kind::Monthly => "bots.schedules.every_months",
+                        _ => "bots.schedules.every_minutes",
+                    };
+                    let units = [
+                        t("bots.schedules.unit.minutes"),
+                        t("bots.schedules.unit.hours"),
+                    ];
+                    let unit = (editor.kind == Kind::Interval).then(|| {
+                        ui::segmented(
+                            "bot-schedule-unit",
+                            &units,
+                            Some(usize::from(editor.hours)),
+                            Self::choose(|editor, at| editor.hours = at == 1, cx),
+                        )
+                    });
+                    body.child(caption(caption_key)).child(
                         h_flex()
                             .min_w_0()
                             .flex_wrap()
                             .gap_2()
-                            .child(input(
-                                &editor.every_minutes,
-                                "bot-schedule-every",
-                                Some(72.),
-                            ))
-                            .child(ui::segmented(
-                                "bot-schedule-unit",
-                                &units,
-                                Some(usize::from(editor.hours)),
-                                Self::choose(|editor, at| editor.hours = at == 1, cx),
-                            )),
+                            .child(input(editor.every(), "bot-schedule-every", Some(72.)))
+                            .children(unit),
                     )
-                    .child(caption("bots.schedules.window"))
-                    .child(span("bot-schedule-window"));
-            }
-            Kind::Times => body = times(body),
-            Kind::EveryDays => body = times(date(every(body, "bots.schedules.every_days"))),
-            Kind::Weekly => body = times(date(every(body, "bots.schedules.every_weeks"))),
-            Kind::Monthly => {
-                let choices = [
-                    t("bots.schedules.on.day"),
-                    t("bots.schedules.on.last"),
-                    t("bots.schedules.on.nth"),
-                ];
-                let chosen = [On::Day, On::Last, On::Nth]
-                    .iter()
-                    .position(|on| *on == editor.on);
-                body = body.child(caption("bots.schedules.on")).child(
+                }
+                Part::Window => body
+                    .child(caption(match editor.kind {
+                        Kind::Random => "bots.schedules.window_required",
+                        _ => "bots.schedules.window",
+                    }))
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .gap_1()
+                            .debug_selector(|| "bot-schedule-window".into())
+                            .child(input(
+                                &editor.from_time,
+                                "bot-schedule-from-time",
+                                Some(84.),
+                            ))
+                            .child(div().text_xs().text_color(ui::muted()).child("–"))
+                            .child(input(&editor.to_time, "bot-schedule-to-time", Some(84.))),
+                    ),
+                Part::Times => body
+                    .child(caption("bots.schedules.times"))
+                    .child(h_flex().child(input(&editor.times, "bot-schedule-times", None))),
+                Part::Date => body
+                    .child(caption("bots.schedules.from"))
+                    .child(h_flex().child(input(&editor.date, "bot-schedule-date", Some(120.)))),
+                Part::Count => body
+                    .child(caption("bots.schedules.count"))
+                    .child(h_flex().child(input(&editor.count, "bot-schedule-count", Some(72.)))),
+                Part::On => body.child(caption("bots.schedules.on")).child(
                     div().child(
                         ui::segmented(
                             "bot-schedule-on",
-                            &choices,
-                            chosen,
-                            Self::choose(
-                                |editor, at| editor.on = [On::Day, On::Last, On::Nth][at],
-                                cx,
-                            ),
+                            &ONS.map(|on| on.name(&t)),
+                            ONS.iter().position(|on| *on == editor.on),
+                            Self::choose(|editor, at| editor.on = ONS[at], cx),
                         )
                         .flex_wrap(),
                     ),
-                );
-                match editor.on {
-                    On::Day => {
-                        body = body.child(h_flex().child(input(
-                            &editor.day,
-                            "bot-schedule-day-of-month",
-                            Some(72.),
-                        )))
-                    }
-                    On::Last => {}
-                    On::Nth => {
-                        let nths = NTHS.map(|nth| words::nth_choice(nth, &t));
-                        let days = WEEK.map(|day| t(DAY_NAMES[day as usize]));
-                        body = body
-                            .child(
-                                div().child(
-                                    ui::segmented(
-                                        "bot-schedule-nth",
-                                        &nths,
-                                        NTHS.iter().position(|nth| *nth == editor.nth),
-                                        Self::choose(|editor, at| editor.nth = NTHS[at], cx),
-                                    )
-                                    .flex_wrap(),
-                                ),
+                ),
+                Part::DayOfMonth => body.child(h_flex().child(input(
+                    &editor.day,
+                    "bot-schedule-day-of-month",
+                    Some(72.),
+                ))),
+                Part::Nth => {
+                    let nths = NTHS.map(|nth| words::nth_choice(nth, &t));
+                    let days = WEEK.map(|day| t(DAY_NAMES[day as usize]));
+                    body.child(
+                        div().child(
+                            ui::segmented(
+                                "bot-schedule-nth",
+                                &nths,
+                                NTHS.iter().position(|nth| *nth == editor.nth),
+                                Self::choose(|editor, at| editor.nth = NTHS[at], cx),
                             )
-                            .child(
-                                div().child(
-                                    ui::segmented(
-                                        "bot-schedule-weekday",
-                                        &days,
-                                        WEEK.iter().position(|day| *day == editor.weekday),
-                                        Self::choose(|editor, at| editor.weekday = WEEK[at], cx),
-                                    )
-                                    .flex_wrap(),
-                                ),
-                            );
-                    }
+                            .flex_wrap(),
+                        ),
+                    )
+                    .child(
+                        div().child(
+                            ui::segmented(
+                                "bot-schedule-weekday",
+                                &days,
+                                WEEK.iter().position(|day| *day == editor.weekday),
+                                Self::choose(|editor, at| editor.weekday = WEEK[at], cx),
+                            )
+                            .flex_wrap(),
+                        ),
+                    )
                 }
-                body = every(times(body), "bots.schedules.every_months");
-                if editor.counts_months(cx) {
-                    body = date(body);
+                Part::Days => {
+                    let days =
+                        WEEK.iter().zip(&editor.day_focus).map(|(&day, focus)| {
+                            let on = editor.days[day as usize];
+                            div()
+                                .id(("bot-schedule-day", day as usize))
+                                .flex_none()
+                                .track_focus(focus)
+                                .rounded_md()
+                                .border_1()
+                                .border_color(transparent_black())
+                                .focus_visible(|s| s.border_color(ui::petal()))
+                                .cursor_pointer()
+                                .debug_selector(move || format!("bot-schedule-day-{day}"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_schedule_day(day, cx)
+                                }))
+                                .child(ui::chip(
+                                    language::text(cx, DAY_NAMES[day as usize]),
+                                    if on { ui::accent() } else { ui::muted() },
+                                ))
+                        });
+                    body.child(caption("bots.schedules.days"))
+                        .child(h_flex().flex_wrap().gap_1().children(days))
                 }
-            }
-            Kind::Random => {
-                body = body
-                    .child(caption("bots.schedules.window_required"))
-                    .child(span("bot-schedule-window"))
-                    .child(caption("bots.schedules.count"))
-                    .child(h_flex().child(input(&editor.count, "bot-schedule-count", Some(72.))));
-            }
-        }
-        if editor.shows_days() {
-            let days = WEEK.iter().zip(&editor.day_focus).map(|(&day, focus)| {
-                let on = editor.days[day as usize];
-                div()
-                    .id(("bot-schedule-day", day as usize))
-                    .flex_none()
-                    .track_focus(focus)
-                    .rounded_md()
-                    .border_1()
-                    .border_color(transparent_black())
-                    .focus_visible(|s| s.border_color(ui::petal()))
-                    .cursor_pointer()
-                    .debug_selector(move || format!("bot-schedule-day-{day}"))
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_schedule_day(day, cx)))
-                    .child(ui::chip(
-                        language::text(cx, DAY_NAMES[day as usize]),
-                        if on { ui::accent() } else { ui::muted() },
-                    ))
-            });
-            body = body
-                .child(caption("bots.daily.days"))
-                .child(h_flex().flex_wrap().gap_1().children(days));
+            };
         }
         match (&checked, &clock) {
             (Some(Err(why)), _) => {
                 body = body.child(line(
-                    "bot-schedule-invalid",
+                    "bot-schedule-invalid".into(),
                     ui::warning(),
                     t("bots.schedules.invalid").replace("{}", why),
                 ));
@@ -589,6 +581,10 @@ impl BotSheet {
             (_, Some(clock)) => {
                 // A blank text doesn't stop the runs from showing.
                 if let Ok(rule) = Rule::parse(&editor.form(cx).rule()) {
+                    // One offset for every run: the app can't tell when the
+                    // machine's zone changes it (its server can, and sends
+                    // each listed run's own); a preview past a daylight
+                    // saving change may read an hour off until it is saved.
                     let offset = clock.utc_offset_minutes;
                     let seed = schedule::seed(&self.bot, &key);
                     let runs = schedule::upcoming(&rule, &seed, super::now_secs(), 3, &|_| {
@@ -625,16 +621,16 @@ impl BotSheet {
         let saving = editor.saving.is_some();
         if saving {
             body = body.child(line(
-                "bot-schedule-pending",
+                "bot-schedule-pending".into(),
                 ui::muted(),
-                t("bots.assignments.pending"),
+                t("bots.schedules.pending"),
             ));
         }
-        let error = refused
-            .filter(|_| !saving)
-            .map(|why| t("bots.daily.refused").replace("{}", &why))
+        let error = (editor.refused.as_ref())
+            .map(|why| t("bots.schedules.refused").replace("{}", why))
             .or_else(|| self.schedules.send_error.map(t));
-        body = body.children(error.map(|error| line("bot-schedule-refused", ui::warning(), error)));
+        body = body
+            .children(error.map(|error| line("bot-schedule-refused".into(), ui::warning(), error)));
         let unsaveable = !matches!(checked, Some(Ok(_)));
         let actions = h_flex()
             .gap_2()
@@ -643,7 +639,7 @@ impl BotSheet {
                     ActionButton::new("bot-schedule-cancel")
                         .ghost()
                         .small()
-                        .label(t("bots.new.cancel"))
+                        .label(t("bots.schedules.cancel"))
                         .debug_selector(|| "bot-schedule-cancel".into())
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.close_schedule_editor(window, cx)
@@ -655,7 +651,7 @@ impl BotSheet {
                     ActionButton::new("bot-schedule-save")
                         .primary()
                         .small()
-                        .label(t("bots.daily.save"))
+                        .label(t("bots.schedules.save"))
                         .disabled(pending || saving || unsaveable)
                         .loading(saving)
                         .debug_selector(|| "bot-schedule-save".into())

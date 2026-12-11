@@ -6,7 +6,7 @@
 //! onto another line rather than leave the sheet.
 
 use gentle_core::list_nav;
-use gpui_kit::component::input::{IndentInline, OutdentInline, TextareaState};
+use gpui_kit::component::input::{Enter, IndentInline, OutdentInline, TextareaState};
 use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
 use gpui_kit::*;
 
@@ -251,8 +251,20 @@ impl Render for BotSheet {
                 )
         });
         let title = spec.map_or_else(|| self.bot.clone(), |spec| spec.name);
-        let sheet = ui::island(cx)
-            .debug_selector(|| "bot-sheet".into())
+        let mut sheet = ui::island(cx).debug_selector(|| "bot-sheet".into());
+        // Tab and Shift-Tab on its buttons: the window's root binds them to
+        // its own focus walk, which runs before any key handler and would
+        // leave the sheet; the sheet walks its own places instead. The kit
+        // doesn't name those actions, so they are built by name.
+        for (name, forward) in [("root::Tab", true), ("root::TabPrev", false)] {
+            if let Ok(action) = cx.build_action(name, None) {
+                let this = cx.entity().downgrade();
+                sheet = sheet.on_boxed_action(&*action, move |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| this.step(forward, window, cx));
+                });
+            }
+        }
+        let sheet = sheet
             .occlude()
             .w(rems(SHEET_WIDTH / 16.))
             .max_w(window.viewport_size().width - px(16.))
@@ -266,6 +278,14 @@ impl Render for BotSheet {
             .capture_action(cx.listener(|this, _: &OutdentInline, window, cx| {
                 this.step(false, window, cx);
                 cx.stop_propagation();
+            }))
+            // ⌘↵ (Ctrl+↵) in the schedule editor saves it, before its field
+            // takes the key as a new line.
+            .capture_action(cx.listener(|this, action: &Enter, window, cx| {
+                if action.secondary && this.in_schedule_editor(window, cx) {
+                    this.save_schedule(cx);
+                    cx.stop_propagation();
+                }
             }))
             .on_key_down(cx.listener(Self::on_key))
             // A click in a confirmation it opened is not a click away from it.
