@@ -341,7 +341,13 @@ impl SessionView {
         let items = self.transcript.items.get(from..).unwrap_or_default();
         for (item_ix, item) in (from..).zip(items) {
             let texts: Vec<(usize, &str)> = match item {
-                Item::Assistant { blocks, .. } => blocks
+                // `render_item` hides `Block::Text` while `streaming == true`,
+                // so skip building or syncing Markdown state until it settles.
+                Item::Assistant {
+                    blocks,
+                    streaming: false,
+                    ..
+                } => blocks
                     .iter()
                     .enumerate()
                     .filter_map(|(ix, block)| match block {
@@ -369,7 +375,11 @@ impl SessionView {
         let env = DiagramEnv::read(cx);
         let mut jobs = Vec::new();
         match self.transcript.items.get(ix) {
-            Some(Item::Assistant { blocks, .. }) => {
+            Some(Item::Assistant {
+                blocks,
+                streaming: false,
+                ..
+            }) => {
                 for (block_ix, block) in blocks.iter().enumerate() {
                     if let Block::Text(text) = block
                         && !self.markdown.contains_key(&(ix, block_ix))

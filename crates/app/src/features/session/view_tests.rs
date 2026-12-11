@@ -7512,3 +7512,62 @@ fn an_extension_notify_toasts_and_lights_the_bell_only_when_it_failed(cx: &mut T
         "and leaves one row behind the bell"
     );
 }
+
+/// `render_item` intentionally hides `Block::Text` while `streaming == true`,
+/// so `ensure_markdown` / `sync_markdown` must not allocate or push into a
+/// `TextViewState` until the assistant message settles.
+#[gpui::test]
+fn streaming_hidden_text_does_not_build_markdown_state(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Block, Item};
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, cx| {
+        view.transcript.running = true;
+        view.transcript.items.push(Item::Assistant {
+            blocks: vec![Block::Text("hello ".into())],
+            streaming: true,
+            error: None,
+        });
+        view.transcript.touch_all();
+        view.sync_view(cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    for i in 0..10 {
+        view.update(cx, |view, cx| {
+            let Item::Assistant { blocks, .. } = &mut view.transcript.items[0] else {
+                unreachable!()
+            };
+            let Block::Text(text) = &mut blocks[0] else {
+                unreachable!()
+            };
+            text.push_str(&format!("chunk {i} "));
+            view.transcript.touch_all();
+            view.sync_view(cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    assert!(
+        view.read_with(cx, |v, _| v.markdown.is_empty()),
+        "markdown state must stay empty while Block::Text is hidden (streaming=true)"
+    );
+
+    view.update(cx, |view, cx| {
+        let Item::Assistant { streaming, .. } = &mut view.transcript.items[0] else {
+            unreachable!()
+        };
+        *streaming = false;
+        view.transcript.touch_all();
+        view.sync_view(cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        view.read_with(cx, |v, _| v.markdown.len()),
+        1,
+        "markdown state must be built once streaming finishes"
+    );
+}
