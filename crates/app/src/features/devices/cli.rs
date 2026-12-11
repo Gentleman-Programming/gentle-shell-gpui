@@ -6,7 +6,7 @@
 
 use std::time::{Duration, Instant};
 
-use gentle_core::devices::{Device, Platform, State};
+use gentle_core::devices::{Device, Platform, State, agent_devices};
 
 use super::{find_device, hub};
 use crate::features::setup::devices as setup;
@@ -97,7 +97,7 @@ fn wait_for_hub() -> Result<u16, String> {
 }
 
 fn list(json: bool) -> i32 {
-    let listed = wait_for_hub().and_then(hub::list);
+    let listed = wait_for_hub().and_then(hub::list).map(for_agents);
     let (devices, errors) = match listed {
         Ok(listed) => listed,
         Err(error) => {
@@ -157,21 +157,21 @@ fn open(query: &str) -> i32 {
     let deadline = Instant::now() + Duration::from_secs(240);
     let mut said_booting = false;
     let device = loop {
-        let devices = hub::list(port).map(|(d, _)| d).unwrap_or_default();
-        match find_device(&devices, query) {
-            Some(device) if device.state == State::Ready => break device.clone(),
-            Some(device) if !said_booting => {
+        let listed = hub::list(port).map(|(d, _)| d).unwrap_or_default();
+        let devices = agent_devices(listed.clone());
+        match lookup(&listed, &devices, query) {
+            Lookup::Found(device) if device.state == State::Ready => break device.clone(),
+            Lookup::Found(device) if !said_booting => {
                 eprintln!("Starting {} in the app's device panel…", device.name);
                 said_booting = true;
             }
-            Some(_) => {}
-            None if !devices.is_empty() => {
+            Lookup::Found(_) | Lookup::Wait => {}
+            Lookup::Missing => {
                 eprintln!(
                     "gentle-device: no simulator or emulator named \"{query}\". Run `gentle-device list`."
                 );
                 return 1;
             }
-            None => {}
         }
         if Instant::now() > deadline {
             eprintln!("gentle-device: \"{query}\" didn't finish starting in time.");
@@ -181,6 +181,32 @@ fn open(query: &str) -> i32 {
     };
     print!("{}", quick_start(&device, setup::AGENT.entry().is_some()));
     0
+}
+
+/// One look at the hub's list for `open`.
+enum Lookup<'a> {
+    Found(&'a Device),
+    /// The hub lists devices, but none agents may use goes by that name.
+    Missing,
+    /// The hub lists nothing yet (it may still be starting).
+    Wait,
+}
+
+/// Find `query` among `devices` (what agents may use) given `listed`, all the
+/// hub sees: a name missing from a list that isn't empty is an error at once,
+/// even when every listed device is hidden from agents.
+fn lookup<'a>(listed: &[Device], devices: &'a [Device], query: &str) -> Lookup<'a> {
+    match find_device(devices, query) {
+        Some(device) => Lookup::Found(device),
+        None if !listed.is_empty() => Lookup::Missing,
+        None => Lookup::Wait,
+    }
+}
+
+/// The hub's list as agents see it: physical devices stay out of the agent
+/// path.
+fn for_agents((devices, errors): (Vec<Device>, Vec<String>)) -> (Vec<Device>, Vec<String>) {
+    (agent_devices(devices), errors)
 }
 
 fn platform_name(platform: Platform) -> &'static str {
@@ -223,7 +249,8 @@ fn quick_start(device: &Device, agent_device: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Request, parse};
+    use super::{Lookup, Request, find_device, for_agents, lookup, parse};
+    use gentle_core::devices::{Device, Platform, State};
 
     fn args(text: &str) -> Vec<String> {
         text.split_whitespace().map(str::to_string).collect()
@@ -246,5 +273,65 @@ mod tests {
         assert!(parse(&args("open")).is_err());
         assert!(parse(&args("boot x")).is_err());
         assert!(parse(&[]).is_err());
+    }
+
+    /// `gentle-device list` and `open` never see a phone on a cable, even
+    /// asked for by its serial or model; emulators and errors pass through.
+    #[test]
+    fn agents_get_no_physical_devices() {
+        let device = |id: &str, name: &str, physical: bool| Device {
+            platform: Platform::Android,
+            id: id.into(),
+            name: name.into(),
+            state: State::Ready,
+            os: None,
+            physical,
+        };
+        let (devices, errors) = for_agents((
+            vec![
+                device("31855882", "OnePlus BE2029", true),
+                device("emulator-5554", "Pixel_7", false),
+            ],
+            vec!["adb: offline".into()],
+        ));
+        let ids: Vec<&str> = devices.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, vec!["emulator-5554"]);
+        assert_eq!(errors, vec!["adb: offline".to_string()]);
+        assert!(find_device(&devices, "31855882").is_none());
+        assert!(find_device(&devices, "OnePlus BE2029").is_none());
+        assert!(find_device(&devices, "Pixel 7").is_some());
+    }
+
+    /// `open` of a hidden phone fails at once, even with no emulator listed;
+    /// it only waits while the hub lists nothing at all.
+    #[test]
+    fn open_rejects_a_hidden_phone_at_once_and_waits_only_for_an_empty_hub() {
+        let device = |id: &str, physical: bool| Device {
+            platform: Platform::Android,
+            id: id.into(),
+            name: id.into(),
+            state: State::Ready,
+            os: None,
+            physical,
+        };
+        let phone = device("31855882", true);
+        let emulator = device("emulator-5554", false);
+        let only_phone = vec![phone.clone()];
+        let agents_none: Vec<Device> = Vec::new();
+        assert!(matches!(
+            lookup(&only_phone, &agents_none, "31855882"),
+            Lookup::Missing
+        ));
+        assert!(matches!(lookup(&[], &[], "31855882"), Lookup::Wait));
+        let both = vec![phone, emulator.clone()];
+        let agents = vec![emulator];
+        assert!(matches!(
+            lookup(&both, &agents, "emulator-5554"),
+            Lookup::Found(d) if d.id == "emulator-5554"
+        ));
+        assert!(matches!(
+            lookup(&both, &agents, "31855882"),
+            Lookup::Missing
+        ));
     }
 }
