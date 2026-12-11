@@ -3035,6 +3035,80 @@ fn assert_user_bubble_copy(
     assert_eq!(clipboard, expected, "clipboard");
 }
 
+/// A row fades in for a while after it first shows; when that ends, the
+/// text selected in it (kept by its text view) stays selected and copies.
+#[gpui::test]
+fn a_selection_in_a_user_bubble_outlives_its_fade_in(cx: &mut TestAppContext) {
+    use gpui_kit::{AppContext as _, MouseButton, base::TextSelection, point, px};
+
+    let text = "hello world";
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let session = cx.new(|cx| {
+            let mut view = SessionView::new(std::env::temp_dir(), None, window, cx, false);
+            view.backend.started = true;
+            view.transcript
+                .items
+                .push(gentle_core::transcript::Item::User {
+                    text: text.into(),
+                    images: Vec::new(),
+                });
+            view.sync_view(cx);
+            view
+        });
+        gpui_kit::base::Root::new(cx.new(|_| Selectable(session)), window, cx)
+    });
+    cx.run_until_parked();
+    let bounds = cx.debug_bounds("user-text-0").expect("sent prompt");
+    let start = point(bounds.left() + px(1.), bounds.top() + px(10.));
+    let end = point(bounds.right() - px(1.), bounds.bottom() - px(10.));
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    let selected = cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        TextSelection::selected_text(window, cx)
+    });
+    assert_eq!(
+        selected.trim_end_matches('\n'),
+        text,
+        "selection while fading in"
+    );
+
+    // The fade-in window runs on real time, not the test clock.
+    std::thread::sleep(
+        super::view::TranscriptList::APPEAR_WINDOW + std::time::Duration::from_millis(50),
+    );
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    cx.run_until_parked();
+    let selected = cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        TextSelection::selected_text(window, cx)
+    });
+    assert_eq!(
+        selected.trim_end_matches('\n'),
+        text,
+        "selection after fading in"
+    );
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    });
+    cx.run_until_parked();
+    let clipboard = cx.update(|_, cx| {
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default()
+    });
+    assert_eq!(clipboard, text, "clipboard");
+}
+
 #[gpui::test]
 fn user_bubble_complete_html_fragments_are_literal(cx: &mut TestAppContext) {
     for (source, expected) in [

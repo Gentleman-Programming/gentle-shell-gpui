@@ -111,9 +111,6 @@ pub(super) enum Prepared {
     Thoughts(Vec<OnceCell<SharedString>>),
 }
 
-/// How long after it first shows a row still fades in.
-const APPEAR_WINDOW: Duration = Duration::from_millis(300);
-
 /// The conversation as a virtualized list: only rows on screen render, and
 /// rows are re-measured only from the first changed item on.
 pub(in crate::features::session) struct TranscriptList {
@@ -215,6 +212,9 @@ fn item_row_weight(
 }
 
 impl TranscriptList {
+    /// How long after it first shows a row still fades in.
+    pub(in crate::features::session) const APPEAR_WINDOW: Duration = Duration::from_millis(300);
+
     pub(in crate::features::session) fn new() -> Self {
         let shape = Shape::default();
         // The list keeps the latest output in view on every layout, however
@@ -546,10 +546,13 @@ impl TranscriptList {
         element: Div,
     ) -> AnyElement {
         let born = *self.born.entry(id).or_insert(now);
-        if now.duration_since(born) < APPEAR_WINDOW {
+        if now.duration_since(born) < Self::APPEAR_WINDOW {
             ui::appear(id, element).into_any_element()
         } else {
-            element.into_any_element()
+            // Same id and positioning as the fade-in's wrapper had: the row's
+            // element path stays put, so its descendants' keyed state (a text
+            // view's selection and focus, a card's toggle) outlives the fade.
+            element.id(id).relative().into_any_element()
         }
     }
 }
