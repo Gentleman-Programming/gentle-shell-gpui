@@ -765,7 +765,7 @@ function workspaceDetail(kind, id, root, requested) {
   let left = false;
   let active = null;
   let child = null;
-  let opened = null; // api/open can answer before the machine feed lists its new session.
+  const awaitingList = new Set(); // api/open can answer before the machine feed lists its new session.
   let seenFolder = false;
   let opening = false;
   let renaming = false;
@@ -814,11 +814,14 @@ function workspaceDetail(kind, id, root, requested) {
     const row = savedRow();
     const sharing = (saved || machine?.host === true) && aliases().length > 1;
     const available = saved ? Boolean(row) : Boolean(machine);
-    const items = available && !(saved && sharing) ? (machine?.sessions || [])
+    const sessions = machine?.sessions || [];
+    const items = available && !(saved && sharing) ? sessions
       .filter((s) => (s.cwd || '') === root).sort((a, b) => sinceOf(b) - sinceOf(a)) : [];
     if (!saved && items.length) seenFolder = true;
-    if (items.some((s) => s.id === opened)) opened = null;
-    if (available && machine && opened && !(saved && sharing)) items.unshift({ id: opened, title: ui('workspace_new_agent'), cwd: root });
+    if (available && machine && awaitingList.size && !(saved && sharing)) {
+      for (const session of sessions) awaitingList.delete(session.id);
+      for (const id of awaitingList) items.unshift({ id, title: ui('workspace_new_agent'), cwd: root });
+    }
 
     const name = saved ? row?.name || id : sharing ? sharedName : folderName;
     if (title.textContent !== name) title.textContent = name;
@@ -895,8 +898,8 @@ function workspaceDetail(kind, id, root, requested) {
       const data = await request('api/open', { machine: machine.id, cwd: root });
       if (left) return;
       if (typeof data?.session !== 'string' || !data.session) throw new Error();
-      opened = data.session;
-      history.pushState(null, '', href(opened));
+      awaitingList.add(data.session);
+      history.pushState(null, '', href(data.session));
       route();
     } catch {
       if (!left) error.textContent = ui('workspace_add_failed');
@@ -947,8 +950,13 @@ function workspaceDetail(kind, id, root, requested) {
         const answer = await request('api/workspaces/rename', { name: row.name, root: row.root, newName });
         if (answer?.ok !== true) throw new Error();
         if (left) return;
-        catalog = await readWorkspaces();
+        const refreshed = await readWorkspaces();
         if (left) return;
+        // The rename was confirmed; a failed read must not discard its row and active conversation.
+        catalog = refreshed.notice === 'spaces_unavailable' ? {
+          ...refreshed,
+          workspaces: catalog.workspaces.map((known) => known === row ? { ...row, name: newName } : known),
+        } : refreshed;
         id = newName;
         history.replaceState(null, '', href(requested));
         if (sheet.body.isConnected) sheet.close();

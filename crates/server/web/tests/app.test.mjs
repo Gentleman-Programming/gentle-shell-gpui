@@ -1908,6 +1908,56 @@ test('an empty saved workspace adds an agent in its exact root and keeps its tab
   assert.ok(buttonNamed(root, 'Add agent'), 'the tabs keep the add action');
 });
 
+test('two agents opened before the next machine list both remain switchable until acknowledged', async (t) => {
+  const saved = { name: 'JefCom', root: '/fixture/jefcom', color: 'teal' };
+  const writes = [];
+  const { root, sources, go, follow } = await phoneViews(t, 'en-IE-x-two-open', (path, options) => {
+    if (path === 'api/workspaces') return answer({ workspaces: [saved] });
+    writes.push([path, options.method, JSON.parse(options.body)]);
+    return answer({ session: writes.length === 1 ? 'first / agent' : 'second / agent' });
+  });
+  const feed = (sessions) => sources[0].fire('machines', [studio(sessions, { sessionsKnown: true })]);
+  const add = () => byTag(root, 'BUTTON').find((b) => !b.hidden &&
+    (b.textContent === 'Add agent' || b.getAttribute('aria-label') === 'Add agent'));
+  const hrefs = () => agentLinks(root).map((link) => link.getAttribute('href')).sort();
+  const selected = () => agentLinks(root).find((link) => link.getAttribute('aria-current') === 'page');
+  feed([]);
+  go('#/spaces');
+  await nextTurn();
+  await follow(workspaceLink(root, saved.name));
+  await nextTurn();
+
+  await add().click();
+  const firstHref = location.hash;
+  const firstStream = sources.at(-1);
+  await add().click();
+  const secondHref = location.hash;
+  const secondStream = sources.at(-1);
+  const expected = [firstHref, secondHref].sort();
+  assert.deepEqual(writes, Array.from({ length: 2 }, () => ['api/open', 'POST', { machine: 'm', cwd: saved.root }]));
+  assert.equal(firstStream.readyState, EventSource.CLOSED);
+  assert.equal(secondStream.url, 'api/session?machine=m&session=second%20%2F%20agent');
+  assert.deepEqual(hrefs(), expected, 'both successful opens are visible before either is listed');
+  assert.equal(selected()?.getAttribute('href'), secondHref);
+  await follow(linkByHref(root, firstHref));
+  assert.equal(secondStream.readyState, EventSource.CLOSED);
+  const active = sources.at(-1);
+  assert.equal(active.url, 'api/session?machine=m&session=first%20%2F%20agent');
+  const first = { id: 'first / agent', cwd: saved.root, title: 'First agent', state: 'idle' };
+  const second = { id: 'second / agent', cwd: saved.root, title: 'Second agent', state: 'idle' };
+  feed([second]);
+  assert.deepEqual(hrefs(), expected, 'acknowledging one open does not discard the other');
+  assert.equal(selected()?.getAttribute('href'), firstHref);
+  feed([first, second]);
+  assert.deepEqual(hrefs(), expected, 'listing both does not duplicate the provisional tabs');
+  assert.match(textOf(selected()), /First agent/);
+  assert.equal(sources.at(-1), active, 'listing the selected session does not remount the conversation');
+  feed([second]);
+  assert.deepEqual(hrefs(), [secondHref], 'a session no longer remains provisional after it has been listed');
+  assert.equal(selected()?.getAttribute('href'), secondHref);
+  assert.equal(writes.length, 2);
+});
+
 test('adding from a remote folder sends its own machine and root and never offers rename', async (t) => {
   const writes = [];
   const cwd = String.raw`C:\work\demo`;
@@ -1976,6 +2026,56 @@ test('rename refreshes the host catalog and replaces the detail route only after
   await follow(ofClass(root, 'back')[0]);
   await nextTurn();
   assert.deepEqual(spaceRows(root).map(({ name }) => name), ['JefCom / new']);
+});
+
+test('a confirmed rename keeps its workspace and live conversation when the catalog refresh fails', async (t) => {
+  const row = { name: 'JefCom', root: '/fixture/jefcom', color: 'teal' };
+  const newName = 'Renamed / space';
+  const calls = [];
+  let confirmed = false;
+  const env = await phoneViews(t, 'en-GB-x-ack', (path, options) => {
+    calls.push([path, options.method || 'GET', options.body && JSON.parse(options.body)]);
+    if (path === 'api/workspaces') {
+      return confirmed ? answer({ error: 'private detail' }, 503) : answer({ workspaces: [row] });
+    }
+    assert.equal(path, 'api/workspaces/rename');
+    confirmed = true;
+    return answer({ ok: true });
+  });
+  const { root, sources, go, follow } = env;
+  const machine = studio([{ id: 'running', cwd: row.root, title: 'Live agent', state: 'idle' }]);
+  sources[0].fire('machines', [machine]);
+  go('#/spaces');
+  await nextTurn();
+  await follow(workspaceLink(root, row.name));
+  await nextTurn();
+  await follow(agentLinks(root)[0]);
+  const oldHref = location.hash;
+  const active = sources.at(-1);
+  const composer = byTag(root, 'TEXTAREA')[0];
+  composer.value = 'Keep this draft';
+  const before = calls.length;
+  const form = await fillWorkspaceRename(env, newName);
+  await form.fire('submit', { preventDefault() {} });
+  await nextTurn();
+
+  assert.equal(location.hash, oldHref.replace(encodeURIComponent(row.name), encodeURIComponent(newName)));
+  assert.equal(textOf(byTag(root, 'H1')[0]), newName);
+  assert.equal(active.readyState, 1, 'a failed GET does not close the selected conversation');
+  assert.equal(byTag(root, 'TEXTAREA')[0], composer);
+  assert.equal(composer.value, 'Keep this draft');
+  assert.equal(agentLinks(root)[0]?.getAttribute('aria-current'), 'page');
+  sources[0].fire('machines', [machine]);
+  await nextTurn();
+  const warning = ofClass(root, 'workspace-notice').find((p) => p.getAttribute('role') === 'status');
+  assert.equal(warning.hidden, false);
+  assert.equal(textOf(warning), 'Couldn’t load saved workspaces. Showing spaces from available sessions.');
+  assert.doesNotMatch(root.textContent, /private detail|This workspace is unavailable/);
+  assert.equal(sources.at(-1), active);
+  assert.deepEqual(calls.slice(before), [
+    ['api/workspaces/rename', 'POST', { name: row.name, root: row.root, newName }],
+    ['api/workspaces', 'GET', undefined],
+  ], 'neither the confirmed rename nor the failed catalog read is retried');
 });
 
 test('rename distinguishes invalid names, conflicts, unavailable Desktop and unknown outcomes', async (t) => {
