@@ -366,18 +366,22 @@ impl Workspace {
     }
 
     pub(super) fn rename_workspace(&mut self, index: usize, name: String, cx: &mut Context<Self>) {
+        self.replace_workspace_name(index, &name);
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    pub(super) fn replace_workspace_name(&mut self, index: usize, name: &str) -> Option<String> {
         let others = self
             .spaces
             .iter()
             .enumerate()
             .filter(|(i, _)| *i != index)
             .map(|(_, s)| s.name.as_str());
-        let name = workspaces::unique_name(others, &name);
-        if let Some(space) = self.spaces.get_mut(index) {
-            space.name = name;
-        }
-        self.schedule_save(cx);
-        cx.notify();
+        let name = workspaces::unique_name(others, name);
+        self.spaces
+            .get_mut(index)
+            .map(|space| std::mem::replace(&mut space.name, name))
     }
 
     pub(super) fn confirm_delete_workspace(

@@ -1,12 +1,13 @@
-//! The phone's read-only projection of the host desktop workspace catalog.
+//! The host workspace catalog and the phone's live, guarded Desktop rename.
 
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::{env, fs};
 
+use pi_rpc::workspace_ipc::{self, Rename, RenameOutcome};
 use serde_json::{Value, json};
 
-use super::Answer;
+use super::{Answer, Request};
 
 const UNAVAILABLE: &str = "workspace catalog is unavailable";
 
@@ -63,6 +64,26 @@ pub(super) fn catalog() -> Answer {
         .collect::<Option<Vec<_>>>()
         .ok_or_else(unavailable)?;
     Ok(json!({ "workspaces": workspaces }))
+}
+
+pub(super) fn rename(request: &Request) -> Answer {
+    let invalid = || (400, "invalid workspace rename".into());
+    let unavailable = || (503, "Desktop is unavailable for workspace rename".into());
+    // There is no remote machine selector for a Desktop workspace.
+    if !request.query.is_empty() {
+        return Err(invalid());
+    }
+    let rename = serde_json::from_slice::<Rename>(&request.body).map_err(|_| invalid())?;
+    let desktop = desktop_dir().ok_or_else(unavailable)?;
+    match workspace_ipc::rename(&desktop, rename) {
+        RenameOutcome::Renamed => Ok(json!({"ok": true})),
+        RenameOutcome::Invalid => Err(invalid()),
+        RenameOutcome::Conflict => {
+            Err((409, "workspace rename conflicts with Desktop state".into()))
+        }
+        RenameOutcome::Unavailable => Err(unavailable()),
+        RenameOutcome::Unknown => Err((504, "workspace rename outcome is unknown".into())),
+    }
 }
 
 fn color(name: &str, chosen: Option<&str>) -> &'static str {
