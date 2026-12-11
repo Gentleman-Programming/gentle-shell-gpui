@@ -14,6 +14,7 @@ mod login;
 mod process;
 mod record;
 pub mod remote;
+pub mod workspace_ipc;
 
 pub use home::{
     Homes, adopt_standalone_config, backend_homes, gentle_pi_root, launcher_config_path,
