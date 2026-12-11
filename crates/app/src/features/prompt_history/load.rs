@@ -104,34 +104,78 @@ pub enum Deleted {
     Removed { failed: usize, hidden: bool },
 }
 
-/// Delete `text` from the scope where the backend's extension keeps it.
-/// Reads and rewrites files: keep it off the UI thread.
+/// Delete `text` from the scope where the backend's extension keeps it,
+/// in every store: hidden in both, so it does not reappear from the
+/// other history. Reads and rewrites files: keep it off the UI thread.
 pub(super) fn delete(scope: Scope, cwd: &Path, text: &str) -> Deleted {
-    let roots = roots::resolve();
-    delete_from(&roots.store, scope, cwd, text)
+    let stores = roots::stores();
+    let stores: Vec<&Path> = stores
+        .roots()
+        .iter()
+        .map(|roots| roots.store.as_path())
+        .collect();
+    delete_stores(&stores, scope, cwd, text)
 }
 
-/// The same over a store of its own, with the flow of the extension: the
-/// sweep first; nothing found means nothing to hide; the tombstone
-/// always follows a removal, and says so when it fails.
+/// The same over given stores: every store is swept first; a prompt no
+/// store holds is absent and nothing is hidden; otherwise every store
+/// takes the tombstone, `failed` counts every store's failures and
+/// `hidden` says whether every store took it.
+pub(super) fn delete_stores(stores: &[&Path], scope: Scope, cwd: &Path, text: &str) -> Deleted {
+    let swept: Vec<store::Sweep> = stores
+        .iter()
+        .map(|root| store::sweep(root, scope, cwd, text))
+        .collect();
+    combine(&swept, stores, text)
+}
+
+/// The same over one store (the tests' entry point; a delete from the
+/// panel always covers both stores).
+#[cfg(test)]
 pub(super) fn delete_from(root: &Path, scope: Scope, cwd: &Path, text: &str) -> Deleted {
-    let swept = store::sweep(root, scope, cwd, text);
-    if swept.removed == 0 && swept.failed == 0 {
+    combine(&[store::sweep(root, scope, cwd, text)], &[root], text)
+}
+
+/// What the sweeps of `stores` amount to, with the flow of the extension:
+/// nothing found means nothing to hide; the tombstone always follows a
+/// removal, in every store, and says so when one fails.
+fn combine(swept: &[store::Sweep], stores: &[&Path], text: &str) -> Deleted {
+    if swept
+        .iter()
+        .all(|sweep| sweep.removed == 0 && sweep.failed == 0)
+    {
         return Deleted::Absent;
     }
-    let hidden = store::hide(root, text).is_ok();
-    Deleted::Removed {
-        failed: swept.failed,
-        hidden,
+    let failed = swept.iter().map(|sweep| sweep.failed).sum();
+    let mut hidden = true;
+    for root in stores {
+        // Every store takes its tombstone; one that cannot does not keep
+        // the others from theirs.
+        hidden &= store::hide(root, text).is_ok();
     }
+    Deleted::Removed { failed, hidden }
 }
 
-/// Compact the store of `cwd`, as the extension does when a session of
-/// that folder ends: only while capture is on.
+/// Compact the store of `cwd` in every store, as the extension does when
+/// a session of that folder ends: only while capture is on. The count is
+/// the files merged over all the stores.
 pub(super) fn compact(cwd: &Path) -> usize {
-    let roots = roots::resolve();
-    let on = policy::resolve(&roots.config).enabled;
-    compact_in(&roots.store, cwd, on).merged
+    let stores = roots::stores();
+    let on = policy::resolve(&stores.shell.config).enabled;
+    let roots: Vec<&Path> = stores
+        .roots()
+        .iter()
+        .map(|roots| roots.store.as_path())
+        .collect();
+    compact_stores(&roots, cwd, on)
+}
+
+/// The same over given stores, each compacted once.
+pub(super) fn compact_stores(stores: &[&Path], cwd: &Path, on: bool) -> usize {
+    stores
+        .iter()
+        .map(|root| compact_in(root, cwd, on).merged)
+        .sum()
 }
 
 /// The same over a store of its own.
@@ -354,6 +398,14 @@ mod tests {
         .unwrap();
     }
 
+    /// The prompts a store holds for `cwd`, each file's oldest first.
+    fn stored(root: &Path, cwd: &Path) -> Vec<String> {
+        store::list_files(&store::project_dir(root, cwd))
+            .iter()
+            .flat_map(|file| file.entries.iter().map(|entry| entry.text.clone()))
+            .collect()
+    }
+
     /// A folder that exists nowhere: both stores are written for it.
     fn folder(name: &str) -> PathBuf {
         PathBuf::from(format!("t4-{name}-cwd"))
@@ -369,6 +421,176 @@ mod tests {
         }
         text.push('\n');
         text
+    }
+
+    /// The keys of a store's `hidden.json`.
+    fn hidden_keys(root: &Path) -> Vec<String> {
+        serde_json::from_str(&std::fs::read_to_string(root.join("hidden.json")).unwrap()).unwrap()
+    }
+
+    fn tombstone_of(text: &str) -> String {
+        gentle_core::prompt_history::identity::tombstone_key(&store::sha256_hex(
+            gentle_core::prompt_history::identity::identity(text).as_bytes(),
+        ))
+    }
+
+    #[test]
+    fn a_prompt_in_both_stores_is_removed_and_hidden_in_both() {
+        let cwd = folder("a_prompt_in_both_stores_is_removed_and_hidden_in_both");
+        let (a, _) = one_store("hide-both-a", &cwd, &[("gone", 1.0), ("kept a", 2.0)]);
+        let (b, _) = one_store("hide-both-b", &cwd, &[("GONE", 1.0), ("kept b", 2.0)]);
+
+        assert_eq!(
+            delete_stores(&[&a, &b], Scope::Project, &cwd, "  gone "),
+            Deleted::Removed {
+                failed: 0,
+                hidden: true
+            }
+        );
+        assert_eq!(stored(&a, &cwd), ["kept a"], "removed from the first file");
+        assert_eq!(stored(&b, &cwd), ["kept b"], "removed from the second");
+        assert_eq!(
+            [hidden_keys(&a), hidden_keys(&b)],
+            [[tombstone_of("gone")], [tombstone_of("gone")]],
+            "both hide lists hold its tombstone"
+        );
+        for dir in [a, b] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_prompt_in_one_store_is_hidden_in_the_other_too() {
+        let cwd = folder("a_prompt_in_one_store_is_hidden_in_the_other_too");
+        let (a, _) = one_store("hide-one-a", &cwd, &[("gone", 1.0)]);
+        let (b, _) = one_store("hide-one-b", &cwd, &[("kept", 1.0)]);
+        std::fs::create_dir_all(&b).unwrap();
+
+        assert_eq!(
+            delete_stores(&[&a, &b], Scope::Project, &cwd, "gone"),
+            Deleted::Removed {
+                failed: 0,
+                hidden: true
+            },
+            "found in one store: not absent"
+        );
+        assert_eq!(stored(&a, &cwd), Vec::<String>::new(), "removed there");
+        assert_eq!(
+            stored(&b, &cwd),
+            ["kept"],
+            "the other file keeps its prompts"
+        );
+        assert_eq!(
+            [hidden_keys(&a), hidden_keys(&b)],
+            [[tombstone_of("gone")], [tombstone_of("gone")]],
+            "the other store's hide list gets the tombstone as well"
+        );
+        for dir in [a, b] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_prompt_in_no_store_is_absent_and_hidden_nowhere() {
+        let cwd = folder("a_prompt_in_no_store_is_absent_and_hidden_nowhere");
+        let (a, _) = one_store("hide-none-a", &cwd, &[("kept", 1.0)]);
+        let (b, _) = one_store("hide-none-b", &cwd, &[("kept", 1.0)]);
+
+        assert_eq!(
+            delete_stores(&[&a, &b], Scope::Project, &cwd, "never sent"),
+            Deleted::Absent
+        );
+        for root in [&a, &b] {
+            assert!(
+                !root.join("hidden.json").exists(),
+                "no tombstone without a removal"
+            );
+        }
+        for dir in [a, b] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_hide_list_that_cannot_be_written_keeps_the_other_tombstone() {
+        let cwd = folder("a_hide_list_that_cannot_be_written_keeps_the_other_tombstone");
+        let (a, _) = one_store("hide-fail-a", &cwd, &[("gone", 1.0)]);
+        let (b, _) = one_store("hide-fail-b", &cwd, &[("GONE", 1.0)]);
+        std::fs::create_dir_all(a.join("hidden.json")).unwrap();
+
+        assert_eq!(
+            delete_stores(&[&a, &b], Scope::Project, &cwd, "gone"),
+            Deleted::Removed {
+                failed: 0,
+                hidden: false
+            },
+            "removed everywhere, but not hidden everywhere"
+        );
+        assert_eq!(
+            [stored(&a, &cwd), stored(&b, &cwd)],
+            [Vec::<String>::new(), Vec::<String>::new()],
+            "removed from both files"
+        );
+        assert_eq!(hidden_keys(&b), [tombstone_of("gone")]);
+        for dir in [a, b] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// A store past the compaction thresholds: sixty files of one prompt.
+    fn crowded_store(name: &str, cwd: &Path) -> PathBuf {
+        let root = temp(name);
+        let names: Vec<String> = (0..60).map(|n| format!("prompt {n}")).collect();
+        let prompts: Vec<(&str, f64)> = names
+            .iter()
+            .enumerate()
+            .map(|(n, text)| (text.as_str(), n as f64 + 1.0))
+            .collect();
+        for (n, (text, ts)) in prompts.iter().enumerate() {
+            write_capture(&root, &format!("capture-{n:02}"), cwd, &[(text, *ts)]);
+        }
+        root
+    }
+
+    fn compact_files_of(root: &Path, cwd: &Path) -> usize {
+        std::fs::read_dir(store::project_dir(root, cwd))
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("compact-"))
+            .count()
+    }
+
+    #[test]
+    fn compaction_merges_in_each_store_and_one_folder_runs_once() {
+        let cwd = folder("compaction_merges_in_each_store_and_one_folder_runs_once");
+        let a = crowded_store("gc-two-a", &cwd);
+        let b = crowded_store("gc-two-b", &cwd);
+
+        assert_eq!(
+            compact_stores(&[&a, &b], &cwd, false),
+            0,
+            "only while capture is on"
+        );
+        assert_eq!(
+            compact_stores(&[&a, &b], &cwd, true),
+            100,
+            "fifty files merged in each store"
+        );
+        assert_eq!(
+            [compact_files_of(&a, &cwd), compact_files_of(&b, &cwd)],
+            [1, 1]
+        );
+        let c = crowded_store("gc-once-c", &cwd);
+
+        assert_eq!(
+            compact_stores(&[&c, &c], &cwd, true),
+            50,
+            "one folder for both homes: merged once"
+        );
+        assert_eq!(compact_files_of(&c, &cwd), 1);
+        for dir in [a, b, c] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
