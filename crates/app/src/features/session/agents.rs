@@ -1715,8 +1715,9 @@ impl SessionView {
         };
         // The model id carries its provider, and the half an ellipsis eats is
         // the half that tells two providers apart. It gets its own full-width
-        // line, wrapped to two rows, instead of a tile sized to its label where
-        // the id would break mid-token; the counts below keep one even row.
+        // line instead of a tile sized to its label, wrapping to at most two
+        // rows that end in an ellipsis past that; the hover shows it whole. The
+        // counts below keep one even row.
         let model_line = |label: String, value: String| {
             let label = label.to_uppercase();
             let full = value.clone();
@@ -1734,6 +1735,7 @@ impl SessionView {
                         .min_w_0()
                         .whitespace_normal()
                         .line_clamp(2)
+                        .text_ellipsis()
                         .text_size(ui::code_rems(14.))
                         .font_family(ui::mono())
                         .text_color(ui::fg())

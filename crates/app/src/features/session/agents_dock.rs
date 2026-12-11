@@ -206,7 +206,9 @@ fn figures_line(helper: &Helper, now: u64) -> impl IntoElement {
                 .min_w_0()
                 .truncate()
                 .text_color(ui::info())
-                .tooltip(move |window, cx| ui::tooltip(full.clone()).build(window, cx))
+                .when(!full.is_empty(), |d| {
+                    d.tooltip(move |window, cx| ui::tooltip(full.clone()).build(window, cx))
+                })
                 .child(model),
         )
         .child(
