@@ -20,7 +20,6 @@ use crate::{activations, assignments, paths::Paths, saved};
 /// How many skipped occurrences each schedule remembers.
 pub const SKIPPED_LIMIT: usize = 20;
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the relay API comes next"))]
 pub const NOT_FOUND: &str = "private bot schedule not found";
 const READ_ERROR: &str = "could not read private bot schedules";
 const INVALID: &str = "private bot schedule storage is invalid";
@@ -68,7 +67,6 @@ pub struct Entry {
 
 impl Entry {
     /// What a client reads: the schedule, its next 3 runs and its recent skips.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the relay API comes next"))]
     pub fn wire(&self, bot_id: &str, now: i64, offset_at: &dyn Fn(i64) -> i64) -> Value {
         let BotSchedule { key, rule, .. } = &self.schedule;
         // Nothing at or before the checkpoint runs, should the clock go back.
@@ -152,7 +150,6 @@ fn save(path: &Path, entries: &[Entry]) -> Result<(), String> {
 }
 
 // The host holds the assignment lock for the entry points below.
-#[cfg_attr(not(test), expect(dead_code, reason = "the relay API comes next"))]
 pub fn list(paths: &Paths, bot_id: &str) -> Result<Vec<Entry>, String> {
     assignments::definition(paths, bot_id)?;
     read(&paths.bot_schedules(bot_id))
@@ -161,7 +158,6 @@ pub fn list(paths: &Paths, bot_id: &str) -> Result<Vec<Entry>, String> {
 /// Add a schedule, or replace the one with its key. A new schedule or a new
 /// rule starts at `now`, so a time already past never runs at once; a new
 /// text alone keeps the checkpoint and the runs it still owes.
-#[cfg_attr(not(test), expect(dead_code, reason = "the relay API comes next"))]
 pub fn set(paths: &Paths, bot_id: &str, schedule: BotSchedule, now: i64) -> Result<Entry, String> {
     assignments::definition(paths, bot_id)?;
     let path = paths.bot_schedules(bot_id);
@@ -197,7 +193,6 @@ pub fn set(paths: &Paths, bot_id: &str, schedule: BotSchedule, now: i64) -> Resu
     Ok(entries.swap_remove(position))
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the relay API comes next"))]
 pub fn remove(paths: &Paths, bot_id: &str, key: &str) -> Result<(), String> {
     assignments::definition(paths, bot_id)?;
     let path = paths.bot_schedules(bot_id);

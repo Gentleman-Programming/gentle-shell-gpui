@@ -31,6 +31,14 @@
 //!   occurrence with `bot_activation_event` (`id`, `botId`, `workKey`,
 //!   `occurrenceId`, `text`). See the integrations docs for the shared
 //!   occurrence keys. These only configure or queue work, never execute it.
+//! - With `"botSchedules": true` ([`supports_bot_schedules`]), the owner
+//!   may keep up to [`super::schedule::BOT_SCHEDULE_LIMIT`] schedules per
+//!   bot, beside the daily rule: `bot_schedule_list` (`id`, `botId`)
+//!   answers `bot_schedules` with each schedule, its `next` runs and recent
+//!   `skipped` ones, and the machine's `clock`; `bot_schedule_set` (`id`,
+//!   `botId`, `schedule`, upserted by its `key`) answers `bot_schedule`;
+//!   `bot_schedule_remove` (`id`, `botId`, `key`) answers
+//!   `bot_schedule_removed`.
 //! - With `"botAssignments": true` ([`supports_bot_assignments`]), the same
 //!   owner may send `{"type":"bot_assignment_submit","id":"…","botId":"…","submissionId":"…","text":"…"}`
 //!   or `{"type":"bot_assignment_list","id":"…","botId":"…"}`. The server
@@ -254,6 +262,7 @@
 //!   is still paired); it closes the connection, and nothing the device sent
 //!   is handled. Connecting again may succeed.
 
+use super::schedule::BotSchedule;
 use crate::UiAnswer;
 use crate::desktop_rpc::{MAX_REQUEST_BYTES, PROMPT_COMMAND};
 use base64::Engine as _;
@@ -466,6 +475,20 @@ pub enum DeviceMessage {
         work_key: String,
         occurrence_id: String,
         text: String,
+    },
+    BotScheduleList {
+        id: String,
+        bot_id: String,
+    },
+    BotScheduleSet {
+        id: String,
+        bot_id: String,
+        schedule: BotSchedule,
+    },
+    BotScheduleRemove {
+        id: String,
+        bot_id: String,
+        key: String,
     },
     BotAssignmentSubmit {
         id: String,
@@ -997,6 +1020,11 @@ pub enum AssignmentState {
 
 pub fn supports_bot_assignments(hello: &Value) -> bool {
     hello["botAssignments"] == true
+}
+
+/// Whether this server offers a bot's schedules (`bot_schedule_*`).
+pub fn supports_bot_schedules(hello: &Value) -> bool {
+    hello["botSchedules"] == true
 }
 
 pub fn supports_bot_assignment_runs(hello: &Value) -> bool {
@@ -1962,6 +1990,43 @@ impl DeviceMessage {
                     work_key: activation_key(message, "workKey")?,
                     occurrence_id: activation_key(message, "occurrenceId")?,
                     text: assignment_text(message)?,
+                }
+            }
+            "bot_schedule_list" => {
+                let request_id = id(message, "id")?;
+                let bot_id = private_bot_id(message)?;
+                if message.as_object().expect("message has a type").len() != 3 {
+                    return Err("bot_schedule_list accepts only type, id and botId".into());
+                }
+                Self::BotScheduleList {
+                    id: request_id,
+                    bot_id,
+                }
+            }
+            "bot_schedule_set" => {
+                let request_id = id(message, "id")?;
+                let bot_id = private_bot_id(message)?;
+                let fields = message.as_object().expect("message has a type");
+                if fields.len() != 4 || !fields.contains_key("schedule") {
+                    return Err("bot_schedule_set accepts only type, id, botId and schedule".into());
+                }
+                Self::BotScheduleSet {
+                    id: request_id,
+                    bot_id,
+                    schedule: BotSchedule::parse(&message["schedule"])?,
+                }
+            }
+            "bot_schedule_remove" => {
+                let request_id = id(message, "id")?;
+                let bot_id = private_bot_id(message)?;
+                let fields = message.as_object().expect("message has a type");
+                if fields.len() != 4 || !fields.contains_key("key") {
+                    return Err("bot_schedule_remove accepts only type, id, botId and key".into());
+                }
+                Self::BotScheduleRemove {
+                    id: request_id,
+                    bot_id,
+                    key: activation_key(message, "key")?,
                 }
             }
             "bot_assignment_submit" | "bot_assignment_list" => {
@@ -3101,6 +3166,9 @@ pub fn error(message: &Value, reason: &str) -> Value {
                 | "bot_activation_daily_set"
                 | "bot_activation_daily_get"
                 | "bot_activation_event"
+                | "bot_schedule_list"
+                | "bot_schedule_set"
+                | "bot_schedule_remove"
                 | "bot_assignment_submit"
                 | "bot_assignment_list"
                 | "bot_assignment_start"
@@ -3165,6 +3233,75 @@ mod tests {
             (&json!(null), &json!(null))
         );
         assert_eq!(parse_hosting(&sent), Some(quiet));
+    }
+
+    #[test]
+    fn bot_schedule_requests_take_only_their_fields_and_errors_keep_the_request_id() {
+        let bot = "1234567890abcdef";
+        let schedule = json!({"key": "morning", "text": "Review the notes.",
+            "rule": {"kind": "interval", "every": 30}});
+        let list = json!({"type": "bot_schedule_list", "id": "l", "botId": bot});
+        let set =
+            json!({"type": "bot_schedule_set", "id": "s", "botId": bot, "schedule": schedule});
+        let remove =
+            json!({"type": "bot_schedule_remove", "id": "r", "botId": bot, "key": "morning"});
+        for valid in [&list, &set, &remove] {
+            assert!(DeviceMessage::parse(valid).is_ok(), "{valid}");
+        }
+        let with = |message: &Value, field: &str, value: Value| {
+            let mut message = message.clone();
+            message[field] = value;
+            message
+        };
+        let mut no_schedule = set.clone();
+        no_schedule.as_object_mut().unwrap().remove("schedule");
+        for (bad, reason) in [
+            (
+                with(&list, "key", json!("morning")),
+                "bot_schedule_list accepts only type, id and botId",
+            ),
+            (
+                with(&set, "runNow", json!(true)),
+                "bot_schedule_set accepts only type, id, botId and schedule",
+            ),
+            (
+                no_schedule,
+                "bot_schedule_set accepts only type, id, botId and schedule",
+            ),
+            (
+                with(&remove, "schedule", schedule.clone()),
+                "bot_schedule_remove accepts only type, id, botId and key",
+            ),
+            (
+                with(
+                    &set,
+                    "schedule",
+                    json!({"key": "morning", "text": "Go.",
+                    "rule": {"kind": "interval", "every": 4}}),
+                ),
+                "every must be 5 to 10080 minutes",
+            ),
+            (
+                with(&remove, "key", json!("a:b")),
+                "key must be 1 to 64 ASCII letters, digits, dots, underscores or hyphens",
+            ),
+            (
+                with(&list, "botId", json!("bot")),
+                "botId must be a private bot id",
+            ),
+        ] {
+            assert_eq!(
+                DeviceMessage::parse(&bad).err().as_deref(),
+                Some(reason),
+                "{bad}"
+            );
+            assert_eq!(
+                error(&bad, reason),
+                json!({"type": "error", "id": bad["id"], "message": reason})
+            );
+        }
+        assert!(supports_bot_schedules(&json!({"botSchedules": true})));
+        assert!(!supports_bot_schedules(&json!({"botActivations": true})));
     }
 
     #[test]

@@ -1515,6 +1515,314 @@ fn private_bot_activation_daily_reads_back_the_current_rule_per_bot() {
     assert_assignment_list(&client, &bot, &[]);
 }
 
+fn schedule_set(bot: &Value, schedule: &Value) -> Value {
+    json!({"type":"bot_schedule_set", "id":"schedule", "botId":bot, "schedule":schedule})
+}
+
+fn schedule_list(bot: &Value) -> Value {
+    json!({"type":"bot_schedule_list", "id":"schedules", "botId":bot})
+}
+
+fn schedule_remove(bot: &Value, key: &str) -> Value {
+    json!({"type":"bot_schedule_remove", "id":"unschedule", "botId":bot, "key":key})
+}
+
+fn schedule_item(key: &str, text: &str, rule: Value) -> Value {
+    json!({"key":key, "text":text, "rule":rule})
+}
+
+/// A bot's schedules as a list reads them, its `next` and `clock` checked
+/// and taken out: `next` is the rule's next 3 runs after the moment the
+/// server answered, on the machine's clock.
+fn read_schedules(client: &Connection, bot: &Value) -> Vec<Value> {
+    use pi_rpc::remote::schedule::{Rule, seed, upcoming};
+    let before = unix_now();
+    let reply = bot_request(client, &schedule_list(bot));
+    let after = unix_now();
+    let offset = reply["clock"]["utcOffsetMinutes"]
+        .as_i64()
+        .unwrap_or_default()
+        * 60;
+    let mut reply = without_clock(reply);
+    let mut schedules = reply["schedules"].take();
+    assert_eq!(
+        reply,
+        json!({"type":"bot_schedules", "id":"schedules", "botId":bot, "schedules":null})
+    );
+    let schedules = schedules.as_array_mut().unwrap();
+    for schedule in schedules.iter_mut() {
+        let next = schedule.as_object_mut().unwrap().remove("next").unwrap();
+        let rule = Rule::parse(&schedule["rule"]).unwrap();
+        let seed = seed(bot.as_str().unwrap(), schedule["key"].as_str().unwrap());
+        let expected = |from: i64| -> Value {
+            upcoming(&rule, &seed, from, 3, &|_| offset)
+                .into_iter()
+                .map(|o| json!({"at": o.at, "id": o.id}))
+                .collect()
+        };
+        assert!(
+            next == expected(before) || next == expected(after),
+            "{next} {schedule}"
+        );
+    }
+    schedules.clone()
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+/// A schedule as a set answers it, without its `next` (which a list checks).
+fn set_schedule(client: &Connection, bot: &Value, schedule: &Value) -> Value {
+    let mut reply = bot_request(client, &schedule_set(bot, schedule));
+    let mut shown = reply["schedule"].take();
+    let next = shown.as_object_mut().and_then(|shown| shown.remove("next"));
+    assert_eq!(
+        reply,
+        json!({"type":"bot_schedule", "id":"schedule", "botId":bot, "schedule":null})
+    );
+    assert_eq!(next.and_then(|next| next.as_array().map(Vec::len)), Some(3));
+    shown
+}
+
+fn shown_schedule(schedule: &Value) -> Value {
+    let mut shown = schedule.clone();
+    shown["skipped"] = json!([]);
+    shown
+}
+
+#[test]
+fn private_bot_schedules_are_set_listed_and_removed_per_bot_across_restart() {
+    let scratch = Scratch::new("schedules");
+    let (client, hello) = scratch.client_greeted();
+    assert_eq!(hello["botSchedules"], true);
+    assert!(relay::supports_bot_schedules(&hello));
+    let bot = assignment_bot(&scratch, &client);
+    let other = assignment_bot(&scratch, &client);
+    assert_eq!(read_schedules(&client, &bot), Vec::<Value>::new());
+    let morning = schedule_item(
+        "morning",
+        "Review the notes.",
+        json!({"kind":"times", "times":["03:00"], "days":[1, 2, 3, 4, 5]}),
+    );
+    let often = schedule_item(
+        "often",
+        "Check the inbox.",
+        json!({"kind":"interval", "every":90, "window":{"from":"09:00", "to":"17:00"}}),
+    );
+    assert_eq!(
+        set_schedule(&client, &bot, &morning),
+        shown_schedule(&morning)
+    );
+    assert_eq!(set_schedule(&client, &bot, &often), shown_schedule(&often));
+    // Upserted by key, in place.
+    let mut evening = morning.clone();
+    evening["text"] = json!("Review the notes again.");
+    assert_eq!(
+        set_schedule(&client, &bot, &evening),
+        shown_schedule(&evening)
+    );
+    assert_eq!(
+        read_schedules(&client, &bot),
+        [shown_schedule(&evening), shown_schedule(&often)]
+    );
+    assert_eq!(read_schedules(&client, &other), Vec::<Value>::new());
+
+    let (client, _) = restart_activation_server(&scratch, client);
+    assert_eq!(
+        read_schedules(&client, &bot),
+        [shown_schedule(&evening), shown_schedule(&often)]
+    );
+    assert_eq!(
+        bot_request(&client, &schedule_remove(&bot, "morning")),
+        json!({"type":"bot_schedule_removed", "id":"unschedule", "botId":bot, "key":"morning"})
+    );
+    assert_bot_refusal(
+        &client,
+        &schedule_remove(&bot, "morning"),
+        "private bot schedule not found",
+    );
+    assert_eq!(read_schedules(&client, &bot), [shown_schedule(&often)]);
+    // Saving one never runs it, nor does the daily rule change.
+    assert_assignment_list(&client, &bot, &[]);
+    assert_eq!(
+        read_rule(&client, &bot),
+        activation_rule(&bot, &Value::Null)
+    );
+}
+
+#[test]
+fn private_bot_schedule_refusals_store_nothing() {
+    let scratch = Scratch::new("schedules-bad");
+    let client = scratch.client();
+    let bot = assignment_bot(&scratch, &client);
+    let eight: Vec<Value> = (0..8)
+        .map(|i| {
+            let rule = json!({"kind":"times", "times":["09:00"]});
+            shown_schedule(&set_schedule(
+                &client,
+                &bot,
+                &schedule_item(&format!("s{i}"), "Do it.", rule),
+            ))
+        })
+        .collect();
+    let state = scratch
+        .0
+        .join("state")
+        .join(format!("bot-{}-schedules.json", bot.as_str().unwrap()));
+    let saved = std::fs::read(&state).unwrap();
+    let times = json!({"kind":"times", "times":["09:00"]});
+    let mut extra = schedule_set(&bot, &schedule_item("s0", "Do it.", times.clone()));
+    extra["runNow"] = json!(true);
+    let mut list_extra = schedule_list(&bot);
+    list_extra["key"] = json!("s0");
+    let missing = json!("ffffffffffffffff");
+    for (request, error) in [
+        (
+            schedule_set(&bot, &schedule_item("s8", "Do it.", times.clone())),
+            "schedules must be a list of up to 8, each with its own key",
+        ),
+        (
+            schedule_set(
+                &bot,
+                &schedule_item("s0", "Do it.", json!({"kind":"interval", "every":4})),
+            ),
+            "every must be 5 to 10080 minutes",
+        ),
+        (
+            schedule_set(
+                &bot,
+                &schedule_item("s0", "Do it.", json!({"kind":"cron", "every":5})),
+            ),
+            "rule kind must be interval, times, every_days, weekly, monthly or random",
+        ),
+        (
+            schedule_set(&bot, &json!({"key":"s0", "text":"Do it."})),
+            "schedule must contain key, text and rule",
+        ),
+        (
+            schedule_set(&bot, &schedule_item("s 0", "Do it.", times.clone())),
+            "key must be 1 to 64 ASCII letters, digits, dots, underscores or hyphens",
+        ),
+        (
+            extra,
+            "bot_schedule_set accepts only type, id, botId and schedule",
+        ),
+        (
+            list_extra,
+            "bot_schedule_list accepts only type, id and botId",
+        ),
+        (
+            schedule_remove(&bot, ""),
+            "key must be 1 to 64 ASCII letters, digits, dots, underscores or hyphens",
+        ),
+        (schedule_list(&missing), "private bot not found"),
+        (
+            schedule_set(&missing, &schedule_item("s0", "Do it.", times.clone())),
+            "private bot not found",
+        ),
+        (schedule_remove(&missing, "s0"), "private bot not found"),
+        (
+            schedule_list(&json!("not-a-bot")),
+            "botId must be a private bot id",
+        ),
+    ] {
+        assert_bot_refusal(&client, &request, error);
+        assert_eq!(std::fs::read(&state).unwrap(), saved, "{request}");
+    }
+    assert_eq!(read_schedules(&client, &bot), eight);
+    assert_assignment_list(&client, &bot, &[]);
+}
+
+#[test]
+fn private_bot_schedules_catch_up_after_an_outage_by_their_kind() {
+    let scratch = Scratch::new("schedules-late");
+    let project = scratch.0.join("project");
+    bot_launcher(&scratch);
+    std::fs::write(project.join("wrong-home"), "").unwrap();
+    let client = scratch.client();
+    let bot = assignment_bot(&scratch, &client);
+    let often = schedule_item("often", "Check.", json!({"kind":"interval", "every":5}));
+    let daily = schedule_item(
+        "daily",
+        "Notes.",
+        json!({"kind":"times", "times":["00:00"]}),
+    );
+    set_schedule(&client, &bot, &often);
+    set_schedule(&client, &bot, &daily);
+    assert_assignment_list(&client, &bot, &[]);
+    // A synthetic outage, as in the daily catch-up: only the persisted
+    // checkpoints move back, 3 days for one and 10 for the other.
+    stop_server(&scratch, client);
+    let state = scratch
+        .0
+        .join("state")
+        .join(format!("bot-{}-schedules.json", bot.as_str().unwrap()));
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    let down = unix_now();
+    record["state"]["often"]["checkpoint"] = json!(down - 3 * 86_400);
+    record["state"]["daily"]["checkpoint"] = json!(down - 10 * 86_400);
+    std::fs::write(&state, record.to_string()).unwrap();
+    let client = scratch.client();
+    let up = unix_now();
+    let assignments = bot_request(&client, &assignment_list(&bot))["assignments"].clone();
+    let ran = |key: &str| -> Vec<i64> {
+        let prefix = format!("activation:{key}:at-");
+        assignments
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| {
+                a["submissionId"]
+                    .as_str()?
+                    .strip_prefix(&prefix)?
+                    .parse()
+                    .ok()
+            })
+            .map(|minute: i64| minute * 60)
+            .collect()
+    };
+    // The interval: only its latest missed run.
+    let latest = ran("often");
+    assert_eq!(latest.len(), 1, "{assignments}");
+    assert!((down - 360..=up).contains(&latest[0]), "{latest:?}");
+    // The daily one: each missed day, at most the last 7, oldest first.
+    let days = ran("daily");
+    assert_eq!(days.len(), 7, "{assignments}");
+    assert!(
+        days.windows(2)
+            .all(|pair| (82_800..=90_000).contains(&(pair[1] - pair[0])))
+    );
+    assert!(days[6] <= up && days[6] > up - 90_000, "{days:?}");
+    assert_eq!(assignments.as_array().unwrap().len(), 8);
+    // Each was started once, and refused as in the daily catch-up.
+    let launches = || std::fs::read_to_string(project.join("bot-launches")).unwrap();
+    assert_eq!(launches(), "launch\n".repeat(8));
+    let (client, _) = restart_activation_server(&scratch, client);
+    assert_assignment_list(&client, &bot, assignments.as_array().unwrap());
+    assert_eq!(launches(), "launch\n".repeat(8));
+}
+
+#[test]
+fn private_bot_delete_removes_its_schedules() {
+    let scratch = Scratch::new("schedules-del");
+    let client = scratch.client();
+    let bot = assignment_bot(&scratch, &client);
+    let rule = json!({"kind":"interval", "every":5});
+    set_schedule(&client, &bot, &schedule_item("often", "Check.", rule));
+    let file = format!("bot-{}-schedules.json", bot.as_str().unwrap());
+    assert_eq!(bot_files(&scratch, &bot), [file]);
+    assert_eq!(
+        run_request(&client, &bot_delete_request(&bot)),
+        bot_deleted(&bot)
+    );
+    assert_eq!(bot_files(&scratch, &bot), Vec::<String>::new());
+    assert_bot_refusal(&client, &schedule_list(&bot), "private bot not found");
+}
+
 #[test]
 fn private_bot_assignments_survive_restart_and_replay_only_within_their_bot() {
     let scratch = Scratch::new("assignments-restart");

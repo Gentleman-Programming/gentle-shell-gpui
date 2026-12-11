@@ -1517,6 +1517,7 @@ impl Server {
             hello["botAssignmentReplies"] = json!(true);
             hello["botAssignmentRuns"] = json!(true);
             hello["botActivations"] = json!(true);
+            hello["botSchedules"] = json!(true);
             hello["botDelete"] = json!(true);
             if self.state.lock().unwrap().has_idle_worker() {
                 hello["idleTimeout"] = json!(true);
@@ -2163,6 +2164,50 @@ impl Server {
                 self.start_activated(&bot_id, &assignment.id);
                 Ok(Some(
                     json!({"type":"bot_activation_queued", "id":id, "assignment":assignment}),
+                ))
+            }
+            DeviceMessage::BotScheduleList { id, bot_id } => {
+                owner("read private bot schedules")?;
+                let entries = {
+                    let _write = self.assignment_writes.lock().unwrap();
+                    schedules::list(&self.paths, &bot_id)?
+                };
+                // Their next runs and the machine's clock, as it reads them now.
+                let clock = activations::Clock::now();
+                let now = i64::try_from(clock.secs).unwrap_or(i64::MAX);
+                let shown: Vec<Value> = entries
+                    .iter()
+                    .map(|entry| entry.wire(&bot_id, now, &activations::offset_at))
+                    .collect();
+                Ok(Some(
+                    json!({"type":"bot_schedules", "id":id, "botId":bot_id, "schedules":shown,
+                        "clock":clock.wire()}),
+                ))
+            }
+            DeviceMessage::BotScheduleSet {
+                id,
+                bot_id,
+                schedule,
+            } => {
+                owner("configure private bot schedules")?;
+                let now = i64::try_from(activations::Clock::now().secs).unwrap_or(i64::MAX);
+                let entry = {
+                    let _write = self.assignment_writes.lock().unwrap();
+                    schedules::set(&self.paths, &bot_id, schedule, now)?
+                };
+                let shown = entry.wire(&bot_id, now, &activations::offset_at);
+                Ok(Some(
+                    json!({"type":"bot_schedule", "id":id, "botId":bot_id, "schedule":shown}),
+                ))
+            }
+            DeviceMessage::BotScheduleRemove { id, bot_id, key } => {
+                owner("remove a private bot schedule")?;
+                {
+                    let _write = self.assignment_writes.lock().unwrap();
+                    schedules::remove(&self.paths, &bot_id, &key)?;
+                }
+                Ok(Some(
+                    json!({"type":"bot_schedule_removed", "id":id, "botId":bot_id, "key":key}),
                 ))
             }
             DeviceMessage::BotAssignmentSubmit {
@@ -4341,6 +4386,45 @@ mod tests {
         }
         let (client, hello, task) = join(&server, Via::Tailnet { owner: true });
         assert_eq!(hello["botActivations"], true);
+        drop(client);
+        task.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_bot_schedules_are_for_the_machine_owner() {
+        let server = test_server("schedules-via", None);
+        let bot = "1234567890abcdef";
+        let list = json!({"type":"bot_schedule_list", "id":"list", "botId":bot});
+        let set = json!({"type":"bot_schedule_set", "id":"set", "botId":bot,
+            "schedule":{"key":"often", "text":"Check.", "rule":{"kind":"interval", "every":5}}});
+        let remove = json!({"type":"bot_schedule_remove", "id":"remove", "botId":bot,
+            "key":"often"});
+        for (via, refusal) in [
+            (Via::Paired, "a paired device may not"),
+            (
+                Via::Tailnet { owner: false },
+                "only this machine's owner may",
+            ),
+        ] {
+            let (client, hello, task) = join(&server, via);
+            assert!(hello.get("botSchedules").is_none());
+            for (request, action) in [
+                (&list, "read private bot schedules"),
+                (&set, "configure private bot schedules"),
+                (&remove, "remove a private bot schedule"),
+            ] {
+                client.send(request).unwrap();
+                assert_eq!(
+                    plain::first_message(&client, HELLO_DEADLINE).unwrap(),
+                    json!({"type":"error", "id":request["id"], "message":format!("{refusal} {action}")})
+                );
+            }
+            drop(client);
+            task.join().unwrap();
+        }
+        let (client, hello, task) = join(&server, Via::Tailnet { owner: true });
+        assert_eq!(hello["botSchedules"], true);
         drop(client);
         task.join().unwrap();
     }
