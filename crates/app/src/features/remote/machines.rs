@@ -46,6 +46,7 @@ use pi_rpc::remote::relay::{
     self as wire, BOT_ASSIGNMENT_LIMIT, BotAssignment, BotDailyActivation, BotDefinition, BotReply,
     BotSpec, DeviceMessage, MachineClock, MachineList, SessionInfo,
 };
+use pi_rpc::remote::schedule::BotSchedule;
 use pi_rpc::remote::{Connection, Execs, Identity, PairingLink, RemoteSession, plain};
 use serde_json::{Value, json};
 
@@ -114,6 +115,8 @@ pub struct Machine {
     activations_supported: bool,
     delete_supported: bool,
     daily: HashMap<String, BotDaily>,
+    schedules_supported: bool,
+    schedules: HashMap<String, BotSchedules>,
     /// Counts the session lists it sent, so a view can tell its sessions
     /// changed since it last read what bots do.
     sessions_listed: u64,
@@ -495,6 +498,84 @@ impl BotDaily {
     }
 }
 
+/// A bot's schedules as its server last listed them, and the one request
+/// (a read or a change) waiting for an answer.
+#[derive(Default)]
+pub(crate) struct BotSchedules {
+    /// `None` until the first list answer.
+    pub(crate) list: Option<Vec<ListedSchedule>>,
+    /// The machine's clock as its last list answer reported it.
+    pub(crate) clock: Option<MachineClock>,
+    request: Option<String>,
+    pub(crate) refused: Option<String>,
+    /// How many changes its server confirmed, so an editor can tell its
+    /// own went through.
+    pub(crate) changed: u64,
+}
+
+impl BotSchedules {
+    pub(crate) fn is_pending(&self) -> bool {
+        self.request.is_some()
+    }
+}
+
+/// One of a bot's schedules as its server lists it: the schedule, its next
+/// runs, its recent skips and what stops it, if anything does.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ListedSchedule {
+    pub(crate) schedule: BotSchedule,
+    /// Unix seconds, soonest first.
+    pub(crate) next: Vec<i64>,
+    /// How many runs it skipped lately, and why the latest was.
+    pub(crate) skipped: usize,
+    pub(crate) last_skip: Option<String>,
+    pub(crate) error: Option<String>,
+}
+
+impl ListedSchedule {
+    /// A listed schedule, `None` when it isn't one: what the server adds
+    /// beside the schedule may be missing (as `null`), never malformed.
+    fn parse(item: &Value) -> Option<Self> {
+        let fields = item.as_object()?;
+        let schedule = ["key", "text", "rule"]
+            .iter()
+            .map(|field| Some((field.to_string(), fields.get(*field)?.clone())))
+            .collect::<Option<serde_json::Map<_, _>>>()?;
+        let schedule = BotSchedule::parse(&Value::Object(schedule)).ok()?;
+        let list = |field: &str| match fields.get(field) {
+            None | Some(Value::Null) => Some(Vec::new()),
+            Some(items) => items.as_array().cloned(),
+        };
+        let next = (list("next")?.iter())
+            .map(|run| run["at"].as_i64())
+            .collect::<Option<Vec<_>>>()?;
+        let skipped = list("skipped")?;
+        let last_skip = match skipped.last() {
+            Some(skip) => Some(skip["reason"].as_str()?.to_owned()),
+            None => None,
+        };
+        let error = match fields.get("error") {
+            None | Some(Value::Null) => None,
+            Some(error) => Some(error["message"].as_str()?.to_owned()),
+        };
+        Some(Self {
+            schedule,
+            next,
+            skipped: skipped.len(),
+            last_skip,
+            error,
+        })
+    }
+}
+
+/// A change to one of a bot's schedules.
+pub(crate) enum ScheduleChange {
+    /// Add it, or replace the one with its key.
+    Set(BotSchedule),
+    /// Remove the one with this key.
+    Remove(String),
+}
+
 pub(crate) enum BotCreateError {
     Unavailable,
     Busy,
@@ -585,9 +666,20 @@ impl Machine {
         self.daily.get(bot)
     }
 
+    /// Whether its server keeps a bot's schedules: the owner's connection
+    /// says so in its `hello` (`botSchedules`).
+    pub(crate) fn schedules_online(&self) -> bool {
+        self.bots_online() && self.schedules_supported
+    }
+
+    pub(crate) fn bot_schedules(&self, bot: &str) -> Option<&BotSchedules> {
+        self.schedules.get(bot)
+    }
+
     fn reset_assignment_connection(&mut self) {
         self.assignment_runs.clear();
         self.daily.clear();
+        self.schedules.clear();
         for state in self.assignments.values_mut() {
             state.reset_connection();
         }
@@ -682,6 +774,8 @@ impl Machine {
             activations_supported: false,
             delete_supported: false,
             daily: HashMap::new(),
+            schedules_supported: false,
+            schedules: HashMap::new(),
             sessions_listed: 0,
             terminals: None,
             terminals_error: None,
@@ -1020,6 +1114,7 @@ fn receive_bot_deleted(fingerprint: &str, message: &Value, cx: &mut App) -> bool
         machine.assignments.remove(&bot);
         machine.assignment_runs.remove(&bot);
         machine.daily.remove(&bot);
+        machine.schedules.remove(&bot);
         // The list as the server has it now, in case another client changed it.
         machine.bots.listing = None;
         refresh_bots(fingerprint, cx);
@@ -1304,6 +1399,121 @@ fn receive_bot_daily(fingerprint: &str, message: &Value, cx: &mut App) -> bool {
         return false;
     }
     state.request = None;
+    cx.refresh_windows();
+    true
+}
+
+/// Read the bot's schedules (`change` is `None`), or change one. Once its
+/// server confirms a change, the list is read again.
+pub(crate) fn request_bot_schedules(
+    fingerprint: &str,
+    bot: &str,
+    change: Option<ScheduleChange>,
+    cx: &mut App,
+) -> Result<(), &'static str> {
+    let machine = machine(fingerprint, cx)
+        .filter(|m| {
+            m.schedules_online()
+                && m.bots
+                    .listed
+                    .as_ref()
+                    .is_some_and(|bots| bots.iter().any(|b| b.id == bot))
+        })
+        .ok_or("bots.schedules.unavailable")?;
+    let state = machine.schedules.entry(bot.to_owned()).or_default();
+    // A read on its way brings the list anyway; a change waits its turn.
+    if state.is_pending() {
+        return match change {
+            None => Ok(()),
+            Some(_) => Err("bots.schedules.busy"),
+        };
+    }
+    let id = bot_request_id();
+    let request = match change {
+        None => json!({"type": "bot_schedule_list", "id": id, "botId": bot}),
+        Some(ScheduleChange::Set(schedule)) => {
+            json!({"type": "bot_schedule_set", "id": id, "botId": bot, "schedule": schedule})
+        }
+        Some(ScheduleChange::Remove(key)) => {
+            json!({"type": "bot_schedule_remove", "id": id, "botId": bot, "key": key})
+        }
+    };
+    DeviceMessage::parse(&request).map_err(|_| "bots.schedules.unavailable")?;
+    machine
+        .connection
+        .as_ref()
+        .unwrap()
+        .send(&request)
+        .map_err(|_| "bots.not_sent")?;
+    state.request = Some(id);
+    state.refused = None;
+    cx.refresh_windows();
+    Ok(())
+}
+
+fn receive_bot_schedules(fingerprint: &str, message: &Value, cx: &mut App) -> bool {
+    let Some(id) = message["id"].as_str() else {
+        return false;
+    };
+    let Some(machine) = machine(fingerprint, cx).filter(|m| m.schedules_online()) else {
+        return false;
+    };
+    let Some((bot, state)) = machine
+        .schedules
+        .iter_mut()
+        .find(|(_, state)| state.request.as_deref() == Some(id))
+    else {
+        return false;
+    };
+    let bot = bot.clone();
+    let ours = message["botId"].as_str() == Some(bot.as_str());
+    let mut changed = false;
+    match message["type"].as_str() {
+        Some("error") => {
+            let Some(why) = message["message"].as_str() else {
+                return false;
+            };
+            state.refused = Some(why.to_owned());
+        }
+        Some("bot_schedules") if ours => {
+            let Some(items) = message["schedules"].as_array() else {
+                return false;
+            };
+            // One the server lists that isn't valid here is left out, not the list.
+            state.list = Some(items.iter().filter_map(ListedSchedule::parse).collect());
+            if let Some(clock) = MachineClock::parse(&message["clock"]) {
+                state.clock = Some(clock);
+            }
+        }
+        Some("bot_schedule") if ours => {
+            // Shown at once; the list read next brings what the server has.
+            if let (Some(list), Some(saved)) = (
+                state.list.as_mut(),
+                ListedSchedule::parse(&message["schedule"]),
+            ) {
+                match list
+                    .iter_mut()
+                    .find(|s| s.schedule.key == saved.schedule.key)
+                {
+                    Some(listed) => *listed = saved,
+                    None => list.push(saved),
+                }
+            }
+            changed = true;
+        }
+        Some("bot_schedule_removed") if ours => {
+            if let (Some(list), Some(key)) = (state.list.as_mut(), message["key"].as_str()) {
+                list.retain(|s| s.schedule.key != key);
+            }
+            changed = true;
+        }
+        _ => return false,
+    }
+    state.request = None;
+    if changed {
+        state.changed += 1;
+        let _ = request_bot_schedules(fingerprint, &bot, None, cx);
+    }
     cx.refresh_windows();
     true
 }
@@ -1867,9 +2077,13 @@ async fn serve(
                     matches!(kind, Some("bot_assignments" | "bot_assignment_submitted"));
                 let run = kind == Some("bot_assignment_run");
                 let daily = kind == Some("bot_activation_daily");
+                let schedule = matches!(
+                    kind,
+                    Some("bot_schedules" | "bot_schedule" | "bot_schedule_removed")
+                );
                 let idle_timeout = kind == Some("idle_timeout");
                 let error = kind == Some("error");
-                if (assignment || run || daily || idle_timeout || error)
+                if (assignment || run || daily || schedule || idle_timeout || error)
                     && is_current_connection(fingerprint, source, cx)
                 {
                     if (idle_timeout || error) && receive_idle_timeout(fingerprint, &message, cx) {
@@ -1885,8 +2099,11 @@ async fn serve(
                     if (daily || error) && receive_bot_daily(fingerprint, &message, cx) {
                         return;
                     }
+                    if (schedule || error) && receive_bot_schedules(fingerprint, &message, cx) {
+                        return;
+                    }
                 }
-                if !assignment && !run && !daily {
+                if !assignment && !run && !daily && !schedule {
                     route(fingerprint, &message, cx);
                 }
             });
@@ -1973,6 +2190,7 @@ fn attached(
     machine.runs_supported = wire::supports_bot_assignment_runs(hello);
     machine.activations_supported = hello["botActivations"] == true;
     machine.delete_supported = wire::supports_bot_delete(hello);
+    machine.schedules_supported = wire::supports_bot_schedules(hello);
     machine.reset_assignment_connection();
     machine.state = State::Connected;
     machine.last_seen = None;
@@ -2706,6 +2924,8 @@ fn unreached(saved: Saved, state: State) -> Machine {
         activations_supported: false,
         delete_supported: false,
         daily: HashMap::new(),
+        schedules_supported: false,
+        schedules: HashMap::new(),
         sessions_listed: 0,
         terminals: None,
         terminals_error: None,
