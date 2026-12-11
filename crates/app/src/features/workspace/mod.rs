@@ -827,6 +827,10 @@ impl Workspace {
             ),
             // Back from a terminal where Gentle Shell may have been updated.
             cx.observe_window_activation(window, |this, window, cx| this.check_shell(window, cx)),
+            // The system turned light or dark: Auto follows it.
+            cx.observe_window_appearance(window, |_, window, cx| {
+                crate::shared::themes::follow_system(window.appearance(), cx)
+            }),
         ];
         lifecycle.push(
             cx.subscribe_in(&tab_search, window, |_, _, _: &InputEvent, _, cx| {
