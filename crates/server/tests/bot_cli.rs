@@ -499,29 +499,46 @@ fn bot_assign_start_failure_names_the_submission_and_a_retry_records_it_once() {
     );
 }
 
-/// A stand-in for the server on `scratch`'s endpoint, for one connection:
-/// it greets with `hello`, answers each request with what `answer` gives,
-/// and closes the connection when it gives nothing.
+/// A stand-in for the server on `scratch`'s endpoint, for `connections`
+/// connections one after another: it greets each with `hello`, answers
+/// each request with what `answer` gives, and closes the connection when it
+/// gives nothing. A connection that doesn't come within 20 seconds fails
+/// the test when it joins the stand-in.
 fn stand_in(
     scratch: &Scratch,
+    connections: usize,
     hello: Value,
     answer: impl Fn(&Value) -> Option<Value> + Send + 'static,
 ) -> std::thread::JoinHandle<()> {
     let state = scratch.0.join("state");
     std::fs::create_dir_all(&state).unwrap();
     let listener = UnixListener::bind(state.join("server.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
     std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
-        let mut out = stream;
-        let greeting: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
-        assert_eq!(greeting["type"], "hello");
-        writeln!(out, "{hello}").unwrap();
-        for line in lines {
-            let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
-            match answer(&request) {
-                Some(answer) => writeln!(out, "{answer}").unwrap(),
-                None => return,
+        for _ in 0..connections {
+            let until = Instant::now() + Duration::from_secs(20);
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < until, "the command never connected");
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let mut out = stream;
+            let greeting: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            assert_eq!(greeting["type"], "hello");
+            writeln!(out, "{hello}").unwrap();
+            for line in lines {
+                let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                match answer(&request) {
+                    Some(answer) => writeln!(out, "{answer}").unwrap(),
+                    None => break,
+                }
             }
         }
     })
@@ -535,7 +552,7 @@ const STAND_IN_ASSIGNMENT: &str = "fedcba9876543210";
 fn records_then_closes(scratch: &Scratch) -> std::thread::JoinHandle<()> {
     let hello = json!({"type": "hello", "version": 1, "botAssignments": true,
         "botAssignmentRuns": true});
-    stand_in(scratch, hello, |request| {
+    stand_in(scratch, 1, hello, |request| {
         (request["type"] == "bot_assignment_submit").then(|| {
             json!({"type": "bot_assignment_submitted", "id": request["id"], "assignment": {
                 "id": STAND_IN_ASSIGNMENT, "botId": STAND_IN_BOT,
@@ -1004,6 +1021,118 @@ fn bot_schedule_list_shows_each_schedule_on_a_line_and_remove_takes_it_out() {
         &["bot", "schedule", "list"],
         "usage: gentle-shell-server bot schedule list <bot id> [--json]",
     );
+}
+
+/// A schedule this version can't read (a newer server's rule): `--json`
+/// prints the server's answer as it is; the human list shows the others,
+/// names it, and fails; a set the server saved succeeds with a note.
+#[test]
+fn a_schedule_this_version_cannot_read_is_printed_as_json_and_named_otherwise() {
+    let scratch = Scratch::new("newer");
+    // 2026-12-11 09:00 UTC.
+    let at = 1_796_979_600;
+    let known = json!({"key": "morning", "text": "Review.",
+        "rule": {"kind": "times", "times": ["09:00"]},
+        "next": [{"at": at, "id": format!("at-{}", at / 60)}], "skipped": [], "error": null});
+    let newer = json!({"key": "later", "text": "Later.",
+        "rule": {"kind": "cron", "expression": "0 9 * * *"},
+        "next": [], "skipped": [], "error": null});
+    let listed = json!({"type": "bot_schedules", "botId": STAND_IN_BOT,
+        "schedules": [known, newer.clone()], "clock": {"time": "08:00", "utcOffsetMinutes": 0}});
+    let saved = json!({"type": "bot_schedule", "botId": STAND_IN_BOT, "schedule": newer});
+    let hello = json!({"type": "hello", "version": 1, "botSchedules": true});
+    let answers = (listed.clone(), saved);
+    let server = stand_in(&scratch, 3, hello, move |request| {
+        let mut answer = match request["type"].as_str() {
+            Some("bot_schedule_list") => answers.0.clone(),
+            Some("bot_schedule_set") => answers.1.clone(),
+            _ => return None,
+        };
+        answer["id"] = request["id"].clone();
+        Some(answer)
+    });
+    let mut expected = listed;
+    expected["id"] = json!("cli-1");
+    assert_eq!(
+        scratch.json(&["bot", "schedule", "list", STAND_IN_BOT, "--json"]),
+        expected
+    );
+    assert_eq!(
+        scratch.run(&["bot", "schedule", "list", STAND_IN_BOT]),
+        (
+            1,
+            format!(
+                "morning  at 09:00  next {}  Review.\nlater  can't be shown here; --json prints \
+                 it\n",
+                local_text(at)
+            ),
+            "gentle-shell-server: 1 of 2 schedules can't be shown here (a newer server's \
+             rule?); --json prints them as the server sent them\n"
+                .to_string()
+        )
+    );
+    assert_eq!(
+        scratch.run(&[
+            "bot",
+            "schedule",
+            "set",
+            STAND_IN_BOT,
+            "--key",
+            "later",
+            "--text",
+            "Later.",
+            "--at",
+            "09:00"
+        ]),
+        (
+            0,
+            "saved schedule later\n".to_string(),
+            "gentle-shell-server: the schedule is saved, but it can't be shown here; --json \
+             prints it\n"
+                .to_string()
+        )
+    );
+    server.join().unwrap();
+}
+
+/// A server whose `hello` lacks `botSchedules` gets no schedule request:
+/// each command says to restart it.
+#[test]
+fn bot_schedule_commands_need_a_server_that_offers_schedules() {
+    let scratch = Scratch::new("older");
+    let hello = json!({"type": "hello", "version": 1, "botDefinitions": true,
+        "botActivations": true});
+    let server = stand_in(&scratch, 3, hello, |request| panic!("sent {request}"));
+    let restart = |what: &str| {
+        format!(
+            "the server running here can't {what} (its hello has no botSchedules); restart it \
+             to run this version: `gentle-shell-server stop`, then `gentle-shell-server start`"
+        )
+    };
+    scratch.refused(
+        &["bot", "schedule", "list", STAND_IN_BOT],
+        &restart("list private bot schedules"),
+    );
+    scratch.refused(
+        &[
+            "bot",
+            "schedule",
+            "set",
+            STAND_IN_BOT,
+            "--key",
+            "k",
+            "--text",
+            "Go.",
+            "--at",
+            "09:00",
+        ],
+        &restart("keep private bot schedules"),
+    );
+    scratch.refused(
+        &["bot", "schedule", "remove", STAND_IN_BOT, "k"],
+        &restart("remove private bot schedules"),
+    );
+    server.join().unwrap();
 }
 
 /// The session list the bot commands sit beside answers as before.

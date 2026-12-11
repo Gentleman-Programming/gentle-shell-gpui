@@ -699,23 +699,38 @@ fn schedule_list(paths: &Paths, args: &Args) -> Result<()> {
     let mut owner = Owner::join(paths)?;
     owner.offers("botSchedules", "list private bot schedules")?;
     let request = json!({"type": "bot_schedule_list", "id": owner.id(), "botId": bot});
+    // Its type, id and bot checked by `ask`; the schedules as they are,
+    // which a newer server may write in a way this version can't read.
     let answer = owner.ask(&request, "bot_schedules")?;
-    let schedules = answer["schedules"]
-        .as_array()
-        .ok_or_else(|| anyhow!("the server sent an invalid schedule list"))?;
-    let lines = schedules
-        .iter()
-        .map(|shown| schedule_lines(shown, &activations::offset_at))
-        .collect::<Result<Vec<_>>>()?;
     if args.has("--json") {
         print_json(&answer);
         return Ok(());
     }
+    let schedules = answer["schedules"]
+        .as_array()
+        .ok_or_else(|| anyhow!("the server sent an invalid schedule list"))?;
     if schedules.is_empty() {
         println!("no schedules");
     }
-    for line in lines.concat() {
-        println!("{line}");
+    // Each that can be shown is, and each that can't is named; then the
+    // command fails, as the list is not all there.
+    let mut unshown = 0;
+    for shown in schedules {
+        match schedule_lines(shown, &activations::offset_at) {
+            Ok(lines) => lines.iter().for_each(|line| println!("{line}")),
+            Err(_) => {
+                unshown += 1;
+                let key = shown["key"].as_str().unwrap_or("?");
+                println!("{key}  can't be shown here; --json prints it");
+            }
+        }
+    }
+    if unshown > 0 {
+        bail!(
+            "{unshown} of {} schedules can't be shown here (a newer server's rule?); --json \
+             prints them as the server sent them",
+            schedules.len()
+        );
     }
     Ok(())
 }
@@ -723,7 +738,7 @@ fn schedule_list(paths: &Paths, args: &Args) -> Result<()> {
 fn schedule_set(paths: &Paths, args: &Args) -> Result<()> {
     let bot = &args.positional[0];
     // Before a text or rule file (or stdin) is read.
-    let source = rule_source(args)?;
+    let source = check_set_args(args)?;
     let key = args.value("--key").unwrap_or_default();
     let text = args.text("--text", "--text-file", SCHEDULE_SET)?;
     let rule = rule(args, source)?;
@@ -735,13 +750,20 @@ fn schedule_set(paths: &Paths, args: &Args) -> Result<()> {
     let request = json!({"type": "bot_schedule_set", "id": owner.id(), "botId": bot,
         "schedule": schedule});
     let answer = owner.ask(&request, "bot_schedule")?;
-    let lines = schedule_lines(&answer["schedule"], &activations::offset_at)?;
     if args.has("--json") {
         print_json(&answer);
         return Ok(());
     }
-    for line in lines {
-        println!("{line}");
+    // Saved, whether or not this version can show what the server answered.
+    match schedule_lines(&answer["schedule"], &activations::offset_at) {
+        Ok(lines) => lines.iter().for_each(|line| println!("{line}")),
+        Err(_) => {
+            println!("saved schedule {key}");
+            eprintln!(
+                "gentle-shell-server: the schedule is saved, but it can't be shown here; --json \
+                 prints it"
+            );
+        }
     }
     Ok(())
 }
@@ -761,9 +783,11 @@ fn schedule_remove(paths: &Paths, args: &Args) -> Result<()> {
     Ok(())
 }
 
-/// The one rule source `schedule set` was given, its shortcut's options
-/// complete and nothing else, with a key and one text; stdin at most once.
-fn rule_source(args: &Args) -> Result<&'static str> {
+/// Check every argument of `schedule set` that can be checked before any
+/// input is read: a key, one text, exactly one rule source with its
+/// shortcut's options complete and nothing else, and stdin at most once.
+/// The rule source given.
+fn check_set_args(args: &Args) -> Result<&'static str> {
     let given = |name: &str| args.value(name).is_some();
     let sources: Vec<&'static str> = RULE_SOURCES
         .into_iter()
@@ -813,39 +837,50 @@ fn rule(args: &Args, source: &str) -> Result<Value> {
     let list = |name: &str| value(name).split(',').map(str::trim).collect::<Vec<_>>();
     let times = json!(list("--at"));
     let days = json!(list("--days").into_iter().map(number).collect::<Vec<_>>());
-    let window = json!({"from": value("--from"), "to": value("--to")});
-    let mut rule = match source {
-        "--every" => json!({"kind": "interval", "every": minutes(value(source))?}),
-        "--at" => json!({"kind": "times", "times": times}),
+    // The kinds whose days are optional.
+    let some_days = |mut rule: Value| {
+        if args.value("--days").is_some() {
+            rule["days"] = days.clone();
+        }
+        rule
+    };
+    let rule = match source {
+        "--every" => {
+            let mut rule = json!({"kind": "interval", "every": minutes(value(source))?});
+            // Its window: both ends, or the one given for the rule to refuse.
+            let ends: serde_json::Map<String, Value> = [("from", "--from"), ("to", "--to")]
+                .into_iter()
+                .filter_map(|(end, name)| Some((end.to_string(), json!(args.value(name)?))))
+                .collect();
+            if !ends.is_empty() {
+                rule["window"] = ends.into();
+            }
+            some_days(rule)
+        }
+        "--at" => some_days(json!({"kind": "times", "times": times})),
         "--every-days" => json!({"kind": "every_days", "every": number(value(source)),
             "from": value("--start"), "times": times}),
         "--weekly" => json!({"kind": "weekly", "every": number(value(source)), "days": days,
             "times": times, "from": value("--start")}),
-        "--monthly" => json!({"kind": "monthly", "on": month_day(value(source))?,
-            "times": times}),
-        _ => json!({"kind": "random", "window": window, "count": number(value(source))}),
-    };
-    // An interval's window: both ends, or the one given for the rule to refuse.
-    if source == "--every" {
-        let ends: serde_json::Map<String, Value> = [("from", "--from"), ("to", "--to")]
-            .into_iter()
-            .filter_map(|(end, name)| Some((end.to_string(), json!(args.value(name)?))))
-            .collect();
-        if !ends.is_empty() {
-            rule["window"] = ends.into();
+        "--monthly" => {
+            let on = month_day(value(source))?;
+            let mut rule = json!({"kind": "monthly", "on": on, "times": times});
+            // Its cycle: both, or the one given for the rule to refuse.
+            if let Some(months) = args.value("--months") {
+                rule["every"] = number(months);
+            }
+            if let Some(start) = args.value("--start") {
+                rule["from"] = json!(start);
+            }
+            rule
         }
-    }
-    if source != "--weekly" && args.value("--days").is_some() {
-        rule["days"] = days;
-    }
-    if let Some(months) = args.value("--months") {
-        rule["every"] = number(months);
-    }
-    if source == "--monthly"
-        && let Some(start) = args.value("--start")
-    {
-        rule["from"] = json!(start);
-    }
+        "--random" => {
+            let window = json!({"from": value("--from"), "to": value("--to")});
+            some_days(json!({"kind": "random", "window": window,
+                "count": number(value(source))}))
+        }
+        other => unreachable!("check_set_args gives a rule source, not {other}"),
+    };
     Ok(rule)
 }
 
