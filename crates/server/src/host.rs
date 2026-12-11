@@ -1920,9 +1920,11 @@ impl Server {
                 i64::try_from(clock.secs).unwrap_or(i64::MAX),
                 &activations::offset_at,
                 &mut queued,
-                &running,
-                &self.busy_assignment(&launching),
-                &mut self.schedule_halts.lock().unwrap(),
+                schedules::Host {
+                    running: &running,
+                    busy: &self.busy_assignment(&launching),
+                    halts: &mut self.schedule_halts.lock().unwrap(),
+                },
             ) {
                 eprintln!("could not reconcile schedules for bot {}: {error}", bot.id);
             }
@@ -2120,6 +2122,7 @@ impl Server {
                         "could not list the state folder to clean up deleted private bot {bot_id}: {error:#}"
                     ),
                 }
+                self.schedule_halts.lock().unwrap().forget_bot(&bot_id);
                 Ok(Some(wire::bot_deleted(&id, &bot_id)))
             }
             DeviceMessage::BotActivationDailySet { id, bot_id, daily } => {
@@ -2203,11 +2206,14 @@ impl Server {
                 let now = i64::try_from(activations::Clock::now().secs).unwrap_or(i64::MAX);
                 let entry = {
                     let _write = self.assignment_writes.lock().unwrap();
-                    let mut entry = schedules::set(&self.paths, &bot_id, schedule, now)?;
-                    self.schedule_halts
-                        .lock()
-                        .unwrap()
-                        .show(&bot_id, &mut entry);
+                    let (mut entry, restarted) =
+                        schedules::set(&self.paths, &bot_id, schedule, now)?;
+                    let mut halts = self.schedule_halts.lock().unwrap();
+                    // A new rule starts over; a new text alone keeps what stops it.
+                    if restarted {
+                        halts.forget(&bot_id, &entry.schedule.key);
+                    }
+                    halts.show(&bot_id, &mut entry);
                     entry
                 };
                 let shown = entry.wire(&bot_id, now, &activations::offset_at);
@@ -4471,9 +4477,11 @@ mod tests {
                 start + hours * 3600,
                 &|_| 0,
                 &mut queued,
-                &server.running_assignment(&launching),
-                &server.busy_assignment(&launching),
-                &mut server.schedule_halts.lock().unwrap(),
+                schedules::Host {
+                    running: &server.running_assignment(&launching),
+                    busy: &server.busy_assignment(&launching),
+                    halts: &mut server.schedule_halts.lock().unwrap(),
+                },
             );
             assert_eq!(errors, Vec::<String>::new());
             queued
@@ -4514,6 +4522,158 @@ mod tests {
         let ran = format!("activation:often:at-{}", (start + 4 * 3600) / 60);
         assert_eq!(pass(4), [ran]);
         let _ = std::fs::remove_dir_all(&server.paths.dir);
+    }
+
+    /// A server whose bot's schedule `often` (hourly) was stopped by a pass
+    /// that could neither queue its run nor save what stopped it (its state
+    /// folder read-only), with the owner's connection; `None` as root, whom
+    /// a read-only folder doesn't stop.
+    #[cfg(unix)]
+    struct Halted {
+        server: Arc<Server>,
+        bot: String,
+        client: Option<Connection>,
+        task: Option<std::thread::JoinHandle<()>>,
+        /// What the schedule's `error` reads while it is halted.
+        halt: Value,
+    }
+
+    #[cfg(unix)]
+    impl Halted {
+        fn new(name: &str) -> Option<Self> {
+            use std::os::unix::fs::PermissionsExt as _;
+            // SAFETY: `geteuid` only reads the process's credentials.
+            if unsafe { libc::geteuid() } == 0 {
+                eprintln!("skipped: root writes to a read-only folder");
+                return None;
+            }
+            let server = test_server(name, None);
+            let _ = std::fs::remove_dir_all(&server.paths.dir);
+            server.paths.create().unwrap();
+            let spec = pi_rpc::remote::relay::BotSpec {
+                name: "Notes".into(),
+                instructions: "Summarize notes.".into(),
+                cwd: server.paths.dir.to_str().unwrap().into(),
+            };
+            let bot = crate::bots::create(&server.paths.bots(), spec).unwrap().id;
+            let (client, _, task) = join(&server, Via::Local);
+            let mut halted = Self {
+                server,
+                bot,
+                client: Some(client),
+                task: Some(task),
+                halt: Value::Null,
+            };
+            assert_eq!(halted.set("Check.", 60), Value::Null);
+            let mode = |mode| std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&halted.server.paths.dir, mode(0o500)).unwrap();
+            let now = i64::try_from(activations::Clock::now().secs).unwrap();
+            let errors = {
+                let launching = halted.server.assignment_writes.lock().unwrap();
+                let mut queued = Vec::new();
+                schedules::reconcile(
+                    &halted.server.paths,
+                    &halted.bot,
+                    now + 2 * 3600,
+                    &|_| 0,
+                    &mut queued,
+                    schedules::Host {
+                        running: &halted.server.running_assignment(&launching),
+                        busy: &halted.server.busy_assignment(&launching),
+                        halts: &mut halted.server.schedule_halts.lock().unwrap(),
+                    },
+                )
+            };
+            std::fs::set_permissions(&halted.server.paths.dir, mode(0o700)).unwrap();
+            assert_eq!(errors.len(), 2, "{errors:?}");
+            halted.halt = json!({"at": now + 2 * 3600,
+                "message": "could not save private bot assignment"});
+            assert_eq!(halted.listed(), halted.halt);
+            Some(halted)
+        }
+
+        fn ask(&self, request: Value) -> Value {
+            let client = self.client.as_ref().unwrap();
+            client.send(&request).unwrap();
+            plain::first_message(client, HELLO_DEADLINE).unwrap()
+        }
+
+        /// Set `often` with `text`, every `minutes`; the `error` answered.
+        fn set(&self, text: &str, minutes: u32) -> Value {
+            let schedule = json!({"key":"often", "text":text,
+                "rule":{"kind":"interval", "every":minutes}});
+            let answer = self.ask(json!({"type":"bot_schedule_set", "id":"set",
+                "botId":self.bot, "schedule":schedule}));
+            assert_eq!(answer["type"], "bot_schedule", "{answer}");
+            answer["schedule"]["error"].clone()
+        }
+
+        /// The `error` a list shows for `often`.
+        fn listed(&self) -> Value {
+            let answer =
+                self.ask(json!({"type":"bot_schedule_list", "id":"list", "botId":self.bot}));
+            assert_eq!(answer["schedules"][0]["key"], "often", "{answer}");
+            answer["schedules"][0]["error"].clone()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Halted {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt as _;
+            let writable = std::fs::Permissions::from_mode(0o700);
+            let _ = std::fs::set_permissions(&self.server.paths.dir, writable);
+            drop(self.client.take());
+            if let Some(task) = self.task.take() {
+                let _ = task.join();
+            }
+            let _ = std::fs::remove_dir_all(&self.server.paths.dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rule_changed_and_back_does_not_bring_back_an_old_unsaved_halt() {
+        let Some(halted) = Halted::new("halt-back") else {
+            return;
+        };
+        assert_eq!(halted.set("Check.", 30), Value::Null);
+        assert_eq!(halted.set("Check.", 60), Value::Null);
+        assert_eq!(halted.listed(), Value::Null);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_text_edit_keeps_an_unsaved_halt() {
+        let Some(halted) = Halted::new("halt-text") else {
+            return;
+        };
+        assert_eq!(halted.set("Check again.", 60), halted.halt);
+        assert_eq!(halted.listed(), halted.halt);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removing_a_schedule_forgets_its_unsaved_halt() {
+        let Some(halted) = Halted::new("halt-remove") else {
+            return;
+        };
+        let removed = halted.ask(json!({"type":"bot_schedule_remove", "id":"remove",
+            "botId":halted.bot, "key":"often"}));
+        assert_eq!(removed["type"], "bot_schedule_removed", "{removed}");
+        assert_eq!(halted.set("Check.", 60), Value::Null);
+        assert_eq!(halted.listed(), Value::Null);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deleting_a_bot_forgets_its_unsaved_halts() {
+        let Some(halted) = Halted::new("halt-delete") else {
+            return;
+        };
+        let deleted = halted.ask(json!({"type":"bot_delete", "id":"delete", "botId":halted.bot}));
+        assert_eq!(deleted["type"], "bot_deleted", "{deleted}");
+        assert!(halted.server.schedule_halts.lock().unwrap().is_empty());
     }
 
     #[cfg(unix)]

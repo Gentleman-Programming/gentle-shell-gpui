@@ -124,7 +124,10 @@ impl Entry {
 /// What stops each schedule as the pass last knew it, where saving that
 /// failed, by bot and key, with the rule it stopped. It stands for the
 /// saved state until a save goes through, so a schedule its own storage
-/// can't record never looks healthy; a new rule makes it moot.
+/// can't record never looks healthy. It lasts until a pass saves that
+/// schedule's state ([`Self::settle`]), the schedule starts over (a new
+/// rule) or is removed ([`Self::forget`]), or its bot is deleted
+/// ([`Self::forget_bot`]).
 #[derive(Debug, Default)]
 pub struct Halts(HashMap<(String, String), (Rule, Option<Halt>)>);
 
@@ -142,9 +145,29 @@ impl Halts {
         entry.error = self.known(bot_id, entry);
     }
 
-    /// A removed schedule's.
+    /// What stops a schedule, its save having failed, for `rule`.
+    fn keep(&mut self, bot_id: &str, key: &str, rule: Rule, halt: Option<Halt>) {
+        self.0.insert((bot_id.into(), key.into()), (rule, halt));
+    }
+
+    /// A schedule whose saved state is what the pass knows.
+    fn settle(&mut self, bot_id: &str, key: &str) {
+        self.0.remove(&(bot_id.into(), key.into()));
+    }
+
+    /// A schedule removed, or set with a new rule: it starts over.
     pub fn forget(&mut self, bot_id: &str, key: &str) {
         self.0.remove(&(bot_id.into(), key.into()));
+    }
+
+    /// A deleted bot's schedules.
+    pub fn forget_bot(&mut self, bot_id: &str) {
+        self.0.retain(|(bot, _), _| bot != bot_id);
+    }
+
+    #[cfg(all(test, unix))]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 }
 
@@ -224,25 +247,32 @@ pub fn list(paths: &Paths, bot_id: &str) -> Result<Vec<Entry>, String> {
 }
 
 /// Add a schedule, or replace the one with its key. A new schedule or a new
-/// rule starts at `now`, so a time already past never runs at once, and
-/// with no error; a new text alone keeps the checkpoint and the runs it
-/// still owes.
-pub fn set(paths: &Paths, bot_id: &str, schedule: BotSchedule, now: i64) -> Result<Entry, String> {
+/// rule starts over at `now`, so a time already past never runs at once,
+/// and with no error; a new text alone keeps the checkpoint, the runs it
+/// still owes and what stops it. Also whether it started over, so that the
+/// caller forgets what it [`Halts`] for it.
+pub fn set(
+    paths: &Paths,
+    bot_id: &str,
+    schedule: BotSchedule,
+    now: i64,
+) -> Result<(Entry, bool), String> {
     assignments::definition(paths, bot_id)?;
     let path = paths.bot_schedules(bot_id);
     let mut entries = read(&path)?;
-    let position = match entries
+    let (position, restarted) = match entries
         .iter()
         .position(|entry| entry.schedule.key == schedule.key)
     {
         Some(position) => {
             let entry = &mut entries[position];
-            if entry.schedule.rule != schedule.rule {
+            let restarted = entry.schedule.rule != schedule.rule;
+            if restarted {
                 entry.checkpoint = now;
                 entry.error = None;
             }
             entry.schedule = schedule;
-            position
+            (position, restarted)
         }
         None => {
             entries.push(Entry {
@@ -251,7 +281,7 @@ pub fn set(paths: &Paths, bot_id: &str, schedule: BotSchedule, now: i64) -> Resu
                 skipped: Vec::new(),
                 error: None,
             });
-            entries.len() - 1
+            (entries.len() - 1, true)
         }
     };
     // The list's own rules: at most eight, each key once.
@@ -261,7 +291,7 @@ pub fn set(paths: &Paths, bot_id: &str, schedule: BotSchedule, now: i64) -> Resu
         .collect();
     BotSchedule::parse_list(&Value::from(schedules))?;
     save(&path, &entries)?;
-    Ok(entries.swap_remove(position))
+    Ok((entries.swap_remove(position), restarted))
 }
 
 pub fn remove(paths: &Paths, bot_id: &str, key: &str) -> Result<(), String> {
@@ -281,21 +311,24 @@ pub fn remove(paths: &Paths, bot_id: &str, key: &str) -> Result<(), String> {
 /// that comes while the schedule's latest run is `busy` (the host says why)
 /// is recorded as skipped instead. What goes wrong stops only that
 /// schedule, at its first unfinished occurrence, and is returned; a halt
-/// that can't be saved is kept in `halts`.
-#[allow(clippy::too_many_arguments)]
+/// that can't be saved is kept in the host's [`Halts`].
 pub fn reconcile(
     paths: &Paths,
     bot_id: &str,
     now: i64,
     offset_at: &dyn Fn(i64) -> i64,
     queued: &mut Vec<BotAssignment>,
-    running: &dyn Fn(&str, Option<&str>) -> bool,
-    busy: &dyn Fn(&str, Option<&str>) -> Option<&'static str>,
-    halts: &mut Halts,
+    host: Host,
 ) -> Vec<String> {
+    let Host {
+        running,
+        busy,
+        halts,
+    } = host;
     // A bot deleted since the pass began has no work to queue, whatever is
-    // left of its schedules.
+    // left of its schedules, and nothing that stops them.
     if assignments::definition(paths, bot_id).is_err_and(|error| error == crate::bots::NOT_FOUND) {
+        halts.forget_bot(bot_id);
         return Vec::new();
     }
     let path = paths.bot_schedules(bot_id);
@@ -330,19 +363,16 @@ pub fn reconcile(
         if let Err(error) = outcome {
             errors.push(format!("schedule {key}: {error}"));
         }
-        let id = (bot_id.to_string(), key.clone());
         if entry.error == halt {
-            halts.0.remove(&id);
+            halts.settle(bot_id, &key);
             continue;
         }
         entry.error = halt.clone();
         match save(&path, &entries) {
-            Ok(()) => {
-                halts.0.remove(&id);
-            }
-            // Kept here instead, and said once, not on each pass.
+            Ok(()) => halts.settle(bot_id, &key),
+            // Kept in memory instead, and said once, not on each pass.
             Err(error) => {
-                halts.0.insert(id, (rule, halt));
+                halts.keep(bot_id, &key, rule, halt);
                 if changed {
                     errors.push(format!("schedule {key}: {error}"));
                 }
@@ -350,6 +380,15 @@ pub fn reconcile(
         }
     }
     errors
+}
+
+/// What the host lends a pass: whether an assignment must stay in its
+/// history (`running`), why a schedule's latest run holds the next one back
+/// (`busy`), and what stops schedules where saving it failed (`halts`).
+pub struct Host<'a> {
+    pub running: &'a dyn Fn(&str, Option<&str>) -> bool,
+    pub busy: &'a dyn Fn(&str, Option<&str>) -> Option<&'static str>,
+    pub halts: &'a mut Halts,
 }
 
 /// A message a schedule's state can keep: not empty, and not too long.
@@ -464,7 +503,12 @@ mod tests {
         }
 
         fn set(&self, key: &str, text: &str, rule: Value, now: i64) -> Result<Entry, String> {
-            set(&self.0, &self.1, Self::schedule(key, text, rule), now)
+            let (entry, restarted) = set(&self.0, &self.1, Self::schedule(key, text, rule), now)?;
+            // As the host does.
+            if restarted {
+                self.2.borrow_mut().forget(&self.1, key);
+            }
+            Ok(entry)
         }
 
         /// What a pass at `now` queues, and what went wrong.
@@ -481,9 +525,11 @@ mod tests {
                 now,
                 offset_at,
                 &mut queued,
-                &|_, _| false,
-                busy,
-                &mut self.2.borrow_mut(),
+                Host {
+                    running: &|_, _| false,
+                    busy,
+                    halts: &mut self.2.borrow_mut(),
+                },
             );
             (queued, errors)
         }
@@ -1050,6 +1096,9 @@ mod tests {
     #[test]
     fn a_halt_that_cannot_be_saved_still_shows_until_a_pass_goes_through_or_the_rule_changes() {
         use std::os::unix::fs::PermissionsExt as _;
+        if root() {
+            return;
+        }
         let bot = Bot::new("unsaved");
         bot.set("a", "A.", times(&["09:00"]), at(0, "08:00"))
             .unwrap();
@@ -1092,6 +1141,39 @@ mod tests {
         assert!(bot.pass(at(1, "09:31")).is_empty());
         assert_eq!(bot.shown("a").error, None);
         assert!(bot.2.borrow().0.is_empty());
+    }
+
+    /// Whether a read-only folder can't make a save fail here: root writes
+    /// to it anyway. Tests that need a failing save skip then.
+    #[cfg(unix)]
+    fn root() -> bool {
+        // SAFETY: `geteuid` only reads the process's credentials.
+        let root = unsafe { libc::geteuid() } == 0;
+        if root {
+            eprintln!("skipped: root writes to a read-only folder");
+        }
+        root
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pass_for_a_deleted_bot_forgets_what_stopped_its_schedules() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if root() {
+            return;
+        }
+        let bot = Bot::new("gone");
+        bot.set("a", "A.", times(&["09:00"]), at(0, "08:00"))
+            .unwrap();
+        let mode = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&bot.0.dir, mode(0o500)).unwrap();
+        let (_, errors) = bot.pass_with(at(0, "09:00"), &utc, &|_, _| None);
+        std::fs::set_permissions(&bot.0.dir, mode(0o700)).unwrap();
+        assert_eq!(errors.len(), 2);
+        assert!(!bot.2.borrow().is_empty());
+        crate::bots::remove(&bot.0.bots(), &bot.1).unwrap();
+        assert!(bot.pass(at(0, "09:05")).is_empty());
+        assert!(bot.2.borrow().is_empty());
     }
 
     #[test]
