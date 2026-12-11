@@ -718,10 +718,11 @@ fn schedule_list(paths: &Paths, args: &Args) -> Result<()> {
     for shown in schedules {
         match schedule_lines(shown, &activations::offset_at) {
             Ok(lines) => lines.iter().for_each(|line| println!("{line}")),
-            Err(_) => {
+            Err(error) => {
                 unshown += 1;
                 let key = shown["key"].as_str().unwrap_or("?");
                 println!("{key}  can't be shown here; --json prints it");
+                eprintln!("gentle-shell-server: schedule {key}: {error:#}");
             }
         }
     }
@@ -757,11 +758,11 @@ fn schedule_set(paths: &Paths, args: &Args) -> Result<()> {
     // Saved, whether or not this version can show what the server answered.
     match schedule_lines(&answer["schedule"], &activations::offset_at) {
         Ok(lines) => lines.iter().for_each(|line| println!("{line}")),
-        Err(_) => {
+        Err(error) => {
             println!("saved schedule {key}");
             eprintln!(
                 "gentle-shell-server: the schedule is saved, but it can't be shown here; --json \
-                 prints it"
+                 prints it ({error:#})"
             );
         }
     }
@@ -927,7 +928,7 @@ fn schedule_lines(shown: &Value, offset_at: &dyn Fn(i64) -> i64) -> Result<Vec<S
     let invalid = || anyhow!("the server sent an invalid schedule");
     let schedule = BotSchedule::parse(&json!({"key": shown["key"], "text": shown["text"],
             "rule": shown["rule"]}))
-    .map_err(|_| invalid())?;
+    .map_err(|error| anyhow!("the server sent an invalid schedule: {error}"))?;
     let when = |item: &Value| {
         let at = item["at"].as_i64().ok_or_else(invalid)?;
         Ok::<_, anyhow::Error>(local_time(at, offset_at))
@@ -1115,7 +1116,8 @@ mod tests {
         broken["rule"]["kind"] = json!("cron");
         assert_eq!(
             schedule_lines(&broken, &|_| 0).unwrap_err().to_string(),
-            "the server sent an invalid schedule"
+            "the server sent an invalid schedule: rule kind must be interval, times, \
+             every_days, weekly, monthly or random"
         );
         // A leap day, and the day before 1970 ends.
         assert_eq!(

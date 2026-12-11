@@ -1066,7 +1066,9 @@ fn a_schedule_this_version_cannot_read_is_printed_as_json_and_named_otherwise() 
                  it\n",
                 local_text(at)
             ),
-            "gentle-shell-server: 1 of 2 schedules can't be shown here (a newer server's \
+            "gentle-shell-server: schedule later: the server sent an invalid schedule: rule \
+             kind must be interval, times, every_days, weekly, monthly or random\n\
+             gentle-shell-server: 1 of 2 schedules can't be shown here (a newer server's \
              rule?); --json prints them as the server sent them\n"
                 .to_string()
         )
@@ -1088,7 +1090,8 @@ fn a_schedule_this_version_cannot_read_is_printed_as_json_and_named_otherwise() 
             0,
             "saved schedule later\n".to_string(),
             "gentle-shell-server: the schedule is saved, but it can't be shown here; --json \
-             prints it\n"
+             prints it (the server sent an invalid schedule: rule kind must be interval, \
+             times, every_days, weekly, monthly or random)\n"
                 .to_string()
         )
     );
