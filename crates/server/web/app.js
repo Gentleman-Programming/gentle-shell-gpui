@@ -230,6 +230,7 @@ function openEvents() {
         state.machines = list;
         state.linked = true;
         state.tried = true;
+        refreshWorkspaceReturnTab();
         showBanner();
         view?.machines?.(list);
       },
@@ -500,6 +501,8 @@ const workspaceRoute = (parts) => parts[0] === 'spaces' && ['saved', 'folder'].i
   (parts.length === 4 || parts.length === 5) && parts[3].startsWith('@');
 
 function route() {
+  if (workspaceReturnTab && location.hash !== workspaceReturnTab.backHref &&
+    location.hash !== sessionHref(workspaceReturnTab.machine, workspaceReturnTab.session.id)) workspaceReturnTab = null;
   const parts = routeParts(location.hash);
   const workspace = workspaceRoute(parts);
   const workspacePath = workspace && workspaceHref(parts[1], parts[2], parts[3].slice(1));
@@ -520,7 +523,8 @@ function route() {
     const fromWorkspace = origin?.conversationUrl === sessionHref(parts[1], parts[2]) &&
       workspaceRoute(back) && back[4] === parts[2];
     view = conversation(parts[1], parts[2], fromWorkspace
-      ? { backHref: workspaceHref(back[1], back[2], back[3].slice(1), back[4]), backLabel: ui('workspace_back') }
+      ? { backHref: workspaceHref(back[1], back[2], back[3].slice(1), back[4]), backLabel: ui('workspace_back'),
+        closeHref: workspaceHref(back[1], back[2], back[3].slice(1)) }
       : history.state?.fromSpaces === true ? { backHref: '#/spaces', backLabel: ui('back_to_spaces') } : undefined);
   } else if (parts[0] === 'machines') view = machinesScreen();
   else if (parts[0] === 'bots' && parts.length === 3 && botTexts) {
@@ -792,6 +796,19 @@ function spaceFolder(machine, { root, name, color, items, shared }, stale, dupli
 const pendingWorkspaceTabs = new Map();
 const workspaceTabKey = (machine, session) => JSON.stringify([machine, session]);
 
+// Keep one card summary for this trip only. A complete feed can invalidate it
+// even when the workspace isn't mounted and a later feed is only partial.
+let workspaceReturnTab = null;
+const workspaceTabSummary = ({ id, title, cwd, state }) => ({ id, title, cwd, state });
+
+function refreshWorkspaceReturnTab() {
+  const tab = workspaceReturnTab;
+  if (!tab) return;
+  const { machine, session } = findSession(tab.machine, tab.session.id);
+  if (session && (session.cwd || '') === (tab.session.cwd || '')) tab.session = workspaceTabSummary(session);
+  else if (session || sessionsKnown(machine, false)) workspaceReturnTab = null;
+}
+
 const workspaceLabelKey = (machine, session) => `gentle-shell-tab:${workspaceTabKey(machine, session)}`;
 
 function workspaceTabLabel(machine, session) {
@@ -872,6 +889,13 @@ function workspaceDetail(kind, id, root, requested) {
       for (const tab of pendingWorkspaceTabs.values()) {
         if (tab.machine === machine.id && tab.root === root) items.unshift(tab.session);
       }
+      if (workspaceReturnTab?.backHref === href(requested)) {
+        const tab = workspaceReturnTab;
+        workspaceReturnTab = null;
+        if (tab.machine === machine.id && !sessionsKnown(machine, stale) && !items.some((item) => item.id === requested)) {
+          items.unshift(tab.session);
+        }
+      }
     }
 
     const name = saved ? row?.name || id : sharing ? sharedName : folderName;
@@ -943,6 +967,7 @@ function workspaceDetail(kind, id, root, requested) {
             if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || !sameTarget(target)) return;
             event.preventDefault();
             const backHref = href(activeId);
+            workspaceReturnTab = { backHref, machine: target.machine, session: workspaceTabSummary(target.session) };
             history.replaceState(null, '', backHref);
             history.pushState({ workspaceReturn: { conversationUrl, backHref } }, '', conversationUrl);
             route();
@@ -2054,7 +2079,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
   return { c, loadSnapshot, applyRecord, answered };
 }
 
-export function conversation(machineId, sessionId, { backHref = '#/', backLabel = 'Back to Inbox' } = {}) {
+export function conversation(machineId, sessionId, { backHref = '#/', backLabel = 'Back to Inbox', closeHref = backHref } = {}) {
   const mount = screen;
   let left = false;
   const meta = () => findSession(machineId, sessionId);
@@ -2478,7 +2503,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
       await request('api/close', { machine: machineId, session: sessionId });
       if (left) return;
       sheet.close();
-      location.hash = backHref;
+      location.hash = closeHref;
     });
   }
 

@@ -1632,14 +1632,32 @@ test('phone views: tab selection stays lightweight; explicit Open and Back keep 
   const stream = sources.at(-1);
   assert.equal(stream.url, 'api/session?machine=m&session=b');
   assert.ok(byTag(root, 'TEXTAREA')[0], 'the canonical conversation is the one with a composer');
+  const [a, b] = machines[0].sessions;
+  sources[0].fire('machines', [{ ...machines[0], sessions: [a, { ...b, state: 'waiting' }] }, machines[1]]);
+  const feedWithoutB = (sessionsKnown) => sources[0].fire('machines', [
+    { ...machines[0], sessions: [a], sessionsKnown }, machines[1],
+  ]);
+  feedWithoutB(false);
   assert.equal(back().getAttribute('href'), tabHref);
   await follow(back());
   await nextTurn();
   assert.equal(stream.readyState, EventSource.CLOSED);
   assert.equal(location.hash, tabHref);
-  assert.equal(agentLinks(root)[1].getAttribute('aria-current'), 'page');
+  assert.deepEqual(agentLinks(root).map(textOf).sort(), ['Approve design', 'Track orders']);
+  assert.equal(linkByHref(root, tabHref)?.getAttribute('aria-current'), 'page');
   assert.match(textOf(ofClass(root, 'workspace-card')[0]), /Track orders/);
+  assert.deepEqual(status(), ['Needs you'], 'the card remembers the newest status seen in the conversation');
   assert.equal(sources.length, 2, 'Back does not reopen the viewer');
+
+  await follow(linkByHref(root, '#/s/m/b'));
+  feedWithoutB(true);
+  feedWithoutB(false);
+  await follow(back());
+  await nextTurn();
+  assert.equal(location.hash, tabHref, 'ordinary Back keeps the selected-tab route');
+  assert.deepEqual(agentLinks(root).map(textOf), ['Approve design']);
+  assert.equal(ofClass(root, 'workspace-card').length, 0, 'a later partial feed cannot revive a removed tab');
+  assert.equal(sources.length, 3, 'only explicit Open starts a viewer');
   await follow(back());
   assert.equal(textOf(byTag(root, 'H1')[0]), 'Spaces');
   go('#/s/m/b');
@@ -1649,6 +1667,40 @@ test('phone views: tab selection stays lightweight; explicit Open and Back keep 
   assert.equal(textOf(byTag(root, 'H1')[0]), 'Inbox');
   assert.equal(sources[0].readyState, 1);
   assert.deepEqual(writes, [], 'navigation does not stop or write to a session');
+});
+
+test('phone views: closing from a conversation returns to the workspace root even if the feed removed the tab first', async (t) => {
+  const writes = [];
+  let finish;
+  const closing = new Promise((resolve) => { finish = resolve; });
+  const { root, appEl, sources, go, follow } = await phoneViews(t, 'en-CA-x-close-workspace', (path, options) => {
+    if (path === 'api/workspaces') return answer({ workspaces: [] });
+    writes.push([path, options.method, JSON.parse(options.body)]);
+    return closing;
+  });
+  const machines = sessionMachines();
+  sources[0].fire('machines', machines);
+  go('#/spaces');
+  await follow(workspaceLinks(root)[0]);
+  const workspace = location.hash;
+  await follow(agentLinks(root)[1]);
+  await follow(linkByHref(root, '#/s/m/b'));
+  await buttonNamed(root, 'Details: machine, folder, model').click();
+  await buttonNamed(appEl, 'Close this session…').click();
+  assert.deepEqual(writes, []);
+  const confirmed = buttonNamed(appEl, 'Close session').click();
+  assert.deepEqual(writes, [['api/close', 'POST', { machine: 'm', session: 'b' }]]);
+  sources[0].fire('machines', [{ ...machines[0], sessions: [machines[0].sessions[0]], sessionsKnown: true }, machines[1]]);
+  assert.equal(location.hash, '#/s/m/b', 'stay in the conversation until the close is acknowledged');
+  finish(answer({ ok: true }));
+  await confirmed;
+  assert.equal(location.hash, workspace);
+  go(location.hash);
+  assert.deepEqual(agentLinks(root).map(textOf), ['Approve design']);
+  assert.equal(agentLinks(root)[0].getAttribute('aria-current'), 'page');
+  assert.match(textOf(ofClass(root, 'workspace-card')[0]), /Approve design/);
+  assert.equal(sources.length, 2);
+  assert.equal(sources[1].readyState, EventSource.CLOSED);
 });
 
 test('phone views: workspace and session names are rendered as text, not markup', async (t) => {
