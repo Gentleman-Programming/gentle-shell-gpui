@@ -25,7 +25,6 @@ pub(super) const BUILTINS: &[(&str, &str)] = &[
     ("bug", "session.builtins.bug"),
     ("gentle:customize", "session.builtins.gentle_customize"),
     ("history", "session.builtins.history"),
-    ("history2", "session.builtins.history2"),
     ("gentle:persona", "session.builtins.gentle_persona"),
     ("gentle:status", "session.builtins.gentle_status"),
     ("gentle:mode", "session.builtins.gentle_mode"),

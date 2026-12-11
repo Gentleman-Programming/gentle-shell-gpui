@@ -3031,6 +3031,7 @@ impl Render for SessionView {
             .on_action(cx.listener(Self::on_stop))
             .on_action(cx.listener(Self::toggle_agents))
             .on_action(cx.listener(Self::on_toggle_voice))
+            .on_action(cx.listener(Self::open_history))
             .capture_action(cx.listener(Self::copy_selection))
             .capture_key_down(cx.listener(Self::on_dialog_key))
             .capture_key_up(cx.listener(Self::on_key_up))

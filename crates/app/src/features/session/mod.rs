@@ -54,7 +54,10 @@ pub(crate) use state::desktop::reads::{
     ReadFailure, ReadOutcome, ReadRequest, ReadSupport, ReadTicket,
 };
 
-actions!(session, [Abort, Stop, ToggleAgents, ToggleVoice]);
+actions!(
+    session,
+    [Abort, Stop, ToggleAgents, ToggleVoice, OpenHistory]
+);
 
 pub const CONTEXT: &str = "GentleSession";
 
@@ -368,7 +371,7 @@ pub struct SessionView {
     live: view::Live,
     model_search: Entity<InputState>,
     history_search: Entity<InputState>,
-    /// The `/history2` panel over the prompt history store, while open.
+    /// The `/history` panel over the prompt history store, while open.
     history_panel: Option<view::HistoryPanel>,
     history_panel_search: Entity<InputState>,
     /// Numbers each drain the panel asks for, so a late answer is dropped.
@@ -1318,6 +1321,11 @@ impl SessionView {
     #[cfg(test)]
     pub(crate) fn escape_marks(&self) -> (bool, bool) {
         (self.live.escape_down, self.live.escape_closed.is_some())
+    }
+
+    /// Ctrl+Shift+R: the prompt history panel, the screen `/history` opens.
+    fn open_history(&mut self, _: &OpenHistory, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_history_panel(window, cx);
     }
 
     fn toggle_agents(&mut self, _: &ToggleAgents, _: &mut Window, cx: &mut Context<Self>) {
