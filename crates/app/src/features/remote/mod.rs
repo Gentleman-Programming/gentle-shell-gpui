@@ -38,6 +38,7 @@ use crate::shared::{data_dir, qr::Qr, themes};
 mod login;
 mod machines;
 mod runner;
+mod secrets;
 mod terminals;
 #[cfg(test)]
 mod tests;
@@ -69,6 +70,7 @@ pub(crate) use machines::{reconnect, serve_machine};
 #[cfg(all(test, unix))]
 pub(crate) use machines::{run_over, serve_this_machine, set_this_machine};
 pub use runner::Runner;
+pub(crate) use secrets::route_to as route_secrets;
 #[cfg(test)]
 pub(crate) use terminals::TestTerminalConnections;
 pub(crate) use terminals::{
@@ -269,6 +271,9 @@ pub struct Remote {
     devices_error: Option<String>,
     /// The machines this computer reaches.
     machines: machines::Machines,
+    /// `gentle-secret` requests the servers (this machine's, another
+    /// machine's) route here.
+    secrets: secrets::Secrets,
 }
 
 impl Global for Remote {}
@@ -338,6 +343,8 @@ pub(crate) fn load(store: Option<PathBuf>, dir: Option<PathBuf>, this_machine: b
         .and_then(|path| themes::read_key(path, KEY));
     let setting = RemoteHost::from_json(saved.as_ref(), &host_name);
     let machines = machines::Machines::load(dir, this_machine, cx);
+    // Set up again: the window's route for servers' secret requests stays.
+    let secrets = secrets::kept(cx);
     cx.set_global(Remote {
         setting,
         store,
@@ -353,6 +360,7 @@ pub(crate) fn load(store: Option<PathBuf>, dir: Option<PathBuf>, this_machine: b
         devices: Vec::new(),
         devices_error: None,
         machines,
+        secrets,
     });
 }
 

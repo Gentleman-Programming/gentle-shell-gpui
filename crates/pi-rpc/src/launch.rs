@@ -15,21 +15,31 @@ use crate::file_cache::Stamp;
 /// window of its own, and a debug build's children would attach to the
 /// launching terminal. It also starts in [`neutral_dir`] unless the caller
 /// sets `current_dir`, so no child holds the app's install folder open.
-/// Elsewhere it is plain `Command::new`.
+///
+/// Everywhere it leaves out the variables a `gentle-shell-server` gives its
+/// agents ([`SERVER_ENDPOINT_ENV`], [`SERVER_SECRET_ENV`]): an app started
+/// from a served agent's shell has them, and a child of the app that kept
+/// them would send its `gentle-secret` requests to that outer session. A
+/// value the caller sets afterwards (a server's own, for its agents) wins.
+///
+/// [`SERVER_ENDPOINT_ENV`]: crate::remote::relay::SERVER_ENDPOINT_ENV
+/// [`SERVER_SECRET_ENV`]: crate::remote::relay::SERVER_SECRET_ENV
 pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    use crate::remote::relay::{SERVER_ENDPOINT_ENV, SERVER_SECRET_ENV};
+    let mut command = std::process::Command::new(program);
+    command
+        .env_remove(SERVER_ENDPOINT_ENV)
+        .env_remove(SERVER_SECRET_ENV);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut command = std::process::Command::new(program);
         command.creation_flags(CREATE_NO_WINDOW);
         if let Some(dir) = neutral_dir() {
             command.current_dir(dir);
         }
-        command
     }
-    #[cfg(not(windows))]
-    std::process::Command::new(program)
+    command
 }
 
 /// A folder outside any install for this app and its children to work in on
@@ -2615,6 +2625,22 @@ mod managed_tests {
         }
     }
 
+    /// A launcher that isn't a managed install gets exactly the PATH it
+    /// was resolved with (the login shell's merged ahead of the app's), so
+    /// a server adding a folder to it adds to what the agent would get.
+    #[test]
+    fn a_plain_launch_names_the_path_it_was_resolved_with() {
+        let layout = layout("plain-path");
+        let npm = layout.dir.join("npm-gentle-shell");
+        std::fs::write(&npm, "#!/usr/bin/env node\n").unwrap();
+        let path =
+            std::env::join_paths([layout.dir.join("login"), layout.dir.join("app")]).unwrap();
+        let spec = launch_spec(npm, &layout.dir, path.clone(), None, &[]);
+        let paths: Vec<_> = spec.env.iter().filter(|(key, _)| key == "PATH").collect();
+        assert_eq!(paths.len(), 1, "{:?}", spec.env);
+        assert_eq!(paths[0].1, path);
+    }
+
     #[test]
     fn host_extensions_follow_the_system_prompt() {
         let layout = layout("extensions");
@@ -3514,5 +3540,37 @@ mod managed_tests {
         );
         assert_eq!(reg_value("    Path    REG_DWORD    0x1\r\n", "Path"), None);
         assert_eq!(expand_vars("50% off", lookup), "50% off");
+    }
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::*;
+    use crate::remote::relay::{SERVER_ENDPOINT_ENV, SERVER_SECRET_ENV};
+
+    /// An app launched from a served agent's shell has that agent's server
+    /// variables: what it starts (an agent, a server, the `!` commands its
+    /// agent runs) never gets them, whatever the app's own environment, so
+    /// their `gentle-secret` asks this app, never the outer session. A value
+    /// the spec sets (a server's own, for its agents) still goes through.
+    #[test]
+    fn a_child_of_the_app_never_inherits_a_servers_secret_variables() {
+        let started = command("gentle-shell");
+        let envs: Vec<_> = started.get_envs().collect();
+        for key in [SERVER_ENDPOINT_ENV, SERVER_SECRET_ENV] {
+            assert!(envs.contains(&(OsStr::new(key), None)), "{key}: {envs:?}");
+        }
+        let spec = LaunchSpec {
+            program: "gentle-shell".into(),
+            args: Vec::new(),
+            cwd: std::env::temp_dir(),
+            env: vec![(SERVER_SECRET_ENV.into(), "s:token".into())],
+            launcher: "gentle-shell".into(),
+            bundled: None,
+        };
+        let given = spec.launcher_command(["--version"]);
+        let envs: Vec<_> = given.get_envs().collect();
+        assert!(envs.contains(&(OsStr::new(SERVER_SECRET_ENV), Some(OsStr::new("s:token")))));
+        assert!(envs.contains(&(OsStr::new(SERVER_ENDPOINT_ENV), None)));
     }
 }

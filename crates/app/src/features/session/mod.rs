@@ -270,6 +270,9 @@ pub struct SessionView {
     image_cache: attachments::ImageCache,
     extension: state::ExtensionUi,
     dialog_input: Entity<TextareaState>,
+    /// A `gentle-secret` dialog over this conversation (one at a time); it
+    /// comes before the extension dialogs.
+    secret: Option<view::SecretDialog>,
     activity: state::TurnActivity,
     agents_panel: AgentsPanel,
     agents_dock: agents::AgentsDockState,
@@ -569,6 +572,7 @@ impl SessionView {
             image_cache: attachments::ImageCache::default(),
             extension: state::ExtensionUi::default(),
             dialog_input,
+            secret: None,
             activity: state::TurnActivity::default(),
             agents_panel: AgentsPanel::default(),
             agents_dock: agents::AgentsDockState::default(),
@@ -681,6 +685,28 @@ impl SessionView {
     /// The session of this machine's server the tab's agent runs in.
     pub fn served(&self) -> Option<&str> {
         self.served.as_deref()
+    }
+
+    /// The session of this machine's own server this tab's agent runs in:
+    /// none for a tab following another machine's session, even marked
+    /// served, nor for one running its own agent.
+    pub fn served_here(&self) -> Option<&str> {
+        self.served.as_deref().filter(|_| self.remote.is_none())
+    }
+
+    /// Whether this tab follows `session` of the server on `machine` (its
+    /// key; `remote_machines::THIS_MACHINE` for this machine's own): a
+    /// session of this machine's server its agent runs in, or another
+    /// machine's session it follows. Where that server's `gentle-secret`
+    /// requests for the session show.
+    pub fn follows(&self, machine: &str, session: &str) -> bool {
+        match &self.remote {
+            Some(at) => at.machine == machine && at.session == session,
+            None => {
+                machine == gentle_core::remote_machines::THIS_MACHINE
+                    && self.served_here() == Some(session)
+            }
+        }
     }
 
     /// The server session this tab's agent runs in, as its machine's key
@@ -907,7 +933,26 @@ impl SessionView {
 
     /// A dialog (a question, a confirmation) waits for an answer.
     pub fn needs_you(&self) -> bool {
-        !self.extension.dialogs.is_empty()
+        !self.extension.dialogs.is_empty() || self.secret.is_some()
+    }
+
+    /// The agent process's id, while it runs: a `gentle-secret` command
+    /// under it belongs to this conversation. A tab whose agent runs in
+    /// this machine's server has the id the server told it; another
+    /// machine's agent has none here, whatever its server says.
+    pub fn backend_pid(&self) -> Option<u32> {
+        match self.link()? {
+            state::Link::Local(process) => Some(process.pid()),
+            state::Link::Remote(session) if self.served.is_some() && self.remote.is_none() => {
+                session.pid()
+            }
+            state::Link::Remote(_) => None,
+        }
+    }
+
+    /// A `gentle-secret` dialog is open here.
+    pub fn has_secret_dialog(&self) -> bool {
+        self.secret.is_some()
     }
 
     /// Whether this conversation is on screen with nothing over the window;
@@ -1234,7 +1279,8 @@ impl SessionView {
         }
     }
 
-    /// Esc: close what's open (the session information card, the effort
+    /// Esc: close what's open (a `gentle-secret` dialog first, answering
+    /// `cancelled`; the session information card, the effort
     /// picker, the Agents panel, then a dialog, then an
     /// expanded generative UI surface that doesn't have the keyboard; the
     /// `/` menu and the model picker close earlier, from the composer), and
@@ -1248,7 +1294,10 @@ impl SessionView {
     fn abort(&mut self, _: &Abort, window: &mut Window, cx: &mut Context<Self>) {
         let now = std::time::Instant::now();
         let held = std::mem::replace(&mut self.live.escape_down, true);
-        let closed = if self.usage.context_details_open {
+        let closed = if self.secret.is_some() {
+            self.cancel_secret(window, cx);
+            true
+        } else if self.usage.context_details_open {
             self.usage.context_details_open = false;
             self.usage.session_details_expanded = false;
             self.focus_composer(window, cx);

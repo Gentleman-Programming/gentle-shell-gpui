@@ -156,7 +156,7 @@ fn listed(id: &str, project: &str, current: bool) -> Value {
 fn studio_with(sessions: bool, message: &Value) -> Vec<Value> {
     let id = message["id"].as_str().unwrap_or_default();
     match message["type"].as_str() {
-        Some("attach") => vec![relay::snapshot("7", json!([]), json!({}), vec![])],
+        Some("attach") => vec![relay::snapshot("7", json!([]), json!({}), vec![], None)],
         Some("request") => {
             let data = match message["command"]["type"].as_str() {
                 Some("get_commands") => json!({"commands": [

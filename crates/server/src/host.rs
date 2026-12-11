@@ -36,6 +36,52 @@
 //! keeps those machines connected ([`crate::hub`]) and, switched on
 //! (`--web`, or `web` from this machine), serves the phone on loopback
 //! ([`crate::web`]).
+//!
+//! Each agent gets the server's endpoint and a token of its own
+//! (`GENTLE_SHELL_SERVER_ENDPOINT`, `GENTLE_SHELL_SERVER_SECRET`), renewed
+//! whenever it starts. A `gentle-secret` command under it presents the
+//! token (`secret`); the contract is `relay.rs`'s, and `docs/remote.md`
+//! (Secrets) says it for people. Here:
+//!
+//! - The request goes to the session's attachments that take secrets,
+//!   directly on their connections (never through the forwarders, which
+//!   every attachment shares), and the first answer to the asker alone. A
+//!   client's `{"error"}` answer is it declining ([`wire::declines`]): the
+//!   others still showing it keep it; the last one declining has it
+//!   offered again (below) or, with nobody to offer it to, ends it with
+//!   that answer.
+//! - Only the owner's clients take secrets or answer them
+//!   ([`Via::owner`]): this machine's programs, paired devices and the
+//!   owner over the tailnet; someone else the tailnet policy lets in never
+//!   sees one.
+//! - Nor does a program one of the server's agents started, as far as the
+//!   server can tell ([`local::descends_from`], Linux and macOS): it is
+//!   attached without secrets, told why, and its answers are refused. This
+//!   narrows the hole, it doesn't close it: a process that left the
+//!   agent's tree first (reparented, double-forked, `setsid`) passes, and
+//!   where the kernel doesn't name the peer (Windows, Linux architectures
+//!   [`local::peer`] doesn't know) no client is told apart.
+//! - Once nobody shows it any more (the clients showing it left, or the
+//!   last one declined), it is offered again, once, to each client still
+//!   attached taking secrets, one that declined it earlier included; one
+//!   declining again, the last, ends it, unless the clients showing it had
+//!   left (a phone whose screen went off): then it goes on waiting for
+//!   them.
+//! - With none attached, or once those shown it left and nobody is left to
+//!   offer it again to (or all those decline it), the request waits: the session reads `waiting` (so
+//!   the phone's notifications say it needs you) and each attachment that
+//!   takes secrets is shown it after its snapshot, until it is answered,
+//!   its asker leaves or the agent that asked stops. At most
+//!   [`wire::SECRET_PENDING_LIMIT`] wait per session.
+//! - An attachment asked that ends before an answer hears the request is
+//!   gone. Once answered, the session's other clients taking secrets hear
+//!   who answered (`secret_answered`), never what.
+//! - `capabilities` is answered here, at once. Requests and answers are
+//!   never logged.
+//! - On a machine where no app runs, the agents still have
+//!   `gentle-secret`: the server's own (`secret.rs`), a shim in
+//!   `<state>/bin` put last on each agent's PATH, so the app's comes first
+//!   when the app gave the agent its toolchain.
 
 use std::collections::HashMap;
 use std::net::TcpListener;
@@ -160,6 +206,14 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 
 const NOT_ATTACHED: &str = "this client is not attached to that session";
 const NO_SESSION: &str = "there is no such session";
+const WRONG_TOKEN: &str = "that token is not one of this server's agents'";
+const AGENT_GONE: &str = "the agent that asked stopped or restarted before an answer";
+const TOO_MANY_SECRETS: &str = "this session already waits on as many secret requests as it may";
+const NOT_OWNER_SECRET: &str = "only this machine's owner may answer a secret";
+const BY_AGENT_TAKES: &str = "a process started by an agent may not take secrets";
+const BY_AGENT_ANSWERS: &str = "a process started by an agent may not answer a secret";
+/// Who answered, for a paired device whose name can't be read.
+const A_PAIRED_DEVICE: &str = "a paired device";
 const NOT_OWNER_EXEC: &str = "only this machine's owner may run commands on it";
 const NOT_OWNER_ENGRAM: &str = "only this machine's owner may read its memory";
 const NOT_OWNER_FILES: &str = "only this machine's owner may read its files";
@@ -208,6 +262,12 @@ const QUIET: Duration = Duration::from_secs(2);
 /// so, until a client asks the server to stop.
 pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
     paths.create()?;
+    // Its agents' `gentle-secret`, where no app gives them its own.
+    let shim =
+        std::env::current_exe().and_then(|exe| crate::secret::install_shim(&paths.shims(), &exe));
+    if let Err(error) = shim {
+        eprintln!("could not write the agents' gentle-secret: {error}");
+    }
     // With --tailnet it listens there or doesn't start; else as this
     // machine's programs last switched it.
     let mut switch = tailnet::Switch::load(&paths.dir);
@@ -345,6 +405,9 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         let spawned = std::thread::Builder::new()
             .name("client".into())
             .spawn(move || {
+                // Told at once, before an ancestor that started it can go;
+                // said in the log only if it offers to take secrets.
+                let by_agent = server.started_by_agent(local::peer(&socket));
                 let Ok(connection) = Connection::plain(local::relay_stream(socket), "local".into())
                 else {
                     return;
@@ -356,7 +419,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
                         return;
                     }
                 }
-                server.admit(connection, Via::Local, None);
+                server.admit(connection, Via::Local, String::new(), None, by_agent);
             });
         if let Err(error) = spawned {
             eprintln!("could not serve a client: {error}");
@@ -505,6 +568,18 @@ enum Via {
 }
 
 impl Via {
+    /// One of the machine owner's clients, which may take and answer the
+    /// sessions' `gentle-secret` requests: a program on this machine (the
+    /// app, SSH, the phone's hub, which lets in only the owner), a device
+    /// the owner paired, or the owner over the tailnet. Not someone the
+    /// tailnet policy lets in otherwise (`--tailnet-allow-identified`).
+    fn owner(self) -> bool {
+        matches!(
+            self,
+            Via::Local | Via::Paired | Via::Tailnet { owner: true }
+        )
+    }
+
     fn is_owner(self) -> bool {
         matches!(self, Self::Local | Self::Tailnet { owner: true })
     }
@@ -530,10 +605,64 @@ struct State {
     /// whose agent could not be restored. Keep both in the normal store.
     parked_bots: Vec<(Saved, Option<&'static str>)>,
     clients: Vec<Client>,
+    /// `gentle-secret` requests waiting for an answer.
+    asked: Vec<Asked>,
     idle_timeout: u64,
     idle_floor: u64,
     idle_worker: Option<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
     stopping: bool,
+}
+
+/// A `gentle-secret` request waiting for an answer.
+struct Asked {
+    /// The server's id for it, as the attachments know it.
+    id: String,
+    session: String,
+    /// The generation of the session's agent that asked: a request ends
+    /// with its agent.
+    generation: u64,
+    /// What is asked, for each attachment that comes while it waits (it
+    /// never holds a secret).
+    request: Value,
+    /// The client that asked, and the id it asked under.
+    asker: u64,
+    asker_id: String,
+    /// The clients it was shown to that may still answer.
+    shown: Vec<u64>,
+    /// The clients it was offered again to, or that declined it last, since
+    /// it was last shown to a client attaching ([`Asked::offer_again`]).
+    offered_again: Vec<u64>,
+    /// The clients showing it left (a phone whose screen went off), so it
+    /// waits for one to come back rather than end when the clients it is
+    /// offered again to decline it; cleared when it is shown to a client
+    /// attaching, which answers for itself.
+    shower_left: bool,
+}
+
+impl Asked {
+    /// Nobody shows it any more: offer it again to each client still
+    /// attached to its session taking secrets, never its asker nor one in
+    /// `offered_again`. A client that declined it while another showed it
+    /// gets another chance; one that declines again, the last, ends it
+    /// ([`Server::answer_secret`]), so two busy clients can't hand it back
+    /// and forth.
+    fn offer_again(&mut self, clients: &[Client]) {
+        let message = wire::secret(&self.session, &self.id, &self.request);
+        for client in clients {
+            let attached = client
+                .attached
+                .iter()
+                .any(|a| a.secrets && a.session == self.session);
+            if attached
+                && client.number != self.asker
+                && !self.offered_again.contains(&client.number)
+            {
+                let _ = client.connection.send(&message);
+                self.offered_again.push(client.number);
+                self.shown.push(client.number);
+            }
+        }
+    }
 }
 
 struct Session {
@@ -545,6 +674,10 @@ struct Session {
     /// attaches to it or writes to it, which starts the agent again
     /// ([`Server::wake_locked`]).
     process: Option<Arc<PiProcess>>,
+    /// What a `gentle-secret` command under its current agent presents
+    /// (`GENTLE_SHELL_SERVER_SECRET`); a new one each time the agent starts,
+    /// a wake included.
+    token: String,
     /// Bumped each time the agent is replaced or put to sleep (`restart`,
     /// `hibernate`, `wake`), so the follower of an agent that was replaced
     /// leaves the session alone, and the exit of one that hibernated is
@@ -612,12 +745,13 @@ impl Session {
         true
     }
 
-    /// What it is doing now: a failure, then a question, then a run or
-    /// work it left running in the background.
-    fn current(&self) -> Activity {
+    /// What it is doing now: a failure, then a question or a secret
+    /// request (`asking`), then a run or work it left running in the
+    /// background.
+    fn current(&self, asking: bool) -> Activity {
         if self.ended.is_some() {
             Activity::Error
-        } else if !self.questions.is_empty() {
+        } else if !self.questions.is_empty() || asking {
             Activity::Waiting
         } else if self.running || !self.background.is_empty() {
             Activity::Working
@@ -867,6 +1001,14 @@ struct Client {
     /// Only one that came in through the local endpoint may choose how an
     /// agent starts; a paired device may not touch the machine list.
     via: Via,
+    /// A program one of the server's agents started, or that can't be told
+    /// apart from one ([`Server::started_by_agent`]), and why the server
+    /// thinks so: it never takes or answers a secret.
+    by_agent: Option<String>,
+    /// Who it is, as the server knows it: a paired device's name, a tailnet
+    /// caller's machine; empty for a program on this machine, which names
+    /// itself in each answer to a secret.
+    name: String,
     /// Held by an exec's, an Engram read's or a file read's answer from
     /// waiting for the client to catch up
     /// until it is sent, so answers go one at a time: however many end
@@ -895,6 +1037,16 @@ struct Start {
 struct Attachment {
     session: String,
     number: u64,
+    /// It asked to show the session's `gentle-secret` requests (one of the
+    /// owner's clients that attached with `"secrets": true`).
+    takes_secrets: bool,
+    /// It asked to, but may not (a program an agent started): told so
+    /// after its snapshot (`secrets_refused`).
+    refused_secrets: bool,
+    /// It shows them: it took them, and its snapshot went, so a request
+    /// never reaches its client before it. A hibernate and the wake after
+    /// it keep it: the client stays attached and its snapshot went.
+    secrets: bool,
     /// The client's id of each request in flight, by the agent's id.
     pending: Pending,
     /// What sends this client this session's records, while its agent is
@@ -1024,6 +1176,9 @@ impl State {
     /// automatic sweep whether its idle time exceeds the effective timeout.
     fn may_hibernate(&mut self, id: &str, sweep: bool) -> Result<(), String> {
         let (timeout, stopping) = (self.sweep_timeout(), self.stopping);
+        // A `gentle-secret` request waits on its agent as a question does:
+        // putting it to sleep would end the command that asked.
+        let asking = self.asked.iter().any(|asked| asked.session == id);
         let session = self.session(id).ok_or(NO_SESSION)?;
         session.sync_work();
         if sweep && (stopping || !session.idle_past(timeout)) {
@@ -1031,6 +1186,9 @@ impl State {
         }
         if let Some(reason) = session.hibernate_refusal() {
             return Err(reason);
+        }
+        if asking {
+            return Err("that session is waiting for an answer".into());
         }
         if session.work.busy(timeout)
             || session.last_activity.is_some_and(|at| at.elapsed() < QUIET)
@@ -1076,16 +1234,77 @@ impl State {
     /// Bring session `id`'s listed activity up to date; whether it changed,
     /// so the list must be sent again.
     fn refresh(&mut self, id: &str) -> bool {
+        let asking = self.asked.iter().any(|asked| asked.session == id);
         let Some(session) = self.session(id) else {
             return false;
         };
-        let now = session.current();
+        let now = session.current(asking);
         if now == session.activity {
             return false;
         }
         session.activity = now;
         session.note_activity();
         true
+    }
+
+    /// Keep the pending secret requests in step with who is there: a
+    /// client still connected whose attachment ended (the server's doing or
+    /// its own) is told it's gone for it, so its dialog closes; one whose
+    /// asker left, or whose agent stopped or was replaced, ends, each
+    /// client it was shown to is told and an asker still there is answered
+    /// `closed`. One the last clients showing it left is offered again to
+    /// those still attached taking secrets ([`Asked::offer_again`]); with
+    /// none, it waits for the next attachment that takes secrets. Its
+    /// session's activity follows. Called after clients, attachments or
+    /// agents go.
+    fn settle_secrets(&mut self) {
+        let mut asked = std::mem::take(&mut self.asked);
+        let mut ended = Vec::new();
+        asked.retain_mut(|asked| {
+            let was_shown = !asked.shown.is_empty();
+            asked.shown.retain(|number| {
+                let Some(client) = self.clients.iter().find(|c| c.number == *number) else {
+                    return false;
+                };
+                let attached = client
+                    .attached
+                    .iter()
+                    .any(|a| a.secrets && a.session == asked.session);
+                if !attached {
+                    let gone = wire::secret_gone(&asked.session, &asked.id);
+                    let _ = client.connection.send(&gone);
+                }
+                attached
+            });
+            let live = self.sessions.iter().any(|s| {
+                s.id == asked.session && s.ended.is_none() && s.generation == asked.generation
+            });
+            let asker = self.clients.iter().find(|c| c.number == asked.asker);
+            if live && asker.is_some() {
+                if was_shown && asked.shown.is_empty() {
+                    asked.shower_left = true;
+                    asked.offer_again(&self.clients);
+                }
+                return true;
+            }
+            let gone = wire::secret_gone(&asked.session, &asked.id);
+            for client in &self.clients {
+                if asked.shown.contains(&client.number) {
+                    let _ = client.connection.send(&gone);
+                }
+            }
+            if let Some(asker) = asker {
+                let failed =
+                    wire::secret_failed(&asked.session, &asked.asker_id, "closed", AGENT_GONE);
+                let _ = asker.connection.send(&failed);
+            }
+            ended.push(asked.session.clone());
+            false
+        });
+        self.asked = asked;
+        for id in ended {
+            self.touched(&id);
+        }
     }
 
     /// [`Self::refresh`], then send the list when it changed.
@@ -1246,6 +1465,9 @@ impl Server {
             title: entry.title.clone(),
             cwd,
             process: None,
+            // No agent presents one until a wake starts it with its own; an
+            // asleep session asks nothing (`ask_secret`).
+            token: String::new(),
             generation: 0,
             wake: Arc::default(),
             launch: entry.launch.clone(),
@@ -1472,6 +1694,10 @@ impl Server {
                         Ok(caller) => format!("{} on {}", caller.login, caller.node),
                         Err(_) => peer.to_string(),
                     };
+                    let name = match &caller {
+                        Ok(caller) => caller.node.clone(),
+                        Err(_) => peer.to_string(),
+                    };
                     eprintln!(
                         "tailnet: {label} {}",
                         refusal
@@ -1479,7 +1705,7 @@ impl Server {
                             .map_or("connected".into(), |why| format!("refused: {why}"))
                     );
                     if let Ok(connection) = Connection::plain(Stream::Tcp(socket), label) {
-                        server.admit(connection, Via::Tailnet { owner }, refusal);
+                        server.admit(connection, Via::Tailnet { owner }, name, refusal, None);
                     }
                 });
         }
@@ -1487,7 +1713,16 @@ impl Server {
 
     /// Serve `connection` until it closes: `hello`, then its messages in
     /// order. With a `refusal`, it is told why after its `hello`, and closed.
-    fn admit(self: Arc<Self>, connection: Connection, via: Via, refusal: Option<String>) {
+    /// `name` and `by_agent`: who it is, as [`Client::name`] and
+    /// [`Client::by_agent`].
+    fn admit(
+        self: Arc<Self>,
+        connection: Connection,
+        via: Via,
+        name: String,
+        refusal: Option<String>,
+        by_agent: Option<String>,
+    ) {
         let hello = plain::first_message(&connection, HELLO_DEADLINE);
         if hello
             .as_ref()
@@ -1524,12 +1759,19 @@ impl Server {
         if connection.send(&hello).is_err() {
             return;
         }
-        self.serve_client(connection, via);
+        self.serve_client(connection, via, name, by_agent);
     }
 
     /// Serve `connection`, past `hello`, until it closes: its messages in
-    /// order.
-    fn serve_client(self: Arc<Self>, connection: Connection, via: Via) {
+    /// order. `name` and `by_agent`: who it is, as [`Client::name`] and
+    /// [`Client::by_agent`].
+    fn serve_client(
+        self: Arc<Self>,
+        connection: Connection,
+        via: Via,
+        name: String,
+        by_agent: Option<String>,
+    ) {
         let local = via == Via::Local;
         let messages = connection.incoming();
         let number = self.next();
@@ -1538,6 +1780,8 @@ impl Server {
             connection: Arc::new(connection),
             attached: Vec::new(),
             via,
+            by_agent,
+            name,
             exec_turn: Arc::default(),
         });
         while let Ok(message) = messages.recv_blocking() {
@@ -1559,11 +1803,9 @@ impl Server {
         }
         // Its sign-in helpers stop with it.
         self.logins.detach(number);
-        self.state
-            .lock()
-            .unwrap()
-            .clients
-            .retain(|client| client.number != number);
+        let mut state = self.state.lock().unwrap();
+        state.clients.retain(|client| client.number != number);
+        state.settle_secrets();
     }
 
     /// Listen for paired devices as `setting` says (saved), or as the saved
@@ -1597,9 +1839,12 @@ impl Server {
                         };
                         // A device that just paired is in the list now.
                         server.announce_devices();
+                        let name = server.device_name(connection.peer_key());
+                        let device =
+                            move || server.serve_client(connection, Via::Paired, name, None);
                         let _ = std::thread::Builder::new()
                             .name("device".into())
-                            .spawn(move || server.serve_client(connection, Via::Paired));
+                            .spawn(device);
                     }
                 });
         }
@@ -1954,6 +2199,10 @@ impl Server {
         }
         let reply = match DeviceMessage::parse(message) {
             Ok(parsed) => self.act(number, parsed),
+            // A `gentle-secret` command prints the kind.
+            Err(reason) if message["type"] == "secret" => {
+                Ok(Some(wire::error_with_kind(message, "bad_request", &reason)))
+            }
             Err(reason) => Err(reason),
         };
         let reply = match reply {
@@ -2349,7 +2598,32 @@ impl Server {
                 // Its hibernated state reaches every client in the list.
                 Ok(None)
             }
-            DeviceMessage::Attach { session } => self.attach(number, session).map(|()| None),
+            DeviceMessage::Attach { session, secrets } => {
+                self.attach(number, session, secrets).map(|()| None)
+            }
+            DeviceMessage::Secret {
+                session,
+                token,
+                id,
+                request,
+            } => {
+                // Refused with the kind its `gentle-secret` command prints.
+                let asked = only_here("ask for a secret")
+                    .and_then(|()| self.ask_secret(number, &session, &token, &id, &request));
+                Ok(asked.unwrap_or_else(|why| {
+                    let message = json!({"session": session, "id": id});
+                    Some(wire::error_with_kind(&message, "no_session", &why))
+                }))
+            }
+            DeviceMessage::SecretAnswer {
+                session,
+                id,
+                answer,
+                by,
+            } => {
+                self.answer_secret(number, &session, &id, &answer, by.as_deref())?;
+                Ok(None)
+            }
             DeviceMessage::Detach { session } => self.detach(number, &session),
             DeviceMessage::Request {
                 session,
@@ -2577,6 +2851,263 @@ impl Server {
         }
     }
 
+    /// Client `number`, a `gentle-secret` command presenting `token`, asks
+    /// `session`'s attachments that take secrets for `request`, under its
+    /// `id`. A token that isn't the session's current agent's is refused;
+    /// `capabilities` is answered at once. While the agent is being stopped
+    /// (a close, or a restart until its new agent runs, which comes with a
+    /// new token), anything else is answered `closed` at once, as a request
+    /// that waited when the stop began was: its agent goes, so must it.
+    /// With [`wire::SECRET_PENDING_LIMIT`] of the session's waiting
+    /// already, it is answered `busy`. Anything else waits, the session
+    /// reading `waiting`, shown to the attachments that take secrets now
+    /// and to each one that comes while it waits.
+    fn ask_secret(
+        &self,
+        number: u64,
+        session: &str,
+        token: &str,
+        id: &str,
+        request: &Value,
+    ) -> Result<Option<Value>, String> {
+        use subtle::ConstantTimeEq as _;
+        let mut state = self.state.lock().unwrap();
+        let Some((generation, closing)) = state
+            .sessions
+            .iter()
+            .find(|s| s.id == session && s.ended.is_none() && s.awake())
+            .filter(|s| bool::from(s.token.as_bytes().ct_eq(token.as_bytes())))
+            .map(|s| (s.generation, s.closing))
+        else {
+            return Err(WRONG_TOKEN.into());
+        };
+        // Nobody need show it: a request waits for whoever does, so the
+        // ops are there whether anybody shows the session now or not.
+        if request["op"] == "capabilities" {
+            let answer = crate::secret::capabilities();
+            return Ok(Some(wire::secret_answer(session, id, &answer)));
+        }
+        // A restart moved the generation on before the old agent stopped:
+        // its request would otherwise wait on into the new agent's.
+        if closing {
+            return Ok(Some(wire::secret_failed(session, id, "closed", AGENT_GONE)));
+        }
+        // A command that asks again and again holds no more than this.
+        let waiting = state.asked.iter().filter(|a| a.session == session);
+        if waiting.count() >= wire::SECRET_PENDING_LIMIT {
+            return Ok(Some(wire::secret_failed(
+                session,
+                id,
+                "busy",
+                TOO_MANY_SECRETS,
+            )));
+        }
+        let shown: Vec<u64> = state
+            .clients
+            .iter()
+            .filter(|client| {
+                client.number != number
+                    && client
+                        .attached
+                        .iter()
+                        .any(|a| a.secrets && a.session == session)
+            })
+            .map(|client| client.number)
+            .collect();
+        let ours = format!("secret-{}", self.next());
+        let message = wire::secret(session, &ours, request);
+        for client in &state.clients {
+            if shown.contains(&client.number) {
+                let _ = client.connection.send(&message);
+            }
+        }
+        state.asked.push(Asked {
+            id: ours,
+            session: session.to_string(),
+            generation,
+            request: request.clone(),
+            asker: number,
+            asker_id: id.to_string(),
+            shown,
+            offered_again: Vec::new(),
+            shower_left: false,
+        });
+        state.touched(session);
+        Ok(None)
+    }
+
+    /// Attachment `serial` of client `number` sent its snapshot: one that
+    /// takes secrets shows them from now on, and is shown each request of
+    /// its session that waits (never one its own client asked), and anybody
+    /// may be offered such a request again from then on
+    /// ([`Asked::offer_again`]); one whose offer was refused is told why.
+    fn secrets_ready(&self, number: u64, serial: u64) {
+        let mut state = self.state.lock().unwrap();
+        let State { clients, asked, .. } = &mut *state;
+        let Some(client) = clients.iter_mut().find(|c| c.number == number) else {
+            return;
+        };
+        let Some(attachment) = client.attached.iter_mut().find(|a| a.number == serial) else {
+            return;
+        };
+        if attachment.refused_secrets {
+            let refused = wire::secrets_refused(&attachment.session, BY_AGENT_TAKES);
+            let _ = client.connection.send(&refused);
+            return;
+        }
+        if !attachment.takes_secrets {
+            return;
+        }
+        attachment.secrets = true;
+        let session = attachment.session.as_str();
+        for asked in asked.iter_mut() {
+            if asked.session == session && asked.asker != number && !asked.shown.contains(&number) {
+                let message = wire::secret(session, &asked.id, &asked.request);
+                let _ = client.connection.send(&message);
+                asked.shown.push(number);
+                asked.offered_again.clear();
+                asked.shower_left = false;
+            }
+        }
+    }
+
+    /// Client `number` answers secret `id` of `session`, naming itself `by`:
+    /// the first answer from a client it was shown to goes to its asker
+    /// alone; the session's other clients taking secrets are told who
+    /// answered ([`answered_by`]), and those it was shown to that
+    /// it's gone. An `{"error"}` answer ([`wire::declines`]) is that client
+    /// declining: while others still show the request, it is told it's gone
+    /// and they keep it. When it was the last one showing it, the request
+    /// is offered again to the clients still attached taking secrets
+    /// ([`Asked::offer_again`]); with none left to offer it to, it waits
+    /// for the clients showing it that left to come back, if they left
+    /// ([`Asked::shower_left`]), and that declining answer ends it otherwise. Any other answer from the owner's clients
+    /// is dropped, unanswered; one from anybody else is refused.
+    fn answer_secret(
+        &self,
+        number: u64,
+        session: &str,
+        id: &str,
+        answer: &Value,
+        by: Option<&str>,
+    ) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        let Some(client) = state.client(number) else {
+            return Ok(());
+        };
+        if !client.via.owner() {
+            return Err(NOT_OWNER_SECRET.into());
+        }
+        if client.by_agent.is_some() {
+            return Err(BY_AGENT_ANSWERS.into());
+        }
+        let by = answered_by(client, by);
+        let Some(at) = state
+            .asked
+            .iter()
+            .position(|a| a.id == id && a.session == session && a.shown.contains(&number))
+        else {
+            return Ok(());
+        };
+        let refused = answer.get("error").is_some();
+        if wire::declines(answer) {
+            let State { clients, asked, .. } = &mut *state;
+            let asked = &mut asked[at];
+            asked.shown.retain(|shown| *shown != number);
+            // Others still show it: this client only steps aside. The last
+            // one declining offers it again to the others still there (one
+            // that declined while another showed it may be free now). With
+            // nobody to offer it to, it waits for the clients showing it that
+            // left to come back, if they left; otherwise (a lone tab already
+            // showing a dialog says `busy`) this answer ends it, or it would
+            // wait unseen.
+            if asked.shown.is_empty() {
+                if !asked.offered_again.contains(&number) {
+                    asked.offered_again.push(number);
+                }
+                asked.offer_again(clients);
+            }
+            if !asked.shown.is_empty() || asked.shower_left {
+                let gone = wire::secret_gone(session, id);
+                if let Some(client) = state.client(number) {
+                    let _ = client.connection.send(&gone);
+                }
+                return Ok(());
+            }
+        }
+        let asked = state.asked.remove(at);
+        let answered = wire::secret_answered(session, &asked.id, &by);
+        let gone = wire::secret_gone(session, &asked.id);
+        for client in &state.clients {
+            if client.number == asked.asker {
+                let _ =
+                    client
+                        .connection
+                        .send(&wire::secret_answer(session, &asked.asker_id, answer));
+            } else if client.number != number {
+                let shown = asked.shown.contains(&client.number);
+                let takes = client
+                    .attached
+                    .iter()
+                    .any(|a| a.secrets && a.session == session);
+                // Who answered first, so it's said before the dialog goes.
+                if (shown || takes) && !refused {
+                    let _ = client.connection.send(&answered);
+                }
+                if shown {
+                    let _ = client.connection.send(&gone);
+                }
+            }
+        }
+        state.touched(session);
+        Ok(())
+    }
+
+    /// Why the process that connected to the local endpoint (`peer`,
+    /// [`local::peer`]) counts as one of this server's agents or as
+    /// descending from one, if it does: an agent's tool could otherwise
+    /// take its own session's secrets and answer them with no human. One
+    /// whose id the kernel wouldn't give, or whose line of parents can't be
+    /// read, counts as one; where no system says (Windows), none does. Not
+    /// under the state lock: on macOS each step runs `ps`.
+    fn started_by_agent(&self, peer: Option<std::io::Result<u32>>) -> Option<String> {
+        let pid = match peer {
+            None => return None,
+            Some(Err(error)) => {
+                return Some(format!(
+                    "the kernel didn't say which process it is ({error})"
+                ));
+            }
+            Some(Ok(pid)) => pid,
+        };
+        let agents: Vec<u32> = {
+            let state = self.state.lock().unwrap();
+            state
+                .sessions
+                .iter()
+                .filter_map(|s| s.process.as_ref().map(|process| process.pid()))
+                .collect()
+        };
+        match local::descends_from(pid, &agents, local::parent) {
+            local::Origin::Owner => None,
+            local::Origin::Agent => Some(format!(
+                "process {pid} is one of the agents or one of them started it"
+            )),
+            local::Origin::Unknown => Some(format!("process {pid}'s parents can't be read")),
+        }
+    }
+
+    /// The name the pairing host's device with public key `key` paired
+    /// with, for telling who answered a secret.
+    fn device_name(&self, key: &str) -> String {
+        let devices = self.pairing.lock().unwrap().devices().unwrap_or_default();
+        devices
+            .into_iter()
+            .find(|device| device.key == key)
+            .map(|device| device.name)
+            .unwrap_or_else(|| A_PAIRED_DEVICE.into())
+    }
+
     /// Run `exec` for client `number` on a thread of its own, so its other
     /// messages go on meanwhile, and answer it under `id` once it ends;
     /// `exec_error` now when no thread can run it. It is stopped when the
@@ -2739,12 +3270,15 @@ impl Server {
             return Err("the bot conversation file is unavailable".into());
         }
         eprintln!("session {id}: waking");
+        // The new agent's own token: the one that slept asks nothing more.
+        let token = local::token().map_err(|err| format!("{err:#}"))?;
+        let secret = (&self.paths, id, token.as_str());
         let spawned = match bot {
             Some(bot_id) => bot_backend(&cwd).and_then(|spec| {
-                self.spawn_bot(&spec, &bot_id, resume.as_deref())
+                self.spawn_bot(&spec, &bot_id, resume.as_deref(), secret)
                     .map(|(process, incoming, file)| (process, incoming, Some(file)))
             }),
-            None => Self::spawn_agent(&cwd, launch.as_ref(), resume.as_deref())
+            None => Self::spawn_agent(&cwd, launch.as_ref(), resume.as_deref(), secret)
                 .map(|(process, incoming)| (process, incoming, resume)),
         };
         let (process, incoming, resume) =
@@ -2764,6 +3298,7 @@ impl Server {
         // Install the session's tap before any attachment can see replies.
         session.work = Work::track(&process);
         session.process = Some(process.clone());
+        session.token = token;
         session.generation += 1;
         session.session_file = resume;
         session.restored = false;
@@ -2784,6 +3319,15 @@ impl Server {
                 let (sink, records) = async_channel::bounded(BACKLOG);
                 process.tap(sink);
                 let (gate, records) = (Gate::default(), Arc::new(records));
+                let pid = (client.via == Via::Local).then(|| process.pid());
+                // A client on this machine gets a snapshot of the new agent,
+                // asked after its tap began, as an attach does: it names the
+                // new agent's pid (the app finds a `gentle-secret` command's
+                // tab by it). Any other client follows without one.
+                let snapshot = pid.and_then(|_| {
+                    let messages = process.relay(json!({"type": "get_messages"})).ok()?;
+                    Some((messages, process.relay(json!({"type": "get_state"})).ok()?))
+                });
                 following.push((
                     client.number,
                     attachment.number,
@@ -2791,6 +3335,8 @@ impl Server {
                     attachment.pending.clone(),
                     gate.clone(),
                     records.clone(),
+                    pid,
+                    snapshot,
                 ));
                 attachment.forwarding = Some(Forwarding { gate, records });
             }
@@ -2803,8 +3349,9 @@ impl Server {
         self.follow_later(id, generation, incoming)?;
         self.remember_file_later(id);
         // Their client never detached, so it gets what the new agent says
-        // from where it left off, without a snapshot of its own.
-        for (number, serial, connection, pending, gate, records) in following {
+        // from where it left off; only this machine's clients get a snapshot
+        // first, for the new agent's pid.
+        for (number, serial, connection, pending, gate, records, pid, snapshot) in following {
             let forwarder = Forwarder {
                 session: id.to_string(),
                 tag: serial,
@@ -2813,6 +3360,7 @@ impl Server {
                 pending,
                 gate,
                 process: Arc::downgrade(&process),
+                pid,
                 server: Arc::downgrade(self),
             };
             let server = self.clone();
@@ -2820,7 +3368,13 @@ impl Server {
                 std::thread::Builder::new()
                     .name("forward".into())
                     .spawn(move || {
-                        let end = forwarder.run(None);
+                        // A client on this machine gets a fresh snapshot naming
+                        // the woken agent's pid; whether it shows secrets stays
+                        // with the attachment, so the woken agent's requests
+                        // reach it either way.
+                        let asked = snapshot.as_ref();
+                        let end =
+                            forwarder.run(asked.map(|(m, s)| (m.as_str(), s.as_str())), || {});
                         server.ended(number, serial, end);
                     })
             {
@@ -3141,7 +3695,9 @@ impl Server {
             assignments::save_run(history, assignment_id, run)
         };
         let launch = || {
-            let (process, incoming, file) = self.spawn_bot(&spec, bot_id, None)?;
+            let token = local::token().map_err(|err| format!("{err:#}"))?;
+            let secret = (&self.paths, session_id.as_str(), token.as_str());
+            let (process, incoming, file) = self.spawn_bot(&spec, bot_id, None, secret)?;
             let start = Start {
                 id: session_id,
                 title: bot.spec.name,
@@ -3152,9 +3708,9 @@ impl Server {
                 restored: false,
             };
             self.save_bot_conversation(&start)?;
-            Ok::<_, String>((start, process, incoming))
+            Ok::<_, String>((start, token, process, incoming))
         };
-        let (start, process, incoming) = match launch() {
+        let (start, token, process, incoming) = match launch() {
             Ok(launch) => launch,
             Err(reason) => {
                 save_outcome(run, Outcome::NotDelivered(reason.clone()))?;
@@ -3201,7 +3757,7 @@ impl Server {
             });
         // A receipt failure doesn't undo the send: list the session before
         // returning that error, and leave the delivery unconfirmed.
-        self.register(start, process, incoming, work)?;
+        self.register(start, token, process, incoming, work)?;
         if delivered? {
             save_outcome(run, Outcome::Delivered)?;
         }
@@ -3243,11 +3799,14 @@ impl Server {
     /// Start the agent from `spec`, the account's ordinary launch, in the
     /// permission mode any session of the account starts in, and check its
     /// conversation file before exposing it or sending any assignment text.
+    /// Like any agent's, it gets what its `gentle-secret` needs
+    /// ([`add_secret_env`]).
     fn spawn_bot(
         &self,
         spec: &LaunchSpec,
         bot_id: &str,
         resume: Option<&str>,
+        secret: (&Paths, &str, &str),
     ) -> Result<(Arc<PiProcess>, async_channel::Receiver<Incoming>, String), String> {
         let legacy = resume.and_then(|_| self.legacy_bot_sessions(bot_id));
         let mut spec = spec.clone();
@@ -3260,6 +3819,7 @@ impl Server {
             }
             spec.args.extend(["--session".into(), file.to_owned()]);
         }
+        add_secret_env(&mut spec, secret);
         let (process, incoming) = PiProcess::spawn(&spec).map_err(|err| format!("{err:#}"))?;
         let file_error =
             "the bot session did not report a conversation in this account's sessions folder";
@@ -3279,11 +3839,14 @@ impl Server {
     /// Start an agent in `cwd` as the server resolves `gentle-shell`, with
     /// what a local tab's `launch` adds (its allowed variables, the app's
     /// instructions, extensions and toolchain folders), resuming the
-    /// conversation in `resume`.
+    /// conversation in `resume`. It gets the server's endpoint and
+    /// `<session>:<token>`, for its `gentle-secret`, and the server's own
+    /// `gentle-secret` last on its PATH (`paths`' shims).
     fn spawn_agent(
         cwd: &std::path::Path,
         launch: Option<&Launch>,
         resume: Option<&str>,
+        secret: (&Paths, &str, &str),
     ) -> Result<(Arc<PiProcess>, async_channel::Receiver<Incoming>), String> {
         let mut spec = match launch {
             Some(launch) => pi_rpc::resolve_backend_with(cwd, &launch.options()),
@@ -3302,28 +3865,39 @@ impl Server {
             spec.args.push("--session".into());
             spec.args.push(file.to_string());
         }
+        add_secret_env(&mut spec, secret);
         PiProcess::spawn(&spec).map_err(|err| format!("{err:#}"))
     }
 
     /// Start a session's agent as `start` says, then list and save it and
     /// follow its agent.
     fn start(self: &Arc<Self>, mut start: Start) -> Result<(), String> {
+        let token = local::token().map_err(|err| format!("{err:#}"))?;
+        let secret = (&self.paths, start.id.as_str(), token.as_str());
         let (process, incoming) = if let Some(bot_id) = &start.bot_id {
             let spec = bot_backend(&start.cwd)?;
             let (process, incoming, file) =
-                self.spawn_bot(&spec, bot_id, start.resume.as_deref())?;
+                self.spawn_bot(&spec, bot_id, start.resume.as_deref(), secret)?;
             start.resume = Some(file);
             (process, incoming)
         } else {
-            Self::spawn_agent(&start.cwd, start.launch.as_ref(), start.resume.as_deref())?
+            Self::spawn_agent(
+                &start.cwd,
+                start.launch.as_ref(),
+                start.resume.as_deref(),
+                secret,
+            )?
         };
         let work = Work::track(&process);
-        self.register(start, process, incoming, work)
+        self.register(start, token, process, incoming, work)
     }
 
+    /// List and save the session `start` describes, whose agent `process`
+    /// presents `token` to its `gentle-secret`, and follow its agent.
     fn register(
         self: &Arc<Self>,
         start: Start,
+        token: String,
         process: Arc<PiProcess>,
         incoming: async_channel::Receiver<Incoming>,
         work: Work,
@@ -3340,6 +3914,7 @@ impl Server {
                 title: start.title,
                 cwd: start.cwd,
                 process: Some(process),
+                token,
                 generation: 0,
                 wake: Arc::default(),
                 launch: start.launch,
@@ -3397,6 +3972,9 @@ impl Server {
         resume: Option<String>,
     ) -> Result<(), String> {
         let cwd = folder(cwd)?;
+        // The new agent's token, before anything changes: without one the
+        // session is left as it was.
+        let token = local::token().map_err(|err| format!("{err:#}"))?;
         // Its wake lock, as hibernate, wake and the clients' writes hold it:
         // a restart, a sleep and a wake of the same session are serialized
         // per session, so one never starts an agent while another stops the
@@ -3456,6 +4034,8 @@ impl Server {
                     false
                 });
             }
+            // A request of the old agent's is shown to nobody now.
+            state.settle_secrets();
             (old, launch, bot, resume, attached)
         };
         // The conversation file is written by one agent at a time.
@@ -3468,11 +4048,13 @@ impl Server {
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
+        // The old agent's token asks nothing any more once this one is set.
+        let secret = (&self.paths, id, token.as_str());
         let spawned = match bot {
             Some((spec, bot_id)) => self
-                .spawn_bot(&spec, &bot_id, resume.as_deref())
+                .spawn_bot(&spec, &bot_id, resume.as_deref(), secret)
                 .map(|(process, incoming, _)| (process, incoming)),
-            None => Self::spawn_agent(&cwd, launch.as_ref(), resume.as_deref()),
+            None => Self::spawn_agent(&cwd, launch.as_ref(), resume.as_deref(), secret),
         };
         let mut state = self.state.lock().unwrap();
         let Some(session) = state.session(id) else {
@@ -3493,6 +4075,7 @@ impl Server {
             Ok((process, incoming)) => {
                 session.work = Work::track(&process);
                 session.process = Some(process);
+                session.token = token;
                 session.ended = None;
                 session.session_file = resume;
                 session.since = now_ms();
@@ -3636,6 +4219,8 @@ impl Server {
                 state.refresh(id);
             }
         }
+        // The agent that asked is gone: so are its requests.
+        state.settle_secrets();
         state.announce();
     }
 
@@ -3649,6 +4234,7 @@ impl Server {
             .position(|attachment| attachment.session == session)
             .ok_or(NOT_ATTACHED)?;
         client.attached.remove(at);
+        state.settle_secrets();
         Ok(Some(wire::detached(session, "the client detached")))
     }
 
@@ -3721,7 +4307,12 @@ impl Server {
     /// Attach client `number` to `session`: a tap on its agent, and the
     /// requests whose answers make the snapshot, before any record goes. A
     /// hibernated session starts its agent again first.
-    fn attach(self: &Arc<Self>, number: u64, session: String) -> Result<(), String> {
+    /// With `secrets`, one of the owner's clients ([`Via::owner`]) is shown
+    /// the session's `gentle-secret` requests once its snapshot went, those
+    /// waiting already too; anybody else's offer is ignored. A program an
+    /// agent started ([`Client::by_agent`]) is attached without them, told
+    /// why after its snapshot (`secrets_refused`), and the log says why.
+    fn attach(self: &Arc<Self>, number: u64, session: String, secrets: bool) -> Result<(), String> {
         // Its wake lock, held while its agent starts and this attachment is
         // made: a hibernate never slips between the two.
         let gate = self.wake_gate(&session)?;
@@ -3737,9 +4328,18 @@ impl Server {
             },
         };
         let client = state.client(number).ok_or(NOT_ATTACHED)?;
+        // Only a program on this machine can tell which of its processes
+        // the agent is (the app finds a `gentle-secret` command's tab).
+        let pid = (client.via == Via::Local).then(|| process.pid());
+        let offered = secrets && client.via.owner();
         if client.attached.iter().any(|a| a.session == session) {
             return Err("this client is already attached to that session".into());
         }
+        let refused = offered.then(|| client.by_agent.clone()).flatten();
+        if let Some(why) = &refused {
+            eprintln!("session {session}: a local client may not take secrets: {why}");
+        }
+        let secrets = offered && refused.is_none();
         let (sink, records) = async_channel::bounded(BACKLOG);
         process.tap(sink);
         let asked = (|| {
@@ -3759,11 +4359,15 @@ impl Server {
             pending: pending.clone(),
             gate: gate.clone(),
             process: Arc::downgrade(&process),
+            pid,
             server: Arc::downgrade(self),
         };
         client.attached.push(Attachment {
             session: session.clone(),
             number: serial,
+            takes_secrets: secrets,
+            refused_secrets: refused.is_some(),
+            secrets: false,
             pending,
             forwarding: Some(Forwarding { gate, records }),
         });
@@ -3780,7 +4384,8 @@ impl Server {
         std::thread::Builder::new()
             .name("forward".into())
             .spawn(move || {
-                let end = forwarder.run(Some((&messages, &state_id)));
+                let snapshot_sent = || server.secrets_ready(number, serial);
+                let end = forwarder.run(Some((&messages, &state_id)), snapshot_sent);
                 server.ended(number, serial, end);
             })
             .map(|_| ())
@@ -3804,14 +4409,34 @@ impl Server {
             return;
         }
         let attachment = client.attached.remove(at);
-        match end {
-            End::Stopped => {
-                let detached = wire::detached(&attachment.session, "the session's agent stopped");
-                let _ = client.connection.send(&detached);
-            }
-            End::Behind => state.clients.retain(|client| client.number != number),
-            End::Detached | End::Parked => {}
+        let connection = client.connection.clone();
+        if let End::Behind = end {
+            state.clients.retain(|client| client.number != number);
         }
+        // Its secret requests are gone for it before the attachment ends.
+        state.settle_secrets();
+        if let End::Stopped = end {
+            let detached = wire::detached(&attachment.session, "the session's agent stopped");
+            let _ = connection.send(&detached);
+        }
+    }
+}
+
+/// Who answered a secret, as the session's other clients are told
+/// ([`wire::answer_label`]): a program on this machine as it names itself
+/// (`by`; [`wire::BY_THIS_COMPUTER`] when it names nothing), anybody else
+/// as the server knows it, whatever it says.
+fn answered_by(client: &Client, by: Option<&str>) -> String {
+    let (named, fallback) = match client.via {
+        Via::Local => (by.unwrap_or_default(), wire::BY_THIS_COMPUTER),
+        Via::Paired => (client.name.as_str(), A_PAIRED_DEVICE),
+        Via::Tailnet { .. } => (client.name.as_str(), "the tailnet"),
+    };
+    let label = wire::answer_label(named);
+    if label.is_empty() {
+        fallback.to_string()
+    } else {
+        label
     }
 }
 
@@ -3824,6 +4449,21 @@ pub(super) fn folder(cwd: &str) -> Result<PathBuf, String> {
 /// account's `gentle-shell`, with its home and sign-ins.
 fn bot_backend(cwd: &Path) -> Result<LaunchSpec, String> {
     pi_rpc::resolve_backend(cwd).map_err(|err| format!("{err:#}"))
+}
+
+/// What an agent's `gentle-secret` needs, added to `spec`: the server's own
+/// `gentle-secret` last on its PATH (`paths`' shims), the server's endpoint,
+/// and `<session>:<token>`.
+fn add_secret_env(spec: &mut LaunchSpec, (paths, session, token): (&Paths, &str, &str)) {
+    crate::secret::add_to_path(&mut spec.env, &paths.shims());
+    spec.env.push((
+        wire::SERVER_ENDPOINT_ENV.to_string(),
+        paths.endpoint.as_os_str().to_os_string(),
+    ));
+    spec.env.push((
+        wire::SERVER_SECRET_ENV.to_string(),
+        format!("{session}:{token}").into(),
+    ));
 }
 
 /// [`bot_session_file`] in the account's sessions folder or, for a saved
@@ -3912,6 +4552,9 @@ struct Forwarder {
     pending: Pending,
     gate: Gate,
     process: Weak<PiProcess>,
+    /// The agent's process id, told in the snapshot to a client on this
+    /// machine only.
+    pid: Option<u32>,
     server: Weak<Server>,
 }
 
@@ -3920,13 +4563,17 @@ impl Forwarder {
     /// client falls behind or the agent stops. `messages` and `state` are the
     /// ids of the `get_messages` and `get_state` requests sent after the tap
     /// began; a session that woke under a client that never detached has
-    /// neither, and gets what its new agent says from where it left off.
-    fn run(self, snapshot: Option<(&str, &str)>) -> End {
+    /// neither, and gets what its new agent says from where it left off,
+    /// unless the client is on this machine: it gets a snapshot again, which
+    /// names the new agent's pid. `snapshot_sent` runs once the snapshot (and
+    /// the records held for it) went, or at once without one.
+    fn run(self, snapshot: Option<(&str, &str)>, snapshot_sent: impl FnOnce()) -> End {
         if let Some((messages, state)) = snapshot
             && let Err(end) = self.join(messages, state)
         {
             return end;
         }
+        snapshot_sent();
         loop {
             let sent = match self.next() {
                 Ok(record) => self.forward(record),
@@ -3963,6 +4610,7 @@ impl Forwarder {
                         conversation.clone(),
                         record["data"].clone(),
                         questions,
+                        self.pid,
                     );
                     self.send(&snapshot)?;
                     for record in held {
@@ -4233,7 +4881,8 @@ mod tests {
         let client = Connection::plain(Stream::Unix(peer), "test".into()).unwrap();
         let accepted = Connection::plain(Stream::Unix(accepted), "test".into()).unwrap();
         let server = server.clone();
-        let task = std::thread::spawn(move || server.admit(accepted, via, None));
+        let task =
+            std::thread::spawn(move || server.admit(accepted, via, String::new(), None, None));
         let hello = plain::greet(&client, HELLO_DEADLINE).unwrap().unwrap();
         (client, hello, task)
     }

@@ -2,12 +2,14 @@
 //! the running app: `gentle-open <url>` shows a page in the in-app browser,
 //! `gentle-browser …` drives pages there, `gentle-device …` opens and lists
 //! simulators and emulators in the device panel, `gentle-screen …` launches
-//! desktop apps and looks at and uses their windows.
+//! desktop apps and looks at and uses their windows, `gentle-secret …` asks
+//! the user for a secret in a masked dialog (for extensions, not agents: its
+//! answer is the secret).
 //!
 //! They are generated shims next to the app, not more binaries: each runs
 //! `gentle-shell-gpui` with a flag (`--open-url`, `--browser`, `--device`,
-//! `--screen`); all but `gentle-screen` hand the request to the running app
-//! through the single-instance server.
+//! `--screen`, `--secret`); all but `gentle-screen` hand the request to the
+//! running app through the single-instance server.
 
 use std::path::{Path, PathBuf};
 
@@ -35,6 +37,7 @@ pub fn install() {
         ("gentle-browser", "--browser"),
         ("gentle-device", "--device"),
         ("gentle-screen", "--screen"),
+        ("gentle-secret", "--secret"),
     ] {
         let (file, body) = shim(&exe, name, flag);
         let path = dir.join(file);

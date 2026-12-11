@@ -283,6 +283,8 @@ impl Workspace {
             // Tab titles, running dots and the saved conversation follow
             // each session; its other changes don't touch the chrome.
             SessionEvent::ChromeChanged => {
+                // A secret dialog may have just been answered.
+                self.restore_after_secret(window, cx);
                 let (file, conversation) = {
                     let session = session.read(cx);
                     (session.session_file(), session.conversation())
