@@ -504,7 +504,7 @@ export function routeParts(hash) {
 const workspaceRoute = (parts) => parts[0] === 'spaces' && ['saved', 'folder'].includes(parts[1]) &&
   (parts.length === 4 || parts.length === 5) && parts[3].startsWith('@');
 
-function route() {
+function route(acknowledgedWorkspace) {
   if (workspaceReturnAgent && location.hash !== workspaceReturnAgent.backHref &&
     location.hash !== sessionHref(workspaceReturnAgent.machine, workspaceReturnAgent.session.id)) workspaceReturnAgent = null;
   const parts = routeParts(location.hash);
@@ -519,7 +519,7 @@ function route() {
   view = null;
   let lang = parts[0] === 'bots' || parts[0] === 'all-bots' ? botLang : 'en';
   if (workspace) {
-    view = workspaceDetail(parts[1], parts[2], parts[3].slice(1), parts[4]);
+    view = workspaceDetail(parts[1], parts[2], parts[3].slice(1), parts[4], acknowledgedWorkspace);
     lang = botLang;
   } else if (parts[0] === 's' && parts.length === 3) {
     const origin = history.state?.workspaceReturn;
@@ -605,7 +605,6 @@ export function stateTag(group) {
 
 // An uncertain write is not safe to repeat. Keep that outcome even across navigation.
 let workspaceCreation = null;
-let acknowledgedWorkspace = null;
 
 export function inbox(spaces = false) {
   const sections = sessionMenu(spaces);
@@ -622,7 +621,7 @@ export function inbox(spaces = false) {
       creation = workspaceCreationSheet(() => catalog?.workspaces || [], (result) => {
         if (result && !left && location.hash === from) {
           history.pushState(null, '', workspaceHref('saved', result.name, result.root));
-          route();
+          route(result);
         } else if (!left) {
           syncCreation();
         } else {
@@ -899,7 +898,7 @@ function workspaceCreationSheet(saved, changed) {
     try {
       const data = await request('api/workspaces/create', body);
       if (typeof data?.name !== 'string' || !data.name.trim() || typeof data.root !== 'string' || !data.root.trim()) throw new Error();
-      result = acknowledgedWorkspace = { name: data.name, root: data.root };
+      result = { name: data.name, root: data.root };
     } catch (error) {
       const message = [400, 422].includes(error.status) ? 'workspace_create_invalid'
         : error.status === 409 ? 'workspace_create_conflict'
@@ -1012,7 +1011,7 @@ function workspaceAgentLabel(machine, session) {
   }
 }
 
-function workspaceDetail(kind, id, root, requested) {
+function workspaceDetail(kind, id, root, requested, acknowledgedWorkspace) {
   const saved = kind === 'saved';
   const href = (session) => workspaceHref(kind, id, root, session);
   const folderName = basename(root) || ui('no_session_folder');
@@ -1048,7 +1047,7 @@ function workspaceDetail(kind, id, root, requested) {
   screen.replaceChildren(detail);
 
   const savedRow = () => saved && catalog?.workspaces.find((row) => row.root === root && row.name === id);
-  // A live Desktop acknowledgement can arrive before the saved catalog exposes the row.
+  // Only the just-created view can use the acknowledgement while it lacks a complete catalog.
   const confirmedRow = () => saved && acknowledgedWorkspace?.name === id && acknowledgedWorkspace.root === root ? acknowledgedWorkspace : null;
   const online = (m) => !isStale() && m?.status === 'connected';
   const canRename = () => online(findMachine()) && savedRow() && !renaming && !renameUnknown;
@@ -1450,7 +1449,7 @@ function workspaceDetail(kind, id, root, requested) {
   if (saved || !machine || machine.host === true) readWorkspaces().then((result) => {
     if (left) return;
     catalog = result;
-    if (confirmedRow() && savedRow()) acknowledgedWorkspace = null;
+    if (!result.notice || savedRow()) acknowledgedWorkspace = null;
     draw();
   });
   return {
@@ -4679,7 +4678,7 @@ function boot() {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') reviveAll();
   });
-  window.addEventListener('hashchange', route);
+  window.addEventListener('hashchange', () => route());
   route();
   if ('serviceWorker' in navigator && window.isSecureContext) {
     navigator.serviceWorker.register('sw.js').catch(() => {});

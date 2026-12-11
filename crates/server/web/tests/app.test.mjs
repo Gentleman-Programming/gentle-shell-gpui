@@ -2058,10 +2058,12 @@ test('Spaces creates by name once and opens the confirmed workspace before the c
   const writes = [];
   const existing = { name: 'Existing Space', root: '/fixture/existing', color: 'teal' };
   const selected = { name: 'Actual / workspace', root: '/fixture/focused cwd' };
-  let finish;
+  let finish, finishCatalog;
+  let catalogReads = 0;
   const pending = new Promise((resolve) => { finish = resolve; });
+  const pendingCatalog = new Promise((resolve) => { finishCatalog = resolve; });
   const { root, appEl, sources, go } = await phoneViews(t, 'en-x-create-name', (path, options) => {
-    if (path === 'api/workspaces') return answer({ workspaces: [existing] });
+    if (path === 'api/workspaces') return catalogReads++ ? pendingCatalog : answer({ workspaces: [existing] });
     assert.equal(path, 'api/workspaces/create');
     writes.push([path, options.method, JSON.parse(options.body)]);
     return pending;
@@ -2111,7 +2113,53 @@ test('Spaces creates by name once and opens the confirmed workspace before the c
   await buttonNamed(root, 'Add agent').click();
   assert.equal(buttonNamed(workspaceMenu(root), 'New workspace'), undefined);
   assert.equal(sources.length, 1, 'creation does not subscribe to or start a session');
+  finishCatalog(answer({ workspaces: [existing] }));
+  await nextTurn();
+  assert.equal(buttonNamed(root, 'Add agent').hidden, true, 'a complete catalog can confirm removal');
+  assert.match(root.textContent, /This workspace is unavailable/);
   assert.equal(writes.length, 1);
+});
+
+test('an abandoned workspace creation acknowledgement cannot open an agent on return to the old URL', async (t) => {
+  const selected = { name: 'Created', root: '/fixture/created' };
+  const writes = [];
+  let catalogReads = 0;
+  let finishInitial;
+  const initialCatalog = new Promise((resolve) => { finishInitial = resolve; });
+  const { root, appEl, sources, go } = await phoneViews(t, 'en-x-create-return-removed', (path, options) => {
+    if (path === 'api/workspaces') {
+      switch (++catalogReads) {
+        case 1: return answer({ workspaces: [] });
+        case 2: return initialCatalog;
+        default: return answer({ workspaces: [{ ...selected, name: 'Renamed', color: 'teal' }] });
+      }
+    }
+    writes.push([path, options.method, JSON.parse(options.body)]);
+    return answer(path === 'api/workspaces/create' ? selected : { session: 'unexpected' });
+  });
+  sources[0].fire('machines', [studio([], { sessionsKnown: true })]);
+  go('#/spaces');
+  await nextTurn();
+  await buttonNamed(root, 'New workspace').click();
+  byTag(appEl, 'INPUT')[0].value = selected.name;
+  await byTag(appEl, 'FORM')[0].fire('submit');
+  const oldUrl = location.hash;
+  assert.deepEqual(routeParts(oldUrl), ['spaces', 'saved', selected.name, `@${selected.root}`]);
+  assert.equal(buttonNamed(root, 'Add agent').disabled, false);
+  go('#/');
+  go(oldUrl);
+  const addHiddenBeforeCatalog = buttonNamed(root, 'Add agent').hidden;
+  await nextTurn();
+  finishInitial(answer({ workspaces: [{ ...selected, color: 'teal' }] }));
+  await nextTurn();
+  const add = buttonNamed(root, 'Add agent');
+  if (!add.hidden && !add.disabled) await chooseWorkspaceAgent(root);
+  assert.deepEqual(writes, [['api/workspaces/create', 'POST', { name: selected.name }]]);
+  assert.equal(addHiddenBeforeCatalog, true, 'returning cannot reuse the acknowledgement while the catalog loads');
+  assert.equal(add.hidden, true);
+  assert.match(root.textContent, /This workspace is unavailable/);
+  assert.equal(location.hash, oldUrl);
+  assert.equal(sources.length, 1);
 });
 
 test('Espacios browses only host folders and opens the actual existing alias without starting an agent', async (t) => {
