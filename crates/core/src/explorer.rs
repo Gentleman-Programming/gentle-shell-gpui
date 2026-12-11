@@ -135,6 +135,37 @@ pub fn local_crumbs(dir: &Path) -> Vec<Crumb> {
     crumbs
 }
 
+/// The folder above every drive's root: this computer's drives, each
+/// letter whose root exists (`C:\`), in letter order.
+pub fn local_drives() -> Vec<Entry> {
+    drives_from(|root| Path::new(root).exists())
+}
+
+/// The drives `exists` reports as present, one entry per letter in order.
+fn drives_from(exists: impl Fn(&str) -> bool) -> Vec<Entry> {
+    ('A'..='Z')
+        .filter_map(|letter| {
+            let root = format!("{letter}:{}", std::path::MAIN_SEPARATOR);
+            exists(&root).then_some(Entry {
+                name: root,
+                is_dir: true,
+            })
+        })
+        .collect()
+}
+
+/// Whether `dir` is a drive's root (`C:\`), the one folder whose parent is
+/// this computer's drives. `C:` alone is drive-relative and a share's root
+/// (`\\server\share`) is no drive, so neither one is.
+pub fn is_drive_root(dir: &Path) -> bool {
+    let mut components = dir.components();
+    matches!(
+        (components.next(), components.next(), components.next()),
+        (Some(Component::Prefix(prefix)), Some(Component::RootDir), None)
+            if matches!(prefix.kind(), std::path::Prefix::Disk(_))
+    )
+}
+
 /// `dir`'s segments as `backend`'s WSL distro reads them, when `dir` is in
 /// its share: the distro's name for its root (`/`), then each folder of the
 /// Linux path, the way an editor attached to WSL shows it. `None` for any
@@ -163,10 +194,11 @@ pub fn distro_crumbs(dir: &str, backend: &Backend) -> Option<Vec<Crumb>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Crumb, Entry, distro_crumbs, local_crumbs, typed_parent, typed_path, typed_remote_path,
-        visible,
+        Crumb, Entry, distro_crumbs, drives_from, is_drive_root, local_crumbs, typed_parent,
+        typed_path, typed_remote_path, visible,
     };
     use crate::backend::Backend;
+    use std::path::Path;
 
     #[test]
     fn a_typed_path_splits_into_its_folder_and_what_completes_there() {
@@ -240,6 +272,30 @@ mod tests {
 
     fn names(entries: &[Entry]) -> Vec<&str> {
         entries.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    /// Every letter whose root exists is a drive, in letter order: what This
+    /// PC lists.
+    #[test]
+    fn drives_come_from_the_letters_whose_root_exists() {
+        assert_eq!(
+            drives_from(|root| root == r"C:\" || root == r"E:\"),
+            vec![entry(r"C:\", true), entry(r"E:\", true)]
+        );
+        assert!(drives_from(|_| false).is_empty());
+    }
+
+    /// Only a drive's own root (`C:\`) has This PC above it: not `C:`, not
+    /// a folder in a drive, and not a share's root.
+    #[cfg(windows)]
+    #[test]
+    fn only_a_drives_root_is_the_folder_above_this_pc() {
+        for dir in [r"C:\", r"e:\"] {
+            assert!(is_drive_root(Path::new(dir)), "{dir}");
+        }
+        for dir in [r"C:", r"C:\Users", r"\\server\share", "/"] {
+            assert!(!is_drive_root(Path::new(dir)), "{dir}");
+        }
     }
 
     #[test]
