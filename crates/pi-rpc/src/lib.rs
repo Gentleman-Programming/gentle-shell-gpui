@@ -86,6 +86,9 @@ struct Taps {
     /// Dialogs asked and not answered, as the backend wrote them, and when
     /// they expire (their `timeout`).
     open: Vec<(String, Option<Instant>, Value)>,
+    /// Ids of the vault passphrase prompts asked: an answer to one is never
+    /// published, whatever `open` holds under the same id.
+    vault: HashSet<String>,
     /// The backend's stdout closed: nothing more comes.
     ended: bool,
 }
@@ -378,7 +381,8 @@ impl PiProcess {
     }
 
     /// Answer an `extension_ui_request` dialog. The taps get the answer
-    /// unless the dialog already ended (see [`Self::tap`]).
+    /// unless the dialog already ended (see [`Self::tap`]) or was ever a
+    /// vault passphrase prompt.
     pub fn respond_ui(&self, id: &str, answer: UiAnswer) -> Result<()> {
         let record = match answer {
             UiAnswer::Value(value) => {
@@ -393,7 +397,8 @@ impl PiProcess {
         };
         self.write(&record)?;
         let mut taps = self.taps.lock().unwrap();
-        if taps.close(id) && !taps.sinks.is_empty() {
+        let vault = taps.vault.contains(id);
+        if taps.close(id) && !vault && !taps.sinks.is_empty() {
             taps.publish(&record);
         }
         Ok(())
@@ -548,9 +553,10 @@ fn read_records(
                 continue;
             }
             // The vault passphrase prompt never goes to the taps: no
-            // attached client sees it, and its answer, kept out of
-            // `open`, is never published either (see `respond_ui`).
+            // attached client sees it, and its answer is never published
+            // either (see `respond_ui`).
             Ok(Record::Ui(request)) if request.method.is_vault_passphrase() => {
+                taps.lock().unwrap().vault.insert(request.id.clone());
                 Incoming::Ui(request)
             }
             Ok(Record::Ui(request)) => {
@@ -699,6 +705,7 @@ mod tests {
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   case "$line" in
     *'"type":"ask"'*) printf '{"type":"extension_ui_request","id":"q1","method":"confirm","title":"Go?"}\n{"type":"tick"}\n' ;;
+    *'"type":"ask_v1"'*) printf '{"type":"extension_ui_request","id":"v1","method":"confirm","title":"Go?"}\n' ;;
     *'"type":"ask_timed"'*) printf '{"type":"extension_ui_request","id":"q2","method":"confirm","title":"Go?","timeout":50}\n' ;;
     *'"type":"ask_vault"'*) printf '{"type":"extension_ui_request","id":"v1","method":"input","title":"gentle-shell.vault-passphrase/v1:0123456789abcdef0123456789abcdef","placeholder":"Engram vault passphrase"}\n{"type":"tick"}\n' ;;
     *'"type":"fail"'*) printf '{"type":"response","id":"nobody","command":"fail","success":false,"error":"no"}\n' ;;
@@ -828,6 +835,31 @@ done"#;
             id,
             "the prompt was offered to a later tap"
         );
+        process.shutdown(Duration::ZERO);
+    }
+
+    /// A vault prompt reusing the id of an ordinary dialog still open: its
+    /// answer is never published, whatever the taps hold open.
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_to_a_vault_prompt_is_never_published_even_under_a_reused_id() {
+        let (process, rx) = stand_in();
+        let (sink, tapped) = async_channel::bounded(16);
+        process.tap(sink);
+        pollster::block_on(process.request(json!({"type": "ask_v1"}))).unwrap();
+        assert_eq!(next(&tapped)["id"], "v1");
+        pollster::block_on(process.request(json!({"type": "ask_vault"}))).unwrap();
+        assert_eq!(next(&tapped)["type"], "tick");
+        while let Ok(item) = rx.try_recv() {
+            drop(item);
+        }
+        process
+            .respond_ui("v1", UiAnswer::Value("correct horse".into()))
+            .unwrap();
+        let id = process.relay(json!({"type": "noop"})).unwrap();
+        let first = next(&tapped);
+        assert!(!first.to_string().contains("correct horse"), "{first}");
+        assert_eq!(first["id"], id, "the answer reached a tap");
         process.shutdown(Duration::ZERO);
     }
 

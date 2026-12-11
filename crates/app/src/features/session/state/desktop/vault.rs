@@ -247,6 +247,18 @@ impl Vault {
         true
     }
 
+    /// The passphrase prompt went away (answered, cancelled, expired or
+    /// dropped) while this tab's `unlock_vault` is still on the wire: it
+    /// times out again from now, so a session that never replies does not
+    /// leave it pending. The generation of that new timer, if one is owed.
+    pub(in crate::features::session) fn prompt_closed(&mut self) -> Option<u64> {
+        if !self.unlocking() {
+            return None;
+        }
+        self.generation += 1;
+        Some(self.generation)
+    }
+
     /// Read the vault again (the chip opened).
     pub(in crate::features::session) fn refresh(&mut self) {
         if self.supported() && !self.unavailable {

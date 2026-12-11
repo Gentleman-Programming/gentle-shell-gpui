@@ -469,13 +469,16 @@ struct Session {
     launch: Option<Launch>,
     /// The dialogs the agent waits on, oldest first.
     questions: Vec<UiRequest>,
-    /// The client on this machine whose `unlock_vault` the session is
-    /// answering: the only one shown the vault passphrase prompt.
-    vault_asker: Option<u64>,
-    /// The open vault passphrase prompt and the client it went to, the only
-    /// one that may answer it. It is never among `questions`, so no other
-    /// client is offered it.
-    vault_prompt: Option<(String, u64)>,
+    /// The `unlock_vault` requests the session has not replied to yet,
+    /// oldest first: the client that sent each and the requestId the
+    /// session sees. The oldest one's client is shown every vault
+    /// passphrase prompt until that reply comes; its window tells its own
+    /// prompt from a forged one by the nonce.
+    vault_askers: Vec<(u64, String)>,
+    /// The open vault passphrase prompts and the client each went to, the
+    /// only one that may answer it. They are never among `questions`, so
+    /// no other client is offered them.
+    vault_prompts: Vec<(String, u64)>,
     /// A run is going: from `agent_start` to `agent_settled`.
     running: bool,
     /// Subagents and background jobs it started that still run (`agent:` or
@@ -680,21 +683,20 @@ enum End {
 
 impl State {
     /// Client `number` no longer follows `session` (every session when
-    /// `None`): a vault passphrase prompt only it was shown can't be
-    /// answered now, so the session gets a cancel.
+    /// `None`): the vault passphrase prompts only it was shown can't be
+    /// answered now, so the session gets a cancel for each, and the
+    /// prompts its unlocks still bring are cancelled too.
     fn cancel_vault_prompt(&mut self, session: Option<&str>, number: u64) {
         for found in &mut self.sessions {
             if session.is_some_and(|id| id != found.id) {
                 continue;
             }
-            if found
-                .vault_prompt
-                .as_ref()
-                .is_some_and(|(_, asker)| *asker == number)
-                && let Some((prompt, _)) = found.vault_prompt.take()
-            {
-                let _ = found.process.respond_ui(&prompt, UiAnswer::Cancelled);
-            }
+            found.vault_prompts.retain(|(prompt, asker)| {
+                if *asker == number {
+                    let _ = found.process.respond_ui(prompt, UiAnswer::Cancelled);
+                }
+                *asker != number
+            });
         }
     }
 
@@ -1604,7 +1606,7 @@ impl Server {
                 id,
                 payload,
             } => {
-                self.note_vault_asker(number, &session, &payload, local());
+                self.note_vault_asker(number, &session, &payload);
                 self.request(number, &session, id, |tag| {
                     wire::desktop_command(&payload, tag)
                 })
@@ -1622,11 +1624,7 @@ impl Server {
                     return Err(NOT_ATTACHED.into());
                 }
                 let found = state.session(&session).ok_or(NO_SESSION)?;
-                if found
-                    .vault_prompt
-                    .as_ref()
-                    .is_some_and(|(prompt, _)| *prompt == id)
-                {
+                if found.vault_prompts.iter().any(|(prompt, _)| *prompt == id) {
                     answer_vault_prompt(found, number, &id, answer)?;
                     return Ok(None);
                 }
@@ -1938,8 +1936,8 @@ impl Server {
                 generation: 0,
                 launch: start.launch,
                 questions: Vec::new(),
-                vault_asker: None,
-                vault_prompt: None,
+                vault_askers: Vec::new(),
+                vault_prompts: Vec::new(),
                 running: false,
                 background: Default::default(),
                 ended: None,
@@ -2031,8 +2029,8 @@ impl Server {
         };
         session.closing = false;
         session.questions.clear();
-        session.vault_asker = None;
-        session.vault_prompt = None;
+        session.vault_askers.clear();
+        session.vault_prompts.clear();
         session.running = false;
         session.restored = false;
         session.cwd = cwd;
@@ -2123,7 +2121,7 @@ impl Server {
                                 // taps take it (`PiProcess::tap`).
                                 if event["aborted"] == true {
                                     session.questions.clear();
-                                    session.vault_prompt = None;
+                                    session.vault_prompts.clear();
                                 }
                                 // A run may have started its conversation
                                 // file, or another one (`/new`, `/resume`).
@@ -2161,6 +2159,22 @@ impl Server {
                     exit = Some(code);
                     break;
                 }
+                // The session replied to an `unlock_vault`: its prompts
+                // have come, so it no longer decides where they go.
+                Incoming::Ui(UiRequest {
+                    method: UiMethod::SetWidget { key, lines, .. },
+                    ..
+                }) if key == pi_rpc::desktop_rpc::WIDGET_KEY => {
+                    let reply = lines
+                        .as_deref()
+                        .and_then(|lines| lines.first())
+                        .and_then(|line| serde_json::from_str::<Value>(line).ok());
+                    let request = reply.as_ref().and_then(|reply| reply["requestId"].as_str());
+                    let mut state = self.state.lock().unwrap();
+                    if let (Some(request), Some(session)) = (request, state.live(id, generation)) {
+                        session.vault_askers.retain(|(_, asked)| asked != request);
+                    }
+                }
                 Incoming::Ui(_) => {}
             }
         }
@@ -2180,8 +2194,8 @@ impl Server {
                 session.running = false;
                 session.background.clear();
                 session.questions.clear();
-                session.vault_asker = None;
-                session.vault_prompt = None;
+                session.vault_askers.clear();
+                session.vault_prompts.clear();
                 state.refresh(id);
             }
         }
@@ -2239,30 +2253,39 @@ impl Server {
     }
 
     /// Remember who asked session `id` to unlock its vault, when `payload`
-    /// is an `unlock_vault` request: client `number` when it is a program
-    /// of this account on this machine (`local`), nobody otherwise, so the
-    /// passphrase prompt that follows is shown to no one else.
-    fn note_vault_asker(&self, number: u64, id: &str, payload: &str, local: bool) {
-        let unlock = serde_json::from_str::<Value>(payload)
-            .is_ok_and(|document| document["method"] == "unlock_vault");
-        if !unlock {
+    /// is an `unlock_vault` request: client `number`, under the requestId
+    /// its attachment's tag gives it, until the session replies.
+    fn note_vault_asker(&self, number: u64, id: &str, payload: &str) {
+        let Ok(document) = serde_json::from_str::<Value>(payload) else {
+            return;
+        };
+        let Some(request) = document["requestId"].as_str() else {
+            return;
+        };
+        if document["method"] != "unlock_vault" {
             return;
         }
         let mut state = self.state.lock().unwrap();
-        if let Some(session) = state.session(id) {
-            session.vault_asker = local.then_some(number);
+        let tag = state.client(number).and_then(|client| {
+            let attachment = client.attached.iter().find(|a| a.session == id)?;
+            Some(attachment.number)
+        });
+        if let (Some(tag), Some(session)) = (tag, state.session(id)) {
+            let asked = format!("{}{tag}-{request}", wire::RELAYED_REQUEST);
+            session.vault_askers.push((number, asked));
         }
     }
 
     /// Show the vault passphrase prompt `request` of session `id` to the
-    /// local client that asked to unlock, and to no one else; with no such
+    /// client whose `unlock_vault` the session is answering, when it came
+    /// in through the local endpoint, and to no one else; with no such
     /// client still attached, the session gets a cancel.
     fn ask_vault_passphrase(&self, id: &str, generation: u64, request: &UiRequest) {
         let mut state = self.state.lock().unwrap();
         let Some(session) = state.live(id, generation) else {
             return;
         };
-        let asker = session.vault_asker.take();
+        let asker = session.vault_askers.first().map(|(number, _)| *number);
         let process = session.process.clone();
         // Shown as the session asked: the window checks its nonce and
         // cancels anything that is not its own prompt.
@@ -2300,7 +2323,7 @@ impl Server {
         match shown {
             Some(number) => {
                 if let Some(session) = state.live(id, generation) {
-                    session.vault_prompt = Some((request.id.clone(), number));
+                    session.vault_prompts.push((request.id.clone(), number));
                 }
             }
             None => {
@@ -2321,13 +2344,9 @@ impl Server {
             };
             let mut state = server.state.lock().unwrap();
             if let Some(session) = state.session(&id) {
-                if session
-                    .vault_prompt
-                    .as_ref()
-                    .is_some_and(|(prompt, _)| *prompt == question)
-                {
-                    session.vault_prompt = None;
-                }
+                session
+                    .vault_prompts
+                    .retain(|(prompt, _)| *prompt != question);
                 let open = session.questions.len();
                 session.questions.retain(|q| q.id != question);
                 if session.questions.len() < open {
@@ -2472,17 +2491,17 @@ fn answer_vault_prompt(
     id: &str,
     answer: UiAnswer,
 ) -> Result<(), String> {
-    if !session
-        .vault_prompt
-        .as_ref()
-        .is_some_and(|(_, asker)| *asker == number)
-    {
+    let Some(at) = session
+        .vault_prompts
+        .iter()
+        .position(|(prompt, asker)| prompt == id && *asker == number)
+    else {
         return Err("that question was already answered, or it expired".into());
-    }
+    };
     if !matches!(answer, UiAnswer::Value(_) | UiAnswer::Cancelled) {
         return Err("that answer does not fit the question".into());
     }
-    session.vault_prompt = None;
+    session.vault_prompts.remove(at);
     session
         .process
         .respond_ui(id, answer)
@@ -2724,6 +2743,86 @@ mod tests {
             json!({"type":"terminal_resize", "id":"resize", "terminal":"missing", "rows":30, "cols":90}),
             json!({"type":"terminal_close", "id":"close", "terminal":"missing"}),
         ]
+    }
+
+    /// The vault passphrase prompt goes only to a client of the local
+    /// endpoint: the owner over the tailnet who asks to unlock is never
+    /// shown it, and the session gets a cancel.
+    #[cfg(unix)]
+    #[test]
+    fn a_vault_prompt_is_never_shown_to_a_client_from_outside_the_local_endpoint() {
+        let server = test_server("vault-via", None);
+        let dir = std::env::temp_dir().join(format!("gss-vault-agent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = r#"while IFS= read -r line; do
+  case "$line" in *extension_ui_response*) printf '%s\n' "$line" >> answers; continue ;; esac
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  data='{}'
+  case "$line" in
+    *'"type":"get_messages"'*) data='{"messages":[]}' ;;
+    *'"type":"get_state"'*) data='{"isStreaming":false}' ;;
+    *unlock_vault*) printf '{"type":"extension_ui_request","id":"v1","method":"input","title":"gentle-shell.vault-passphrase/v1:0123456789abcdef0123456789abcdef"}\n' ;;
+  esac
+  printf '{"type":"response","id":"%s","command":"x","success":true,"data":%s}\n' "$id" "$data"
+done"#;
+        let spec = pi_rpc::LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            cwd: dir.clone(),
+            env: Vec::new(),
+            launcher: "/bin/sh".into(),
+            bundled: None,
+        };
+        let (process, incoming) = PiProcess::spawn(&spec).unwrap();
+        server.state.lock().unwrap().sessions.push(Session {
+            id: "s1".into(),
+            title: "s1".into(),
+            cwd: dir.clone(),
+            process: process.clone(),
+            generation: 0,
+            launch: None,
+            questions: Vec::new(),
+            vault_askers: Vec::new(),
+            vault_prompts: Vec::new(),
+            running: false,
+            background: Default::default(),
+            ended: None,
+            closing: false,
+            closed: None,
+            activity: Activity::Idle,
+            since: now_ms(),
+            session_file: None,
+            restored: false,
+            named: false,
+        });
+        server.follow_later("s1", 0, incoming).unwrap();
+
+        let (client, _, _task) = join(&server, Via::Tailnet { owner: true });
+        client.send(&wire::attach("s1")).unwrap();
+        while plain::first_message(&client, HELLO_DEADLINE).unwrap()["type"] != "snapshot" {}
+        let unlock = json!({"schema": pi_rpc::desktop_rpc::SCHEMA, "requestId": "desktop-1",
+            "method": "unlock_vault", "params": {}});
+        client
+            .send(&wire::desktop("s1", "d1", &unlock.to_string()))
+            .unwrap();
+        let answers = dir.join("answers");
+        let deadline = Instant::now() + HELLO_DEADLINE;
+        while !std::fs::read_to_string(&answers)
+            .is_ok_and(|text| text.contains(r#""id":"v1","cancelled":true"#))
+        {
+            assert!(Instant::now() < deadline, "the prompt was never cancelled");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let incoming = client.incoming();
+        while let Ok(message) = incoming.try_recv() {
+            assert_ne!(
+                message["record"]["id"], "v1",
+                "the prompt reached {message}"
+            );
+        }
+        process.shutdown(Duration::ZERO);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Terminals are for whoever may run a program here (`exec`): this

@@ -706,16 +706,7 @@ impl SessionView {
             self.expire_desktop(generation, method, cx);
             return;
         }
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(desktop_timeout(method))
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                // Only its own request: a newer one has another generation.
-                this.expire_desktop(generation, method, cx);
-            });
-        })
-        .detach();
+        self.arm_desktop_timer(generation, method, cx);
         self.request(
             send.request.prompt_command(),
             cx,
@@ -750,6 +741,28 @@ impl SessionView {
 
     /// A pending timeout fired: hand it to the slice that issued the request,
     /// so a probe timer never abandons a permission request and vice versa.
+    /// Expire the request `generation` of `method` once its timeout passes.
+    fn arm_desktop_timer(&self, generation: u64, method: DesktopMethod, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(desktop_timeout(method))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                // Only its own request: a newer one has another generation.
+                this.expire_desktop(generation, method, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// The vault passphrase prompt went away before the `unlock_vault`
+    /// reply: the unlock times out again from now.
+    pub(super) fn vault_prompt_closed(&mut self, cx: &mut Context<Self>) {
+        if let Some(generation) = self.desktop.vault_mut().prompt_closed() {
+            self.arm_desktop_timer(generation, DesktopMethod::UnlockVault, cx);
+        }
+    }
+
     fn expire_desktop(&mut self, generation: u64, method: DesktopMethod, cx: &mut Context<Self>) {
         match method {
             // The core channel, and `get_changes`/`get_change_diff`, which
@@ -1051,7 +1064,12 @@ impl SessionView {
     /// and the draft stay. Any other one (compacted, another session) starts
     /// the view over. Whether a turn runs comes from the snapshot's state:
     /// the events that said so may never have reached the tab.
-    pub(super) fn apply_snapshot(&mut self, snapshot: &Value, cx: &mut Context<Self>) {
+    pub(super) fn apply_snapshot(
+        &mut self,
+        snapshot: &Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.reconnecting = false;
         let all = snapshot["messages"].as_array();
         let messages = all.filter(|messages| !messages.is_empty());
@@ -1073,7 +1091,7 @@ impl SessionView {
         if !continues {
             self.reset_conversation();
         }
-        self.extension.dialogs.clear();
+        self.clear_dialogs(window, cx);
         self.apply_state(&snapshot["state"]);
         if let Some(messages) = messages {
             self.apply_messages(messages);

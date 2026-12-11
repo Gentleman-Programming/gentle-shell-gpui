@@ -379,7 +379,7 @@ impl SessionView {
         self.markdown.clear();
         self.expanded.clear();
         self.live = view::Live::default();
-        self.extension.dialogs.clear();
+        self.clear_dialogs(window, cx);
         self.extension.statuses.clear();
         self.extension.widgets.clear();
         self.activity.agents = None;

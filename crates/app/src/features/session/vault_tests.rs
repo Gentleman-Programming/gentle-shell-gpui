@@ -209,9 +209,38 @@ impl Tab<'_> {
         });
     }
 
+    /// This tab asks to unlock as the card does: sent, its timer armed.
+    fn unlock_sent(&mut self) {
+        self.view.update(self.cx, |view, cx| view.unlock_vault(cx));
+        self.cx.run_until_parked();
+        assert!(self.unlocking());
+    }
+
+    fn unlocking(&mut self) -> bool {
+        self.view
+            .read_with(self.cx, |view, _| view.desktop.vault().unlocking())
+    }
+
+    /// Let `time` pass.
+    fn advance(&mut self, time: Duration) {
+        self.cx.executor().advance_clock(time);
+        self.cx.run_until_parked();
+    }
+
     fn feed(&mut self, request: UiRequest) {
+        self.feed_incoming(Incoming::Ui(request));
+    }
+
+    fn feed_incoming(&mut self, incoming: Incoming) {
         self.view.update_in(self.cx, |view, window, cx| {
-            view.handle_batch(vec![Incoming::Ui(request)], window, cx);
+            view.handle_batch(vec![incoming], window, cx);
+        });
+        self.cx.run_until_parked();
+    }
+
+    fn answer(&mut self, answer: pi_rpc::UiAnswer) {
+        self.view.update_in(self.cx, |view, window, cx| {
+            view.answer_dialog(answer, window, cx);
         });
         self.cx.run_until_parked();
     }
@@ -388,4 +417,130 @@ fn an_unmarked_input_keeps_its_plain_field(cx: &mut TestAppContext) {
     assert_eq!(tab.dialogs(), 1);
     assert!(!tab.field_shown());
     assert!(tab.cx.debug_bounds("dialog-submit").is_some());
+}
+
+/// Longer than the unlock's own timeout.
+const PAST_TIMEOUT: Duration = Duration::from_secs(31);
+
+#[gpui::test]
+fn an_agent_dialog_queued_first_keeps_the_prompt_waiting_behind_it(cx: &mut TestAppContext) {
+    let mut tab = tab(cx);
+    tab.unlock();
+    tab.feed(dialog(
+        json!({"id": "go", "method": "confirm", "title": "Go?", "message": "Sure?"}),
+    ));
+    tab.announce(NONCE);
+    tab.feed(prompt("v1", &marked(NONCE)));
+    assert_eq!(tab.dialogs(), 2);
+    assert!(!tab.field_shown(), "the agent's dialog is in front");
+    tab.answer(pi_rpc::UiAnswer::Confirmed(true));
+    assert!(tab.field_shown());
+    tab.type_secret();
+    tab.view.update_in(tab.cx, |view, window, cx| {
+        view.submit_vault_passphrase(window, cx);
+    });
+    let answered = answers(&tab.log, 2);
+    assert_eq!(answered[0]["id"], "go");
+    assert!(!answered[0].to_string().contains(SECRET));
+    assert_eq!(answered[1]["id"], "v1");
+    assert_eq!(answered[1]["value"], SECRET);
+}
+
+#[gpui::test]
+fn a_title_with_anything_after_the_nonce_is_refused(cx: &mut TestAppContext) {
+    let mut tab = tab(cx);
+    tab.unlock();
+    tab.announce(NONCE);
+    tab.feed(prompt("space", &format!("{} ", marked(NONCE))));
+    tab.feed(prompt("tail", &format!("{}x", marked(NONCE))));
+    tab.feed(prompt("line", &format!("{}\n", marked(NONCE))));
+    assert!(!tab.field_shown() && tab.dialogs() == 0);
+    let answered = answers(&tab.log, 3);
+    for answer in &answered {
+        assert_eq!(answer["cancelled"], true, "{answer}");
+    }
+    // The nonce was not spent on them.
+    tab.feed(prompt("v1", &marked(NONCE)));
+    assert!(tab.field_shown());
+}
+
+#[gpui::test]
+fn a_tab_of_a_session_on_another_machine_answers_the_prompt_cancelled(cx: &mut TestAppContext) {
+    let mut tab = tab(cx);
+    tab.unlock();
+    tab.announce(NONCE);
+    tab.view.update(tab.cx, |view, _| {
+        view.remote = Some(crate::features::remote::SessionRef {
+            machine: "SHA256:test".into(),
+            machine_name: "elsewhere".into(),
+            session: "s1".into(),
+            title: "s1".into(),
+        });
+    });
+    tab.feed(prompt("v1", &marked(NONCE)));
+    assert!(!tab.field_shown() && tab.dialogs() == 0);
+    assert_eq!(
+        answers(&tab.log, 1)[0],
+        json!({"type": "extension_ui_response", "id": "v1", "cancelled": true})
+    );
+}
+
+#[gpui::test]
+fn an_unlock_whose_prompt_was_answered_times_out_if_the_session_never_replies(
+    cx: &mut TestAppContext,
+) {
+    let mut tab = tab(cx);
+    tab.unlock_sent();
+    tab.announce(NONCE);
+    tab.feed(prompt("v1", &marked(NONCE)));
+    tab.type_secret();
+    tab.answer(pi_rpc::UiAnswer::Cancelled);
+    assert!(tab.unlocking(), "still waiting for the session's reply");
+    tab.advance(PAST_TIMEOUT);
+    assert!(!tab.unlocking(), "the unlock stayed pending");
+}
+
+#[gpui::test]
+fn the_prompt_expiring_forgets_the_typed_text_and_the_unlock_then_times_out(
+    cx: &mut TestAppContext,
+) {
+    let mut tab = tab(cx);
+    tab.unlock_sent();
+    tab.announce(NONCE);
+    tab.feed(dialog(
+        json!({"id": "v1", "method": "input", "title": marked(NONCE),
+        "timeout": 1000}),
+    ));
+    assert!(tab.field_shown());
+    tab.type_secret();
+    tab.advance(Duration::from_millis(1100));
+    assert_eq!(tab.dialogs(), 0);
+    assert_eq!(tab.typed(), "");
+    tab.advance(PAST_TIMEOUT);
+    assert!(!tab.unlocking());
+}
+
+#[gpui::test]
+fn the_backend_exiting_forgets_the_typed_text_and_the_unlock(cx: &mut TestAppContext) {
+    let mut tab = tab(cx);
+    tab.unlock_sent();
+    tab.announce(NONCE);
+    tab.feed(prompt("v1", &marked(NONCE)));
+    tab.type_secret();
+    tab.feed_incoming(Incoming::Exited(Some(0)));
+    assert_eq!(tab.typed(), "");
+    assert_eq!(tab.dialogs(), 0);
+    assert!(!tab.unlocking());
+}
+
+#[gpui::test]
+fn a_prompt_after_the_unlock_timed_out_is_cancelled_unseen(cx: &mut TestAppContext) {
+    let mut tab = tab(cx);
+    tab.unlock_sent();
+    tab.announce(NONCE);
+    tab.advance(PAST_TIMEOUT);
+    assert!(!tab.unlocking());
+    tab.feed(prompt("late", &marked(NONCE)));
+    assert!(!tab.field_shown() && tab.dialogs() == 0);
+    assert_eq!(answers(&tab.log, 1)[0]["cancelled"], true);
 }

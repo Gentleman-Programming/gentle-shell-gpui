@@ -171,6 +171,12 @@ pub(super) fn vault_chip(
                 if state.entries.is_empty() {
                     content = content.child(hint("session.vault.empty", cx));
                 }
+                // A long vault scrolls inside the card.
+                let mut rows = v_flex()
+                    .id("vault-entries")
+                    .debug_selector(|| "vault-entries".into())
+                    .max_h(rems(320. / 16.))
+                    .overflow_y_scroll();
                 for (i, entry) in state.entries.iter().enumerate() {
                     let toggle = act(
                         VaultAction::Grant {
@@ -179,7 +185,7 @@ pub(super) fn vault_chip(
                         },
                         &on_act,
                     );
-                    content = content.child(
+                    rows = rows.child(
                         h_flex()
                             .id(SharedString::from(format!("vault-row-{i}")))
                             .w_full()
@@ -202,11 +208,14 @@ pub(super) fn vault_chip(
                                                     .text_size(rems(13. / 16.))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(ui::fg())
-                                                    .child(entry.name.clone()),
+                                                    .child(shown(&entry.name, NAME_CHARS)),
                                             )
                                             .child(
-                                                ui::chip(kind_label(&entry.kind, cx), ui::muted())
-                                                    .flex_none(),
+                                                ui::chip(
+                                                    shown(&kind_label(&entry.kind, cx), KIND_CHARS),
+                                                    ui::muted(),
+                                                )
+                                                .flex_none(),
                                             ),
                                     )
                                     .child(
@@ -215,7 +224,7 @@ pub(super) fn vault_chip(
                                             .truncate()
                                             .text_size(rems(12. / 16.))
                                             .text_color(ui::muted())
-                                            .child(entry.destination.clone()),
+                                            .child(shown(&entry.destination, NAME_CHARS)),
                                     )
                                     .when(entry.changed, |this| {
                                         this.child(
@@ -245,6 +254,7 @@ pub(super) fn vault_chip(
                             ),
                     );
                 }
+                content = content.child(rows);
                 let lock = act(VaultAction::Lock, &on_act);
                 content = content.child(
                     h_flex().px_2().py_1().justify_end().child(
@@ -267,6 +277,30 @@ pub(super) fn vault_chip(
                 ))
                 .into_any_element()
         })
+}
+
+/// The most characters of an entry's name or destination the card shows.
+const NAME_CHARS: usize = 120;
+/// The most characters of an entry's kind its chip shows.
+const KIND_CHARS: usize = 24;
+
+/// `text`, which comes from outside the app, as the card shows it: control
+/// characters (line breaks among them) and bidirectional controls dropped,
+/// cut to `max` characters with "…".
+fn shown(text: &str, max: usize) -> String {
+    let mut kept = text.chars().filter(|&c| {
+        !c.is_control()
+            && !matches!(
+                c,
+                '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+    });
+    let mut out: String = kept.by_ref().take(max).collect();
+    if kept.next().is_some() {
+        out.pop();
+        out.push('…');
+    }
+    out
 }
 
 fn kind_label(kind: &VaultEntryKind, cx: &App) -> String {
@@ -460,6 +494,19 @@ mod tests {
         assert!(host.read_with(cx, |host, _| host.vault.state().unwrap().entries[0].on));
         click(cx, "vault-lock");
         assert_eq!(last_sent(&host, cx)["method"], "lock_vault");
+    }
+
+    #[test]
+    fn what_an_entry_shows_has_no_controls_and_is_bounded() {
+        assert_eq!(
+            super::shown("prod\u{202E}gnp.exe\n\u{2066}db\tbox\u{200F}", 80),
+            "prodgnp.exedbbox"
+        );
+        assert_eq!(
+            super::shown(&"a".repeat(30), 24),
+            format!("{}…", "a".repeat(23))
+        );
+        assert_eq!(super::shown(&"a".repeat(24), 24), "a".repeat(24));
     }
 
     #[gpui::test]

@@ -65,8 +65,7 @@ impl SessionView {
                 self.backend.status = BackendStatus::Exited(code);
                 self.usage.compacting = false;
                 self.transcript.interrupt();
-                self.extension.dialogs.clear();
-                self.forget_vault_passphrase(window, cx);
+                self.clear_dialogs(window, cx);
                 // Nothing the dead backend said or numbered applies any more.
                 self.desktop.reset();
                 self.permission.reset(self.desktop.session());
@@ -114,7 +113,7 @@ impl SessionView {
                 }
                 self.refresh_stats(cx);
             }
-            Some(pi_rpc::remote::SNAPSHOT) => self.apply_snapshot(event, cx),
+            Some(pi_rpc::remote::SNAPSHOT) => self.apply_snapshot(event, window, cx),
             Some(pi_rpc::remote::RESOLVED) => {
                 let id = event["id"].as_str().unwrap_or_default();
                 if let Some(index) = self.extension.dialogs.iter().position(|d| d.id == id) {
@@ -666,6 +665,8 @@ impl SessionView {
                     if let Some(link) = this.link() {
                         link.expire_ui(&id);
                     }
+                    this.forget_vault_passphrase(window, cx);
+                    this.vault_prompt_closed(cx);
                     if index == 0 {
                         this.prepare_dialog(window, cx);
                     }
@@ -699,6 +700,22 @@ impl SessionView {
         }
         let value = self.vault_passphrase.read(cx).value().to_string();
         self.answer_dialog(UiAnswer::Value(value), window, cx);
+    }
+
+    /// Drop every dialog (the backend restarted or exited, or a snapshot
+    /// replaced what it asked): a passphrase typed meanwhile is forgotten,
+    /// and an unlock whose prompt went with them times out again.
+    pub(super) fn clear_dialogs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = self
+            .extension
+            .dialogs
+            .iter()
+            .any(|dialog| dialog.method.is_vault_passphrase());
+        self.extension.dialogs.clear();
+        self.forget_vault_passphrase(window, cx);
+        if prompt {
+            self.vault_prompt_closed(cx);
+        }
     }
 
     /// Empty the passphrase field (and its undo history).
@@ -771,6 +788,7 @@ impl SessionView {
         };
         if dialog.method.is_vault_passphrase() {
             self.forget_vault_passphrase(window, cx);
+            self.vault_prompt_closed(cx);
         }
         if let Some(link) = self.link()
             && let Err(error) = link.respond_ui(&dialog.id, answer)
