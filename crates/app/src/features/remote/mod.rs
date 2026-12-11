@@ -50,11 +50,12 @@ pub(crate) use machines::attach_deferred;
 #[cfg(test)]
 pub(crate) use machines::set_terminal_list;
 pub(crate) use machines::{
-    AssignmentDelivery, AssignmentHistory, AssignmentRun, BotCreateError, IdleTimeout,
-    close_detached_terminal, create_bot, follow_shell_folders, login_target, refresh_assignments,
-    refresh_bots, refresh_idle_timeouts, refresh_terminals, refuse_bot_delete,
-    request_assignment_run, request_bot_daily, request_bot_delete, set_idle_timeout, shell_focused,
-    shell_wrote, start_new_assignment, submit_assignment, take_bot_delete_refusal, terminal_ended,
+    AssignmentDelivery, AssignmentHistory, AssignmentRun, BotCreateError, BotSchedules,
+    IdleTimeout, ScheduleChange, ScheduleRun, close_detached_terminal, create_bot,
+    follow_shell_folders, login_target, refresh_assignments, refresh_bots, refresh_idle_timeouts,
+    refresh_terminals, refuse_bot_delete, request_assignment_run, request_bot_daily,
+    request_bot_delete, request_bot_schedules, set_idle_timeout, shell_focused, shell_wrote,
+    start_new_assignment, submit_assignment, take_bot_delete_refusal, terminal_ended,
     terminal_machine, terminal_target,
 };
 pub use machines::{

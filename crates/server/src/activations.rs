@@ -72,6 +72,12 @@ fn utc_offset(_: u64) -> i64 {
     0
 }
 
+/// The machine's UTC offset at a moment, for schedules: the same zone the
+/// daily rule reads.
+pub fn offset_at(at: i64) -> i64 {
+    u64::try_from(at).map_or(0, utc_offset)
+}
+
 /// The first day whose run is still ahead at `clock`, on the rule's clock.
 fn first_day(daily: &BotDailyActivation, clock: Clock) -> u64 {
     let (secs, at) = match &daily.time {
@@ -165,7 +171,7 @@ pub fn configure(
     save_daily(&path, record)
 }
 
-fn queue(
+pub(crate) fn queue(
     history: &Path,
     bot_id: &str,
     work_key: &str,

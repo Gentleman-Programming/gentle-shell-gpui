@@ -9,6 +9,7 @@ pub mod appearance_preview;
 pub mod attachments;
 pub mod backdrop_layout;
 pub mod backend;
+pub mod bots;
 pub mod box_drawing;
 pub mod browser;
 pub mod canvas;
