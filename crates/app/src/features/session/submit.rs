@@ -58,7 +58,10 @@ impl SessionView {
             return;
         }
         let typed = self.composer.read(cx).value().trim().to_string();
+        // Quotes go ahead of the text, so with them it is a prompt, not a
+        // command.
         if self.pasted.is_empty()
+            && self.quotes.is_empty()
             && let Some((name, _)) = builtins::split_command(&typed)
             && self.command_pending(name)
         {
@@ -68,6 +71,7 @@ impl SessionView {
         }
         // Refuse invalid native commands before clearing or recording the draft.
         if self.pasted.is_empty()
+            && self.quotes.is_empty()
             && let Some((name, args)) = builtins::split_command(&typed)
             && matches!(name, "history" | "gentle:customize")
             && !args.is_empty()
@@ -77,9 +81,12 @@ impl SessionView {
             return;
         }
         // Opening a screen clears the composer: only when it holds the
-        // command alone, as `send` intercepts, so no paste, image or file
-        // is dropped with its token or left without one.
-        let alone = self.pasted.is_empty() && self.attachments.is_empty() && self.files.is_empty();
+        // command alone, as `send` intercepts, so no paste, image, file or
+        // quote is dropped with its token or left without one.
+        let alone = self.pasted.is_empty()
+            && self.attachments.is_empty()
+            && self.files.is_empty()
+            && self.quotes.is_empty();
         if alone
             && let Some((name, _)) = builtins::split_command(&typed)
             && matches!(name, "bug" | "gentle:music")
@@ -120,11 +127,16 @@ impl SessionView {
         let text = attachments::expand(&typed, &self.pasted);
         let images = !shell && !self.attachments.is_empty();
         let files = !shell && !self.files.is_empty();
+        // Quotes alone send nothing: a quote is what a reply answers, not
+        // the reply, and an Enter right after Reply would send it bare.
         if text.is_empty() && !images && !files {
             return;
         }
-        if shell && (!self.attachments.is_empty() || !self.files.is_empty()) {
-            // A shell command carries no attachments; nothing would show them.
+        if shell
+            && (!self.attachments.is_empty() || !self.files.is_empty() || !self.quotes.is_empty())
+        {
+            // A shell command carries no attachments (nor quotes); nothing
+            // would show them.
             let message = language::text(cx, SHELL_ATTACHMENTS);
             self.warn(message, window, cx);
             return;
@@ -213,6 +225,7 @@ impl SessionView {
                 .collect(),
             images: self.attachments.iter().map(|image| image.key).collect(),
             files: self.files.clone(),
+            quotes: self.quotes.clone(),
         }
     }
 
@@ -252,6 +265,7 @@ impl SessionView {
 
         if self.attachments.is_empty()
             && self.files.is_empty()
+            && self.quotes.is_empty()
             && !pasted
             && self.intercept(&text, cx)
         {
@@ -261,7 +275,10 @@ impl SessionView {
 
         let images = std::mem::take(&mut self.attachments);
         let files = std::mem::take(&mut self.files);
-        // What the prompt says: the text, then where the agent reads the files.
+        let quotes = std::mem::take(&mut self.quotes);
+        // What the prompt says: the quotes, the text, then where the agent
+        // reads the files.
+        let text = gentle_core::quote::message(&quotes, &text);
         let message = self.prompt_message(&text, &files);
         self.send_prompt_with(message, images, cx);
         cx.notify();
@@ -942,6 +959,9 @@ struct Draft {
     images: Vec<u64>,
     /// The waiting files, in strip order.
     files: Vec<attachments::AttachedFile>,
+    /// The waiting quotes, in order: a card removed while the check ran is a
+    /// different draft.
+    quotes: Vec<String>,
 }
 
 /// What the disk check decides, from what the press would send, what the
@@ -995,7 +1015,7 @@ fn after_check(
     }
     // The guards `submit` ran before the check, on the composer as it is now.
     let shell = now.typed.starts_with('!');
-    if shell && (!now.images.is_empty() || !now.files.is_empty()) {
+    if shell && (!now.images.is_empty() || !now.files.is_empty() || !now.quotes.is_empty()) {
         return AfterCheck::Warn(wording.shell.clone());
     }
     if !shell
@@ -1128,6 +1148,7 @@ mod tests {
             pasted: vec!["a long\npaste".into()],
             images: vec![7],
             files: vec![file("/work/a.pdf")],
+            quotes: vec!["fix the parser".into()],
         };
         assert_eq!(decide(&asked, &asked.clone()), AfterCheck::Send);
     }
@@ -1159,8 +1180,9 @@ mod tests {
             pasted: vec!["a long\npaste".into()],
             images: vec![7],
             files: vec![file("/work/a.pdf")],
+            quotes: vec!["fix the parser".into()],
         };
-        let changed: [(&str, Draft); 5] = [
+        let changed: [(&str, Draft); 6] = [
             (
                 "the tile was removed",
                 Draft {
@@ -1186,6 +1208,13 @@ mod tests {
                 "the image was removed",
                 Draft {
                     images: Vec::new(),
+                    ..asked.clone()
+                },
+            ),
+            (
+                "the quote was removed",
+                Draft {
+                    quotes: Vec::new(),
                     ..asked.clone()
                 },
             ),

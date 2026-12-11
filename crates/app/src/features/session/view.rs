@@ -41,6 +41,7 @@ mod path_menu;
 mod paths;
 mod permissions;
 mod plan_limits;
+mod quote;
 mod rail;
 mod review;
 mod session_details;
@@ -683,6 +684,9 @@ impl SessionView {
         let view = cx.entity().downgrade();
         let id = id.into();
         column
+            // Where the Reply pill may center over this answer.
+            .relative()
+            .child(self.quote_targets().probe())
             .id(id.clone())
             .debug_selector(|| format!("answer-{}-{}", segment_key.0, segment_key.1))
             .children(crate::features::files::mermaid_banner(blocks, id, cx))
@@ -1308,8 +1312,16 @@ impl SessionView {
                 let open = self.expanded.contains(&key);
                 let toggle = self.bubble_toggle(shown, key, open, cx);
                 let skill = self.skill_row(ix, shown, cx);
-                let bubble =
-                    user_bubble(ix, shown, images, open, toggle, skill, &self.bubble_images);
+                let bubble = user_bubble(
+                    ix,
+                    shown,
+                    images,
+                    open,
+                    toggle,
+                    skill,
+                    &self.bubble_images,
+                    self.quote_targets(),
+                );
                 if shown.markdown.trim().is_empty() && shown.skill.is_none() {
                     return bubble.into_any_element();
                 }
@@ -2451,6 +2463,7 @@ impl SessionView {
                     toggle,
                     skill,
                     &self.bubble_images,
+                    self.quote_targets(),
                 );
                 self.list
                     .appear(("item", base), now, div().w_full().child(bubble))
@@ -2652,12 +2665,25 @@ impl Render for SessionView {
                 None => main.child(
                     div()
                         .id("transcript")
+                        .debug_selector(|| "transcript".into())
                         .relative()
                         .flex_1()
                         .min_h_0()
                         // A wheel or trackpad scroll takes over from a glide and
                         // shows the rail's thumb.
-                        .on_scroll(cx.listener(|this, _, _, cx| this.on_user_scroll(cx)))
+                        .on_scroll(cx.listener(|this, _, _, cx| {
+                            this.hide_quote_pill(cx);
+                            this.on_user_scroll(cx)
+                        }))
+                        // A press may start a selection, and a release after
+                        // one offers to quote it in the composer.
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(Self::on_transcript_mouse_down),
+                        )
+                        .on_mouse_up(MouseButton::Left, cx.listener(Self::on_transcript_mouse_up))
+                        // First, so the frame's text registers after it.
+                        .child(self.quote_pane_probe())
                         // A gutter for the message rail on the left edge.
                         .child(
                             div()
@@ -2804,6 +2830,7 @@ impl Render for SessionView {
             })
             .children(self.genui.render_pinned(cx))
             .children(self.render_link_menu())
+            .children(self.render_quote_pill(window, cx))
     }
 }
 
@@ -3471,7 +3498,8 @@ fn message_body(text: &str) -> &str {
 /// shortcut, like an answer's; `ix` keys its selection. Images its Markdown
 /// shows load only from `data:` URLs (decoded into `embedded`) and local
 /// files: one linked on the network shows nothing, so a message fetches
-/// nothing.
+/// nothing. Its text registers with `quote`, for the Reply pill.
+#[allow(clippy::too_many_arguments)]
 fn user_bubble(
     ix: usize,
     shown: &BubbleText,
@@ -3480,6 +3508,7 @@ fn user_bubble(
     toggle: Option<Stateful<Div>>,
     skill: Option<(bool, Stateful<Div>)>,
     embedded: &Arc<crate::features::files::EmbeddedImages>,
+    quote: &quote::QuoteTargets,
 ) -> Div {
     let markdown = shown.visible(open);
     let files = &shown.files;
@@ -3534,6 +3563,8 @@ fn user_bubble(
                 this.child(
                     div()
                         .debug_selector(move || format!("user-text-{ix}"))
+                        .relative()
+                        .child(quote.probe())
                         .child(
                             // The answers' prose style; the bubble's own
                             // text size and color, inherited.
@@ -3541,6 +3572,14 @@ fn user_bubble(
                                 .selectable(true)
                                 .style(ui::prose_style())
                                 .list_style(ui::prose_list_style())
+                                // What the message replies to (the Reply
+                                // pill's quotes) reads as the composer's
+                                // quote card did: the petal line, italic.
+                                .blockquote_style(
+                                    StyleRefinement::default()
+                                        .border_color(ui::petal().opacity(0.75))
+                                        .italic(),
+                                )
                                 .image_source({
                                     let embedded = embedded.clone();
                                     move |uri| {
@@ -3559,6 +3598,8 @@ fn user_bubble(
                 this.child(
                     div()
                         .debug_selector(move || format!("skill-body-{ix}"))
+                        .relative()
+                        .child(quote.probe())
                         .child(
                             TextView::markdown(("skill-body", ix), body)
                                 .selectable(true)
@@ -4148,6 +4189,7 @@ mod tests {
                         None,
                         None,
                         &Default::default(),
+                        &Default::default(),
                     ))
             }
         }
@@ -4256,6 +4298,7 @@ mod tests {
                         None,
                         None,
                         &Default::default(),
+                        &Default::default(),
                     )))
             }
         }
@@ -4312,6 +4355,7 @@ mod tests {
                         true,
                         None,
                         None,
+                        &Default::default(),
                         &Default::default(),
                     ))
             }
@@ -4594,6 +4638,7 @@ mod tests {
                     false,
                     None,
                     Some((self.0, gpui_kit::div().id("skill-toggle").child("docs"))),
+                    &Default::default(),
                     &Default::default(),
                 ))
             }
