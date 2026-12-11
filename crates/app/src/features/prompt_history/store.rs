@@ -320,39 +320,38 @@ fn carry_paths(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Every file the global scope lists, in the order of the extension: the
-/// files of every project folder in drain order (a folder that cannot be
-/// read holds none), then the carry files of the global seed in drain
-/// order, then the global seed itself, whatever their age.
-pub(super) fn global_files(root: &Path) -> Vec<StoreFile> {
-    let projects: Vec<PathBuf> = fs::read_dir(root.join(PROJECTS))
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-                .flat_map(|entry| jsonl_files(&entry.path()).unwrap_or_default())
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut project_files: Vec<StoreFile> =
-        projects.into_iter().map(|path| read_file(&path)).collect();
-    // Files with the same newest prompt keep the order of their age.
-    project_files.sort_by(|a, b| {
+/// The files newest first, by their newest prompt then their age (files
+/// with the same newest prompt keep the order of their age), the empty
+/// ones left out.
+fn by_recency(mut files: Vec<StoreFile>) -> Vec<StoreFile> {
+    files.sort_by(|a, b| {
         b.mtime_ms
             .partial_cmp(&a.mtime_ms)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    let mut files = in_drain_order(project_files);
-    files.extend(in_drain_order(
-        carry_paths(root)
-            .into_iter()
-            .map(|path| read_file(&path))
-            .collect(),
-    ));
-    let seed = root.join(init::GLOBAL_SEED);
-    if seed.is_file() {
-        files.push(read_file(&seed));
+    in_drain_order(files)
+}
+
+/// Every file the global scope lists, in the order of the extension: the
+/// files of every project folder of every store, in drain order across
+/// the stores (a folder that cannot be read holds none), then the carry
+/// files of every store's global seed, newest first, then the global
+/// seeds themselves, the newer first, whatever their age.
+pub(super) fn global_files(roots: &[&Path]) -> Vec<StoreFile> {
+    let mut projects = Vec::new();
+    let mut carries = Vec::new();
+    let mut seeds = Vec::new();
+    for root in roots {
+        projects.extend(project_files(root).into_iter().map(|path| read_file(&path)));
+        carries.extend(carry_paths(root).into_iter().map(|path| read_file(&path)));
+        let seed = root.join(init::GLOBAL_SEED);
+        if seed.is_file() {
+            seeds.push(read_file(&seed));
+        }
     }
+    let mut files = by_recency(projects);
+    files.extend(by_recency(carries));
+    files.extend(by_recency(seeds));
     files
 }
 /// `hidden.json`: the keys of deleted prompts, when the file can be trusted.
@@ -864,13 +863,51 @@ mod tests {
         )
         .unwrap();
 
-        let texts: Vec<String> = global_files(&root)
+        let texts: Vec<String> = global_files(&[&root])
             .iter()
             .map(|file| file.entries[0].text.clone())
             .collect();
 
         assert_eq!(texts, ["newer", "older", "carried", "global"]);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_global_scope_keeps_the_tiers_across_two_stores() {
+        let a = temp("tiers-a");
+        let b = temp("tiers-b");
+        for (root, file, text, ts) in [
+            (&a, "projects/one/capture.jsonl", "a project", 10.0),
+            (&b, "projects/two/capture.jsonl", "b project", 5.0),
+            (&a, "history-global.jsonl.carry-1-1.jsonl", "a carry", 100.0),
+            (&b, "history-global.jsonl.carry-2-2.jsonl", "b carry", 200.0),
+            (&a, init::GLOBAL_SEED, "a seed", 300.0),
+            (&b, init::GLOBAL_SEED, "b seed", 50.0),
+        ] {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, entry_line(1.0, text, Some(ts))).unwrap();
+        }
+
+        let texts: Vec<String> = global_files(&[&a, &b])
+            .iter()
+            .map(|file| file.entries[0].text.clone())
+            .collect();
+
+        assert_eq!(
+            texts,
+            [
+                "a project",
+                "b project",
+                "b carry",
+                "a carry",
+                "a seed",
+                "b seed"
+            ],
+            "each tier across both stores, newest first inside the tier"
+        );
+        fs::remove_dir_all(&a).unwrap();
+        fs::remove_dir_all(&b).unwrap();
     }
 
     #[test]
@@ -1210,7 +1247,7 @@ mod tests {
                 .unwrap();
         }
 
-        let texts: Vec<String> = global_files(&root)
+        let texts: Vec<String> = global_files(&[root.as_path()])
             .iter()
             .map(|file| file.entries[0].text.clone())
             .collect();
