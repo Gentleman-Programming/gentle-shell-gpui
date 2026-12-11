@@ -5050,6 +5050,95 @@ fn a_paired_device_never_learns_the_agent_pid() {
     assert_eq!(snapshot.get("pid"), None, "{snapshot}");
 }
 
+/// T7 (S5): a session that hibernates under attached clients and wakes
+/// gives this machine's client a snapshot naming the woken agent's pid, so
+/// the app still finds the tab a `gentle-secret` command of the new agent
+/// runs under; a client over the tailnet still never learns it.
+#[test]
+fn a_woken_agents_pid_reaches_only_this_machines_attached_clients() {
+    let scratch = Scratch::new("wakepid");
+    let tailscale = stand_in_tailscale(&scratch);
+    tailnet_status(&scratch, json!(null));
+    tailnet_caller(&scratch, 7);
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--tailnet={port}"))
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let local = scratch.client();
+    local
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&local, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    local.send(&relay::attach(&session)).unwrap();
+    let first = next(&local, "snapshot")["pid"].clone();
+    assert_eq!(first, agent_pid(&local, &session, "p1"));
+    let (owner, greeted) = dial_tailnet(port).unwrap();
+    assert!(greeted.unwrap().is_some());
+    owner.send(&relay::attach(&session)).unwrap();
+    assert_eq!(next(&owner, "snapshot").get("pid"), None);
+    local
+        .send(&relay::request(
+            &session,
+            "p2",
+            json!({"type": "prompt", "message": "hi"}),
+        ))
+        .unwrap();
+    next(&local, "response");
+    waiting_for_its_file(&scratch);
+    quiet();
+    hibernated(&local, &session);
+
+    // The local client's own request wakes it: the snapshot that names the
+    // new agent comes before the answer.
+    local
+        .send(&relay::request(&session, "p3", json!({"type": "pid"})))
+        .unwrap();
+    let mut snapshot = None;
+    let woken = loop {
+        let message = plain::first_message(&local, Duration::from_secs(10))
+            .expect("no answer came after the wake");
+        match message["type"].as_str() {
+            Some("snapshot") => snapshot = Some(message),
+            Some("response") if message["id"] == "p3" => {
+                break message["record"]["data"]["pid"].clone();
+            }
+            _ => {}
+        }
+    };
+    assert!(woken.as_u64().is_some(), "{woken}");
+    assert_ne!(woken, first, "the woken agent is another process");
+    let snapshot = snapshot.expect("no snapshot named the woken agent's pid");
+    assert_eq!(snapshot["session"], session.as_str());
+    assert_eq!(snapshot["pid"], woken, "{snapshot}");
+    // The new agent's conversation: its own, resumed.
+    assert_eq!(
+        snapshot["messages"][0]["content"],
+        format!("resumed {}", project.join("conversation.jsonl").display())
+    );
+
+    // The client over the tailnet follows the woken agent without its pid.
+    owner
+        .send(&relay::request(&session, "q1", json!({"type": "pid"})))
+        .unwrap();
+    loop {
+        let message = plain::first_message(&owner, Duration::from_secs(10))
+            .expect("no answer came after the wake");
+        assert_eq!(message.get("pid"), None, "{message}");
+        if message["type"] == "response" && message["id"] == "q1" {
+            assert_eq!(message["record"]["data"]["pid"], woken);
+            break;
+        }
+    }
+}
+
 #[test]
 fn an_agent_ui_outcome_reaches_only_the_client_whose_event_it_answers() {
     let scratch = Scratch::new("uievent");

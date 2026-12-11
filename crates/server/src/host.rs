@@ -2784,6 +2784,15 @@ impl Server {
                 let (sink, records) = async_channel::bounded(BACKLOG);
                 process.tap(sink);
                 let (gate, records) = (Gate::default(), Arc::new(records));
+                let pid = (client.via == Via::Local).then(|| process.pid());
+                // A client on this machine gets a snapshot of the new agent,
+                // asked after its tap began, as an attach does: it names the
+                // new agent's pid (the app finds a `gentle-secret` command's
+                // tab by it). Any other client follows without one.
+                let snapshot = pid.and_then(|_| {
+                    let messages = process.relay(json!({"type": "get_messages"})).ok()?;
+                    Some((messages, process.relay(json!({"type": "get_state"})).ok()?))
+                });
                 following.push((
                     client.number,
                     attachment.number,
@@ -2791,7 +2800,8 @@ impl Server {
                     attachment.pending.clone(),
                     gate.clone(),
                     records.clone(),
-                    (client.via == Via::Local).then(|| process.pid()),
+                    pid,
+                    snapshot,
                 ));
                 attachment.forwarding = Some(Forwarding { gate, records });
             }
@@ -2804,8 +2814,9 @@ impl Server {
         self.follow_later(id, generation, incoming)?;
         self.remember_file_later(id);
         // Their client never detached, so it gets what the new agent says
-        // from where it left off, without a snapshot of its own.
-        for (number, serial, connection, pending, gate, records, pid) in following {
+        // from where it left off; only this machine's clients get a snapshot
+        // first, for the new agent's pid.
+        for (number, serial, connection, pending, gate, records, pid, snapshot) in following {
             let forwarder = Forwarder {
                 session: id.to_string(),
                 tag: serial,
@@ -2822,7 +2833,8 @@ impl Server {
                 std::thread::Builder::new()
                     .name("forward".into())
                     .spawn(move || {
-                        let end = forwarder.run(None);
+                        let asked = snapshot.as_ref();
+                        let end = forwarder.run(asked.map(|(m, s)| (m.as_str(), s.as_str())));
                         server.ended(number, serial, end);
                     })
             {
@@ -3929,7 +3941,9 @@ impl Forwarder {
     /// client falls behind or the agent stops. `messages` and `state` are the
     /// ids of the `get_messages` and `get_state` requests sent after the tap
     /// began; a session that woke under a client that never detached has
-    /// neither, and gets what its new agent says from where it left off.
+    /// neither, and gets what its new agent says from where it left off,
+    /// unless the client is on this machine: it gets a snapshot again, which
+    /// names the new agent's pid.
     fn run(self, snapshot: Option<(&str, &str)>) -> End {
         if let Some((messages, state)) = snapshot
             && let Err(end) = self.join(messages, state)

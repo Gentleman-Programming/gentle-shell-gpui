@@ -211,6 +211,9 @@
 //!   local endpoint), never over the tailnet or to a paired device: the app
 //!   finds which tab a `gentle-secret` command runs under by it. Each
 //!   attach gets the current agent's, so after a `restart` the new one's.
+//!   When a hibernated session wakes, a client on its own machine that
+//!   stayed attached gets a snapshot of the woken agent, with its `pid`,
+//!   before that agent's records; any other client follows without one.
 //! - `{"type":"event","session":"…","record":{…}}`
 //! - `{"type":"response","session":"…","id":"…","record":{…}}`: the
 //!   backend's response record, its `id` the device's.
