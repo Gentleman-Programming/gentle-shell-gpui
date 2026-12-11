@@ -25,8 +25,8 @@ use crate::{activations, local, service};
 const DEADLINE: Duration = Duration::from_secs(60);
 
 const USAGE: &str = "usage: gentle-shell-server bot \
-    list|create|delete|assign|assignments|start|status|daily|schedule …; see gentle-shell-server \
-    help";
+    list|create|delete|assign|assignments|start|status|daily|schedule|event …; see \
+    gentle-shell-server help";
 const LIST: &str = "usage: gentle-shell-server bot list [--json]";
 const CREATE: &str = "usage: gentle-shell-server bot create --name <name> --cwd <folder> \
     (--instructions <text> | --instructions-file <path|->) [--json]";
@@ -51,6 +51,8 @@ const SCHEDULE_SET: &str = "usage: gentle-shell-server bot schedule set <bot id>
     | --random <N> --from HH:MM --to HH:MM [--days 0-6,…]) [--json]";
 const SCHEDULE_REMOVE: &str =
     "usage: gentle-shell-server bot schedule remove <bot id> <key> [--json]";
+const EVENT: &str = "usage: gentle-shell-server bot event <bot id> --work-key <key> \
+    --occurrence-id <id> (--text <text> | --text-file <path|->) [--json]";
 
 /// The random bytes of a submission id `assign` makes, as `cli-<hex>`.
 const SUBMISSION_ID_BYTES: usize = 16;
@@ -79,6 +81,7 @@ pub fn bot(paths: &Paths, args: &[String]) -> Result<()> {
             &Args::parse(rest, 1, &DAILY_VALUES, &["--off"], DAILY)?,
         ),
         "schedule" => schedule(paths, rest),
+        "event" => event(paths, &Args::parse(rest, 1, &EVENT_VALUES, &[], EVENT)?),
         _ => bail!(USAGE),
     }
 }
@@ -101,6 +104,7 @@ fn schedule(paths: &Paths, args: &[String]) -> Result<()> {
 const CREATE_VALUES: [&str; 4] = ["--name", "--cwd", "--instructions", "--instructions-file"];
 const ASSIGN_VALUES: [&str; 3] = ["--text", "--text-file", "--submission-id"];
 const DAILY_VALUES: [&str; 4] = ["--text", "--text-file", "--time", "--days"];
+const EVENT_VALUES: [&str; 4] = ["--work-key", "--occurrence-id", "--text", "--text-file"];
 const SCHEDULE_VALUES: [&str; 16] = [
     "--key",
     "--text",
@@ -468,27 +472,7 @@ fn assign(paths: &Paths, args: &Args) -> Result<()> {
             print_json(&submitted);
             return Ok(());
         }
-        // A replay of work that already ran says how it went, not queued.
-        // Only a note when that read fails: the work is recorded.
-        let run = if owner.hello["botAssignmentRuns"] == true {
-            let request = json!({"type": "bot_assignment_status", "id": owner.id(),
-                "botId": bot, "assignmentId": assignment.id});
-            owner
-                .ask(&request, "bot_assignment_run")
-                .inspect_err(|error| {
-                    eprintln!(
-                        "gentle-shell-server: {recorded} is recorded, but its run can't be read: \
-                         {error:#}"
-                    );
-                })
-                .ok()
-        } else {
-            None
-        };
-        match run.filter(|run| run["state"] != "queued") {
-            None => println!("queued {recorded}"),
-            Some(run) => println!("{recorded}: {}", run_state(&run)),
-        }
+        say_recorded(&mut owner, bot, &assignment.id, &recorded);
         return Ok(());
     }
     // Named before the start, which may fail.
@@ -522,6 +506,79 @@ fn assign(paths: &Paths, args: &Args) -> Result<()> {
     } else {
         println!("{}", run_line(&run));
     }
+    Ok(())
+}
+
+/// `queued <recorded>`, or, for work that already ran (a replay), how its
+/// run stands, where the server offers runs. Only a note when that read
+/// fails: the work is recorded.
+fn say_recorded(owner: &mut Owner, bot: &str, assignment: &str, recorded: &str) {
+    let run = if owner.hello["botAssignmentRuns"] == true {
+        let request = json!({"type": "bot_assignment_status", "id": owner.id(),
+            "botId": bot, "assignmentId": assignment});
+        owner
+            .ask(&request, "bot_assignment_run")
+            .inspect_err(|error| {
+                eprintln!(
+                    "gentle-shell-server: {recorded} is recorded, but its run can't be read: \
+                     {error:#}"
+                );
+            })
+            .ok()
+    } else {
+        None
+    };
+    match run.filter(|run| run["state"] != "queued") {
+        None => println!("queued {recorded}"),
+        Some(run) => println!("{recorded}: {}", run_state(&run)),
+    }
+}
+
+/// Work that something on this machine noticed (a watcher, a hook): one
+/// occurrence of a bot's work, recorded once under `activation:<key>:<id>`
+/// however often it is sent, and started by the server the first time.
+fn event(paths: &Paths, args: &Args) -> Result<()> {
+    let bot = &args.positional[0];
+    let (Some(work_key), Some(occurrence)) =
+        (args.value("--work-key"), args.value("--occurrence-id"))
+    else {
+        bail!(EVENT);
+    };
+    let text = (args.text("--text", "--text-file", EVENT)?).ok_or_else(|| anyhow!(EVENT))?;
+    let mut owner = Owner::join(paths)?;
+    owner.offers("botActivations", "admit private bot activation events")?;
+    let request = json!({"type": "bot_activation_event", "id": owner.id(), "botId": bot,
+        "workKey": work_key, "occurrenceId": occurrence, "text": text});
+    // Checked before `ask`, as in `assign`: nothing sent, no retry hint.
+    DeviceMessage::parse(&request).map_err(|why| anyhow!(why))?;
+    let submission = format!("activation:{work_key}:{occurrence}");
+    let queued = owner
+        .ask(&request, "bot_activation_queued")
+        .map_err(|error| {
+            if refused(&error) {
+                error
+            } else {
+                error.context(format!(
+                    "{submission} may be recorded; run this again with the same --work-key and \
+                     --occurrence-id to record it once"
+                ))
+            }
+        })?;
+    let assignment = serde_json::from_value::<BotAssignment>(queued["assignment"].clone())
+        .ok()
+        .filter(|record| record.valid_for(bot) && record.submission_id == submission)
+        .ok_or_else(|| {
+            anyhow!("the server sent an invalid assignment").context(format!(
+                "{submission} is recorded; run this again with the same --work-key and \
+                 --occurrence-id to read it back"
+            ))
+        })?;
+    if args.has("--json") {
+        print_json(&queued);
+        return Ok(());
+    }
+    let recorded = format!("assignment {} (submission {submission})", assignment.id);
+    say_recorded(&mut owner, bot, &assignment.id, &recorded);
     Ok(())
 }
 

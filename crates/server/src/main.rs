@@ -141,6 +141,12 @@ Commands:
       --random <N> --from HH:MM --to HH:MM [--days 0-6,…]
                                     N random times a day in the window
     bot schedule remove <bot> <key> remove it; queued work stays
+    bot event <bot> --work-key <key> --occurrence-id <id>
+        (--text <text> | --text-file <path|->)
+                                    work something here noticed (a watcher,
+                                    a hook): recorded once per key and
+                                    occurrence however often it is sent,
+                                    and started the first time
              --instructions and --text show in the process list to other
              accounts here; for anything private use the -file - forms.
              The server checks that --cwd exists, on its own machine
