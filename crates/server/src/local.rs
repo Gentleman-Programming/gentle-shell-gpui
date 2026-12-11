@@ -146,8 +146,13 @@ fn read_endpoint(file: &Path) -> std::io::Result<(u16, String)> {
 
 /// 32 random bytes, in hex.
 pub fn token() -> Result<String> {
+    random_hex(32)
+}
+
+/// `count` random bytes, in hex (two lowercase digits each).
+pub fn random_hex(count: usize) -> Result<String> {
     use ring::rand::SecureRandom as _;
-    let mut bytes = [0u8; 32];
+    let mut bytes = vec![0u8; count];
     ring::rand::SystemRandom::new()
         .fill(&mut bytes)
         .map_err(|_| anyhow::anyhow!("the system gave no random bytes"))?;
