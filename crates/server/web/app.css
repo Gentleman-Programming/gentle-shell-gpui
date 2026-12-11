@@ -158,7 +158,61 @@ h1:focus { outline: none }
 .foot { flex: none; padding: var(--gap) var(--section) var(--gap); display: grid; gap: var(--gutter) }
 .time { font: var(--tab-size) var(--mono); color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums }
 
-/* Inbox by state */
+/* Phone Inbox and Spaces keep their denser rows and navigation local. */
+.session-page { width: 100%; max-width: 42rem; margin: 0 auto; padding: 0 var(--inset); min-width: 0 }
+.session-page .topbar { justify-content: space-between; padding: 0 }
+.session-brand { display: flex; align-items: center; gap: var(--gutter); min-width: 0; font-weight: 720; overflow-wrap: anywhere }
+.session-brand svg { color: var(--petal); width: 1.25rem; height: 1.25rem }
+.session-page .pri { flex: 0 1 auto; min-width: 0 }
+.session-page .pri > span { height: auto; min-height: 36px; padding: var(--gutter) var(--gap); overflow-wrap: anywhere }
+.session-menu { margin: 0 0 var(--gap); flex-wrap: wrap }
+.session-menu a { flex: 1 1 5rem; white-space: normal; overflow: visible; overflow-wrap: anywhere; text-align: center }
+.session-scroll { padding: 3px 3px var(--section) }
+.session-hero { margin: var(--section) 0 var(--inset); overflow-wrap: anywhere }
+.session-hero .eyebrow { font-family: var(--mono) }
+.session-hero h1 { margin: var(--gutter) 0; font-size: 2rem; letter-spacing: -.045em; line-height: 1.12 }
+.session-summary, .session-empty { color: var(--muted); font-size: var(--tab-size) }
+.session-empty { margin: var(--section) 0 }
+.session-search { display: flex; align-items: center; gap: var(--gap); min-height: 46px; padding: 0 var(--inset); background: var(--well); border: 1px solid var(--line); border-radius: var(--row-radius); color: var(--muted) }
+.session-search:focus-within { outline: 2px solid var(--petal); outline-offset: 2px }
+.session-search input { width: 100%; min-width: 0; min-height: 44px; border: 0; background: none; outline: 0; font-size: var(--title-size); color: var(--fg) }
+.session-search input::placeholder { color: var(--muted) }
+.session-page .flt { margin: var(--gutter) 0; padding: 0 3px }
+.session-page .fb { max-width: 100% }
+.session-page .fb > span { max-width: 100%; height: auto; min-height: 32px; white-space: normal; overflow-wrap: anywhere }
+.session-page .shead { padding-left: var(--gutter); padding-right: var(--gutter) }
+.session-page .shead .eyebrow { color: var(--fg); text-transform: none; font-size: var(--tab-size); letter-spacing: 0 }
+.session-page .shead .count { margin-left: auto }
+.session-page .shead .tw { margin-left: 0 }
+.session-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--muted) }
+.shead.need .session-dot { background: var(--warning) }
+.shead.error .session-dot { background: var(--error) }
+.shead.working .session-dot { background: var(--info) }
+.session-page .session-rows { display: block; background: var(--surface); border: 1px solid var(--edge); border-radius: var(--panel-radius) }
+.session-rows > li + li { border-top: 1px solid var(--edge) }
+.card.session-row { display: flex; align-items: center; gap: var(--gap); min-height: 52px; padding: var(--gap) var(--inset); border: 0; background: transparent }
+.card.session-row:hover { background: var(--hover) }
+.card.session-row:focus-visible, .space-folder summary:focus-visible { outline-offset: -2px }
+.card.session-row::after { content: none }
+.project-icon { flex: none; display: grid; place-items: center; width: 2.1rem; height: 2.1rem; border-radius: var(--row-radius); background: var(--raised); color: var(--petal); font-weight: 700 }
+.session-copy { flex: 1; min-width: 0; display: grid; justify-items: start; gap: 2px; overflow-wrap: anywhere }
+.session-copy small { color: var(--muted); font-size: var(--tab-size) }
+.session-copy .st { margin: 0; height: auto; min-height: 22px; white-space: normal }
+.session-tail { display: flex; flex: none; align-items: center; gap: var(--gutter); color: var(--muted) }
+.session-tail .time { font-size: var(--meta-size) }
+.space-machine h2 { display: flex; align-items: center; gap: var(--gap); margin: var(--section) 0 var(--gap); font-size: var(--tab-size); overflow-wrap: anywhere }
+.space-machine h2 svg { color: var(--muted) }
+.space-folder { margin-bottom: var(--gap); background: var(--panel); border: 1px solid var(--edge); border-radius: var(--panel-radius) }
+.space-folder[open] { background: var(--surface) }
+.space-folder summary { display: flex; align-items: center; gap: var(--gap); min-height: 52px; padding: var(--gap) var(--inset); cursor: pointer; list-style: none; border-radius: var(--panel-radius) }
+.space-folder summary::-webkit-details-marker { display: none }
+.space-folder summary .tw { color: var(--muted) }
+.space-folder[open] summary .tw { transform: rotate(90deg) }
+.space-folder .session-rows { border: 0; background: none; margin: 0 var(--inset) }
+.space-folder .session-rows > li { border-top: 1px solid var(--edge) }
+.space-folder .session-row { padding-inline: var(--gutter) }
+
+/* Shared cards and list headings. */
 .notice { display: flex; align-items: center; gap: var(--gap); margin: 0 var(--gap) var(--gutter); padding: var(--gap) var(--inset); border-radius: var(--row-radius); background: var(--surface); border: 1px solid var(--edge); color: var(--muted); font-size: var(--tab-size) }
 .notice b { color: var(--fg); font-weight: 600 }
 .notice.bad { border-color: color-mix(in srgb, var(--error) 40%, transparent) }

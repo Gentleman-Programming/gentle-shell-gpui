@@ -219,7 +219,7 @@ class FakeElement extends FakeNode {
   get hidden() { return this.attrs.has('hidden'); }
   set hidden(on) { if (on) this.attrs.set('hidden', ''); else this.attrs.delete('hidden'); }
   addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
-  fire(type) { return Promise.all((this.listeners[type] || []).map((fn) => fn({ type, currentTarget: this, preventDefault() {} }))); }
+  fire(type, event) { return Promise.all((this.listeners[type] || []).map((fn) => fn({ type, currentTarget: this, preventDefault() {}, ...event }))); }
   click() { return this.fire('click'); }
   focus() { document.activeElement = this; }
   set textContent(value) { this.replaceChildren(value); }
@@ -1373,6 +1373,217 @@ test('when the host itself is gone every card stops spinning and says Offline', 
   assert.match(textOf(asks), /Needs you/, 'what waits for you still says so');
 });
 
+// Boot the real hash router against the same DOM and stream fakes as the other screens.
+async function phoneViews(t, language) {
+  const env = page(t, [], (path) => assert.fail(`unexpected request: ${path}`));
+  const listeners = {};
+  const navigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { language } });
+  globalThis.window = { addEventListener(name, fn) { listeners[name] = fn; } };
+  globalThis.history = { state: null, pushState(state, _unused, href) { this.state = state; location.hash = href; } };
+  const spanish = JSON.parse(readFileSync(new URL('../../../core/locales/es.json', import.meta.url), 'utf8'));
+  document.getElementById = (id) => ({ screen: env.root, banner: env.bar,
+    'bot-text': { textContent: JSON.stringify({ en: botCatalog, es: spanish }) } })[id];
+  t.mock.method(globalThis, 'setInterval', () => 0);
+  t.after(() => {
+    delete globalThis.window;
+    delete globalThis.history;
+    if (navigator) Object.defineProperty(globalThis, 'navigator', navigator);
+    else delete globalThis.navigator;
+  });
+  await import(`../app.js?phone-views=${language}`);
+  function go(href) {
+    assert.ok(href?.startsWith('#/'));
+    history.state = null;
+    location.hash = href;
+    listeners.hashchange();
+  }
+  return { ...env, go, async follow(link) {
+    assert.ok(link, 'a visible link leads to the destination');
+    let prevented = false;
+    await link.fire('click', { button: 0, preventDefault() { prevented = true; } });
+    if (!prevented) go(link.getAttribute('href'));
+  } };
+}
+
+const sessionMachines = () => {
+  const now = Date.now();
+  return [studio([
+    { id: 'a', cwd: '/work/shop', title: 'Approve design', state: 'waiting', since: now },
+    { id: 'b', cwd: '/work/shop', title: 'Track orders', state: 'idle', since: now - 1000 },
+    { id: 'c', cwd: '/other/shop', title: 'Fix receipt', state: 'error', error: 'Build failed', since: now - 2000 },
+  ]), studio([
+    { id: 'gone /?', cwd: '/work/shop', title: 'Remote inventory', state: 'working', since: now },
+  ], { id: 'ssh://vps', name: 'vps', host: false, status: 'unreachable' })];
+};
+const sessionLinks = (root) => byTag(root, 'A').map((a) => a.getAttribute('href')).filter((href) => href?.startsWith('#/s/'));
+const linkByHref = (root, href) => byTag(root, 'A').find((a) => a.getAttribute('href') === href);
+
+async function searchSessions(root, text) {
+  const field = byTag(root, 'INPUT').find((el) => el.getAttribute('type') === 'search');
+  assert.ok(field, 'a search field is available');
+  field.value = text;
+  await field.fire('input');
+}
+
+test('phone views: one Sections landmark in Spanish routes to every original page and Spaces', async (t) => {
+  const { root, sources, follow } = await phoneViews(t, 'es');
+  sources[0].fire('machines', []);
+  const sections = () => byTag(root, 'NAV').find((nav) => nav.getAttribute('aria-label') === 'Secciones');
+  const heading = () => textOf(byTag(root, 'H1')[0]);
+  const expected = [['#/', 'Bandeja'], ['#/spaces', 'Espacios'], ['#/all-bots', 'Bots'],
+    ['#/machines', 'Máquinas'], ['#/stats', 'Uso'], ['#/settings', 'Ajustes']];
+  const checkMenu = (active, title) => {
+    assert.ok(sections(), 'the original Sections landmark exists');
+    const links = byTag(sections(), 'A');
+    const label = (a) => a.childNodes.filter((node) => !node.hidden).map((node) => node.textContent).join('');
+    assert.deepEqual(links.map((a) => [a.getAttribute('href'), label(a)]), expected);
+    assert.equal(byTag(root, 'NAV').length, 1);
+    assert.equal(byTag(root, 'A').filter((a) => a.getAttribute('href') === '#/').length, 1);
+    assert.deepEqual(links.filter((a) => a.getAttribute('aria-current') === 'page').map((a) => a.getAttribute('href')), [active]);
+    assert.equal(byTag(root, 'HEADER').flatMap((bar) => byTag(bar, 'A')).find((a) => textOf(a) === 'Nueva sesión')?.getAttribute('href'), '#/machines');
+    assert.equal(root.getAttribute('lang'), 'es');
+    assert.equal(heading(), title);
+  };
+  checkMenu('#/', 'Bandeja');
+  await follow(linkByHref(sections(), '#/spaces'));
+  checkMenu('#/spaces', 'Espacios');
+  await follow(linkByHref(sections(), '#/'));
+  checkMenu('#/', 'Bandeja');
+  for (const [href, title] of [['#/all-bots', 'Bots'], ['#/machines', 'Machines'], ['#/stats', 'Stats'], ['#/settings', 'Settings']]) {
+    await follow(linkByHref(sections(), href));
+    assert.equal(heading(), title);
+    await follow(ofClass(root, 'back')[0]);
+    checkMenu('#/', 'Bandeja');
+  }
+});
+
+test('phone views: the Sections menu wraps without clipping labels or shrinking the touch targets', () => {
+  assert.match(rule('.session-menu'), /flex-wrap: wrap/);
+  assert.match(rule('.session-menu a'), /flex: 1 1 5rem/);
+  assert.match(rule('.session-menu a'), /white-space: normal/);
+  assert.match(rule('.session-menu a'), /overflow: visible/);
+  assert.match(rule('.seg a'), /min-height: 44px/);
+});
+
+test('phone views: conversation Back follows Spaces, while a bare session deep link goes back to Inbox', async (t) => {
+  const { root, sources, go, follow } = await phoneViews(t, 'en-CA');
+  sources[0].fire('machines', sessionMachines());
+  await follow(linkByHref(root, '#/spaces'));
+  const href = '#/s/m/a';
+  const row = linkByHref(root, href);
+  await row.fire('click', { button: 0, ctrlKey: true, preventDefault: () => assert.fail('opening a new tab stays native') });
+  assert.equal(location.hash, '#/spaces');
+  await follow(row);
+  assert.equal(location.hash, href, 'the session keeps its existing canonical hash');
+  assert.equal(sources.at(-1).url, 'api/session?machine=m&session=a');
+  const back = () => ofClass(root, 'back')[0];
+  assert.equal(back().getAttribute('href'), '#/spaces');
+  assert.equal(back().getAttribute('aria-label'), 'Back to Spaces');
+  await follow(back());
+  assert.equal(textOf(byTag(root, 'H1')[0]), 'Spaces');
+  go(href);
+  assert.equal(back().getAttribute('href'), '#/');
+  assert.equal(back().getAttribute('aria-label'), 'Back to Inbox');
+  await follow(back());
+  assert.equal(textOf(byTag(root, 'H1')[0]), 'Inbox');
+});
+
+test('phone views: workspace and session names are rendered as text, not markup', async (t) => {
+  const { root, sources, follow } = await phoneViews(t, 'en-GB');
+  const folder = '<mark data-space="demo">';
+  const title = '<em data-session="demo">Draft</em>';
+  sources[0].fire('machines', [studio([{ id: 'demo', cwd: `/work/${folder}`, title, state: 'idle' }])]);
+  const href = '#/s/m/demo';
+  const row = linkByHref(root, href);
+  assert.equal(ofClass(row, 'ct')[0].textContent, folder);
+  assert.match(row.textContent, /<em data-session="demo">Draft<\/em>/);
+  assert.equal(byTag(row, 'MARK').length + byTag(row, 'EM').length, 0);
+  await follow(linkByHref(root, '#/spaces'));
+  const [summary] = byTag(root, 'SUMMARY');
+  assert.equal(byTag(summary, 'STRONG')[0].textContent, folder);
+  assert.equal(byTag(summary, 'MARK').length, 0);
+  assert.equal(ofClass(linkByHref(root, href), 'ct')[0].textContent, title);
+  assert.equal(byTag(linkByHref(root, href), 'EM').length, 0);
+  await follow(linkByHref(root, href));
+  assert.equal(byTag(root, 'H1')[0].textContent, title);
+  assert.equal(byTag(root, 'EM').length, 0);
+});
+
+test('phone views: Inbox searches folders and titles, keeps state groups, and opens the encoded session', async (t) => {
+  const { root, sources, go } = await phoneViews(t, 'en');
+  const machines = sessionMachines();
+  sources[0].fire('machines', machines);
+  assert.deepEqual(heads(root), [['Needs you', '1'], ['Error', '1'], ['Offline', '1'], ['Open', '1']]);
+  const openButton = () => byTag(root, 'BUTTON').find((el) => el.getAttribute('aria-controls') === 'group-open');
+  const openList = () => byTag(root, 'UL').find((el) => el.getAttribute('id') === 'group-open');
+  assert.equal(openList().hidden, false);
+  await openButton().click();
+  assert.equal(openButton().getAttribute('aria-expanded'), 'false');
+  assert.equal(openList().hidden, true);
+  await searchSessions(root, '  /work/SHOP  ');
+  assert.equal(openList().hidden, false);
+  assert.deepEqual(heads(root), [['Needs you', '1'], ['Offline', '1'], ['Open', '1']]);
+  const remote = '#/s/ssh%3A%2F%2Fvps/gone%20%2F%3F';
+  assert.deepEqual(sessionLinks(root), ['#/s/m/a', remote, '#/s/m/b']);
+  await searchSessions(root, 'TRACK orders');
+  assert.deepEqual(heads(root), [['Open', '1']]);
+  assert.deepEqual(sessionLinks(root), ['#/s/m/b']);
+  await searchSessions(root, 'no match');
+  assert.deepEqual(sessionLinks(root), []);
+  assert.equal(byTag(root, 'P').map(textOf).find((text) => text.startsWith('No matches')), 'No matches. Clear the search to see all sessions.');
+  await searchSessions(root, '');
+  assert.deepEqual(heads(root), [['Needs you', '1'], ['Error', '1'], ['Offline', '1'], ['Open', '1']]);
+  assert.deepEqual(sessionLinks(root), ['#/s/m/a', '#/s/m/c', remote, '#/s/m/b']);
+  assert.equal(openList().hidden, true, 'clearing search restores the folded Open group');
+  go(linkByHref(root, '#/s/m/a').getAttribute('href'));
+  assert.equal(sources.at(-1).url, 'api/session?machine=m&session=a');
+});
+
+test('phone views: Spaces groups by machine and full folder, searches sessions, and respects machine selection', async (t) => {
+  const { root, sources, go } = await phoneViews(t, 'en-US');
+  sources[0].fire('machines', sessionMachines());
+  go('#/spaces');
+  const folders = () => byTag(root, 'DETAILS').map((group) => [textOf(byTag(group, 'SUMMARY')[0]), sessionLinks(group)]);
+  const remote = '#/s/ssh%3A%2F%2Fvps/gone%20%2F%3F';
+  const allFolders = [
+    ['shop /work/shop 2 sessions', ['#/s/m/a', '#/s/m/b']],
+    ['shop /other/shop 1 session', ['#/s/m/c']],
+    ['shop /work/shop 1 session', [remote]],
+  ];
+  assert.deepEqual(folders(), allFolders);
+  const [first, second] = byTag(root, 'DETAILS');
+  assert.deepEqual([first.hasAttribute('open'), second.hasAttribute('open')], [true, false]);
+  // A native disclosure updates `open` and then emits a toggle event.
+  first.open = false;
+  first.removeAttribute('open');
+  await first.fire('toggle');
+  const offline = linkByHref(root, remote);
+  assert.match(textOf(offline), /Remote inventory.*Offline/);
+  assert.equal(ofClass(offline, 'spin').length, 0);
+  await searchSessions(root, 'FIX receipt');
+  assert.deepEqual(folders(), [allFolders[1]]);
+  assert.equal(byTag(root, 'DETAILS')[0].hasAttribute('open'), true, 'the matching project is expanded');
+  await searchSessions(root, 'shop');
+  assert.deepEqual(folders(), allFolders);
+  await searchSessions(root, 'absent');
+  assert.deepEqual(folders(), []);
+  assert.equal(byTag(root, 'P').map(textOf).find((text) => text.startsWith('No matches')), 'No matches. Clear the search to see all spaces.');
+  await searchSessions(root, '');
+  assert.deepEqual(byTag(root, 'DETAILS').map((group) => group.hasAttribute('open')), [false, false, true]);
+  await buttonNamed(root, 'vps · Offline').click();
+  assert.deepEqual(folders(), [allFolders[2]]);
+  go(linkByHref(root, '#/').getAttribute('href'));
+  assert.equal(buttonNamed(root, 'vps · Offline').getAttribute('aria-pressed'), 'true');
+  assert.deepEqual(sessionLinks(root), [remote]);
+  go(linkByHref(root, '#/spaces').getAttribute('href'));
+  assert.deepEqual(folders(), [allFolders[2]]);
+  await buttonNamed(root, 'All').click();
+  assert.deepEqual(folders(), allFolders);
+  go(linkByHref(root, remote).getAttribute('href'));
+  assert.equal(sources.at(-1).url, 'api/session?machine=ssh%3A%2F%2Fvps&session=gone%20%2F%3F');
+});
+
 // The conversation of session `id` on machine `m`: its stream (fire its events) and its page.
 function conversationOf(t, session, machine = studio([session])) {
   const env = page(t, [machine]);
@@ -1834,7 +2045,8 @@ test('fields: 16 px so iOS does not zoom, and a border that keeps 3:1', () => {
 test('touch targets: every control a thumb presses is at least 44 px', () => {
   for (const [selector, property] of [['.iconbtn', 'height: 44px'], ['.back', 'min-height: 44px'], ['.btn', 'min-height: 44px'], ['.tool-line', 'min-height: 44px'],
     ['.chip-btn', 'min-height: 44px'], ['.act', 'height: 44px'], ['.attach', 'height: 44px'], ['.todo-pill', 'min-height: 44px'], ['.ghost', 'min-height: 44px'],
-    ['.fb', 'min-height: 44px'], ['.ck-row', 'min-height: 44px'], ['.surface figcaption .expand', 'height: 44px'], ['.seg a', 'min-height: 44px']]) {
+    ['.fb', 'min-height: 44px'], ['.ck-row', 'min-height: 44px'], ['.surface figcaption .expand', 'height: 44px'], ['.seg a', 'min-height: 44px'],
+    ['.session-search input', 'min-height: 44px'], ['.space-folder summary', 'min-height: 52px'], ['.card.session-row', 'min-height: 52px']]) {
     assert.ok(rule(selector).includes(property), `${selector} ${property}`);
   }
 });

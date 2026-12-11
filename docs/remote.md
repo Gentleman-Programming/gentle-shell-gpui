@@ -231,7 +231,7 @@ Make host sends the chosen machine's server this computer's list (`name`, `host`
 
 ## Phone access
 
-The host serves a web client for the phone: every machine of its list with its sessions by state, a session's conversation with its composer, Stop and its questions, and a new session in a folder picked there. The phone reaches it through `tailscale serve`, which puts HTTPS in front on the owner's tailnet; nothing new listens on the network.
+The host serves a web client for the phone. **Inbox** lists sessions by state; **Spaces** lists the same sessions by machine and project folder, keeping folders with the same name separate. Search either view by project path or session title, filter by machine, or tap a session to open its conversation with its composer, Stop and questions. Back returns to Spaces when the session was opened there, or to Inbox when the session was opened from a direct link. A machine that goes offline keeps its last reported sessions, marked **Offline**. **New session** opens the machine and folder picker. The phone reaches the web client through `tailscale serve`, which puts HTTPS in front on the owner's tailnet; nothing new listens on the network.
 
 ```mermaid
 flowchart LR

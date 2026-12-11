@@ -127,8 +127,8 @@ export const state = {
   machines: null, // null until the first `machines` event
   linked: false, // the events stream is open
   tried: false, // a connection attempt finished, either way
-  openShown: false, // the Open group, folded until asked
-  filter: null, // the machine the Inbox shows, or all
+  openShown: true, // the Inbox's Open group can be folded
+  filter: null, // the machine the session views show, or all
   latest: new Map(), // `${machine}\n${session}` -> {lead, code} seen in its records
 };
 
@@ -475,7 +475,8 @@ function route() {
   view?.leave?.();
   view = null;
   const parts = routeParts(location.hash);
-  if (parts[0] === 's' && parts.length === 3) view = conversation(parts[1], parts[2]);
+  let lang = parts[0] === 'bots' || parts[0] === 'all-bots' ? botLang : 'en';
+  if (parts[0] === 's' && parts.length === 3) view = conversation(parts[1], parts[2], history.state?.fromSpaces === true);
   else if (parts[0] === 'machines') view = machinesScreen();
   else if (parts[0] === 'bots' && parts.length === 3 && botTexts) {
     view = botsScreen(screen, botTexts, { machine: parts[1], bot: parts[2] });
@@ -485,15 +486,18 @@ function route() {
     view.machines(state.machines);
   } else if (parts[0] === 'settings') view = settingsScreen();
   else if (parts[0] === 'stats') view = statsScreen();
-  else view = inbox();
-  screen.setAttribute('lang', parts[0] === 'bots' || parts[0] === 'all-bots' ? botLang : 'en');
+  else {
+    view = inbox(parts[0] === 'spaces' && parts.length === 1);
+    lang = botLang;
+  }
+  screen.setAttribute('lang', lang);
   showBanner();
   if (!firstRoute) screen.querySelector('h1')?.focus();
   firstRoute = false;
 }
 
-function backLink() {
-  return h('a', { class: 'back', href: '#/', 'aria-label': 'Back to Inbox' }, icon('back'));
+function backLink(href = '#/', label = 'Back to Inbox') {
+  return h('a', { class: 'back', href, 'aria-label': label }, icon('back'));
 }
 
 function navbar(title) {
@@ -516,16 +520,16 @@ function every(ms, fn) {
 }
 
 // ---------------------------------------------------------------------------
-// 1 · Inbox by state
+// 1 · Inbox by state and Spaces by machine and folder
 
 const GROUPS = [
-  { id: 'need', states: ['waiting'], icon: 'error' },
-  { id: 'error', states: ['error'], icon: 'error' },
-  { id: 'working', states: ['working'], icon: 'mark' },
+  { id: 'need', states: ['waiting'] },
+  { id: 'error', states: ['error'] },
+  { id: 'working', states: ['working'] },
   // A machine that does not answer: its sessions, dimmed and still.
-  { id: 'offline', states: [], icon: 'off' },
+  { id: 'offline', states: [] },
   // Idle but still open: ready for a message, not over.
-  { id: 'open', states: ['idle'], icon: 'inbox', collapsible: true },
+  { id: 'open', states: ['idle'] },
 ];
 
 // The inbox group of a session state; an unknown state counts as open.
@@ -534,13 +538,9 @@ export function groupOf(sessionState) {
 }
 
 const sinceOf = (session) => (validTime(session.since) ? session.since : 0);
-
-const STATE_WORDS = {
-  waiting: 'Waiting for you',
-  working: 'Working…',
-  idle: 'Open · ready for a message',
-  error: 'Stopped with an error',
-};
+const sessionGroup = ({ machine, session }) => machine.status === 'unreachable' ? 'offline' : groupOf(session.state);
+const sessionTitle = (session) => session.title?.trim() || basename(session.cwd) || ui('untitled_session');
+const sessionCount = (n) => ui(n === 1 ? 'session_count_one' : 'session_count_many', { n });
 
 // A state as one pill, always a word as well as a mark. A group with no word
 // of its own (a bot's resting assignment) draws no pill.
@@ -550,100 +550,137 @@ export function stateTag(group) {
   return h('span', { class: `st ${group}` }, h('span', { 'aria-hidden': 'true', class: 'mk' }, stateMark(group)), ui(TAGS[group]));
 }
 
-export function inbox() {
+export function inbox(spaces = false) {
   const badge = h('span', { class: 'ct', hidden: true });
-  const inboxLink = h('a', { class: 'tab', href: '#/', 'aria-current': 'page' }, ui('nav_inbox'), badge);
-  const sub = h('span', { class: 'sub' });
+  const inboxLink = h('a', { class: 'tab', href: '#/', 'aria-current': spaces ? null : 'page' }, icon('inbox'), ui('nav_inbox'), badge);
+  const sub = h('p', { class: 'session-summary', role: 'status' });
+  const searchLabel = ui(spaces ? 'search_spaces' : 'search_inbox');
+  const search = h('input', { type: 'search', 'aria-label': searchLabel, placeholder: searchLabel, autocomplete: 'off' });
   const filters = h('div', { class: 'flt', role: 'group', 'aria-label': ui('filter_label'), hidden: true });
-  const list = h('div', { class: 'scroll' });
-  screen.replaceChildren(
+  const list = h('div', {});
+  const expanded = new Map();
+  screen.replaceChildren(h('main', { class: 'session-page' },
     h('header', { class: 'topbar' },
-      h('h1', { tabindex: '-1' }, ui('nav_inbox'), sub),
+      h('span', { class: 'session-brand' }, icon('mark'), 'Gentle Shell'),
       h('a', { class: 'pri', href: '#/machines', 'aria-label': ui('new_session') }, h('span', {}, icon('plus', 'm'), ui('new_session')))),
-    h('nav', { class: 'seg', 'aria-label': ui('sections') }, inboxLink, sectionLinks(botTexts)),
-    filters,
-    h('main', { 'aria-label': 'Sessions by state' }, list),
-  );
+    h('nav', { class: 'seg session-menu', 'aria-label': ui('sections') }, inboxLink,
+      h('a', { class: 'tab', href: '#/spaces', 'aria-current': spaces ? 'page' : null }, icon('folder'), ui('nav_spaces')),
+      sectionLinks(botTexts)),
+    h('div', { class: 'scroll session-scroll' },
+      h('div', { class: 'session-hero' },
+        h('p', { class: 'eyebrow' }, ui(spaces ? 'spaces_kicker' : 'inbox_kicker')),
+        h('h1', { tabindex: '-1' }, ui(spaces ? 'nav_spaces' : 'nav_inbox')), sub),
+      h('label', { class: 'session-search' }, magnifier(), search), filters, list)));
 
-  const draw = () => {
-    const stale = isStale();
+  function draw() {
     if (!state.machines) {
       badge.hidden = true;
       filters.hidden = true;
       sub.textContent = '';
-      refill(list, h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Loading sessions…'));
+      refill(list, h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('loading_sessions')));
       return;
     }
-    if (state.filter && !state.machines.some((m) => m.id === state.filter)) state.filter = null;
-    const everything = [];
-    for (const machine of state.machines) for (const session of machine.sessions || []) everything.push({ machine, session });
+    const selected = state.machines.find((m) => m.id === state.filter);
+    if (!selected) state.filter = null;
+    const everything = state.machines.flatMap((machine) => (machine.sessions || []).map((session) => ({ machine, session })));
     const need = everything.filter((x) => x.session.state === 'waiting').length;
-    const working = everything.filter((x) => x.session.state === 'working').length;
     badge.hidden = need === 0;
     badge.textContent = String(need);
     inboxLink.setAttribute('aria-label', need ? `${ui('nav_inbox')}, ${ui(need === 1 ? 'need_one' : 'need_many', { n: need })}` : ui('nav_inbox'));
-    sub.textContent = [need ? ui(need === 1 ? 'need_one' : 'need_many', { n: need }) : '', working ? ui('working_n', { n: working }) : ''].filter(Boolean).join(' · ');
 
-    // One machine, or all of them.
     filters.hidden = state.machines.length < 2;
     refill(filters, [
-      filterButton(null, ui('filter_all'), null),
-      ...state.machines.map((m) => filterButton(m.id, m.status === 'unreachable' ? `${m.name} · ${ui('group_offline')}` : m.name, m.status === 'unreachable' ? 'off' : 'on')),
+      filterButton(null, ui('filter_all'), null, draw),
+      ...state.machines.map((m) => filterButton(m.id, m.status === 'unreachable' ? `${m.name} · ${ui('group_offline')}` : m.name, m.status === 'unreachable' ? 'off' : 'on', draw)),
     ]);
-    const all = state.filter ? everything.filter((x) => x.machine.id === state.filter) : everything;
+    const query = search.value?.trim().toLocaleLowerCase() || '';
+    const all = selected ? everything.filter((x) => x.machine === selected) : everything;
+    const matches = all.filter(({ session }) => !query || [sessionTitle(session), session.cwd]
+      .some((text) => text?.toLocaleLowerCase().includes(query)))
+      .sort((a, b) => sinceOf(b.session) - sinceOf(a.session));
+    const machines = selected ? [selected] : state.machines;
+    const stale = isStale();
+    const projects = spaces ? spaceGroups(machines, matches) : null;
+    const summary = [sessionCount(matches.length)];
+    if (projects) {
+      const n = projects.reduce((total, { folders }) => total + folders.size, 0);
+      summary.unshift(ui(n === 1 ? 'space_count_one' : 'space_count_many', { n }));
+    } else if (machines.length) {
+      summary.push(machines.length === 1 ? machines[0].name : ui('all_machines'));
+    }
+    const text = summary.join(' · ');
+    if (sub.textContent !== text) sub.textContent = text;
 
-    if (state.machines.length === 0) {
-      refill(list, h('div', { class: 'empty' },
-        h('span', { class: 'tile' }, icon('server')),
-        h('h2', {}, 'No machines yet'),
-        h('p', {}, 'Add machines in Gentle Shell on a computer, in Settings › Remote access, then make one of them the host.')));
-      return;
-    }
-    const groupFor = (x) => (x.machine.status === 'unreachable' ? 'offline' : groupOf(x.session.state));
-    const sections = [];
-    const active = all.filter((x) => ['need', 'error', 'working'].includes(groupFor(x))).length;
-    if (active === 0) {
-      sections.push(h('div', { class: 'empty' },
-        h('span', { class: 'tile' }, icon('inbox')),
-        h('h2', {}, 'Nothing needs you'),
-        h('p', {}, 'Sessions that ask for you, work or finish on any machine show up here.')));
-    }
-    for (const group of GROUPS) {
-      const items = all
-        .filter((x) => groupFor(x) === group.id)
-        .sort((a, b) => sinceOf(b.session) - sinceOf(a.session));
-      if (!items.length) continue;
-      const id = `group-${group.id}`;
-      const label = h('span', { class: `eyebrow ${group.id}` }, ui(`group_${group.id}`));
-      const count = h('span', { class: 'count' }, String(items.length));
-      const cards = h('ul', { class: 'cards', id }, items.map((x) => h('li', {}, card(x, stale))));
-      if (group.collapsible) {
-        cards.hidden = !state.openShown;
-        sections.push(h('h2', {}, h('button', {
-          class: `shead ${group.id}`, 'aria-expanded': String(state.openShown), 'aria-controls': id, 'data-key': id,
-          onclick: () => {
-            state.openShown = !state.openShown;
-            draw();
-          },
-        }, icon(group.icon, 'm'), label, count, icon('chev', 'tw'))), cards);
-      } else {
-        sections.push(h('h2', { class: `shead ${group.id}` }, icon(group.icon, 'm'), label, count), cards);
+    if (!state.machines.length) {
+      refill(list, h('div', { class: 'empty' }, h('span', { class: 'tile' }, icon('server')),
+        h('h2', {}, ui('no_machines_yet')), h('p', {}, ui('add_machines_hint'))));
+    } else if (query && !matches.length) {
+      refill(list, h('p', { class: 'session-empty' }, ui(spaces ? 'no_matching_spaces' : 'no_matching_sessions')));
+    } else if (projects) {
+      refill(list, projects.length ? projects.map(({ machine, folders }) => h('section', { class: 'space-machine' },
+        h('h2', {}, icon(osIcon(machine.os)), machine.name),
+        [...folders].map(([cwd, items], i) => spaceFolder(machine, cwd, items, i === 0, stale, query, expanded))))
+        : h('p', { class: 'session-empty' }, ui('no_spaces')));
+    } else {
+      const sections = [];
+      if (!query && !all.some((x) => ['need', 'error', 'working'].includes(sessionGroup(x)))) {
+        sections.push(h('p', { class: 'session-empty' }, ui('nothing_needs_you')));
       }
+      for (const { id } of GROUPS) {
+        const items = matches.filter((x) => sessionGroup(x) === id);
+        if (!items.length) continue;
+        const label = h('span', { class: `eyebrow ${id}` }, ui(`group_${id}`));
+        const title = [h('i', { class: 'session-dot', 'aria-hidden': 'true' }), label, h('span', { class: 'count' }, String(items.length))];
+        const cards = h('ul', { class: 'cards session-rows', id: `group-${id}` }, items.map((x) => h('li', {}, sessionRow(x, stale))));
+        if (id === 'open' && !query) {
+          cards.hidden = !state.openShown;
+          sections.push(h('h2', {}, h('button', {
+            class: 'shead open', type: 'button', 'aria-expanded': String(state.openShown), 'aria-controls': 'group-open', 'data-key': 'group-open',
+            onclick: () => { state.openShown = !state.openShown; draw(); },
+          }, title, icon('chev', 'tw'))), cards);
+        } else {
+          sections.push(h('h2', { class: `shead ${id}` }, title), cards);
+        }
+      }
+      refill(list, sections);
     }
-    refill(list, sections);
-  };
+  }
+  search.addEventListener('input', draw);
   draw();
   const stopTick = every(30000, draw);
   return { machines: draw, leave: stopTick };
 }
 
+function spaceGroups(machines, matches) {
+  const perMachine = new Map(machines.map((machine) => [machine, new Map()]));
+  for (const item of matches) {
+    const folders = perMachine.get(item.machine);
+    const cwd = item.session.cwd || '';
+    if (!folders.has(cwd)) folders.set(cwd, []);
+    folders.get(cwd).push(item);
+  }
+  return [...perMachine].filter(([, folders]) => folders.size).map(([machine, folders]) => ({ machine, folders }));
+}
+
+function spaceFolder(machine, cwd, items, first, stale, query, expanded) {
+  const id = JSON.stringify([machine.id, cwd]);
+  return h('details', { class: 'space-folder', open: Boolean(query) || (expanded.get(id) ?? first),
+    ontoggle: ({ currentTarget }) => {
+      if (!query && currentTarget.isConnected) expanded.set(id, currentTarget.open);
+    },
+  }, h('summary', { 'data-key': id }, h('span', { class: 'project-icon' }, icon('folder')),
+    h('span', { class: 'session-copy' }, h('strong', {}, basename(cwd) || ui('no_session_folder')), cwd && h('small', {}, ' ', cwd),
+      h('small', {}, ' ', sessionCount(items.length))), icon('chev', 'tw')),
+  h('ul', { class: 'cards session-rows' }, items.map((x) => h('li', {}, sessionRow(x, stale, true)))));
+}
+
 // One machine of the filter, or all (`id` null).
-function filterButton(id, label, link) {
+function filterButton(id, label, link, draw) {
   return h('button', {
     class: 'fb', type: 'button', 'aria-pressed': String(state.filter === id), 'data-key': `filter-${id ?? 'all'}`,
     onclick: () => {
       state.filter = id;
-      view?.machines?.(state.machines);
+      draw();
     },
   }, h('span', { class: link === 'off' ? 'off' : '' }, link === 'on' ? h('i', { class: 'dot' }) : link === 'off' ? icon('off', 'm') : null, label));
 }
@@ -658,23 +695,36 @@ export function sectionLinks(texts) {
   ].filter(Boolean);
 }
 
-function card({ machine, session }, stale = false) {
+function sessionRow({ machine, session }, stale, inSpace = false) {
   const off = machine.status === 'unreachable';
-  const group = off ? 'offline' : groupOf(session.state);
-  const title = session.title?.trim() || basename(session.cwd) || 'Untitled session';
+  const group = sessionGroup({ machine, session });
+  const title = sessionTitle(session);
+  const project = basename(session.cwd);
   // A working session on a host that went quiet no longer works as far as we know.
   const shown = stale && group === 'working' ? 'offline' : group;
+  const last = off ? lastSeen(machine) : '';
   const line = actionLine(machine, session);
-  return h('a', { class: `card ${group}${off ? ' off' : ''}`, href: sessionHref(machine.id, session.id), 'data-key': key(machine.id, session.id) },
-    h('span', { class: 'ct' }, title),
-    !session.since || off ? null
-      : validTime(session.since) ? h('time', { class: 'tm time', datetime: new Date(session.since).toISOString() }, ago(session.since))
-        : h('span', { class: 'tm time' }, UNKNOWN_TIME),
-    h('span', { class: 'ca' }, off ? [lastSeen(machine), lastSeen(machine) ? ' · ' : '', line] : line),
-    h('span', { class: 'chips' },
-      session.cwd ? h('span', { class: 'chip', title: session.cwd }, icon('folder'), basename(session.cwd)) : null,
-      h('span', { class: 'chip mac' }, icon(osIcon(machine.os)), machine.name),
-      stateTag(shown)));
+  const age = validTime(session.since) ? ago(session.since) : null;
+  const href = sessionHref(machine.id, session.id);
+  return h('a', { class: `card session-row ${group}${off ? ' off' : ''}`, href, 'data-key': key(machine.id, session.id),
+    onclick: inSpace ? (event) => {
+      // Store the origin on this entry only; the session URL stays shareable and unchanged.
+      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      history.pushState({ fromSpaces: true }, '', href);
+      route(); // pushState does not emit hashchange.
+    } : null,
+  },
+    !inSpace && h('span', { class: 'project-icon', 'aria-hidden': 'true' }, [...(project || title)][0].toLocaleUpperCase()),
+    h('span', { class: 'session-copy' },
+      h('span', { class: 'ct', title: !inSpace ? session.cwd : null }, !inSpace && project ? project : title),
+      !inSpace && h('small', {}, project && project !== title ? `${title} · ` : '', machine.name),
+      (last || line) && h('span', { class: 'ca' }, last, last && line ? ' · ' : '', line), stateTag(shown)),
+    h('span', { class: 'session-tail' },
+      !session.since || off ? null
+        : age ? h('time', { class: 'time', datetime: new Date(session.since).toISOString() }, age === 'now' ? ui('time_now') : age)
+          : h('span', { class: 'time' }, ui('time_unknown')),
+      icon('chev', 'm')));
 }
 
 function stateMark(group, off) {
@@ -689,8 +739,10 @@ function actionLine(machine, session) {
   if (session.state === 'error' && session.error) return firstLine(session.error, 160);
   const latest = state.latest.get(key(machine.id, session.id));
   if (latest) return [plainLine(latest.lead), latest.lead && latest.code ? ' ' : '', latest.code ? h('code', {}, latest.code) : ''];
-  if (session.state === 'idle' && session.restored) return 'Restored after a restart';
-  return STATE_WORDS[session.state] || session.state || '';
+  if (session.state === 'idle' && session.restored) return ui('session_restored');
+  if (session.state === 'waiting') return ui('strip_waiting_answer');
+  if (session.state === 'error') return ui('ended_error');
+  return '';
 }
 
 // ---------------------------------------------------------------------------
@@ -1430,7 +1482,9 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
   return { c, loadSnapshot, applyRecord, answered };
 }
 
-export function conversation(machineId, sessionId) {
+export function conversation(machineId, sessionId, fromSpaces = false) {
+  const backHref = fromSpaces ? '#/spaces' : '#/';
+  const backLabel = fromSpaces ? ui('back_to_spaces') : 'Back to Inbox';
   const meta = () => findSession(machineId, sessionId);
   const { c, loadSnapshot, applyRecord, answered } = transcriptModel({
     session: () => meta().session,
@@ -1510,7 +1564,7 @@ export function conversation(machineId, sessionId) {
 
   const detailsButton = h('button', { class: 'iconbtn', type: 'button', 'aria-label': ui('details_label'), onclick: showDetails }, icon('more'));
   screen.replaceChildren(
-    h('header', { class: 'convhead' }, backLink(), h('div', { class: 'tw' }, title, machineChip), detailsButton),
+    h('header', { class: 'convhead' }, backLink(backHref, backLabel), h('div', { class: 'tw' }, title, machineChip), detailsButton),
     strip,
     h('main', {}, tx, ended, asks, todoBar, h('div', { class: 'stopwrap' }, stopError), queued, form),
   );
@@ -1853,7 +1907,7 @@ export function conversation(machineId, sessionId) {
       try {
         await request('api/close', { machine: machineId, session: sessionId });
         sheet.close();
-        location.hash = '#/';
+        location.hash = backHref;
       } catch (err) {
         error.textContent = err.message;
         go.disabled = false;
@@ -2335,7 +2389,7 @@ export function conversation(machineId, sessionId) {
         h('span', { class: 'tile' }, icon('inbox')),
         h('h2', {}, 'This session isn’t there'),
         h('p', {}, `It ended, or it was closed on ${machine?.name || 'its machine'}.`),
-        h('a', { class: 'btn', href: '#/' }, icon('back'), 'Back to Inbox')));
+        h('a', { class: 'btn', href: backHref }, icon('back'), backLabel)));
     }
     drawChrome();
   }
