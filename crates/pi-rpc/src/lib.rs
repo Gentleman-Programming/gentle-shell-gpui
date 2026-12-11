@@ -10,6 +10,8 @@ pub mod file_cache;
 mod home;
 mod job;
 mod launch;
+#[cfg(windows)]
+mod local_time;
 mod login;
 mod process;
 mod record;
@@ -33,6 +35,8 @@ pub use launch::{
     set_extra_path, set_login_path_file, set_system_prompt, split_args, version_output,
     version_stderr,
 };
+#[cfg(windows)]
+pub use local_time::utc_offset_secs;
 pub use process::process_cwd;
 pub use record::{Record, Response, UiMethod, UiRequest, parse_record};
 
