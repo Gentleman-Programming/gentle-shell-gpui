@@ -71,7 +71,7 @@ pub fn display_value(key: &str, value: &str, separator: &str) -> String {
     }
     let mut grouped = String::with_capacity(value.len() + value.len() / 3 * separator.len());
     for (index, digit) in value.chars().enumerate() {
-        if index > 0 && (value.len() - index) % 3 == 0 {
+        if index > 0 && (value.len() - index).is_multiple_of(3) {
             grouped.push_str(separator);
         }
         grouped.push(digit);
