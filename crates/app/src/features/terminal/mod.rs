@@ -572,12 +572,15 @@ fn save_images(images: Vec<Vec<u8>>, dir: &Path) -> Vec<SavedImage> {
 }
 
 /// `bytes` as the PNG file to save and as RGBA pixels to show; `None` when
-/// they aren't an image.
+/// they aren't an image, or are over the cap.
 fn as_png(bytes: &[u8]) -> Option<(Vec<u8>, usize, usize, Vec<u8>)> {
     const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
     let picture = image::load_from_memory(bytes).ok()?;
     let rgba = picture.to_rgba8();
     let (width, height) = (rgba.width() as usize, rgba.height() as usize);
+    if !within_image_cap(width, height) {
+        return None;
+    }
     let pixels = rgba.into_raw();
     if bytes.starts_with(&PNG_SIGNATURE) {
         return Some((bytes.to_vec(), width, height, pixels));
@@ -2179,6 +2182,16 @@ fn build_frame(
     frame
 }
 
+/// The most an image may be on a side, in pixels, for the pane to convert
+/// it: conversion runs on the UI thread, and the engine takes images of up
+/// to 10000 x 10000.
+const MAX_IMAGE_SIDE: usize = 4096;
+
+/// Whether the pane converts an image this big.
+fn within_image_cap(width: usize, height: usize) -> bool {
+    width <= MAX_IMAGE_SIDE && height <= MAX_IMAGE_SIDE
+}
+
 /// The images the engine decoded, by the keys it addresses them with (a
 /// Kitty image id, or a sixel/iTerm2 graphic id above `1 << 32`), and the
 /// ones it dropped since the last repaint: their textures are freed then.
@@ -2217,6 +2230,9 @@ impl ImageStore {
     }
 
     fn keep(&mut self, key: u64, width: usize, height: usize, pixels: &[u8]) {
+        if !within_image_cap(width, height) {
+            return;
+        }
         let Some(image) = render_image(width, height, pixels) else {
             return;
         };
@@ -2864,10 +2880,10 @@ impl Render for TerminalView {
 mod tests {
     use super::{
         BACKSLASH, CellMetrics, ClipboardPaste, DEFAULT_CURSOR, DecodedImage, Frame, Geometry,
-        ImageLayer, ImagePaint, ImageStore, Listener, PastedImage, PathSpan, SCROLLBACK_LINES,
-        TempImages, bgra_pixels, build_frame, card_bounds, clipboard_paste, hovered_path,
-        image_card_header, pasted_paths_text, path_spans, picture_size, render_image, same_advance,
-        save_images, windows_argv,
+        ImageLayer, ImagePaint, ImageStore, Listener, MAX_IMAGE_SIDE, PastedImage, PathSpan,
+        SCROLLBACK_LINES, TempImages, as_png, bgra_pixels, build_frame, card_bounds,
+        clipboard_paste, hovered_path, image_card_header, pasted_paths_text, path_spans,
+        picture_size, render_image, same_advance, save_images, windows_argv, within_image_cap,
     };
     use gpui_kit::{Bounds, ClipboardEntry, ClipboardItem, point, px, size};
     use rio_vt::ansi::CursorShape;
@@ -3947,6 +3963,32 @@ mod tests {
         let mut images = ImageStore::default();
         receive(&events, &mut images);
         assert_eq!(painted(&mut term, &mut images), expected);
+    }
+
+    /// The engine takes images up to 10000 x 10000, and the pane converts
+    /// them on the UI thread: one over the cap is left unconverted, from
+    /// the engine or from the clipboard.
+    #[test]
+    fn an_image_over_the_cap_is_not_converted() {
+        assert!(within_image_cap(MAX_IMAGE_SIDE, MAX_IMAGE_SIDE));
+        assert!(!within_image_cap(MAX_IMAGE_SIDE + 1, 1));
+        assert!(!within_image_cap(1, MAX_IMAGE_SIDE + 1));
+
+        let (_term, events) = term_with_events(&kitty_image(9, MAX_IMAGE_SIDE + 1, 1));
+        let mut images = ImageStore::default();
+        receive(&events, &mut images);
+        assert!(images.images.is_empty(), "converted from the engine");
+
+        let mut wide = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_raw(
+            u32::try_from(MAX_IMAGE_SIDE + 1).unwrap(),
+            1,
+            vec![0; 4 * (MAX_IMAGE_SIDE + 1)],
+        )
+        .unwrap()
+        .write_to(&mut wide, image::ImageFormat::Png)
+        .unwrap();
+        assert!(as_png(wide.get_ref()).is_none(), "saved from the clipboard");
     }
 
     #[test]
