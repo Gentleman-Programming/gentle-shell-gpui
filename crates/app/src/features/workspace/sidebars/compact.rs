@@ -206,12 +206,15 @@ impl Workspace {
                     {
                         number += 1;
                         let selected = tab.shown && pane.is_some() && pane == tab.pane;
+                        let asleep = pane.is_some_and(|id| self.pane_asleep(id, cx));
                         let color = if needs_you {
                             ui::warning()
                         } else if running {
                             ui::accent()
                         } else if done_unseen {
                             ui::success()
+                        } else if asleep {
+                            ui::faint()
                         } else if selected {
                             ui::fg()
                         } else {
