@@ -1699,13 +1699,23 @@ fn request_frame_from(
     window: &mut Window,
     cx: &mut App,
 ) {
+    request_frame_impl(at, delay, true, window, cx);
+}
+
+fn request_frame_impl(
+    at: &'static std::panic::Location<'static>,
+    delay: Duration,
+    respect_reduce_motion: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
     type Pending = std::collections::HashMap<(EntityId, Duration), std::time::Instant>;
     thread_local! {
         /// Frames on the way, by view and delay, with when the view last
         /// asked (drew).
         static PENDING: std::cell::RefCell<Pending> = Default::default();
     }
-    if cx.reduce_motion() {
+    if respect_reduce_motion && cx.reduce_motion() {
         return;
     }
     crate::shared::diagnostics::frame_at(at);
@@ -1762,11 +1772,29 @@ fn frames_every(delay: Duration) -> impl IntoElement {
     .size_0()
 }
 
-/// Keeps a clock counting whole seconds current: one redraw a second,
-/// for rows where nothing else moves.
+/// Keeps an informational elapsed-time clock redrawing every `delay` on its
+/// view (typically `LiveLayer`) even when reduced motion is enabled.
+/// Nothing when built [`still`].
+#[track_caller]
+pub(crate) fn clock_every(delay: Duration) -> impl IntoElement {
+    let at = std::panic::Location::caller();
+    let still = STILL.with(std::cell::Cell::get);
+    canvas(
+        move |_, window, cx| {
+            if !still {
+                request_frame_impl(at, delay, false, window, cx)
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .size_0()
+}
+
+/// Keeps an informational elapsed-time clock counting whole seconds current
+/// on its view (typically `LiveLayer`) even when reduced motion is enabled.
 #[track_caller]
 pub(crate) fn each_second() -> impl IntoElement {
-    frames_every(Duration::from_secs(1))
+    clock_every(Duration::from_secs(1))
 }
 
 /// A soft breathing pulse for live indicators.

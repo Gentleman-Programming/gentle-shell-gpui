@@ -54,7 +54,7 @@ mod transcript_list;
 
 pub(super) use activity::parse_rate_limit;
 pub(super) use cards::markdown_custom;
-use live::{ConfirmedSkill, Span, TICK, label_stamp, ticker_needed, track};
+use live::{ConfirmedSkill, Span, TICK, ticker_needed, track};
 pub(super) use live::{Live, RateLimit};
 pub(super) use path_menu::PathMenu;
 pub(super) use paths::{PathLookup, ToolPath};
@@ -794,15 +794,12 @@ impl SessionView {
                 self.live.pending = None;
             }
         }
-        ticker_needed(
-            running,
-            self.transcript.shells_running(),
-            self.live.pending.is_some(),
-        )
+        ticker_needed(self.live.pending.is_some())
     }
 
-    /// Keep a ticker running exactly while something is live. Runs on every
-    /// state change (not only on render), so hidden tabs stop ticking too.
+    /// Keep a ticker running only while a prompt in flight might time out.
+    /// Live duration labels paint on `LiveLayer` directly, so `SessionView`
+    /// stays cached during active turns.
     fn sync_live(&mut self, cx: &mut Context<Self>) {
         if !self.refresh_live() {
             self.live.ticker = None;
@@ -813,7 +810,6 @@ impl SessionView {
             return;
         }
         self.live.ticking = true;
-        self.live.stamp = None;
         self.live.ticker = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(TICK).await;
@@ -826,19 +822,11 @@ impl SessionView {
         }));
     }
 
-    /// One ticker step: repaint only when a timer label reads differently
-    /// (or the prompt in flight resolved); false once nothing is live.
+    /// One ticker step: repaint only if a pending prompt resolved/timed out.
     fn tick(&mut self, cx: &mut Context<Self>) -> bool {
         let had_pending = self.live.pending.is_some();
         let live = self.refresh_live();
-        self.live.ticks += 1;
-        let stamp = label_stamp(
-            (self.live.open_spans > 0).then_some(self.live.ticks),
-            self.live.turn.map(|t| t.elapsed()),
-            self.live.pending.as_ref().map(|p| p.since.elapsed()),
-        );
-        if self.live.stamp != Some(stamp) || had_pending != self.live.pending.is_some() {
-            self.live.stamp = Some(stamp);
+        if had_pending != self.live.pending.is_some() {
             cx.notify();
         }
         if !live {
@@ -921,6 +909,23 @@ impl SessionView {
             .map(Duration::from_millis)
             .or_else(|| span.and_then(|s| s.took))
             .filter(|d| d.as_millis() >= 50)
+    }
+
+    fn tool_display_duration(
+        &self,
+        ix: usize,
+        status: ToolStatus,
+        backend_ms: Option<u64>,
+    ) -> Option<DisplayDuration> {
+        if status == ToolStatus::Running {
+            return self
+                .live
+                .tools
+                .get(&ix)
+                .map(|span| DisplayDuration::Live(span.start));
+        }
+        self.tool_duration(ix, status, backend_ms)
+            .map(DisplayDuration::Fixed)
     }
 
     fn toggle(&mut self, key: usize, cx: &mut Context<Self>) {
@@ -1378,12 +1383,11 @@ impl SessionView {
                     }
                 }
                 if *streaming && !thinking_live {
-                    let since = self.live.turn.map(|t| t.elapsed());
                     column = column.child(working_indicator(
                         &self.live_slots,
                         ("working", ix),
                         language::text(cx, "session.view.working"),
-                        since,
+                        self.live.turn,
                     ));
                 }
                 if let Some(error) = error {
@@ -1426,7 +1430,7 @@ impl SessionView {
                     Item::Tool { duration_ms, .. } => *duration_ms,
                     _ => None,
                 };
-                let duration = self.tool_duration(ix, spec.status, backend_ms);
+                let duration = self.tool_display_duration(ix, spec.status, backend_ms);
                 self.render_card(ix, item, spec, duration, cx)
             }
             Item::Custom {
@@ -1517,7 +1521,13 @@ impl SessionView {
         let key = fold_key(ix, block_ix, THINKING);
         // Live thoughts read along; finished ones fold away. A click flips either.
         let open = live != self.expanded.contains(&key);
-        let elapsed = self.live.thinking.get(&(ix, block_ix)).map(Span::elapsed);
+        let duration = self.live.thinking.get(&(ix, block_ix)).map(|span| {
+            if live {
+                DisplayDuration::Live(span.start)
+            } else {
+                DisplayDuration::Fixed(span.elapsed())
+            }
+        });
         let star = div()
             .text_color(if live { ui::info() } else { ui::faint() })
             .child("✳");
@@ -1536,21 +1546,17 @@ impl SessionView {
                     .hover(|s| s.text_color(ui::fg()))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(key, cx)))
                     .child(star)
-                    // Live, its time counts up once a second.
-                    .when(live, |this| this.child(ui::each_second()))
                     .child(if live {
                         language::text(cx, "session.view.thinking")
                     } else {
                         language::text(cx, "session.view.thought")
                     })
-                    .when_some(elapsed, |this, d| {
-                        this.child(
-                            div()
-                                .font_family(ui::mono())
-                                .text_size(ui::code_rems(11.))
-                                .text_color(ui::faint())
-                                .child(ui::format_duration(d.as_millis() as u64)),
-                        )
+                    .when_some(duration, |this, d| {
+                        this.child(render_duration(
+                            &self.live_slots,
+                            ("thinking-clock", key),
+                            d,
+                        ))
                     })
                     .child(
                         Icon::new(if open {
@@ -1764,7 +1770,7 @@ impl SessionView {
         ix: usize,
         item: &Item,
         spec: &CardSpec,
-        duration: Option<Duration>,
+        duration: Option<DisplayDuration>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (input, output) = card_texts(item);
@@ -1868,7 +1874,13 @@ impl SessionView {
                     )))
                 },
             )
-            .child(status_footer(spec.status, duration, cx))
+            .child(status_footer(
+                &self.live_slots,
+                ix,
+                spec.status,
+                duration,
+                cx,
+            ))
             .into_any_element()
     }
 
@@ -1882,7 +1894,7 @@ impl SessionView {
         &self,
         ix: usize,
         spec: &CardSpec,
-        duration: Option<Duration>,
+        duration: Option<DisplayDuration>,
         fold: Option<(usize, bool)>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -1947,7 +1959,7 @@ impl SessionView {
         spec: &CardSpec,
         icon: AnyElement,
         style: StepRowStyle,
-        duration: Option<Duration>,
+        duration: Option<DisplayDuration>,
         fold: Option<(usize, bool)>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -2056,13 +2068,7 @@ impl SessionView {
                 )
             })
             .when_some(duration, |this, d| {
-                this.child(
-                    div()
-                        .font_family(ui::mono())
-                        .text_size(ui::code_rems(11.))
-                        .text_color(ui::faint())
-                        .child(ui::format_duration(d.as_millis() as u64)),
-                )
+                this.child(render_duration(&self.live_slots, ("tool-clock", id.1), d))
             })
             .when_some(fold, |this, (_, up)| {
                 this.child(
@@ -2456,23 +2462,22 @@ impl SessionView {
                     .appear(("item", base), now, div().w_full().child(bubble))
             }
             Row::Tail(Tail::Pending(base)) => {
-                let since = self.live.pending.as_ref().map(|p| p.since.elapsed());
+                let started = self.live.pending.as_ref().map(|p| p.since);
                 let indicator = working_indicator(
                     &self.live_slots,
                     ("pending", base),
                     language::text(cx, "session.view.thinking"),
-                    since,
+                    started,
                 );
                 self.list
                     .appear(("pending", base), now, div().w_full().child(indicator))
             }
             Row::Tail(Tail::Between(count)) => {
-                let since = self.live.turn.map(|t| t.elapsed());
                 let indicator = working_indicator(
                     &self.live_slots,
                     ("between", count),
                     language::text(cx, "session.view.working"),
-                    since,
+                    self.live.turn,
                 );
                 self.list
                     .appear(("between", count), now, div().w_full().child(indicator))
@@ -3423,7 +3428,13 @@ fn clock(elapsed: Duration) -> String {
 }
 
 /// A tool card's last line: how it ended, or "Running" while it runs.
-fn status_footer(status: ToolStatus, duration: Option<Duration>, cx: &App) -> Div {
+fn status_footer(
+    slots: &LiveSlots,
+    ix: usize,
+    status: ToolStatus,
+    duration: Option<DisplayDuration>,
+    cx: &App,
+) -> Div {
     let (icon, label, color) = match status {
         ToolStatus::Running => (None, language::text(cx, "session.view.running"), ui::info()),
         ToolStatus::Done => (
@@ -3446,13 +3457,7 @@ fn status_footer(status: ToolStatus, duration: Option<Duration>, cx: &App) -> Di
         .when_some(icon, |this, icon| this.child(Icon::new(icon).xsmall()))
         .child(label)
         .when_some(duration, |this, d| {
-            this.child(
-                div()
-                    .font_family(ui::mono())
-                    .text_size(ui::code_rems(11.))
-                    .text_color(ui::faint())
-                    .child(ui::format_duration(d.as_millis() as u64)),
-            )
+            this.child(render_duration(slots, ("tool-footer-clock", ix), d))
         })
 }
 
@@ -3917,14 +3922,49 @@ fn code_block_header(block: &gpui_kit::base::text::CodeBlock, cx: &App) -> Div {
         )
 }
 
+/// Either a settled duration or a live start instant that repaints on
+/// `LiveLayer` without invalidating `SessionView`.
+#[derive(Clone, Copy)]
+enum DisplayDuration {
+    Fixed(Duration),
+    Live(Instant),
+}
+
+fn render_duration(
+    slots: &LiveSlots,
+    key: impl Into<ElementId>,
+    duration: DisplayDuration,
+) -> AnyElement {
+    match duration {
+        DisplayDuration::Fixed(d) => div()
+            .font_family(ui::mono())
+            .text_size(ui::code_rems(11.))
+            .text_color(ui::faint())
+            .child(ui::format_duration(d.as_millis() as u64))
+            .into_any_element(),
+        DisplayDuration::Live(start) => slots
+            .slot(key, move || {
+                div()
+                    .min_w(rems(56. / 16.))
+                    .font_family(ui::mono())
+                    .text_size(ui::code_rems(11.))
+                    .text_color(ui::faint())
+                    .child(ui::format_duration(start.elapsed().as_millis() as u64))
+                    .child(ui::clock_every(TICK))
+                    .into_any_element()
+            })
+            .into_any_element(),
+    }
+}
+
 /// The petal-and-shimmer "agent is on it" row, its clock counting up once
-/// a second. With the composer's orbit, the turn's only moving indicators:
-/// the petal and the label move on the live overlay, under `key`.
+/// a second. Petal, shimmer and clock all paint on the live overlay under
+/// `key` so the conversation stays cached.
 fn working_indicator(
     slots: &LiveSlots,
     key: impl Into<ElementId>,
     label: impl Into<SharedString>,
-    elapsed: Option<Duration>,
+    started: Option<Instant>,
 ) -> Div {
     let label: SharedString = label.into();
     h_flex()
@@ -3945,18 +3985,19 @@ fn working_indicator(
                         .text_size(rems(13. / 16.))
                         .italic(),
                 )
+                .when_some(started, |this, start| {
+                    this.child(
+                        div()
+                            .min_w(rems(56. / 16.))
+                            .font_family(ui::mono())
+                            .text_size(ui::code_rems(11.))
+                            .text_color(ui::faint())
+                            .child(clock(start.elapsed())),
+                    )
+                    .child(ui::each_second())
+                })
                 .into_any_element()
         }))
-        .when_some(elapsed, |this, d| {
-            this.child(
-                div()
-                    .font_family(ui::mono())
-                    .text_size(ui::code_rems(11.))
-                    .text_color(ui::faint())
-                    .child(clock(d)),
-            )
-            .child(ui::each_second())
-        })
 }
 
 #[cfg(test)]
