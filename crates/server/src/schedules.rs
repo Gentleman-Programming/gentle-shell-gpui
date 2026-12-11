@@ -8,12 +8,14 @@
 //! policy of [`schedule::due`], and moves it past each one after saving.
 //! An occurrence whose schedule's previous run still works is skipped and
 //! recorded instead. What stops a schedule's pass is recorded too, until a
-//! pass goes through or its rule changes.
+//! pass goes through or its rule changes; when that record can't be saved,
+//! the server keeps it in memory ([`Halts`]) instead.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use pi_rpc::remote::relay::BotAssignment;
-use pi_rpc::remote::schedule::{self, BotSchedule};
+use pi_rpc::remote::schedule::{self, BotSchedule, Rule};
 use serde_json::{Map, Value, json};
 
 use crate::{activations, assignments, paths::Paths, saved};
@@ -116,6 +118,33 @@ impl Entry {
         shown["skipped"] = self.skipped.iter().map(Skip::to_value).collect();
         shown["error"] = self.error.as_ref().map_or(Value::Null, Halt::to_value);
         shown
+    }
+}
+
+/// What stops each schedule as the pass last knew it, where saving that
+/// failed, by bot and key, with the rule it stopped. It stands for the
+/// saved state until a save goes through, so a schedule its own storage
+/// can't record never looks healthy; a new rule makes it moot.
+#[derive(Debug, Default)]
+pub struct Halts(HashMap<(String, String), (Rule, Option<Halt>)>);
+
+impl Halts {
+    /// What stops `entry` now: the unsaved halt for its rule, or its saved one.
+    fn known(&self, bot_id: &str, entry: &Entry) -> Option<Halt> {
+        match self.0.get(&(bot_id.into(), entry.schedule.key.clone())) {
+            Some((rule, halt)) if *rule == entry.schedule.rule => halt.clone(),
+            _ => entry.error.clone(),
+        }
+    }
+
+    /// `entry` as clients see it.
+    pub fn show(&self, bot_id: &str, entry: &mut Entry) {
+        entry.error = self.known(bot_id, entry);
+    }
+
+    /// A removed schedule's.
+    pub fn forget(&mut self, bot_id: &str, key: &str) {
+        self.0.remove(&(bot_id.into(), key.into()));
     }
 }
 
@@ -251,7 +280,9 @@ pub fn remove(paths: &Paths, bot_id: &str, key: &str) -> Result<(), String> {
 /// first, saving each schedule's checkpoint after each one. An occurrence
 /// that comes while the schedule's latest run is `busy` (the host says why)
 /// is recorded as skipped instead. What goes wrong stops only that
-/// schedule, at its first unfinished occurrence, and is returned.
+/// schedule, at its first unfinished occurrence, and is returned; a halt
+/// that can't be saved is kept in `halts`.
+#[allow(clippy::too_many_arguments)]
 pub fn reconcile(
     paths: &Paths,
     bot_id: &str,
@@ -260,6 +291,7 @@ pub fn reconcile(
     queued: &mut Vec<BotAssignment>,
     running: &dyn Fn(&str, Option<&str>) -> bool,
     busy: &dyn Fn(&str, Option<&str>) -> Option<&'static str>,
+    halts: &mut Halts,
 ) -> Vec<String> {
     // A bot deleted since the pass began has no work to queue, whatever is
     // left of its schedules.
@@ -281,26 +313,40 @@ pub fn reconcile(
     let mut errors = Vec::new();
     for index in 0..entries.len() {
         let outcome = pass.run(&mut entries, index, now, offset_at, queued);
-        let key = entries[index].schedule.key.clone();
-        let halt = &mut entries[index].error;
+        let entry = &mut entries[index];
+        let (key, rule) = (entry.schedule.key.clone(), entry.schedule.rule.clone());
         // What stops it is saved once, with when it first did; a pass that
         // goes through clears it. Neither save matters to the work itself.
-        let changed = match &outcome {
-            Ok(()) => halt.take().is_some(),
+        let known = halts.known(bot_id, entry);
+        let halt = match &outcome {
+            Ok(()) => None,
             Err(error) => {
                 let message = clip(error);
-                let new = halt.as_ref().is_none_or(|halt| halt.message != message);
-                if new {
-                    *halt = Some(Halt { at: now, message });
-                }
-                new
+                let same = known.clone().filter(|halt| halt.message == message);
+                Some(same.unwrap_or(Halt { at: now, message }))
             }
         };
+        let changed = halt != known;
         if let Err(error) = outcome {
             errors.push(format!("schedule {key}: {error}"));
         }
-        if changed && let Err(error) = save(&path, &entries) {
-            errors.push(format!("schedule {key}: {error}"));
+        let id = (bot_id.to_string(), key.clone());
+        if entry.error == halt {
+            halts.0.remove(&id);
+            continue;
+        }
+        entry.error = halt.clone();
+        match save(&path, &entries) {
+            Ok(()) => {
+                halts.0.remove(&id);
+            }
+            // Kept here instead, and said once, not on each pass.
+            Err(error) => {
+                halts.0.insert(id, (rule, halt));
+                if changed {
+                    errors.push(format!("schedule {key}: {error}"));
+                }
+            }
         }
     }
     errors
@@ -393,8 +439,9 @@ mod tests {
     use crate::assignments::{self, Outcome, Run};
     use pi_rpc::remote::relay::{BotSpec, minute_of_day};
 
-    /// A bot in a fresh state folder, removed when dropped.
-    struct Bot(Paths, String);
+    /// A bot in a fresh state folder, removed when dropped, and the halts
+    /// its passes couldn't save.
+    struct Bot(Paths, String, std::cell::RefCell<Halts>);
 
     impl Bot {
         fn new(name: &str) -> Self {
@@ -409,7 +456,7 @@ mod tests {
                 cwd: dir.to_str().unwrap().into(),
             };
             let id = crate::bots::create(&paths.bots(), spec).unwrap().id;
-            Self(paths, id)
+            Self(paths, id, Default::default())
         }
 
         fn schedule(key: &str, text: &str, rule: Value) -> BotSchedule {
@@ -436,6 +483,7 @@ mod tests {
                 &mut queued,
                 &|_, _| false,
                 busy,
+                &mut self.2.borrow_mut(),
             );
             (queued, errors)
         }
@@ -462,10 +510,25 @@ mod tests {
                 .find(|entry| entry.schedule.key == key)
                 .unwrap()
         }
+
+        /// A schedule as a client reads it: with what stops it, saved or not.
+        #[cfg(unix)]
+        fn shown(&self, key: &str) -> Entry {
+            let mut entry = self.entry(key);
+            self.2.borrow().show(&self.1, &mut entry);
+            entry
+        }
     }
 
     impl Drop for Bot {
         fn drop(&mut self) {
+            // Writable again, should a test that locks it fail.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let writable = std::fs::Permissions::from_mode(0o700);
+                let _ = std::fs::set_permissions(&self.0.dir, writable);
+            }
             let _ = std::fs::remove_dir_all(&self.0.dir);
         }
     }
@@ -978,6 +1041,74 @@ mod tests {
         std::fs::write(&path, record.to_string()).unwrap();
         assert!(std::fs::metadata(&path).unwrap().len() < BYTES_LIMIT as u64);
         assert_eq!(list(&bot.0, &bot.1).unwrap().len(), 8);
+    }
+
+    /// A halt whose own save fails is still shown, since when it first
+    /// stopped the schedule, and said once, until a pass goes through or
+    /// the rule changes.
+    #[cfg(unix)]
+    #[test]
+    fn a_halt_that_cannot_be_saved_still_shows_until_a_pass_goes_through_or_the_rule_changes() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let bot = Bot::new("unsaved");
+        bot.set("a", "A.", times(&["09:00"]), at(0, "08:00"))
+            .unwrap();
+        let writable = |yes: bool| {
+            let mode = if yes { 0o700 } else { 0o500 };
+            std::fs::set_permissions(&bot.0.dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let failed = "could not save private bot assignment";
+        writable(false);
+        let (queued, errors) = bot.pass_with(at(0, "09:00"), &utc, &|_, _| None);
+        assert!(queued.is_empty());
+        assert_eq!(
+            errors,
+            [
+                format!("schedule a: {failed}"),
+                format!("schedule a: {SAVE_ERROR}")
+            ]
+        );
+        let halted = Some(Halt {
+            at: at(0, "09:00"),
+            message: failed.into(),
+        });
+        assert_eq!(bot.shown("a").error, halted);
+        // The same error again: once a pass, and the halt as it was.
+        let (_, errors) = bot.pass_with(at(0, "09:05"), &utc, &|_, _| None);
+        assert_eq!(errors, [format!("schedule a: {failed}")]);
+        assert_eq!(bot.shown("a").error, halted);
+        writable(true);
+        assert_eq!(bot.pass(at(0, "09:10")), ran("a", &[at(0, "09:00")]));
+        assert_eq!(bot.shown("a").error, None);
+        // Stopped again, then a new rule: no error.
+        writable(false);
+        let (_, errors) = bot.pass_with(at(1, "09:00"), &utc, &|_, _| None);
+        assert_eq!(errors.len(), 2);
+        assert!(bot.shown("a").error.is_some());
+        writable(true);
+        bot.set("a", "A.", times(&["10:00"]), at(1, "09:30"))
+            .unwrap();
+        assert_eq!(bot.shown("a").error, None);
+        assert!(bot.pass(at(1, "09:31")).is_empty());
+        assert_eq!(bot.shown("a").error, None);
+        assert!(bot.2.borrow().0.is_empty());
+    }
+
+    #[test]
+    fn clip_keeps_a_message_within_the_limit_at_a_char_boundary_and_names_an_empty_one() {
+        assert_eq!(clip(""), "unknown error");
+        assert_eq!(clip("short"), "short");
+        let full = "a".repeat(MESSAGE_LIMIT);
+        assert_eq!(clip(&format!("{full}b")), full);
+        // A two-byte letter across the limit is left out whole.
+        let across = format!("{}é and more", "a".repeat(MESSAGE_LIMIT - 1));
+        assert_eq!(clip(&across), "a".repeat(MESSAGE_LIMIT - 1));
+        let wide = clip(&"€".repeat(100));
+        assert_eq!(wide, "€".repeat(MESSAGE_LIMIT / 3));
+        for message in [full, clip(&across), wide, clip("")] {
+            let halt = Halt { at: 7, message };
+            assert_eq!(Halt::parse(&halt.to_value()), Some(halt));
+        }
     }
 
     #[test]
