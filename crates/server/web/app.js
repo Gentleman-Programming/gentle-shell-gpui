@@ -772,8 +772,9 @@ function card({ machine, session }, stale = false) {
   const off = machine.status === 'unreachable';
   const group = off ? 'offline' : groupOf(session.state);
   const title = session.title?.trim() || basename(session.cwd) || ui('untitled');
-  // A working session on a host that went quiet no longer works as far as we know.
-  const shown = stale && group === 'working' ? 'offline' : group;
+  const asleep = session.hibernated === true;
+  // Working and Asleep are no longer current when the host goes quiet.
+  const shown = stale && (group === 'working' || asleep) ? 'offline' : group;
   const line = actionLine(machine, session);
   return h('a', { class: `card ${group}${off ? ' off' : ''}`, href: sessionHref(machine.id, session.id), 'data-key': key(machine.id, session.id) },
     h('span', { class: 'ct' }, title),
@@ -784,7 +785,7 @@ function card({ machine, session }, stale = false) {
     h('span', { class: 'chips' },
       session.cwd ? h('span', { class: 'chip', title: session.cwd }, icon('folder'), basename(session.cwd)) : null,
       h('span', { class: 'chip mac' }, icon(osIcon(machine.os)), machine.name),
-      stateTag(shown)));
+      asleep && shown !== 'offline' ? h('span', { class: 'st' }, ui('tag_asleep')) : stateTag(shown)));
 }
 
 function stateMark(group, off) {
