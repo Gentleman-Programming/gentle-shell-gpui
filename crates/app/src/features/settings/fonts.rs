@@ -1,6 +1,8 @@
 //! Configuration › Appearance › Fonts: a searchable picker of the installed
 //! font families for the interface, the code and the terminal, with
 //! ↑/↓/Enter/Esc. Monospace families come first for code and terminal.
+//! Each family in the list is drawn in itself beside a short specimen, and
+//! each closed picker follows a glyph in the family it uses.
 //! Hovering a family or moving to it previews it in the Reading Desk only;
 //! a click or Enter applies it at once, with a toast that undoes it.
 
@@ -322,6 +324,25 @@ fn slot_label(slot: FontSlot) -> &'static str {
     }
 }
 
+/// What an open picker draws beside each family, in that family: a code
+/// line for code and the terminal (the glyphs told apart: 0O, 1lI), letters
+/// and digits for the interface.
+fn specimen(slot: FontSlot) -> &'static str {
+    match slot {
+        FontSlot::Interface => "Aa Éé Ññ 0123",
+        FontSlot::Code | FontSlot::Terminal => "fn retry() -> 0O 1lI",
+    }
+}
+
+/// The glyph beside a closed picker, in the family it uses.
+fn glyph(slot: FontSlot) -> &'static str {
+    match slot {
+        FontSlot::Interface => "Aa",
+        FontSlot::Code => "{}",
+        FontSlot::Terminal => "❯_",
+    }
+}
+
 /// What the Default entry says for `slot`.
 fn default_label(slot: FontSlot, cx: &App) -> String {
     match slot {
@@ -565,8 +586,11 @@ impl SettingsView {
         (preview, previewing)
     }
 
-    /// The Fonts rows: a button per slot showing its family, opening its picker.
+    /// The Fonts rows: a button per slot showing its family, opening its
+    /// picker, after a glyph drawn in that family.
     pub(super) fn fonts_rows(&self, cx: &mut Context<Self>) -> Vec<Div> {
+        let applied = cx.global::<themes::Themes>().fonts.clone();
+        let default_interface = ui::default_interface(cx);
         FontSlot::ALL
             .into_iter()
             .map(|slot| {
@@ -585,6 +609,16 @@ impl SettingsView {
                         .w(rems(340. / 16.))
                         .max_w_full()
                         .gap_3()
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(rems(24. / 16.))
+                                .text_center()
+                                .text_size(rems(15. / 16.))
+                                .font_family(effective_family(&applied, slot, &default_interface))
+                                .text_color(ui::accent())
+                                .child(glyph(slot)),
+                        )
                         .child(div().flex_1().min_w_0().child(self.font_picker(slot, cx)))
                         .child(self.size_field(slot)),
                 )
@@ -635,6 +669,12 @@ impl SettingsView {
             .get(slot)
             .map(|f| f.to_string());
         let label = current.clone().unwrap_or_else(|| default_label(slot, cx));
+        // The family the Default entry draws in: the slot's own default.
+        let default_family = {
+            let mut defaults = cx.global::<themes::Themes>().fonts.clone();
+            defaults.set(slot, None);
+            effective_family(&defaults, slot, &ui::default_interface(cx))
+        };
         let trigger = ActionButton::new(SharedString::from(format!("font-{}", slot.key())))
             .small()
             .w_full()
@@ -668,6 +708,7 @@ impl SettingsView {
                 let current_for_list = current.clone();
                 let default_title: SharedString = default_label(slot, cx).into();
                 let weak_for_list = weak.clone();
+                let default_family = default_family.clone();
                 let cursor_for_list = cursor;
                 let slot_for_list = slot;
 
@@ -687,6 +728,11 @@ impl SettingsView {
                                     None => default_title.clone(),
                                 };
                                 let family = entry.clone();
+                                // Each family drawn in itself, beside its specimen.
+                                let face: SharedString = match &entry {
+                                    Some(name) => name.clone().into(),
+                                    None => default_family.clone(),
+                                };
                                 let hover_weak = weak_for_list.clone();
                                 let click_weak = weak_for_list.clone();
                                 ui::picker_row(
@@ -694,17 +740,33 @@ impl SettingsView {
                                     index == cursor_for_list,
                                     chosen,
                                     None,
-                                    div()
+                                    h_flex()
                                         .flex_1()
                                         .min_w_0()
-                                        .truncate()
-                                        .text_size(rems(13. / 16.))
-                                        .text_color(match (chosen, &entry) {
-                                            (true, _) => ui::accent(),
-                                            (_, Some(_)) => ui::fg(),
-                                            _ => ui::muted(),
-                                        })
-                                        .child(title),
+                                        .gap_3()
+                                        .font_family(face)
+                                        .child(
+                                            div()
+                                                .w(rems(128. / 16.))
+                                                .flex_none()
+                                                .truncate()
+                                                .text_size(rems(13. / 16.))
+                                                .text_color(match (chosen, &entry) {
+                                                    (true, _) => ui::accent(),
+                                                    (_, Some(_)) => ui::fg(),
+                                                    _ => ui::muted(),
+                                                })
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(rems(12.5 / 16.))
+                                                .text_color(ui::muted())
+                                                .child(specimen(slot_for_list)),
+                                        ),
                                 )
                                 .on_hover(move |hovered, _, cx| {
                                     if *hovered {

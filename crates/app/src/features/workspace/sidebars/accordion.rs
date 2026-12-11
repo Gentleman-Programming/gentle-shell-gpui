@@ -33,8 +33,9 @@ impl Workspace {
         let query = self.tab_search.read(cx).value().trim().to_lowercase();
         let detached = self.detached_sessions(cx);
         let mut matches = 0;
-        for space in self.sidebar_spaces(cx) {
-            let tabs = self.visible_tabs(space.index, cx);
+        for mut space in self.sidebar_spaces(cx) {
+            space.tabs = self.accordion_tab_count(space.index, cx);
+            let tabs = self.accordion_tabs(space.index, cx);
             let named = space.name.to_lowercase().contains(&query);
             let sessions: Vec<&Detached> = detached
                 .iter()
@@ -87,13 +88,15 @@ impl Workspace {
         }
         let elsewhere = self.other_folders_group(&detached, cx);
         let machines = self.machines_section(cx);
-        if searching && matches == 0 && elsewhere.is_none() && machines.is_none() {
+        let bots = self.bots_sidebar(gentle_core::remote_machines::THIS_MACHINE, &query, cx);
+        if searching && matches == 0 && elsewhere.is_none() && machines.is_none() && bots.is_none()
+        {
             list = list.child(Self::quiet_row(
                 language::text(cx, "workspace.sidebar.no_match"),
                 0.,
             ));
         }
-        list = list.children(elsewhere).children(machines);
+        list = list.children(elsewhere).children(bots).children(machines);
         v_flex()
             .size_full()
             .pt_2()
@@ -110,5 +113,19 @@ impl Workspace {
             )
             .child(self.new_tab_tiles(("sidebar-add-agent", "sidebar-add-terminal"), cx))
             .into_any_element()
+    }
+
+    /// How many tabs workspace `index` lists here, counted once: those
+    /// following another machine's session and relay terminals list under
+    /// Machines instead.
+    pub(super) fn accordion_tab_count(&self, index: usize, cx: &App) -> usize {
+        self.spaces[index]
+            .tabs
+            .iter()
+            .filter(|tab| {
+                self.tab_machine(&tab.state, cx).is_none()
+                    && !self.tab_lists_under_machine(&tab.state, cx)
+            })
+            .count()
     }
 }

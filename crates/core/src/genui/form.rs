@@ -103,6 +103,18 @@ pub struct Form {
     pub submitted: bool,
 }
 
+/// An option's value: what the answer carries back, so it is limited like an
+/// answer ([`MAX_VALUE`]), not like an id. Options given as plain strings are
+/// their own label too, and cutting them would cut what people read.
+fn option_value(value: &Value) -> Option<String> {
+    let value = match value {
+        Value::String(s) => s.trim().to_string(),
+        Value::Number(n) => n.to_string(),
+        _ => return None,
+    };
+    (!value.is_empty()).then(|| value.chars().take(MAX_VALUE).collect())
+}
+
 /// `YYYY-MM-DD` with a real month and day.
 pub fn is_date(s: &str) -> bool {
     let parts: Vec<&str> = s.split('-').collect();
@@ -398,8 +410,8 @@ impl Form {
                 .take(MAX_OPTIONS)
                 .filter_map(|o| {
                     let value = match o {
-                        Value::Object(_) => o.get("value").and_then(id_of),
-                        _ => id_of(o),
+                        Value::Object(_) => o.get("value").and_then(option_value),
+                        _ => option_value(o),
                     }?;
                     // Labels are questions and answers people read whole.
                     let label = text(o.get("label"), MAX_TEXT).unwrap_or_else(|| value.clone());
@@ -655,6 +667,7 @@ const REQUIRED: Words = Words {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::genui::diagram::MAX_ID;
     use crate::genui::edits::Edits;
 
     /// The text each key is drawn with in English: the header's words when the
@@ -717,6 +730,39 @@ mod tests {
         let huge = &form.fields[2].label;
         assert_eq!(huge.chars().count(), MAX_TEXT);
         assert!(huge.ends_with('…'));
+    }
+
+    #[test]
+    fn long_plain_options_are_kept_whole() {
+        // Options given as plain strings are their own value and label: past
+        // the id limit they must not be cut, collide or answer a cut text.
+        let first =
+            "Pantallas para administradores y departamentales (como los catálogos actuales)";
+        let second = "Pantallas para administradores y departamentales (como los catálogos nuevos)";
+        let form = Form::parse(&json!({"fields": [
+            {"id": "origin", "type": "radio", "label": "Origin", "options": [first, second], "default": second},
+            {"id": "fields", "type": "multiselect", "label": "Fields", "options": [first, {"value": second}]}
+        ]}))
+        .unwrap();
+        assert!(first.chars().count() > MAX_ID);
+        let origin = form.field("origin").unwrap();
+        assert_eq!(origin.options[0].value, first);
+        assert_eq!(origin.options[0].label, first);
+        assert_eq!(origin.options[1].value, second);
+        assert_eq!(origin.option_label(second), second);
+        assert_eq!(form.value("origin"), json!(second));
+        let fields = form.field("fields").unwrap();
+        assert_eq!(fields.options[1].label, second);
+        let answers = form
+            .validate(
+                &json!({"origin": first, "fields": [second, first]})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap();
+        assert_eq!(answers["origin"], json!(first));
+        assert_eq!(answers["fields"], json!([first, second]));
     }
 
     #[test]

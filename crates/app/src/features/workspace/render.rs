@@ -217,6 +217,7 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::shared::diagnostics::render("Workspace");
+        self.follow_bot_launches(window, cx);
         // Tabs opened since the last frame get their opening stamp.
         self.sync_tab_stamps();
         self.expire_tab_anchor();
@@ -241,6 +242,7 @@ impl Render for Workspace {
             tab.state.set_focused(inside);
         }
         self.sync_sidebar_cwd(cx);
+        self.sync_docked(window, cx);
         let has_files_sidebar = self.sidebar.is_some();
         let has_right_panel = self.right_sidebar_view().is_some();
         let profile = self.layout_profiles.current();
@@ -419,8 +421,11 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_show_in_pane))
             .on_action(cx.listener(Self::on_close_viewer))
             .on_action(cx.listener(Self::on_open_commit_diff))
+            .on_action(cx.listener(Self::on_open_machine_diff))
+            .on_action(cx.listener(Self::on_open_machine_file))
             .on_action(cx.listener(Self::on_ask_agent))
             .on_action(cx.listener(Self::on_open_terminal_at))
+            .on_action(cx.listener(Self::on_open_machine_terminal))
             .on_action(cx.listener(Self::on_new_terminal_tab))
             .on_action(cx.listener(Self::on_new_canvas_tab))
             .on_action(cx.listener(Self::on_close_tab))
@@ -510,7 +515,11 @@ impl Render for Workspace {
             } else {
                 "GentleWorkspace"
             })
-            .when(self.leader.is_some(), |this| {
+            // The guide parks the keyboard on its own handle. An empty
+            // workspace's root keeps tracking the workspace's handle instead:
+            // the choice gives the keyboard back to it and dispatches before
+            // another frame is drawn, so it must stay in the frame (#830).
+            .when(self.leader.is_some() && self.tab().is_some(), |this| {
                 this.track_focus(&self.pane_mode_focus)
             })
             .when(self.pane_mode, |this| {
@@ -593,15 +602,27 @@ impl Render for Workspace {
                                             this.open_empty_area_menu(event.position, window, cx);
                                         }),
                                     )
-                                    .children(self.render_workspace_chip(cx))
+                                    .child(self.render_workspace_chip(cx))
                                     // New tabs sit at the sidebar's foot (Agent,
                                     // Terminal) and on each rail workspace's +.
                                     .when(vertical_tabs, |row| {
-                                        row.child(Self::new_workspace_button(
-                                            "title-new-workspace",
-                                            IconName::Plus,
-                                            cx,
-                                        ))
+                                        row.child(
+                                            Self::new_workspace_button(
+                                                "title-new-workspace",
+                                                IconName::Plus,
+                                                cx,
+                                            )
+                                            // Keep clicks on the button from turning into
+                                            // window drags, as on the workspace chip:
+                                            // `occlude` hides it from Windows' title-bar
+                                            // hit test, and stopping the mouse-down keeps
+                                            // TitleBar from starting a move.
+                                            .occlude()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .debug_selector(|| "title-new-workspace".into()),
+                                        )
                                     })
                                     .when(horizontal_tabs, |row| {
                                         row.child(
@@ -1132,30 +1153,50 @@ impl Workspace {
 pub(super) mod tests {
     use super::drag_saved_width;
     use gentle_core::workspaces::{SidebarGesture, shown_sidebar_width};
-    use std::{cell::RefCell, net::Ipv4Addr, path::PathBuf, rc::Rc};
+    use std::{
+        cell::{Cell, RefCell},
+        net::Ipv4Addr,
+        path::PathBuf,
+        rc::Rc,
+    };
 
     use gentle_core::remote_host::RemoteHost;
     use gpui_kit::{
-        Bounds, Entity, Pixels, TestAppContext, VisualTestContext, WindowBounds, WindowOptions,
-        point, px, size,
+        AppContext as _, Bounds, Context, Entity, InteractiveElement as _, IntoElement, KeyBinding,
+        Modifiers, MouseButton, ParentElement as _, Pixels, Render, Styled as _, TestAppContext,
+        VisualTestContext, Window, WindowBounds, WindowOptions, div, point, px, size,
     };
 
-    use super::super::{Space, Tab, TabState, Workspace, tab_panel::tests::with_workspace};
+    use super::super::{
+        Category, OpenWorkspaces, Overlay, Space, Tab, TabLayout, TabState, Workspace,
+        tab_panel::tests::with_workspace,
+    };
     use crate::features::remote;
     use crate::features::workspaces::{SavedPane, SavedTab};
     use crate::shared::pane::{PaneKind, PaneTree};
 
-    /// A workspace drawn as its window's root, `width` px wide at `scale`
-    /// times the interface size.
+    /// The workspace view drawn as its window's root, `width` px wide at
+    /// `scale` times the interface size, with one saved workspace or none.
     pub(in crate::features::workspace) fn drawn_workspace(
         cx: &mut TestAppContext,
-        space: Space,
+        space: impl Into<Option<Space>>,
+        width: f32,
+        scale: f32,
+    ) -> (Entity<Workspace>, VisualTestContext) {
+        drawn_workspaces(cx, space.into().into_iter().collect(), 0, width, scale)
+    }
+
+    /// [`drawn_workspace`] with several workspaces, `current` shown.
+    pub(in crate::features::workspace) fn drawn_workspaces(
+        cx: &mut TestAppContext,
+        spaces: Vec<Space>,
+        current: usize,
         width: f32,
         scale: f32,
     ) -> (Entity<Workspace>, VisualTestContext) {
         let slot: Rc<RefCell<Option<Entity<Workspace>>>> = Rc::default();
         let found = slot.clone();
-        with_workspace(cx, vec![space], 0, move |_, _, cx| {
+        with_workspace(cx, spaces, current, move |_, _, cx| {
             *found.borrow_mut() = Some(cx.entity())
         });
         let workspace = slot.borrow_mut().take().unwrap();
@@ -1353,13 +1394,17 @@ pub(super) mod tests {
         set(on.clone(), &mut cx);
         let chip = shown_whole("remote-host-chip", &mut cx).unwrap();
         let with_chip = shown_whole("title-bar-actions", &mut cx).unwrap();
+        let gap = cx.update(|window, _| gpui::rems(0.25).to_pixels(window.rem_size()));
         // Within a pixel: edges snap to whole pixels.
         let near = |a: Pixels, b: Pixels| (a - b).abs() <= px(1.);
         assert!(near(with_chip.right(), before.right()));
-        assert!(near(
-            with_chip.size.width,
-            before.size.width + chip.size.width + px(4.)
-        ));
+        assert!(
+            near(
+                with_chip.size.width,
+                before.size.width + chip.size.width + gap
+            ),
+            "before: {before:?}, chip: {chip:?}, with chip: {with_chip:?}"
+        );
         set(
             RemoteHost {
                 enabled: false,
@@ -1383,5 +1428,155 @@ pub(super) mod tests {
         }
         let action = gesture.update(300., 800., true, true);
         assert_eq!(drag_saved_width(action, 300., 800., saved), Some(300.));
+    }
+
+    /// A root around the workspace that counts left mouse-downs bubbling
+    /// past it. TitleBar's window-drag handler sits on that path (it starts
+    /// a move on the next mouse-move), so a down reaching this probe also
+    /// reached the bar: the HTCAPTION drag the title-bar + must not trigger.
+    struct DragProbe {
+        workspace: Entity<Workspace>,
+        downs: Rc<Cell<usize>>,
+    }
+
+    impl Render for DragProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let downs = self.downs.clone();
+            div()
+                .id("drag-probe")
+                .size_full()
+                .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                    downs.set(downs.get() + 1);
+                })
+                .child(self.workspace.clone())
+        }
+    }
+
+    /// An empty vertical-tabs workspace under [`DragProbe`], its root focus
+    /// holding the keyboard as a real empty workspace does.
+    fn probed_vertical_workspace(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Workspace>, Rc<Cell<usize>>, VisualTestContext) {
+        let slot: Rc<RefCell<Option<Entity<Workspace>>>> = Rc::default();
+        let found = slot.clone();
+        with_workspace(
+            cx,
+            vec![Space::new("A".into(), std::env::temp_dir())],
+            0,
+            move |_, _, cx| {
+                *found.borrow_mut() = Some(cx.entity());
+            },
+        );
+        let workspace = slot.borrow_mut().take().unwrap();
+        cx.update(|cx| {
+            crate::shared::themes::init(cx);
+            crate::shared::backdrop::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::app_update::init(cx);
+            crate::features::hydration::init(cx);
+            cx.bind_keys([KeyBinding::new("ctrl-alt-k", OpenWorkspaces, None)]);
+        });
+        let downs = Rc::new(Cell::new(0usize));
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(1000.), px(600.)),
+            ))),
+            ..Default::default()
+        };
+        let (window, _) = cx
+            .update(|cx| {
+                let probe = DragProbe {
+                    workspace: workspace.clone(),
+                    downs: downs.clone(),
+                };
+                gpui_kit::open_window(options, cx, move |_, cx| cx.new(|_| probe))
+            })
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window, cx);
+        cx.update(|window, cx| {
+            cx.set_reduce_motion(true);
+            window.activate_window();
+            workspace.update(cx, |ws, cx| {
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                ws.activate(0, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        (workspace, downs, cx)
+    }
+
+    /// #610: with vertical tabs the title-bar + was the one chip-strip
+    /// control without the workspace chip's occlude + mouse-down stop, so
+    /// pressing it reached TitleBar's drag handler: Windows answered
+    /// HTCAPTION (the click was lost) and holding it moved the window. The
+    /// press must stay on the button, and the click must open the switcher
+    /// on Workspaces, as Ctrl+Alt+K and the sidebar + do.
+    #[gpui_kit::test]
+    fn title_new_workspace_press_does_not_reach_the_title_bar_drag(cx: &mut TestAppContext) {
+        let (workspace, downs, mut cx) = probed_vertical_workspace(cx);
+        let at = cx
+            .debug_bounds("title-new-workspace")
+            .expect("the title-bar + with vertical tabs")
+            .center();
+        // Press and hold: the down must not bubble into the bar's drag path.
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        assert_eq!(
+            downs.get(),
+            0,
+            "left mouse-down on title-new-workspace reached the title bar's drag handler"
+        );
+        // Holding and moving must not start a window move: the test platform
+        // panics in `start_window_move` if TitleBar ever asks for one.
+        let moved = point(at.x + px(120.), at.y);
+        cx.simulate_mouse_move(moved, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(moved, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        // A plain click opens the palette on Workspaces.
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+        workspace.read_with(&cx, |ws, cx| {
+            let Some((Overlay::Palette(view), _)) = &ws.overlay else {
+                panic!("the click opens the palette");
+            };
+            assert_eq!(view.read(cx).category(), Category::Workspaces);
+        });
+        assert_eq!(downs.get(), 0);
+    }
+
+    /// The other two ways to the same switcher keep working: the Ctrl+Alt+K
+    /// shortcut and the sidebar + next to WORKSPACES.
+    #[gpui_kit::test]
+    fn shortcut_and_sidebar_plus_still_open_the_workspaces_palette(cx: &mut TestAppContext) {
+        let (workspace, _downs, mut cx) = probed_vertical_workspace(cx);
+        let assert_workspaces = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |ws, cx| {
+                let Some((Overlay::Palette(view), _)) = &ws.overlay else {
+                    panic!("the palette opens on Workspaces");
+                };
+                assert_eq!(view.read(cx).category(), Category::Workspaces);
+            });
+        };
+        // Ctrl+Alt+K from the workspace's root focus (an empty workspace).
+        cx.simulate_keystrokes("ctrl-alt-k");
+        cx.run_until_parked();
+        assert_workspaces(&workspace, &mut cx);
+        // Close it, then the sidebar + next to WORKSPACES.
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_overlay(window, cx)));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let at = cx
+            .debug_bounds("sidebar-new-workspace")
+            .expect("the sidebar + next to WORKSPACES")
+            .center();
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+        assert_workspaces(&workspace, &mut cx);
     }
 }

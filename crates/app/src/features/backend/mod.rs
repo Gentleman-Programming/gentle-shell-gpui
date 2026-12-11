@@ -327,16 +327,100 @@ pub fn home_shell_spec() -> Result<pi_rpc::LaunchSpec> {
     }
 }
 
+/// A folder work runs in: one on this computer, run where its agents run
+/// ([`for_tab`]), or one on another machine (a path there, as its server
+/// reads it), run there by that machine's server for a tab following one
+/// of its sessions. Its path reads as the folder's ([`Path`]); a path on
+/// another machine is never one on this computer, so nothing here reads it
+/// from this computer's disk.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Folder {
+    path: PathBuf,
+    machine: Option<crate::features::remote::Runner>,
+}
+
+impl Folder {
+    /// `path`, on this computer.
+    pub fn here(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            machine: None,
+        }
+    }
+
+    /// `path` on the machine `machine` runs programs on.
+    pub fn on(machine: crate::features::remote::Runner, path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            machine: Some(machine),
+        }
+    }
+
+    /// Another path on the same machine.
+    pub fn at(&self, path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            machine: self.machine.clone(),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// `relative` inside it, as its machine reads paths: on another
+    /// machine with `/` whatever this computer joins its own with
+    /// ([`gentle_core::remote_path`]); here as [`Path::join`] does. It
+    /// stands for the `Path` one the folder derefs to, so another machine's
+    /// folder is never joined with `\` on Windows.
+    pub fn join(&self, relative: impl AsRef<Path>) -> PathBuf {
+        if !self.is_remote() {
+            return self.path.join(relative);
+        }
+        PathBuf::from(gentle_core::remote_path::join(
+            &self.path.to_string_lossy(),
+            &relative.as_ref().to_string_lossy(),
+        ))
+    }
+
+    /// The other machine it is on; `None` on this computer.
+    pub fn machine(&self) -> Option<&crate::features::remote::Runner> {
+        self.machine.as_ref()
+    }
+
+    /// Whether it is on another machine.
+    pub fn is_remote(&self) -> bool {
+        self.machine.is_some()
+    }
+}
+
+impl std::ops::Deref for Folder {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// What every git the app runs gets first: no file-system monitor. With
+/// `core.fsmonitor` on (Git for Windows offers it at install), one `git
+/// status` starts a `git fsmonitor--daemon` that outlives the command and
+/// the app, watching the whole folder; the app's polls left one behind in
+/// every repository and worktree it showed, each working through every file
+/// a build or test writes. The person's own git keeps theirs.
+pub const NO_DAEMON: [&str; 2] = ["-c", "core.fsmonitor=false"];
+
 /// `git` for the repository at `cwd`, run where `cwd`'s agents run (in a
 /// WSL distro instead of over `\\wsl.localhost`, which is slow), with `env`
-/// set; the caller adds the arguments. A folder the backend can't reach
-/// runs on this computer, the only place that can read it.
+/// set and [`NO_DAEMON`]; the caller adds the arguments. A folder the
+/// backend can't reach runs on this computer, the only place that can read
+/// it.
 pub fn git(cwd: &Path, env: &[(&str, &str)]) -> Command {
     let choice = for_tab(cwd);
     let launch = reach(&choice, cwd)
         .ok()
         .and_then(|folder| choice.launch(&folder));
-    match launch.as_deref() {
+    let mut command = match launch.as_deref() {
         Some([program, args @ ..]) => {
             let mut command = pi_rpc::command(program);
             command
@@ -351,7 +435,9 @@ pub fn git(cwd: &Path, env: &[(&str, &str)]) -> Command {
             command.current_dir(cwd).envs(env.iter().copied());
             command
         }
-    }
+    };
+    command.args(NO_DAEMON);
+    command
 }
 
 /// A path `git` printed for the repository at `cwd` (its top level, a
@@ -919,5 +1005,27 @@ mod tests {
         assert_eq!(probe.join().unwrap().as_deref(), Some("stale"));
         let fresh = cache.get_or_probe(&"wsl".to_string(), || Some("fresh".to_string()));
         assert_eq!(fresh.as_deref(), Some("fresh"));
+    }
+
+    /// Another machine's folder joins with `/` on every computer (a Windows
+    /// app following a Linux machine asked for `/home/user/demo\README.md`);
+    /// this computer's joins as its paths do.
+    #[test]
+    fn another_machines_folder_joins_with_slashes() {
+        let (machine, _) = crate::features::git::tests::played_machine(false);
+        let there = Folder::on(machine, "/home/user/demo");
+        assert_eq!(
+            there.join("README.md").to_string_lossy(),
+            "/home/user/demo/README.md"
+        );
+        assert_eq!(
+            there
+                .at("/home/user/demo/docs")
+                .join("guide.md")
+                .to_string_lossy(),
+            "/home/user/demo/docs/guide.md"
+        );
+        let here = std::env::temp_dir();
+        assert_eq!(Folder::here(&here).join("a.txt"), here.join("a.txt"));
     }
 }
