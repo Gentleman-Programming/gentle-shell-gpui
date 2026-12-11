@@ -304,6 +304,8 @@ pub struct SessionView {
     _banner_anim: Task<()>,
     /// The conversation's virtualized list and its per-item display caches.
     list: view::TranscriptList,
+    /// The find bar (⌘F) and its matches, once first opened.
+    find: Option<view::Find>,
     /// Where the live indicators of the conversation and the composer sit,
     /// and the layer that draws them moving (see [`crate::shared::overlay`]).
     live_slots: crate::shared::overlay::LiveSlots,
@@ -584,6 +586,7 @@ impl SessionView {
             banner_reveal: 0.0,
             _banner_anim: Task::ready(()),
             list: view::TranscriptList::new(),
+            find: None,
             live_slots,
             live_layer,
             chrome: None,
