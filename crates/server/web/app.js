@@ -1,7 +1,7 @@
 // Gentle Shell on the phone: the host's sessions across every machine, by
 // state; a session's conversation; and new sessions. It speaks the host
 // server's HTTP API: Server-Sent Events in (api/events, api/session) and JSON
-// POSTs out (api/command, api/answer, api/open, api/bot-create), plus api/browse.
+// POSTs out (api/command, api/answer, api/open, api/workspaces/rename, api/bot-create), plus api/browse.
 // Agent text is untrusted: it only ever reaches the page as text nodes.
 
 import { h, append, icon, s } from './dom.js';
@@ -472,12 +472,25 @@ export function routeParts(hash) {
 }
 
 function route() {
+  const parts = routeParts(location.hash);
+  const workspace = parts[0] === 'spaces' && ['saved', 'folder'].includes(parts[1]) &&
+    (parts.length === 4 || parts.length === 5) && parts[3].startsWith('@');
+  const workspacePath = workspace && workspaceHref(parts[1], parts[2], parts[3].slice(1));
+  if (workspace && view?.workspacePath?.() === workspacePath) {
+    view.select(parts[4]);
+    showBanner();
+    return;
+  }
   view?.leave?.();
   view = null;
-  const parts = routeParts(location.hash);
   let lang = parts[0] === 'bots' || parts[0] === 'all-bots' ? botLang : 'en';
-  if (parts[0] === 's' && parts.length === 3) view = conversation(parts[1], parts[2], history.state?.fromSpaces === true);
-  else if (parts[0] === 'machines') view = machinesScreen();
+  if (workspace) {
+    view = workspaceDetail(parts[1], parts[2], parts[3].slice(1), parts[4]);
+    lang = botLang;
+  } else if (parts[0] === 's' && parts.length === 3) {
+    view = conversation(parts[1], parts[2], history.state?.fromSpaces === true
+      ? { backHref: '#/spaces', backLabel: ui('back_to_spaces') } : undefined);
+  } else if (parts[0] === 'machines') view = machinesScreen();
   else if (parts[0] === 'bots' && parts.length === 3 && botTexts) {
     view = botsScreen(screen, botTexts, { machine: parts[1], bot: parts[2] });
     view.machines(state.machines);
@@ -551,8 +564,7 @@ export function stateTag(group) {
 }
 
 export function inbox(spaces = false) {
-  const badge = h('span', { class: 'ct', 'aria-hidden': 'true', hidden: true });
-  const inboxLink = sectionLink('#/', 'inbox', ui('nav_inbox'), { 'aria-current': spaces ? null : 'page' }, badge);
+  const sections = sessionMenu(spaces);
   const sub = h('p', { class: 'session-summary', role: 'status' });
   const catalogNote = spaces && h('p', { class: 'session-summary', role: 'status', hidden: true });
   let catalog = null;
@@ -561,7 +573,6 @@ export function inbox(spaces = false) {
   const search = h('input', { type: 'search', 'aria-label': searchLabel, placeholder: searchLabel, autocomplete: 'off' });
   const filters = h('div', { class: 'flt', role: 'group', 'aria-label': ui('filter_label'), hidden: true });
   const list = h('div', {});
-  const expanded = new Map();
   screen.replaceChildren(h('main', { class: 'session-page' },
     h('header', { class: 'topbar' },
       h('span', { class: 'session-brand' }, icon('mark'), 'Gentle Shell'),
@@ -571,15 +582,14 @@ export function inbox(spaces = false) {
         h('p', { class: 'eyebrow' }, ui(spaces ? 'spaces_kicker' : 'inbox_kicker')),
         h('h1', { tabindex: '-1' }, ui(spaces ? 'nav_spaces' : 'nav_inbox')), sub, catalogNote),
       h('label', { class: 'session-search' }, magnifier(), search), filters, list),
-    h('nav', { class: 'seg session-menu', 'aria-label': ui('sections') }, inboxLink,
-      sectionLink('#/spaces', 'folder', ui('nav_spaces'), { 'aria-current': spaces ? 'page' : null }), sectionLinks(botTexts))));
+    sections.nav));
 
   const noMachines = () => h('div', { class: 'empty' }, h('span', { class: 'tile' }, icon('server')),
     h('h2', {}, ui('no_machines_yet')), h('p', {}, ui('add_machines_hint')));
 
   function draw() {
+    sections.updateBadge();
     if (!state.machines && !spaces) {
-      badge.hidden = true;
       filters.hidden = true;
       sub.textContent = '';
       refill(list, h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('loading_sessions')));
@@ -591,10 +601,6 @@ export function inbox(spaces = false) {
     const machines = selected ? [selected] : listed;
     const everything = listed.flatMap((machine) => (machine.sessions || []).map((session) => ({ machine, session })));
     const all = selected ? everything.filter((x) => x.machine === selected) : everything;
-    const need = everything.filter((x) => x.session.state === 'waiting').length;
-    badge.hidden = need === 0;
-    badge.textContent = String(need);
-    inboxLink.setAttribute('aria-label', need ? `${ui('nav_inbox')}, ${ui(need === 1 ? 'need_one' : 'need_many', { n: need })}` : ui('nav_inbox'));
 
     filters.hidden = listed.length < 2;
     refill(filters, [
@@ -622,10 +628,9 @@ export function inbox(spaces = false) {
       refill(list, projects.length ? projects.map(({ machine, folders }) => {
         const labels = new Map();
         for (const { name } of folders) labels.set(name, (labels.get(name) || 0) + 1);
-        const first = folders.find((folder) => folder.items.length);
         return h('section', { class: 'space-machine' },
           h('h2', {}, icon(osIcon(machine?.os)), machine?.name || ui('host_spaces')),
-          folders.map((folder) => spaceFolder(machine, folder, folder === first, stale, query, expanded, labels.get(folder.name) > 1)));
+          folders.map((folder) => spaceFolder(machine, folder, stale, labels.get(folder.name) > 1)));
       }) : !state.machines ? h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('loading_sessions'))
         : catalogStatus ? null : !listed.length ? noMachines()
         : h('p', { class: 'session-empty' }, ui(query ? 'no_matching_spaces' : 'no_spaces')));
@@ -731,24 +736,264 @@ function spaceGroups(machines, sessions, saved, query) {
   });
 }
 
-function spaceFolder(machine, { root, name, color, items, shared }, first, stale, query, expanded, duplicate) {
+// The root marker keeps even a session without a reported cwd addressable.
+function workspaceHref(kind, id, root, session) {
+  return `#/spaces/${kind}/${encodeURIComponent(id)}/@${encodeURIComponent(root)}${session ? `/${encodeURIComponent(session)}` : ''}`;
+}
+
+function spaceFolder(machine, { root, name, color, items, shared }, stale, duplicate) {
   const n = items.length;
   const known = !shared && (n > 0 || sessionsKnown(machine, stale));
   const label = known ? sessionCount(n) : ui(shared ? 'space_sessions_shared' : 'space_sessions_unknown');
-  const row = [h('span', { class: 'project-icon', 'data-color': color, 'aria-hidden': 'true' },
-    name.match(/[\p{L}\p{N}]/u)?.[0].toUpperCase() || '·'),
-  h('span', { class: 'session-copy' }, h('strong', { title: root || null }, name),
-    duplicate && root && h('small', { class: 'space-path' }, root)),
-  h('span', { class: 'space-count', role: 'img', 'aria-label': label, title: label }, known ? n : '—')];
-  if (!n) return h('div', { class: 'space-folder space-row' }, row);
+  const href = color ? workspaceHref('saved', name, root) : workspaceHref('folder', machine.id, root);
+  return h('a', { class: 'space-row', href, 'data-key': href },
+    h('span', { class: 'project-icon', 'data-color': color, 'aria-hidden': 'true' },
+      name.match(/[\p{L}\p{N}]/u)?.[0].toUpperCase() || '·'),
+    h('span', { class: 'session-copy' }, h('strong', { title: root || null }, name),
+      duplicate && root && h('small', { class: 'space-path' }, root)),
+    h('span', { class: 'space-count', role: 'img', 'aria-label': label, title: label }, known ? n : '—'),
+    icon('chev', 'm'));
+}
 
-  const id = JSON.stringify([machine.id, root]);
-  return h('details', { class: 'space-folder', open: Boolean(query) || (expanded.get(id) ?? first),
-    ontoggle: ({ currentTarget }) => {
-      if (!query && currentTarget.isConnected) expanded.set(id, currentTarget.open);
+function workspaceDetail(kind, id, root, requested) {
+  const saved = kind === 'saved';
+  const href = (session) => workspaceHref(kind, id, root, session);
+  const folderName = basename(root) || ui('no_session_folder');
+  const sharedName = ui('space_shared_folder', { folder: folderName });
+  const findMachine = () => state.machines?.find((m) => saved ? m.host === true : m.id === id);
+  let catalog = null;
+  let left = false;
+  let active = null;
+  let child = null;
+  let opened = null; // api/open can answer before the machine feed lists its new session.
+  let seenFolder = false;
+  let opening = false;
+  let renaming = false;
+  let renameUnknown = false;
+  let tabsSignature = '';
+  const sections = sessionMenu(true);
+  const title = h('h1', { tabindex: '-1' });
+  const tabs = h('nav', { class: 'workspace-tabs', 'aria-label': ui('workspace_agents') });
+  const mount = h('div', { class: 'workspace-conversation', hidden: true });
+  const empty = h('div', { class: 'scroll' });
+  const note = h('p', { class: 'session-summary workspace-notice', role: 'status', hidden: true });
+  const error = h('p', { class: 'err workspace-notice', role: 'alert' });
+  const add = h('button', { class: 'iconbtn', type: 'button', 'aria-label': ui('workspace_add_agent'),
+    title: ui('workspace_add_agent'), onclick: addAgent }, icon('plus'));
+  const options = h('button', { class: 'iconbtn', type: 'button', 'aria-label': ui('workspace_options'),
+    title: ui('workspace_options'), onclick: showOptions }, icon('more'));
+  screen.replaceChildren(h('main', { class: 'workspace-detail' },
+    h('header', { class: 'navbar' },
+      h('a', { class: 'back', href: '#/spaces', 'aria-label': ui('back_to_spaces'), title: ui('back_to_spaces') }, icon('grid')),
+      title, options),
+    h('div', { class: 'workspace-switcher' }, tabs, add), note, error, empty, mount, sections.nav));
+
+  const aliases = () => catalog?.workspaces.filter((row) => row.root === root) || [];
+  const savedRow = () => saved && aliases().find((row) => row.name === id);
+  const online = (m) => !isStale() && m?.status === 'connected';
+  const canRename = () => online(findMachine()) && savedRow() && !renaming && !renameUnknown;
+  const canAdd = (m) => root && online(m) &&
+    (saved ? savedRow() && aliases().length === 1 : seenFolder || (m.host === true && aliases().length > 1));
+
+  function setActive(machine, session) {
+    if (active === session && (!session || child)) return;
+    child?.leave();
+    child = null;
+    active = session;
+    if (machine && session) {
+      child = conversation(machine.id, session, { mount, workspaceBack: href });
+    } else {
+      mount.replaceChildren();
+    }
+  }
+
+  function draw(selecting = false) {
+    sections.updateBadge();
+    const stale = isStale();
+    const machine = findMachine();
+    const row = savedRow();
+    const sharing = (saved || machine?.host === true) && aliases().length > 1;
+    const available = saved ? Boolean(row) : Boolean(machine);
+    const items = available && !(saved && sharing) ? (machine?.sessions || [])
+      .filter((s) => (s.cwd || '') === root).sort((a, b) => sinceOf(b) - sinceOf(a)) : [];
+    if (!saved && items.length) seenFolder = true;
+    if (items.some((s) => s.id === opened)) opened = null;
+    if (available && machine && opened && !(saved && sharing)) items.unshift({ id: opened, title: ui('workspace_new_agent'), cwd: root });
+
+    const name = saved ? row?.name || id : sharing ? sharedName : folderName;
+    if (title.textContent !== name) title.textContent = name;
+    title.title = root ? `${name} · ${root}` : name;
+    options.hidden = !row || machine?.host !== true;
+    options.disabled = !canRename();
+    add.disabled = opening || !canAdd(machine);
+    tabs.hidden = !items.length;
+
+    // A partial/offline list is not evidence that the mounted session is gone.
+    const removed = !selecting && active && sessionsKnown(machine, stale) && !items.some((s) => s.id === active);
+    if (!available || (saved && sharing)) setActive(null, null);
+    else if (selecting || !active || removed) {
+      if (removed && requested) {
+        requested = items[0]?.id;
+        history.replaceState(null, '', href(requested));
+      }
+      const next = requested ? items.find((s) => s.id === requested) : items[0];
+      setActive(machine, next?.id ?? null);
+    }
+    add.hidden = (!items.length && !child) || !root;
+    const tabRows = items.map((session) => {
+      const group = sessionGroup({ machine, session });
+      return [session.id, sessionTitle(session), stale && group === 'working' ? 'offline' : group];
+    });
+    const signature = JSON.stringify([active, id, tabRows]);
+    if (tabsSignature !== signature) {
+      tabsSignature = signature;
+      const scroll = tabs.scrollLeft;
+      refill(tabs, tabRows.map(([session, label, group]) => h('a', {
+        class: 'workspace-agent', href: href(session), 'aria-current': session === active ? 'page' : null,
+        'data-key': session, title: label,
+      }, h('span', { class: 'workspace-agent-name' }, label), stateTag(group))));
+      tabs.scrollLeft = scroll;
+      if (selecting || removed || !scroll) tabs.querySelector('[aria-current="page"]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    }
+
+    const notice = saved || machine?.host === true ? catalog?.notice : null;
+    note.hidden = !notice || !available || !machine;
+    if (notice && note.textContent !== ui(notice)) note.textContent = ui(notice);
+    mount.hidden = !child;
+    empty.hidden = Boolean(child);
+    if (child) {
+      child.machines();
+      return;
+    }
+
+    document.title = `${name} · Gentle Shell`;
+    const loading = saved ? !catalog || (!machine && !state.machines && !stale) : !state.machines && !stale;
+    let detail;
+    if (loading) detail = h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'),
+      ui(saved && !catalog ? 'loading_spaces' : 'loading_sessions'));
+    else if (!available || !machine) detail = h('div', { class: 'empty', role: 'status' },
+      h('h2', {}, ui('workspace_unavailable')), notice && h('p', {}, ui(notice)));
+    else if (saved && sharing) detail = h('div', { class: 'empty' },
+      h('p', {}, ui('space_sessions_shared')),
+      h('a', { class: 'btn', href: workspaceHref('folder', machine.id, root) }, sharedName));
+    else if (items.length) detail = h('div', { class: 'empty', role: 'status' },
+      h('h2', {}, ui('workspace_agent_unavailable')));
+    else detail = h('div', { class: 'empty' }, h('span', { class: 'tile' }, icon('agents')),
+      h('h2', {}, ui(sessionsKnown(machine, stale) ? 'workspace_empty' : 'space_sessions_unknown')),
+      canAdd(machine) && h('button', { class: 'btn primary', type: 'button', 'data-key': 'add-agent',
+        disabled: opening, onclick: addAgent }, icon('plus'), ui('workspace_add_agent')));
+    refill(empty, detail);
+  }
+
+  async function addAgent() {
+    const machine = findMachine();
+    if (left || opening || !canAdd(machine)) return;
+    opening = true;
+    error.textContent = '';
+    draw();
+    try {
+      const data = await request('api/open', { machine: machine.id, cwd: root });
+      if (left) return;
+      if (typeof data?.session !== 'string' || !data.session) throw new Error();
+      opened = data.session;
+      history.pushState(null, '', href(opened));
+      route();
+    } catch {
+      if (!left) error.textContent = ui('workspace_add_failed');
+    } finally {
+      opening = false;
+      if (!left) draw();
+    }
+  }
+
+  function showOptions() {
+    if (!canRename()) return;
+    openSheet(ui('workspace_options'), h('button', { class: 'btn', type: 'button', onclick: renameForm }, ui('workspace_rename')));
+  }
+
+  function renameForm() {
+    if (!canRename()) return;
+    const inputLabel = ui('workspace_new_name');
+    const input = h('input', { type: 'text', autocomplete: 'off', 'aria-label': inputLabel });
+    input.value = id;
+    const save = h('button', { class: 'btn primary', type: 'submit' }, ui('workspace_save'));
+    const failure = h('p', { class: 'err', role: 'alert' });
+    const sheet = openSheet(ui('workspace_rename'), h('form', { class: 'gform', onsubmit: submit },
+      h('label', { class: 'field' }, h('span', { class: 'flabel' }, inputLabel), input), failure, save));
+    input.focus();
+
+    async function submit(event) {
+      event.preventDefault();
+      if (left || renaming || renameUnknown || !sheet.body.isConnected) return;
+      const row = savedRow();
+      const newName = input.value.trim();
+      if (!newName) {
+        failure.textContent = ui('workspace_rename_invalid');
+        return;
+      }
+      if (!row || !online(findMachine())) {
+        failure.textContent = ui('workspace_rename_unavailable');
+        return;
+      }
+      if (newName === row.name) {
+        sheet.close();
+        return;
+      }
+      renaming = save.disabled = input.disabled = true;
+      failure.textContent = '';
+      error.textContent = '';
+      options.disabled = true;
+      try {
+        const answer = await request('api/workspaces/rename', { name: row.name, root: row.root, newName });
+        if (answer?.ok !== true) throw new Error();
+        if (left) return;
+        catalog = await readWorkspaces();
+        if (left) return;
+        id = newName;
+        history.replaceState(null, '', href(requested));
+        if (sheet.body.isConnected) sheet.close();
+      } catch (err) {
+        if (left) return;
+        const status = err.status;
+        const message = [400, 422].includes(status) ? 'workspace_rename_invalid'
+          : status === 409 ? 'workspace_rename_conflict'
+            : [404, 405, 501, 503].includes(status) ? 'workspace_rename_unavailable' : 'workspace_rename_unknown';
+        renameUnknown = message === 'workspace_rename_unknown';
+        failure.textContent = ui(message);
+        if (!sheet.body.isConnected || renameUnknown) error.textContent = ui(message);
+      } finally {
+        renaming = false;
+        save.disabled = input.disabled = renameUnknown;
+        if (!left) draw();
+      }
+    }
+  }
+
+  draw();
+  // An inferred remote folder has no entries in the host's catalog.
+  const machine = findMachine();
+  if (saved || !machine || machine.host === true) readWorkspaces().then((result) => {
+    if (left) return;
+    catalog = result;
+    draw();
+  });
+  return {
+    workspacePath: () => href(),
+    select(session) {
+      if (requested === session) return;
+      requested = session;
+      draw(true);
     },
-  }, h('summary', { class: 'space-row', 'data-key': id }, row, icon('chev', 'tw')),
-  h('ul', { class: 'cards session-rows' }, items.map((x) => h('li', {}, sessionRow(x, stale, true)))));
+    machines: () => draw(),
+    revive: () => child?.revive(),
+    streamDown: () => child?.streamDown(),
+    leave() {
+      left = true;
+      child?.leave();
+      sheetOpen?.();
+      document.title = 'Gentle Shell';
+    },
+  };
 }
 
 // One machine of the filter, or all (`id` null).
@@ -767,6 +1012,21 @@ function sectionLink(href, glyph, label, attrs, badge) {
     h('span', { class: 'tab-label' }, label));
 }
 
+function sessionMenu(spaces) {
+  const badge = h('span', { class: 'ct', 'aria-hidden': 'true', hidden: true });
+  const inboxLabel = ui('nav_inbox');
+  const inboxLink = sectionLink('#/', 'inbox', inboxLabel, { 'aria-current': spaces ? null : 'page' }, badge);
+  const nav = h('nav', { class: 'seg session-menu', 'aria-label': ui('sections') }, inboxLink,
+    sectionLink('#/spaces', 'folder', ui('nav_spaces'), { 'aria-current': spaces ? 'page' : null }), sectionLinks(botTexts));
+  return { nav, updateBadge() {
+    const need = (state.machines || []).reduce((n, machine) =>
+      n + (machine.sessions || []).filter((session) => session.state === 'waiting').length, 0);
+    badge.hidden = need === 0;
+    badge.textContent = String(need);
+    inboxLink.setAttribute('aria-label', need ? `${inboxLabel}, ${ui(need === 1 ? 'need_one' : 'need_many', { n: need })}` : inboxLabel);
+  } };
+}
+
 // The sections after Spaces; Bots needs the catalog's text.
 export function sectionLinks(texts) {
   return [
@@ -777,7 +1037,7 @@ export function sectionLinks(texts) {
   ].filter(Boolean);
 }
 
-function sessionRow({ machine, session }, stale, inSpace = false) {
+function sessionRow({ machine, session }, stale) {
   const off = machine.status === 'unreachable';
   const group = sessionGroup({ machine, session });
   const title = sessionTitle(session);
@@ -788,19 +1048,11 @@ function sessionRow({ machine, session }, stale, inSpace = false) {
   const line = actionLine(machine, session);
   const age = validTime(session.since) ? ago(session.since) : null;
   const href = sessionHref(machine.id, session.id);
-  return h('a', { class: `card session-row ${group}${off ? ' off' : ''}`, href, 'data-key': key(machine.id, session.id),
-    onclick: inSpace ? (event) => {
-      // Store the origin on this entry only; the session URL stays shareable and unchanged.
-      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-      event.preventDefault();
-      history.pushState({ fromSpaces: true }, '', href);
-      route(); // pushState does not emit hashchange.
-    } : null,
-  },
-    !inSpace && h('span', { class: 'project-icon', 'aria-hidden': 'true' }, [...(project || title)][0].toLocaleUpperCase()),
+  return h('a', { class: `card session-row ${group}${off ? ' off' : ''}`, href, 'data-key': key(machine.id, session.id) },
+    h('span', { class: 'project-icon', 'aria-hidden': 'true' }, [...(project || title)][0].toLocaleUpperCase()),
     h('span', { class: 'session-copy' },
-      h('span', { class: 'ct', title: !inSpace ? session.cwd : null }, !inSpace && project ? project : title),
-      !inSpace && h('small', {}, project && project !== title ? `${title} · ` : '', machine.name),
+      h('span', { class: 'ct', title: session.cwd }, project || title),
+      h('small', {}, project && project !== title ? `${title} · ` : '', machine.name),
       (last || line) && h('span', { class: 'ca' }, last, last && line ? ' · ' : '', line), stateTag(shown)),
     h('span', { class: 'session-tail' },
       !session.since || off ? null
@@ -1564,9 +1816,9 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
   return { c, loadSnapshot, applyRecord, answered };
 }
 
-export function conversation(machineId, sessionId, fromSpaces = false) {
-  const backHref = fromSpaces ? '#/spaces' : '#/';
-  const backLabel = fromSpaces ? ui('back_to_spaces') : 'Back to Inbox';
+export function conversation(machineId, sessionId, { mount = screen, backHref = '#/', backLabel = 'Back to Inbox', workspaceBack } = {}) {
+  const standalone = mount === screen;
+  let left = false;
   const meta = () => findSession(machineId, sessionId);
   const { c, loadSnapshot, applyRecord, answered } = transcriptModel({
     session: () => meta().session,
@@ -1599,7 +1851,7 @@ export function conversation(machineId, sessionId, fromSpaces = false) {
   const command = (cmd) => request('api/command', { machine: machineId, session: sessionId, command: cmd });
   const ask = (method, params) => desktop(machineId, sessionId, method, params);
 
-  const title = h('h1', { tabindex: '-1' });
+  const title = h(standalone ? 'h1' : 'h2', { tabindex: '-1' });
   const machineChip = h('span', { class: 'chip mac' });
   const tx = h('div', { class: 'tx', role: 'log', 'aria-label': 'Transcript' });
   const ended = h('section', { class: 'ended', role: 'status', hidden: true });
@@ -1645,10 +1897,11 @@ export function conversation(machineId, sessionId, fromSpaces = false) {
     h('div', { class: 'ft' }, attachButton, chips, more, act)), sendError, picker);
 
   const detailsButton = h('button', { class: 'iconbtn', type: 'button', 'aria-label': ui('details_label'), onclick: showDetails }, icon('more'));
-  screen.replaceChildren(
-    h('header', { class: 'convhead' }, backLink(backHref, backLabel), h('div', { class: 'tw' }, title, machineChip), detailsButton),
+  mount.replaceChildren(
+    h('header', { class: 'convhead' }, standalone && backLink(backHref, backLabel), h('div', { class: 'tw' }, title, machineChip), detailsButton),
     strip,
-    h('main', {}, tx, ended, asks, todoBar, h('div', { class: 'stopwrap' }, stopError), queued, form),
+    h(standalone ? 'main' : 'div', { class: standalone ? null : 'conversation-body' },
+      tx, ended, asks, todoBar, h('div', { class: 'stopwrap' }, stopError), queued, form),
   );
   tx.append(h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Loading the conversation…'));
   const follow = () => {
@@ -1695,7 +1948,7 @@ export function conversation(machineId, sessionId, fromSpaces = false) {
 
   let frame = 0;
   function schedule() {
-    if (!frame) frame = requestAnimationFrame(flush);
+    if (!left && !frame) frame = requestAnimationFrame(flush);
   }
 
   // Consecutive tool calls are one tight group: their position says where its
@@ -1797,7 +2050,7 @@ export function conversation(machineId, sessionId, fromSpaces = false) {
     ended.className = `ended${c.ended && failed ? ' error' : ''}`;
     if (c.ended) {
       const error = h('p', { class: 'err', role: 'alert' });
-      const again = session?.cwd && machine?.status === 'connected'
+      const again = standalone && session?.cwd && machine?.status === 'connected'
         ? h('button', { class: 'btn primary', type: 'button', onclick: (e) => startAgain(e.currentTarget, error) },
           icon('plus', 'm'), ui('ended_new', { folder: basename(session.cwd) }))
         : null;
@@ -1812,6 +2065,7 @@ export function conversation(machineId, sessionId, fromSpaces = false) {
   }
 
   function drawChrome() {
+    if (left) return;
     drawHeader();
     const { machine } = meta();
     const off = machine?.status === 'unreachable';
@@ -1988,8 +2242,9 @@ export function conversation(machineId, sessionId, fromSpaces = false) {
       error.textContent = '';
       try {
         await request('api/close', { machine: machineId, session: sessionId });
+        if (left) return;
         sheet.close();
-        location.hash = backHref;
+        location.hash = workspaceBack ? workspaceBack() : backHref;
       } catch (err) {
         error.textContent = err.message;
         go.disabled = false;
@@ -2471,7 +2726,7 @@ export function conversation(machineId, sessionId, fromSpaces = false) {
         h('span', { class: 'tile' }, icon('inbox')),
         h('h2', {}, 'This session isn’t there'),
         h('p', {}, `It ended, or it was closed on ${machine?.name || 'its machine'}.`),
-        h('a', { class: 'btn', href: backHref }, icon('back'), backLabel)));
+        standalone && h('a', { class: 'btn', href: backHref }, icon('back'), backLabel)));
     }
     drawChrome();
   }
@@ -2491,6 +2746,7 @@ export function conversation(machineId, sessionId, fromSpaces = false) {
     revive: () => live.revive(),
     streamDown: () => !c.linked,
     leave() {
+      left = true;
       live.close();
       stopTick();
       stopPoll();

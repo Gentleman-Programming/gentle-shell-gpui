@@ -1383,7 +1383,11 @@ async function phoneViews(t, language, request = (path) => {
   const navigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
   Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { language } });
   globalThis.window = { addEventListener(name, fn) { listeners[name] = fn; } };
-  globalThis.history = { state: null, pushState(state, _unused, href) { this.state = state; location.hash = href; } };
+  globalThis.history = {
+    state: null,
+    pushState(state, _unused, href) { this.state = state; location.hash = href; },
+    replaceState(state, _unused, href) { this.state = state; location.hash = href; },
+  };
   const spanish = JSON.parse(readFileSync(new URL('../../../core/locales/es.json', import.meta.url), 'utf8'));
   document.getElementById = (id) => ({ screen: env.root, banner: env.bar,
     'bot-text': { textContent: JSON.stringify({ en: botCatalog, es: spanish }) } })[id];
@@ -1421,6 +1425,9 @@ const sessionMachines = () => {
 };
 const sessionLinks = (root) => byTag(root, 'A').map((a) => a.getAttribute('href')).filter((href) => href?.startsWith('#/s/'));
 const linkByHref = (root, href) => byTag(root, 'A').find((a) => a.getAttribute('href') === href);
+const workspaceLinks = (root) => byTag(root, 'A').filter((a) => hasClass(a, 'space-row'));
+const workspaceLink = (root, name) => workspaceLinks(root).find((a) => byTag(a, 'STRONG')[0]?.textContent === name);
+const agentLinks = (root) => byTag(root, 'A').filter((a) => hasClass(a, 'workspace-agent'));
 
 async function searchSessions(root, text) {
   const field = byTag(root, 'INPUT').find((el) => el.getAttribute('type') === 'search');
@@ -1470,28 +1477,144 @@ test('phone views: the compact menu has six columns below the scroll area, insid
   assert.match(rule('.session-menu a'), /flex-direction: column/);
   assert.match(rule('.session-menu a'), /white-space: normal/);
   assert.match(rule('.session-menu a'), /overflow: visible/);
+  assert.match(rule('.seg'), /flex: none/);
   assert.match(rule('.seg a'), /min-height: 44px/);
   assert.match(rule('.app'), /env\(safe-area-inset-bottom\)/);
   assert.match(rule('.scroll'), /overflow-y: auto/);
+  assert.match(rule('.workspace-conversation'), /overflow-y: auto/, 'short workspace viewports can still reach the composer');
 });
 
-test('phone views: conversation Back follows Spaces, while a bare session deep link goes back to Inbox', async (t) => {
-  const { root, sources, go, follow } = await phoneViews(t, 'en-CA');
+test('phone views: empty and live workspace detail each keep the same six Sections destinations', async (t) => {
+  const saved = { name: 'JefCom', root: '/fixture/jefcom', color: 'teal' };
+  const { root, sources, go, follow } = await phoneViews(t, 'es-MX', (path) => {
+    if (path === 'api/workspaces') return answer({ workspaces: [saved] });
+    return assert.fail(`unexpected request: ${path}`);
+  });
+  const heading = () => textOf(byTag(root, 'H1')[0]);
+  const destinations = [
+    ['#/', 'Bandeja', 'Bandeja'], ['#/spaces', 'Espacios', 'Espacios'], ['#/all-bots', 'Bots', 'Bots'],
+    ['#/machines', 'Máquinas', 'Machines'], ['#/stats', 'Uso', 'Stats'], ['#/settings', 'Ajustes', 'Settings'],
+  ];
+  const checkSections = (live) => {
+    const navs = byTag(root, 'NAV').filter((nav) => !nav.hidden);
+    assert.deepEqual(navs.map((nav) => nav.getAttribute('aria-label')),
+      live ? ['Agentes del espacio', 'Secciones'] : ['Secciones']);
+    const menu = navs.at(-1);
+    const content = byTag(root, 'MAIN')[0];
+    assert.equal(content.children.at(-1), menu, 'the menu follows either body, not inside its scroll area');
+    const links = byTag(menu, 'A');
+    assert.deepEqual(links.map((link) => [link.getAttribute('href'), ofClass(link, 'tab-label')[0]?.textContent]),
+      destinations.map(([href, label]) => [href, label]));
+    assert.deepEqual(links.filter((link) => link.getAttribute('aria-current') === 'page').map((link) => link.getAttribute('href')),
+      ['#/spaces']);
+    return menu;
+  };
+
+  sources[0].fire('machines', [studio([], { sessionsKnown: true })]);
+  go('#/spaces');
+  await nextTurn();
+  await follow(workspaceLink(root, saved.name));
+  await nextTurn();
+  assert.equal(heading(), saved.name);
+  assert.match(root.textContent, /Aún no hay agentes/);
+  const detail = location.hash;
+  await follow(linkByHref(checkSections(false), '#/spaces'));
+  assert.equal(heading(), 'Espacios');
+  go(detail);
+  await nextTurn();
+  sources[0].fire('machines', [studio([{ id: 'a', cwd: saved.root, title: 'Agent', state: 'waiting' }])]);
+  for (const [href, , title] of destinations) {
+    const menu = checkSections(true);
+    const live = sources.at(-1);
+    assert.match(live.url, /session=a$/);
+    assert.equal(ofClass(linkByHref(menu, '#/'), 'ct')[0].textContent, '1');
+    assert.ok(byTag(root, 'FORM').some((form) => hasClass(form, 'composer')));
+    await follow(linkByHref(menu, href));
+    assert.equal(heading(), title);
+    assert.equal(live.readyState, EventSource.CLOSED, 'navigation only leaves the conversation subscription');
+    go(detail);
+    await nextTurn();
+  }
+});
+
+test('phone views: workspace selection follows confirmed removal, not an incomplete feed', async (t) => {
+  const { root, sources, go, follow } = await phoneViews(t, 'en-US-x-live');
+  const cwd = '/fixture/workspace';
+  const first = { id: 'a', cwd, title: 'First', state: 'idle' };
+  const second = { id: 'b', cwd, title: 'Second', state: 'idle' };
+  const feed = (sessions, sessionsKnown = true) => sources[0].fire('machines', [studio(sessions, { sessionsKnown })]);
+  const selected = () => agentLinks(root).find((link) => link.getAttribute('aria-current') === 'page');
+  feed([first, second]);
+  go('#/spaces');
+  await follow(workspaceLink(root, 'workspace'));
+  await nextTurn();
+  const detail = location.hash;
+  const [firstTab, secondTab] = agentLinks(root);
+  const firstHref = firstTab.getAttribute('href');
+  await follow(secondTab);
+  const selectedStream = sources.at(-1);
+  assert.equal(selected(), agentLinks(root)[1]);
+  const secondHref = location.hash;
+  feed([first], false);
+  assert.equal(selectedStream.readyState, 1, 'an incomplete list does not discard a live conversation');
+  assert.equal(location.hash, secondHref);
+
+  feed([first]);
+  assert.equal(selectedStream.readyState, EventSource.CLOSED);
+  assert.equal(selected()?.getAttribute('href'), firstHref);
+  assert.equal(location.hash, firstHref, 'the removed selection no longer occupies the current route');
+  const remainingStream = sources.at(-1);
+  assert.equal(remainingStream.url, 'api/session?machine=m&session=a');
+
+  feed([]);
+  assert.equal(remainingStream.readyState, EventSource.CLOSED);
+  assert.equal(location.hash, detail);
+  assert.deepEqual(agentLinks(root), []);
+  assert.match(root.textContent, /No agents yet/);
+  assert.ok(buttonNamed(root, 'Add agent'));
+});
+
+test('phone views: workspace tabs run the existing conversation, and grid Back closes only its subscription', async (t) => {
+  const writes = [];
+  const { root, sources, go, follow } = await phoneViews(t, 'en-CA', (path, options) => {
+    if (path === 'api/workspaces') return answer({ workspaces: [] });
+    writes.push([path, JSON.parse(options.body)]);
+    return answer({ ok: true });
+  });
   sources[0].fire('machines', sessionMachines());
   await follow(linkByHref(root, '#/spaces'));
-  const href = '#/s/m/a';
-  const row = linkByHref(root, href);
-  await row.fire('click', { button: 0, ctrlKey: true, preventDefault: () => assert.fail('opening a new tab stays native') });
-  assert.equal(location.hash, '#/spaces');
-  await follow(row);
-  assert.equal(location.hash, href, 'the session keeps its existing canonical hash');
-  assert.equal(sources.at(-1).url, 'api/session?machine=m&session=a');
+  assert.deepEqual(sessionLinks(root), []);
+  assert.equal(byTag(root, 'DETAILS').length, 0);
+  await follow(workspaceLinks(root)[0]);
+  assert.equal(textOf(byTag(root, 'H1')[0]), 'shop');
+  assert.equal(byTag(root, 'MAIN').length, 1, 'the workspace and its conversation share one main landmark');
+  const [first, second] = agentLinks(root);
+  assert.match(textOf(first), /Approve design/);
+  assert.match(textOf(second), /Track orders/);
+  assert.equal(first.getAttribute('aria-current'), 'page');
+  const firstStream = sources.at(-1);
+  assert.equal(firstStream.url, 'api/session?machine=m&session=a');
+  await second.fire('click', { button: 0, ctrlKey: true, preventDefault: () => assert.fail('opening a new tab stays native') });
+  await follow(second);
+  assert.equal(firstStream.readyState, EventSource.CLOSED);
+  const secondStream = sources.at(-1);
+  assert.equal(secondStream.url, 'api/session?machine=m&session=b');
+  assert.equal(agentLinks(root)[1].getAttribute('aria-current'), 'page');
+  const composer = byTag(root, 'TEXTAREA')[0];
+  composer.value = 'Make a note';
+  await byTag(root, 'FORM').find((form) => hasClass(form, 'composer')).fire('submit', { preventDefault() {} });
+  assert.deepEqual(writes, [['api/command', { machine: 'm', session: 'b', command: { type: 'prompt', message: 'Make a note' } }]]);
   const back = () => ofClass(root, 'back')[0];
   assert.equal(back().getAttribute('href'), '#/spaces');
   assert.equal(back().getAttribute('aria-label'), 'Back to Spaces');
+  assert.equal(byTag(back(), 'USE')[0]?.getAttribute('href'), '#i-grid');
   await follow(back());
+  assert.equal(secondStream.readyState, EventSource.CLOSED);
+  assert.equal(sources[0].readyState, 1, 'the machine feed remains live');
+  assert.equal(writes.length, 1, 'leaving never closes or stops an agent');
   assert.equal(textOf(byTag(root, 'H1')[0]), 'Spaces');
-  go(href);
+  go('#/s/m/a');
+  assert.equal(sources.at(-1).url, 'api/session?machine=m&session=a');
   assert.equal(back().getAttribute('href'), '#/');
   assert.equal(back().getAttribute('aria-label'), 'Back to Inbox');
   await follow(back());
@@ -1509,13 +1632,13 @@ test('phone views: workspace and session names are rendered as text, not markup'
   assert.match(row.textContent, /<em data-session="demo">Draft<\/em>/);
   assert.equal(byTag(row, 'MARK').length + byTag(row, 'EM').length, 0);
   await follow(linkByHref(root, '#/spaces'));
-  const [summary] = byTag(root, 'SUMMARY');
-  assert.equal(byTag(summary, 'STRONG')[0].textContent, folder);
-  assert.equal(byTag(summary, 'MARK').length, 0);
-  assert.equal(ofClass(linkByHref(root, href), 'ct')[0].textContent, title);
-  assert.equal(byTag(linkByHref(root, href), 'EM').length, 0);
-  await follow(linkByHref(root, href));
-  assert.equal(byTag(root, 'H1')[0].textContent, title);
+  const [space] = workspaceLinks(root);
+  assert.equal(byTag(space, 'STRONG')[0].textContent, folder);
+  assert.equal(byTag(space, 'MARK').length, 0);
+  assert.deepEqual(sessionLinks(root), []);
+  await follow(space);
+  assert.equal(byTag(root, 'H1')[0].textContent, folder);
+  assert.ok(agentLinks(root)[0].textContent.includes(title));
   assert.equal(byTag(root, 'EM').length, 0);
 });
 
@@ -1549,41 +1672,30 @@ test('phone views: Inbox searches folders and titles, keeps state groups, and op
   assert.equal(sources.at(-1).url, 'api/session?machine=m&session=a');
 });
 
-test('phone views: Spaces groups by machine and full folder, searches sessions, and respects machine selection', async (t) => {
-  const { root, sources, go } = await phoneViews(t, 'en-US');
+test('phone views: Spaces groups by exact folder and machine, and searches within its machine filter', async (t) => {
+  const { root, sources, go, follow } = await phoneViews(t, 'en-US');
   sources[0].fire('machines', sessionMachines());
   go('#/spaces');
-  const folders = () => byTag(root, 'DETAILS').map((group) => {
-    const summary = byTag(group, 'SUMMARY')[0];
-    return [byTag(summary, 'STRONG')[0].textContent, ofClass(summary, 'space-path')[0]?.textContent,
-      ofClass(summary, 'space-count')[0]?.getAttribute('aria-label'), sessionLinks(group)];
-  });
+  const folders = () => workspaceLinks(root).map((row) => [
+    byTag(row, 'STRONG')[0].textContent, ofClass(row, 'space-path')[0]?.textContent,
+    ofClass(row, 'space-count')[0]?.getAttribute('aria-label'),
+  ]);
   const remote = '#/s/ssh%3A%2F%2Fvps/gone%20%2F%3F';
   const allFolders = [
-    ['shop', '/work/shop', '2 sessions', ['#/s/m/a', '#/s/m/b']],
-    ['shop', '/other/shop', '1 session', ['#/s/m/c']],
-    ['shop', undefined, '1 session', [remote]],
+    ['shop', '/work/shop', '2 sessions'],
+    ['shop', '/other/shop', '1 session'],
+    ['shop', undefined, '1 session'],
   ];
   assert.deepEqual(folders(), allFolders);
-  const [first, second] = byTag(root, 'DETAILS');
-  assert.deepEqual([first.hasAttribute('open'), second.hasAttribute('open')], [true, false]);
-  // A native disclosure updates `open` and then emits a toggle event.
-  first.open = false;
-  first.removeAttribute('open');
-  await first.fire('toggle');
-  const offline = linkByHref(root, remote);
-  assert.match(textOf(offline), /Remote inventory.*Offline/);
-  assert.equal(ofClass(offline, 'spin').length, 0);
+  assert.deepEqual(sessionLinks(root), []);
   await searchSessions(root, 'FIX receipt');
-  assert.deepEqual(folders(), [['shop', undefined, '1 session', ['#/s/m/c']]]);
-  assert.equal(byTag(root, 'DETAILS')[0].hasAttribute('open'), true, 'the matching project is expanded');
+  assert.deepEqual(folders(), [['shop', undefined, '1 session']]);
   await searchSessions(root, 'shop');
   assert.deepEqual(folders(), allFolders);
   await searchSessions(root, 'absent');
   assert.deepEqual(folders(), []);
   assert.equal(byTag(root, 'P').map(textOf).find((text) => text.startsWith('No matches')), 'No matches. Clear the search to see all spaces.');
   await searchSessions(root, '');
-  assert.deepEqual(byTag(root, 'DETAILS').map((group) => group.hasAttribute('open')), [false, false, true]);
   await buttonNamed(root, 'vps · Offline').click();
   assert.deepEqual(folders(), [allFolders[2]]);
   const checkGlobalBadge = () => {
@@ -1602,7 +1714,10 @@ test('phone views: Spaces groups by machine and full folder, searches sessions, 
   assert.deepEqual(folders(), [allFolders[2]]);
   await buttonNamed(root, 'All').click();
   assert.deepEqual(folders(), allFolders);
-  go(linkByHref(root, remote).getAttribute('href'));
+  await follow(workspaceLinks(root).at(-1));
+  assert.match(textOf(agentLinks(root)[0]), /Remote inventory.*Offline/);
+  assert.equal(ofClass(agentLinks(root)[0], 'spin').length, 0);
+  assert.equal(buttonNamed(root, 'Add agent').disabled, true);
   assert.equal(sources.at(-1).url, 'api/session?machine=ssh%3A%2F%2Fvps&session=gone%20%2F%3F');
 });
 
@@ -1652,24 +1767,24 @@ test('Spaces reads the saved host catalog, keeps its order and aliases, and filt
   assert.deepEqual(rows.slice(0, 8).map(({ color }) => color), colors);
   assert.equal(rows[0].initial, 'D');
   assert.ok(rows.every(({ path }) => path === undefined), 'unique labels do not need full paths');
-  assert.deepEqual(sessionLinks(root), ['#/s/m/exact', '#/s/m/nested', '#/s/remote/remote']);
+  assert.deepEqual(sessionLinks(root), [], 'Spaces contains no inline agents');
   assert.equal(summaryOf(root), '10 spaces · 3 sessions');
   await searchSessions(root, 'demo 0');
   assert.deepEqual(spaceRows(root).map(({ name, count }) => [name, count]), [['Demo 0', '0']]);
   assert.equal(summaryOf(root), '1 space · 0 sessions');
   await searchSessions(root, 'UPDATE fixture');
-  assert.deepEqual(sessionLinks(root), ['#/s/m/nested']);
+  assert.deepEqual(spaceRows(root).map(({ name }) => name), ['tool']);
   assert.equal(summaryOf(root), '1 space · 1 session');
   await searchSessions(root, 'sample');
-  assert.deepEqual(sessionLinks(root), ['#/s/m/exact']);
+  assert.deepEqual(spaceRows(root).map(({ name }) => name), ['<em>Sample</em>']);
   await buttonNamed(root, 'Remote').click();
   assert.deepEqual(spaceRows(root), []);
   assert.equal(summaryOf(root), '0 spaces · 0 sessions');
   assert.equal(linkByHref(root, '#/').getAttribute('aria-label'), 'Inbox, 1 needs you');
   await searchSessions(root, '');
-  assert.deepEqual(sessionLinks(root), ['#/s/remote/remote']);
+  assert.deepEqual(spaceRows(root).map(({ name }) => name), ['1']);
   await buttonNamed(root, 'studio').click();
-  assert.deepEqual(sessionLinks(root), ['#/s/m/exact', '#/s/m/nested']);
+  assert.deepEqual(spaceRows(root).map(({ name }) => name), [...saved.map(({ name }) => name), 'tool']);
   assert.equal(summaryOf(root), '9 spaces · 2 sessions');
   sources[0].fire('machines', [{ ...local, status: 'unreachable', sessions: [] }, remote]);
   assert.ok(spaceRows(root).every(({ count }) => count === '—'), 'the last snapshot cannot establish a live zero');
@@ -1693,13 +1808,9 @@ test('Spaces preserves same-root aliases and shows their folder sessions only on
   const blue = ['Blue team', 'teal', '—'];
   const other = ['Other', 'info', '0'];
   const shared = ['Sessions in shared folder: shared', null, '1'];
-  const session = '#/s/m/live';
   assert.deepEqual(rows(), [red, other, blue, shared]);
   assert.equal(summaryOf(root), '3 spaces · 1 session');
-  assert.deepEqual(sessionLinks(root), [session]);
-  const [disclosure] = byTag(root, 'DETAILS');
-  assert.equal(byTag(disclosure, 'STRONG')[0].textContent, shared[0]);
-  assert.deepEqual(sessionLinks(disclosure), [session], 'the live link is not attributed to either alias');
+  assert.deepEqual(sessionLinks(root), []);
   assert.ok(byTag(root, 'P').every((p) => !textOf(p).includes('Couldn’t load')));
 
   for (const [search, visible, summary] of [
@@ -1711,9 +1822,22 @@ test('Spaces preserves same-root aliases and shows their folder sessions only on
     await searchSessions(root, search);
     assert.deepEqual(rows(), visible);
     assert.equal(summaryOf(root), summary);
-    assert.deepEqual(sessionLinks(root), [session]);
+    assert.deepEqual(sessionLinks(root), []);
   }
   await searchSessions(root, '');
+  go(workspaceLink(root, red[0]).getAttribute('href'));
+  await nextTurn();
+  assert.equal(textOf(byTag(root, 'H1')[0]), red[0]);
+  assert.deepEqual(agentLinks(root), [], 'the live agent belongs to the folder, not one of its aliases');
+  const sharedLink = byTag(root, 'A').find((a) => textOf(a) === shared[0]);
+  assert.ok(sharedLink);
+  go(sharedLink.getAttribute('href'));
+  await nextTurn();
+  assert.equal(textOf(byTag(root, 'H1')[0]), shared[0]);
+  assert.match(textOf(agentLinks(root)[0]), /Draft memo/);
+  assert.ok(buttonNamed(root, 'Workspace options')?.hidden);
+  go('#/spaces');
+  await nextTurn();
   sources[0].fire('machines', [host([])]);
   assert.deepEqual(rows(), [[red[0], red[1], '0'], other, [blue[0], blue[1], '0']]);
   assert.equal(summaryOf(root), '3 spaces · 0 sessions');
@@ -1728,14 +1852,16 @@ test('Spaces keeps sessions while the saved catalog is pending or incomplete and
   sources[0].fire('machines', sessionMachines());
   go('#/spaces');
   assert.ok(byTag(root, 'P').some((p) => textOf(p) === 'Cargando los espacios guardados…'));
-  assert.equal(sessionLinks(root).length, 4);
+  assert.deepEqual(spaceRows(root).map(({ count }) => count).filter((count) => count !== '—'), ['2', '1', '1']);
+  assert.deepEqual(sessionLinks(root), []);
   finish(answer({ workspaces: [{ root: '/fixture/empty', name: 'Example', color: 'teal' },
     null, { root: '/fixture/invalid', name: 'private detail', color: 'transparent' }] }));
   await nextTurn();
   assert.ok(byTag(root, 'P').some((p) => textOf(p) === 'No se pudieron cargar todos los espacios guardados. Se muestran los espacios y las sesiones disponibles.'));
   assert.equal(spaceRows(root)[0].name, 'Example');
   assert.doesNotMatch(root.textContent, /private detail/);
-  assert.equal(sessionLinks(root).length, 4);
+  assert.deepEqual(spaceRows(root).map(({ count }) => count), ['0', '2', '1', '1']);
+  assert.deepEqual(sessionLinks(root), []);
   await buttonNamed(root, 'vps · Sin conexión').click();
   assert.doesNotMatch(root.textContent, /espacios guardados/);
   for (let i = 0; i < 2; i++) {
@@ -1745,8 +1871,159 @@ test('Spaces keeps sessions while the saved catalog is pending or incomplete and
     await nextTurn();
     assert.ok(byTag(root, 'P').some((p) => textOf(p) === 'No se pudieron cargar los espacios guardados. Se muestran los espacios de las sesiones disponibles.'));
     assert.doesNotMatch(root.textContent, /private detail|Example/);
-    assert.equal(sessionLinks(root).length, 4);
+    assert.deepEqual(spaceRows(root).map(({ count }) => count).filter((count) => count !== '—'), ['2', '1', '1']);
+    assert.deepEqual(sessionLinks(root), []);
   }
+});
+
+test('an empty saved workspace adds an agent in its exact root and keeps its tab selected', async (t) => {
+  const writes = [];
+  const saved = [{ name: 'JefCom', root: '/JefCom / ci', color: 'teal' }];
+  const { root, sources, go, follow } = await phoneViews(t, 'en-IE', (path, options) => {
+    if (path === 'api/workspaces') return answer({ workspaces: saved });
+    writes.push([path, options.method, JSON.parse(options.body)]);
+    assert.equal(path, 'api/open');
+    return answer({ session: 'new / agent' });
+  });
+  sources[0].fire('machines', [studio([], { sessionsKnown: true })]);
+  go('#/spaces');
+  await nextTurn();
+  assert.equal(spaceRows(root)[0].count, '0');
+  await follow(workspaceLink(root, 'JefCom'));
+  await nextTurn();
+  assert.equal(textOf(byTag(root, 'H1')[0]), 'JefCom');
+  assert.equal(sources.length, 1);
+  assert.match(root.textContent, /No agents yet/);
+  assert.doesNotMatch(root.textContent, /terminal/i);
+  await buttonNamed(root, 'Add agent').click();
+  assert.deepEqual(writes, [['api/open', 'POST', { machine: 'm', cwd: saved[0].root }]]);
+  assert.equal(sources.at(-1).url, 'api/session?machine=m&session=new%20%2F%20agent');
+  assert.equal(agentLinks(root)[0].getAttribute('aria-current'), 'page');
+  sources[0].fire('machines', [studio([
+    { id: 'new / agent', cwd: saved[0].root, title: 'New agent', state: 'idle' },
+    { id: 'other', cwd: saved[0].root, title: 'Other agent', state: 'idle' },
+  ], { sessionsKnown: true })]);
+  assert.equal(sources.length, 2, 'the catalog update does not open a second subscription');
+  assert.deepEqual(agentLinks(root).map((link) => link.getAttribute('aria-current')), ['page', null]);
+  assert.ok(buttonNamed(root, 'Add agent'), 'the tabs keep the add action');
+});
+
+test('adding from a remote folder sends its own machine and root and never offers rename', async (t) => {
+  const writes = [];
+  const cwd = String.raw`C:\work\demo`;
+  const { root, sources, go, follow } = await phoneViews(t, 'en-ZA', (path, options) => {
+    if (path === 'api/workspaces') return answer({ workspaces: [{ name: 'Host', root: cwd, color: 'info' }] });
+    writes.push([path, JSON.parse(options.body)]);
+    return answer({ session: 'remote-next' });
+  });
+  sources[0].fire('machines', [studio([], { sessionsKnown: true }),
+    studio([{ id: 'r1', cwd, title: 'Remote agent', state: 'idle' }], { id: 'ssh://test', host: false, name: 'Remote' })]);
+  go('#/spaces');
+  await nextTurn();
+  await follow(workspaceLink(root, 'demo'));
+  await nextTurn();
+  assert.ok(buttonNamed(root, 'Workspace options')?.hidden);
+  await buttonNamed(root, 'Add agent').click();
+  assert.deepEqual(writes, [['api/open', { machine: 'ssh://test', cwd }]]);
+  assert.equal(sources.at(-1).url, 'api/session?machine=ssh%3A%2F%2Ftest&session=remote-next');
+});
+
+async function fillWorkspaceRename(env, name) {
+  await buttonNamed(env.root, 'Workspace options').click();
+  await buttonNamed(env.appEl, 'Rename workspace').click();
+  const field = byTag(env.appEl, 'INPUT').find((input) => input.getAttribute('aria-label') === 'New workspace name');
+  assert.ok(field);
+  field.value = name;
+  await field.fire('input');
+  return byTag(env.appEl, 'FORM')[0];
+}
+
+test('rename refreshes the host catalog and replaces the detail route only after confirmation', async (t) => {
+  let finish;
+  const pending = new Promise((resolve) => { finish = resolve; });
+  const requests = [];
+  const old = { name: 'JefCom', root: '/shared/project', color: 'teal' };
+  let saved = [old];
+  const env = await phoneViews(t, 'en-NZ-x-rename', (path, options) => {
+    requests.push([path, options.method || 'GET', options.body && JSON.parse(options.body)]);
+    return path === 'api/workspaces' ? answer({ workspaces: saved }) : pending;
+  });
+  const { root, sources, go, follow } = env;
+  sources[0].fire('machines', [studio([{ id: 'running', cwd: old.root, title: 'Working agent', state: 'working' }])]);
+  go('#/spaces');
+  await nextTurn();
+  await follow(workspaceLink(root, old.name));
+  await nextTurn();
+  const original = location.hash;
+  const active = sources.at(-1);
+  const form = await fillWorkspaceRename(env, '  JefCom / new  ');
+  const submit = form.fire('submit', { preventDefault() {} });
+  assert.equal(location.hash, original);
+  assert.equal(textOf(byTag(root, 'H1')[0]), 'JefCom');
+  assert.deepEqual(requests.at(-1), ['api/workspaces/rename', 'POST',
+    { name: old.name, root: old.root, newName: 'JefCom / new' }]);
+  const before = requests.length;
+  saved = [{ ...old, name: 'JefCom / new' }];
+  finish(answer({ ok: true }));
+  await submit;
+  await nextTurn();
+  assert.deepEqual(requests.slice(before), [['api/workspaces', 'GET', undefined]]);
+  assert.notEqual(location.hash, original);
+  assert.match(decodeURIComponent(location.hash), /JefCom \/ new/);
+  assert.equal(textOf(byTag(root, 'H1')[0]), 'JefCom / new');
+  assert.equal(active.readyState, 1, 'rename keeps the conversation mounted');
+  assert.equal(sources.length, 2);
+  await follow(ofClass(root, 'back')[0]);
+  await nextTurn();
+  assert.deepEqual(spaceRows(root).map(({ name }) => name), ['JefCom / new']);
+});
+
+test('rename distinguishes invalid names, conflicts, unavailable Desktop and unknown outcomes', async (t) => {
+  const saved = [{ name: 'JefCom', root: '/fixture/jefcom', color: 'teal' }];
+  const writes = [];
+  const outcomes = [
+    answer({ error: 'private detail' }, 400), answer({ error: 'private detail' }, 409),
+    answer({ error: 'private detail' }, 503), null,
+  ];
+  const env = await phoneViews(t, 'en-AU-x-rename', (path, options) => {
+    if (path === 'api/workspaces') return answer({ workspaces: saved });
+    writes.push([path, JSON.parse(options.body)]);
+    const outcome = outcomes.shift();
+    if (!outcome) throw new Error('private detail');
+    return outcome;
+  });
+  const { root, appEl, sources, go, follow } = env;
+  sources[0].fire('machines', [studio([], { sessionsKnown: true })]);
+  go('#/spaces');
+  await nextTurn();
+  await follow(workspaceLink(root, 'JefCom'));
+  await nextTurn();
+  const original = location.hash;
+  const form = await fillWorkspaceRename(env, ' ');
+  await form.fire('submit', { preventDefault() {} });
+  assert.equal(writes.length, 0, 'blank input never sends a POST');
+  const field = byTag(appEl, 'INPUT')[0];
+  field.value = 'Other';
+  await field.fire('input');
+  const reply = () => byTag(appEl, 'P').find((p) => p.getAttribute('role') === 'alert')?.textContent;
+  for (const [i, message] of [
+    'Enter a valid workspace name.',
+    'That name is already in use or the workspace has changed.',
+    'Rename is unavailable without the live Desktop.',
+    'Rename could not be confirmed. Go back to Spaces to check the name before trying again.',
+  ].entries()) {
+    await form.fire('submit', { preventDefault() {} });
+    assert.equal(reply(), message);
+    assert.equal(writes.length, i + 1);
+    assert.equal(location.hash, original);
+    assert.equal(textOf(byTag(root, 'H1')[0]), 'JefCom');
+    assert.equal(field.value, 'Other');
+  }
+  await form.fire('submit', { preventDefault() {} });
+  await nextTurn();
+  assert.equal(writes.length, 4, 'an unknown result is not retried in this view');
+  assert.ok(writes.every(([path, body]) => path === 'api/workspaces/rename' && body.root === saved[0].root));
+  assert.doesNotMatch(appEl.textContent, /private detail/);
 });
 
 // The conversation of session `id` on machine `m`: its stream (fire its events) and its page.
@@ -2211,7 +2488,8 @@ test('touch targets: every control a thumb presses is at least 44 px', () => {
   for (const [selector, property] of [['.iconbtn', 'height: 44px'], ['.back', 'min-height: 44px'], ['.btn', 'min-height: 44px'], ['.tool-line', 'min-height: 44px'],
     ['.chip-btn', 'min-height: 44px'], ['.act', 'height: 44px'], ['.attach', 'height: 44px'], ['.todo-pill', 'min-height: 44px'], ['.ghost', 'min-height: 44px'],
     ['.fb', 'min-height: 44px'], ['.ck-row', 'min-height: 44px'], ['.surface figcaption .expand', 'height: 44px'], ['.seg a', 'min-height: 44px'],
-    ['.session-search input', 'min-height: 44px'], ['.space-row', 'min-height: 44px'], ['.card.session-row', 'min-height: 52px']]) {
+    ['.session-search input', 'min-height: 44px'], ['.space-row', 'min-height: 44px'], ['.workspace-agent', 'min-height: 44px'],
+    ['.card.session-row', 'min-height: 52px']]) {
     assert.ok(rule(selector).includes(property), `${selector} ${property}`);
   }
 });

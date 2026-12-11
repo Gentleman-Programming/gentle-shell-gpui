@@ -173,7 +173,7 @@ h1:focus { outline: none }
 .session-menu .tab-icon .ct { position: absolute; top: -2px; left: calc(100% - 4px) }
 .session-scroll { padding: 3px calc(var(--inset) + 3px) var(--section) }
 @media (min-width: 42rem) {
-  .session-page .topbar { order: -2 }
+  .session-page .topbar, .workspace-detail > .navbar { order: -2 }
   .session-menu { order: -1; margin: 0 var(--inset) var(--gap); border: 1px solid var(--edge); border-radius: var(--panel-radius); gap: 2px }
   .session-menu a { flex-direction: row; gap: 4px; font-size: var(--tab-size) }
   .session-menu .tab-icon .ct { position: static }
@@ -202,7 +202,7 @@ h1:focus { outline: none }
 .session-rows > li + li { border-top: 1px solid var(--edge) }
 .card.session-row { display: flex; align-items: center; gap: var(--gap); min-height: 52px; padding: var(--gap) var(--inset); border: 0; background: transparent }
 .card.session-row:hover { background: var(--hover) }
-.card.session-row:focus-visible, .space-folder summary:focus-visible { outline-offset: -2px }
+.card.session-row:focus-visible, .space-row:focus-visible, .workspace-agent:focus-visible { outline-offset: -2px }
 .card.session-row::after { content: none }
 .project-icon { flex: none; display: grid; place-items: center; width: 2.1rem; height: 2.1rem; border-radius: var(--row-radius); background: var(--raised); color: var(--petal); font-weight: 700 }
 .session-copy { flex: 1; min-width: 0; display: grid; justify-items: start; gap: 2px; overflow-wrap: anywhere }
@@ -212,13 +212,9 @@ h1:focus { outline: none }
 .session-tail .time { font-size: var(--meta-size) }
 .space-machine h2 { display: flex; align-items: center; gap: var(--gap); margin: var(--section) 0 var(--gap); font-size: var(--tab-size); overflow-wrap: anywhere }
 .space-machine h2 svg { color: var(--muted) }
-.space-folder { margin-bottom: 2px; background: var(--panel); border-radius: var(--row-radius) }
-.space-folder[open] { background: var(--surface) }
-.space-row { display: flex; align-items: center; gap: var(--gap); min-height: 44px; padding: 4px var(--gap); border-radius: var(--row-radius) }
-.space-folder.space-row { padding-inline-end: calc(1rem + var(--gap) * 2) }
-.space-folder summary { cursor: pointer; list-style: none }
-.space-folder summary:hover { background: var(--hover) }
-.space-folder summary::-webkit-details-marker { display: none }
+.space-row { display: flex; align-items: center; gap: var(--gap); min-height: 44px; padding: 4px var(--gap); margin-bottom: 2px; background: var(--panel); border-radius: var(--row-radius); font-size: var(--body-size) }
+.space-row:hover { background: var(--hover) }
+.space-row > svg { color: var(--muted) }
 .space-row .project-icon { width: 1.625rem; height: 1.625rem; border-radius: var(--small-radius); color: var(--space-ink, var(--muted)); background: color-mix(in srgb, currentColor 18%, transparent); font-size: var(--tab-size) }
 /* The phone uses Gentleman-Cute. Use the existing roles; the desktop derives
    its teal and purple by rotating the info hue, and champagne is its heading. */
@@ -232,11 +228,23 @@ h1:focus { outline: none }
 .space-row [data-color=purple] { --space-ink: hsl(275 67% 80%) }
 .space-row .space-path { font: var(--meta-size) var(--mono) }
 .space-count { flex: none; min-width: 1.5rem; text-align: center; color: var(--muted); font: var(--tab-size) var(--mono); font-variant-numeric: tabular-nums }
-.space-folder summary .tw { color: var(--muted) }
-.space-folder[open] summary .tw { transform: rotate(90deg) }
-.space-folder .session-rows { border: 0; background: none; margin: 0 var(--inset) }
-.space-folder .session-rows > li { border-top: 1px solid var(--edge) }
-.space-folder .session-row { padding-inline: var(--gutter) }
+/* Only the tab list scrolls horizontally; grid, options and add reserve their space. */
+.workspace-switcher { flex: none; display: flex; min-width: 0; gap: var(--gutter); padding: 0 var(--gap); align-items: start }
+.workspace-tabs { flex: 1; min-width: 0; display: flex; gap: var(--gutter); overflow-x: auto; overscroll-behavior-x: contain }
+.workspace-agent { flex: none; display: flex; align-items: center; gap: var(--gap); max-width: 100%; min-height: 44px; padding: 0 var(--gap); border-radius: var(--row-radius); background: var(--panel); color: var(--muted); font-size: var(--tab-size) }
+.workspace-agent-name { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+.workspace-agent .st { flex: none }
+.workspace-agent:hover { background: var(--hover) }
+.workspace-agent[aria-current=page] { background: var(--raised); color: var(--petal) }
+.workspace-notice { padding-inline: var(--inset); overflow-wrap: anywhere }
+.workspace-detail .empty .btn { max-width: 100%; overflow-wrap: anywhere }
+/* If the keyboard leaves too little space for the composer and its chrome,
+   the conversation can still scroll to it without moving the Sections menu. */
+.workspace-conversation { overflow-y: auto }
+.workspace-conversation, .workspace-conversation > .conversation-body { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column }
+.workspace-conversation .convhead { min-height: 44px }
+.workspace-conversation .convhead .chip { flex: 0 1 auto }
+.workspace-conversation .convhead h2 { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--body-size); font-weight: 650 }
 
 /* Shared cards and list headings. */
 .notice { display: flex; align-items: center; gap: var(--gap); margin: 0 var(--gap) var(--gutter); padding: var(--gap) var(--inset); border-radius: var(--row-radius); background: var(--surface); border: 1px solid var(--edge); color: var(--muted); font-size: var(--tab-size) }
