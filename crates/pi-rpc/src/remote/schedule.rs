@@ -285,12 +285,15 @@ impl Rule {
         rule
     }
 
-    /// Rules that run several times a day catch up only their latest run.
+    /// Rules that run several times a day catch up only their latest run,
+    /// whatever their kind: several times in a day are repeats of the day.
     fn sub_day(&self) -> bool {
         match self {
             Self::Interval { .. } | Self::Random { .. } => true,
-            Self::Times { times, .. } => times.len() > 1,
-            _ => false,
+            Self::Times { times, .. }
+            | Self::EveryDays { times, .. }
+            | Self::Weekly { times, .. }
+            | Self::Monthly { times, .. } => times.len() > 1,
         }
     }
 
@@ -955,6 +958,19 @@ mod tests {
         );
         let random = r#"{"kind":"random","window":{"from":"00:00","to":"00:30"},"count":2}"#;
         assert_eq!(latest(random).len(), 1);
+        // Several times a day are repeats in the day, whatever the kind.
+        assert_eq!(
+            latest(
+                r#"{"kind":"every_days","every":2,"from":"2026-12-01","times":["08:00","20:00"]}"#
+            ),
+            ["2026-12-11 08:00"]
+        );
+        assert_eq!(
+            latest(
+                r#"{"kind":"weekly","every":1,"from":"2026-12-01","days":[1,4],"times":["08:00","09:00"]}"#
+            ),
+            ["2026-12-10 09:00"]
+        );
         let week: Vec<String> = (5..=11)
             .map(|day| format!("2026-12-{day:02} 09:00"))
             .collect();
