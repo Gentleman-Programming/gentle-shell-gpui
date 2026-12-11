@@ -2567,6 +2567,53 @@ mod tests {
         assert_eq!(line, "beforeafter");
     }
 
+    /// The engine drops the C0 bytes it ignores inside an APC before reading
+    /// the keys, and the last `t=` wins: `t\x01=f` is `t=f` to it. An APC
+    /// whose file-naming key hides behind such a byte is dropped like any
+    /// other.
+    #[test]
+    fn a_file_key_hidden_behind_a_c0_byte_never_reaches_the_engine() {
+        use base64::Engine as _;
+        let dir = std::env::temp_dir().join(format!("gentle-apc-c0-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("image"), b"abcd").unwrap();
+        let path = base64::engine::general_purpose::STANDARD
+            .encode(dir.join("image").display().to_string());
+        let mut alone = true;
+        for control in [
+            "a=t,t=d,t\x01=f,f=32,s=1,v=1",
+            "a=t,t=d,\x1ft=f,f=32,s=1,v=1",
+            "a=t,t=d,t\x02=t,f=32,s=1,v=1",
+            "a=t,t=d,t\x1f=s,s=1,v=1",
+            "a=t\x01,t=f,f=32,s=1,v=1",
+        ] {
+            let apc = format!("\x1b_Gi=1,{control};{path}\x1b\\");
+            if alone {
+                // Alone, the engine opens the file and answers.
+                let (unfiltered, _) = fed(&[apc.as_bytes()], false);
+                assert!(!unfiltered.is_empty(), "{control:?}");
+                alone = false;
+            }
+            let (replies, _) = fed(&[apc.as_bytes()], true);
+            assert!(replies.is_empty(), "{control:?}: {replies:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An inline APC is kept however its keys are written: `t=d` first,
+    /// or left out (the Kitty protocol's default medium is inline).
+    #[test]
+    fn an_inline_apc_is_kept_however_its_keys_are_written() {
+        for apc in [
+            &b"\x1b_Gt=d,a=T,i=31,f=32,s=1,v=1;AAAA\x1b\\"[..],
+            &b"\x1b_Ga=T,i=31,f=32,s=1,v=1;AAAA\x1b\\"[..],
+        ] {
+            let (unfiltered, _) = fed(&[apc], false);
+            assert!(!unfiltered.is_empty());
+            assert_eq!(fed(&[apc], true), fed(&[apc], false));
+        }
+    }
+
     fn cell(monospace: bool) -> CellMetrics {
         CellMetrics {
             size: size(px(8.), px(16.)),
