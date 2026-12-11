@@ -284,12 +284,86 @@ pub fn state_text(state: &str) -> Option<(&'static str, &str)> {
         .map(|_| ("session.activity.memory_state.results", count))
 }
 
+/// The Engram a self-contained Gentle Shell keeps for itself in its `runtime`
+/// folder (`<prefix>/runtime/engram-<version>/engram`, `engram.exe` on
+/// Windows), off the PATH: the newest stable version whose binary is there.
+pub fn runtime_engram(runtime: &std::path::Path) -> Option<std::path::PathBuf> {
+    let exe = if cfg!(windows) {
+        "engram.exe"
+    } else {
+        "engram"
+    };
+    let mut best: Option<(String, std::path::PathBuf)> = None;
+    for entry in std::fs::read_dir(runtime).ok()?.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some(version) = name.strip_prefix("engram-") else {
+            continue;
+        };
+        let Some(parts) = crate::version::stable_parts(version) else {
+            continue;
+        };
+        let bin = entry.path().join(exe);
+        let newer = best.as_ref().is_none_or(|(b, _)| {
+            crate::version::stable_parts(b).is_some_and(|b| crate::version::is_newer(parts, b))
+        });
+        if newer && bin.is_file() {
+            best = Some((version.to_string(), bin));
+        }
+    }
+    best.map(|(_, bin)| bin)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         ContentSection, MemoryTarget, ProjectSummary, SectionKind, parse_observations,
-        parse_projects, parse_sections, recent_page, state_text, status_target,
+        parse_projects, parse_sections, recent_page, runtime_engram, state_text, status_target,
     };
+
+    /// A self-contained Gentle Shell keeps Engram in `runtime/engram-<v>`
+    /// beside its own Node, off the PATH (issue #1058): the newest stable
+    /// version with a binary wins, compared as numbers.
+    #[test]
+    fn runtime_engram_is_the_newest_stable_engram_in_the_runtime_folder() {
+        let dir = std::env::temp_dir().join(format!("gsg-runtime-engram-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let exe = if cfg!(windows) {
+            "engram.exe"
+        } else {
+            "engram"
+        };
+        for name in [
+            "engram-3.7.2",
+            "engram-3.10.0",
+            "engram-dev",
+            "node-24.21.0",
+        ] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            std::fs::write(dir.join(name).join(exe), "").unwrap();
+        }
+        // Newer, but without its binary.
+        std::fs::create_dir_all(dir.join("engram-4.0.0")).unwrap();
+
+        assert_eq!(
+            runtime_engram(&dir),
+            Some(dir.join("engram-3.10.0").join(exe))
+        );
+        std::fs::remove_dir_all(dir.join("engram-3.10.0")).unwrap();
+        assert_eq!(
+            runtime_engram(&dir),
+            Some(dir.join("engram-3.7.2").join(exe))
+        );
+        std::fs::remove_dir_all(dir.join("engram-3.7.2")).unwrap();
+        assert_eq!(
+            runtime_engram(&dir),
+            None,
+            "only node and a non-version name"
+        );
+        assert_eq!(runtime_engram(&dir.join("missing")), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// `/projects` lists each project with its memory count, most memories
     /// first (ties by name); a project without a name is left out, one

@@ -305,8 +305,23 @@ fn engram_bin() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The Engram a self-contained Gentle Shell keeps in `<prefix>/runtime`,
+/// beside `<prefix>/bin/gentle-shell`. It isn't on the PATH, so without this
+/// Setup offered to install a second copy (issue #1058).
+fn runtime_engram() -> Option<PathBuf> {
+    let prefix = pi_rpc::bundled_launcher()?
+        .parent()?
+        .parent()?
+        .to_path_buf();
+    gentle_core::engram::runtime_engram(&prefix.join("runtime"))
+}
+
+/// `ENGRAM_BIN`, else the PATH (the app's toolchain first), else the
+/// self-contained Gentle Shell's own copy.
 fn engram() -> Option<PathBuf> {
-    engram_bin().or_else(|| pi_rpc::find_program("engram"))
+    engram_bin()
+        .or_else(|| pi_rpc::find_program("engram"))
+        .or_else(runtime_engram)
 }
 
 /// Why an `ENGRAM_BIN` override can't run: nothing it names can be executed.
