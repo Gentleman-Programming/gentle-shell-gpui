@@ -1304,17 +1304,20 @@ function sessionRow({ machine, session }, stale) {
   const group = sessionGroup({ machine, session });
   // Keep the existing groups when the host goes quiet, but never imply work is still live.
   const shown = stale && group === 'working' ? 'offline' : group;
-  const line = shown === 'offline' ? lastSeen(machine) : actionLine(machine, session);
+  const last = shown === 'offline' ? lastSeen(machine) : '';
+  const line = actionLine(machine, session);
   const age = validTime(session.since) ? ago(session.since) : null;
   const href = sessionHref(machine.id, session.id);
   return h('a', { class: `card session-row ${shown}${off ? ' off' : ''}`, href, 'data-key': key(machine.id, session.id) },
     h('span', { class: `inbox-state ${shown}`, 'aria-hidden': 'true' }, icon(INBOX_MARKS[shown], shown === 'working' ? 'spin' : '')),
     h('span', { class: 'session-copy' },
       h('strong', { class: 'ct' }, sessionTitle(session)),
+      shown === group && h('span', { class: 'sr' }, ui(TAGS[shown])),
       session.cwd && h('small', { class: 'session-context', title: session.cwd }, icon('folder', 'm'), basename(session.cwd) || session.cwd),
       h('small', { class: 'session-context' }, icon(osIcon(machine.os), 'm'), machine.name),
-      (line || shown !== group || (session.since && !off)) && h('span', { class: 'session-activity' },
+      (line || last || shown !== group || (session.since && !off)) && h('span', { class: 'session-activity' },
         shown !== group && h('small', {}, ui(TAGS[shown])),
+        last && h('small', {}, last),
         line && h('span', { class: 'ca' }, line),
         session.since && !off && (age
           ? h('time', { class: 'time', datetime: new Date(session.since).toISOString() }, age === 'now' ? ui('time_now') : age)
@@ -1334,6 +1337,8 @@ function actionLine(machine, session) {
   if (session.state === 'error' && session.error) return firstLine(session.error, 160);
   const latest = state.latest.get(key(machine.id, session.id));
   if (latest) return [plainLine(latest.lead), latest.lead && latest.code ? ' ' : '', latest.code ? h('code', {}, latest.code) : ''];
+  if (session.state === 'idle' && session.restored) return ui('session_restored');
+  if (session.state === 'error' && machine.status === 'unreachable') return ui('ended_error');
   return '';
 }
 

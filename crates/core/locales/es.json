@@ -2227,6 +2227,7 @@
   "phone.ui.workspace_rename_unknown": "No se pudo confirmar el cambio de nombre. Vuelve a Espacios y revisa el nombre antes de intentarlo de nuevo.",
   "phone.ui.no_session_folder": "Sin carpeta de proyecto",
   "phone.ui.untitled_session": "Sesión sin título",
+  "phone.ui.session_restored": "Restaurada tras reiniciar",
   "phone.ui.time_now": "ahora",
   "phone.ui.time_unknown": "hora desconocida",
   "phone.ui.nav_machines": "Máquinas",

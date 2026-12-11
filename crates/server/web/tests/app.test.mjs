@@ -1351,14 +1351,23 @@ test('an unreachable machine says Offline once, in its filter chip, with no noti
 
 test('the Inbox puts an unreachable machine’s sessions in Offline, dimmed and without a spinner', (t) => {
   const { root, leaves } = page(t, [studio([{ id: 'a', state: 'working', title: 'Alive', since: Date.now() }]),
-    { id: 'v', name: 'vps', status: 'unreachable', sessions: [{ id: 'b', state: 'working', title: 'Gone', since: Date.now() }] }]);
+    { id: 'v', name: 'vps', status: 'unreachable', lastSeen: Date.now(), sessions: [
+      { id: 'b', state: 'working', title: 'Gone', since: Date.now() },
+      { id: 'c', state: 'error', title: 'Failed', error: 'Build failed\nStack trace' },
+      { id: 'd', state: 'error', title: 'Ended' },
+    ] }]);
   leaves.push(app.inbox().leave);
   const cards = all(root).filter((n) => String(n.className).split(' ').includes('card'));
   const gone = cards.find((c) => textOf(c).includes('Gone'));
   assert.ok(gone.className.includes('offline') && gone.className.includes('off'));
   assert.equal(all(gone).filter((n) => hasClass(n, 'spin')).length, 0, 'no spinner on stale work');
   assert.equal(byTag(gone, 'USE')[0].getAttribute('href'), '#i-off');
-  assert.doesNotMatch(textOf(gone), /Offline/, 'the group heading already names this state');
+  assert.doesNotMatch(textOf(ofClass(gone, 'session-activity')[0]), /Offline/, 'the group heading already names this state');
+  const failed = cards.find((c) => textOf(c).includes('Failed'));
+  assert.deepEqual(ofClass(failed, 'ca').map(textOf), ['Build failed']);
+  assert.match(byTag(ofClass(failed, 'session-activity')[0], 'SMALL').map(textOf).join(' '), /^Last seen /);
+  const ended = cards.find((c) => textOf(c).includes('Ended'));
+  assert.deepEqual(ofClass(ended, 'ca').map(textOf), ['This session stopped with an error']);
   const alive = cards.find((c) => textOf(c).includes('Alive'));
   assert.equal(all(alive).filter((n) => hasClass(n, 'spin')).length, 1, 'live work keeps its spinner');
 });
@@ -1397,7 +1406,7 @@ test('Inbox leads with the agent, stacks folder and machine, and only shows usef
     assert.deepEqual(ofClass(row, 'st'), [], 'a card does not repeat its section state');
   }
   assert.deepEqual(rows.map((row) => byTag(row, 'USE')[0].getAttribute('href')), ['#i-bell', '#i-error', '#i-spin', '#i-check']);
-  assert.deepEqual(rows.map((row) => ofClass(row, 'ca').map(textOf)), [[], ['Build failed'], [], []]);
+  assert.deepEqual(rows.map((row) => ofClass(row, 'ca').map(textOf)), [[], ['Build failed'], [], ['Restored after a restart']]);
 });
 
 // Boot the real hash router against the same DOM and stream fakes as the other screens.
@@ -1452,6 +1461,32 @@ async function phoneViews(t, language, request = (path) => {
     if (!prevented) go(link.getAttribute('href'));
   } };
 }
+
+test('Inbox activity supersedes the restored hint and remains visible alongside last seen when offline', async (t) => {
+  const { root, sources, follow } = await phoneViews(t, 'en-x-inbox-activity');
+  const machine = studio([{ id: 'restored', state: 'idle', restored: true, title: 'Review' }]);
+  const row = () => linkByHref(root, '#/s/m/restored');
+  sources[0].fire('machines', [machine]);
+  await follow(row());
+  sources[1].fire('snapshot', { messages: [{ role: 'assistant', content: [{ type: 'text', text: 'Finished review' }] }] });
+  await settle();
+  await follow(ofClass(root, 'back')[0]);
+  assert.deepEqual(ofClass(row(), 'ca').map(textOf), ['Finished review']);
+  sources[0].fire('machines', [{ ...machine, status: 'unreachable' }]);
+  assert.deepEqual(ofClass(row(), 'ca').map(textOf), ['Finished review']);
+  assert.match(byTag(ofClass(row(), 'session-activity')[0], 'SMALL').map(textOf).join(' '), /^Last seen /);
+});
+
+test('Inbox links expose localized status to assistive tech even without visible activity', async (t) => {
+  const { root, sources } = await phoneViews(t, 'es-x-inbox-status');
+  sources[0].fire('machines', [studio([{ id: 'waiting', state: 'waiting', title: 'Revisar' }])]);
+  const row = linkByHref(root, '#/s/m/waiting');
+  assert.deepEqual(ofClass(row, 'session-activity'), []);
+  assert.deepEqual(ofClass(row, 'st'), []);
+  const [status] = ofClass(row, 'sr');
+  assert.equal(status?.textContent, 'Te necesita');
+  assert.equal(status.getAttribute('aria-hidden'), null);
+});
 
 const sessionMachines = () => {
   const now = Date.now();
