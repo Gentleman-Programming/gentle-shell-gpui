@@ -1,10 +1,10 @@
-//! The host workspace catalog and the phone's live, guarded Desktop rename.
+//! The host workspace catalog and the phone's guarded operations on live Desktop.
 
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::{env, fs};
 
-use pi_rpc::workspace_ipc::{self, Rename, RenameOutcome};
+use pi_rpc::workspace_ipc::{self, Create, CreateOutcome, Rename, RenameOutcome};
 use serde_json::{Value, json};
 
 use super::{Answer, Request};
@@ -83,6 +83,26 @@ pub(super) fn rename(request: &Request) -> Answer {
         }
         RenameOutcome::Unavailable => Err(unavailable()),
         RenameOutcome::Unknown => Err((504, "workspace rename outcome is unknown".into())),
+    }
+}
+
+pub(super) fn create(request: &Request) -> Answer {
+    let invalid = || (400, "invalid workspace creation".into());
+    let unavailable = || (503, "Desktop is unavailable for workspace creation".into());
+    if !request.query.is_empty() {
+        return Err(invalid());
+    }
+    let create = serde_json::from_slice::<Create>(&request.body).map_err(|_| invalid())?;
+    let desktop = desktop_dir().ok_or_else(unavailable)?;
+    match workspace_ipc::create(&desktop, create) {
+        CreateOutcome::Selected(selected) => Ok(json!(selected)),
+        CreateOutcome::Invalid => Err(invalid()),
+        CreateOutcome::Conflict => Err((
+            409,
+            "workspace creation conflicts with Desktop state".into(),
+        )),
+        CreateOutcome::Unavailable => Err(unavailable()),
+        CreateOutcome::Unknown => Err((504, "workspace creation outcome is unknown".into())),
     }
 }
 

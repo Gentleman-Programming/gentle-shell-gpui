@@ -270,6 +270,18 @@ pub fn run(
                         let _ = reply.send(result);
                         continue;
                     }
+                    instance::Incoming::GuardedCreate { request, reply } => {
+                        let answered = handle.update(cx, |_, window, cx| {
+                            workspace
+                                .update(cx, |w, cx| w.guarded_workspace_create(request, window, cx))
+                        });
+                        let result = match answered {
+                            Ok(Ok(result)) => result,
+                            _ => pi_rpc::workspace_ipc::CreateOutcome::Unavailable,
+                        };
+                        let _ = reply.send(result);
+                        continue;
+                    }
                     // An agent driving a page doesn't pull the window forward.
                     instance::Incoming::Browser { op, reply } => {
                         let answered = handle.update(cx, |_, window, cx| {

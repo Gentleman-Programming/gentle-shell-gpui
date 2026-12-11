@@ -1,11 +1,97 @@
 //! Execute typed CLI commands on the live GPUI workspace.
 
 use gentle_core::workspace_commands::{self as protocol, Command, Output, Reply, WorkspaceInfo};
-use pi_rpc::workspace_ipc::{Rename, RenameOutcome};
+use pi_rpc::workspace_ipc::{Create, CreateOutcome, Rename, RenameOutcome, SelectedWorkspace};
 
 use super::*;
 
 impl Workspace {
+    pub(crate) fn guarded_workspace_create(
+        &mut self,
+        request: Create,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> CreateOutcome {
+        use CreateOutcome::{Conflict, Invalid, Selected, Unavailable};
+
+        let (name, root, existing) = match request {
+            Create::Named { name } => {
+                if !protocol::valid_name(&name) {
+                    return Invalid;
+                }
+                if self.workspace_name_taken(&name, None) {
+                    return Conflict;
+                }
+                let Some(root) = self.host_workspace_cwd(window, cx) else {
+                    return Conflict;
+                };
+                let Ok(root) = command_root(root) else {
+                    return Conflict;
+                };
+                (Some(name), root, None)
+            }
+            Create::Folder { root } => {
+                let Ok(root) = command_root(root.into()) else {
+                    return Invalid;
+                };
+                let existing = workspaces::find_root(self.spaces.iter().map(|s| &s.root), &root);
+                (None, root, existing)
+            }
+        };
+        // A normal switch commits an inline rename. Don't fold that separate
+        // edit into this operation or let it change the name being returned.
+        if self.workspace_rename.is_some() {
+            return Conflict;
+        }
+        let Some(root_text) = existing
+            .map_or(root.as_path(), |index| self.spaces[index].root.as_path())
+            .to_str()
+            .map(str::to_owned)
+        else {
+            return Conflict;
+        };
+        if !crate::shared::data_dir::app().is_some_and(|dir| dir.is_dir()) {
+            return Unavailable;
+        }
+        let index = existing.unwrap_or_else(|| self.push_space(name, root));
+        if self
+            .save_workspace_selection(index, existing.is_none(), window, cx)
+            .is_err()
+        {
+            return Unavailable;
+        }
+        Selected(SelectedWorkspace {
+            name: self.spaces[index].name.clone(),
+            root: root_text,
+        })
+    }
+
+    fn host_workspace_cwd(&self, window: &Window, cx: &App) -> Option<PathBuf> {
+        if self.floating_terminal_visible()
+            && let Some(float) = &self.floating_terminal
+            && float.view.focus_handle(cx).is_focused(window)
+        {
+            return float.view.read(cx).shell_cwd();
+        }
+        let Some(pane) = self.focused_pane().and_then(|id| self.panes.get(&id)) else {
+            return self.space().map(|space| space.root.clone());
+        };
+        if pane
+            .session
+            .as_ref()
+            .is_some_and(|view| view.read(cx).is_remote())
+            || pane.machine_folder(cx).is_some()
+        {
+            return None;
+        }
+        if let Some(terminal) = pane.terminal_view() {
+            // This is only populated for a host shell. A relay/VM shell, or
+            // one without a known cwd, must not use its launch folder instead.
+            return terminal.read(cx).shell_cwd();
+        }
+        Some(self.pane_cwd(pane, cx))
+    }
+
     pub(crate) fn guarded_workspace_rename(
         &mut self,
         request: Rename,
@@ -206,8 +292,204 @@ fn command_root(root: PathBuf) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, Output, PaneKind, Rename, RenameOutcome, Space, protocol, workspaces};
-    use gpui_kit::TestAppContext;
+    use super::{
+        Command, Create, CreateOutcome, Output, PaneKind, PaneTree, Rename, RenameOutcome,
+        SessionView, Space, protocol, workspaces,
+    };
+    use gpui_kit::{AppContext as _, TestAppContext};
+    use pi_rpc::workspace_ipc::SelectedWorkspace;
+    use std::path::Path;
+
+    fn named(name: &str) -> Create {
+        Create::Named { name: name.into() }
+    }
+
+    fn folder(root: &Path) -> Create {
+        Create::Folder {
+            root: root.to_str().unwrap().into(),
+        }
+    }
+
+    fn selected(name: &str, root: &Path) -> CreateOutcome {
+        CreateOutcome::Selected(SelectedWorkspace {
+            name: name.into(),
+            root: root.to_str().unwrap().into(),
+        })
+    }
+
+    #[gpui::test]
+    fn guarded_workspace_create_selects_native_names_and_roots_without_starting_tabs(
+        cx: &mut TestAppContext,
+    ) {
+        if super::super::view::tests::isolated(
+            "features::workspace::commands::tests::guarded_workspace_create_selects_native_names_and_roots_without_starting_tabs",
+        ) {
+            return;
+        }
+        let root = dunce::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let focused = root.join("focused");
+        let saved_root = root.join("existing");
+        let new_root = root.join("alias");
+        for folder in [&focused, &saved_root, &new_root] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        let stored = saved_root.join("..").join("existing");
+        let mut active = super::super::tab_panel::tests::space_with("Main", &[1]);
+        active.root = root.clone();
+        let mut first = super::super::tab_panel::tests::space_with("Alias", &[2]);
+        first.root = stored.clone();
+        let spaces = vec![
+            active,
+            first,
+            Space::new("Second".into(), saved_root.clone()),
+        ];
+        super::super::tab_panel::tests::with_workspace(cx, spaces, 0, move |ws, window, cx| {
+            let pane = ws.new_agent_pane(focused.clone(), None, None, false, window, cx);
+            ws.spaces[0].tabs[0]
+                .state
+                .set_built(PaneTree::Leaf(pane), pane);
+            let before = ws.workspace_command(Command::List, window, cx).unwrap();
+            let file = crate::shared::data_dir::app()
+                .unwrap()
+                .join("workspaces.json");
+            workspaces::save(&ws.snapshot(cx)).unwrap();
+            let saved = std::fs::read(&file).unwrap();
+            let missing = root.join("missing");
+            let not_directory = root.join("file");
+            std::fs::write(&not_directory, "not a directory").unwrap();
+            for (request, outcome) in [
+                (named("mAIN"), CreateOutcome::Conflict),
+                (named(""), CreateOutcome::Invalid),
+                (named(" bad "), CreateOutcome::Invalid),
+                (named("bad\nname"), CreateOutcome::Invalid),
+                (folder(Path::new("relative")), CreateOutcome::Invalid),
+                (folder(&missing), CreateOutcome::Invalid),
+                (folder(&not_directory), CreateOutcome::Invalid),
+            ] {
+                assert_eq!(ws.guarded_workspace_create(request, window, cx), outcome);
+                assert_eq!(
+                    ws.workspace_command(Command::List, window, cx).unwrap(),
+                    before
+                );
+                assert_eq!(std::fs::read(&file).unwrap(), saved);
+                assert!(!missing.exists());
+            }
+
+            for (request, name, path, count, tabs) in [
+                (named("Typed"), "Typed", &focused, 4, 0),
+                (named("Fallback"), "Fallback", &focused, 5, 0),
+                (folder(&saved_root), "Alias", &stored, 5, 1),
+                (folder(&new_root), "alias 2", &new_root, 6, 0),
+            ] {
+                assert_eq!(
+                    ws.guarded_workspace_create(request, window, cx),
+                    selected(name, path)
+                );
+                let Output::Workspaces(list) =
+                    ws.workspace_command(Command::List, window, cx).unwrap()
+                else {
+                    panic!("expected workspace list");
+                };
+                assert_eq!(list.len(), count);
+                let live = list.iter().find(|info| info.active).unwrap();
+                assert_eq!(
+                    (live.name.as_str(), &live.root, live.tabs),
+                    (name, path, tabs)
+                );
+                let state = workspaces::load();
+                let disk = &state.workspaces[state.current];
+                assert_eq!(
+                    (disk.name.as_str(), &disk.root, disk.tabs.len()),
+                    (name, path, tabs)
+                );
+                assert_eq!(
+                    state.recent_folders.first(),
+                    Some(&workspaces::root_key(path.clone()))
+                );
+                assert_eq!(
+                    ws.panes.len(),
+                    1,
+                    "selection must not build or start saved tabs"
+                );
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn guarded_workspace_create_refuses_remote_focus_and_rolls_back_when_saving_fails(
+        cx: &mut TestAppContext,
+    ) {
+        if super::super::view::tests::isolated(
+            "features::workspace::commands::tests::guarded_workspace_create_refuses_remote_focus_and_rolls_back_when_saving_fails",
+        ) {
+            return;
+        }
+        let root = dunce::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let other = root.join("other");
+        std::fs::create_dir(&other).unwrap();
+        let mut active = super::super::tab_panel::tests::space_with("Current", &[1]);
+        active.root = root.clone();
+        let spaces = vec![active, Space::new("Other".into(), other.clone())];
+        super::super::tab_panel::tests::with_workspace(cx, spaces, 0, move |ws, window, cx| {
+            let session = cx.new(|cx| {
+                SessionView::new_remote(
+                    root.clone(),
+                    crate::features::remote::SessionRef {
+                        machine: "removed-machine".into(),
+                        machine_name: "Other machine".into(),
+                        session: "test".into(),
+                        title: "Remote".into(),
+                    },
+                    window,
+                    cx,
+                )
+            });
+            let pane = ws.agent_pane(session, root.clone(), None, window, cx);
+            ws.spaces[0].tabs[0]
+                .state
+                .set_built(PaneTree::Leaf(pane), pane);
+            let file = crate::shared::data_dir::app()
+                .unwrap()
+                .join("workspaces.json");
+            let before = ws.snapshot(cx);
+            workspaces::save(&before).unwrap();
+            let saved = std::fs::read(&file).unwrap();
+            let list = ws.workspace_command(Command::List, window, cx).unwrap();
+            assert_eq!(
+                ws.guarded_workspace_create(named("Must not fall back"), window, cx),
+                CreateOutcome::Conflict
+            );
+            assert_eq!(ws.snapshot(cx), before);
+            assert_eq!(std::fs::read(&file).unwrap(), saved);
+
+            // A pending native save must not resurrect either rejected mutation.
+            ws.schedule_save(cx);
+            let obstruction = file.with_extension("json.tmp");
+            std::fs::create_dir(&obstruction).unwrap();
+            let fresh = root.join("fresh");
+            std::fs::create_dir(&fresh).unwrap();
+            for request in [folder(&other), folder(&fresh)] {
+                assert_eq!(
+                    ws.guarded_workspace_create(request, window, cx),
+                    CreateOutcome::Unavailable
+                );
+                assert_eq!(
+                    ws.workspace_command(Command::List, window, cx).unwrap(),
+                    list
+                );
+                assert_eq!(ws.snapshot(cx), before);
+                assert_eq!(std::fs::read(&file).unwrap(), saved);
+                assert!(ws.save_task.is_some());
+            }
+            std::fs::rename(obstruction, root.join("blocked-save")).unwrap();
+            ws.save_now(cx);
+            assert_eq!(std::fs::read(&file).unwrap(), saved);
+            assert_eq!(
+                ws.guarded_workspace_create(folder(&other), window, cx),
+                selected("Other", &other)
+            );
+        });
+    }
 
     #[gpui::test]
     fn guarded_workspace_rename_checks_live_state_and_persists_only_the_name(

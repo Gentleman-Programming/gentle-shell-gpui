@@ -18,7 +18,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gentle_core::workspace_commands::{Command as WorkspaceCommand, Reply as WorkspaceReply};
-use pi_rpc::workspace_ipc::{INSTANCE_FILE, InstanceRecord, Operation, Rename, RenameOutcome};
+use pi_rpc::workspace_ipc::{
+    Create, CreateOutcome, INSTANCE_FILE, InstanceRecord, Operation, Rename, RenameOutcome,
+};
 use serde::{Deserialize, Serialize};
 
 /// What a second launch asks the running app to do.
@@ -64,6 +66,10 @@ pub enum Incoming {
     GuardedRename {
         request: Rename,
         reply: std::sync::mpsc::Sender<RenameOutcome>,
+    },
+    GuardedCreate {
+        request: Create,
+        reply: std::sync::mpsc::Sender<CreateOutcome>,
     },
     /// A `gentle-browser` operation and where its answer goes.
     Browser {
@@ -338,7 +344,22 @@ fn listen(path: &Path) -> std::io::Result<async_channel::Receiver<Incoming>> {
                                 answer_workspace(stream, command, &tx);
                             }
                             WorkspaceRequest::Guarded(Operation::RenameGuarded(request)) => {
-                                answer_guarded_rename(stream, request, &tx);
+                                answer_guarded(
+                                    stream,
+                                    &tx,
+                                    |reply| Incoming::GuardedRename { request, reply },
+                                    RenameOutcome::Unavailable,
+                                    RenameOutcome::Unknown,
+                                );
+                            }
+                            WorkspaceRequest::Guarded(Operation::CreateGuarded(request)) => {
+                                answer_guarded(
+                                    stream,
+                                    &tx,
+                                    |reply| Incoming::GuardedCreate { request, reply },
+                                    CreateOutcome::Unavailable,
+                                    CreateOutcome::Unknown,
+                                );
                             }
                         });
                     continue;
@@ -385,21 +406,20 @@ fn answer_workspace(
     }
 }
 
-fn answer_guarded_rename(
+fn answer_guarded<T: Serialize>(
     mut stream: TcpStream,
-    request: Rename,
     tx: &async_channel::Sender<Incoming>,
+    incoming: impl FnOnce(std::sync::mpsc::Sender<T>) -> Incoming,
+    unavailable: T,
+    unknown: T,
 ) {
     let (reply, answer) = std::sync::mpsc::channel();
-    let result = if tx
-        .send_blocking(Incoming::GuardedRename { request, reply })
-        .is_err()
-    {
-        RenameOutcome::Unavailable
+    let result = if tx.send_blocking(incoming(reply)).is_err() {
+        unavailable
     } else {
         answer
             .recv_timeout(Duration::from_secs(25))
-            .unwrap_or(RenameOutcome::Unknown)
+            .unwrap_or(unknown)
     };
     if let Ok(mut line) = serde_json::to_vec(&result) {
         line.push(b'\n');
@@ -508,6 +528,59 @@ mod tests {
             ),
             RenameOutcome::Unavailable
         );
+    }
+
+    #[test]
+    fn guarded_workspace_create_requires_the_token_and_waits_for_the_typed_selection() {
+        use std::io::{Read as _, Write as _};
+
+        use pi_rpc::workspace_ipc::{self, Create, CreateOutcome, SelectedWorkspace};
+        use serde_json::json;
+
+        let scratch = crate::TestDir::new();
+        let path = scratch.0.join(workspace_ipc::INSTANCE_FILE);
+        let rx = listen(&path).unwrap();
+        let record = super::record(&path).unwrap();
+        for (token, workspace) in [
+            (
+                "wrong-token",
+                json!({"command":"create_guarded", "name":"New"}),
+            ),
+            (
+                record.token.as_str(),
+                json!({"command":"create_guarded", "name":"New", "root":"/wrong"}),
+            ),
+        ] {
+            let mut socket = std::net::TcpStream::connect(("127.0.0.1", record.port)).unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            writeln!(socket, "{}", json!({"token":token,"workspace":workspace})).unwrap();
+            let mut reply = String::new();
+            socket.read_to_string(&mut reply).unwrap();
+            assert!(reply.is_empty());
+            assert!(rx.is_empty());
+        }
+
+        let root = "/synthetic/requested";
+        let client = std::thread::spawn(move || {
+            workspace_ipc::create(&scratch.0, Create::Folder { root: root.into() })
+        });
+        let selected = || {
+            CreateOutcome::Selected(SelectedWorkspace {
+                name: "Existing alias".into(),
+                root: "/synthetic/actual".into(),
+            })
+        };
+        match rx.recv_blocking().unwrap() {
+            Incoming::GuardedCreate { request, reply } => {
+                assert_eq!(request, Create::Folder { root: root.into() });
+                reply.send(selected()).unwrap();
+            }
+            _ => panic!("expected guarded create, not CLI workspace or open"),
+        }
+        assert_eq!(client.join().unwrap(), selected());
+        assert!(rx.is_empty());
     }
 
     #[test]

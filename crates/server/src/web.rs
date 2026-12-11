@@ -11,6 +11,7 @@
 //!   of the hub (`hub.rs`) on connect and on every change.
 //! - `GET /api/workspaces`: the host desktop's saved `{workspaces:[{root,name,color}]}`.
 //! - `POST /api/workspaces/rename` `{name,root,newName}`: `{ok:true}` from live Desktop.
+//! - `POST /api/workspaces/create` `{name}` or `{root}`: the live Desktop selection `{name,root}`.
 //! - `GET /api/session?machine=<id>&session=<id>`: Server-Sent Events,
 //!   `snapshot` `{messages,state,questions}`, then `record` per Pi record,
 //!   `resolved` `{id}`, and `ended` `{reason}` last.
@@ -819,6 +820,7 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         ("GET", "/api/browse") => browse(hub, &request),
         ("GET", "/api/workspaces") => workspaces::catalog(),
         ("POST", "/api/workspaces/rename") => workspaces::rename(&request),
+        ("POST", "/api/workspaces/create") => workspaces::create(&request),
         ("GET", "/api/bots") => bots(hub, &request),
         ("POST", "/api/bot-create") => create_bot(hub, &request),
         ("GET", "/api/bot-assignments") => bot_history(hub, &request),
@@ -850,7 +852,7 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         )
         | (_, "/api/command" | "/api/answer" | "/api/open" | "/api/desktop")
         | (_, "/api/approve" | "/api/push" | "/api/close")
-        | (_, "/api/workspaces" | "/api/workspaces/rename") => {
+        | (_, "/api/workspaces" | "/api/workspaces/rename" | "/api/workspaces/create") => {
             Err((405, "that method is not served there".into()))
         }
         (_, path) if path.starts_with("/api/") => Err((404, "no such API".into())),
