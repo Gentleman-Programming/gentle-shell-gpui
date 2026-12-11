@@ -188,12 +188,11 @@ pub fn attach_sidebar(
                     FileTreeEvent::GitRan(folder) => workspace.reload_docked_history(folder, cx),
                     FileTreeEvent::InsertPath(text) => {
                         if !workspace.insert_into_composer(text, window, cx) {
-                            window.push_notification(
-                                Notification::info(
-                                    "Open an agent to insert paths into its prompt.",
-                                ),
+                            let text = crate::shared::language::text(
                                 cx,
+                                "files.tree.insert_path_no_agent",
                             );
+                            window.push_notification(Notification::info(text), cx);
                         }
                     }
                     FileTreeEvent::ChooseFolder => workspace.choose_root(window, cx),
