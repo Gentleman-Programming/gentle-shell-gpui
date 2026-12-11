@@ -1076,7 +1076,11 @@ impl Workspace {
             return;
         }
         if let Some(pane) = self.focused_pane().and_then(|id| self.panes.get(&id)) {
-            pane.item.focus.focus(window, cx);
+            // An agent waiting on a question hands the keyboard to it.
+            match &pane.session {
+                Some(session) => session.read(cx).keyboard_target(cx).focus(window, cx),
+                None => pane.item.focus.focus(window, cx),
+            }
         } else {
             self.focus.focus(window, cx);
         }
