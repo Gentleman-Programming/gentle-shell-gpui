@@ -641,7 +641,7 @@ test('a Bots tab right after Inbox lists every connected machine’s bots as Inb
   t.after(() => { delete globalThis.document; delete globalThis.Node; });
   const tabs = app.sectionLinks(botCatalog);
   assert.deepEqual(tabs.map((a) => a.getAttribute('href')), ['#/all-bots', '#/machines', '#/stats', '#/settings']);
-  assert.equal(tabs[0].textContent, 'Bots', 'a text tab, not an icon');
+  assert.equal(tabs[0].textContent, 'Bots', 'the icon keeps its visible text label');
   assert.equal(tabs[0].className, 'tab');
 
   const { root, view, calls } = openOverview(t, async (path) => {
@@ -1374,8 +1374,11 @@ test('when the host itself is gone every card stops spinning and says Offline', 
 });
 
 // Boot the real hash router against the same DOM and stream fakes as the other screens.
-async function phoneViews(t, language) {
-  const env = page(t, [], (path) => assert.fail(`unexpected request: ${path}`));
+async function phoneViews(t, language, request = (path) => {
+  if (path === 'api/workspaces') return answer({ workspaces: [] });
+  return assert.fail(`unexpected request: ${path}`);
+}) {
+  const env = page(t, [], request);
   const listeners = {};
   const navigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
   Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { language } });
@@ -1436,8 +1439,11 @@ test('phone views: one Sections landmark in Spanish routes to every original pag
   const checkMenu = (active, title) => {
     assert.ok(sections(), 'the original Sections landmark exists');
     const links = byTag(sections(), 'A');
-    const label = (a) => a.childNodes.filter((node) => !node.hidden).map((node) => node.textContent).join('');
+    const label = (a) => ofClass(a, 'tab-label').find((node) => !node.hidden)?.textContent;
     assert.deepEqual(links.map((a) => [a.getAttribute('href'), label(a)]), expected);
+    const icons = ['inbox', 'folder', 'agents', 'server', 'chart', 'gear'];
+    assert.deepEqual(links.map((a) => byTag(a, 'USE')[0]?.getAttribute('href')), icons.map((name) => `#i-${name}`));
+    assert.equal(byTag(root, 'MAIN')[0].children.at(-1), sections(), 'the menu follows the scroll area');
     assert.equal(byTag(root, 'NAV').length, 1);
     assert.equal(byTag(root, 'A').filter((a) => a.getAttribute('href') === '#/').length, 1);
     assert.deepEqual(links.filter((a) => a.getAttribute('aria-current') === 'page').map((a) => a.getAttribute('href')), [active]);
@@ -1458,12 +1464,15 @@ test('phone views: one Sections landmark in Spanish routes to every original pag
   }
 });
 
-test('phone views: the Sections menu wraps without clipping labels or shrinking the touch targets', () => {
-  assert.match(rule('.session-menu'), /flex-wrap: wrap/);
-  assert.match(rule('.session-menu a'), /flex: 1 1 5rem/);
+test('phone views: the compact menu has six columns below the scroll area, inside the shell safe area', () => {
+  assert.match(rule('.session-menu'), /grid-template-columns: repeat\(6, minmax\(0, 1fr\)\)/);
+  assert.match(css, /@media \(min-width: 42rem\)\s*\{[^]*?\.session-menu\s*\{\s*order: -1/);
+  assert.match(rule('.session-menu a'), /flex-direction: column/);
   assert.match(rule('.session-menu a'), /white-space: normal/);
   assert.match(rule('.session-menu a'), /overflow: visible/);
   assert.match(rule('.seg a'), /min-height: 44px/);
+  assert.match(rule('.app'), /env\(safe-area-inset-bottom\)/);
+  assert.match(rule('.scroll'), /overflow-y: auto/);
 });
 
 test('phone views: conversation Back follows Spaces, while a bare session deep link goes back to Inbox', async (t) => {
@@ -1544,12 +1553,16 @@ test('phone views: Spaces groups by machine and full folder, searches sessions, 
   const { root, sources, go } = await phoneViews(t, 'en-US');
   sources[0].fire('machines', sessionMachines());
   go('#/spaces');
-  const folders = () => byTag(root, 'DETAILS').map((group) => [textOf(byTag(group, 'SUMMARY')[0]), sessionLinks(group)]);
+  const folders = () => byTag(root, 'DETAILS').map((group) => {
+    const summary = byTag(group, 'SUMMARY')[0];
+    return [byTag(summary, 'STRONG')[0].textContent, ofClass(summary, 'space-path')[0]?.textContent,
+      ofClass(summary, 'space-count')[0]?.getAttribute('aria-label'), sessionLinks(group)];
+  });
   const remote = '#/s/ssh%3A%2F%2Fvps/gone%20%2F%3F';
   const allFolders = [
-    ['shop /work/shop 2 sessions', ['#/s/m/a', '#/s/m/b']],
-    ['shop /other/shop 1 session', ['#/s/m/c']],
-    ['shop /work/shop 1 session', [remote]],
+    ['shop', '/work/shop', '2 sessions', ['#/s/m/a', '#/s/m/b']],
+    ['shop', '/other/shop', '1 session', ['#/s/m/c']],
+    ['shop', undefined, '1 session', [remote]],
   ];
   assert.deepEqual(folders(), allFolders);
   const [first, second] = byTag(root, 'DETAILS');
@@ -1562,7 +1575,7 @@ test('phone views: Spaces groups by machine and full folder, searches sessions, 
   assert.match(textOf(offline), /Remote inventory.*Offline/);
   assert.equal(ofClass(offline, 'spin').length, 0);
   await searchSessions(root, 'FIX receipt');
-  assert.deepEqual(folders(), [allFolders[1]]);
+  assert.deepEqual(folders(), [['shop', undefined, '1 session', ['#/s/m/c']]]);
   assert.equal(byTag(root, 'DETAILS')[0].hasAttribute('open'), true, 'the matching project is expanded');
   await searchSessions(root, 'shop');
   assert.deepEqual(folders(), allFolders);
@@ -1582,6 +1595,104 @@ test('phone views: Spaces groups by machine and full folder, searches sessions, 
   assert.deepEqual(folders(), allFolders);
   go(linkByHref(root, remote).getAttribute('href'));
   assert.equal(sources.at(-1).url, 'api/session?machine=ssh%3A%2F%2Fvps&session=gone%20%2F%3F');
+});
+
+const spaceRows = (root) => ofClass(root, 'space-row').map((row) => ({
+  name: byTag(row, 'STRONG')[0]?.textContent,
+  path: ofClass(row, 'space-path')[0]?.textContent,
+  initial: ofClass(row, 'project-icon')[0]?.textContent,
+  color: ofClass(row, 'project-icon')[0]?.getAttribute('data-color'),
+  count: ofClass(row, 'space-count')[0]?.textContent,
+}));
+const summaryOf = (root) => textOf(ofClass(root, 'session-summary')[0]);
+const nextTurn = () => new Promise(setImmediate);
+
+test('Spaces reads the saved host catalog, keeps its order and aliases, and filters exact working directories', async (t) => {
+  const colors = ['accent', 'info', 'teal', 'success', 'champagne', 'warning', 'danger', 'purple'];
+  const saved = colors.map((color, i) => ({ root: `/fixture/${i}`, name: `Demo ${i}`, color }));
+  saved[1].name = '<em>Sample</em>';
+  const requests = [];
+  const { root, sources, go } = await phoneViews(t, 'en-AU', async (path, request) => {
+    requests.push([path, request?.method ?? 'GET']);
+    return answer({ workspaces: saved });
+  });
+  assert.deepEqual(requests, [], 'Inbox does not read the catalog');
+  go('#/spaces');
+  await nextTurn();
+  assert.deepEqual(requests, [['api/workspaces', 'GET']]);
+  assert.deepEqual(spaceRows(root).map(({ name, color, count }) => [name, color, count]),
+    saved.map(({ name, color }) => [name, color, '—']), 'rows are visible before sessions are known, without claiming zero');
+  assert.equal(byTag(root, 'EM').length, 0, 'an alias is text');
+
+  const local = studio([{ id: 'exact', cwd: '/fixture/1', title: 'Run report', state: 'waiting' },
+    { id: 'nested', cwd: '/fixture/1/tool', title: 'Update fixture', state: 'idle' }], { sessionsKnown: true });
+  const remote = { ...studio([{ id: 'remote', cwd: '/fixture/1', title: 'Read report', state: 'idle' }]),
+    id: 'remote', host: 'true', name: 'Remote' };
+  for (const readiness of [undefined, false, true]) {
+    sources[0].fire('machines', [{ ...local, sessionsKnown: readiness, sessions: [] }]);
+    assert.ok(spaceRows(root).every(({ count }) => count === (readiness ? '0' : '—')));
+    assert.equal(summaryOf(root), readiness ? '8 spaces · 0 sessions' : '8 spaces');
+  }
+  sources[0].fire('machines', [{ ...local, sessionsKnown: undefined }, remote]);
+  assert.equal(spaceRows(root)[0].count, '0', 'a nonempty live list establishes the count on older feeds');
+  sources[0].fire('machines', [local, remote]);
+  assert.deepEqual(requests, [['api/workspaces', 'GET']], 'stream updates do not read the catalog again');
+  const rows = spaceRows(root);
+  assert.deepEqual(rows.map(({ name }) => name), [...saved.map(({ name }) => name), 'tool', '1']);
+  assert.deepEqual(rows.map(({ count }) => count), ['0', '1', '0', '0', '0', '0', '0', '0', '1', '1']);
+  assert.deepEqual(rows.slice(0, 8).map(({ color }) => color), colors);
+  assert.equal(rows[0].initial, 'D');
+  assert.ok(rows.every(({ path }) => path === undefined), 'unique labels do not need full paths');
+  assert.deepEqual(sessionLinks(root), ['#/s/m/exact', '#/s/m/nested', '#/s/remote/remote']);
+  assert.equal(summaryOf(root), '10 spaces · 3 sessions');
+  await searchSessions(root, 'demo 0');
+  assert.deepEqual(spaceRows(root).map(({ name, count }) => [name, count]), [['Demo 0', '0']]);
+  assert.equal(summaryOf(root), '1 space · 0 sessions');
+  await searchSessions(root, 'UPDATE fixture');
+  assert.deepEqual(sessionLinks(root), ['#/s/m/nested']);
+  assert.equal(summaryOf(root), '1 space · 1 session');
+  await searchSessions(root, 'sample');
+  assert.deepEqual(sessionLinks(root), ['#/s/m/exact']);
+  await buttonNamed(root, 'Remote').click();
+  assert.deepEqual(spaceRows(root), []);
+  assert.equal(summaryOf(root), '0 spaces · 0 sessions');
+  assert.equal(linkByHref(root, '#/').getAttribute('aria-label'), 'Inbox');
+  await searchSessions(root, '');
+  assert.deepEqual(sessionLinks(root), ['#/s/remote/remote']);
+  await buttonNamed(root, 'studio').click();
+  assert.deepEqual(sessionLinks(root), ['#/s/m/exact', '#/s/m/nested']);
+  assert.equal(summaryOf(root), '9 spaces · 2 sessions');
+  sources[0].fire('machines', [{ ...local, status: 'unreachable', sessions: [] }, remote]);
+  assert.ok(spaceRows(root).every(({ count }) => count === '—'), 'the last snapshot cannot establish a live zero');
+});
+
+test('Spaces keeps sessions while the saved catalog is pending or incomplete and never displays server error details', async (t) => {
+  let finish;
+  const pending = new Promise((resolve) => { finish = resolve; });
+  const responses = [pending, answer({ error: 'private detail' }, 503), answer({ workspaces: 'private detail' })];
+  const { root, sources, go } = await phoneViews(t, 'es-ES', () => responses.shift());
+  sources[0].fire('machines', sessionMachines());
+  go('#/spaces');
+  assert.ok(byTag(root, 'P').some((p) => textOf(p) === 'Cargando los espacios guardados…'));
+  assert.equal(sessionLinks(root).length, 4);
+  finish(answer({ workspaces: [{ root: '/fixture/empty', name: 'Example', color: 'teal' },
+    null, { root: '/fixture/invalid', name: 'private detail', color: 'transparent' }] }));
+  await nextTurn();
+  assert.ok(byTag(root, 'P').some((p) => textOf(p) === 'No se pudieron cargar todos los espacios guardados. Se muestran los espacios y las sesiones disponibles.'));
+  assert.equal(spaceRows(root)[0].name, 'Example');
+  assert.doesNotMatch(root.textContent, /private detail/);
+  assert.equal(sessionLinks(root).length, 4);
+  await buttonNamed(root, 'vps · Sin conexión').click();
+  assert.doesNotMatch(root.textContent, /espacios guardados/);
+  for (let i = 0; i < 2; i++) {
+    go('#/');
+    await buttonNamed(root, 'Todas').click();
+    go('#/spaces');
+    await nextTurn();
+    assert.ok(byTag(root, 'P').some((p) => textOf(p) === 'No se pudieron cargar los espacios guardados. Se muestran los espacios de las sesiones disponibles.'));
+    assert.doesNotMatch(root.textContent, /private detail|Example/);
+    assert.equal(sessionLinks(root).length, 4);
+  }
 });
 
 // The conversation of session `id` on machine `m`: its stream (fire its events) and its page.
@@ -2046,7 +2157,7 @@ test('touch targets: every control a thumb presses is at least 44 px', () => {
   for (const [selector, property] of [['.iconbtn', 'height: 44px'], ['.back', 'min-height: 44px'], ['.btn', 'min-height: 44px'], ['.tool-line', 'min-height: 44px'],
     ['.chip-btn', 'min-height: 44px'], ['.act', 'height: 44px'], ['.attach', 'height: 44px'], ['.todo-pill', 'min-height: 44px'], ['.ghost', 'min-height: 44px'],
     ['.fb', 'min-height: 44px'], ['.ck-row', 'min-height: 44px'], ['.surface figcaption .expand', 'height: 44px'], ['.seg a', 'min-height: 44px'],
-    ['.session-search input', 'min-height: 44px'], ['.space-folder summary', 'min-height: 52px'], ['.card.session-row', 'min-height: 52px']]) {
+    ['.session-search input', 'min-height: 44px'], ['.space-row', 'min-height: 44px'], ['.card.session-row', 'min-height: 52px']]) {
     assert.ok(rule(selector).includes(property), `${selector} ${property}`);
   }
 });

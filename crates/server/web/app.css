@@ -159,15 +159,25 @@ h1:focus { outline: none }
 .time { font: var(--tab-size) var(--mono); color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums }
 
 /* Phone Inbox and Spaces keep their denser rows and navigation local. */
-.session-page { width: 100%; max-width: 42rem; margin: 0 auto; padding: 0 var(--inset); min-width: 0 }
-.session-page .topbar { justify-content: space-between; padding: 0 }
+.session-page { width: 100%; max-width: 42rem; margin: 0 auto; min-width: 0 }
+.session-page .topbar { justify-content: space-between; padding: 0 var(--inset) }
 .session-brand { display: flex; align-items: center; gap: var(--gutter); min-width: 0; font-weight: 720; overflow-wrap: anywhere }
 .session-brand svg { color: var(--petal); width: 1.25rem; height: 1.25rem }
 .session-page .pri { flex: 0 1 auto; min-width: 0 }
 .session-page .pri > span { height: auto; min-height: 36px; padding: var(--gutter) var(--gap); overflow-wrap: anywhere }
-.session-menu { margin: 0 0 var(--gap); flex-wrap: wrap }
-.session-menu a { flex: 1 1 5rem; white-space: normal; overflow: visible; overflow-wrap: anywhere; text-align: center }
-.session-scroll { padding: 3px 3px var(--section) }
+.session-menu { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); margin: 0; border-radius: 0; border-inline: 0; border-bottom: 0; gap: 0 }
+.session-menu a { flex-direction: column; padding: 4px 2px; gap: 2px; font-size: var(--meta-size); line-height: 1.2; white-space: normal; overflow: visible; overflow-wrap: anywhere; text-align: center }
+.session-menu a:focus-visible { outline-offset: -2px }
+.session-menu .tab-label { max-width: 100% }
+.session-menu .tab-icon { position: relative; display: flex; align-items: center; gap: 4px; flex: none }
+.session-menu .tab-icon .ct { position: absolute; top: -2px; left: calc(100% - 4px) }
+.session-scroll { padding: 3px calc(var(--inset) + 3px) var(--section) }
+@media (min-width: 42rem) {
+  .session-page .topbar { order: -2 }
+  .session-menu { order: -1; margin: 0 var(--inset) var(--gap); border: 1px solid var(--edge); border-radius: var(--panel-radius); gap: 2px }
+  .session-menu a { flex-direction: row; gap: 4px; font-size: var(--tab-size) }
+  .session-menu .tab-icon .ct { position: static }
+}
 .session-hero { margin: var(--section) 0 var(--inset); overflow-wrap: anywhere }
 .session-hero .eyebrow { font-family: var(--mono) }
 .session-hero h1 { margin: var(--gutter) 0; font-size: 2rem; letter-spacing: -.045em; line-height: 1.12 }
@@ -202,10 +212,26 @@ h1:focus { outline: none }
 .session-tail .time { font-size: var(--meta-size) }
 .space-machine h2 { display: flex; align-items: center; gap: var(--gap); margin: var(--section) 0 var(--gap); font-size: var(--tab-size); overflow-wrap: anywhere }
 .space-machine h2 svg { color: var(--muted) }
-.space-folder { margin-bottom: var(--gap); background: var(--panel); border: 1px solid var(--edge); border-radius: var(--panel-radius) }
+.space-folder { margin-bottom: 2px; background: var(--panel); border-radius: var(--row-radius) }
 .space-folder[open] { background: var(--surface) }
-.space-folder summary { display: flex; align-items: center; gap: var(--gap); min-height: 52px; padding: var(--gap) var(--inset); cursor: pointer; list-style: none; border-radius: var(--panel-radius) }
+.space-row { display: flex; align-items: center; gap: var(--gap); min-height: 44px; padding: 4px var(--gap); border-radius: var(--row-radius) }
+.space-folder.space-row { padding-inline-end: calc(1rem + var(--gap) * 2) }
+.space-folder summary { cursor: pointer; list-style: none }
+.space-folder summary:hover { background: var(--hover) }
 .space-folder summary::-webkit-details-marker { display: none }
+.space-row .project-icon { width: 1.625rem; height: 1.625rem; border-radius: var(--small-radius); color: var(--space-ink, var(--muted)); background: color-mix(in srgb, currentColor 18%, transparent); font-size: var(--tab-size) }
+/* The phone uses Gentleman-Cute. Use the existing roles; the desktop derives
+   its teal and purple by rotating the info hue, and champagne is its heading. */
+.space-row [data-color=accent] { --space-ink: var(--petal) }
+.space-row [data-color=info] { --space-ink: var(--info) }
+.space-row [data-color=teal] { --space-ink: hsl(172 67% 80%) }
+.space-row [data-color=success] { --space-ink: var(--success) }
+.space-row [data-color=champagne] { --space-ink: #E0C27A }
+.space-row [data-color=warning] { --space-ink: var(--warning) }
+.space-row [data-color=danger] { --space-ink: var(--error) }
+.space-row [data-color=purple] { --space-ink: hsl(275 67% 80%) }
+.space-row .space-path { font: var(--meta-size) var(--mono) }
+.space-count { flex: none; min-width: 1.5rem; text-align: center; color: var(--muted); font: var(--tab-size) var(--mono); font-variant-numeric: tabular-nums }
 .space-folder summary .tw { color: var(--muted) }
 .space-folder[open] summary .tw { transform: rotate(90deg) }
 .space-folder .session-rows { border: 0; background: none; margin: 0 var(--inset) }

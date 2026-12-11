@@ -551,9 +551,12 @@ export function stateTag(group) {
 }
 
 export function inbox(spaces = false) {
-  const badge = h('span', { class: 'ct', hidden: true });
-  const inboxLink = h('a', { class: 'tab', href: '#/', 'aria-current': spaces ? null : 'page' }, icon('inbox'), ui('nav_inbox'), badge);
+  const badge = h('span', { class: 'ct', 'aria-hidden': 'true', hidden: true });
+  const inboxLink = sectionLink('#/', 'inbox', ui('nav_inbox'), { 'aria-current': spaces ? null : 'page' }, badge);
   const sub = h('p', { class: 'session-summary', role: 'status' });
+  const catalogNote = spaces && h('p', { class: 'session-summary', role: 'status', hidden: true });
+  let catalog = null;
+  let left = false;
   const searchLabel = ui(spaces ? 'search_spaces' : 'search_inbox');
   const search = h('input', { type: 'search', 'aria-label': searchLabel, placeholder: searchLabel, autocomplete: 'off' });
   const filters = h('div', { class: 'flt', role: 'group', 'aria-label': ui('filter_label'), hidden: true });
@@ -563,64 +566,81 @@ export function inbox(spaces = false) {
     h('header', { class: 'topbar' },
       h('span', { class: 'session-brand' }, icon('mark'), 'Gentle Shell'),
       h('a', { class: 'pri', href: '#/machines', 'aria-label': ui('new_session') }, h('span', {}, icon('plus', 'm'), ui('new_session')))),
-    h('nav', { class: 'seg session-menu', 'aria-label': ui('sections') }, inboxLink,
-      h('a', { class: 'tab', href: '#/spaces', 'aria-current': spaces ? 'page' : null }, icon('folder'), ui('nav_spaces')),
-      sectionLinks(botTexts)),
     h('div', { class: 'scroll session-scroll' },
       h('div', { class: 'session-hero' },
         h('p', { class: 'eyebrow' }, ui(spaces ? 'spaces_kicker' : 'inbox_kicker')),
-        h('h1', { tabindex: '-1' }, ui(spaces ? 'nav_spaces' : 'nav_inbox')), sub),
-      h('label', { class: 'session-search' }, magnifier(), search), filters, list)));
+        h('h1', { tabindex: '-1' }, ui(spaces ? 'nav_spaces' : 'nav_inbox')), sub, catalogNote),
+      h('label', { class: 'session-search' }, magnifier(), search), filters, list),
+    h('nav', { class: 'seg session-menu', 'aria-label': ui('sections') }, inboxLink,
+      sectionLink('#/spaces', 'folder', ui('nav_spaces'), { 'aria-current': spaces ? 'page' : null }), sectionLinks(botTexts))));
+
+  const noMachines = () => h('div', { class: 'empty' }, h('span', { class: 'tile' }, icon('server')),
+    h('h2', {}, ui('no_machines_yet')), h('p', {}, ui('add_machines_hint')));
 
   function draw() {
-    if (!state.machines) {
+    if (!state.machines && !spaces) {
       badge.hidden = true;
       filters.hidden = true;
       sub.textContent = '';
       refill(list, h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('loading_sessions')));
       return;
     }
-    const selected = state.machines.find((m) => m.id === state.filter);
+    const listed = state.machines || [];
+    const selected = listed.find((m) => m.id === state.filter);
     if (!selected) state.filter = null;
-    const everything = state.machines.flatMap((machine) => (machine.sessions || []).map((session) => ({ machine, session })));
-    const need = everything.filter((x) => x.session.state === 'waiting').length;
+    const machines = selected ? [selected] : listed;
+    const all = machines.flatMap((machine) => (machine.sessions || []).map((session) => ({ machine, session })));
+    const need = all.filter((x) => x.session.state === 'waiting').length;
     badge.hidden = need === 0;
     badge.textContent = String(need);
     inboxLink.setAttribute('aria-label', need ? `${ui('nav_inbox')}, ${ui(need === 1 ? 'need_one' : 'need_many', { n: need })}` : ui('nav_inbox'));
 
-    filters.hidden = state.machines.length < 2;
+    filters.hidden = listed.length < 2;
     refill(filters, [
       filterButton(null, ui('filter_all'), null, draw),
-      ...state.machines.map((m) => filterButton(m.id, m.status === 'unreachable' ? `${m.name} · ${ui('group_offline')}` : m.name, m.status === 'unreachable' ? 'off' : 'on', draw)),
+      ...listed.map((m) => filterButton(m.id, m.status === 'unreachable' ? `${m.name} · ${ui('group_offline')}` : m.name, m.status === 'unreachable' ? 'off' : 'on', draw)),
     ]);
-    const query = search.value?.trim().toLocaleLowerCase() || '';
-    const all = selected ? everything.filter((x) => x.machine === selected) : everything;
-    const matches = all.filter(({ session }) => !query || [sessionTitle(session), session.cwd]
-      .some((text) => text?.toLocaleLowerCase().includes(query)))
-      .sort((a, b) => sinceOf(b.session) - sinceOf(a.session));
-    const machines = selected ? [selected] : state.machines;
     const stale = isStale();
-    const projects = spaces ? spaceGroups(machines, matches) : null;
-    const summary = [sessionCount(matches.length)];
-    if (projects) {
-      const n = projects.reduce((total, { folders }) => total + folders.size, 0);
-      summary.unshift(ui(n === 1 ? 'space_count_one' : 'space_count_many', { n }));
-    } else if (machines.length) {
-      summary.push(machines.length === 1 ? machines[0].name : ui('all_machines'));
-    }
-    const text = summary.join(' · ');
-    if (sub.textContent !== text) sub.textContent = text;
+    all.sort((a, b) => sinceOf(b.session) - sinceOf(a.session));
+    if (spaces) {
+      const query = search.value?.trim().toLowerCase() || '';
+      const showCatalog = !selected || selected.host === true;
+      const saved = showCatalog ? catalog?.workspaces || [] : [];
+      const catalogStatus = showCatalog && (catalog ? catalog.notice : 'loading_spaces');
+      const projects = spaceGroups(machines, all, saved, query);
+      const n = projects.reduce((total, { folders }) => total + folders.length, 0);
+      const sessions = projects.reduce((total, { folders }) => total + folders.reduce((sum, folder) => sum + folder.items.length, 0), 0);
+      const unknown = !state.machines || machines.some((machine) => !sessionsKnown(machine, stale)) || (saved.length && !machines.some((machine) => machine.host === true));
+      const text = [n || !catalogStatus ? ui(n === 1 ? 'space_count_one' : 'space_count_many', { n }) : null,
+        sessions || !unknown ? sessionCount(sessions) : null].filter(Boolean).join(' · ');
+      if (sub.textContent !== text) sub.textContent = text;
+      const note = catalogStatus ? ui(catalogStatus) : '';
+      catalogNote.hidden = !note;
+      if (catalogNote.textContent !== note) catalogNote.textContent = note;
 
-    if (!state.machines.length) {
-      refill(list, h('div', { class: 'empty' }, h('span', { class: 'tile' }, icon('server')),
-        h('h2', {}, ui('no_machines_yet')), h('p', {}, ui('add_machines_hint'))));
+      refill(list, projects.length ? projects.map(({ machine, folders }) => {
+        const labels = new Map();
+        for (const { name } of folders) labels.set(name, (labels.get(name) || 0) + 1);
+        const first = folders.find((folder) => folder.items.length);
+        return h('section', { class: 'space-machine' },
+          h('h2', {}, icon(osIcon(machine?.os)), machine?.name || ui('host_spaces')),
+          folders.map((folder) => spaceFolder(machine, folder, folder === first, stale, query, expanded, labels.get(folder.name) > 1)));
+      }) : !state.machines ? h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('loading_sessions'))
+        : catalogStatus ? null : !listed.length ? noMachines()
+        : h('p', { class: 'session-empty' }, ui(query ? 'no_matching_spaces' : 'no_spaces')));
+      return;
+    }
+
+    const query = search.value?.trim().toLocaleLowerCase() || '';
+    const matches = all.filter(({ session }) => !query || [sessionTitle(session), session.cwd]
+      .some((text) => text?.toLocaleLowerCase().includes(query)));
+    const text = [sessionCount(matches.length), machines.length === 1 ? machines[0].name : machines.length ? ui('all_machines') : null]
+      .filter(Boolean).join(' · ');
+    if (sub.textContent !== text) sub.textContent = text;
+    if (!listed.length) {
+      refill(list, noMachines());
     } else if (query && !matches.length) {
-      refill(list, h('p', { class: 'session-empty' }, ui(spaces ? 'no_matching_spaces' : 'no_matching_sessions')));
-    } else if (projects) {
-      refill(list, projects.length ? projects.map(({ machine, folders }) => h('section', { class: 'space-machine' },
-        h('h2', {}, icon(osIcon(machine.os)), machine.name),
-        [...folders].map(([cwd, items], i) => spaceFolder(machine, cwd, items, i === 0, stale, query, expanded))))
-        : h('p', { class: 'session-empty' }, ui('no_spaces')));
+      refill(list, h('p', { class: 'session-empty' }, ui('no_matching_sessions')));
     } else {
       const sections = [];
       if (!query && !all.some((x) => ['need', 'error', 'working'].includes(sessionGroup(x)))) {
@@ -647,30 +667,74 @@ export function inbox(spaces = false) {
   }
   search.addEventListener('input', draw);
   draw();
+  if (spaces) readWorkspaces().then((result) => {
+    if (left) return;
+    catalog = result;
+    draw();
+  });
   const stopTick = every(30000, draw);
-  return { machines: draw, leave: stopTick };
+  return { machines: draw, leave() { left = true; stopTick(); } };
 }
 
-function spaceGroups(machines, matches) {
-  const perMachine = new Map(machines.map((machine) => [machine, new Map()]));
-  for (const item of matches) {
-    const folders = perMachine.get(item.machine);
-    const cwd = item.session.cwd || '';
-    if (!folders.has(cwd)) folders.set(cwd, []);
-    folders.get(cwd).push(item);
+const SPACE_COLORS = new Set(['accent', 'info', 'teal', 'success', 'champagne', 'warning', 'danger', 'purple']);
+async function readWorkspaces() {
+  const data = await request('api/workspaces').catch(() => null);
+  if (!Array.isArray(data?.workspaces)) return { workspaces: [], notice: 'spaces_unavailable' };
+  const workspaces = new Map();
+  for (const row of data.workspaces) {
+    if (typeof row?.root !== 'string' || !row.root.trim() || typeof row.name !== 'string' || !row.name.trim() ||
+        !SPACE_COLORS.has(row.color) || workspaces.has(row.root)) continue;
+    workspaces.set(row.root, row);
   }
-  return [...perMachine].filter(([, folders]) => folders.size).map(([machine, folders]) => ({ machine, folders }));
+  const notice = workspaces.size === data.workspaces.length ? null : workspaces.size ? 'spaces_partial' : 'spaces_unavailable';
+  return { workspaces: [...workspaces.values()], notice };
 }
 
-function spaceFolder(machine, cwd, items, first, stale, query, expanded) {
-  const id = JSON.stringify([machine.id, cwd]);
+// A connected machine can have an empty placeholder before its first list.
+// Older servers don't mark readiness, but a nonempty live list is evidence.
+const sessionsKnown = (machine, stale) => !stale && machine?.status === 'connected' && Array.isArray(machine.sessions) &&
+  (machine.sessionsKnown === true || (machine.sessionsKnown === undefined && machine.sessions.length > 0));
+
+function spaceGroups(machines, sessions, saved, query) {
+  const host = machines.find((machine) => machine.host === true) || null;
+  const perMachine = new Map(machines.map((machine) => [machine, new Map()]));
+  if (saved.length) perMachine.set(host, new Map(saved.map((row) => [row.root, { ...row, items: [] }])));
+  // Only exact working directories belong to a saved row. Descendants can
+  // already be workspaces of their own, and another machine can share a path.
+  for (const item of sessions) {
+    const folders = perMachine.get(item.machine);
+    const root = item.session.cwd || '';
+    if (!folders.has(root)) folders.set(root, { root, name: basename(root) || ui('no_session_folder'), items: [] });
+    folders.get(root).items.push(item);
+  }
+  const matches = (text) => text?.toLowerCase().includes(query);
+  return [...perMachine].flatMap(([machine, all]) => {
+    const folders = [...all.values()].flatMap((folder) => {
+      if (!query || matches(folder.name) || matches(folder.root)) return [folder];
+      const items = folder.items.filter(({ session }) => matches(sessionTitle(session)));
+      return items.length ? [{ ...folder, items }] : [];
+    });
+    return folders.length ? [{ machine, folders }] : [];
+  });
+}
+
+function spaceFolder(machine, { root, name, color, items }, first, stale, query, expanded, duplicate) {
+  const n = items.length;
+  const known = n > 0 || sessionsKnown(machine, stale);
+  const label = known ? sessionCount(n) : ui('space_sessions_unknown');
+  const row = [h('span', { class: 'project-icon', 'data-color': color, 'aria-hidden': 'true' },
+    name.match(/[\p{L}\p{N}]/u)?.[0].toUpperCase() || '·'),
+  h('span', { class: 'session-copy' }, h('strong', { title: root || null }, name),
+    duplicate && root && h('small', { class: 'space-path' }, root)),
+  h('span', { class: 'space-count', role: 'img', 'aria-label': label, title: label }, known ? n : '—')];
+  if (!n) return h('div', { class: 'space-folder space-row' }, row);
+
+  const id = JSON.stringify([machine.id, root]);
   return h('details', { class: 'space-folder', open: Boolean(query) || (expanded.get(id) ?? first),
     ontoggle: ({ currentTarget }) => {
       if (!query && currentTarget.isConnected) expanded.set(id, currentTarget.open);
     },
-  }, h('summary', { 'data-key': id }, h('span', { class: 'project-icon' }, icon('folder')),
-    h('span', { class: 'session-copy' }, h('strong', {}, basename(cwd) || ui('no_session_folder')), cwd && h('small', {}, ' ', cwd),
-      h('small', {}, ' ', sessionCount(items.length))), icon('chev', 'tw')),
+  }, h('summary', { class: 'space-row', 'data-key': id }, row, icon('chev', 'tw')),
   h('ul', { class: 'cards session-rows' }, items.map((x) => h('li', {}, sessionRow(x, stale, true)))));
 }
 
@@ -685,13 +749,18 @@ function filterButton(id, label, link, draw) {
   }, h('span', { class: link === 'off' ? 'off' : '' }, link === 'on' ? h('i', { class: 'dot' }) : link === 'off' ? icon('off', 'm') : null, label));
 }
 
-// The sections after Inbox, as text tabs; Bots needs the catalog's text.
+function sectionLink(href, glyph, label, attrs, badge) {
+  return h('a', { class: 'tab', href, ...attrs }, h('span', { class: 'tab-icon' }, icon(glyph), badge),
+    h('span', { class: 'tab-label' }, label));
+}
+
+// The sections after Spaces; Bots needs the catalog's text.
 export function sectionLinks(texts) {
   return [
-    texts && h('a', { class: 'tab', href: '#/all-bots' }, texts['bots.title']),
-    h('a', { class: 'tab', href: '#/machines', 'aria-label': ui('machines_label') }, ui('nav_machines')),
-    h('a', { class: 'tab', href: '#/stats', 'aria-label': ui('stats_label') }, ui('nav_stats')),
-    h('a', { class: 'tab', href: '#/settings' }, ui('nav_settings')),
+    texts && sectionLink('#/all-bots', 'agents', texts['bots.title']),
+    sectionLink('#/machines', 'server', ui('nav_machines'), { 'aria-label': ui('machines_label') }),
+    sectionLink('#/stats', 'chart', ui('nav_stats'), { 'aria-label': ui('stats_label') }),
+    sectionLink('#/settings', 'gear', ui('nav_settings')),
   ].filter(Boolean);
 }
 
