@@ -272,6 +272,20 @@ fn login_shell() -> (String, Vec<String>) {
     (program, Vec::new())
 }
 
+/// macOS GUI launches (`launchd`) inherit no locale variables, leaving shells
+/// like Zsh in the `C` locale where non-ASCII bytes render as `<ffffffff>`.
+/// True when none of `LC_ALL`, `LC_CTYPE`, or `LANG` is set to a non-empty value.
+#[cfg(target_os = "macos")]
+fn needs_utf8_locale(
+    lc_all: Option<&std::ffi::OsStr>,
+    lc_ctype: Option<&std::ffi::OsStr>,
+    lang: Option<&std::ffi::OsStr>,
+) -> bool {
+    [lc_all, lc_ctype, lang]
+        .into_iter()
+        .all(|value| value.is_none_or(std::ffi::OsStr::is_empty))
+}
+
 /// Starts the PTY and its I/O thread. Also a way to ask whether the shell is
 /// idle, and its process (Linux and macOS), for the local login shell only:
 /// a backend's shell (`wsl.exe`, `ssh`) runs its jobs, in its folders,
@@ -309,6 +323,16 @@ fn spawn_pty(
         ("COLORTERM".to_string(), "truecolor".to_string()),
         ("TERM_PROGRAM".to_string(), "GentleShell".to_string()),
     ]);
+    #[cfg(target_os = "macos")]
+    if local
+        && needs_utf8_locale(
+            std::env::var_os("LC_ALL").as_deref(),
+            std::env::var_os("LC_CTYPE").as_deref(),
+            std::env::var_os("LANG").as_deref(),
+        )
+    {
+        env.insert("LC_CTYPE".to_string(), "UTF-8".to_string());
+    }
     if local && let Some(bin) = crate::platform::shims::terminal_bin() {
         let inherited = std::env::var_os("PATH");
         let entries = inherited.iter().flat_map(std::env::split_paths);
@@ -2801,6 +2825,18 @@ mod tests {
             "only the letter is text"
         );
     }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn utf8_locale_fallback_only_when_no_locale_is_set() {
+        let empty = Some(std::ffi::OsStr::new(""));
+        let utf8 = Some(std::ffi::OsStr::new("es_ES.UTF-8"));
+        assert!(super::needs_utf8_locale(None, None, None));
+        assert!(super::needs_utf8_locale(empty, None, empty));
+        assert!(!super::needs_utf8_locale(utf8, None, None));
+        assert!(!super::needs_utf8_locale(None, utf8, None));
+        assert!(!super::needs_utf8_locale(None, None, utf8));
+    }
+
     #[test]
     fn mouse_positions_map_to_clamped_cells() {
         let geometry = Geometry {
