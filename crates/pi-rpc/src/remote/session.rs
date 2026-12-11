@@ -52,6 +52,8 @@ struct Link {
     following: bool,
     /// Only forward session records once this attachment has its snapshot.
     snapshot: bool,
+    /// The agent's process id this attachment's snapshot named.
+    pid: Option<u32>,
     pending: HashMap<String, async_channel::Sender<Response>>,
 }
 
@@ -60,6 +62,7 @@ impl Link {
     /// attachment uses the same machine connection.
     fn disconnect(&mut self) -> Option<Arc<Connection>> {
         self.snapshot = false;
+        self.pid = None;
         self.pending.clear();
         self.connection.take()
     }
@@ -85,6 +88,13 @@ impl RemoteSession {
     /// The host's id of the session.
     pub fn session(&self) -> &str {
         &self.session
+    }
+
+    /// The process id of the session's agent, as its snapshot named it:
+    /// only a server on this computer names it, to its own clients. None
+    /// until this attachment's snapshot came, and when it named none.
+    pub fn pid(&self) -> Option<u32> {
+        self.state.lock().unwrap().pid
     }
 
     /// Whether the tab still follows the session.
@@ -136,6 +146,7 @@ impl RemoteSession {
         match kind {
             Some("snapshot") => {
                 link.snapshot = true;
+                link.pid = wire::snapshot_pid(message);
                 self.emit(
                     &mut link,
                     Incoming::Event(json!({"type": SNAPSHOT,

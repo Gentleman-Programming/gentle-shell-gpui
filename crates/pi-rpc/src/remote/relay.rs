@@ -206,7 +206,14 @@
 //!   [`FOLDER_LIMIT`].
 //! - `{"type":"snapshot","session":"…","messages":[…],"state":{…},"questions":[…]}`:
 //!   the backend's `get_messages` and `get_state` data and the open
-//!   questions (`extension_ui_request` records).
+//!   questions (`extension_ui_request` records). A server adds `"pid":<n>`,
+//!   its agent's process id, for a client on its own machine only (its
+//!   local endpoint), never over the tailnet or to a paired device: the app
+//!   finds which tab a `gentle-secret` command runs under by it. Each
+//!   attach gets the current agent's, so after a `restart` the new one's.
+//!   When a hibernated session wakes, a client on its own machine that
+//!   stayed attached gets a snapshot of the woken agent, with its `pid`,
+//!   before that agent's records; any other client follows without one.
 //! - `{"type":"event","session":"…","record":{…}}`
 //! - `{"type":"response","session":"…","id":"…","record":{…}}`: the
 //!   backend's response record, its `id` the device's.
@@ -3027,9 +3034,28 @@ pub fn parse_folder(message: &Value) -> Option<(String, Vec<FolderEntry>)> {
     Some((path, entries))
 }
 
-pub fn snapshot(session: &str, messages: Value, state: Value, questions: Vec<Value>) -> Value {
-    json!({"type": "snapshot", "session": session, "messages": messages, "state": state,
-        "questions": questions})
+/// `snapshot` of `session`; `pid`, the agent's process id, only for a
+/// client on the server's own machine.
+pub fn snapshot(
+    session: &str,
+    messages: Value,
+    state: Value,
+    questions: Vec<Value>,
+    pid: Option<u32>,
+) -> Value {
+    let mut snapshot = json!({"type": "snapshot", "session": session, "messages": messages,
+        "state": state, "questions": questions});
+    if let Some(pid) = pid {
+        snapshot["pid"] = json!(pid);
+    }
+    snapshot
+}
+
+/// The agent's process id a `snapshot` names, if it names one.
+pub fn snapshot_pid(snapshot: &Value) -> Option<u32> {
+    snapshot["pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
 }
 
 pub fn event(session: &str, record: Value) -> Value {

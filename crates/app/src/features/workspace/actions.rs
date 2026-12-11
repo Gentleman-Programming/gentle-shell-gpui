@@ -782,6 +782,14 @@ impl Workspace {
             self.retry_failed_sessions(window, cx);
         }
         self.focus_active(window, cx);
+        // A screen that stepped aside for a secret dialog comes back once
+        // this one closes; after the caller is done, so a screen it opens
+        // next stays in front instead.
+        if !self.secret_parked.is_empty() {
+            cx.defer_in(window, |this, window, cx| {
+                this.restore_after_secret(window, cx)
+            });
+        }
         cx.notify();
     }
 

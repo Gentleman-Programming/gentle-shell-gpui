@@ -51,6 +51,7 @@ impl Server {
                         json!([{"role": "user", "content": "hello"}]),
                         json!({"isStreaming": false}),
                         Vec::new(),
+                        None,
                     )),
                     _ => None,
                 };

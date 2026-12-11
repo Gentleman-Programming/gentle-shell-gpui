@@ -223,6 +223,7 @@ fn session_attached(played: &Played) {
         json!([{"role": "user", "content": "hello"}]),
         json!({"isStreaming": false}),
         Vec::new(),
+        None,
     ));
 }
 

@@ -52,7 +52,7 @@ impl SessionView {
         if m.platform || m.control || m.alt || m.shift {
             return false;
         }
-        if !self.composer.focus_handle(cx).is_focused(window) {
+        if !self.composer.focus_handle(cx).is_focused(window) || self.waiting_for_secret() {
             return false;
         }
         let text = self.composer.read(cx).value().to_string();
@@ -127,12 +127,19 @@ impl SessionView {
 
     /// Whether the `/` menu is up (it opens over what is above the composer).
     pub(in crate::features::session) fn slash_menu_open(&self, cx: &App) -> bool {
+        if self.waiting_for_secret() {
+            return false;
+        }
         let text = self.composer.read(cx).value().to_string();
         self.live.slash_dismissed.as_deref() != Some(text.as_str())
             && !self.slash_matches(&text).is_empty()
     }
 
     pub(super) fn render_slash_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        // Hidden behind a secret dialog: its Enter must not pick a command.
+        if self.waiting_for_secret() {
+            return None;
+        }
         let text = self.composer.read(cx).value().to_string();
         if self.live.slash_dismissed.as_deref() == Some(text.as_str()) {
             return None;
