@@ -76,10 +76,6 @@
   ],
   "known_untranslated": [
     {
-      "file": "crates/app/src/app/integration.rs",
-      "literal": "Open an agent to insert paths into its prompt."
-    },
-    {
       "file": "crates/app/src/features/explorer/mod.rs",
       "literal": "repo"
     },
@@ -202,10 +198,6 @@
     {
       "file": "crates/app/src/features/genui/templates.rs",
       "literal": "No templates yet. Save one from a surface's Export menu (Save as template)."
-    },
-    {
-      "file": "crates/app/src/features/session/rpc.rs",
-      "literal": "There is no answer to copy yet."
     },
     {
       "file": "crates/app/src/features/settings/bug_report.rs",

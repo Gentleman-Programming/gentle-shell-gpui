@@ -1460,7 +1460,9 @@ impl SessionView {
                 match data["text"].as_str().filter(|t| !t.trim().is_empty()) {
                     Some(text) => this.copy_text(text.to_string(), cx),
                     None => {
-                        this.toast(Notification::warning("There is no answer to copy yet."), cx)
+                        let text =
+                            crate::shared::language::text(cx, "session.view.copy_answer_empty");
+                        this.toast(Notification::warning(text), cx)
                     }
                 }
             },

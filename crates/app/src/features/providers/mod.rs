@@ -137,7 +137,9 @@ impl ProvidersView {
         let mut this = Self::blank(mode, window, cx);
         match backend {
             Backend::Local => this.start(cwd, window, cx),
-            choice => this.remote = Some((cwd, choice.label())),
+            choice => {
+                this.remote = Some((cwd, choice.label_text(&|key| language::text(cx, key))));
+            }
         }
         this
     }

@@ -189,20 +189,10 @@ impl Backend {
         format!(r"\\wsl.localhost\{distro}{}", path.replace('/', r"\"))
     }
 
-    /// A short name for the backend: "This computer", "WSL · Ubuntu",
-    /// "orb -m dev --".
-    pub fn label(&self) -> String {
-        match self {
-            Self::Local => "This computer".to_string(),
-            Self::Wsl { distro } => format!("WSL · {distro}"),
-            Self::Command { prefix } => prefix.join(" "),
-        }
-    }
-
-    /// The same short name in the interface language: `text` reads a catalog
+    /// A short name for the backend in the interface language ("This
+    /// computer", "WSL · Ubuntu", "orb -m dev --"): `text` reads a catalog
     /// key (`language::text`) and `{}` is the WSL distro. A command's name is
-    /// its argv, which reads as typed; English keeps what [`Self::label`]
-    /// prints.
+    /// its argv, which reads as typed.
     pub fn label_text(&self, text: &dyn Fn(&'static str) -> String) -> String {
         match self {
             Self::Local => text("settings.general.runs_on.choice_this_computer"),
@@ -348,9 +338,8 @@ mod tests {
         ];
         let catalog = crate::locale::Catalog::builtin();
         let english = |key: &'static str| catalog.text(crate::locale::DEFAULT, key).to_string();
-        for backend in &backends {
-            assert_eq!(backend.label_text(&english), backend.label(), "{backend:?}");
-        }
+        let names: Vec<String> = backends.iter().map(|b| b.label_text(&english)).collect();
+        assert_eq!(names, ["This computer", "WSL · Ubuntu", "orb -m dev --"]);
         for language in crate::locale::LANGUAGES {
             let text = |key: &'static str| {
                 catalog
