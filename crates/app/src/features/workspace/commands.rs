@@ -71,7 +71,15 @@ impl Workspace {
             && let Some(float) = &self.floating_terminal
             && float.view.focus_handle(cx).is_focused(window)
         {
-            return float.view.read(cx).shell_cwd();
+            let terminal = float.view.read(cx);
+            if !terminal.is_host_pty() {
+                return None;
+            }
+            if let Some(cwd) = terminal.shell_cwd() {
+                return Some(cwd);
+            }
+            // With no floating-shell cwd, the palette uses the pane beneath
+            // it (or the workspace root when there is no pane).
         }
         let Some(pane) = self.focused_pane().and_then(|id| self.panes.get(&id)) else {
             return self.space().map(|space| space.root.clone());
@@ -84,11 +92,11 @@ impl Workspace {
         {
             return None;
         }
-        if let Some(terminal) = pane.terminal_view() {
-            // This is only populated for a host shell. A relay/VM shell, or
-            // one without a known cwd, must not use its launch folder instead.
-            return terminal.read(cx).shell_cwd();
+        if pane.item.kind == PaneKind::Terminal && !pane.terminal_view()?.read(cx).is_host_pty() {
+            return None;
         }
+        // Only a verified host terminal may use the palette's launch-folder
+        // fallback when it has no cached cwd. The caller checks the directory.
         Some(self.pane_cwd(pane, cx))
     }
 
@@ -488,6 +496,114 @@ mod tests {
                 ws.guarded_workspace_create(folder(&other), window, cx),
                 selected("Other", &other)
             );
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn guarded_workspace_create_falls_back_only_for_a_known_host_terminal(cx: &mut TestAppContext) {
+        use crate::features::{backend, terminal::TerminalView};
+        use gentle_core::backend::Backend;
+        use gpui_kit::Focusable as _;
+
+        if super::super::view::tests::isolated(
+            "features::workspace::commands::tests::guarded_workspace_create_falls_back_only_for_a_known_host_terminal",
+        ) {
+            return;
+        }
+        cx.executor().allow_parking();
+        let root = dunce::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let launch = root.join("terminal-folder");
+        let other = root.join("other-space");
+        let home = root.join("HOME");
+        for folder in [&launch, &other, &home] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        let mut active = super::super::tab_panel::tests::space_with("Current", &[1]);
+        active.root = root.clone();
+        let spaces = vec![active, Space::new("Other".into(), other.clone())];
+        super::super::tab_panel::tests::with_workspace(cx, spaces, 0, move |ws, window, cx| {
+            let pane = ws
+                .new_factory_pane(PaneKind::Terminal, launch.clone(), window, cx)
+                .unwrap();
+            ws.spaces[0].tabs[0]
+                .state
+                .set_built(PaneTree::Leaf(pane), pane);
+            let file = crate::shared::data_dir::app()
+                .unwrap()
+                .join("workspaces.json");
+            workspaces::save(&ws.snapshot(cx)).unwrap();
+            let rejected = |ws: &mut super::Workspace,
+                            window: &mut super::Window,
+                            cx: &mut super::Context<super::Workspace>| {
+                let saved = std::fs::read(&file).unwrap();
+                let listed = ws.workspace_command(Command::List, window, cx).unwrap();
+                assert_eq!(
+                    ws.guarded_workspace_create(named("Rejected"), window, cx),
+                    CreateOutcome::Conflict
+                );
+                assert_eq!(
+                    ws.workspace_command(Command::List, window, cx).unwrap(),
+                    listed
+                );
+                assert_eq!(std::fs::read(&file).unwrap(), saved);
+            };
+            let unknown = ws.panes[&pane].item.view.clone();
+
+            // A local stand-in process for the command backend. Reset the
+            // settings before the request: a live pane keeps its launch origin.
+            backend::save(&Backend::Command {
+                prefix: vec!["/bin/sh".into(), "-c".into(), "exit 0".into()],
+            })
+            .unwrap();
+            let vm = cx.new(|cx| TerminalView::new(launch.clone(), window, cx));
+            backend::save(&Backend::Local).unwrap();
+            assert!(vm.read(cx).has_pty());
+            assert_eq!(vm.read(cx).shell_cwd(), None);
+            ws.panes.get_mut(&pane).unwrap().item.view = vm.into();
+            rejected(ws, window, cx);
+
+            let host = cx.new(|cx| TerminalView::new(launch.clone(), window, cx));
+            assert!(host.read(cx).has_pty());
+            assert_eq!(host.read(cx).shell_cwd(), None);
+            ws.panes.get_mut(&pane).unwrap().item.view = host.into();
+            let moved = root.join("moved");
+            std::fs::rename(&launch, &moved).unwrap();
+            rejected(ws, window, cx);
+            assert!(!launch.exists());
+            std::fs::rename(&moved, &launch).unwrap();
+            assert_eq!(ws.active_cwd(cx), launch);
+            assert_eq!(
+                ws.guarded_workspace_create(named("Host panel"), window, cx),
+                selected("Host panel", &launch)
+            );
+            assert_eq!(workspaces::load().workspaces[2].root, launch);
+
+            // The float was opened over the previous workspace and carries
+            // that launch folder; native creation looks beneath it instead.
+            let toggle = super::ToggleFloatingTerminal;
+            ws.on_toggle_floating_terminal(&toggle, window, cx);
+            let float = ws.floating_terminal.as_ref().unwrap().view.clone();
+            ws.on_toggle_floating_terminal(&toggle, window, cx);
+            ws.switch_workspace(1, window, cx);
+            ws.on_toggle_floating_terminal(&toggle, window, cx);
+            assert_eq!(float, ws.floating_terminal.as_ref().unwrap().view);
+            assert!(float.focus_handle(cx).is_focused(window));
+            assert!(float.read(cx).has_pty());
+            assert_eq!(float.read(cx).shell_cwd(), None);
+            assert_eq!(ws.active_cwd(cx), other);
+            assert_eq!(
+                ws.guarded_workspace_create(named("Host float"), window, cx),
+                selected("Host float", &other)
+            );
+            let stored = workspaces::load();
+            assert_eq!(stored.current, 3);
+            assert_eq!(stored.workspaces[stored.current].root, other);
+
+            // The inert fixture is a terminal pane but has no TerminalView.
+            ws.panes.get_mut(&pane).unwrap().item.view = unknown;
+            ws.switch_workspace(0, window, cx);
+            rejected(ws, window, cx);
         });
     }
 
