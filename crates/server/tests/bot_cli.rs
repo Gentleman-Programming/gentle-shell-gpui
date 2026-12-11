@@ -498,6 +498,91 @@ fn bot_assign_start_failure_names_the_submission_and_a_retry_records_it_once() {
     );
 }
 
+#[test]
+fn bot_event_admits_an_occurrence_once_and_starts_it() {
+    let scratch = Scratch::new("event");
+    scratch.start();
+    // A workspace that is gone: the start fails, so no agent is launched.
+    let folder = scratch.0.join("gone");
+    std::fs::create_dir_all(&folder).unwrap();
+    let cwd = dunce::canonicalize(&folder).unwrap();
+    let bot = scratch.bot_in(cwd.to_str().unwrap());
+    std::fs::remove_dir(&folder).unwrap();
+
+    let event = |text: &str, json: bool| {
+        let mut args = vec![
+            "bot",
+            "event",
+            &bot,
+            "--work-key",
+            "upstream",
+            "--occurrence-id",
+            "rev-0123abcd",
+            "--text",
+            text,
+        ];
+        if json {
+            args.push("--json");
+        }
+        scratch.run(&args)
+    };
+    let (code, stdout, stderr) = event("Review the change.", true);
+    assert_eq!((code, stderr.as_str()), (0, ""), "{stdout}");
+    let queued: Value = serde_json::from_str(&stdout).unwrap();
+    let id = queued["assignment"]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        queued,
+        json!({"type": "bot_activation_queued", "id": "cli-1", "assignment": {
+            "id": id, "botId": bot, "submissionId": "activation:upstream:rev-0123abcd",
+            "text": "Review the change.", "state": "queued"}})
+    );
+    // The server started it once: here, the workspace is gone.
+    let started = format!(
+        "assignment {id} (submission activation:upstream:rev-0123abcd): notDelivered  the bot \
+         workspace is unavailable\n"
+    );
+    assert_eq!(
+        scratch.ok(&["bot", "status", &bot, &id]),
+        format!("{id}  notDelivered  the bot workspace is unavailable\n")
+    );
+
+    // The same occurrence again, even with other text, is the same work.
+    assert_eq!(event("Other text.", false), (0, started, String::new()));
+    let listed = scratch.json(&["bot", "assignments", &bot, "--json"]);
+    assert_eq!(listed["assignments"], json!([queued["assignment"]]));
+
+    // A key the relay refuses is refused before it is sent: nothing recorded.
+    scratch.refused(
+        &[
+            "bot",
+            "event",
+            &bot,
+            "--work-key",
+            "up stream",
+            "--occurrence-id",
+            "rev-1",
+            "--text",
+            "Review.",
+        ],
+        "workKey must be 1 to 64 ASCII letters, digits, dots, underscores or hyphens",
+    );
+    scratch.refused(
+        &[
+            "bot",
+            "event",
+            &bot,
+            "--work-key",
+            "upstream",
+            "--text",
+            "Review.",
+        ],
+        "usage: gentle-shell-server bot event <bot id> --work-key <key> --occurrence-id <id> \
+         (--text <text> | --text-file <path|->) [--json]",
+    );
+    let listed = scratch.json(&["bot", "assignments", &bot, "--json"]);
+    assert_eq!(listed["assignments"], json!([queued["assignment"]]));
+}
+
 /// The session list the bot commands sit beside answers as before.
 #[test]
 fn list_still_names_the_sessions_as_before() {

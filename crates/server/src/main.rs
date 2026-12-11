@@ -115,6 +115,12 @@ Commands:
                                     (00:00 UTC without --time), on those
                                     weekdays (0 is Sunday; they need --time)
     bot daily <bot> --off           turn it off; queued work stays
+    bot event <bot> --work-key <key> --occurrence-id <id>
+        (--text <text> | --text-file <path|->)
+                                    work something here noticed (a watcher,
+                                    a hook): recorded once per key and
+                                    occurrence however often it is sent,
+                                    and started the first time
              --instructions and --text show in the process list to other
              accounts here; for anything private use the -file - forms.
              The server checks that --cwd exists, on its own machine
