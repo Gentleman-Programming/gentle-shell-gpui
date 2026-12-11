@@ -9,11 +9,12 @@
 
 use std::io::Read as _;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
+use pi_rpc::remote::Connection;
 use pi_rpc::remote::relay::{self, BotAssignment, BotDailyActivation, BotReply, DeviceMessage};
-use pi_rpc::remote::{Connection, plain};
 use serde_json::{Value, json};
 
 use crate::paths::Paths;
@@ -35,6 +36,9 @@ const START: &str = "usage: gentle-shell-server bot start <bot id> <assignment i
 const STATUS: &str = "usage: gentle-shell-server bot status <bot id> <assignment id> [--json]";
 const DAILY: &str = "usage: gentle-shell-server bot daily <bot id> \
     [(--text <text> | --text-file <path|->) [--time HH:MM] [--days 0-6,…] | --off] [--json]";
+
+/// The random bytes of a submission id `assign` makes, as `cli-<hex>`.
+const SUBMISSION_ID_BYTES: usize = 16;
 
 /// What the app's confirmation says before a deletion.
 const DELETE_WHY: &str = "deleting a bot removes it, its assignments, replies and scheduled \
@@ -143,7 +147,37 @@ impl Args {
 struct Owner {
     connection: Connection,
     hello: Value,
+    /// What the server sends, in order, from one reader thread.
+    answers: mpsc::Receiver<Value>,
     requests: u32,
+}
+
+/// A final answer: the server's refusal, or a request the relay's
+/// validation refuses. Trying the same again can't change it.
+#[derive(Debug)]
+struct Refusal(String);
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+fn refused(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Refusal>().is_some()
+}
+
+/// Refuse what a server's `hello` doesn't offer with `flag`.
+fn offered(hello: &Value, flag: &str, what: &str) -> Result<()> {
+    if hello[flag] == true {
+        return Ok(());
+    }
+    bail!(
+        "the server running here can't {what} (its hello has no {flag}); restart it to run \
+         this version: `gentle-shell-server stop`, then `gentle-shell-server start`"
+    )
 }
 
 impl Owner {
@@ -152,22 +186,25 @@ impl Owner {
             anyhow!("no server runs here ({error:#}); `gentle-shell-server start` starts one")
         })?;
         let (connection, hello) = service::greeted(socket)?;
+        let incoming = connection.incoming();
+        let (sent, answers) = mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok(message) = incoming.recv_blocking() {
+                if sent.send(message).is_err() {
+                    return;
+                }
+            }
+        });
         Ok(Self {
             connection,
             hello,
+            answers,
             requests: 0,
         })
     }
 
-    /// Refuse what the server's `hello` doesn't offer with `flag`.
     fn offers(&self, flag: &str, what: &str) -> Result<()> {
-        if self.hello[flag] == true {
-            return Ok(());
-        }
-        bail!(
-            "the server running here can't {what} (its hello has no {flag}); restart it to run \
-             this version: `gentle-shell-server stop`, then `gentle-shell-server start`"
-        )
+        offered(&self.hello, flag, what)
     }
 
     fn id(&mut self) -> String {
@@ -176,23 +213,30 @@ impl Owner {
     }
 
     /// Send `request`, once the relay's validation takes it, and wait for
-    /// its answer of type `kind`; a refusal is the error.
+    /// its answer of type `kind`, all within [`DEADLINE`]; a refusal is a
+    /// [`Refusal`].
     fn ask(&self, request: &Value, kind: &str) -> Result<Value> {
-        DeviceMessage::parse(request).map_err(|why| anyhow!(why))?;
+        DeviceMessage::parse(request).map_err(Refusal)?;
         self.connection.send(request)?;
+        let until = Instant::now() + DEADLINE;
         loop {
-            let answer = plain::first_message(&self.connection, DEADLINE)
-                .ok_or_else(|| anyhow!("the server did not answer {}", request["type"]))?;
+            let left = until.saturating_duration_since(Instant::now());
+            let answer = match self.answers.recv_timeout(left) {
+                Ok(answer) => answer,
+                Err(mpsc::RecvTimeoutError::Timeout) => bail!(
+                    "the server did not answer {} within {DEADLINE:?}",
+                    request["type"]
+                ),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    bail!("the server closed the connection")
+                }
+            };
             if answer["id"] != request["id"] {
                 continue;
             }
             if answer["type"] == "error" {
-                bail!(
-                    "{}",
-                    answer["message"]
-                        .as_str()
-                        .unwrap_or("the server gave no reason")
-                );
+                let why = answer["message"].as_str();
+                return Err(Refusal(why.unwrap_or("the server gave no reason").into()).into());
             }
             let echoes = ["botId", "assignmentId"].iter().all(|key| {
                 answer
@@ -251,12 +295,13 @@ fn create(paths: &Paths, args: &Args) -> Result<()> {
     let (Some(name), Some(cwd)) = (args.value("--name"), args.value("--cwd")) else {
         bail!(CREATE);
     };
-    let instructions = args
-        .text("--instructions", "--instructions-file", CREATE)?
-        .ok_or_else(|| anyhow!(CREATE))?;
+    // The server checks that it exists, on its own machine.
     if !Path::new(cwd).is_absolute() {
         bail!("--cwd must be an absolute folder; got {cwd:?}");
     }
+    let instructions = args
+        .text("--instructions", "--instructions-file", CREATE)?
+        .ok_or_else(|| anyhow!(CREATE))?;
     let spec = relay::BotSpec::parse(&json!({"name": name, "instructions": instructions,
         "cwd": cwd}))
     .map_err(|why| anyhow!(why))?;
@@ -295,7 +340,7 @@ fn delete(paths: &Paths, args: &Args) -> Result<()> {
 fn assign(paths: &Paths, args: &Args) -> Result<()> {
     let bot = &args.positional[0];
     let text = (args.text("--text", "--text-file", ASSIGN)?).ok_or_else(|| anyhow!(ASSIGN))?;
-    let start = args.has("--start");
+    let (start, json_out) = (args.has("--start"), args.has("--json"));
     let mut owner = Owner::join(paths)?;
     owner.offers("botAssignments", "take private bot assignments")?;
     if start {
@@ -303,45 +348,79 @@ fn assign(paths: &Paths, args: &Args) -> Result<()> {
     }
     // A new id per new work; the same one again on a retry never records
     // it twice.
-    let (submission, made) = match args.value("--submission-id") {
-        Some(given) => (given.to_string(), false),
-        None => (format!("cli-{}", &local::token()?[..32]), true),
+    let submission = match args.value("--submission-id") {
+        Some(given) => given.to_string(),
+        None => format!("cli-{}", local::random_hex(SUBMISSION_ID_BYTES)?),
     };
     let request = json!({"type": "bot_assignment_submit", "id": owner.id(), "botId": bot,
         "submissionId": submission, "text": text});
+    // Checked here, before `ask`, so that an invalid request fails as
+    // itself: nothing was sent, and a retry hint would mislead.
     DeviceMessage::parse(&request).map_err(|why| anyhow!(why))?;
     let submitted = owner
         .ask(&request, "bot_assignment_submitted")
-        .with_context(|| {
-            if made {
-                format!("submission {submission} (retry with --submission-id {submission})")
+        .map_err(|error| {
+            // A refusal recorded nothing; any other failure may have.
+            if refused(&error) {
+                error
             } else {
-                format!("submission {submission}")
+                error.context(format!(
+                    "submission {submission} may be recorded; run this again with \
+                     --submission-id {submission} to record it once"
+                ))
             }
         })?;
+    // The work is recorded from here on: every way out names it.
     let assignment = serde_json::from_value::<BotAssignment>(submitted["assignment"].clone())
         .ok()
         .filter(|record| record.valid_for(bot) && record.submission_id == submission)
-        .ok_or_else(|| anyhow!("the server sent an invalid assignment"))?;
-    let run = if start {
-        let request = json!({"type": "bot_assignment_start", "id": owner.id(), "botId": bot,
-            "assignmentId": assignment.id});
-        Some(owner.ask(&request, "bot_assignment_run")?)
-    } else {
-        None
-    };
-    match (args.has("--json"), run) {
-        (true, None) => print_json(&submitted),
-        (true, Some(run)) => print_json(&json!([submitted, run])),
-        (false, run) => {
-            println!(
-                "queued assignment {} (submission {submission})",
-                assignment.id
-            );
-            if let Some(run) = run {
-                println!("{}", run_line(&run));
-            }
+        .ok_or_else(|| {
+            anyhow!("the server sent an invalid assignment").context(format!(
+                "submission {submission} is recorded; run this again with --submission-id \
+                 {submission} to read it back"
+            ))
+        })?;
+    let recorded = format!("assignment {} (submission {submission})", assignment.id);
+    if !start {
+        if json_out {
+            print_json(&submitted);
+            return Ok(());
         }
+        // A replay of work that already ran says how it went, not queued.
+        let run = if owner.hello["botAssignmentRuns"] == true {
+            let request = json!({"type": "bot_assignment_status", "id": owner.id(),
+                "botId": bot, "assignmentId": assignment.id});
+            let run = owner.ask(&request, "bot_assignment_run");
+            Some(run.with_context(|| format!("{recorded} is recorded, but its run can't be read"))?)
+        } else {
+            None
+        };
+        match run.filter(|run| run["state"] != "queued") {
+            None => println!("queued {recorded}"),
+            Some(run) => println!("{recorded}: {}", run_state(&run)),
+        }
+        return Ok(());
+    }
+    // Named before the start, which may fail.
+    if !json_out {
+        println!("queued {recorded}");
+    }
+    let request = json!({"type": "bot_assignment_start", "id": owner.id(), "botId": bot,
+        "assignmentId": assignment.id});
+    let run = owner.ask(&request, "bot_assignment_run").map_err(|error| {
+        if json_out {
+            print_json(&submitted);
+        }
+        error.context(format!(
+            "{recorded} is recorded but did not start; start it with `gentle-shell-server bot \
+             start {bot} {}`, or run this again with --submission-id {submission} --start",
+            assignment.id
+        ))
+    })?;
+    if json_out {
+        print_json(&json!([submitted, run]));
+    } else {
+        println!("{}", run_line(&run));
     }
     Ok(())
 }
@@ -402,8 +481,13 @@ fn run(paths: &Paths, args: &Args, start: bool) -> Result<()> {
 
 /// A run as one line: the assignment, its state, its session and why.
 fn run_line(run: &Value) -> String {
-    let text = |key: &str| run[key].as_str().unwrap_or_default().to_string();
-    let mut line = format!("{}  {}", text("assignmentId"), text("state"));
+    let id = run["assignmentId"].as_str().unwrap_or_default();
+    format!("{id}  {}", run_state(run))
+}
+
+/// A run's state, its session and why.
+fn run_state(run: &Value) -> String {
+    let mut line = run["state"].as_str().unwrap_or_default().to_string();
     if let Some(session) = run["sessionId"].as_str() {
         let live = if run["sessionAvailable"] == true {
             ""
@@ -422,14 +506,16 @@ fn run_line(run: &Value) -> String {
 
 fn daily(paths: &Paths, args: &Args) -> Result<()> {
     let bot = &args.positional[0];
-    let text = args.text("--text", "--text-file", DAILY)?;
     let (time, days) = (args.value("--time"), args.value("--days"));
     let off = args.has("--off");
-    if (off && (text.is_some() || time.is_some() || days.is_some()))
-        || (text.is_none() && (time.is_some() || days.is_some()))
+    let texted = args.value("--text").is_some() || args.value("--text-file").is_some();
+    // Before a text file (or stdin) is read.
+    if (off && (texted || time.is_some() || days.is_some()))
+        || (!texted && (time.is_some() || days.is_some()))
     {
         bail!(DAILY);
     }
+    let text = args.text("--text", "--text-file", DAILY)?;
     let days = days
         .map(|days| {
             days.split(',')
@@ -506,4 +592,26 @@ fn daily(paths: &Paths, args: &Args) -> Result<()> {
     );
     println!("daily at {at} {days}: {}", first_line(&rule.text));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_servers_hello_does_not_offer_is_refused_with_why() {
+        let hello = json!({"type": "hello", "version": 1, "botDefinitions": true,
+            "botAssignments": "true"});
+        assert!(offered(&hello, "botDefinitions", "list private bots").is_ok());
+        for flag in ["botAssignments", "botActivations"] {
+            assert_eq!(
+                offered(&hello, flag, "do it").unwrap_err().to_string(),
+                format!(
+                    "the server running here can't do it (its hello has no {flag}); restart it \
+                     to run this version: `gentle-shell-server stop`, then \
+                     `gentle-shell-server start`"
+                )
+            );
+        }
+    }
 }

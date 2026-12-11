@@ -101,7 +101,10 @@ Commands:
                                     submission id records it once (one is
                                     made and printed when not given);
                                     --start then starts it, --json prints
-                                    [submitted, run]
+                                    [submitted, run]; a failed start exits
+                                    with 1 naming the assignment and its
+                                    submission id (--json: the submitted
+                                    answer alone on stdout)
     bot assignments <bot>           its work: id, state, first line
     bot start <bot> <assignment>    start queued work in a new session
     bot status <bot> <assignment>   how that work's run stands
@@ -112,6 +115,9 @@ Commands:
                                     (00:00 UTC without --time), on those
                                     weekdays (0 is Sunday; they need --time)
     bot daily <bot> --off           turn it off; queued work stays
+             --instructions and --text show in the process list to other
+             accounts here; for anything private use the -file - forms.
+             The server checks that --cwd exists, on its own machine
   install    Start the server with this machine or session, and now, with
              the options given (systemd, launchd, or the Windows Run key)
   uninstall  Undo install
