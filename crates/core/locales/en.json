@@ -3415,6 +3415,7 @@
   "usage.card.status.stale": "stale",
   "usage.card.status.unavailable": "unavailable",
   "usage.card.limit_reached": "limit reached",
+  "usage.card.in_use": "in use",
   "usage.card.refresh_unsupported": "refresh unsupported",
   "usage.card.refresh_out_of_scope": "refresh out of scope",
   "usage.card.provider_no_windows": "This provider reported no rate-limit windows for this plan.",

@@ -1,6 +1,8 @@
 //! Subscription tab: one card per signed-in provider, a meter per window.
 
-use gentle_core::usage::subscription::{UsageLimit, format_reset};
+use gentle_core::usage::subscription::{
+    UsageLimit, reset_clock_label, show_limit_heading, window_display_label,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
@@ -10,7 +12,7 @@ use pi_rpc::desktop_rpc::UsageRefresh;
 
 use super::status_line;
 use crate::features::usage::credentials::{CardState, ProviderCard};
-use crate::features::usage::{UsageState, UsageView, now_ms};
+use crate::features::usage::{UsageState, UsageView, local_offset_secs, now_ms};
 use crate::shared::{language, ui};
 
 /// Meter fill by how much of the window is spent. The 80/95 thresholds are
@@ -207,7 +209,7 @@ impl UsageView {
                     usage
                         .limits
                         .iter()
-                        .map(|limit| Self::render_limit(limit, now, cx)),
+                        .map(|limit| Self::render_limit(limit, usage.limits.len(), now, cx)),
                 )
                 .into_any_element(),
         };
@@ -229,7 +231,10 @@ impl UsageView {
                     // The agent tab's session spends from it (its model or a
                     // route of its profile), as the terminal panel marks it.
                     .when(card.in_use, |d| {
-                        d.child(ui::chip("in use", ui::success()).flex_shrink_0())
+                        d.child(
+                            ui::chip(language::text(cx, "usage.card.in_use"), ui::success())
+                                .flex_shrink_0(),
+                        )
                     })
                     .when_some(plan, |d, plan| {
                         d.child(ui::chip(plan, ui::accent()).flex_shrink_0())
@@ -267,53 +272,81 @@ impl UsageView {
         }
     }
 
-    fn render_limit(limit: &UsageLimit, now: i64, cx: &App) -> AnyElement {
+    fn render_limit(limit: &UsageLimit, limit_count: usize, now: i64, cx: &App) -> AnyElement {
+        let offset = local_offset_secs();
         v_flex()
             .gap_2()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ui::muted())
-                            .child(limit.name.clone()),
-                    )
-                    .when(limit.limit_reached, |d| {
-                        d.child(
-                            ui::chip(language::text(cx, "usage.card.limit_reached"), ui::danger())
+            .when(show_limit_heading(limit_count, limit.limit_reached), |d| {
+                d.child(
+                    h_flex()
+                        .gap_2()
+                        .min_w_0()
+                        .when(limit_count > 1, |d| {
+                            d.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ui::muted())
+                                    .child(limit.name.clone()),
+                            )
+                        })
+                        .when(limit.limit_reached, |d| {
+                            d.child(
+                                ui::chip(
+                                    language::text(cx, "usage.card.limit_reached"),
+                                    ui::danger(),
+                                )
                                 .flex_shrink_0(),
-                        )
-                    }),
-            )
+                            )
+                        }),
+                )
+            })
             .children(limit.windows.iter().map(|window| {
                 let percent = window.used_percent.max(0.0);
                 let color = bar_color(percent);
                 let label = if window.label.is_empty() {
                     language::text(cx, "usage.card.period")
                 } else {
-                    window.label.clone()
+                    window_display_label(window)
                 };
-                h_flex()
-                    .gap_3()
+                v_flex()
+                    .gap_1()
                     .min_w_0()
                     .child(
-                        div()
-                            .w(rems(52. / 16.))
-                            .flex_shrink_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(ui::muted())
-                            .child(label),
+                        h_flex()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(ui::fg())
+                                    .child(label),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(ui::faint())
+                                    .child(reset_clock_label(window.reset_at, now, offset)),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(ui::code_rems(12.))
+                                    .font_family(ui::mono())
+                                    .text_color(color)
+                                    .child(format!("{}%", percent.round() as i64)),
+                            ),
                     )
                     .child(
                         div()
-                            .flex_1()
-                            .min_w(rems(60. / 16.))
+                            .w_full()
                             .h(px(6.))
                             .rounded_full()
                             .bg(ui::well())
@@ -327,25 +360,6 @@ impl UsageView {
                                     .rounded_full()
                                     .bg(color),
                             ),
-                    )
-                    .child(
-                        div()
-                            .w(rems(44. / 16.))
-                            .flex_shrink_0()
-                            .text_size(ui::code_rems(12.))
-                            .font_family(ui::mono())
-                            .text_color(color)
-                            .text_right()
-                            .child(format!("{}%", percent.round() as i64)),
-                    )
-                    .child(
-                        div()
-                            .w(rems(128. / 16.))
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(ui::faint())
-                            .child(format_reset(window.reset_at, now)),
                     )
             }))
             .into_any_element()
