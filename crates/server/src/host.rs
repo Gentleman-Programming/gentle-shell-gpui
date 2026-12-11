@@ -4661,6 +4661,8 @@ mod tests {
         let removed = halted.ask(json!({"type":"bot_schedule_remove", "id":"remove",
             "botId":halted.bot, "key":"often"}));
         assert_eq!(removed["type"], "bot_schedule_removed", "{removed}");
+        // Forgotten by the remove itself, before any set could forget it.
+        assert!(halted.server.schedule_halts.lock().unwrap().is_empty());
         assert_eq!(halted.set("Check.", 60), Value::Null);
         assert_eq!(halted.listed(), Value::Null);
     }
