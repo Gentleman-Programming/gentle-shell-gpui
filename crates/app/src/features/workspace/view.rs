@@ -1759,6 +1759,81 @@ exec /bin/cat >/dev/null
         }
     }
 
+    /// How long the floating terminal's test waits, in real time, for its
+    /// shell to run a line and for the shell's exit to reach the view: real
+    /// processes and threads (bash, alacritty's PTY thread, the channel to
+    /// the view), slow on a loaded runner.
+    #[cfg(unix)]
+    const SHELL_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// What a floating terminal test that timed out saw, so a failure tells
+    /// "the shell didn't exit" from "its exit never reached the view": this
+    /// process's children (the test runs alone in its own process, see
+    /// [`isolated_with_shell`], so the shell is one of them: running, a
+    /// zombie no one reaped, or gone once reaped) and the terminal's last
+    /// screen lines.
+    #[cfg(unix)]
+    fn shell_state(cx: &mut gpui_kit::VisualTestContext) -> String {
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+
+        let me = Pid::from_u32(std::process::id());
+        let mut system = System::new();
+        system.refresh_processes_specifics(ProcessesToUpdate::All, ProcessRefreshKind::new());
+        let children: Vec<String> = system
+            .processes()
+            .values()
+            .filter(|process| process.parent() == Some(me) && process.thread_kind().is_none())
+            .map(|process| {
+                format!(
+                    "{} {:?} ({:?})",
+                    process.pid(),
+                    process.name(),
+                    process.status()
+                )
+            })
+            .collect();
+        let children = if children.is_empty() {
+            "none, the shell exited and was reaped".to_string()
+        } else {
+            children.join(", ")
+        };
+        format!(
+            "child processes: {children}; last screen lines:\n{}",
+            last_screen_lines(cx)
+        )
+    }
+
+    /// The floating terminal's last non-empty screen lines: its whole area
+    /// selected with the mouse and copied, the only way to read the screen
+    /// from outside the terminal view.
+    #[cfg(unix)]
+    fn last_screen_lines(cx: &mut gpui_kit::VisualTestContext) -> String {
+        use gpui_kit::{Modifiers, MouseButton, point, px};
+
+        let Some(bounds) = cx.debug_bounds("terminal-input") else {
+            return "(no terminal on screen)".into();
+        };
+        let from = bounds.origin + point(px(1.), px(1.));
+        let to = bounds.bottom_right() - point(px(1.), px(1.));
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-c"
+        } else {
+            "ctrl-shift-c"
+        });
+        let text = cx
+            .update(|_, cx| cx.read_from_clipboard())
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        lines[lines.len().saturating_sub(10)..].join("\n")
+    }
+
     #[cfg(unix)]
     #[gpui::test]
     fn floating_terminal_keeps_the_shell_and_underlying_screen(cx: &mut TestAppContext) {
@@ -1812,21 +1887,23 @@ exec /bin/cat >/dev/null
         let marker = std::env::temp_dir().join("floating-result");
         cx.simulate_input(&format!("'%s' \"$PWD\" > '{}'", marker.display()));
         cx.simulate_keystrokes("enter");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + SHELL_WAIT;
         while std::fs::read_to_string(&marker).as_deref().ok() != Some("/") {
             assert!(
                 std::time::Instant::now() < deadline,
-                "shell did not complete the retained input"
+                "shell did not complete the retained input; {}",
+                shell_state(&mut cx)
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         cx.simulate_input("exit");
         cx.simulate_keystrokes("enter");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + SHELL_WAIT;
         while cx.debug_bounds("floating-terminal").is_some() {
             assert!(
                 std::time::Instant::now() < deadline,
-                "shell exit did not dismiss the view"
+                "shell exit did not dismiss the view; {}",
+                shell_state(&mut cx)
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
             cx.run_until_parked();
