@@ -44,10 +44,14 @@ Profiles (`Cargo.toml`):
 ## Build and run
 
 ```bash
-cargo run                         # dev
-cargo run --release -- .          # optimized, opens the current folder
+cargo build                                            # the workspace, gentle-shell-server included
+cargo run -p gentle-shell-gpui                         # dev
+cargo build --release                                  # the workspace, for the optimized run
+cargo run --release -p gentle-shell-gpui -- .          # optimized, opens the current folder
 cargo build --profile dist -p gentle-shell-gpui   # as in a release
 ```
+
+Both runs need the workspace built first: `cargo run -p gentle-shell-gpui` builds only the app, and agent tabs go through `gentle-shell-server`, which the app looks for beside the executable ([why](install.md#from-source-no-release-installed)).
 
 ### CLI
 

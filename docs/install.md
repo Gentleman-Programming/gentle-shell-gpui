@@ -9,7 +9,7 @@ How to install, run and update the Gentle Shell app. The [README](../README.md) 
 - Gentle Shell: `npm install -g gentle-pi --allow-scripts=gentle-pi` (npm 11 blocks its postinstall otherwise), then `gentle-shell setup` once. Setup installs Engram through Homebrew; on macOS that may first need `brew trust gentleman-programming/tap`. On Windows, a Gentle Shell installed from the `gentle-ai` TUI (`%LOCALAPPDATA%\gentle-shell\install`) is found and used as it is, with its own Node, homes and config; gentle-ai keeps updating it.
 - Node.js on your PATH (not needed for gentle-ai's managed install on Windows). The app merges in your login shell's PATH, so nvm, fnm and mise work even when you launch the app from Finder; on Windows it reads the PATH saved in the registry, so tools installed after the app started are found too.
 - Rust 1.88 or newer.
-- Linux also needs the GPUI system libraries, WebKitGTK (the in-app browser) and GStreamer (video backgrounds), for example on Debian or Ubuntu: `libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev libwebkit2gtk-4.1-dev libgtk-3-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev`.
+- Linux also needs the GPUI system libraries, WebKitGTK (the in-app browser) and GStreamer (video backgrounds), for example on Debian or Ubuntu: `libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev libwebkit2gtk-4.1-dev libgtk-3-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev`. On Arch and Arch-based distributions (CachyOS, EndeavourOS, Manjaro): `sudo pacman -S --needed libxkbcommon libxkbcommon-x11 wayland vulkan-icd-loader libx11 libxcb fontconfig freetype2 webkit2gtk-4.1 gtk3 gstreamer gst-plugins-base`.
 
 ## First run — Setup checks what's missing
 
@@ -21,7 +21,7 @@ Download the asset for your system from [Releases](https://github.com/Gentleman-
 
 - **macOS:** open `gentle-shell-gpui-<version>-macos-aarch64.dmg` (Apple silicon) or `…-macos-x86_64.dmg` (Intel) and drag **Gentle Shell** onto **Applications**. The app is ad-hoc signed, not notarized, so the first launch is blocked: right-click the app → **Open** → **Open**, or allow it in System Settings → Privacy & Security → **Open Anyway**. From a terminal, `xattr -dr com.apple.quarantine /Applications/"Gentle Shell.app"` does the same. Later versions install from inside the app ([Updating the app](#updating-the-app)).
 - **Windows:** run `gentle-shell-gpui-<version>-windows-x86_64-setup.exe`. It installs for your user only (no admin rights) into `%LOCALAPPDATA%\Programs\Gentle Shell`, adds Gentle Shell to the Start menu (and the desktop if you tick it) and to Apps → Installed apps for uninstalling, and puts the `gsd` command on your user PATH; installing a newer setup over it upgrades in place. SmartScreen may warn about an unknown publisher: **More info** → **Run anyway**. The `…-windows-x86_64.zip` holds the bare exe (the in-app updater uses it). Windows release builds link the MSVC C runtime statically, so the installer, portable executable and in-app updates do not need a separate Visual C++ Redistributable. The in-app browser uses the Microsoft Edge WebView2 Runtime, which Windows 11 and updated Windows 10 already have.
-- **Linux:** extract the tarball and run `gentle-shell-gpui-<version>/gentle-shell-gpui`. Open the command palette (Ctrl+K) and choose **Install desktop entry** to add the app and its icon to your launcher. Choose **Remove desktop entry** to remove the app-managed launcher and icon. A matching older, unmarked launcher and an existing unmarked icon are left in place; files that conflict with the installation are not overwritten. The app links WebKitGTK 4.1 for its in-app browser: on Debian or Ubuntu (22.04 or newer) `sudo apt install libwebkit2gtk-4.1-0` if it isn't installed yet. Video theme backgrounds play through GStreamer, which WebKitGTK already brings: WebM (VP8/VP9) needs `gstreamer1.0-plugins-good`, MP4/MOV with H.264 or HEVC also `gstreamer1.0-libav`.
+- **Linux:** extract the tarball and run `gentle-shell-gpui-<version>/gentle-shell-gpui`. Open the command palette (Ctrl+K) and choose **Install desktop entry** to add the app and its icon to your launcher. Choose **Remove desktop entry** to remove the app-managed launcher and icon. A matching older, unmarked launcher and an existing unmarked icon are left in place; files that conflict with the installation are not overwritten. The app links WebKitGTK 4.1 for its in-app browser: on Debian or Ubuntu (22.04 or newer) `sudo apt install libwebkit2gtk-4.1-0` if it isn't installed yet; on Arch-based distributions `sudo pacman -S --needed webkit2gtk-4.1`. Video theme backgrounds play through GStreamer, which WebKitGTK already brings: WebM (VP8/VP9) needs `gstreamer1.0-plugins-good`, MP4/MOV with H.264 or HEVC also `gstreamer1.0-libav`. On Arch-based distributions those are `gst-plugins-good` and `gst-libav`.
 
 ## From source (no release installed)
 
@@ -31,10 +31,11 @@ Download the asset for your system from [Releases](https://github.com/Gentleman-
    ```bash
    git clone https://github.com/Gentleman-Programming/gentle-shell-gpui.git
    cd gentle-shell-gpui
-   cargo run --release -- .
+   cargo build --release
+   cargo run --release -p gentle-shell-gpui -- .
    ```
 
-   The first build takes a few minutes. `.` opens the current folder as a workspace; pass any folder instead, or nothing to reopen the last workspace (with none saved, the folder explorer opens to pick one). `--prompt "first message"` starts a new agent tab with that message.
+   The first build takes a few minutes, and it builds the whole workspace: agent tabs run through `gentle-shell-server`, so building only the app (`cargo run -p gentle-shell-gpui`) leaves them failing with `server_missing` (see [README → From source](../README.md#from-source)). `.` opens the current folder as a workspace; pass any folder instead, or nothing to reopen the last workspace (with none saved, the folder explorer opens to pick one). `--prompt "first message"` starts a new agent tab with that message.
 3. Optional, macOS: to run it as a normal app (rose icon in the Dock, Finder, Spotlight), bundle it and copy it to `~/Applications`:
 
    ```bash
@@ -43,12 +44,13 @@ Download the asset for your system from [Releases](https://github.com/Gentleman-
    open ~/Applications/"Gentle Shell.app"
    ```
 
-A build from source never updates itself; `git pull` and run `cargo run --release` again.
+A build from source never updates itself; `git pull`, `cargo build --release` and run `cargo run --release -p gentle-shell-gpui` again.
 
 ## Options
 
 ```bash
-cargo run --release -- [FOLDER] [--prompt "first message"]
+cargo build --release                                  # the workspace, gentle-shell-server included
+cargo run --release -p gentle-shell-gpui -- [FOLDER] [--prompt "first message"]
 ```
 
 | Variable | Effect |
