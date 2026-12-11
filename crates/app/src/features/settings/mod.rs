@@ -31,12 +31,14 @@ mod language;
 mod layout;
 mod loading;
 mod maestro;
+mod miniatures;
 mod models;
 mod music;
 mod navigation;
 mod notifications;
 mod packages;
 mod pages;
+mod previews;
 mod reading_desk;
 mod remote;
 mod runs_on;
@@ -109,6 +111,8 @@ pub struct SettingsView {
     _job: Task<()>,
     /// The Appearance sliders: transparency, blur, opacity.
     glass: theme::GlassSliders,
+    /// The custom background's sliders and its last pick's note.
+    custom_background: theme::BackgroundControls,
     /// Panel borders' custom color picker.
     panel_border_color: theme::PanelBorderColor,
     /// Pending background-helper policy command and its feedback.
@@ -164,6 +168,9 @@ pub struct SettingsView {
     /// The anonymous-usage-telemetry consent (`get_telemetry`,
     /// `set_telemetry`), which gentle-ai owns.
     telemetry: telemetry::TelemetryUi,
+    /// Appearance › Workspace's miniatures: the measured width, the pointed
+    /// tile and the tiles' focus.
+    previews: previews::Previews,
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
@@ -302,6 +309,7 @@ impl SettingsView {
             load: loading::SnapshotLoad::default(),
             _job: Task::ready(()),
             glass: theme::GlassSliders::new(cx),
+            custom_background: theme::BackgroundControls::new(cx),
             panel_border_color: theme::PanelBorderColor::new(window, cx),
             background: background::BackgroundUiState::default(),
             shell_update: upgrade::ShellUpdateUiState::default(),
@@ -332,6 +340,7 @@ impl SettingsView {
             runs_on: runs_on::RunsOn::new(window, cx),
             remote: remote::RemoteUi::new(window, cx),
             telemetry: telemetry::TelemetryUi::default(),
+            previews: previews::Previews::default(),
         };
         #[cfg(test)]
         if cx.has_global::<InertSettingsProbes>() {
@@ -462,6 +471,9 @@ impl SettingsView {
         if self.page != page {
             self.page = page;
             self.body_scroll.scroll_to_item(0);
+            if page == SettingsPage::RemoteAccess {
+                crate::features::remote::refresh_idle_timeouts(cx);
+            }
         }
         if page == SettingsPage::UpdatesNews && self.changelog.needs_load() {
             self.load_changelog(cx);

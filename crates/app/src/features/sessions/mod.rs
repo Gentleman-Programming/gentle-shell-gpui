@@ -22,6 +22,12 @@
 //! Each row also renames or deletes its session the way Pi's `/resume` does
 //! (`manage`), since Gentle Shell's Desktop RPC offers neither for a saved
 //! session.
+//!
+//! A tab following another machine's session browses that session's folder
+//! there through its Shell only, over the relay: it resumes by id in the same
+//! tab, and never reads, opens, renames or deletes this computer's session
+//! files for it. When that Shell can't list (too old, its session gone) the
+//! screen says so, naming the machine.
 
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -40,6 +46,14 @@ mod summary;
 #[cfg(test)]
 mod tests;
 mod view;
+
+/// What the session file at `path` is called, read from the file alone:
+/// its name, else its first prompt. `None` when it has neither or can't be
+/// read.
+pub fn file_title(path: &Path) -> Option<String> {
+    let summary = summary::cached_summary(path)?;
+    (summary.name.is_some() || summary.first_message.is_some()).then(|| summary.title())
+}
 
 /// The conversation the session file at `path` resumes to, read from the
 /// file alone ([`gentle_core::sessions::branch`]), for a restored tab to
@@ -128,6 +142,9 @@ enum Source {
     Shell,
     /// The session files, read by the app.
     Files,
+    /// Another machine's tab whose Shell can't list (an older one, or its
+    /// session is gone): nothing is listed, and the screen says why.
+    Unserved,
 }
 
 /// The read waiting for Gentle Shell's answer.
@@ -153,6 +170,9 @@ pub struct SessionsView {
     /// The window's active agent tab: its Shell lists and opens sessions
     /// when it offers to.
     session: Option<Entity<SessionView>>,
+    /// The machine that tab's session runs on, when it is another one: its
+    /// past conversations are that machine's, never this computer's files.
+    machine: Option<String>,
     source: Source,
     /// The files' summaries (`Source::Files`).
     sessions: Vec<SessionSummary>,

@@ -1,30 +1,36 @@
 //! The active theme's backdrop, drawn behind the panes: a sky gradient, an
-//! image (animated GIFs play) and a scene, the theme's own JavaScript run
-//! sandboxed in [`scene`]. The panes are glass, so it shows through them at
-//! the window's transparency.
+//! image (animated GIFs play) or a video, and a scene, the theme's own
+//! JavaScript run sandboxed in [`scene`]. The panes are glass, so it shows
+//! through them at the window's transparency. The person's own picture or
+//! video ([`custom`]) replaces the theme's.
 //!
-//! The scene moves only while the window is focused (or behind it too, when
-//! the person keeps motion running: [`animate_unfocused`]), and holds still
-//! with reduced motion or a speed of 0. With the decorations hidden
-//! ([`ThemeDecorations`]) nothing draws and no scene runs.
+//! The scene and the video move only while the window is focused (or
+//! behind it too, when the person keeps motion running:
+//! [`animate_unfocused`]), and hold still with reduced motion or a speed of
+//! 0. With the decorations hidden ([`ThemeDecorations`]) nothing draws and
+//! no scene or video runs.
 
+pub mod custom;
 mod effects;
 pub mod model;
 pub mod preview;
 mod scene;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
+use gentle_core::backdrop_layout::{ease_offset, media_rect, parallax_offset};
 use gentle_core::theme_decorations::{self, ThemeDecorations};
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::platform::power::{self, Power};
+use crate::platform::video::{PlayOptions, VideoError, VideoFrame, VideoPlayer};
 use crate::shared::themes::Themes;
 use crate::shared::ui;
 pub use model::{Backdrop, SHARE_EXTENSION};
+use model::{Fit, VideoSource};
 pub use scene::AppState;
 use scene::{Pace, STRIDE, Scene, Setup};
 
@@ -54,6 +60,10 @@ const SCENES: &[(&str, &str)] = &[
         include_str!("../../../themes/scenes/egdev-pulso.js"),
     ),
     ("panda", include_str!("../../../themes/scenes/panda.js")),
+    (
+        "gentle-panda",
+        include_str!("../../../themes/scenes/gentle-panda.js"),
+    ),
     (
         "cloud-drift",
         include_str!("../../../themes/scenes/cloud-drift.js"),
@@ -110,6 +120,22 @@ pub fn builtin_scene_names() -> impl Iterator<Item = &'static str> {
     SCENES.iter().map(|(name, _)| *name)
 }
 
+/// Pictures the shipped example themes name in `image`: the embedded copies
+/// have no folder to find them in. Credits in
+/// `themes/examples/IMAGES.md`.
+const IMAGES: &[(&str, &[u8])] = &[(
+    "gentle-panda-yozakura.jpg",
+    include_bytes!("../../../themes/examples/gentle-panda-yozakura.jpg"),
+)];
+
+/// A built-in picture's bytes by file name.
+pub fn builtin_image(name: &str) -> Option<&'static [u8]> {
+    IMAGES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, bytes)| *bytes)
+}
+
 /// The last scene that failed: `(theme, why)`.
 static SCENE_ERROR: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
 
@@ -152,14 +178,82 @@ pub fn scene_error(theme: &str) -> Option<String> {
         .map(|(_, e)| e.clone())
 }
 
-/// The scene running for this window, and what it was started from; and
-/// the latest frame's effect patches as images (dropped from GPUI's atlas
-/// when the next frame replaces them).
+/// The scene running for this window, and what it was started from; the
+/// latest frame's effect patches as images (dropped from GPUI's atlas when
+/// the next frame replaces them); and the video playing.
 #[derive(Default)]
 struct Slot {
     running: Option<Running>,
     patches: Option<(usize, Vec<Arc<RenderImage>>)>,
     blurred: Option<Blurred>,
+    video: Option<Playing>,
+}
+
+/// The backdrop's video in this window, and the task that redraws the
+/// window as its frames come.
+struct Playing {
+    path: PathBuf,
+    options: PlayOptions,
+    player: Result<VideoPlayer, VideoError>,
+    playing: bool,
+    /// The newest frame's pixels made an image (where frames are pixels),
+    /// dropped from GPUI's atlas when the next frame replaces it.
+    image: Option<(Arc<Vec<u8>>, Arc<RenderImage>)>,
+    _redraw: Option<Task<()>>,
+}
+
+impl Playing {
+    /// Open `source` paused; each frame it decodes redraws the window.
+    fn open(source: &VideoSource, options: PlayOptions, cx: &mut Context<Slot>) -> Self {
+        let player = VideoPlayer::open(&source.path, options);
+        let redraw = player.as_ref().ok().map(|player| {
+            let ready = player.ready();
+            cx.spawn(async move |slot, cx| {
+                while ready.recv().await.is_ok() {
+                    crate::shared::diagnostics::frame_at(std::panic::Location::caller());
+                    if slot.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            })
+        });
+        Self {
+            path: source.path.clone(),
+            options,
+            player,
+            playing: false,
+            image: None,
+            _redraw: redraw,
+        }
+    }
+}
+
+/// The video that couldn't play, and why.
+struct VideoTrouble(Option<(PathBuf, VideoError)>);
+
+impl Global for VideoTrouble {}
+
+/// Why the backdrop's video can't play, if it can't: its picture (if it
+/// has one) shows instead.
+pub fn video_error(cx: &App) -> Option<VideoError> {
+    let (path, error) = cx.try_global::<VideoTrouble>()?.0.as_ref()?;
+    let video = custom::effective(cx)?.video.as_ref()?;
+    (video.path == *path).then(|| error.clone())
+}
+
+/// Note whether the video at `path` plays, for [`video_error`]; the windows
+/// redraw (Configuration shows it) when that changes.
+fn note_video(path: &std::path::Path, error: Option<VideoError>, cx: &mut App) {
+    let now = cx.try_global::<VideoTrouble>().and_then(|t| t.0.as_ref());
+    let changed = match (&error, now) {
+        (Some(error), now) => now != Some(&(path.to_path_buf(), error.clone())),
+        (None, Some((failed, _))) => failed == path,
+        (None, None) => false,
+    };
+    if changed {
+        cx.set_global(VideoTrouble(error.map(|e| (path.to_path_buf(), e))));
+        cx.defer(|cx| cx.refresh_windows());
+    }
 }
 
 /// A scene, the code and settings it was started from, and the task that
@@ -188,10 +282,10 @@ struct Blurred {
 pub enum Motion {
     /// Up to 60 fps, in step with the display.
     Fluid,
-    /// Up to 24 fps.
-    Smooth,
-    /// Up to 12 fps: about half the work of Smooth, and the default.
+    /// Up to 20 fps, and the default.
     #[default]
+    Smooth,
+    /// Up to 12 fps, not tweened: the least work while moving.
     Calm,
     /// One still frame: no work while it shows.
     Still,
@@ -245,19 +339,41 @@ impl Motion {
         }
     }
 
-    /// How often a moving scene may draw. Fluid lets the script take half a
-    /// core, so a frame of up to about 8 ms keeps 60 fps; the others keep it
-    /// under 8%, so a frame of up to about 3 ms keeps their own rate.
+    /// How often a moving scene may draw, keeping the whole app at about 10%
+    /// of one core with a scene moving (each window redraw costs 2–3.5 ms
+    /// there on a 3440 × 1440 window). Fluid lets the script take half a
+    /// core, so a frame of up to about 8 ms keeps 60 fps; Smooth and Calm
+    /// keep it under 4% (a frame of 2 ms keeps Smooth's 20 fps).
     fn pace(self) -> Pace {
         let (fps, share) = match self {
             Motion::Fluid => (60., 0.5),
-            Motion::Smooth => (24., 0.08),
-            Motion::Calm | Motion::Still => (12., 0.08),
+            Motion::Smooth => (20., 0.04),
+            Motion::Calm | Motion::Still => (12., 0.04),
         };
         Pace {
             period: Duration::from_secs_f64(1. / fps),
             share,
         }
+    }
+
+    /// For a scene whose frames follow one another, how often the window
+    /// draws, moving the shapes between frames itself ([`scene::tween`]),
+    /// and the slower pace the scene computes them at: 8 a second within 3%
+    /// at Smooth, 15 within 8% at Fluid. Calm draws only the scene's
+    /// frames.
+    fn tween(self) -> Option<(Duration, Pace)> {
+        let (every, fps, share) = match self {
+            Motion::Fluid => (60., 15., 0.08),
+            Motion::Smooth => (20., 8., 0.03),
+            Motion::Calm | Motion::Still => return None,
+        };
+        Some((
+            Duration::from_secs_f64(1. / every),
+            Pace {
+                period: Duration::from_secs_f64(1. / fps),
+                share,
+            },
+        ))
     }
 }
 
@@ -294,8 +410,26 @@ fn read_animate_unfocused(path: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Read the saved motion, decorations and background motion choices, and
-/// keep following the power state.
+/// Whether scenes keep moving while the person works (types, or the shown
+/// agent answers), the person's choice in Configuration › Appearance, saved
+/// as `animateWhileWorking` (`true` or `false`) in the app's settings file.
+/// Missing means on: themes are there to move. Off, scenes hold still while
+/// the person works, as wallpaper apps pause while another app is in use.
+const WORKING_KEY: &str = "animateWhileWorking";
+
+struct WorkingChoice(bool);
+
+impl Global for WorkingChoice {}
+
+/// The saved [`WORKING_KEY`]: on unless it is `false`.
+fn read_animate_while_working(path: &std::path::Path) -> bool {
+    crate::shared::themes::read_key(path, WORKING_KEY)
+        .and_then(|value| value.as_bool())
+        .unwrap_or(true)
+}
+
+/// Read the saved motion, decorations, background motion and custom
+/// background choices, and keep following the power state.
 pub fn init(cx: &mut App) {
     let store = crate::shared::themes::store_path();
     let saved = store
@@ -318,6 +452,10 @@ pub fn init(cx: &mut App) {
     cx.set_global(UnfocusedChoice(
         store.as_deref().is_some_and(read_animate_unfocused),
     ));
+    cx.set_global(WorkingChoice(
+        store.as_deref().is_none_or(read_animate_while_working),
+    ));
+    custom::init(cx);
     cx.set_global(PowerNow(power::current()));
     cx.spawn(async move |cx| {
         loop {
@@ -408,6 +546,24 @@ pub fn set_animate_unfocused(on: bool, cx: &mut App) {
     }
 }
 
+/// Whether scenes keep moving while the person works, by their choice.
+pub fn animate_while_working(cx: &App) -> bool {
+    cx.try_global::<WorkingChoice>().is_none_or(|c| c.0)
+}
+
+/// Choose and save whether scenes keep moving while the person works.
+pub fn set_animate_while_working(on: bool, cx: &mut App) {
+    cx.set_global(WorkingChoice(on));
+    cx.refresh_windows();
+    if let Some(path) = crate::shared::themes::store_path() {
+        cx.background_executor()
+            .spawn(async move {
+                let _ = crate::shared::themes::write_key(&path, WORKING_KEY, on.into());
+            })
+            .detach();
+    }
+}
+
 /// Whether a window lets looping motion run: it is in front, or the person
 /// chose to keep motion going behind it.
 pub fn lets_move(window_active: bool, animate_unfocused: bool) -> bool {
@@ -464,12 +620,13 @@ pub fn set_decorations(choice: ThemeDecorations, cx: &mut App) {
     }
 }
 
-/// The active theme's backdrop as it draws now: `None` when the theme has
-/// none or its decorations are hidden.
+/// The backdrop as it draws now: the active theme's with the person's
+/// custom background over it ([`custom`]); `None` when there is nothing to
+/// draw or the decorations are hidden.
 pub fn shown(cx: &App) -> Option<&Backdrop> {
     decorations(cx)
         .shown()
-        .then(|| cx.global::<Themes>().active_theme().background.as_ref())
+        .then(|| custom::effective(cx))
         .flatten()
 }
 
@@ -477,31 +634,98 @@ pub fn shown(cx: &App) -> Option<&Backdrop> {
 /// rests: nobody is watching it, and every frame redraws the window.
 const IDLE: Duration = Duration::from_secs(120);
 
+/// How long after the last key, or the end of the shown agent's work, a
+/// scene holding still for work moves again.
+const QUIET: Duration = Duration::from_secs(5);
+
+/// Whether a scene holds still for work now (the shown agent is working,
+/// or the last key or the agent's work ended less than [`QUIET`] ago), and
+/// when it may move again: `None` while the agent works, which redraws the
+/// window when it stops.
+fn work_rest(working: bool, last_work: Option<Instant>, now: Instant) -> (bool, Option<Instant>) {
+    if working {
+        return (true, None);
+    }
+    match last_work.map(|at| at + QUIET) {
+        Some(until) if until > now => (true, Some(until)),
+        _ => (false, None),
+    }
+}
+
+/// Redraw the view at `at`, keeping a pending redraw in `slot` that is
+/// still on its way: when it fires too early, the redraw schedules the next.
+fn redraw_at<V: 'static>(slot: &mut Option<(Instant, Task<()>)>, at: Instant, cx: &mut Context<V>) {
+    if slot
+        .as_ref()
+        .is_some_and(|(when, _)| *when > Instant::now())
+    {
+        return;
+    }
+    let task = cx.spawn(async move |this, cx| {
+        cx.background_executor()
+            .timer(at.saturating_duration_since(Instant::now()))
+            .await;
+        let _ = this.update(cx, |_, cx| cx.notify());
+    });
+    *slot = Some((at, task));
+}
+
+/// Longest step of the parallax drift's easing between two frames: after
+/// a rest, the first frame eases from where it was instead of jumping.
+const DRIFT_STEP: f32 = 1. / 30.;
+
 /// The window's content drawn over the theme's backdrop. The backdrop's
 /// keyed state belongs to this small view, so a moving scene's frames
 /// redraw it and the window root only: the content (the workspace) is
 /// reused from its cache unless it changed itself. A scene holds still
 /// after [`IDLE`] without a key, click, scroll or pointer move in the
-/// window, and moves again with the next one. The scene reads the shown
-/// conversation (`g.app`) from `app`.
+/// window, and moves again with the next one; unless the person chose
+/// otherwise ([`animate_while_working`]), it also holds still while they
+/// type or the shown agent works (`working`), until [`QUIET`] after. The
+/// scene reads the shown conversation (`g.app`) from `app`. With parallax,
+/// the picture or video drifts against the pointer, eased; the shell
+/// redraws only while it drifts.
 pub struct Shell {
     content: AnyView,
     app: Box<dyn Fn(&App) -> AppState>,
+    working: Box<dyn Fn(&App) -> bool>,
     last_input: Instant,
+    /// The last key, or the last time the shown agent was seen working.
+    last_work: Option<Instant>,
     /// The scene rests for want of input.
     idle: bool,
     /// When the pending idle check fires, and the task that fires it.
     check: Option<(Instant, Task<()>)>,
+    /// When the scene resting for work may move again, and its redraw.
+    quiet: Option<(Instant, Task<()>)>,
+    /// The backdrop drifts with the pointer: pointer moves redraw.
+    drifts: bool,
+    /// Where the pointer was last seen in the window.
+    pointer: Option<Point<Pixels>>,
+    /// How far the picture has drifted, and when that was worked out.
+    drift: (f32, f32),
+    drift_at: Instant,
 }
 
 impl Shell {
-    pub fn new(content: impl Into<AnyView>, app: impl Fn(&App) -> AppState + 'static) -> Self {
+    pub fn new(
+        content: impl Into<AnyView>,
+        app: impl Fn(&App) -> AppState + 'static,
+        working: impl Fn(&App) -> bool + 'static,
+    ) -> Self {
         Self {
             content: content.into(),
             app: Box::new(app),
+            working: Box::new(working),
             last_input: Instant::now(),
+            last_work: None,
             idle: false,
             check: None,
+            quiet: None,
+            drifts: false,
+            pointer: None,
+            drift: (0., 0.),
+            drift_at: Instant::now(),
         }
     }
 
@@ -513,24 +737,34 @@ impl Shell {
         }
     }
 
-    /// Redraw once [`IDLE`] passes since the last input, to rest the scene.
-    /// A check still on its way stays: when it fires too early (the person
-    /// touched the window since), the redraw schedules the next one.
-    fn check_idle_at(&mut self, at: Instant, cx: &mut Context<Self>) {
-        if self
-            .check
-            .as_ref()
-            .is_some_and(|(when, _)| *when > Instant::now())
-        {
-            return;
+    /// How far the picture drifts this frame with `parallax`: eased toward
+    /// where the pointer puts it, asking for the next frame until it
+    /// settles. Without parallax it rests in place.
+    fn drift_now(&mut self, parallax: f32, window: &mut Window) -> (f32, f32) {
+        let now = Instant::now();
+        let step = now
+            .duration_since(self.drift_at)
+            .as_secs_f32()
+            .min(DRIFT_STEP);
+        self.drift_at = now;
+        if parallax <= 0. {
+            self.drift = (0., 0.);
+            return self.drift;
         }
-        let task = cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(at.saturating_duration_since(Instant::now()))
-                .await;
-            let _ = this.update(cx, |_, cx| cx.notify());
+        let viewport = window.viewport_size();
+        let target = self.pointer.map_or((0., 0.), |pointer| {
+            parallax_offset(
+                (f32::from(pointer.x), f32::from(pointer.y)),
+                (f32::from(viewport.width), f32::from(viewport.height)),
+                parallax,
+            )
         });
-        self.check = Some((at, task));
+        let (drift, settled) = ease_offset(self.drift, target, step);
+        self.drift = drift;
+        if !settled {
+            ui::request_animation_frame(window);
+        }
+        drift
     }
 }
 
@@ -538,17 +772,47 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::shared::diagnostics::render("Backdrop");
         self.idle = self.last_input.elapsed() >= IDLE;
+        let now = Instant::now();
+        let keep_moving = animate_while_working(cx);
+        let working = !keep_moving && (self.working)(cx);
+        if working {
+            self.last_work = Some(now);
+        }
+        let (resting, wake) = if keep_moving {
+            (false, None)
+        } else {
+            work_rest(working, self.last_work, now)
+        };
         let app = (self.app)(cx);
-        let layer = layer(self.idle, app, window, cx);
+        let parallax = if cx.reduce_motion() {
+            0.
+        } else {
+            shown(cx).map_or(0., |b| b.parallax)
+        };
+        self.drifts = parallax > 0.;
+        let drift = self.drift_now(parallax, window);
+        let layer = layer(self.idle, resting, app, drift, window, cx);
         if !self.idle && layer.as_ref().is_some_and(|l| l.moves) {
-            self.check_idle_at(self.last_input + IDLE, cx);
+            redraw_at(&mut self.check, self.last_input + IDLE, cx);
+        }
+        if let Some(at) = wake.filter(|_| layer.is_some()) {
+            redraw_at(&mut self.quiet, at, cx);
         }
         div()
             .relative()
             .size_full()
-            .capture_key_down(cx.listener(|this, _: &KeyDownEvent, _, cx| this.touched(cx)))
+            .capture_key_down(cx.listener(|this, _: &KeyDownEvent, _, cx| {
+                this.last_work = Some(Instant::now());
+                this.touched(cx);
+            }))
             .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, cx| this.touched(cx)))
-            .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _, cx| this.touched(cx)))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                this.touched(cx);
+                this.pointer = Some(event.position);
+                if this.drifts {
+                    cx.notify();
+                }
+            }))
             .on_scroll(cx.listener(|this, _: &ScrollEvent, _, cx| this.touched(cx)))
             .children(layer.map(|l| l.element))
             .child(content(&self.content))
@@ -576,34 +840,81 @@ fn content(content: &AnyView) -> AnyElement {
     content.clone().into_any_element()
 }
 
-/// The backdrop layer, and whether its scene moves.
+/// The backdrop layer, and whether its scene or video moves.
 struct Layer {
     element: AnyElement,
     moves: bool,
 }
 
+/// What the media canvas draws this frame, and its size in pixels.
+enum Media {
+    /// A picture (or a video frame made one), at a frame of it.
+    Image(Arc<RenderImage>, usize),
+    /// A video frame the system decoded, drawn without a copy.
+    #[cfg(target_os = "macos")]
+    Surface(objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>),
+}
+
+/// Where the picture or video goes: how it fits, where it anchors, its
+/// parallax share and how far it has drifted.
+#[derive(Clone, Copy)]
+struct Placement {
+    fit: Fit,
+    position: (f32, f32),
+    parallax: f32,
+    drift: (f32, f32),
+}
+
 /// The backdrop layer for the window, or `None` when the active theme has
 /// none or its decorations are hidden. Without the layer its keyed state
-/// leaves with the frame, and the scene thread with it. `idle`: nobody has
-/// touched the window for a while, so the scene holds still. `app`: the
-/// shown conversation, which the scene reads without restarting.
-fn layer(idle: bool, app: AppState, window: &mut Window, cx: &mut App) -> Option<Layer> {
+/// leaves with the frame, and the scene thread and video with it. `idle`:
+/// nobody has touched the window for a while, so the scene and video hold
+/// still. `working`: the person types or the shown agent works, so they
+/// hold still too, also behind the window. `app`: the shown conversation,
+/// which the scene reads without restarting. `drift`: how far the picture
+/// has drifted with the pointer.
+fn layer(
+    idle: bool,
+    working: bool,
+    app: AppState,
+    drift: (f32, f32),
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Layer> {
     let backdrop = shown(cx)?.clone();
     let theme = cx.global::<Themes>().active_theme().clone();
     let motion = motion_now(cx);
-    let moving = scene_moves(
-        motion,
-        backdrop.speed,
-        idle,
-        window.is_window_active(),
-        animate_unfocused(cx),
-        cx.reduce_motion(),
-    );
+    let active = window.is_window_active();
+    let unfocused = animate_unfocused(cx);
+    let reduce = cx.reduce_motion();
+    let moves = |speed| !working && scene_moves(motion, speed, idle, active, unfocused, reduce);
+    let moving = moves(backdrop.speed);
+    let tween = motion.tween().filter(|_| moving);
+    let tween_every = tween.map(|(every, _)| every);
+    // A GIF plays whenever motion may run, whatever the scene's speed.
+    let lively = moves(1.);
+    let power = cx
+        .try_global::<PowerNow>()
+        .map_or_else(Power::default, |p| p.0);
+    // Only a custom video can ask to rest on battery.
+    let battery_rest =
+        power == Power::Battery && custom::custom(cx).is_some_and(|c| c.pause_on_battery);
+    let video_moves = backdrop.video.as_ref().is_some_and(|v| moves(v.speed)) && !battery_rest;
 
     // Kept while the layer renders, so the scene stops with the window or the theme.
     let slot = window.use_keyed_state("theme-backdrop", cx, |_, _| Slot::default());
+    let video_on = play(backdrop.video.as_ref(), video_moves, &slot, window, cx);
+    // A playing video replaces the picture: it is only its poster then,
+    // shown sharp until the first frame.
+    let picture = backdrop.image.clone();
     let blur = cx.global::<Themes>().glass.blur;
-    let blurred = blurred_picture(&backdrop, blur, &slot, window, cx);
+    let blurred = blurred_picture(
+        picture.as_ref().filter(|_| !video_on),
+        blur,
+        &slot,
+        window,
+        cx,
+    );
     // A scene is redrawn every frame: it is faded toward the background
     // instead of blurred (no CPU blur per frame).
     let fade = if backdrop.scene.is_some() {
@@ -611,21 +922,29 @@ fn layer(idle: bool, app: AppState, window: &mut Window, cx: &mut App) -> Option
     } else {
         0.
     };
+    // A camera or effects move the picture on the scene's clock, so they run
+    // a scene that draws nothing when the theme has none.
+    let picture_moves = !video_on && backdrop.picture_moves();
     // Effects move the picture's own pixels: they start from the same
     // blurred picture, so a new strength restarts them.
-    let effects_blur = if backdrop.effects.is_empty() {
-        0
-    } else {
+    let effects_blur = if picture_moves && !backdrop.effects.is_empty() {
         gentle_core::glass::blur_percent(blur)
+    } else {
+        0
     };
-    // A camera or effects move the image on the scene's clock, so they run
-    // a scene that draws nothing when the theme has none.
-    let natural = backdrop.image.as_ref().and(backdrop.image_size);
     let code = backdrop
         .scene
         .as_ref()
         .map(|s| s.code.clone())
-        .or_else(|| backdrop.moves().then(|| STILL.clone()));
+        .or_else(|| picture_moves.then(|| STILL.clone()));
+    // With a scene running, a picture it can place (covering the window,
+    // centered, still or moved by the camera) is painted where each frame
+    // puts it, so what the scene draws on it stays on it.
+    let centered =
+        backdrop.fit == Fit::Cover && backdrop.position == (0.5, 0.5) && backdrop.parallax == 0.;
+    let natural = backdrop.image_size.filter(|_| {
+        picture.is_some() && !video_on && code.is_some() && (picture_moves || centered)
+    });
     let scene = code.as_ref().map(|code| {
         let key = format!(
             "{}|{}|{}|{:?}|{:?}|{:?}|{effects_blur}",
@@ -633,14 +952,28 @@ fn layer(idle: bool, app: AppState, window: &mut Window, cx: &mut App) -> Option
             backdrop.cell,
             backdrop.speed,
             natural,
-            backdrop.camera,
-            backdrop.effects
+            backdrop.camera.filter(|_| picture_moves),
+            backdrop
+                .effects
+                .iter()
+                .filter(|_| picture_moves)
+                .collect::<Vec<_>>()
         );
         slot.update(cx, |slot, cx| {
+            // Same scene code keeps the running one: by pointer (built-in
+            // themes share one Arc) or by content, so re-parsing the user's
+            // themes (any file in the folder changed) doesn't restart an
+            // untouched scene from time 0. When only the content matches,
+            // the running scene adopts the fresh Arc, so the next frame
+            // compares by pointer instead of the whole text again, until
+            // the next re-parse.
             let same = slot
                 .running
                 .as_ref()
-                .is_some_and(|r| Arc::ptr_eq(&r.code, code) && r.key == key);
+                .is_some_and(|r| (Arc::ptr_eq(&r.code, code) || *r.code == **code) && r.key == key);
+            if same && let Some(r) = slot.running.as_mut() {
+                r.code = code.clone();
+            }
             if !same {
                 let scene = Scene::start(
                     Setup {
@@ -649,11 +982,11 @@ fn layer(idle: bool, app: AppState, window: &mut Window, cx: &mut App) -> Option
                         cell: backdrop.cell,
                         speed: backdrop.speed,
                         colors: model::scene_colors(&theme),
-                        image: natural.map(|size| (size, backdrop.camera)),
-                        effects: backdrop
-                            .image
+                        image: natural
+                            .map(|size| (size, backdrop.camera.filter(|_| picture_moves))),
+                        effects: picture
                             .clone()
-                            .filter(|_| !backdrop.effects.is_empty())
+                            .filter(|_| picture_moves && !backdrop.effects.is_empty())
                             .map(|image| (image, backdrop.effects.clone())),
                         blur: effects_blur as f32 / 100.,
                     },
@@ -685,25 +1018,49 @@ fn layer(idle: bool, app: AppState, window: &mut Window, cx: &mut App) -> Option
             scene.set_moving(moving);
             scene.set_app(app);
             scene.set_pace(motion.pace());
-            scene.frame()
+            scene.set_tween(tween.map(|(_, pace)| pace));
+            let latest = scene.frame();
+            (latest, tween_every.and_then(|_| scene.tweened()))
         })
     });
     if code.is_none() {
         slot.update(cx, |slot, _| slot.running = None);
     }
-    let frame = scene.flatten();
+    // While the scene's frames follow one another the window moves the
+    // shapes between them itself, at the motion's display rate and a little
+    // behind the scene, so motion keeps an even speed; the scene needn't
+    // ask for draws of its own then.
+    let frame = match scene {
+        Some((_, Some((from, to)))) => {
+            if let Some(every) = tween_every {
+                ui::request_frame_in(every, window, cx);
+            }
+            match to {
+                Some((to, along)) => Some(Arc::new(scene::tween(&from, &to, along))),
+                None => Some(from),
+            }
+        }
+        Some((frame, None)) => frame,
+        None => None,
+    };
     let sky = backdrop.sky.clone();
     let dim = backdrop.dim;
     let veil = backdrop.veil;
     let bg = theme.bg;
     let size_slot = slot.clone();
     let patch_slot = slot.clone();
-    // With a scene running, the image is painted where each frame puts it,
-    // so what the scene draws on it stays on it as the camera moves.
-    let framed_image = backdrop
-        .image
-        .clone()
-        .filter(|_| code.is_some() && natural.is_some());
+    let video_slot = slot.clone();
+    let framed_image = picture.clone().filter(|_| natural.is_some());
+    // Otherwise the picture (or the video's poster) is placed by its fit.
+    let poster = picture.filter(|_| natural.is_none());
+    let poster_size = backdrop.image_size;
+    let poster_blurred = blurred.clone();
+    let placement = Placement {
+        fit: backdrop.fit,
+        position: backdrop.position,
+        parallax: backdrop.parallax,
+        drift,
+    };
 
     let mut layer = div().absolute().inset_0();
     if !sky.is_empty() {
@@ -716,22 +1073,37 @@ fn layer(idle: bool, app: AppState, window: &mut Window, cx: &mut App) -> Option
             .inset_0(),
         );
     }
-    if let Some(image) = backdrop.image.clone().filter(|_| framed_image.is_none()) {
-        let source = match blurred.clone() {
-            Some(blurred) => ImageSource::Render(blurred),
-            None => ImageSource::Image(image),
-        };
-        layer = layer
-            .child(
-                img(source)
-                    .absolute()
-                    .inset_0()
-                    .size_full()
-                    .object_fit(ObjectFit::Cover),
+    if poster.is_some() || video_on {
+        layer = layer.child(
+            canvas(
+                move |_, window, cx| {
+                    if video_on && let Some(media) = video_media(&video_slot, window, cx) {
+                        return Some(media);
+                    }
+                    let sharp = poster?.use_render_image(window, cx)?;
+                    let image = poster_blurred.unwrap_or(sharp);
+                    let (index, next) = gif_frame(&image);
+                    if let Some(next) = next.filter(|_| lively) {
+                        ui::request_frame_in(next, window, cx);
+                    }
+                    let size = poster_size.unwrap_or_else(|| {
+                        let size = image.size(index);
+                        (size.width.0 as f32, size.height.0 as f32)
+                    });
+                    Some((Media::Image(image, index), size))
+                },
+                move |bounds, media, window, _| {
+                    if let Some((media, size)) = media {
+                        paint_media(&media, size, placement, bounds, window);
+                        if dim > 0. {
+                            window.paint_quad(fill(bounds, color(f64::from(bg), f64::from(dim))));
+                        }
+                    }
+                },
             )
-            .when(dim > 0., |d| {
-                d.child(div().absolute().inset_0().bg(rgb(bg)).opacity(dim))
-            });
+            .absolute()
+            .inset_0(),
+        );
     }
     if code.is_some() {
         layer = layer.child(
@@ -773,15 +1145,12 @@ fn layer(idle: bool, app: AppState, window: &mut Window, cx: &mut App) -> Option
                             window.paint_quad(fill(bounds, color(f64::from(bg), f64::from(dim))));
                         }
                     }
-                    // Each in one layer: thousands of overlapping shapes
-                    // share one draw order instead of each being placed in
-                    // GPUI's bounds tree, by far the costliest part otherwise.
-                    // Within a layer, shapes keep their order and glyphs draw
-                    // over shapes.
+                    // In layers ([`paint_frame`]): thousands of overlapping
+                    // shapes share a few draw orders instead of each being
+                    // placed in GPUI's bounds tree, by far the costliest
+                    // part otherwise.
                     if let Some(frame) = &frame {
-                        window.paint_layer(bounds, |window| {
-                            paint_frame(&frame.commands, &frame.points, bounds.origin, window, cx)
-                        });
+                        paint_frame(&frame.commands, &frame.points, bounds, window, cx);
                     }
                     if fade > 0. {
                         window.paint_layer(bounds, |window| {
@@ -799,25 +1168,174 @@ fn layer(idle: bool, app: AppState, window: &mut Window, cx: &mut App) -> Option
     }
     Some(Layer {
         element: layer.into_any_element(),
-        moves: moving,
+        moves: moving || video_moves,
     })
 }
 
-/// The theme's picture blurred at `blur` (0–1), once it is ready; `None`
-/// while it is sharp or still being made (the sharp picture shows). The
-/// copy is made on a background thread from the frames GPUI already
-/// decoded; a copy for another picture or strength leaves the atlas.
+/// Open, keep or close the window's video for `source`, and play or pause
+/// it. A new file opens a new player; new options reach the one playing.
+/// Whether a video plays (opened).
+fn play(
+    source: Option<&VideoSource>,
+    playing: bool,
+    slot: &Entity<Slot>,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let Some(source) = source else {
+        let stale = slot.update(cx, |slot, _| slot.video.take().and_then(|v| v.image));
+        if let Some((_, image)) = stale {
+            let _ = window.drop_image(image);
+        }
+        return false;
+    };
+    let options = PlayOptions {
+        speed: source.speed,
+        looping: source.looping,
+    };
+    let (stale, error) = slot.update(cx, |slot, cx| {
+        let mut stale = None;
+        if slot.video.as_ref().is_none_or(|v| v.path != source.path) {
+            stale = slot.video.take().and_then(|v| v.image);
+            slot.video = Some(Playing::open(source, options, cx));
+        }
+        let Some(video) = slot.video.as_mut() else {
+            return (stale, None);
+        };
+        if let Ok(player) = &video.player {
+            if video.options != options {
+                player.set_options(options);
+                video.options = options;
+            }
+            if video.playing != playing {
+                player.set_playing(playing);
+                video.playing = playing;
+            }
+        }
+        (stale, video.player.as_ref().err().cloned())
+    });
+    if let Some((_, image)) = stale {
+        let _ = window.drop_image(image);
+    }
+    let opened = error.is_none();
+    note_video(&source.path, error, cx);
+    opened
+}
+
+/// The video's newest frame, ready to paint, and its size (the video's
+/// own, which a copied frame may be scaled down from); `None` before the
+/// first. Pixel frames become an image once each, and the previous one
+/// leaves GPUI's atlas.
+fn video_media(
+    slot: &Entity<Slot>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<(Media, (f32, f32))> {
+    let (frame, size) = {
+        let player = slot.read(cx).video.as_ref()?.player.as_ref().ok()?;
+        (player.frame()?, player.size())
+    };
+    match frame {
+        // Placed once the decoder knows the video's size.
+        #[cfg(target_os = "macos")]
+        VideoFrame::Surface(buffer) => Some((Media::Surface(buffer), size?)),
+        VideoFrame::Pixels {
+            width,
+            height,
+            bgra,
+        } => {
+            let size = size.unwrap_or((width as f32, height as f32));
+            let (image, stale) = slot.update(cx, |slot, _| {
+                let playing = slot.video.as_mut()?;
+                if let Some((held, image)) = &playing.image
+                    && Arc::ptr_eq(held, &bgra)
+                {
+                    return Some((image.clone(), None));
+                }
+                let buffer = image::RgbaImage::from_raw(width, height, bgra.as_ref().clone())?;
+                let image = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
+                let stale = playing.image.replace((bgra, image.clone()));
+                Some((image, stale.map(|(_, old)| old)))
+            })?;
+            if let Some(stale) = stale {
+                let _ = window.drop_image(stale);
+            }
+            Some((Media::Image(image, 0), size))
+        }
+    }
+}
+
+/// Paint `media` (`natural` pixels) in `bounds` where `placement` puts it:
+/// once, or tiled; never outside `bounds`. Center and Tile show the media
+/// at its own pixels (one image pixel per device pixel, so it stays sharp
+/// on high-density screens), and every edge lands on a device pixel, so
+/// tiles meet without a seam.
+fn paint_media(
+    media: &Media,
+    natural: (f32, f32),
+    placement: Placement,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+) {
+    let scale = window.scale_factor().max(1.);
+    let natural = match placement.fit {
+        Fit::Center | Fit::Tile => (natural.0 / scale, natural.1 / scale),
+        Fit::Cover | Fit::Contain => natural,
+    };
+    let area = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+    let rects = media_rect(
+        area,
+        natural,
+        placement.fit,
+        placement.position,
+        placement.parallax,
+        placement.drift,
+    );
+    let (ox, oy) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+    let snap = |v: f32| (v * scale).round() / scale;
+    for [x, y, w, h] in rects {
+        let (x0, y0) = (snap(ox + x), snap(oy + y));
+        let (x1, y1) = (snap(ox + x + w), snap(oy + y + h));
+        let at = Bounds::new(
+            point(px(x0), px(y0)),
+            gpui_kit::size(px(x1 - x0), px(y1 - y0)),
+        );
+        match media {
+            Media::Image(image, index) => {
+                let _ = window.paint_image(
+                    bounds,
+                    at,
+                    Corners::default(),
+                    image.clone(),
+                    *index,
+                    false,
+                );
+            }
+            // A surface stretches to its bounds: the mask crops what
+            // overflows the window.
+            #[cfg(target_os = "macos")]
+            Media::Surface(buffer) => {
+                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    window.paint_surface(at, buffer.clone())
+                });
+            }
+        }
+    }
+}
+
+/// `picture` blurred at `blur` (0–1), once it is ready; `None` while it is
+/// sharp or still being made (the sharp picture shows). The copy is made on
+/// a background thread from the frames GPUI already decoded; a copy for
+/// another picture or strength leaves the atlas.
 fn blurred_picture(
-    backdrop: &Backdrop,
+    picture: Option<&Arc<Image>>,
     blur: f32,
     slot: &Entity<Slot>,
     window: &mut Window,
     cx: &mut App,
 ) -> Option<Arc<RenderImage>> {
     let percent = gentle_core::glass::blur_percent(blur);
-    let key = backdrop
-        .image
-        .as_ref()
+    let key = picture
         .filter(|_| percent > 0)
         .map(|image| (image.id(), percent));
     let existing = slot.update(cx, |slot, _| match &slot.blurred {
@@ -833,7 +1351,7 @@ fn blurred_picture(
     }
     let key = key?;
     // GPUI decodes the picture (and caches it); until then, try next frame.
-    let sharp = backdrop.image.clone()?.use_render_image(window, cx)?;
+    let sharp = picture.cloned()?.use_render_image(window, cx)?;
     let strength = percent as f32 / 100.;
     let making = cx
         .background_executor()
@@ -1210,11 +1728,45 @@ fn subpaths(points: &[f64], start: f64, count: f64) -> impl Iterator<Item = (&[[
         })
 }
 
-/// Paint a scene's frame (`kit.js` documents the commands).
+/// A fill command's points when they are one convex outline
+/// ([`gentle_core::polygon::convex`]), which paints as a fan of triangles.
+fn convex_outline(points: &[f64], start: f64, count: f64) -> Option<&[[f64; 2]]> {
+    let mut runs = subpaths(points, start, count);
+    let (run, _) = runs.next()?;
+    (runs.next().is_none() && gentle_core::polygon::convex(run)).then_some(run)
+}
+
+/// Where a run of commands from `start` ends that one layer draws in their
+/// own order. Within a layer GPUI draws every quad, then every path, then
+/// glyphs, then pictures, so a shape of an earlier kind after a later one
+/// (a torii's rects after a mountain's path) starts a new layer, or it
+/// would draw under what the scene drew before it.
+fn run_end(chunks: &[[f64; STRIDE]], start: usize) -> usize {
+    let mut top = 0;
+    for (i, c) in chunks.iter().enumerate().skip(start) {
+        let rank = match c[0] as u32 {
+            1 | 2 | 5 => 1,
+            6..=8 => 2,
+            3 => 3,
+            4 => 4,
+            _ => 0,
+        };
+        if rank < top {
+            return i;
+        }
+        top = rank;
+    }
+    chunks.len()
+}
+
+/// Paint a scene's frame (`kit.js` documents the commands) in `bounds`, in
+/// the order it drew them: each run [`run_end`] finds in one layer, so
+/// thousands of shapes share a few draw orders instead of each being placed
+/// in GPUI's bounds tree.
 fn paint_frame(
     commands: &[f64],
     points: &[f64],
-    origin: Point<Pixels>,
+    bounds: Bounds<Pixels>,
     window: &mut Window,
     _: &mut App,
 ) {
@@ -1225,9 +1777,28 @@ fn paint_frame(
             *current.borrow_mut() = family.clone();
         }
     });
-    let (ox, oy) = (f32::from(origin.x), f32::from(origin.y));
+    let (ox, oy) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
     let at = |x: f64, y: f64| point(px(ox + x as f32), px(oy + y as f32));
-    for c in commands.as_chunks::<STRIDE>().0 {
+    let chunks = commands.as_chunks::<STRIDE>().0;
+    let mut start = 0;
+    while start < chunks.len() {
+        let end = run_end(chunks, start);
+        window.paint_layer(bounds, |window| {
+            paint_run(&chunks[start..end], points, at, &family, window)
+        });
+        start = end;
+    }
+}
+
+/// One run of [`paint_frame`], in the layer it is in.
+fn paint_run(
+    commands: &[[f64; STRIDE]],
+    points: &[f64],
+    at: impl Fn(f64, f64) -> Point<Pixels>,
+    family: &SharedString,
+    window: &mut Window,
+) {
+    for c in commands {
         match c[0] as u32 {
             // rect: x, y, w, h, radius, color, alpha
             1 => {
@@ -1256,7 +1827,7 @@ fn paint_frame(
                     continue;
                 };
                 let size = (c[3] as f32).clamp(4., 200.);
-                let Some(g) = glyph(ch, size, c[7] != 0., &family, window) else {
+                let Some(g) = glyph(ch, size, c[7] != 0., family, window) else {
                     continue;
                 };
                 let baseline = at(
@@ -1309,25 +1880,40 @@ fn paint_frame(
                 if !gradient && c[5] < 0.005 {
                     continue;
                 }
-                let mut path = if width > 0. {
-                    PathBuilder::stroke(px(width))
-                } else {
-                    PathBuilder::fill()
-                };
-                for (run, closed) in subpaths(points, c[1], c[2]) {
+                let path = if width == 0.
+                    && let Some(run) = convex_outline(points, c[1], c[2])
+                {
+                    // A convex outline is a fan of triangles from its first
+                    // point: no general tessellation, which costs most of a
+                    // frame with many shapes.
                     let [first, rest @ ..] = run else { continue };
-                    if rest.is_empty() {
-                        continue;
-                    }
-                    path.move_to(at(first[0], first[1]));
+                    let mut path = Path::new(at(first[0], first[1]));
                     for p in rest {
                         path.line_to(at(p[0], p[1]));
                     }
-                    if closed || width == 0. {
-                        path.close();
+                    path
+                } else {
+                    let mut path = if width > 0. {
+                        PathBuilder::stroke(px(width))
+                    } else {
+                        PathBuilder::fill()
+                    };
+                    for (run, closed) in subpaths(points, c[1], c[2]) {
+                        let [first, rest @ ..] = run else { continue };
+                        if rest.is_empty() {
+                            continue;
+                        }
+                        path.move_to(at(first[0], first[1]));
+                        for p in rest {
+                            path.line_to(at(p[0], p[1]));
+                        }
+                        if closed || width == 0. {
+                            path.close();
+                        }
                     }
-                }
-                let Ok(path) = path.build() else { continue };
+                    let Ok(path) = path.build() else { continue };
+                    path
+                };
                 if gradient {
                     window.paint_path(
                         path,
@@ -1350,8 +1936,32 @@ fn paint_frame(
 mod tests {
     // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
     use super::{
-        Motion, Power, UNFOCUSED_KEY, eased, lets_move, read_animate_unfocused, scene_moves,
+        Motion, Power, QUIET, STRIDE, UNFOCUSED_KEY, WORKING_KEY, eased, lets_move,
+        read_animate_unfocused, read_animate_while_working, run_end, scene_moves, work_rest,
     };
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_shape_of_an_earlier_kind_after_a_later_one_starts_a_new_layer() {
+        let command = |kind: f64| {
+            let mut c = [0.; STRIDE];
+            c[0] = kind;
+            c
+        };
+        // rect, path | rect, ellipse, glyph | path: a rect after a path, or
+        // a path after a glyph, would draw under it in the same layer.
+        let frame = [
+            command(1.),
+            command(7.),
+            command(1.),
+            command(2.),
+            command(3.),
+            command(6.),
+        ];
+        assert_eq!(run_end(&frame, 0), 2);
+        assert_eq!(run_end(&frame, 2), 5);
+        assert_eq!(run_end(&frame, 5), 6);
+    }
 
     #[test]
     fn a_window_behind_rests_motion_unless_the_person_keeps_it() {
@@ -1407,5 +2017,42 @@ mod tests {
         crate::shared::themes::write_key(&path, UNFOCUSED_KEY, false.into()).unwrap();
         assert!(!read_animate_unfocused(&path));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn animate_while_working_is_on_until_saved_off() {
+        let dir = std::env::temp_dir().join(format!(
+            "gentle-backdrop-working-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        // No file, then a file without the key: on.
+        assert!(read_animate_while_working(&path));
+        crate::shared::themes::write_key(&path, "theme", "Gentle".into()).unwrap();
+        assert!(read_animate_while_working(&path));
+        crate::shared::themes::write_key(&path, WORKING_KEY, false.into()).unwrap();
+        assert!(!read_animate_while_working(&path));
+        crate::shared::themes::write_key(&path, WORKING_KEY, true.into()).unwrap();
+        assert!(read_animate_while_working(&path));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_scene_holds_still_while_the_person_works_and_moves_again_after() {
+        let now = Instant::now();
+        // Never worked: it moves.
+        assert_eq!(work_rest(false, None, now), (false, None));
+        // The agent works: still, until the agent stops (no timer).
+        assert_eq!(work_rest(true, Some(now), now), (true, None));
+        // A key a second ago: still, moving again `QUIET` after it.
+        let key = now - Duration::from_secs(1);
+        assert_eq!(work_rest(false, Some(key), now), (true, Some(key + QUIET)));
+        // Long enough after: it moves.
+        assert_eq!(work_rest(false, Some(key), key + QUIET), (false, None));
     }
 }

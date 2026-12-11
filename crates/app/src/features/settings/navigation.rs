@@ -266,7 +266,7 @@ impl SettingsPage {
                 "settings-nav-appearance-themes",
                 "settings.nav.appearance.themes",
                 "settings.nav.appearance.themes.description",
-                "theme themes color colors dark light import share link library animated background picture wallpaper gentle pi popular",
+                "theme themes color colors dark light import share link library animated background backgrounds picture image photo wallpaper video movie custom fit cover contain tile position dim parallax drop gentle pi popular fondo fondos imagen paralaje",
             ),
             Self::AppearanceEffects => (
                 C::Appearance,

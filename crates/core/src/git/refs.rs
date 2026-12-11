@@ -284,6 +284,32 @@ pub fn worktree_path(main: &Path, branch: &str, taken: impl Fn(&Path) -> bool) -
         .map_or_else(|| "repo".into(), |name| name.to_string_lossy());
     let parent = main.parent().unwrap_or(main);
     let base = parent.join(format!("{repo}.worktrees"));
+    let leaf = worktree_leaf(branch);
+    let first = base.join(&leaf);
+    if !taken(&first) {
+        return first;
+    }
+    (2..)
+        .map(|n| base.join(format!("{leaf}-{n}")))
+        .find(|path| !taken(path))
+        .expect("an unbounded range yields a free name")
+}
+
+/// [`worktree_path`] for a repository on another machine, whose main
+/// worktree `main` is a path there ([`crate::remote_path`]): `/` between
+/// names whatever this computer uses. A name taken there is git's to
+/// refuse.
+pub fn worktree_path_there(main: &str, branch: &str) -> String {
+    use crate::remote_path;
+    let repo = remote_path::file_name(main).unwrap_or("repo");
+    let parent = remote_path::parent(main).unwrap_or(main);
+    let base = remote_path::join(parent, &format!("{repo}.worktrees"));
+    remote_path::join(&base, &worktree_leaf(branch))
+}
+
+/// The folder name of a worktree for `branch`: its `/` (and `\`, `:`) as
+/// `-`, so it stays one folder.
+fn worktree_leaf(branch: &str) -> String {
     let leaf: String = branch
         .trim_matches('/')
         .chars()
@@ -295,19 +321,11 @@ pub fn worktree_path(main: &Path, branch: &str, taken: impl Fn(&Path) -> bool) -
             }
         })
         .collect();
-    let leaf = if leaf.is_empty() {
+    if leaf.is_empty() {
         "worktree".into()
     } else {
         leaf
-    };
-    let first = base.join(&leaf);
-    if !taken(&first) {
-        return first;
     }
-    (2..)
-        .map(|n| base.join(format!("{leaf}-{n}")))
-        .find(|path| !taken(path))
-        .expect("an unbounded range yields a free name")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -551,6 +569,19 @@ mod tests {
         assert_eq!(
             worktree_path(main, "fix", |p| taken.iter().any(|t| t == p)),
             PathBuf::from("/code/app.worktrees/fix-3")
+        );
+    }
+
+    /// Another machine's: `/` between names on every computer.
+    #[test]
+    fn new_worktrees_there_go_beside_the_repository_with_slashes() {
+        assert_eq!(
+            worktree_path_there("/home/user/demo", "feature/login"),
+            "/home/user/demo.worktrees/feature-login"
+        );
+        assert_eq!(
+            worktree_path_there("/home/user/demo/", ""),
+            "/home/user/demo.worktrees/worktree"
         );
     }
 
