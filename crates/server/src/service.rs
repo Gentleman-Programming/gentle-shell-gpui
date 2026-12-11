@@ -306,10 +306,15 @@ fn connect(paths: &Paths) -> Result<Connection> {
 
 /// A client connection over `socket`, the server's endpoint, past `hello`.
 pub fn join(socket: local::LocalStream) -> Result<Connection> {
+    greeted(socket).map(|(connection, _)| connection)
+}
+
+/// [`join`], with the server's `hello`, which says what it offers.
+pub fn greeted(socket: local::LocalStream) -> Result<(Connection, serde_json::Value)> {
     let connection = Connection::plain(local::relay_stream(socket), "local".into())?;
-    plain::greet(&connection, ANSWER_DEADLINE)?
+    let hello = plain::greet(&connection, ANSWER_DEADLINE)?
         .ok_or_else(|| anyhow!("the server did not answer"))?;
-    Ok(connection)
+    Ok((connection, hello))
 }
 
 /// Start the server with `options` with the machine or the session, and

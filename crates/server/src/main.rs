@@ -16,7 +16,8 @@
 //! `--web`, serves the phone on loopback for `tailscale serve` (`web.rs`).
 //! From a
 //! terminal, `list` names its sessions and `rpc <id>` speaks Pi's RPC
-//! protocol for one of them (`rpc.rs`).
+//! protocol for one of them (`rpc.rs`); `bot …` manages its private bots
+//! as their owner (`bot_cli.rs`).
 //!
 //! ```text
 //! gentle-shell-server run [OPTIONS]      serve in the foreground (systemd runs this)
@@ -27,6 +28,7 @@
 //! gentle-shell-server stdio              bridge stdin and stdout to the server (SSH)
 //! gentle-shell-server list [--json]      this machine's sessions
 //! gentle-shell-server rpc <id>           one session in Pi's RPC protocol, on stdin and stdout
+//! gentle-shell-server bot <command>      this machine's private bots (list, create, assign…)
 //! gentle-shell-server install [OPTIONS]  start at boot and keep running logged out
 //! gentle-shell-server uninstall          undo install
 //! gentle-shell-server version
@@ -34,6 +36,7 @@
 
 mod activations;
 mod assignments;
+mod bot_cli;
 mod bots;
 mod bridge;
 mod engram;
@@ -81,6 +84,34 @@ Commands:
              session <id>, as one more client, starting the server if
              needed; end of input or Ctrl+C detaches, the agent runs on.
              From another machine: ssh HOST gentle-shell-server rpc <id>
+  bot        This machine's private bots, as their owner, through the
+             running server (it never starts one), sending what Gentle
+             Shell Desktop sends; --json prints the server's answer as one
+             JSON value. Errors go to stderr, with exit code 1:
+    bot list                        id, name and folder of each bot
+    bot create --name <name> --cwd <absolute folder>
+        (--instructions <text> | --instructions-file <path|->)
+                                    make a bot (- reads stdin)
+    bot delete <bot> --yes          remove it, its assignments, replies and
+                                    scheduled work; its conversations and
+                                    saved sessions are kept
+    bot assign <bot> (--text <text> | --text-file <path|->)
+        [--submission-id <id>] [--start]
+                                    queue work; a retry with the same
+                                    submission id records it once (one is
+                                    made and printed when not given);
+                                    --start then starts it, --json prints
+                                    [submitted, run]
+    bot assignments <bot>           its work: id, state, first line
+    bot start <bot> <assignment>    start queued work in a new session
+    bot status <bot> <assignment>   how that work's run stands
+    bot daily <bot>                 its daily rule
+    bot daily <bot> (--text <text> | --text-file <path|->)
+        [--time HH:MM] [--days 0-6,…]
+                                    set it: at HH:MM on this machine's clock
+                                    (00:00 UTC without --time), on those
+                                    weekdays (0 is Sunday; they need --time)
+    bot daily <bot> --off           turn it off; queued work stays
   install    Start the server with this machine or session, and now, with
              the options given (systemd, launchd, or the Windows Run key)
   uninstall  Undo install
@@ -158,6 +189,7 @@ fn run(command: &str) -> anyhow::Result<()> {
             [session] if !session.starts_with('-') => rpc::rpc(&paths, session),
             _ => anyhow::bail!("usage: gentle-shell-server rpc <session id>"),
         },
+        "bot" => bot_cli::bot(&paths, &arguments()),
         "install" => service::install(&paths, &options()?),
         "uninstall" => service::uninstall(&paths),
         other => anyhow::bail!("unknown command {other:?}; see gentle-shell-server help"),

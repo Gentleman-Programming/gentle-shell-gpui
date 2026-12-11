@@ -541,6 +541,26 @@ ssh host gentle-shell-server rpc <id>       # the same from another machine
 
 End of input (once the commands sent have their responses), and on Unix Ctrl+C or SIGTERM, detach and exit with 0: the agent runs on (on Windows Ctrl+C ends it at once, see the Windows notes above). If the session ends (closed, its agent stopped, the server stopped), `rpc` says so on stderr and exits with 1. It never starts an agent of its own and never opens the session's file. Not done: Gentle Shell using the server by itself, or the server opening terminal panes (tmux, herdr).
 
+### Private bots
+
+The machine's owner, or an agent they ask, manages its private bots with `bot`, on the machine itself or over SSH:
+
+```sh
+gentle-shell-server bot list                                  # ID  NAME  CWD of each bot, or "no bots"
+gentle-shell-server bot create --name Notes --cwd /srv/notes --instructions "Summarize notes."
+gentle-shell-server bot create --name Notes --cwd /srv/notes --instructions-file - < brief.md
+gentle-shell-server bot delete <bot> --yes                    # "deleted bot <bot>"
+gentle-shell-server bot assign <bot> --text "Check the inbox." [--submission-id <id>] [--start]
+gentle-shell-server bot assignments <bot>                     # ID  STATE  first line of the text
+gentle-shell-server bot start <bot> <assignment>              # start queued work in a new session
+gentle-shell-server bot status <bot> <assignment>             # ID  STATE  [session …] [why]
+gentle-shell-server bot daily <bot>                           # the daily rule, or "no daily rule"
+gentle-shell-server bot daily <bot> --text "Review." --time 09:30 --days 1,2,3,4,5
+gentle-shell-server bot daily <bot> --off                     # "daily rule off"; queued work stays
+```
+
+Each command joins the running server as `list` does (with none it fails and starts none) and sends the request the app sends, refused before it goes out by the same checks (a name of up to 128 bytes, instructions and texts of up to 8192, `--cwd` an absolute folder that exists on this machine, `--time` as `HH:MM`, `--days` weekdays 0 = Sunday … 6, ascending, only with `--time`). A server older than the command that doesn't offer an operation in its `hello` is named in the error: restart it. `--instructions-file` and `--text-file` read a file, or stdin with `-`. `create` prints `created bot <id>`; `assign` prints `queued assignment <id> (submission <submission id>)`: without `--submission-id` it makes a random one, and running it again with that id after a failure returns the same assignment instead of recording the work twice (the error names the id to retry with). `--start` then sends one start and prints its run. `delete` asks for `--yes`, as the app asks before deleting; without it nothing is sent. `daily` with `--text` keeps the rule's key, as the app does, and without `--time` the rule runs at 00:00 UTC. With `--json`, each prints the server's answer as one JSON value on stdout (`bots`, `bot_created`, `bot_deleted`, `bot_assignment_submitted`, `bot_assignments`, `bot_assignment_run`, `bot_activation_daily`; `assign --start` prints both answers in an array). Errors go to stderr as `gentle-shell-server: …` with exit code 1. Scheduled work beyond the daily rule isn't there yet.
+
 ## Security in one table
 
 | Question | Answer |
