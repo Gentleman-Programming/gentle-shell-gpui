@@ -684,13 +684,14 @@ enum End {
 impl State {
     /// Client `number` no longer follows `session` (every session when
     /// `None`): the vault passphrase prompts only it was shown can't be
-    /// answered now, so the session gets a cancel for each, and the
-    /// prompts its unlocks still bring are cancelled too.
+    /// answered now, so the session gets a cancel for each, and its
+    /// unlocks no longer decide where the next prompts go.
     fn cancel_vault_prompt(&mut self, session: Option<&str>, number: u64) {
         for found in &mut self.sessions {
             if session.is_some_and(|id| id != found.id) {
                 continue;
             }
+            found.vault_askers.retain(|(asker, _)| *asker != number);
             found.vault_prompts.retain(|(prompt, asker)| {
                 if *asker == number {
                     let _ = found.process.respond_ui(prompt, UiAnswer::Cancelled);
@@ -1606,10 +1607,18 @@ impl Server {
                 id,
                 payload,
             } => {
-                self.note_vault_asker(number, &session, &payload);
-                self.request(number, &session, id, |tag| {
+                let asked = self.note_vault_asker(number, &session, &payload);
+                let sent = self.request(number, &session, id, |tag| {
                     wire::desktop_command(&payload, tag)
-                })
+                });
+                // Never sent: no reply will come to end it.
+                if sent.is_err()
+                    && let Some(asked) = asked
+                    && let Some(found) = self.state.lock().unwrap().session(&session)
+                {
+                    found.vault_askers.retain(|(_, request)| *request != asked);
+                }
+                sent
             }
             DeviceMessage::Answer {
                 session,
@@ -2254,26 +2263,23 @@ impl Server {
 
     /// Remember who asked session `id` to unlock its vault, when `payload`
     /// is an `unlock_vault` request: client `number`, under the requestId
-    /// its attachment's tag gives it, until the session replies.
-    fn note_vault_asker(&self, number: u64, id: &str, payload: &str) {
-        let Ok(document) = serde_json::from_str::<Value>(payload) else {
-            return;
-        };
-        let Some(request) = document["requestId"].as_str() else {
-            return;
-        };
+    /// its attachment's tag gives it, until the session replies; that
+    /// requestId, when noted.
+    fn note_vault_asker(&self, number: u64, id: &str, payload: &str) -> Option<String> {
+        let document = serde_json::from_str::<Value>(payload).ok()?;
+        let request = document["requestId"].as_str()?;
         if document["method"] != "unlock_vault" {
-            return;
+            return None;
         }
         let mut state = self.state.lock().unwrap();
         let tag = state.client(number).and_then(|client| {
             let attachment = client.attached.iter().find(|a| a.session == id)?;
             Some(attachment.number)
-        });
-        if let (Some(tag), Some(session)) = (tag, state.session(id)) {
-            let asked = format!("{}{tag}-{request}", wire::RELAYED_REQUEST);
-            session.vault_askers.push((number, asked));
-        }
+        })?;
+        let asked = format!("{}{tag}-{request}", wire::RELAYED_REQUEST);
+        let session = state.session(id)?;
+        session.vault_askers.push((number, asked.clone()));
+        Some(asked)
     }
 
     /// Show the vault passphrase prompt `request` of session `id` to the

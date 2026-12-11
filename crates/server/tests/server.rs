@@ -24,7 +24,8 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// `say` with the user's prompt "Fix the titles", `name` with the session
 /// named "Auth fixes", `crash` by exiting with 3, a Desktop `unlock_vault`
 /// with the vault passphrase prompt `v1` then its reply (first a forged
-/// prompt `f1` when its requestId says `forged`), `vault` with the vault
+/// prompt `f1` when its requestId says `forged`; neither when it says
+/// `held`, which the session never answers), `vault` with the vault
 /// passphrase prompt `v0` nobody asked for (every dialog answer is appended
 /// to `answers`), and an Agent UI event with the outcome
 /// widget, its `reply` back.
@@ -50,6 +51,7 @@ while IFS= read -r line; do
     *'"type":"settle"'*) printf '{"type":"agent_settled","aborted":false}\n' ;;
     *unlock_vault*)
       request=$(printf '%s' "$line" | sed -n 's/.*\\"requestId\\":\\"\([^\\]*\)\\".*/\1/p')
+      case "$request" in *held*) printf '{"type":"response","id":"%s","command":"x","success":true,"data":{}}\n' "$id"; continue ;; esac
       case "$request" in *forged*) printf '{"type":"extension_ui_request","id":"f1","method":"input","title":"gentle-shell.vault-passphrase/v1:ffffffffffffffffffffffffffffffff"}\n' ;; esac
       printf '{"type":"extension_ui_request","id":"v1","method":"input","title":"gentle-shell.vault-passphrase/v1:0123456789abcdef0123456789abcdef","placeholder":"Engram vault passphrase"}\n'
       printf '{"type":"extension_ui_request","id":"d","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"requestId\\":\\"%s\\",\\"ok\\":true,\\"data\\":{}}"]}\n' "$request" ;;
@@ -4911,4 +4913,16 @@ fn two_clients_unlocking_each_get_only_the_prompt_for_their_own_request() {
             .unwrap();
         agent_got(&scratch, secret);
     }
+}
+
+#[test]
+fn an_unlock_left_unanswered_by_a_client_that_detached_does_not_take_the_next_prompt() {
+    let scratch = Scratch::new("vault-held");
+    let (session, clients) = vault_session(&scratch, 2);
+    unlock(&clients[0], &session, "held-1");
+    next(&clients[0], "response");
+    clients[0].send(&relay::detach(&session)).unwrap();
+    next(&clients[0], "detached");
+    unlock(&clients[1], &session, "desktop-1");
+    assert_eq!(vault_prompts(&clients[1]), ["v1"]);
 }
