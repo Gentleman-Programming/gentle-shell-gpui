@@ -14,6 +14,7 @@ use std::sync::OnceLock;
 use gentle_core::prompt_history::{
     drain::{self, Entry},
     gc, identity, record,
+    roots::Stores,
     selector::Scope,
 };
 use serde_json::Value;
@@ -37,11 +38,17 @@ pub(super) fn capture(cwd: &Path, text: &str) {
     if !worth_capturing(text) {
         return;
     }
-    let roots = super::roots::resolve();
-    if !policy::resolve(&roots.config).enabled {
+    capture_in(&super::roots::stores(), cwd, text, super::now_ms());
+}
+
+/// The same over given stores: the prompt goes to the Gentle Shell store
+/// alone, the Pi store being read-only for the app; the preference, which
+/// both stores share, still decides.
+fn capture_in(stores: &Stores, cwd: &Path, text: &str, now_ms: u64) {
+    if !policy::resolve(&stores.shell.config).enabled {
         return;
     }
-    let _ = append_capture(&roots.store, cwd, &roots.agent, text, super::now_ms());
+    let _ = append_capture(&stores.shell.store, cwd, &stores.shell.agent, text, now_ms);
 }
 
 /// The folder's entry in the registry first, then one line in this app's
@@ -720,6 +727,7 @@ fn sibling(path: &Path, suffix: impl AsRef<std::ffi::OsStr>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gentle_core::prompt_history::{policy::Policy, roots::Roots};
 
     fn temp(name: &str) -> PathBuf {
         let dir =
@@ -805,6 +813,95 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&project).unwrap();
         fs::remove_dir_all(&agent).unwrap();
+    }
+
+    /// Two stores over temporary folders: Pi's and the Gentle Shell
+    /// one, sharing one preference folder, with capture on.
+    fn two_stores(name: &str, same: bool) -> (Stores, PathBuf, PathBuf, PathBuf) {
+        let pi = temp(&format!("{name}-pi"));
+        let shell = if same {
+            pi.clone()
+        } else {
+            temp(&format!("{name}-shell"))
+        };
+        let pi_agent = temp(&format!("{name}-pi-agent"));
+        let shell_agent = if same {
+            pi_agent.clone()
+        } else {
+            temp(&format!("{name}-shell-agent"))
+        };
+        let config = temp(&format!("{name}-config"));
+        fs::create_dir_all(&pi).unwrap();
+        fs::create_dir_all(&pi_agent).unwrap();
+        fs::create_dir_all(&shell_agent).unwrap();
+        policy::write(&config, Policy::On).unwrap();
+        let roots = |store: &Path, agent: &Path| Roots {
+            store: store.to_path_buf(),
+            sessions: store.join("sessions"),
+            agent: agent.to_path_buf(),
+            config: config.clone(),
+        };
+        let stores = Stores {
+            pi: roots(&pi, &pi_agent),
+            shell: roots(&shell, &shell_agent),
+        };
+        (stores, pi, shell, config)
+    }
+
+    fn stored_texts(root: &Path, cwd: &Path) -> Vec<String> {
+        list_files(&project_dir(root, cwd))
+            .iter()
+            .flat_map(|file| file.entries.iter().map(|entry| entry.text.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn a_capture_goes_to_the_gentle_shell_store_only() {
+        let (stores, pi, shell, config) = two_stores("two-stores", false);
+        let project = temp("two-stores-project");
+        fs::create_dir_all(&project).unwrap();
+
+        capture_in(&stores, &project, "Fix the test", 5);
+
+        assert_eq!(
+            stored_texts(&shell, &project),
+            ["Fix the test"],
+            "the line lands under the shell store's project folder"
+        );
+        assert_eq!(read_registry(&shell).len(), 1, "with its registry entry");
+        assert!(
+            !project_dir(&pi, &project).exists(),
+            "the Pi store gets no project folder"
+        );
+        assert!(
+            !pi.join(REGISTRY).exists(),
+            "the Pi store gets no registry entry"
+        );
+        policy::write(&config, Policy::Off).unwrap();
+        capture_in(&stores, &project, "Not stored", 6);
+        assert_eq!(
+            stored_texts(&shell, &project),
+            ["Fix the test"],
+            "the preference the two stores share still decides"
+        );
+        for dir in [pi, shell, config, project] {
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_capture_over_one_store_for_both_homes_lands_once() {
+        let (stores, root, _, config) = two_stores("one-store", true);
+        let project = temp("one-store-project");
+        fs::create_dir_all(&project).unwrap();
+
+        capture_in(&stores, &project, "Fix the test", 5);
+
+        assert_eq!(stored_texts(&root, &project), ["Fix the test"]);
+        assert_eq!(read_registry(&root).len(), 1);
+        for dir in [root, config, project] {
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
