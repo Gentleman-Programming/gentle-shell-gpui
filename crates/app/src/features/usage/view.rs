@@ -1,5 +1,5 @@
 //! The usage screen: header with the tab toggle, scrolling body, refresh
-//! footer, and the pieces both tabs share.
+//! footer, and the pieces the tabs share.
 
 use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
@@ -12,6 +12,7 @@ use super::{StatsSource, StatsState, Tab, UsageEvent, UsageState, UsageView};
 use crate::shared::ui::ScrollArea as _;
 use crate::shared::{language, ui};
 
+mod session;
 mod stats;
 pub(crate) mod subscription;
 
@@ -33,6 +34,7 @@ impl Render for UsageView {
         let body = match self.tab {
             Tab::Usage => self.render_usage(cx),
             Tab::Stats => self.render_stats(cx),
+            Tab::Session => self.render_session(cx),
         };
         let busy = match self.tab {
             Tab::Usage => {
@@ -40,6 +42,7 @@ impl Render for UsageView {
                     || matches!(&self.usage, UsageState::Loaded { cards, .. } if cards.iter().any(|c| c.state == CardState::Loading))
             }
             Tab::Stats => matches!(self.stats, StatsState::Loading),
+            Tab::Session => false,
         };
         let (subtitle, status) = match self.tab {
             Tab::Usage => (
@@ -85,11 +88,25 @@ impl Render for UsageView {
                     _ => String::new(),
                 },
             ),
+            Tab::Session => (
+                language::text(cx, "usage.subtitle.session"),
+                if self.figures.is_some() {
+                    language::text(cx, "usage.status.live")
+                } else {
+                    String::new()
+                },
+            ),
         };
         let tabs = [
             (IconName::Zap, language::text(cx, "usage.tab.subscription")),
             (IconName::ChartPie, language::text(cx, "usage.tab.stats")),
+            (IconName::Activity, language::text(cx, "usage.tab.session")),
         ];
+        const TABS: [Tab; 3] = [Tab::Usage, Tab::Stats, Tab::Session];
+        // The Session tab is live: there is nothing to ask again, and with
+        // no figures the footer would be an empty bar.
+        let refreshes = self.tab != Tab::Session;
+        let footer = refreshes || !status.is_empty();
         let (backdrop, panel) = ui::workspace_screen(Some(760.));
         backdrop.occlude().child(ui::pop_in(
             "usage-screen",
@@ -120,10 +137,9 @@ impl Render for UsageView {
                             ui::segmented_icons(
                                 "usage-tab",
                                 &tabs,
-                                Some(if self.tab == Tab::Usage { 0 } else { 1 }),
+                                TABS.iter().position(|tab| *tab == self.tab),
                                 cx.listener(|this, index: &usize, _, cx| {
-                                    let tab = if *index == 0 { Tab::Usage } else { Tab::Stats };
-                                    this.set_tab(tab, cx)
+                                    this.set_tab(TABS[*index], cx)
                                 }),
                             )
                             .flex_shrink_0(),
@@ -145,32 +161,36 @@ impl Render for UsageView {
                         .p_4()
                         .child(body),
                 )
-                .child(
-                    h_flex()
-                        .px_4()
-                        .py_3()
-                        .gap_2()
-                        .border_t_1()
-                        .border_color(ui::border())
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(ui::faint())
-                                .child(status),
-                        )
-                        .child(
-                            ActionButton::new("usage-refresh")
-                                .primary()
-                                .small()
-                                .icon(Icon::new(IconName::RefreshCw))
-                                .label(language::text(cx, "usage.refresh"))
-                                .loading(busy)
-                                .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
-                        ),
-                ),
+                .when(footer, |d| {
+                    d.child(
+                        h_flex()
+                            .px_4()
+                            .py_3()
+                            .gap_2()
+                            .border_t_1()
+                            .border_color(ui::border())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(ui::faint())
+                                    .child(status),
+                            )
+                            .when(refreshes, |d| {
+                                d.child(
+                                    ActionButton::new("usage-refresh")
+                                        .primary()
+                                        .small()
+                                        .icon(Icon::new(IconName::RefreshCw))
+                                        .label(language::text(cx, "usage.refresh"))
+                                        .loading(busy)
+                                        .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                                )
+                            }),
+                    )
+                }),
         ))
     }
 }

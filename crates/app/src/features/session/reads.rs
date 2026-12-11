@@ -3,7 +3,8 @@
 //! read, and handing the screen its answer. The Sessions browser, Usage ›
 //! Local stats and Configuration's update status ask the window's active
 //! agent tab; with a Shell that does not advertise a method they keep their
-//! own path.
+//! own path. Usage › Session reads the tab's own copy of the session
+//! sections, which asks nothing.
 
 use std::time::Duration;
 
@@ -15,6 +16,7 @@ use super::state::BackendStatus;
 use super::state::desktop::reads::{
     Applied, ReadFailure, ReadOutcome, ReadRequest, ReadSupport, ReadTicket,
 };
+use super::state::desktop::sections::SessionFigures;
 
 /// How long a read answered `session_switching` waits before it is sent
 /// again: the switch in flight answers first.
@@ -39,6 +41,13 @@ impl SessionView {
             }
             BackendStatus::Starting | BackendStatus::Ready(_) => self.desktop.reads_support(method),
         }
+    }
+
+    /// This tab's session figures, as its Shell last reported them: `None`
+    /// before the first report, and with a Shell that has no session feed.
+    /// The tab notifies its observers when they move.
+    pub(crate) fn figures(&self) -> Option<SessionFigures> {
+        self.desktop.sections().figures()
     }
 
     /// Queue `request`; its answer arrives as an outcome for the returned

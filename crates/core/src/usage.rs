@@ -7,6 +7,7 @@
 
 use serde_json::Value;
 
+pub mod session;
 pub mod stats;
 pub mod subscription;
 pub mod time;
