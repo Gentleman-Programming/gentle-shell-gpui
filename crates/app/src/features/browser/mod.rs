@@ -39,6 +39,7 @@ use crate::shared::ui;
 pub mod automation;
 pub mod cli;
 pub mod external;
+mod find;
 mod surface;
 pub use surface::WebSurface;
 
@@ -116,6 +117,11 @@ type Popups = async_channel::Sender<String>;
 /// Where Esc a page didn't use goes ([`ESCAPE_SCRIPT`]): its card.
 type Escapes = async_channel::Sender<()>;
 
+/// Where the find chord pressed in a page goes (macOS, see
+/// [`native_find_stroke`]): its card, which opens its find bar.
+#[cfg(target_os = "macos")]
+type Finds = async_channel::Sender<()>;
+
 /// What a page tells its browser card, when the card listens.
 struct Relays {
     popups: Option<Popups>,
@@ -184,6 +190,20 @@ fn native_leader_stroke(
         key_char: None,
     };
     crate::app::matches_leader(&key, prefix).then_some(key)
+}
+
+/// A page's native key-down is the find chord (⌘F): the page never sees it
+/// and its card opens its find bar. AppKit would hand it to GPUI as a key
+/// equivalent, but GPUI's focus is not on the card while the page has the
+/// keyboard, so it would open another view's find. `chars` is the key
+/// ignoring modifiers.
+#[cfg(any(target_os = "macos", test))]
+fn native_find_stroke(modifiers: Modifiers, chars: &str, composing: bool) -> bool {
+    let command = Modifiers {
+        platform: true,
+        ..Default::default()
+    };
+    !composing && modifiers == command && chars.eq_ignore_ascii_case("f")
 }
 
 /// The web view keeps the keyboard, so Esc inside a page never reaches the
@@ -615,6 +635,11 @@ pub struct BrowserPanel {
     focus: FocusHandle,
     /// Esc the page didn't use: restores the card.
     _escapes: Task<()>,
+    /// Find in the page, once the find chord was pressed on the card.
+    find: Option<find::Find>,
+    /// The find chord pressed in the page (macOS): opens the find bar.
+    #[cfg(target_os = "macos")]
+    _finds: Task<()>,
 }
 
 #[derive(Default)]
@@ -675,11 +700,30 @@ impl Focusable for BrowserPanel {
 impl BrowserPanel {
     pub fn new(url: String, label: Option<String>, cx: &mut Context<Self>) -> Self {
         let (escapes, escaped) = async_channel::bounded(1);
+        #[cfg(target_os = "macos")]
+        let (finds, found) = async_channel::bounded(1);
         let surface = cx.new(|cx| {
             let mut surface = WebSurface::new(url.clone(), None);
             surface.follow_popups(cx);
             surface.relay_escape(escapes);
+            #[cfg(target_os = "macos")]
+            surface.relay_find(finds);
             surface
+        });
+        // The page that took the chord was in the key window: the active one.
+        #[cfg(target_os = "macos")]
+        let found = cx.spawn(async move |this, cx| {
+            while found.recv().await.is_ok() {
+                let Some(window) = cx.update(|cx| cx.active_window()) else {
+                    continue;
+                };
+                let opened = window.update(cx, |_, window, cx| {
+                    this.update(cx, |this, cx| this.open_find(window, cx))
+                });
+                if matches!(opened, Ok(Err(_))) {
+                    return;
+                }
+            }
         });
         let escaped = cx.spawn(async move |this, cx| {
             while escaped.recv().await.is_ok() {
@@ -713,6 +757,9 @@ impl BrowserPanel {
             surface,
             focus: cx.focus_handle(),
             _escapes: escaped,
+            find: None,
+            #[cfg(target_os = "macos")]
+            _finds: found,
         }
     }
 
@@ -1466,10 +1513,22 @@ impl BrowserPanel {
                         }),
                 ),
                 (_, Some(choosing)) => body.child(self.chooser(choosing, cx)),
+                // The find bar is a row above the page, never over it: the
+                // native view would draw on top.
                 _ => body
-                    .relative()
-                    .child(self.surface.clone())
-                    .child(self.geometry.measure(|g, bounds| g.page.set(Some(bounds)))),
+                    .flex()
+                    .flex_col()
+                    .when_some(self.find_bar(), |body, bar| {
+                        body.child(div().flex_none().p_2().child(bar))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .relative()
+                            .child(self.surface.clone())
+                            .child(self.geometry.measure(|g, bounds| g.page.set(Some(bounds)))),
+                    ),
             })
     }
 
@@ -1618,6 +1677,7 @@ impl Render for BrowserPanel {
                 .track_focus(&self.focus)
                 .key_context(CONTEXT)
                 .on_action(cx.listener(Self::on_restore))
+                .on_action(cx.listener(Self::on_find))
                 .on_action(zoom)
                 .size_full()
                 .rounded_xl()
@@ -1640,6 +1700,7 @@ impl Render for BrowserPanel {
             .track_focus(&self.focus)
             .key_context(CONTEXT)
             .on_action(cx.listener(Self::on_restore))
+            .on_action(cx.listener(Self::on_find))
             .on_action(zoom)
             .absolute()
             .flex()
@@ -1797,6 +1858,89 @@ mod tests {
             assert!(!press("ctrl-a"));
         });
         assert_eq!(calls.get(), 1);
+    }
+
+    /// ⌘F pressed in a page opens its card's find; Shift, Ctrl, no
+    /// modifier, another key or an input method composing leave it to the
+    /// page.
+    #[test]
+    fn only_the_find_chord_in_a_page_opens_find() {
+        use super::native_find_stroke as find;
+        use gpui_kit::Modifiers;
+        let cmd = Modifiers {
+            platform: true,
+            ..Default::default()
+        };
+        assert!(find(cmd, "f", false));
+        assert!(find(cmd, "F", false), "caps lock");
+        assert!(!find(cmd, "f", true), "IME");
+        assert!(!find(cmd, "g", false));
+        assert!(!find(Modifiers::default(), "f", false));
+        let ctrl = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        assert!(!find(ctrl, "f", false));
+        let cmd_shift = Modifiers { shift: true, ..cmd };
+        assert!(!find(cmd_shift, "f", false));
+    }
+
+    /// The find chord on a card opens its find bar as a row above the page
+    /// (the page gets shorter) with the keyboard in the bar; a query with no
+    /// page to search shows a count; Escape closes the bar, gives the page
+    /// its room back and the card the keyboard; the chord again brings back
+    /// the last query, selected, and refocuses the bar while it is open.
+    #[gpui::test]
+    fn the_find_chord_opens_a_find_bar_above_the_page(cx: &mut TestAppContext) {
+        use crate::shared::find_bar::{self, FindInView};
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            find_bar::bind_keys(cx);
+            cx.bind_keys([KeyBinding::new("cmd-f", FindInView, Some(CONTEXT))]);
+        });
+        let (panel, cx) =
+            cx.add_window_view(|_, cx| BrowserPanel::new("http://localhost/".into(), None, cx));
+        let geometry = panel.read_with(cx, |panel, _| panel.geometry.clone());
+        let focus = panel.read_with(cx, |panel, _| panel.focus.clone());
+        cx.update(|window, cx| window.focus(&focus, cx));
+        cx.run_until_parked();
+        let page = geometry.page.get().expect("page drawn").size.height;
+        assert!(cx.debug_bounds("find-bar").is_none());
+
+        cx.simulate_keystrokes("cmd-f");
+        assert!(cx.debug_bounds("find-bar").is_some(), "the bar opens");
+        let bar_focused = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| focus.contains_focused(window, cx) && !focus.is_focused(window))
+        };
+        assert!(bar_focused(cx), "the bar has the keyboard");
+        let shorter = geometry.page.get().expect("page drawn").size.height;
+        assert!(shorter < page, "the bar is a row above the page");
+
+        cx.simulate_input("gentle");
+        assert!(cx.debug_bounds("find-count").is_some(), "no page: a count");
+
+        cx.simulate_keystrokes("escape");
+        assert!(cx.debug_bounds("find-bar").is_none(), "Escape closes it");
+        assert!(
+            cx.update(|window, _| focus.is_focused(window)),
+            "card refocused"
+        );
+        assert_eq!(geometry.page.get().expect("page drawn").size.height, page);
+
+        cx.simulate_keystrokes("cmd-f");
+        assert!(bar_focused(cx));
+        cx.simulate_input("x");
+        let query = |cx: &mut gpui::VisualTestContext| {
+            panel.read_with(cx, |panel, cx| {
+                panel.find_bar().expect("open").read(cx).query(cx)
+            })
+        };
+        assert_eq!(query(cx), "x", "the last query came back selected");
+
+        cx.update(|window, cx| window.focus(&focus, cx));
+        cx.simulate_keystrokes("cmd-f");
+        assert!(bar_focused(cx), "the chord refocuses an open bar");
+        assert_eq!(query(cx), "x");
     }
 
     /// Esc on a maximized card restores it and goes no further; on a card
