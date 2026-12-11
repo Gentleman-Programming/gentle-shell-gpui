@@ -1380,6 +1380,44 @@ test('the Inbox puts an unreachable machine’s sessions in Offline, dimmed and 
   assert.equal(all(alive).filter((n) => hasClass(n, 'spin')).length, 1, 'live work keeps its spinner');
 });
 
+test('the Inbox labels hibernated sessions in the selected language without changing their link', (t) => {
+  const { root, leaves } = page(t, [studio([
+    { id: session(1), state: 'idle', title: 'Sleeping session', hibernated: true },
+    { id: session(2), state: 'idle', title: 'Awake session' },
+  ])]);
+  const view = app.inbox();
+  leaves.push(view.leave);
+  const badgeOf = (id) => {
+    const card = cardsOf(root).find((card) => card.getAttribute('href') === `#/s/m/${id}`);
+    assert.ok(card, 'the session card keeps its usual link');
+    return ofClass(card, 'st')[0] || ofClass(card, 'sr')[0];
+  };
+  assert.equal(textOf(badgeOf(session(1))), 'Asleep');
+  assert.equal(badgeOf(session(1)).className, 'st');
+  assert.equal(textOf(badgeOf(session(2))), 'Open');
+
+  app.useTexts(JSON.parse(readFileSync(new URL('../../../core/locales/es.json', import.meta.url), 'utf8')));
+  view.machines();
+  assert.equal(textOf(badgeOf(session(1))), 'En reposo');
+  assert.equal(textOf(badgeOf(session(2))), 'Abierta');
+});
+
+for (const [source, status, linked] of [
+  ['machine', 'unreachable', true],
+  ['host', 'connected', false],
+]) {
+  test(`the Inbox shows Offline instead of Asleep when the ${source} is unreachable`, (t) => {
+    const { root, leaves } = page(t, [studio([
+      { id: session(1), state: 'idle', title: 'Sleeping session', hibernated: true },
+    ], { status })]);
+    app.state.linked = linked;
+    leaves.push(app.inbox().leave);
+    const [card] = cardsOf(root);
+    assert.match(textOf(card), /Offline/);
+    assert.doesNotMatch(textOf(card), /Asleep/);
+  });
+}
+
 test('when the host itself is gone working cards stop spinning and say Offline', (t) => {
   const { root, leaves } = page(t, [studio([{ id: 'a', state: 'working', title: 'Alive', since: Date.now() }, { id: 'c', state: 'waiting', title: 'Asks', since: Date.now() }])]);
   const view = app.inbox();

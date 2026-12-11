@@ -1524,8 +1524,10 @@ const INBOX_MARKS = { need: 'bell', error: 'error', working: 'spin', offline: 'o
 function sessionRow({ machine, session }, stale) {
   const off = machine.status === 'unreachable';
   const group = sessionGroup({ machine, session });
-  // Keep the existing groups when the host goes quiet, but never imply work is still live.
-  const shown = stale && group === 'working' ? 'offline' : group;
+  const asleep = session.hibernated === true;
+  // Keep the group, but neither working nor asleep is current when the host goes quiet.
+  const shown = stale && (group === 'working' || asleep) ? 'offline' : group;
+  const showAsleep = asleep && shown !== 'offline';
   const last = shown === 'offline' ? lastSeen(machine) : '';
   const line = actionLine(machine, session);
   const age = validTime(session.since) ? ago(session.since) : null;
@@ -1534,7 +1536,7 @@ function sessionRow({ machine, session }, stale) {
     h('span', { class: `inbox-state ${shown}`, 'aria-hidden': 'true' }, icon(INBOX_MARKS[shown], shown === 'working' ? 'spin' : '')),
     h('span', { class: 'session-copy' },
       h('strong', { class: 'ct' }, sessionTitle(session)),
-      shown === group && h('span', { class: 'sr' }, ui(TAGS[shown])),
+      shown === group && h('span', { class: showAsleep ? 'st' : 'sr' }, ui(showAsleep ? 'tag_asleep' : TAGS[shown])),
       session.cwd && h('small', { class: 'session-context', title: session.cwd }, icon('folder', 'm'), basename(session.cwd) || session.cwd),
       h('small', { class: 'session-context' }, icon(osIcon(machine.os), 'm'), machine.name),
       (line || last || shown !== group || (session.since && !off)) && h('span', { class: 'session-activity' },
