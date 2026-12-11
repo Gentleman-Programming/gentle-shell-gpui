@@ -172,6 +172,7 @@ h1:focus { outline: none }
 .session-menu .tab-icon { position: relative; display: flex; align-items: center; gap: 4px; flex: none }
 .session-menu .tab-icon .ct { position: absolute; top: -2px; left: calc(100% - 4px) }
 .session-scroll { padding: 3px calc(var(--inset) + 3px) var(--section) }
+.workspace-detail > .navbar { display: grid; grid-template-columns: 44px minmax(0, 1fr) 44px; padding-inline: var(--gap); text-align: center }
 @media (min-width: 42rem) {
   .session-page .topbar, .workspace-detail > .navbar { order: -2 }
   .session-menu { order: -1; margin: 0 var(--inset) var(--gap); border: 1px solid var(--edge); border-radius: var(--panel-radius); gap: 2px }
@@ -230,21 +231,32 @@ h1:focus { outline: none }
 .space-count { flex: none; min-width: 1.5rem; text-align: center; color: var(--muted); font: var(--tab-size) var(--mono); font-variant-numeric: tabular-nums }
 /* Only the tab list scrolls horizontally; grid, options and add reserve their space. */
 .workspace-switcher { flex: none; display: flex; min-width: 0; gap: var(--gutter); padding: 0 var(--gap); align-items: start }
-.workspace-tabs { flex: 1; min-width: 0; display: flex; gap: var(--gutter); overflow-x: auto; overscroll-behavior-x: contain }
-.workspace-agent { flex: none; display: flex; align-items: center; gap: var(--gap); max-width: 100%; min-height: 44px; padding: 0 var(--gap); border-radius: var(--row-radius); background: var(--panel); color: var(--muted); font-size: var(--tab-size) }
+.workspace-tabs { flex: 0 1 auto; min-width: 0; display: flex; gap: var(--gutter); overflow-x: auto; overscroll-behavior-x: contain }
+.workspace-tab { flex: none; display: flex; max-width: min(100%, 15rem); min-width: 0; border-radius: var(--row-radius); background: var(--surface) }
+.workspace-tab.selected { background: var(--raised); color: var(--petal) }
+.workspace-agent { display: flex; align-items: center; min-width: 0; min-height: 44px; padding: 0 var(--inset); border-radius: var(--row-radius); color: var(--muted); font-size: var(--tab-size) }
 .workspace-agent-name { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
-.workspace-agent .st { flex: none }
 .workspace-agent:hover { background: var(--hover) }
-.workspace-agent[aria-current=page] { background: var(--raised); color: var(--petal) }
+.workspace-agent[aria-current=page], .workspace-tab .iconbtn { color: inherit }
+.workspace-tab .iconbtn:focus-visible { outline-offset: -2px }
+.workspace-tab .iconbtn svg { width: .875rem; height: .875rem }
+.workspace-detail button:disabled { color: var(--muted); opacity: .55 }
 .workspace-notice { padding-inline: var(--inset); overflow-wrap: anywhere }
 .workspace-detail .empty .btn { max-width: 100%; overflow-wrap: anywhere }
-/* If the keyboard leaves too little space for the composer and its chrome,
-   the conversation can still scroll to it without moving the Sections menu. */
-.workspace-conversation { overflow-y: auto }
-.workspace-conversation, .workspace-conversation > .conversation-body { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column }
-.workspace-conversation .convhead { min-height: 44px }
-.workspace-conversation .convhead .chip { flex: 0 1 auto }
-.workspace-conversation .convhead h2 { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--body-size); font-weight: 650 }
+.workspace-body { padding-inline: var(--inset) }
+.workspace-card { display: grid; justify-items: start; gap: var(--inset); max-width: 36rem; margin: var(--section) auto; padding: var(--section);
+  background: var(--surface); border: 1px solid var(--edge); border-radius: var(--panel-radius) }
+.workspace-card-head { width: 100%; display: flex; align-items: center; gap: var(--gap); min-width: 0 }
+.workspace-card-head h2 { font-size: var(--title-size) }
+.workspace-card .btn { max-width: 100%; overflow-wrap: anywhere }
+.workspace-menu { position: fixed; z-index: 10; width: 16rem; overflow: auto; overscroll-behavior: contain; display: grid; padding: var(--gutter);
+  background: var(--surface); border: 1px solid var(--edge); border-radius: var(--panel-radius) }
+.workspace-menu button { min-height: 44px; padding: var(--gutter) var(--gap); border-radius: var(--row-radius); overflow-wrap: anywhere }
+.workspace-menu button:hover, .workspace-menu button:focus-visible { background: var(--hover); outline-offset: -2px }
+.workspace-menu .workspace-picker-item { display: flex; align-items: center; gap: var(--gap) }
+.workspace-menu small { display: block; color: var(--muted) }
+.workspace-menu button[aria-disabled=true] { color: var(--muted); cursor: not-allowed }
+.workspace-menu .workspace-danger:not([aria-disabled=true]) { color: var(--error) }
 
 /* Shared cards and list headings. */
 .notice { display: flex; align-items: center; gap: var(--gap); margin: 0 var(--gap) var(--gutter); padding: var(--gap) var(--inset); border-radius: var(--row-radius); background: var(--surface); border: 1px solid var(--edge); color: var(--muted); font-size: var(--tab-size) }
