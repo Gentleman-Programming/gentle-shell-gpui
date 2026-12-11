@@ -32,6 +32,9 @@ pub(super) struct Editor {
     weekday: u8,
     /// Indexed by weekday, 0 being Sunday.
     days: [bool; 7],
+    /// What of the rule read stays as it was ([`Form`]).
+    keep_days: bool,
+    keep_cycle: bool,
     /// Each kind's "every", so switching kinds keeps what each had.
     every_minutes: Entity<InputState>,
     every_days: Entity<InputState>,
@@ -114,6 +117,8 @@ impl Editor {
             nth: form.nth,
             weekday: form.weekday,
             days: form.days,
+            keep_days: form.keep_days,
+            keep_cycle: form.keep_cycle,
             every_minutes: field(minutes, window, cx),
             every_days: field(days, window, cx),
             every_weeks: field(weeks, window, cx),
@@ -185,12 +190,15 @@ impl Editor {
             nth: self.nth,
             weekday: self.weekday,
             days: self.days,
+            keep_days: self.keep_days,
+            keep_cycle: self.keep_cycle,
         }
     }
 
-    /// A monthly rule counts its months from a date only past one month.
+    /// A monthly rule counts its months from a date past one month, or when
+    /// the rule read did ([`Form::counts_months`]).
     fn counts_months(&self, cx: &App) -> bool {
-        !matches!(Self::value(&self.every_months, cx).trim(), "" | "1")
+        self.keep_cycle || !matches!(Self::value(&self.every_months, cx).trim(), "" | "1")
     }
 
     fn shows_days(&self) -> bool {
@@ -282,10 +290,11 @@ impl BotSheet {
     fn edited_schedule(&self, cx: &App) -> Option<Result<BotSchedule, String>> {
         let editor = self.schedules.editor.as_ref()?;
         let text = editor.text.read(cx).value().to_string();
-        let rule = editor.form(cx).rule();
-        if let Err(why) = Rule::parse(&rule) {
+        let form = editor.form(cx);
+        if let Some(why) = words::problem(&form, &|key| language::text(cx, key)) {
             return Some(Err(why));
         }
+        let rule = form.rule();
         if text.trim().is_empty() {
             return None;
         }

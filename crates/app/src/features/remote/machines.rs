@@ -506,8 +506,12 @@ pub(crate) struct BotSchedules {
     pub(crate) list: Option<Vec<ListedSchedule>>,
     /// The machine's clock as its last list answer reported it.
     pub(crate) clock: Option<MachineClock>,
-    request: Option<String>,
+    /// The request waiting for its answer, and whether it is a read.
+    request: Option<(String, bool)>,
+    /// Why the server refused the last change.
     pub(crate) refused: Option<String>,
+    /// Why the server refused the last read, until one goes through.
+    pub(crate) read_refused: Option<String>,
     /// How many changes its server confirmed, so an editor can tell its
     /// own went through.
     pub(crate) changed: u64,
@@ -523,9 +527,13 @@ impl BotSchedules {
 /// runs, its recent skips and what stops it, if anything does.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ListedSchedule {
-    pub(crate) schedule: BotSchedule,
-    /// Unix seconds, soonest first.
-    pub(crate) next: Vec<i64>,
+    /// Its key as listed (empty when it names none).
+    pub(crate) key: String,
+    /// `None` when this version can't read it (a newer kind of rule): it is
+    /// still listed, counts toward the limit and can be removed.
+    pub(crate) schedule: Option<BotSchedule>,
+    /// Soonest first.
+    pub(crate) next: Vec<ScheduleRun>,
     /// How many runs it skipped lately, and why the latest was.
     pub(crate) skipped: usize,
     pub(crate) last_skip: Option<String>,
@@ -533,39 +541,54 @@ pub(crate) struct ListedSchedule {
 }
 
 impl ListedSchedule {
-    /// A listed schedule, `None` when it isn't one: what the server adds
-    /// beside the schedule may be missing (as `null`), never malformed.
-    fn parse(item: &Value) -> Option<Self> {
-        let fields = item.as_object()?;
+    /// A listed schedule, whatever this version can read of it: what it
+    /// can't is left out, never the schedule.
+    fn parse(item: &Value) -> Self {
+        let fields = item.as_object();
+        let field = |name: &str| fields.and_then(|fields| fields.get(name));
         let schedule = ["key", "text", "rule"]
             .iter()
-            .map(|field| Some((field.to_string(), fields.get(*field)?.clone())))
-            .collect::<Option<serde_json::Map<_, _>>>()?;
-        let schedule = BotSchedule::parse(&Value::Object(schedule)).ok()?;
-        let list = |field: &str| match fields.get(field) {
-            None | Some(Value::Null) => Some(Vec::new()),
-            Some(items) => items.as_array().cloned(),
+            .map(|name| Some((name.to_string(), field(name)?.clone())))
+            .collect::<Option<serde_json::Map<_, _>>>()
+            .and_then(|schedule| BotSchedule::parse(&Value::Object(schedule)).ok());
+        let list = |name: &str| {
+            field(name)
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
         };
-        let next = (list("next")?.iter())
-            .map(|run| run["at"].as_i64())
-            .collect::<Option<Vec<_>>>()?;
-        let skipped = list("skipped")?;
-        let last_skip = match skipped.last() {
-            Some(skip) => Some(skip["reason"].as_str()?.to_owned()),
-            None => None,
-        };
-        let error = match fields.get("error") {
-            None | Some(Value::Null) => None,
-            Some(error) => Some(error["message"].as_str()?.to_owned()),
-        };
-        Some(Self {
+        let next = (list("next").iter())
+            .filter_map(|run| {
+                Some(ScheduleRun {
+                    at: run["at"].as_i64()?,
+                    // From a server that sends it, minutes east at that run.
+                    offset: (run["offset"].as_i64())
+                        .filter(|offset| offset.abs() <= 24 * 60)
+                        .map(|offset| offset as i32),
+                })
+            })
+            .collect();
+        let skipped = list("skipped");
+        Self {
+            key: field("key")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
             schedule,
             next,
             skipped: skipped.len(),
-            last_skip,
-            error,
-        })
+            last_skip: (skipped.last()).and_then(|skip| skip["reason"].as_str().map(str::to_owned)),
+            error: field("error").and_then(|error| error["message"].as_str().map(str::to_owned)),
+        }
     }
+}
+
+/// One of a schedule's next runs: unix seconds, and the machine's UTC offset
+/// (minutes east) at that moment, where its server sends it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ScheduleRun {
+    pub(crate) at: i64,
+    pub(crate) offset: Option<i32>,
 }
 
 /// A change to one of a bot's schedules.
@@ -1429,6 +1452,7 @@ pub(crate) fn request_bot_schedules(
         };
     }
     let id = bot_request_id();
+    let read = change.is_none();
     let request = match change {
         None => json!({"type": "bot_schedule_list", "id": id, "botId": bot}),
         Some(ScheduleChange::Set(schedule)) => {
@@ -1445,7 +1469,10 @@ pub(crate) fn request_bot_schedules(
         .unwrap()
         .send(&request)
         .map_err(|_| "bots.not_sent")?;
-    state.request = Some(id);
+    if read {
+        state.read_refused = None;
+    }
+    state.request = Some((id, read));
     state.refused = None;
     cx.refresh_windows();
     Ok(())
@@ -1461,11 +1488,12 @@ fn receive_bot_schedules(fingerprint: &str, message: &Value, cx: &mut App) -> bo
     let Some((bot, state)) = machine
         .schedules
         .iter_mut()
-        .find(|(_, state)| state.request.as_deref() == Some(id))
+        .find(|(_, state)| state.request.as_ref().is_some_and(|(sent, _)| sent == id))
     else {
         return false;
     };
     let bot = bot.clone();
+    let read = state.request.as_ref().is_some_and(|(_, read)| *read);
     let ours = message["botId"].as_str() == Some(bot.as_str());
     let mut changed = false;
     match message["type"].as_str() {
@@ -1473,28 +1501,28 @@ fn receive_bot_schedules(fingerprint: &str, message: &Value, cx: &mut App) -> bo
             let Some(why) = message["message"].as_str() else {
                 return false;
             };
-            state.refused = Some(why.to_owned());
+            if read {
+                state.read_refused = Some(why.to_owned());
+            } else {
+                state.refused = Some(why.to_owned());
+            }
         }
         Some("bot_schedules") if ours => {
             let Some(items) = message["schedules"].as_array() else {
                 return false;
             };
-            // One the server lists that isn't valid here is left out, not the list.
-            state.list = Some(items.iter().filter_map(ListedSchedule::parse).collect());
+            // One this version can't read is listed as such, never left out.
+            state.list = Some(items.iter().map(ListedSchedule::parse).collect());
+            state.read_refused = None;
             if let Some(clock) = MachineClock::parse(&message["clock"]) {
                 state.clock = Some(clock);
             }
         }
         Some("bot_schedule") if ours => {
             // Shown at once; the list read next brings what the server has.
-            if let (Some(list), Some(saved)) = (
-                state.list.as_mut(),
-                ListedSchedule::parse(&message["schedule"]),
-            ) {
-                match list
-                    .iter_mut()
-                    .find(|s| s.schedule.key == saved.schedule.key)
-                {
+            let saved = ListedSchedule::parse(&message["schedule"]);
+            if let Some(list) = state.list.as_mut().filter(|_| !saved.key.is_empty()) {
+                match list.iter_mut().find(|s| s.key == saved.key) {
                     Some(listed) => *listed = saved,
                     None => list.push(saved),
                 }
@@ -1503,7 +1531,7 @@ fn receive_bot_schedules(fingerprint: &str, message: &Value, cx: &mut App) -> bo
         }
         Some("bot_schedule_removed") if ours => {
             if let (Some(list), Some(key)) = (state.list.as_mut(), message["key"].as_str()) {
-                list.retain(|s| s.schedule.key != key);
+                list.retain(|s| s.key != key);
             }
             changed = true;
         }
@@ -3630,4 +3658,54 @@ fn write(dir: &Path, file: &str, list: &[Saved]) -> Result<(), String> {
         let _ = std::fs::remove_file(&temp);
         format!("Couldn't save {}: {e}", path.display())
     })
+}
+
+#[cfg(test)]
+mod listed_schedule_tests {
+    use super::{ListedSchedule, ScheduleRun};
+    use serde_json::json;
+
+    #[test]
+    fn a_listed_schedule_keeps_each_runs_offset_and_one_it_cant_read() {
+        let rule = json!({"kind": "times", "times": ["01:30"]});
+        let listed = ListedSchedule::parse(&json!({"key": "night", "text": "Sum up.",
+            "rule": rule, "skipped": [], "error": null,
+            "next": [{"at": 1_805_005_800, "id": "at-1", "offset": -300},
+                {"at": 1_805_610_600, "id": "at-2", "offset": -240}]}));
+        assert_eq!(listed.key, "night");
+        assert!(listed.schedule.is_some());
+        assert_eq!(
+            listed.next,
+            [
+                ScheduleRun {
+                    at: 1_805_005_800,
+                    offset: Some(-300)
+                },
+                ScheduleRun {
+                    at: 1_805_610_600,
+                    offset: Some(-240)
+                },
+            ]
+        );
+        // An older server sends no offset.
+        let older = ListedSchedule::parse(&json!({"key": "night", "text": "Sum up.",
+            "rule": rule, "next": [{"at": 1_805_005_800, "id": "at-1"}], "skipped": [],
+            "error": null}));
+        assert_eq!(
+            older.next,
+            [ScheduleRun {
+                at: 1_805_005_800,
+                offset: None
+            }]
+        );
+        // A rule this version doesn't know is still listed, by its key.
+        let newer = ListedSchedule::parse(&json!({"key": "later", "text": "Sum up.",
+            "rule": {"kind": "cron", "expression": "* * * * *"}, "next": [],
+            "skipped": [{"id": "at-1", "at": 60, "reason": "the previous run was still working"}],
+            "error": {"at": 0, "message": "stopped"}}));
+        assert_eq!(newer.key, "later");
+        assert!(newer.schedule.is_none());
+        assert_eq!(newer.skipped, 1);
+        assert_eq!(newer.error.as_deref(), Some("stopped"));
+    }
 }

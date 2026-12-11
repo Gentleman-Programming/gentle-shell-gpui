@@ -2813,4 +2813,134 @@ mod tests {
         redraw_until(&mut cx, |cx| drawn(cx, "bot-daily-save"));
         assert!(!drawn(&mut cx, "bot-schedule-editor"));
     }
+
+    #[gpui_kit::test]
+    fn a_refused_schedule_read_says_why_and_reads_again(cx: &mut TestAppContext) {
+        let mut cx = tall_window(cx, "en");
+        let relay = attach(&mut cx, &studio(), &schedules_hello());
+        listed(&mut cx, &relay, STUDIO, &[bot(BOT, "Notes", "/srv")]);
+        let first = next_of(&mut cx, &relay, "bot_schedule_list");
+        relay
+            .send(&json!({"type": "error", "id": first["id"],
+                "message": "private bot schedules can't be read"}))
+            .unwrap();
+        redraw_until(&mut cx, |cx| {
+            cx.update(|_, cx| {
+                crate::features::bots::machine(STUDIO, cx)
+                    .and_then(|m| m.bot_schedules(BOT))
+                    .is_some_and(|s| !s.is_pending())
+            })
+        });
+        open_sheet(&mut cx, STUDIO, BOT);
+        let again = next_of(&mut cx, &relay, "bot_schedule_list");
+        relay
+            .send(&json!({"type": "error", "id": again["id"],
+                "message": "private bot schedules can't be read"}))
+            .unwrap();
+        redraw_until(&mut cx, |cx| drawn(cx, "bot-schedules-read-refused"));
+        assert!(!drawn(&mut cx, "bot-schedule-add"), "nothing to add to");
+        click(&mut cx, "bot-schedules-retry");
+        let retry = next_of(&mut cx, &relay, "bot_schedule_list");
+        answer_schedules(&relay, &retry, &json!([]));
+        redraw_until(&mut cx, |cx| {
+            drawn(cx, "bot-schedule-add") && !drawn(cx, "bot-schedules-read-refused")
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_schedule_this_version_cant_read_is_listed_and_counts(cx: &mut TestAppContext) {
+        let mut cx = tall_window(cx, "en");
+        let relay = attach(&mut cx, &studio(), &schedules_hello());
+        let newer = json!({"key": "later", "text": "Sum up.",
+            "rule": {"kind": "cron", "expression": "* * * * *"},
+            "next": [], "skipped": [], "error": null});
+        let mut listing: Vec<Value> = (1..8)
+            .map(|n| listed_schedule(&format!("s{n}"), "Check.", interval()))
+            .collect();
+        listing.push(newer);
+        open_schedules(&mut cx, &relay, json!(listing));
+        assert!(drawn(&mut cx, "bot-schedule-later"));
+        assert!(drawn(&mut cx, "bot-schedule-later-unreadable"));
+        assert!(
+            !drawn(&mut cx, "bot-schedule-edit-later"),
+            "it can't be edited here"
+        );
+        assert!(drawn(&mut cx, "bot-schedule-remove-later"));
+        assert!(!drawn(&mut cx, "bot-schedule-add"), "the server holds 8");
+        assert!(drawn(&mut cx, "bot-schedules-full"));
+        click(&mut cx, "bot-schedule-remove-later");
+        redraw_until(&mut cx, asking);
+        cx.simulate_keystrokes("enter");
+        let request = next_of(&mut cx, &relay, "bot_schedule_remove");
+        assert_eq!(request["key"], "later");
+    }
+
+    #[gpui_kit::test]
+    fn the_delete_dialog_cancelled_keeps_the_sheet_and_deletes_nothing(cx: &mut TestAppContext) {
+        let (_, mut cx) = window(cx, std::env::temp_dir(), 1280., 1.);
+        let relay = attach(
+            &mut cx,
+            &studio(),
+            &json!({"botDefinitions": true, "botDelete": true}),
+        );
+        listed(&mut cx, &relay, STUDIO, &[bot(BOT, "Notes", "/srv")]);
+        open_sheet(&mut cx, STUDIO, BOT);
+        for _ in 0..2 {
+            click(&mut cx, "bot-sheet-delete");
+            redraw_until(&mut cx, asking);
+            // A click inside the confirmation is not a click away from the sheet.
+            let dialog = cx.debug_bounds("dialog-0").unwrap();
+            cx.simulate_click(
+                dialog.origin + gpui_kit::point(px(12.), px(12.)),
+                Modifiers::none(),
+            );
+            cx.run_until_parked();
+            assert!(asking(&mut cx));
+            assert!(
+                drawn(&mut cx, "bot-sheet"),
+                "the sheet stays under its dialog"
+            );
+            cx.simulate_keystrokes("escape");
+            redraw_until(&mut cx, |cx| !asking(cx));
+            assert!(drawn(&mut cx, "bot-sheet"), "cancelling keeps the sheet");
+            assert_eq!(
+                deletions(drain(&mut cx, &relay)),
+                0,
+                "cancelling sends nothing"
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn saving_a_schedule_as_read_sends_the_same_rule(cx: &mut TestAppContext) {
+        let mut cx = tall_window(cx, "en");
+        let relay = attach(&mut cx, &studio(), &schedules_hello());
+        let monthly = json!({"kind": "monthly", "on": {"day": 1}, "times": ["09:00"],
+            "every": 1, "from": "2027-01-01"});
+        let every_day = json!({"kind": "interval", "every": 15, "days": [0, 1, 2, 3, 4, 5, 6]});
+        open_schedules(
+            &mut cx,
+            &relay,
+            json!([
+                listed_schedule("monthly", "Pay.", monthly.clone()),
+                listed_schedule("often", "Look.", every_day.clone()),
+            ]),
+        );
+        for (key, rule) in [("monthly", monthly), ("often", every_day)] {
+            click(&mut cx, &format!("bot-schedule-edit-{key}"));
+            redraw_until(&mut cx, |cx| drawn(cx, "bot-schedule-editor"));
+            if key == "monthly" {
+                assert!(drawn(&mut cx, "bot-schedule-date"), "its start date shows");
+            }
+            click(&mut cx, "bot-schedule-save");
+            let saved = next_of(&mut cx, &relay, "bot_schedule_set");
+            assert_eq!(saved["schedule"]["rule"], rule, "{key}");
+            relay
+                .send(&json!({"type": "error", "id": saved["id"], "message": "no"}))
+                .unwrap();
+            redraw_until(&mut cx, |cx| drawn(cx, "bot-schedule-refused"));
+            click(&mut cx, "bot-schedule-cancel");
+            redraw_until(&mut cx, |cx| !drawn(cx, "bot-schedule-editor"));
+        }
+    }
 }

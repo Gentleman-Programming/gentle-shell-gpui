@@ -25,6 +25,8 @@ use editor::Editor;
 pub(super) struct Schedules {
     editor: Option<Editor>,
     add_focus: FocusHandle,
+    /// Read again, after a refused read.
+    retry_focus: FocusHandle,
     /// Each listed schedule's Edit and Remove, in the list's order.
     row_focus: Vec<(FocusHandle, FocusHandle)>,
     send_error: Option<&'static str>,
@@ -35,6 +37,7 @@ impl Schedules {
         Self {
             editor: None,
             add_focus: cx.focus_handle(),
+            retry_focus: cx.focus_handle(),
             row_focus: Vec::new(),
             send_error: None,
         }
@@ -61,11 +64,19 @@ impl BotSheet {
         match &self.schedules.editor {
             Some(editor) => editor.stops(cx),
             None => {
-                let shown = self.listed_count(cx);
-                let mut stops: Vec<FocusHandle> = (self.schedules.row_focus.iter())
-                    .take(shown)
-                    .flat_map(|(edit, remove)| [edit.clone(), remove.clone()])
-                    .collect();
+                let state = self.schedules_state(cx);
+                let mut stops: Vec<FocusHandle> = Vec::new();
+                if state.is_some_and(|s| s.read_refused.is_some()) {
+                    stops.push(self.schedules.retry_focus.clone());
+                }
+                let listed = state.and_then(|s| s.list.as_ref()).into_iter().flatten();
+                for (listed, (edit, remove)) in listed.zip(&self.schedules.row_focus) {
+                    // One this version can't read has no Edit.
+                    if listed.schedule.is_some() {
+                        stops.push(edit.clone());
+                    }
+                    stops.push(remove.clone());
+                }
                 if self.can_add(cx) {
                     stops.push(self.schedules.add_focus.clone());
                 }
@@ -119,6 +130,11 @@ impl BotSheet {
             self.open_schedule_editor(None, window, cx);
             return true;
         }
+        if self.schedules.retry_focus.is_focused(window) {
+            self.request_schedules(None, cx);
+            cx.notify();
+            return true;
+        }
         let keys = self.listed_keys(cx);
         let pressed =
             (self.schedules.row_focus.iter().zip(keys)).find_map(|((edit, remove), key)| {
@@ -144,20 +160,19 @@ impl BotSheet {
             .and_then(|s| s.list.as_ref())
             .into_iter()
             .flatten())
-        .map(|listed| listed.schedule.key.clone())
+        .map(|listed| listed.key.clone())
         .collect()
     }
 
-    fn listed_count(&self, cx: &App) -> usize {
-        self.schedules_state(cx)
-            .and_then(|s| s.list.as_ref())
-            .map_or(0, Vec::len)
-    }
-
+    /// Whether Add schedule shows: the list was read, the last read went
+    /// through, and the server holds fewer than its limit.
     fn can_add(&self, cx: &App) -> bool {
-        self.schedules_state(cx)
-            .and_then(|s| s.list.as_ref())
-            .is_some_and(|list| list.len() < BOT_SCHEDULE_LIMIT)
+        self.schedules_state(cx).is_some_and(|s| {
+            s.read_refused.is_none()
+                && s.list
+                    .as_ref()
+                    .is_some_and(|list| list.len() < BOT_SCHEDULE_LIMIT)
+        })
     }
 
     /// Open the editor on the listed schedule `key`, or on a new one.
@@ -169,8 +184,9 @@ impl BotSheet {
     ) {
         let listed = key.as_ref().and_then(|key| {
             (self.schedules_state(cx)?.list.as_ref()?.iter())
-                .find(|listed| listed.schedule.key == *key)
-                .map(|listed| listed.schedule.clone())
+                .find(|listed| listed.key == *key)?
+                .schedule
+                .clone()
         });
         if key.is_some() && listed.is_none() {
             return;
@@ -264,8 +280,10 @@ impl BotSheet {
         let state = self.schedules_state(cx);
         let pending = state.is_some_and(BotSchedules::is_pending);
         let refused = state.and_then(|s| s.refused.clone());
+        let read_refused = state.and_then(|s| s.read_refused.clone());
         let list = state.and_then(|s| s.list.clone());
         let offset = self.machine_offset(cx).unwrap_or(0);
+        let can_add = self.can_add(cx);
         let line = |tag: String, color: Hsla, text: String| {
             div()
                 .min_w_0()
@@ -276,6 +294,34 @@ impl BotSheet {
                 .child(text)
         };
         let mut section = section;
+        // A read the server refused says why, and offers to read again.
+        if let Some(why) = read_refused {
+            let text = language::text(cx, "bots.schedules.read_refused").replace("{}", &why);
+            section = section
+                .child(line(
+                    "bot-schedules-read-refused".into(),
+                    ui::warning(),
+                    text,
+                ))
+                .child(
+                    h_flex().pt_1().child(
+                        ring(&self.schedules.retry_focus).child(
+                            ActionButton::new("bot-schedules-retry")
+                                .secondary()
+                                .small()
+                                .label(language::text(cx, "bots.schedules.retry"))
+                                .disabled(pending)
+                                .min_w_0()
+                                .flex_shrink(1.)
+                                .debug_selector(|| "bot-schedules-retry".into())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.request_schedules(None, cx);
+                                    cx.notify();
+                                })),
+                        ),
+                    ),
+                );
+        }
         let Some(list) = list else {
             let loading = language::text(cx, "bots.schedules.loading");
             let loading =
@@ -296,29 +342,35 @@ impl BotSheet {
         }
         let t = |key: &'static str| language::text(cx, key);
         for (listed, (edit_focus, remove_focus)) in list.iter().zip(&self.schedules.row_focus) {
-            let key = listed.schedule.key.clone();
-            let mut about = v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap_0p5()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ui::fg())
-                        .whitespace_normal()
-                        .child(words::summary(&listed.schedule.rule, &t)),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .text_color(ui::muted())
-                        .child(super::title(&listed.schedule.text)),
-                );
+            let key = listed.key.clone();
+            let mut about = v_flex().flex_1().min_w_0().gap_0p5();
+            about = match &listed.schedule {
+                Some(schedule) => about
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ui::fg())
+                            .whitespace_normal()
+                            .child(words::summary(&schedule.rule, &t)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(ui::muted())
+                            .child(super::title(&schedule.text)),
+                    ),
+                // A newer kind of schedule: named, never dropped.
+                None => about.child(line(
+                    format!("bot-schedule-{key}-unreadable"),
+                    ui::muted(),
+                    t("bots.schedules.unreadable").replace("{}", &key),
+                )),
+            };
             if let Some(next) = listed.next.first() {
-                let when = words::when(*next, offset, &t);
+                let when = words::run_text(next, offset, &t);
                 about = about.child(line(
                     format!("bot-schedule-{key}-next"),
                     ui::faint(),
@@ -358,42 +410,39 @@ impl BotSheet {
                 );
             }
             let (edit_key, remove_key) = (key.clone(), key.clone());
-            let actions = h_flex()
-                .flex_none()
-                .gap_0p5()
-                .child(
-                    ring(edit_focus).child(
-                        ActionButton::new(SharedString::from(format!("bot-schedule-edit-{key}")))
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Pencil)
-                            .tooltip(t("bots.schedules.edit"))
-                            .debug_selector({
-                                let tag = format!("bot-schedule-edit-{key}");
-                                move || tag
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_schedule_editor(Some(edit_key.clone()), window, cx)
-                            })),
-                    ),
+            let edit = listed.schedule.is_some().then(|| {
+                ring(edit_focus).child(
+                    ActionButton::new(SharedString::from(format!("bot-schedule-edit-{key}")))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Pencil)
+                        .tooltip(t("bots.schedules.edit"))
+                        .debug_selector({
+                            let tag = format!("bot-schedule-edit-{key}");
+                            move || tag
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_schedule_editor(Some(edit_key.clone()), window, cx)
+                        })),
                 )
-                .child(
-                    ring(remove_focus).child(
-                        ActionButton::new(SharedString::from(format!("bot-schedule-remove-{key}")))
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Trash)
-                            .tooltip(t("bots.schedules.remove"))
-                            .disabled(pending)
-                            .debug_selector({
-                                let tag = format!("bot-schedule-remove-{key}");
-                                move || tag
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.confirm_schedule_removal(remove_key.clone(), window, cx)
-                            })),
-                    ),
-                );
+            });
+            let actions = h_flex().flex_none().gap_0p5().children(edit).child(
+                ring(remove_focus).child(
+                    ActionButton::new(SharedString::from(format!("bot-schedule-remove-{key}")))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Trash)
+                        .tooltip(t("bots.schedules.remove"))
+                        .disabled(pending)
+                        .debug_selector({
+                            let tag = format!("bot-schedule-remove-{key}");
+                            move || tag
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.confirm_schedule_removal(remove_key.clone(), window, cx)
+                        })),
+                ),
+            );
             section = section.child(
                 h_flex()
                     .min_w_0()
@@ -411,7 +460,7 @@ impl BotSheet {
                     .child(actions),
             );
         }
-        if list.len() < BOT_SCHEDULE_LIMIT {
+        if can_add {
             section = section.child(
                 h_flex().pt_1().child(
                     ring(&self.schedules.add_focus).child(
@@ -429,7 +478,7 @@ impl BotSheet {
                     ),
                 ),
             );
-        } else {
+        } else if list.len() >= BOT_SCHEDULE_LIMIT {
             section = section.child(line(
                 "bot-schedules-full".into(),
                 ui::muted(),
