@@ -4,7 +4,9 @@
 //! [`DevicePanel`] shows them as tabs, docked at the right or floating.
 //! Agents open devices with `gentle-device` (the app boots it and shows a
 //! tab) and drive them with `agent-device`, so nothing opens Simulator.app or
-//! an emulator window outside the app.
+//! an emulator window outside the app. A phone on USB shows too, under
+//! "Connected devices", through the same viewer; the app never boots or
+//! shuts it down and agents don't see it.
 //!
 //! [`Hub`] is app-wide: one hub process, started on first use while
 //! Configuration → Devices has "Use devices" on, and the device list, polled
@@ -20,7 +22,7 @@ mod sdk;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use gentle_core::devices::{Device, State};
+use gentle_core::devices::{Device, Power, State, agent_devices, may_power};
 use gpui_kit::*;
 
 use crate::features::setup::devices as setup;
@@ -275,7 +277,7 @@ impl Hub {
             self.ensure(cx);
             return;
         };
-        if device.state.is_running() || self.is_booting(&device) {
+        if !may_power(&device, Power::Boot) || self.is_booting(&device) {
             return;
         }
         self.booting.push(device.key());
@@ -304,6 +306,10 @@ impl Hub {
     }
 
     pub fn shutdown(&mut self, device: Device, cx: &mut Context<Self>) {
+        // A phone on a cable is the user's: the app never turns it off.
+        if !may_power(&device, Power::Shutdown) {
+            return;
+        }
         let Some(port) = self.port() else { return };
         self.booted_here.retain(|d| d.key() != device.key());
         cx.spawn(async move |this, cx| {
@@ -369,9 +375,13 @@ impl Hub {
         let _ = all_done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
     }
 
-    /// The device `query` names; see [`find_device`].
+    /// The device `query` names, among those agents may use (never a
+    /// physical device); see [`find_device`]. Only `gentle-device` asks by
+    /// name.
     pub fn find(&self, query: &str) -> Option<&Device> {
-        find_device(&self.devices, query)
+        let agents = agent_devices(self.devices.clone());
+        let wanted = find_device(&agents, query)?.key();
+        self.devices.iter().find(|d| d.key() == wanted)
     }
 }
 

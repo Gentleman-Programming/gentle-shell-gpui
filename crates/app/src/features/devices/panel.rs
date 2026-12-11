@@ -1,12 +1,15 @@
-//! The window's device panel: one tab per simulator or emulator, each the
-//! hub's live viewer pinned to that device. Docked as a column at the right
+//! The window's device panel: one tab per simulator, emulator or phone on a
+//! cable, each the hub's live viewer pinned to that device. Docked as a column at the right
 //! by default, or floating as a card; a button switches. Only the active
 //! tab has a web view, so background tabs cost nothing.
 
 use crate::shared::button::ActionButton;
 use std::time::{Duration, Instant};
 
-use gentle_core::devices::{Device, DeviceCommand, LaunchIntent, Platform, State};
+use gentle_core::devices::{
+    Device, DeviceCommand, LaunchIntent, Platform, State, TabBody, device_groups, disconnected,
+    tab_body,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
@@ -53,6 +56,9 @@ struct Tab {
     surface: Option<(u16, Entity<WebSurface>)>,
     /// The last command an agent ran on this device.
     activity: Option<String>,
+    /// A physical device the hub stopped listing (unplugged); the tab
+    /// stays and its viewer comes back when the device does.
+    disconnected: bool,
 }
 
 pub struct DevicePanel {
@@ -296,11 +302,12 @@ impl DevicePanel {
                     device: device.clone(),
                     surface: None,
                     activity: None,
+                    disconnected: false,
                 });
                 self.tabs.len() - 1
             }
         };
-        if device.state == State::Shutdown {
+        if device.state == State::Shutdown && device.app_controls_power() {
             self.hub.update(cx, |hub, cx| hub.boot(device, cx));
         }
         self.picking = false;
@@ -351,6 +358,8 @@ impl DevicePanel {
             .tabs
             .iter_mut()
             .enumerate()
+            // Agents never drive a physical device.
+            .filter(|(_, t)| !t.device.physical)
             .filter(|(_, t)| command.platform.is_none_or(|p| p == t.device.platform))
             .min_by_key(|(i, _)| usize::from(*i != self.active))
             .map(|(_, t)| t);
@@ -409,6 +418,8 @@ impl DevicePanel {
             if let Some(device) = devices.iter().find(|d| d.key() == tab.device.key()) {
                 tab.device = device.clone();
             }
+            // Only a current hub list says a device left.
+            tab.disconnected = port.is_some() && disconnected(&tab.device, &devices);
         }
         // Devices agents asked for by name, now that the list has them.
         let pending = std::mem::take(&mut self.pending);
@@ -424,7 +435,8 @@ impl DevicePanel {
         let mut found = Vec::new();
         self.following.retain(|(intent, _)| {
             let hit = devices.iter().find(|d| {
-                d.platform == intent.platform
+                !d.physical
+                    && d.platform == intent.platform
                     && d.state == State::Ready
                     && intent.id.as_deref().is_none_or(|id| {
                         d.id.eq_ignore_ascii_case(id) || d.name.eq_ignore_ascii_case(id)
@@ -445,7 +457,7 @@ impl DevicePanel {
         let visible = self.visible;
         let covered = self.covered || self.slide.is_some();
         if let (Some(port), Some(tab)) = (port, self.tabs.get_mut(self.active)) {
-            let ready = tab.device.state == State::Ready;
+            let ready = tab.device.state == State::Ready && !tab.disconnected;
             let current = tab.surface.as_ref().map(|(p, _)| *p);
             if visible && ready && current != Some(port) {
                 let surface = cx.new(|_| {
@@ -497,7 +509,9 @@ impl DevicePanel {
                     }))
                     .child(platform_icon(
                         tab.device.platform,
-                        if booting {
+                        if tab.disconnected {
+                            ui::faint()
+                        } else if booting {
                             ui::champagne()
                         } else if active {
                             ui::petal()
@@ -573,7 +587,9 @@ impl DevicePanel {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .children(self.tabs.get(self.active).and_then(|tab| {
                         let hub = self.hub.read(cx);
-                        (tab.device.state.is_running() || hub.is_booting(&tab.device)).then(|| {
+                        let running = tab.device.state.is_running() || hub.is_booting(&tab.device);
+                        // No power button for a phone on a cable.
+                        (tab.device.app_controls_power() && running).then(|| {
                             ActionButton::new("device-shutdown")
                                 .ghost()
                                 .xsmall()
@@ -626,7 +642,8 @@ impl DevicePanel {
             )
     }
 
-    /// The device list: running first, each opens (and boots) on click.
+    /// The device list, under "Connected devices" and "Virtual devices":
+    /// running first, each opens (and boots, if virtual) on click.
     fn render_picker(&self, cx: &mut Context<Self>) -> Div {
         let hub = self.hub.read(cx);
         let mut list = v_flex().gap_0p5().p_2();
@@ -634,6 +651,13 @@ impl DevicePanel {
             return list.child(note.render(cx));
         }
         let devices = hub.devices().to_vec();
+        let errors: Vec<String> = hub
+            .errors()
+            .iter()
+            .map(String::as_str)
+            .chain(hub.last_error())
+            .map(str::to_string)
+            .collect();
         if devices.is_empty() {
             list = list.child(
                 div()
@@ -643,64 +667,75 @@ impl DevicePanel {
                     .child(language::text(cx, "devices.picker.empty")),
             );
         }
-        for (i, device) in devices.into_iter().enumerate() {
-            let running = device.state.is_running();
-            let booting = hub.is_booting(&device);
-            let open = device.clone();
+        let mut i = 0;
+        for (group, members) in device_groups(&devices) {
             list = list.child(
-                h_flex()
-                    .id(("device-row", i))
-                    .gap_2p5()
+                ui::section_label(language::text(cx, group.text_key()))
                     .px_2()
-                    .py_1p5()
-                    .rounded(rems(8. / 16.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(ui::surface_hover()))
-                    .on_click(cx.listener(move |this, _, _, cx| this.open(open.clone(), cx)))
-                    .child(platform_icon(device.platform, ui::petal()))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(ui::fg())
-                                    .truncate()
-                                    .child(device.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(ui::faint())
-                                    .child(device.subtitle()),
-                            ),
-                    )
-                    .child(if booting {
-                        ui::chip(language::text(cx, "devices.state.booting"), ui::champagne())
-                    } else if running {
-                        ui::chip(language::text(cx, "devices.state.running"), ui::success())
-                    } else {
-                        ui::chip(language::text(cx, "devices.state.off"), ui::faint())
-                    }),
+                    .pt_2()
+                    .pb_1(),
             );
+            for device in members {
+                list = list.child(self.render_row(i, device, cx));
+                i += 1;
+            }
         }
-        for error in hub
-            .errors()
-            .iter()
-            .map(String::as_str)
-            .chain(hub.last_error())
-        {
+        for error in errors {
             list = list.child(
                 div()
                     .px_2()
                     .pt_1()
                     .text_xs()
                     .text_color(ui::warning())
-                    .child(error.to_string()),
+                    .child(error),
             );
         }
         list
+    }
+
+    /// One row of the device list; a click opens its tab.
+    fn render_row(&self, i: usize, device: &Device, cx: &mut Context<Self>) -> Stateful<Div> {
+        let running = device.state.is_running();
+        let booting = self.hub.read(cx).is_booting(device);
+        let open = device.clone();
+        h_flex()
+            .id(("device-row", i))
+            .gap_2p5()
+            .px_2()
+            .py_1p5()
+            .rounded(rems(8. / 16.))
+            .cursor_pointer()
+            .hover(|s| s.bg(ui::surface_hover()))
+            .on_click(cx.listener(move |this, _, _, cx| this.open(open.clone(), cx)))
+            .child(platform_icon(device.platform, ui::petal()))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(ui::fg())
+                            .truncate()
+                            .child(device.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(ui::faint())
+                            .truncate()
+                            .child(device.subtitle()),
+                    ),
+            )
+            .child(if device.physical {
+                ui::chip(language::text(cx, "devices.state.connected"), ui::success())
+            } else if booting {
+                ui::chip(language::text(cx, "devices.state.booting"), ui::champagne())
+            } else if running {
+                ui::chip(language::text(cx, "devices.state.running"), ui::success())
+            } else {
+                ui::chip(language::text(cx, "devices.state.off"), ui::faint())
+            })
     }
 
     fn render_body(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -727,11 +762,19 @@ impl DevicePanel {
                 .child(text)
                 .into_any_element()
         };
+        let platform = tab.device.platform;
         if let Some(note) = hub_note(hub.status()) {
             return div().p_2().child(note.render(cx)).into_any_element();
         }
-        match &tab.surface {
-            Some((_, surface)) => div()
+        let body = tab_body(
+            &tab.device,
+            tab.disconnected,
+            hub.is_booting(&tab.device),
+            tab.surface.is_some(),
+        );
+        match (body, &tab.surface) {
+            (TabBody::Disconnected, _) => disconnected_body(platform, cx),
+            (TabBody::Viewer, Some((_, surface))) => div()
                 .flex_1()
                 .min_h_0()
                 .mx(px(floating::GRIP))
@@ -741,7 +784,7 @@ impl DevicePanel {
                 .overflow_hidden()
                 .child(surface.clone())
                 .into_any_element(),
-            None if tab.device.state == State::Shutdown && !hub.is_booting(&tab.device) => {
+            (TabBody::Off, _) => {
                 let device = tab.device.clone();
                 v_flex()
                     .flex_1()
@@ -766,7 +809,7 @@ impl DevicePanel {
                     )
                     .into_any_element()
             }
-            None => waiting(format!(
+            (TabBody::Viewer | TabBody::Starting, _) => waiting(format!(
                 "{} {}…",
                 language::text(cx, "devices.body.starting.prefix"),
                 tab.device.name
@@ -867,6 +910,31 @@ impl Render for DevicePanel {
             }
         }
     }
+}
+
+/// An unplugged phone's tab: it comes back when the phone does.
+fn disconnected_body(platform: Platform, cx: &mut Context<DevicePanel>) -> AnyElement {
+    phone_message(
+        platform,
+        language::text(cx, "devices.body.disconnected"),
+        language::text(cx, "devices.body.disconnected_hint"),
+    )
+}
+
+/// A phone's tab while it can't be shown, with what to do about it; no
+/// spinner, as only the user can change it.
+fn phone_message(platform: Platform, title: String, hint: String) -> AnyElement {
+    v_flex()
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .px_4()
+        .text_center()
+        .child(platform_icon(platform, ui::faint()))
+        .child(div().text_sm().text_color(ui::muted()).child(title))
+        .child(div().text_xs().text_color(ui::faint()).child(hint))
+        .into_any_element()
 }
 
 fn platform_icon(platform: Platform, color: Hsla) -> Icon {
