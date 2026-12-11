@@ -593,13 +593,67 @@ pub fn account_id_from_token(token: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// How the composer's plan-limits chip is drawn for a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanChipShape {
+    /// Not drawn: no model yet, or the legacy limit chips already show the
+    /// only numbers there are.
+    Hidden,
+    /// Drawn with a "–" and a card that says why it has nothing.
+    Empty,
+    /// Drawn with the usage it has.
+    Data,
+}
+
+/// What the plan-limits chip draws: the usage it has wins; without any it is
+/// there (so its card can be opened and say why) whenever the session has a
+/// model, unless the legacy limit chips are shown.
+pub fn plan_chip_shape(has_data: bool, has_model: bool, legacy_chips_shown: bool) -> PlanChipShape {
+    if has_data {
+        PlanChipShape::Data
+    } else if has_model && !legacy_chips_shown {
+        PlanChipShape::Empty
+    } else {
+        PlanChipShape::Hidden
+    }
+}
+
+/// Why an empty plan-limits card has nothing to list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanEmpty {
+    /// A request is in flight, or the Shell has not said what it offers yet.
+    Loading,
+    /// The last request failed: its error is the card's text.
+    Error,
+    /// A Shell that does not report plan usage over Desktop.
+    Legacy,
+    /// The provider answered and reported no rate-limit windows.
+    NoWindows,
+}
+
+/// The honest reason of an empty card, from the usage state: a request in
+/// flight reads as loading even after an earlier failure.
+pub fn plan_empty(pending: bool, not_ready: bool, legacy: bool, has_error: bool) -> PlanEmpty {
+    if pending {
+        PlanEmpty::Loading
+    } else if has_error {
+        PlanEmpty::Error
+    } else if not_ready {
+        PlanEmpty::Loading
+    } else if legacy {
+        PlanEmpty::Legacy
+    } else {
+        PlanEmpty::NoWindows
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        LimitTone, ProviderUsage, UsageLimit, UsageWindow, group_usage_limits,
-        humanize_provider_id, limit_tone, parse_codex_usage, parse_nan_quota, provider_alias,
-        reset_clock_label, same_subscription, scope_usage, usage_scope, window_display_label,
-        windows_by_length, windows_most_used,
+        LimitTone, PlanChipShape, PlanEmpty, ProviderUsage, UsageLimit, UsageWindow,
+        group_usage_limits, humanize_provider_id, limit_tone, parse_codex_usage, parse_nan_quota,
+        plan_chip_shape, plan_empty, provider_alias, reset_clock_label, same_subscription,
+        scope_usage, usage_scope, window_display_label, windows_by_length, windows_most_used,
     };
     use crate::usage::time::{DAY, HOUR, MINUTE, WEEK, days_from_civil, parse_iso_ms};
     use serde_json::Value;
@@ -1030,5 +1084,31 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(usages[entries[0].index].provider, "claude");
         assert!(scope_usage(&scope, &[]).is_empty());
+    }
+
+    #[test]
+    fn the_plan_chip_is_drawn_whenever_the_session_has_a_model() {
+        // Data wins, whatever else.
+        assert_eq!(plan_chip_shape(true, true, false), PlanChipShape::Data);
+        assert_eq!(plan_chip_shape(true, false, true), PlanChipShape::Data);
+        // No data: there with a model, so its card can say why.
+        assert_eq!(plan_chip_shape(false, true, false), PlanChipShape::Empty);
+        // No model yet, or the legacy chips already show the numbers.
+        assert_eq!(plan_chip_shape(false, false, false), PlanChipShape::Hidden);
+        assert_eq!(plan_chip_shape(false, true, true), PlanChipShape::Hidden);
+    }
+
+    #[test]
+    fn an_empty_plan_card_says_why() {
+        // (pending, not_ready, legacy, has_error)
+        assert_eq!(plan_empty(true, false, false, false), PlanEmpty::Loading);
+        assert_eq!(plan_empty(false, true, false, false), PlanEmpty::Loading);
+        assert_eq!(plan_empty(false, false, false, true), PlanEmpty::Error);
+        assert_eq!(plan_empty(false, false, true, false), PlanEmpty::Legacy);
+        assert_eq!(plan_empty(false, false, false, false), PlanEmpty::NoWindows);
+        // A retry in flight reads as loading, not as the old failure.
+        assert_eq!(plan_empty(true, false, false, true), PlanEmpty::Loading);
+        // A failure outranks "not ready".
+        assert_eq!(plan_empty(false, true, false, true), PlanEmpty::Error);
     }
 }

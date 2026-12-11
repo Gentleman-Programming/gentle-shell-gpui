@@ -553,6 +553,10 @@ impl SessionView {
             }
         }
         self.sync_review(cx);
+        // The plan-limits chip's own ask chains behind every record too, so
+        // capabilities that arrive after its first (not ready) ask, and a
+        // probe that was still in flight, are not waited for on a repaint.
+        self.sync_plan_usage(cx);
     }
 
     /// Seed the design canvas once the probe and any in-flight request

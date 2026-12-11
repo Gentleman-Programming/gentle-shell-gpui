@@ -3025,7 +3025,10 @@ pub(in crate::features::session) mod desktop {
             capabilities: Option<Capabilities>,
             /// The last good providers, reconciled by provider id.
             providers: Vec<ProviderUsage>,
-            /// A `get_subscription_usage` was issued for this backend.
+            /// A `get_subscription_usage` was issued for this backend and
+            /// has not failed: a failure, a timeout or a dropped prompt
+            /// clears it so the next ask is a real retry. Only a Shell that
+            /// lacks the method stays latched.
             seeded: bool,
             /// A get/refresh request issued by this slice is in flight.
             pending: bool,
@@ -3126,8 +3129,10 @@ pub(in crate::features::session) mod desktop {
                 if session.pending().is_some() {
                     return Applied::default();
                 }
-                self.seeded = true;
-                self.get(session)
+                let applied = self.get(session);
+                // Latched only once the request is really on its way.
+                self.seeded = !applied.sends.is_empty();
+                applied
             }
 
             /// Fetch the whole-account snapshot (`get_subscription_usage`).
@@ -3194,6 +3199,7 @@ pub(in crate::features::session) mod desktop {
                     return Applied::default();
                 }
                 self.rollback(session);
+                self.seeded = false;
                 self.report = Some(Report::Failure(DesktopRpcError::UnexpectedDisposition {
                     disposition: None,
                 }));
@@ -3260,6 +3266,7 @@ pub(in crate::features::session) mod desktop {
                     return Applied::default();
                 }
                 self.rollback(session);
+                self.seeded = false;
                 self.report = Some(Report::Timeout);
                 Applied {
                     report: Some(Report::Timeout),
@@ -3322,6 +3329,8 @@ pub(in crate::features::session) mod desktop {
                         }
                     }
                     Err(error) => {
+                        // Not latched: the next seed asks again.
+                        self.seeded = false;
                         self.report = Some(Report::Failure(error.clone()));
                         Applied {
                             report: Some(Report::Failure(error)),
@@ -6382,6 +6391,79 @@ mod tests {
         assert!(!subscription.snapshot().pending);
         assert_eq!(subscription.snapshot().providers.len(), 1);
         assert!(subscription.seed(&mut session).sends.is_empty());
+    }
+
+    /// A seed that failed (the Shell answered an error) is asked again: the
+    /// session is never latched on a failure, and the error stays readable
+    /// until the retry answers.
+    #[test]
+    fn subscription_seed_asks_again_after_a_failed_answer() {
+        let (mut subscription, mut session) = subscription_ready(&[]);
+        let seeded = subscription.seed(&mut session);
+        let id = seeded.sends[0].request.request_id().to_string();
+        let applied = subscription.apply(
+            &mut session,
+            &desktop_widget(error_lines(
+                &id,
+                "usage_unavailable",
+                "Usage owner unavailable for this session",
+            )),
+        );
+        assert!(matches!(
+            applied.report,
+            Some(SubscriptionReport::Failure(_))
+        ));
+        let error = subscription.snapshot().error.expect("the failure shows");
+        assert!(error.contains("usage_unavailable"), "{error}");
+        assert!(!subscription.snapshot().pending);
+
+        let again = subscription.seed(&mut session);
+        assert_eq!(again.sends.len(), 1, "a real retry, not a no-op");
+        assert_eq!(
+            again.sends[0].request.method(),
+            DesktopMethod::GetSubscriptionUsage
+        );
+        assert!(subscription.snapshot().pending);
+
+        // The retry answers: seeded for good.
+        let id = again.sends[0].request.request_id().to_string();
+        subscription.apply(
+            &mut session,
+            &desktop_widget(usage_response_lines(
+                &id,
+                json!([provider_json("codex", "ok", json!([]))]),
+            )),
+        );
+        assert!(subscription.snapshot().error.is_none());
+        assert!(subscription.seed(&mut session).sends.is_empty());
+    }
+
+    /// A timed-out or dropped first request does not latch the session either.
+    #[test]
+    fn subscription_seed_asks_again_after_a_timeout_or_a_dropped_prompt() {
+        let (mut subscription, mut session) = subscription_ready(&[]);
+        let seeded = subscription.seed(&mut session);
+        subscription.expire(&mut session, seeded.sends[0].generation);
+        let again = subscription.seed(&mut session);
+        assert_eq!(again.sends.len(), 1, "retried after the timeout");
+
+        subscription.outer(&mut session, again.sends[0].generation, false);
+        let third = subscription.seed(&mut session);
+        assert_eq!(third.sends.len(), 1, "retried after the dropped prompt");
+    }
+
+    /// A Shell that lacks the method is not hammered: its refusal stays latched.
+    #[test]
+    fn subscription_seed_stays_latched_after_unsupported_method() {
+        let (mut subscription, mut session) = subscription_ready(&[]);
+        let seeded = subscription.seed(&mut session);
+        let id = seeded.sends[0].request.request_id().to_string();
+        subscription.apply(
+            &mut session,
+            &desktop_widget(error_lines(&id, "unsupported_method", "nope")),
+        );
+        assert!(subscription.seed(&mut session).sends.is_empty());
+        assert!(subscription.snapshot().legacy);
     }
 
     #[test]

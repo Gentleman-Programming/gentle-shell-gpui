@@ -2316,6 +2316,75 @@ fn context_ring_empty_stats_response(cx: &mut TestAppContext) {
     assert!(!drawn(cx, "context-ring-usage-0%"));
 }
 
+fn a_model() -> Option<super::state::ModelInfo> {
+    super::state::ModelInfo::parse(&json!({"id": "claude-x", "provider": "anthropic"}))
+}
+
+/// The plan-limits chip is there as soon as the session has a model, even
+/// with no usage to show, and not before.
+#[gpui::test]
+fn the_plan_chip_is_drawn_empty_once_the_session_has_a_model(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    assert!(!drawn(cx, "plan-limits-chip"), "no model yet");
+    view.update(cx, |view, cx| {
+        view.models.current = a_model();
+        cx.notify();
+    });
+    assert!(drawn(cx, "plan-limits-chip"), "a model and no data");
+}
+
+/// An empty chip still opens, and its card says what is going on instead of
+/// staying silent: here the last request failed.
+#[gpui::test]
+fn the_empty_plan_card_opens_and_shows_the_failure(cx: &mut TestAppContext) {
+    let (view, cx) = agents_host(cx);
+    seed(&view, &["get_subscription_usage"], cx);
+    view.update(cx, |view, cx| {
+        view.models.current = a_model();
+        // The first request failed, as `usage_unavailable` answers it.
+        let id = view
+            .desktop
+            .subscription_seed()
+            .sends
+            .remove(0)
+            .request
+            .request_id()
+            .to_string();
+        view.desktop.subscription_apply(&widget(json!({
+            "schema": SCHEMA, "kind": "response", "requestId": id, "ok": false,
+            "error": {"code": "usage_unavailable",
+                      "message": "Usage owner unavailable for this session"},
+        })));
+        cx.notify();
+    });
+    assert!(drawn(cx, "plan-limits-chip"));
+    click(cx, "plan-limits-chip");
+    assert!(drawn(cx, "plan-empty-error"), "the card says what failed");
+    // Opening it asked again (there is no backend here, so it timed out).
+    let error = view.read_with(cx, |view, cx| view.subscription_snapshot(cx).error);
+    assert!(error.is_some());
+}
+
+/// The chip asks for the usage as soon as the Shell's capabilities are
+/// known, without waiting for an unrelated repaint, and an ask before them
+/// does not use up the retry throttle.
+#[gpui::test]
+fn capabilities_arriving_after_a_not_ready_ask_lead_to_the_request(cx: &mut TestAppContext) {
+    let (view, cx) = agents_host(cx);
+    view.update(cx, |view, cx| {
+        view.models.current = a_model();
+        view.sync_plan_usage(cx);
+        let snapshot = view.subscription_snapshot(cx);
+        assert!(snapshot.not_ready && snapshot.error.is_none());
+    });
+    seed(&view, &["get_subscription_usage"], cx);
+    view.update(cx, |view, cx| {
+        view.sync_plan_usage(cx);
+        // No backend answers here: the request went out and timed out.
+        assert!(view.subscription_snapshot(cx).error.is_some());
+    });
+}
+
 #[gpui::test]
 fn context_ring_shows_model_window_without_context_feed(cx: &mut TestAppContext) {
     let (view, cx) = tab(cx);
