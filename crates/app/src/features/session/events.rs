@@ -695,7 +695,8 @@ impl SessionView {
             let (snapshot, repository) = cx
                 .background_executor()
                 .spawn(async move {
-                    let snapshot = git::snapshot(&cwd);
+                    // A turn just ended: it must see the agent's edits.
+                    let snapshot = git::snapshot(&cwd, git::Want::Fresh);
                     let repository = snapshot
                         .as_ref()
                         .and_then(|_| git::toplevel(&cwd))

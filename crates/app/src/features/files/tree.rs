@@ -25,7 +25,7 @@ use super::listing::{Entry, list_dir};
 use super::ops::{self, ClipMode};
 use super::refs::{RefsEvent, RefsView};
 use super::{FileDrag, file_icon, status_color};
-use crate::features::git::{self, Folder, GitSnapshot};
+use crate::features::git::{self, Folder, GitSnapshot, Want};
 use crate::platform::{ides, trash};
 use crate::shared::{language, themes, ui};
 
@@ -425,7 +425,8 @@ impl FileTreeView {
                         }
                         return None;
                     }
-                    (shown && this.remote.is_none()).then(|| this.git_job())
+                    // The next tick reads again: the read running now will do.
+                    (shown && this.remote.is_none()).then(|| this.git_job(Want::Recent))
                 }) else {
                     break;
                 };
@@ -788,7 +789,7 @@ impl FileTreeView {
         if self.there.is_some() {
             return;
         }
-        let job = self.git_job();
+        let job = self.git_job(Want::Fresh);
         cx.spawn(async move |this, cx| {
             let state = cx.background_executor().spawn(job).await;
             let _ = this.update(cx, |this, cx| this.apply_git(state, cx));
@@ -978,7 +979,10 @@ impl FileTreeView {
         self.rows = Rc::new(rows);
     }
 
-    fn git_job(&self) -> impl Future<Output = Option<GitState>> + Send + 'static + use<> {
+    fn git_job(
+        &self,
+        want: Want,
+    ) -> impl Future<Output = Option<GitState>> + Send + 'static + use<> {
         let root = self.root.clone();
         let toplevel = self
             .git
@@ -988,8 +992,8 @@ impl FileTreeView {
         let followed = self.followed.clone();
         async move {
             let toplevel = toplevel.or_else(|| show_toplevel(&root))?;
-            let snapshot = crate::features::git::snapshot(&Folder::here(&root))?;
-            let followed = followed.and_then(|tree| crate::features::git::snapshot(&tree));
+            let snapshot = crate::features::git::snapshot(&Folder::here(&root), want)?;
+            let followed = followed.and_then(|tree| crate::features::git::snapshot(&tree, want));
             Some(GitState {
                 toplevel,
                 snapshot,
