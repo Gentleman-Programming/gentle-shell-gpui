@@ -310,6 +310,8 @@ pub struct Words {
     /// Read where `chmod` exists: the message only has a caller on Unix.
     #[cfg_attr(not(unix), allow(dead_code))]
     uv_cant_chmod: String,
+    /// "Agents on {backend}": onboarding's badge when agents run elsewhere.
+    agents_on: String,
 }
 
 impl Words {
@@ -535,7 +537,14 @@ impl Words {
             uv_no_target: text("setup.uv.no_target"),
             uv_no_executable: text("setup.uv.no_executable"),
             uv_cant_chmod: text("setup.uv.cant_chmod"),
+            agents_on: text("onboarding.platform.agents_on"),
         }
+    }
+
+    /// Onboarding's badge when agents run on `choice`, not this computer.
+    pub fn agents_on(&self, choice: &gentle_core::backend::Backend) -> String {
+        let backend = crate::features::backend::name(choice);
+        gentle_core::locale::fill(&self.agents_on, &[("backend", &backend)])
     }
 
     /// The words for the sentences `gentle_core` builds itself
@@ -891,6 +900,28 @@ mod tests {
         assert_eq!(meta(Provider).2, Need::Required);
         assert_eq!(meta(Git).2, Need::Recommended);
         assert_eq!(meta(Engram).2, Need::Recommended);
+    }
+
+    /// Onboarding's badge for a backend reads in every language.
+    #[test]
+    fn the_agents_on_badge_reads_in_every_language() {
+        let catalog = gentle_core::locale::Catalog::builtin();
+        let wsl = gentle_core::backend::Backend::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        for language in gentle_core::locale::LANGUAGES {
+            let words = Words::of(|key| {
+                catalog
+                    .lookup(language.code(), key)
+                    .unwrap_or_else(|| panic!("{key} is missing from {}", language.code()))
+                    .to_string()
+            });
+            let badge = words.agents_on(&wsl);
+            assert!(badge.contains("Ubuntu") && !badge.contains('{'), "{badge}");
+        }
+        assert_eq!(Words::english().agents_on(&wsl), "Agents on WSL · Ubuntu");
+        let spanish = Words::of(|key| catalog.text("es", key).to_string());
+        assert_eq!(spanish.agents_on(&wsl), "Agentes en WSL · Ubuntu");
     }
 
     #[test]

@@ -8,7 +8,10 @@
 
 use gentle_core::locale::{self, Catalog};
 use gpui_kit::{App, Global};
-use std::{path::Path, sync::OnceLock};
+use std::{
+    path::Path,
+    sync::{OnceLock, PoisonError, RwLock},
+};
 
 /// The language in use. Public within the crate so a change can be observed
 /// (`cx.observe_global`) by whoever has to draw its text again.
@@ -22,11 +25,20 @@ fn catalog() -> &'static Catalog {
     CATALOG.get_or_init(Catalog::builtin)
 }
 
+/// The language in use, mirrored for text made off the main thread (a tab's
+/// launch, a copy into a backend), which has no `&App` to read it from.
+/// Empty (English) until [`init`].
+static CURRENT: RwLock<String> = RwLock::new(String::new());
+
+fn mirror(language: &str) {
+    *CURRENT.write().unwrap_or_else(PoisonError::into_inner) = language.to_string();
+}
+
 /// Read the saved language.
 pub fn init(cx: &mut App) {
-    cx.set_global(InterfaceLanguage(read_saved(
-        crate::shared::themes::store_path().as_deref(),
-    )));
+    let language = read_saved(crate::shared::themes::store_path().as_deref());
+    mirror(&language);
+    cx.set_global(InterfaceLanguage(language));
 }
 
 /// The language in use: the saved one, or English before it is read.
@@ -42,6 +54,27 @@ pub fn text(cx: &App, key: &'static str) -> String {
     catalog().text(&code(cx), key).to_string()
 }
 
+/// [`text`] from any thread, for texts made on the background executor, which
+/// has no `&App`: the language [`init`] read or [`set_language`] chose last.
+pub fn text_anywhere(key: &'static str) -> String {
+    let language = CURRENT
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    text_in(&language, key)
+}
+
+/// The text for `key` in `language`; English while no language was read yet
+/// (`language` empty).
+fn text_in(language: &str, key: &'static str) -> String {
+    let language = if language.is_empty() {
+        locale::DEFAULT
+    } else {
+        language
+    };
+    catalog().text(language, key).to_string()
+}
+
 /// The text for a key built at run time (from an id), or `fallback` when no
 /// language has it: an item without a translation keeps its plain name.
 pub fn text_or(cx: &App, key: &str, fallback: &str) -> String {
@@ -55,6 +88,7 @@ pub fn text_or(cx: &App, key: &str, fallback: &str) -> String {
 /// writes can't land out of order.
 pub fn set_language(language: &str, cx: &mut App) {
     let language = locale::normalize(language);
+    mirror(&language);
     cx.set_global(InterfaceLanguage(language.clone()));
     // Every view reads its text while drawing, and a view keeps what it drew
     // until it is asked to draw again (panes, which are cached, included): a
@@ -93,6 +127,16 @@ fn save(path: Option<&Path>, language: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Text made off the main thread is English before the language is read,
+    /// and in the language in use after.
+    #[test]
+    fn text_off_the_main_thread_follows_the_language_in_use() {
+        let key = "backend.error.copy_stopped";
+        assert_eq!(text_in("", key), "The copy stopped.");
+        assert_eq!(text_in("en", key), "The copy stopped.");
+        assert_eq!(text_in("es", key), "La copia se detuvo.");
+    }
 
     #[test]
     fn the_language_is_saved_and_read_back_while_a_value_the_app_does_not_know_is_english() {

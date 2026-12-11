@@ -13,6 +13,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use gentle_core::backend::{self, Backend, Distro};
+use gentle_core::locale;
+
+// The interface language's text, read from any thread: most texts here are
+// made on the background executor (a tab's launch, a copy into the backend).
+use crate::shared::language::text_anywhere as text;
 use gpui_kit::App;
 use serde_json::Value;
 
@@ -42,6 +47,31 @@ pub fn init(cx: &mut App) {
         .detach();
 }
 
+/// `choice`'s short name in the interface language ("This computer",
+/// "WSL · Ubuntu"), from any thread.
+pub fn name(choice: &Backend) -> String {
+    choice.label_text(&text)
+}
+
+/// The catalog text `key` with its named placeholders filled, read through
+/// `text`.
+fn message(
+    text: &dyn Fn(&'static str) -> String,
+    key: &'static str,
+    values: &[(&str, &str)],
+) -> String {
+    locale::fill(&text(key), values)
+}
+
+/// [`message`] in the interface language, with `choice`'s name as
+/// `{backend}`.
+fn say(choice: &Backend, key: &'static str, values: &[(&str, &str)]) -> String {
+    let backend = name(choice);
+    let mut all = vec![("backend", backend.as_str())];
+    all.extend_from_slice(values);
+    message(&text, key, &all)
+}
+
 /// The backend new agent tabs use; [`Backend::Local`] when none is saved.
 pub fn saved() -> Backend {
     if let Some(known) = SAVED.read().ok().and_then(|saved| saved.clone()) {
@@ -59,7 +89,7 @@ pub fn saved() -> Backend {
 /// Save the backend new agent tabs use (`null` for this computer).
 pub fn save(choice: &Backend) -> std::io::Result<()> {
     let path = crate::shared::themes::store_path()
-        .ok_or_else(|| std::io::Error::other("no data folder"))?;
+        .ok_or_else(|| std::io::Error::other(text("backend.error.no_data_folder")))?;
     crate::shared::themes::write_key(&path, backend::KEY, choice.to_json().unwrap_or(Value::Null))?;
     if let Ok(mut saved) = SAVED.write() {
         *saved = Some(choice.clone());
@@ -76,11 +106,12 @@ pub fn for_tab(cwd: &Path) -> Backend {
 /// How `choice` reads `path`, a path on this computer, or why it can't.
 fn reach(choice: &Backend, path: &Path) -> Result<String> {
     choice.path(&path.to_string_lossy()).ok_or_else(|| {
-        anyhow!(
-            "{} can't reach {}. Open the project from a folder it can reach.",
-            choice.label(),
-            path.display()
-        )
+        let path = path.display().to_string();
+        anyhow!(say(
+            choice,
+            "backend.error.cant_reach_folder",
+            &[("path", &path)]
+        ))
     })
 }
 
@@ -128,11 +159,11 @@ pub fn launch_spec(
     if let Some(found) = own_shell(choice)
         && backend::is_windows_file(&found)
     {
-        return Err(anyhow!(
-            "Only Windows' gentle-shell is visible from {} ({found}). Install it there: \
-             Setup & requirements has the command.",
-            choice.label()
-        ));
+        return Err(anyhow!(say(
+            choice,
+            "backend.error.windows_shell_only",
+            &[("path", &found)]
+        )));
     }
     pi_rpc::remote_backend(&launch, path.as_deref(), &all, |file| stage(choice, file))
 }
@@ -188,16 +219,17 @@ pub fn put_file(
     let script =
         format!(r#"mkdir -p "${{1%/*}}" && cat > "$1.$$" && {mode} "$1.$$" && mv -f "$1.$$" "$1""#);
     let mut command = in_root(choice, &["sh", "-c", &script, "sh", there])
-        .ok_or("Agents run on this computer.")?;
+        .ok_or_else(|| text("backend.error.runs_here"))?;
     command
         .stdin(std::fs::File::open(file).map_err(|e| format!("{}: {e}", file.display()))?)
         .stderr(std::process::Stdio::null());
     match pi_rpc::output_within(&mut command, COPY_TIMEOUT) {
         Some((true, _)) => Ok(()),
-        Some((false, _)) => Err(format!("Couldn't write {there} on {}.", choice.label())),
-        None => Err(format!(
-            "{} didn't answer while copying {there}.",
-            choice.label()
+        Some((false, _)) => Err(say(choice, "backend.error.cant_write", &[("path", there)])),
+        None => Err(say(
+            choice,
+            "backend.error.copy_no_answer",
+            &[("path", there)],
         )),
     }
 }
@@ -209,14 +241,24 @@ pub fn put_file(
 pub fn put_dir(choice: &Backend, dir: &Path, there: &str) -> Result<(), String> {
     let script = r#"rm -rf "$1.part" && mkdir -p "$1.part" && tar -xf - --no-same-owner -C "$1.part" && rm -rf "$1" && mv "$1.part" "$1""#;
     let mut command = in_root(choice, &["sh", "-c", script, "sh", there])
-        .ok_or("Agents run on this computer.")?;
+        .ok_or_else(|| text("backend.error.runs_here"))?;
+    let unreached = |e: std::io::Error| {
+        say(
+            choice,
+            "backend.error.cant_reach",
+            &[("error", &e.to_string())],
+        )
+    };
     let mut child = command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .map_err(|e| format!("Couldn't reach {}: {e}", choice.label()))?;
-    let stdin = child.stdin.take().ok_or("no input")?;
+        .map_err(unreached)?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| text("backend.error.no_input"))?;
     let dir = dir.to_path_buf();
     let writer = std::thread::spawn(move || -> std::io::Result<()> {
         let mut tar = tar::Builder::new(stdin);
@@ -224,17 +266,24 @@ pub fn put_dir(choice: &Backend, dir: &Path, there: &str) -> Result<(), String> 
         tar.append_dir_all(".", &dir)?;
         tar.into_inner().map(drop)
     });
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("Couldn't reach {}: {e}", choice.label()))?;
-    let written = writer.join().map_err(|_| "The copy stopped.".to_string())?;
+    let out = child.wait_with_output().map_err(unreached)?;
+    let written = writer
+        .join()
+        .map_err(|_| text("backend.error.copy_stopped"))?;
     match (out.status.success(), written) {
         (true, Ok(())) => Ok(()),
-        (_, Err(e)) => Err(format!("Couldn't copy into {}: {e}", choice.label())),
-        (false, _) => Err(format!(
-            "Couldn't unpack into {there} on {}: {}",
-            choice.label(),
-            String::from_utf8_lossy(&out.stderr).trim()
+        (_, Err(e)) => Err(say(
+            choice,
+            "backend.error.cant_copy",
+            &[("error", &e.to_string())],
+        )),
+        (false, _) => Err(say(
+            choice,
+            "backend.error.cant_unpack",
+            &[
+                ("path", there),
+                ("error", String::from_utf8_lossy(&out.stderr).trim()),
+            ],
         )),
     }
 }
@@ -798,6 +847,52 @@ mod tests {
     use super::*;
     use std::sync::Barrier;
     use std::sync::atomic::AtomicUsize;
+
+    /// Every message made here, with the placeholders it fills.
+    const MESSAGES: [(&str, &[&str]); 11] = [
+        ("backend.error.cant_reach_folder", &["backend", "path"]),
+        ("backend.error.windows_shell_only", &["backend", "path"]),
+        ("backend.error.runs_here", &[]),
+        ("backend.error.no_data_folder", &[]),
+        ("backend.error.cant_write", &["backend", "path"]),
+        ("backend.error.copy_no_answer", &["backend", "path"]),
+        ("backend.error.cant_reach", &["backend", "error"]),
+        ("backend.error.no_input", &[]),
+        ("backend.error.copy_stopped", &[]),
+        ("backend.error.cant_copy", &["backend", "error"]),
+        ("backend.error.cant_unpack", &["backend", "path", "error"]),
+    ];
+
+    /// The connection errors read in every language with nothing left
+    /// unfilled, and English keeps the words they had.
+    #[test]
+    fn the_connection_errors_read_in_every_language() {
+        let catalog = locale::Catalog::builtin();
+        for language in locale::LANGUAGES {
+            let text = |key: &'static str| {
+                catalog
+                    .lookup(language.code(), key)
+                    .unwrap_or_else(|| panic!("{key} is missing from {}", language.code()))
+                    .to_string()
+            };
+            for (key, names) in MESSAGES {
+                let values: Vec<(&str, &str)> = names.iter().map(|n| (*n, "x")).collect();
+                let said = message(&text, key, &values);
+                assert!(!said.contains("backend.") && !said.contains('{'), "{said}");
+            }
+        }
+        let english = |key: &'static str| catalog.text(locale::DEFAULT, key).to_string();
+        let spanish = |key: &'static str| catalog.text("es", key).to_string();
+        let values = [("backend", "WSL · Ubuntu"), ("path", r"C:\a")];
+        assert_eq!(
+            message(&english, "backend.error.cant_reach_folder", &values),
+            r"WSL · Ubuntu can't reach C:\a. Open the project from a folder it can reach."
+        );
+        assert_eq!(
+            message(&spanish, "backend.error.cant_reach_folder", &values),
+            r"WSL · Ubuntu no llega a C:\a. Abre el proyecto desde una carpeta a la que llegue."
+        );
+    }
 
     #[test]
     fn a_known_answer_does_not_wait_for_another_backends_probe() {
