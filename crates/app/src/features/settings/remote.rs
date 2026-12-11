@@ -1464,7 +1464,11 @@ impl SettingsView {
             div()
                 .text_xs()
                 .text_color(ui::muted())
-                .child(language::text(cx, "settings.remote.machines.host_windows"))
+                .child(if host.is_host {
+                    language::text(cx, "settings.remote.machines.windows_host_active")
+                } else {
+                    language::text(cx, "settings.remote.machines.host_windows")
+                })
         });
         let name: AnyElement = if renaming {
             v_flex()

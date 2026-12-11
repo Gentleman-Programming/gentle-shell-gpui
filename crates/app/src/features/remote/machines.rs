@@ -316,17 +316,31 @@ impl Machines {
         self.host = host;
     }
 
+    fn windows_first_host_check(&self) -> Result<(), &'static str> {
+        const EXISTING: &str = "settings.remote.machines.windows_host_exists";
+        const UNVERIFIED: &str = "settings.remote.machines.windows_host_unverified";
+        if self.host.is_some() {
+            return Err(EXISTING);
+        }
+        if self.making.is_some() || self.adding {
+            return Err(UNVERIFIED);
+        }
+        let dir = self.dir.as_deref().ok_or(UNVERIFIED)?;
+        match std::fs::symlink_metadata(dir.join(HOST_FILE)) {
+            Ok(_) => return Err(EXISTING),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(UNVERIFIED),
+        }
+        if has_other_server(&read(dir, FILE).map_err(|_| UNVERIFIED)?) {
+            return Err(EXISTING);
+        }
+        Ok(())
+    }
+
     pub(crate) fn host_offer_for(&self, machine: &Machine) -> HostOffer {
         let can_be_first_host = machine.saved.is_this_machine()
             && machine.os.as_deref() == Some("windows")
-            && self.host.is_none()
-            && self.making.is_none()
-            && !self.adding
-            && self.dir.as_deref().is_some_and(|dir| {
-                std::fs::symlink_metadata(dir.join(HOST_FILE))
-                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-                    && read(dir, FILE).is_ok_and(|list| !has_other_server(&list))
-            });
+            && self.windows_first_host_check().is_ok();
         remote_machines::host_offer_with_first_host(
             &machine.saved,
             machine.os.as_deref(),
@@ -2404,12 +2418,22 @@ pub fn make_host(fingerprint: &str, cx: &mut App) -> Result<(), String> {
         .iter()
         .find(|machine| machine.saved.fingerprint == fingerprint)
         .ok_or(GONE)?;
-    match machines.host_offer_for(target) {
-        HostOffer::Offered => {}
-        HostOffer::Windows => {
-            return Err(language::text(cx, "settings.remote.machines.host_windows"));
+    let windows_first_host =
+        target.saved.is_this_machine() && target.os.as_deref() == Some("windows");
+    if windows_first_host {
+        machines
+            .windows_first_host_check()
+            .map_err(|key| language::text(cx, key))?;
+    } else {
+        match target.host_offer() {
+            HostOffer::Offered => {}
+            HostOffer::Windows => {
+                return Err(language::text(cx, "settings.remote.machines.host_windows"));
+            }
+            HostOffer::Never => {
+                return Err(language::text(cx, "settings.remote.machines.host_paired"));
+            }
         }
-        HostOffer::Never => return Err(language::text(cx, "settings.remote.machines.host_paired")),
     }
     let connection = target.connection.clone().ok_or_else(|| {
         language::text(cx, "settings.remote.machines.host_not_connected")
@@ -2419,10 +2443,11 @@ pub fn make_host(fingerprint: &str, cx: &mut App) -> Result<(), String> {
         Some(dir) => read(dir, FILE)?,
         None => Vec::new(),
     };
-    let windows_first_host =
-        target.saved.is_this_machine() && target.os.as_deref() == Some("windows");
     if windows_first_host && has_other_server(&list) {
-        return Err(language::text(cx, "settings.remote.machines.host_windows"));
+        return Err(language::text(
+            cx,
+            "settings.remote.machines.windows_host_exists",
+        ));
     }
     let previous = machines
         .host
@@ -3426,23 +3451,12 @@ pub fn rename(fingerprint: &str, name: &str, cx: &mut App) -> Result<(), &'stati
     Ok(())
 }
 
-/// The machines saved in `file`; none when it doesn't exist yet.
-#[cfg(test)]
-#[::core::prelude::v1::test]
-fn offline_configured_server_blocks_windows_first_host() {
-    assert!(!has_other_server(&[]));
-    assert!(!has_other_server(&[Saved::this_machine()]));
-    for address in ["me@other", "tailscale://other"] {
-        let saved = ServerAddress::parse(address).unwrap().machine();
-        assert!(has_other_server(&[Saved::this_machine(), saved]));
-    }
-}
-
 fn has_other_server(list: &[Saved]) -> bool {
     list.iter()
         .any(|machine| machine.is_server() && !machine.is_this_machine())
 }
 
+/// The machines saved in `file`; none when it doesn't exist yet.
 fn read(dir: &Path, file: &str) -> Result<Vec<Saved>, String> {
     let path = dir.join(file);
     match std::fs::read_to_string(&path) {
@@ -3463,4 +3477,19 @@ fn write(dir: &Path, file: &str, list: &[Saved]) -> Result<(), String> {
         let _ = std::fs::remove_file(&temp);
         format!("Couldn't save {}: {e}", path.display())
     })
+}
+
+#[cfg(test)]
+mod host_eligibility_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn offline_configured_server_blocks_windows_first_host() {
+        assert!(!has_other_server(&[]));
+        assert!(!has_other_server(&[Saved::this_machine()]));
+        for address in ["me@other", "tailscale://other"] {
+            let saved = ServerAddress::parse(address).unwrap().machine();
+            assert!(has_other_server(&[Saved::this_machine(), saved]));
+        }
+    }
 }

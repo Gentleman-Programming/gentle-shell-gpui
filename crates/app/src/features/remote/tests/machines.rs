@@ -886,20 +886,36 @@ mod host_role {
         });
         let offline = Saved::over_ssh(&remote_machines::SshAddress::parse("me@offline").unwrap());
         save_machines(&scratch, std::slice::from_ref(&offline));
-        assert!(cx.update(|cx| make_host(key, cx)).is_err());
+        assert_eq!(
+            cx.update(|cx| make_host(key, cx)).unwrap_err(),
+            "This Windows PC can become the first host only when no other host or server is configured."
+        );
         assert_eq!(sent(&from_windows, "make_host"), None);
         assert_eq!(saved(&scratch), vec![offline.clone()]);
 
         save_machines(&scratch, &[]);
         let remembered = scratch.0.join("remote/machines-host");
         std::fs::write(&remembered, &offline.fingerprint).unwrap();
-        assert!(cx.update(|cx| make_host(key, cx)).is_err());
+        assert_eq!(
+            cx.update(|cx| make_host(key, cx)).unwrap_err(),
+            "This Windows PC can become the first host only when no other host or server is configured."
+        );
         assert_eq!(sent(&from_windows, "make_host"), None);
         assert_eq!(
             std::fs::read_to_string(&remembered).unwrap(),
             offline.fingerprint
         );
         std::fs::remove_file(remembered).unwrap();
+
+        let list = scratch.0.join("remote/machines.json");
+        std::fs::write(&list, "invalid JSON").unwrap();
+        assert_eq!(
+            cx.update(|cx| make_host(key, cx)).unwrap_err(),
+            "Could not verify that this Windows PC can become the first host. Finish any pending machine setup and try again."
+        );
+        assert_eq!(sent(&from_windows, "make_host"), None);
+        assert_eq!(std::fs::read_to_string(&list).unwrap(), "invalid JSON");
+        save_machines(&scratch, &[]);
 
         cx.update(|cx| make_host(key, cx)).unwrap();
         let request = sent(&from_windows, "make_host").expect("first host request");
