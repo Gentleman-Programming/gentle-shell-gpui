@@ -160,7 +160,7 @@ impl ReviewNotes {
     /// resolve or delete.
     pub fn outdated<'a>(&'a self, path: Option<&'a str>) -> impl Iterator<Item = &'a Note> {
         self.notes.iter().filter(move |n| {
-            n.status == Status::Outdated && path.is_none_or(|p| n.path.as_deref() == Some(p))
+            n.status.is_outdated() && path.is_none_or(|p| n.path.as_deref() == Some(p))
         })
     }
 
@@ -517,7 +517,7 @@ numbered note below, editing the files directly. When you finish, say which note
         let notes = m.read_with(cx, |m, _| m.notes().to_vec());
         let find = |id: &str| notes.iter().find(|n| n.id == id).unwrap();
         assert_eq!(find(&moved).lines, Some(LineRange { start: 3, end: 3 }));
-        assert_eq!(find(&gone).status, Status::Outdated);
+        assert!(find(&gone).status.is_outdated());
         assert_eq!(
             find(&gone).lines,
             Some(LineRange { start: 3, end: 3 }),

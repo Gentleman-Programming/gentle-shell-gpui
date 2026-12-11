@@ -291,7 +291,7 @@ fn status_chip(status: Status, cx: &App) -> Div {
         Status::Sent { .. } => ("review_notes.status.sent", ui::info()),
         Status::Resolved => ("review_notes.status.resolved", ui::success()),
         Status::Reopened => ("review_notes.status.reopened", ui::warning()),
-        Status::Outdated => ("review_notes.status.outdated", ui::faint()),
+        Status::Outdated { .. } => ("review_notes.status.outdated", ui::faint()),
     };
     let mut text = language::text(cx, key);
     if let Status::Sent { batch } = status {
@@ -438,7 +438,7 @@ pub fn lifecycle_extras(
 ) -> CardExtras {
     let (resolve, reopen) = match note.status {
         Status::Sent { .. } => (true, true),
-        Status::Outdated => (true, false),
+        Status::Outdated { .. } => (true, false),
         _ => (false, false),
     };
     CardExtras {

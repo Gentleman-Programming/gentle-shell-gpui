@@ -5,7 +5,7 @@
 
 use std::rc::Rc;
 
-use gentle_core::review_notes::{LineRange, Note, NoteKind, Side as NoteSide, Status};
+use gentle_core::review_notes::{LineRange, Note, NoteKind, Side as NoteSide};
 use gpui_kit::component::diff::{
     DiffAnnotation, DiffDecoration, DiffGutterMarker, DiffLineRange, DiffSide,
 };
@@ -20,6 +20,8 @@ pub(super) struct NotesHook {
     /// The file's path from the repository's top level: how its notes name it.
     rel: String,
     draft: Option<Draft>,
+    /// Reloads that began reading the file; the newest one's read wins.
+    reloads: u64,
     _observe: Subscription,
 }
 
@@ -142,13 +144,24 @@ impl FileView {
             return;
         }
         let observe = cx.observe(&model, |_, _, cx| cx.notify());
-        let rel = self.patch.as_ref().map_or_else(String::new, |p| {
-            repo_rel(model.read(cx).root(), &self.path, &p.rel)
-        });
+        // Known from the pane's own path before the patch loads, and never
+        // empty: every count, inline note, saved path and relocation keys on it.
+        let name = || {
+            self.path
+                .file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+        };
+        let rel = self
+            .patch
+            .as_ref()
+            .map(|p| repo_rel(model.read(cx).root(), &self.path, &p.rel))
+            .filter(|rel| !rel.is_empty())
+            .unwrap_or_else(name);
         self.notes = Some(NotesHook {
             model,
             rel,
             draft: None,
+            reloads: 0,
             _observe: observe,
         });
         cx.notify();
@@ -225,22 +238,24 @@ impl FileView {
     /// The file was loaded again: find its notes in the text it has now;
     /// those whose code is gone become Outdated.
     pub(super) fn relocate_notes(&mut self, cx: &mut Context<Self>) {
+        let generation = self.begin_relocation();
         let Some(hook) = &self.notes else { return };
         if hook.model.read(cx).count(&hook.rel) == 0 {
             return;
         }
-        let (model, rel, path) = (hook.model.clone(), hook.rel.clone(), self.path.clone());
+        let path = self.path.clone();
         // Whatever an open editor read before is of the file as it was.
         if let Some(draft) = self.notes.as_mut().and_then(|h| h.draft.as_mut()) {
             draft.source = None;
         }
-        cx.spawn(async move |_, cx| {
+        cx.spawn(async move |this, cx| {
             let text = cx
                 .background_executor()
                 .spawn(async move {
                     match std::fs::read_to_string(&path) {
                         Ok(text) => Some(text),
-                        // A deleted file has no lines left to anchor to.
+                        // A missing file reads as empty; whether that is the
+                        // truth is decided against the diff.
                         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                             Some(String::new())
                         }
@@ -248,11 +263,52 @@ impl FileView {
                     }
                 })
                 .await;
-            if let Some(text) = text {
-                model.update(cx, |model, cx| model.relocate_file(&rel, &text, cx));
-            }
+            let _ = this.update(cx, |this, cx| this.finish_relocation(generation, text, cx));
         })
         .detach();
+    }
+
+    /// Whether the diff says the file has lines now: it is not deleted and
+    /// it has added lines.
+    fn diff_shows_content(&self) -> bool {
+        self.meta
+            .change
+            .is_some_and(|(status, added, _)| status != DiffFileStatus::Deleted && added > 0)
+    }
+
+    /// A reload starts reading the file: the number its result is checked
+    /// against, so an older read never lands after a newer one.
+    pub(super) fn begin_relocation(&mut self) -> u64 {
+        let Some(hook) = &mut self.notes else {
+            return 0;
+        };
+        hook.reloads += 1;
+        hook.reloads
+    }
+
+    /// The read that began as `generation` is done: `text` is the file as
+    /// read, `None` when it could not be.
+    pub(super) fn finish_relocation(
+        &mut self,
+        generation: u64,
+        text: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(hook) = &self.notes else { return };
+        // A newer reload started reading since: its read is the one to use.
+        if generation != hook.reloads {
+            return;
+        }
+        // A read that failed says nothing about the notes.
+        let Some(text) = text else { return };
+        // Empty (or missing) while the diff still shows lines in the file is
+        // a read caught mid-write or mid-replace, not the file's content:
+        // leave the notes where they are until the next reload.
+        if text.is_empty() && self.diff_shows_content() {
+            return;
+        }
+        let (model, rel) = (hook.model.clone(), hook.rel.clone());
+        model.update(cx, |model, cx| model.relocate_file(&rel, &text, cx));
     }
 
     /// The kit's "+" gave a line or a range: open the editor under its end.
@@ -322,7 +378,7 @@ impl FileView {
     /// Where a note's editor opens: under its lines; an outdated note's
     /// lines are gone from the diff, so it opens above it.
     fn editor_target(note: &Note) -> Option<(DiffSide, LineRange)> {
-        if note.status == Status::Outdated {
+        if note.status.is_outdated() {
             return None;
         }
         note.lines.map(|lines| {
@@ -487,7 +543,7 @@ impl FileView {
         for note in hook.model.read(cx).line_notes(&rel) {
             let Some(lines) = note.lines else { continue };
             // Its lines are gone: it is listed above the diff instead.
-            if note.status == Status::Outdated {
+            if note.status.is_outdated() {
                 continue;
             }
             let side = match note.side {
@@ -1128,7 +1184,10 @@ mod tests {
             Some(LineRange { start: 4, end: 4 }),
             "d moved down"
         );
-        assert_eq!(by(&lost).status, Status::Outdated, "c is gone");
+        assert!(
+            matches!(by(&lost).status, Status::Outdated { .. }),
+            "c is gone"
+        );
         assert_eq!(notes_store::load_in(&rig.data, &rig.root), notes, "saved");
         let inline = rig
             .view
@@ -1217,6 +1276,155 @@ mod tests {
                 .map(|d| d.editor.read(cx).text(cx))
         });
         assert_eq!(seen.as_deref(), Some("unfinished"));
+        let _ = std::fs::remove_dir_all(&rig.root);
+        let _ = std::fs::remove_dir_all(&rig.data);
+    }
+
+    /// R3: the Review hands the diff its notes right after building it, before
+    /// anything has run; the file's name must already be the repo-relative one.
+    #[gpui::test]
+    fn notes_set_before_the_diff_loaded_use_the_repo_relative_path(cx: &mut TestAppContext) {
+        let Some(repo) = git::tests::stat_dirty_repo("notes-early") else {
+            return;
+        };
+        let root = repo.to_path_buf();
+        let data = std::env::temp_dir().join(format!("gs-notes-data-early-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let model = cx.update(|cx| {
+            set_kinds(kinds(), None, cx);
+            ReviewNotes::for_root_in(&root, Some(data.clone()), cx)
+        });
+        let (dir, path) = (root.clone(), root.join("edit.txt"));
+        let (view, cx) = cx.add_window_view(move |window, cx| {
+            let mut v = FileView::diff(dir, path, window, cx);
+            v.set_annotate(true, cx);
+            v
+        });
+        // No run_until_parked: the patch has not been read yet.
+        view.update(cx, |v, cx| v.set_notes(model.clone(), cx));
+        let key = view.read_with(cx, |v, _| v.diff_key.clone());
+        let r = DiffLineRange::new(key, DiffSide::Modified, 2, 2);
+        cx.update(|window, cx| view.update(cx, |v, cx| v.start_note(&r, window, cx)));
+        cx.run_until_parked();
+        // The diff loads after the set; a draft needs it, so open it again.
+        if view.read_with(cx, |v, _| v.notes.as_ref().unwrap().draft.is_none()) {
+            let key = view.read_with(cx, |v, _| v.diff_key.clone());
+            let r = DiffLineRange::new(key, DiffSide::Modified, 2, 2);
+            cx.update(|window, cx| view.update(cx, |v, cx| v.start_note(&r, window, cx)));
+        }
+        let editor = view.read_with(cx, |v, _| {
+            v.notes
+                .as_ref()
+                .unwrap()
+                .draft
+                .as_ref()
+                .unwrap()
+                .editor
+                .clone()
+        });
+        cx.update(|window, cx| editor.update(cx, |e, cx| e.set_text("early", window, cx)));
+        editor.update(cx, |e, cx| e.save(cx));
+        cx.run_until_parked();
+        let n = model.read_with(cx, |m, _| m.notes()[0].clone());
+        assert_eq!(n.path.as_deref(), Some("edit.txt"));
+        assert_eq!(view.read_with(cx, |v, cx| v.note_count(cx)), 1);
+        std::fs::write(root.join("edit.txt"), "zero\na\nc\nd\n").unwrap();
+        reload_view(&view, cx);
+        let n = model.read_with(cx, |m, _| m.notes()[0].clone());
+        assert_eq!(n.lines, Some(LineRange { start: 3, end: 3 }), "relocated");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    fn reload_view(view: &Entity<FileView>, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| view.update(cx, |v, cx| v.load_diff(false, window, cx)));
+        cx.run_until_parked();
+    }
+
+    fn lines_of(rig: &Rig, cx: &VisualTestContext, id: &str) -> (Option<LineRange>, Status) {
+        let n = rig
+            .model
+            .read_with(cx, |m, _| m.notes().iter().find(|n| n.id == id).cloned())
+            .unwrap();
+        (n.lines, n.status)
+    }
+
+    /// R4 (a): a read that comes back empty while the diff still shows lines
+    /// added to the file is a transient one: no note turns Outdated.
+    #[gpui::test]
+    fn a_transient_empty_read_keeps_the_notes_placed(cx: &mut TestAppContext) {
+        let Some((rig, cx)) = rig(cx, "notes-transient") else {
+            return;
+        };
+        let id = add_note(&rig, cx, Side::Modified, 2, "a\nc\nd\n");
+        let before = lines_of(&rig, cx, &id);
+        let generation = rig.view.update(cx, |v, _| v.begin_relocation());
+        rig.view.update(cx, |v, cx| {
+            v.finish_relocation(generation, Some(String::new()), cx)
+        });
+        assert_eq!(
+            lines_of(&rig, cx, &id),
+            before,
+            "empty read of a present file"
+        );
+        let generation = rig.view.update(cx, |v, _| v.begin_relocation());
+        rig.view
+            .update(cx, |v, cx| v.finish_relocation(generation, None, cx));
+        assert_eq!(lines_of(&rig, cx, &id), before, "failed read");
+        let _ = std::fs::remove_dir_all(&rig.root);
+        let _ = std::fs::remove_dir_all(&rig.data);
+    }
+
+    /// R4 (b): a note that went Outdated comes back, with the status it had,
+    /// when a later reload finds its anchor again.
+    #[gpui::test]
+    fn an_outdated_note_comes_back_with_its_old_status_on_a_later_reload(cx: &mut TestAppContext) {
+        let Some((rig, cx)) = rig(cx, "notes-comeback") else {
+            return;
+        };
+        let id = add_note(&rig, cx, Side::Modified, 2, "a\nc\nd\n");
+        rig.model
+            .update(cx, |m, cx| m.mark_sent(std::slice::from_ref(&id), 1, cx));
+        let sent = lines_of(&rig, cx, &id).1;
+        std::fs::write(rig.root.join("edit.txt"), "zero\na\nq\nd\n").unwrap();
+        reload(&rig, cx);
+        assert!(matches!(lines_of(&rig, cx, &id).1, Status::Outdated { .. }));
+        std::fs::write(rig.root.join("edit.txt"), "a\nc\nd\n").unwrap();
+        reload(&rig, cx);
+        assert_eq!(
+            lines_of(&rig, cx, &id),
+            (Some(LineRange { start: 2, end: 2 }), sent)
+        );
+        let _ = std::fs::remove_dir_all(&rig.root);
+        let _ = std::fs::remove_dir_all(&rig.data);
+    }
+
+    /// R4 (c): an older read that finishes after a newer one is ignored.
+    #[gpui::test]
+    fn an_older_read_finishing_after_a_newer_one_does_not_win(cx: &mut TestAppContext) {
+        let Some((rig, cx)) = rig(cx, "notes-stale") else {
+            return;
+        };
+        let id = add_note(&rig, cx, Side::Modified, 2, "a\nc\nd\n");
+        let older = rig.view.update(cx, |v, _| v.begin_relocation());
+        let newer = rig.view.update(cx, |v, _| v.begin_relocation());
+        rig.view.update(cx, |v, cx| {
+            v.finish_relocation(newer, Some("x\na\nc\nd\n".into()), cx)
+        });
+        assert_eq!(
+            lines_of(&rig, cx, &id).0,
+            Some(LineRange { start: 3, end: 3 })
+        );
+        rig.view.update(cx, |v, cx| {
+            v.finish_relocation(older, Some("nothing alike\n".into()), cx)
+        });
+        assert_eq!(
+            lines_of(&rig, cx, &id),
+            (Some(LineRange { start: 3, end: 3 }), Status::Draft),
+            "the newer read stands"
+        );
         let _ = std::fs::remove_dir_all(&rig.root);
         let _ = std::fs::remove_dir_all(&rig.data);
     }

@@ -1477,7 +1477,7 @@ Those go now; the rest (1) stay as drafts."
         let also = add(cx, "lost too");
         rig.model
             .update(cx, |m, cx| m.relocate_file("a.rs", "nothing alike\n", cx));
-        assert_eq!(statuses(&rig, cx), [Status::Outdated, Status::Outdated]);
+        assert!(statuses(&rig, cx).iter().all(|s| s.is_outdated()));
         rig.view.update(cx, |_, cx| cx.notify());
         cx.run_until_parked();
         for id in [&gone, &also] {
@@ -1489,7 +1489,9 @@ Those go now; the rest (1) stay as drafts."
                 .contains("Outdated 2")
         );
         rig.view.update(cx, |v, cx| v.resolve_rail_note(&gone, cx));
-        assert_eq!(statuses(&rig, cx), [Status::Resolved, Status::Outdated]);
+        let now = statuses(&rig, cx);
+        assert_eq!(now[0], Status::Resolved);
+        assert!(now[1].is_outdated());
         rig.view.update(cx, |v, cx| v.delete_rail_note(&also, cx));
         assert_eq!(statuses(&rig, cx), [Status::Resolved]);
         cx.run_until_parked();

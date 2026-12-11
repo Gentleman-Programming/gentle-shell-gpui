@@ -40,13 +40,88 @@ pub enum Side {
 
 /// Where a note stands in the review's lifecycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(from = "StatusWire", into = "StatusWire")]
 pub enum Status {
+    Draft,
+    Sent {
+        batch: u32,
+    },
+    Resolved,
+    Reopened,
+    /// Its code is gone from the file. `was` is what it was before, which it
+    /// goes back to if the code comes back; `None` for a note stored before
+    /// that was remembered.
+    Outdated {
+        was: Option<Resting>,
+    },
+}
+
+/// A status an Outdated note goes back to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Resting {
+    Draft,
+    Sent { batch: u32 },
+    Reopened,
+}
+
+impl Status {
+    /// Outdated, remembering `from` (a Draft, Sent or Reopened note) to go
+    /// back to.
+    pub fn outdated_from(from: Status) -> Status {
+        let was = match from {
+            Status::Draft => Some(Resting::Draft),
+            Status::Sent { batch } => Some(Resting::Sent { batch }),
+            Status::Reopened => Some(Resting::Reopened),
+            Status::Outdated { was } => was,
+            Status::Resolved => None,
+        };
+        Status::Outdated { was }
+    }
+
+    /// Whether this is Outdated, whatever it was before.
+    pub fn is_outdated(self) -> bool {
+        matches!(self, Status::Outdated { .. })
+    }
+}
+
+/// How [`Status`] is stored. A plain `"outdated"` is what older documents
+/// hold, and still what an Outdated note that remembers nothing writes.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum StatusWire {
     Draft,
     Sent { batch: u32 },
     Resolved,
     Reopened,
     Outdated,
+    OutdatedWas { was: Resting },
+}
+
+impl From<StatusWire> for Status {
+    fn from(wire: StatusWire) -> Status {
+        match wire {
+            StatusWire::Draft => Status::Draft,
+            StatusWire::Sent { batch } => Status::Sent { batch },
+            StatusWire::Resolved => Status::Resolved,
+            StatusWire::Reopened => Status::Reopened,
+            StatusWire::Outdated => Status::Outdated { was: None },
+            StatusWire::OutdatedWas { was } => Status::Outdated { was: Some(was) },
+        }
+    }
+}
+
+impl From<Status> for StatusWire {
+    fn from(status: Status) -> StatusWire {
+        match status {
+            Status::Draft => StatusWire::Draft,
+            Status::Sent { batch } => StatusWire::Sent { batch },
+            Status::Resolved => StatusWire::Resolved,
+            Status::Reopened => StatusWire::Reopened,
+            Status::Outdated { was: None } => StatusWire::Outdated,
+            Status::Outdated { was: Some(was) } => StatusWire::OutdatedWas { was },
+        }
+    }
 }
 
 /// A 1-based, inclusive range of lines.
@@ -182,7 +257,7 @@ pub fn status_counts(notes: &[Note]) -> StatusCounts {
             Status::Sent { .. } => c.sent += 1,
             Status::Resolved => c.resolved += 1,
             Status::Reopened => c.reopened += 1,
-            Status::Outdated => c.outdated += 1,
+            Status::Outdated { .. } => c.outdated += 1,
         }
     }
     c
@@ -259,20 +334,28 @@ pub fn reopen(notes: &mut [Note], id: &str, follow_up: &str) -> bool {
 }
 
 /// Find the notes of one file again in its `new_text`. Only Modified-side
-/// notes with lines that are not Resolved or Outdated move; a note whose
-/// anchor is gone becomes Outdated and is kept. The exact anchor text is
+/// notes with lines that are not Resolved move; a note whose anchor is gone
+/// becomes Outdated (remembering what it was) and is kept, and an Outdated
+/// note whose anchor is found again goes back to what it was (a Draft if that
+/// was not remembered). The exact anchor text is
 /// searched first; among several matches the nearest to the old line wins and
 /// the surrounding context breaks ties.
 pub fn relocate(notes: &mut [Note], new_text: &str) {
     let file: Vec<&str> = new_text.lines().collect();
     for note in notes.iter_mut() {
         let Some(range) = note.lines else { continue };
-        if note.side != Side::Modified || matches!(note.status, Status::Resolved | Status::Outdated)
-        {
+        if note.side != Side::Modified || note.status == Status::Resolved {
             continue;
         }
         match find(&file, &note.anchor, range.start) {
             Some(start) => {
+                if let Status::Outdated { was } = note.status {
+                    note.status = match was {
+                        Some(Resting::Sent { batch }) => Status::Sent { batch },
+                        Some(Resting::Reopened) => Status::Reopened,
+                        Some(Resting::Draft) | None => Status::Draft,
+                    };
+                }
                 let len = (range.end - range.start).max(note.anchor.lines.len().max(1) as u32 - 1);
                 let new = LineRange {
                     start: start as u32 + 1,
@@ -285,7 +368,8 @@ pub fn relocate(notes: &mut [Note], new_text: &str) {
                     note.anchor = Anchor::capture(new_text, range);
                 }
             }
-            None => note.status = Status::Outdated,
+            None if note.status.is_outdated() => {}
+            None => note.status = Status::outdated_from(note.status),
         }
     }
 }
@@ -613,9 +697,62 @@ mod tests {
     fn relocate_marks_a_note_whose_anchor_is_gone_outdated_and_keeps_it() {
         let mut notes = [on(FILE, 4, 5)];
         relocate(&mut notes, "totally\ndifferent\n");
-        assert_eq!(notes[0].status, Status::Outdated);
+        assert_eq!(notes[0].status, Status::outdated_from(Status::Draft));
         assert_eq!(notes[0].lines, Some(LineRange { start: 4, end: 5 }));
         assert_eq!(notes[0].text, "t");
+    }
+
+    #[test]
+    fn relocate_brings_an_outdated_note_back_with_the_status_it_had() {
+        for was in [Status::Draft, Status::Sent { batch: 2 }, Status::Reopened] {
+            let mut n = on(FILE, 4, 5);
+            n.status = was;
+            let mut notes = [n];
+            relocate(&mut notes, "totally\ndifferent\n");
+            assert_eq!(notes[0].status, Status::outdated_from(was));
+            // Still gone: stays outdated, remembering what it was.
+            relocate(&mut notes, "still\nnothing\n");
+            assert_eq!(notes[0].status, Status::outdated_from(was));
+            // The anchor is back, lower down: it moves and returns to `was`.
+            relocate(&mut notes, &format!("x\ny\n{FILE}"));
+            assert_eq!(notes[0].status, was);
+            assert_eq!(notes[0].lines, Some(LineRange { start: 6, end: 7 }));
+        }
+    }
+
+    #[test]
+    fn an_outdated_note_from_before_the_status_was_remembered_comes_back_a_draft() {
+        let mut n = on(FILE, 4, 5);
+        n.status = Status::Outdated { was: None };
+        let mut notes = [n];
+        relocate(&mut notes, FILE);
+        assert_eq!(notes[0].status, Status::Draft);
+    }
+
+    #[test]
+    fn stored_notes_keep_reading_and_remember_the_old_status() {
+        // Written before the old status was remembered.
+        let old = serde_json::json!("outdated");
+        assert_eq!(
+            serde_json::from_value::<Status>(old).unwrap(),
+            Status::Outdated { was: None }
+        );
+        for s in [
+            Status::Draft,
+            Status::Sent { batch: 3 },
+            Status::Resolved,
+            Status::Reopened,
+            Status::Outdated { was: None },
+            Status::outdated_from(Status::Sent { batch: 3 }),
+        ] {
+            let back: Status = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+            assert_eq!(back, s);
+        }
+        assert_eq!(
+            serde_json::to_string(&Status::Outdated { was: None }).unwrap(),
+            "\"outdated\"",
+            "the shape stored before stays the same"
+        );
     }
 
     #[test]
@@ -711,7 +848,7 @@ mod tests {
     fn resolve_and_reopen_follow_the_lifecycle() {
         let mut notes = [
             with_status("s", Status::Sent { batch: 1 }),
-            with_status("o", Status::Outdated),
+            with_status("o", Status::outdated_from(Status::Draft)),
             with_status("r", Status::Resolved),
         ];
         assert!(resolve(&mut notes, "s"));
@@ -726,7 +863,7 @@ mod tests {
             !reopen(&mut notes, "s", "again"),
             "reopened is not sent yet"
         );
-        let mut outdated = [with_status("o", Status::Outdated)];
+        let mut outdated = [with_status("o", Status::outdated_from(Status::Draft))];
         assert!(
             !reopen(&mut outdated, "o", "x"),
             "only sent or resolved reopen"
