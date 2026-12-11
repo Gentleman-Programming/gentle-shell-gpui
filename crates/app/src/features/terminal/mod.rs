@@ -491,18 +491,19 @@ fn clipboard_paste(item: &ClipboardItem) -> ClipboardPaste {
 }
 
 /// Whether the paste key goes to the program inside as its own Ctrl+V: on
-/// macOS, while a full-screen program runs (the alternate screen), so the
-/// ⌘V pi and Gentle Shell expect reaches them. At a plain prompt the pane
-/// pastes the clipboard itself.
-fn paste_sends_ctrl_v(full_screen: bool) -> bool {
-    cfg!(target_os = "macos") && full_screen
+/// macOS, while a full-screen program runs (the alternate screen) and it
+/// didn’t ask to take pastes itself, so the ⌘V pi and Gentle Shell expect
+/// reaches them. A program that asked (bracketed paste), and a plain
+/// prompt, get the pane’s own paste.
+fn paste_sends_ctrl_v(full_screen: bool, bracketed_paste: bool) -> bool {
+    cfg!(target_os = "macos") && full_screen && !bracketed_paste
 }
 
 impl TerminalView {
-    /// Whether the program inside is on the alternate screen: a full-screen
-    /// program, whose own paste key the pane hands over.
-    pub(crate) fn full_screen(&self) -> bool {
-        self.term.lock().mode().contains(Mode::ALT_SCREEN)
+    /// The modes the program inside asked for: the alternate screen says a
+    /// full-screen program runs, bracketed paste that it takes pastes itself.
+    fn modes(&self) -> Mode {
+        self.term.lock().mode()
     }
 }
 
@@ -1347,11 +1348,16 @@ impl TerminalView {
     /// Windows): the clipboard's text to the shell, bracketed when the
     /// program asked for it; an image and no text is saved for the shell and
     /// typed as its path; resting the pointer on the path shows the picture.
-    /// On macOS, while a full-screen program runs (the alternate screen), ⌘V is
-    /// that program's own Ctrl+V instead.
+    /// On macOS, while a full-screen program that didn’t ask for pastes runs
+    /// (the alternate screen, without bracketed paste), ⌘V is that program’s
+    /// own Ctrl+V instead.
     fn paste(&mut self, _: &keys::Paste, _: &mut Window, cx: &mut Context<Self>) {
         self.drop_first_interrupt(cx);
-        if paste_sends_ctrl_v(self.full_screen()) {
+        let mode = self.modes();
+        if paste_sends_ctrl_v(
+            mode.contains(Mode::ALT_SCREEN),
+            mode.contains(Mode::BRACKETED_PASTE),
+        ) {
             self.shell_key(keys::CTRL_V, cx);
             return;
         }
@@ -4529,8 +4535,9 @@ mod pane_tests {
 
     use gpui_kit::AppContext as _;
     use gpui_kit::{
-        Entity, Focusable as _, IntoElement, Modifiers, MouseButton, ParentElement as _, Render,
-        Styled as _, TestAppContext, VisualTestContext, Window, component::h_flex, div, point, px,
+        ClipboardItem, Entity, Focusable as _, IntoElement, Modifiers, MouseButton,
+        ParentElement as _, Render, Styled as _, TestAppContext, VisualTestContext, Window,
+        component::h_flex, div, point, px,
     };
 
     use super::TerminalView;
@@ -4677,14 +4684,16 @@ printf ok > "$TMPDIR/dropped-ready"
     }
 
     /// ⌘V is the program’s own Ctrl+V while a full-screen program runs (the
-    /// alternate screen), and the pane’s own paste at a plain prompt.
+    /// alternate screen) and didn’t ask to take pastes itself; one that
+    /// asked (bracketed paste), and a plain prompt, get the pane’s paste.
     #[cfg(target_os = "macos")]
     #[test]
     fn cmd_v_is_ctrl_v_only_in_a_full_screen_program() {
         use super::paste_sends_ctrl_v;
 
-        assert!(paste_sends_ctrl_v(true));
-        assert!(!paste_sends_ctrl_v(false));
+        assert!(paste_sends_ctrl_v(true, false));
+        assert!(!paste_sends_ctrl_v(true, true));
+        assert!(!paste_sends_ctrl_v(false, false));
     }
 
     /// A program on the alternate screen gets ^V from ⌘V: the scratch shell
@@ -4722,7 +4731,12 @@ bind '"\C-v": "handed\n"'
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             cx.run_until_parked();
-            if host.read_with(cx, |host, cx| host.terminal.read(cx).full_screen()) {
+            if host.read_with(cx, |host, cx| {
+                host.terminal
+                    .read(cx)
+                    .modes()
+                    .contains(super::Mode::ALT_SCREEN)
+            }) {
                 break;
             }
             assert!(
@@ -4735,6 +4749,63 @@ bind '"\C-v": "handed\n"'
         // action is dispatched here.
         cx.update(|window, cx| window.dispatch_action(Box::new(super::keys::Paste), cx));
         wait_for("cmd-v-handed", "ok");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A full-screen program that asked for bracketed paste gets the paste
+    /// itself from ⌘V, not a Ctrl+V: the scratch shell reads what arrives
+    /// and writes it to a marker.
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn cmd_v_pastes_into_a_full_screen_program_that_asked_for_paste(cx: &mut TestAppContext) {
+        use crate::features::workspace::isolated_with_shell;
+        if isolated_with_shell(
+            "features::terminal::pane_tests::cmd_v_pastes_into_a_full_screen_program_that_asked_for_paste",
+            true,
+        ) {
+            return;
+        }
+        cx.executor().allow_parking();
+        let dir = folder();
+        let (host, cx) = host(cx, dir.clone());
+        std::fs::write(
+            std::env::temp_dir().join("cmd-v-paste.sh"),
+            "printf '\\033[?1049h\\033[?2004h'\nprintf ready > \"$TMPDIR/cmd-v-paste-ready\"\nIFS= read -r line\nprintf '%s' \"$line\" > \"$TMPDIR/cmd-v-pasted\"\n",
+        )
+        .unwrap();
+        let at = bounds(cx, "terminal-input").center();
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_input("source $TMPDIR/cmd-v-paste.sh");
+        cx.simulate_keystrokes("enter");
+        wait_for("cmd-v-paste-ready", "ready");
+        // The pane reads the program's screen from the PTY, a loop turn later.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if host.read_with(cx, |host, cx| {
+                host.terminal
+                    .read(cx)
+                    .modes()
+                    .contains(super::Mode::ALT_SCREEN)
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the program never took the alternate screen"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cx.update(|window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("pasted words\n".to_string()));
+            window.dispatch_action(Box::new(super::keys::Paste), cx);
+        });
+        // Between the brackets of a bracketed paste, as the program asked.
+        wait_for(
+            "cmd-v-pasted",
+            &format!("{}[200~pasted words", char::from(27)),
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
