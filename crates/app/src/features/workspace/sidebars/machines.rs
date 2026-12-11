@@ -870,6 +870,7 @@ impl Workspace {
             Some(Tone::Working) => super::expanded_agent_status(true, false, cx.reduce_motion()),
             Some(Tone::Waiting) => super::expanded_agent_status(false, true, cx.reduce_motion()),
             Some(Tone::Error) => Some(super::failed_agent_status()),
+            Some(Tone::Asleep) => Some(super::asleep_agent_status()),
             Some(Tone::Quiet) | None => None,
         };
         let title = at.title.clone();
@@ -2592,6 +2593,71 @@ pub(super) mod launcher_tests {
         assert_eq!(count(&mut cx), before + 1);
     }
 
+    #[gpui_kit::test]
+    fn a_tab_with_a_remote_session_listed_asleep_marks_it_asleep(cx: &mut TestAppContext) {
+        use pi_rpc::remote::relay::{Activity, SessionInfo};
+        use remote::{OpenSession, SessionRef};
+
+        let (workspace, mut cx) = drawn_workspace(
+            cx,
+            Space::new("app".into(), std::env::temp_dir()),
+            1280.,
+            1.,
+        );
+        let studio = SavedMachine {
+            name: "studio".into(),
+            host: "127.0.0.1".into(),
+            port: 1,
+            fingerprint: "ssh://me@studio".into(),
+        };
+        let (desktop, _relay) = relay_pair();
+        cx.update(|window, cx| {
+            remote::load(None, None, false, cx);
+            let mut session = SessionInfo::named("s1", "agent");
+            session.activity = Some(Activity::Idle);
+            session.hibernated = true;
+            remote::serve_machine(
+                studio.clone(),
+                desktop,
+                &serde_json::json!({}),
+                vec![session],
+                cx,
+            );
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(
+                    &OpenSession(SessionRef {
+                        machine: studio.fingerprint,
+                        machine_name: studio.name,
+                        session: "s1".into(),
+                        title: "agent".into(),
+                    }),
+                    window,
+                    cx,
+                );
+                assert!(
+                    ws.tab_asleep(ws.tab().unwrap(), cx),
+                    "the remote session has no strip asleep mark"
+                );
+
+                // The remote pane lists under Machines when focused. In a split
+                // with a local pane focused, the whole tab also lists under its workspace.
+                let root = ws.root();
+                ws.tile(Some((PaneKind::Terminal, root)), window, cx);
+                let tab = ws.tab().unwrap();
+                let entry = ws
+                    .sidebar_tabs(ws.current, cx)
+                    .into_iter()
+                    .find(|row| row.id == tab.id)
+                    .unwrap();
+                assert!(
+                    entry.asleep,
+                    "the remote session has no sidebar asleep mark"
+                );
+                assert!(!entry.failed);
+            });
+        });
+    }
+
     pub(in crate::features::workspace::sidebars) fn relay_pair() -> (Connection, Connection) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let desktop = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -3644,6 +3710,50 @@ mod tests {
         });
     }
 
+    /// A WSL tab's session its distro's server lists asleep marks the tab
+    /// asleep, as this machine's served tabs: built or not built yet.
+    #[gpui_kit::test]
+    fn a_wsl_tab_whose_session_its_distro_lists_asleep_is_marked_asleep(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-wsl-asleep-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        cx.update(|cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ))
+        });
+        let asleep = |id: &str| SessionInfo {
+            hibernated: true,
+            ..listed(id, std::path::Path::new("/home/ana/api"))
+        };
+        let root = std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu\home\ana\api");
+        let tabs = vec![served_tab(1, "kept", &root)];
+        let sessions = vec![asleep("kept"), asleep("open")];
+        let (workspace, mut cx, _) = wsl_sessions(cx, &scratch, tabs, sessions);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let unbuilt = &ws.spaces[0].tabs[0];
+                assert!(ws.tab_asleep(unbuilt, cx), "the unbuilt WSL tab is asleep");
+                let at = SessionRef {
+                    machine: "wsl://Ubuntu".into(),
+                    machine_name: "Ubuntu (WSL)".into(),
+                    session: "open".into(),
+                    title: "open".into(),
+                };
+                ws.on_open_remote_session(&remote::OpenSession(at), window, cx);
+                let pane = ws.focused_pane().unwrap();
+                let session = ws.panes[&pane].session.clone().unwrap();
+                assert!(
+                    session.read(cx).listed_asleep(cx),
+                    "the built WSL tab is asleep"
+                );
+                assert!(ws.tab_asleep(ws.tab().unwrap(), cx));
+            })
+        });
+    }
+
     /// With a workspace in a WSL distro's share, the app connects that
     /// distro's server, so its sessions list without a tab started there.
     #[gpui_kit::test]
@@ -3756,6 +3866,8 @@ mod tests {
         assert!(
             asked.contains(&serde_json::json!([
                 "git",
+                "-c",
+                "core.fsmonitor=false",
                 "diff",
                 "--no-color",
                 "--no-ext-diff",

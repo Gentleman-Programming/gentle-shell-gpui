@@ -35,6 +35,7 @@ impl Global for InertTestBackend {}
 
 mod reads;
 mod rpc;
+mod sleep;
 mod state;
 mod submit;
 pub mod thinking_view;
@@ -198,11 +199,23 @@ pub struct SessionView {
     /// This conversation is on screen with nothing over the window (the
     /// workspace says so): its web views may show.
     web_shown: bool,
+    /// The backend's events repaint at most ~30 times a second.
+    stream_pace: crate::shared::ui::StreamPace,
     /// Another machine's session this tab follows instead of a backend of
     /// its own: conversation-only, never saved.
     remote: Option<crate::features::remote::SessionRef>,
     /// The connection to that machine was lost and the tab waits for it.
     reconnecting: bool,
+    /// Its server last listed the session asleep: no agent of its own runs,
+    /// and a message of this tab would start one (`sleep.rs`).
+    asleep: bool,
+    /// The wake attempt shown as "Waking…" while waiting for an answer.
+    waking: Option<u64>,
+    /// Latest wake attempt, even after its indicator clears.
+    wake_attempt: u64,
+    /// The tab asked this show to wake it: showing it again asks anew, and no
+    /// frame of the same show asks twice.
+    wake_asked: bool,
     /// The session of this machine's server the tab's agent runs in, once
     /// it does: a restart starts it again there, under the same id.
     served: Option<String>,
@@ -530,8 +543,13 @@ impl SessionView {
             canvas: None,
             runs_on: None,
             web_shown: false,
+            stream_pace: Default::default(),
             remote: None,
             reconnecting: false,
+            asleep: false,
+            waking: None,
+            wake_attempt: 0,
+            wake_asked: false,
             served: None,
             attach_served: false,
             keep_running: false,
@@ -912,6 +930,36 @@ impl SessionView {
         self.composer.clone()
     }
 
+    /// Where the keyboard goes when this session's pane is focused: a
+    /// waiting dialog's field, the session itself for a select or a confirm
+    /// (whose keys it reads), else the composer. Focusing it leaves what
+    /// was typed in the dialog's field as it is.
+    pub fn keyboard_target(&self, cx: &App) -> FocusHandle {
+        match self.extension.dialogs.front().map(|d| &d.method) {
+            Some(UiMethod::Input { .. } | UiMethod::Editor { .. }) => {
+                self.dialog_input.read(cx).focus_handle(cx)
+            }
+            Some(_) => self.focus_handle.clone(),
+            None => self.composer.read(cx).focus_handle(cx),
+        }
+    }
+
+    /// Receive `request` as if the backend had sent it.
+    #[cfg(test)]
+    pub(crate) fn receive_ui(
+        &mut self,
+        request: pi_rpc::UiRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_batch(vec![pi_rpc::Incoming::Ui(request)], window, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dialog_text(&self, cx: &App) -> String {
+        self.dialog_input.read(cx).value().to_string()
+    }
+
     /// Show an informational line in the conversation.
     pub fn note(&mut self, text: String, cx: &mut Context<Self>) {
         self.transcript.notice(NoticeLevel::Info, text);
@@ -1006,6 +1054,12 @@ impl SessionView {
     /// tell a notice from an earlier one in the same pane.
     pub fn conversation(&self) -> u64 {
         self.conversation
+    }
+
+    /// The agent is at work here (a turn or a `!command`): the theme's
+    /// scene holds still meanwhile.
+    pub fn scene_working(&self) -> bool {
+        self.stoppable()
     }
 
     /// What the theme's scene reads of this conversation (`g.app`).
