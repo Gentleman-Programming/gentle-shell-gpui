@@ -3,14 +3,25 @@
 //! (not on another machine, whose files aren't this computer's).
 
 use std::path::Path;
+use std::sync::LazyLock;
 
 use gentle_core::git::status::{GitSnapshot, parse_numstat, parse_status};
 use pi_rpc::file_cache::{FileCache, Stamp};
 
+use super::flight::Flights;
 use super::{Folder, git};
 
-/// `None` when `cwd` is not inside a git work tree.
+/// The snapshot read running for each folder: the right rail of every tab
+/// on a folder, its file tree and its live cards share one at a time.
+static SNAPSHOTS: LazyLock<Flights<Folder, Option<GitSnapshot>>> = LazyLock::new(Flights::new);
+
+/// `None` when `cwd` is not inside a git work tree. Asked while one for
+/// `cwd` is running, it waits for that one and shares the next.
 pub fn snapshot(cwd: &Folder) -> Option<GitSnapshot> {
+    SNAPSHOTS.run(cwd, || read(cwd))
+}
+
+fn read(cwd: &Folder) -> Option<GitSnapshot> {
     let status = git(
         cwd,
         &[
