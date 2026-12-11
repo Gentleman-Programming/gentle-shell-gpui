@@ -47,6 +47,7 @@ pub mod local;
 mod pairing;
 pub mod plain;
 pub mod relay;
+pub mod schedule;
 mod session;
 pub mod ssh;
 pub mod tailnet;
