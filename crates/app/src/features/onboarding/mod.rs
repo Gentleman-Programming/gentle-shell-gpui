@@ -45,7 +45,7 @@ impl Probe {
         // The checks run where agents do: the badge says so.
         let platform = match crate::features::backend::saved() {
             gentle_core::backend::Backend::Local => setup::platform_label(),
-            choice => format!("Agents on {}", choice.label()),
+            choice => words.agents_on(&choice),
         };
         Self {
             platform,
