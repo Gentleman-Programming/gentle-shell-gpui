@@ -93,8 +93,7 @@ pub fn route(text: &str) -> Option<Screen> {
         "gentle:tower" => Screen::Tower,
         "gentle:music" => Screen::Music,
         "gentle:customize" if args.is_empty() => Screen::Settings,
-        "history" if args.is_empty() => Screen::PromptHistory,
-        "history2" if args.is_empty() => Screen::PromptHistoryStore,
+        "history" if args.is_empty() => Screen::PromptHistoryStore,
         "gentle:persona" if args.is_empty() => Screen::Persona,
         "gentle:status" if args.is_empty() => Screen::Status,
         "gentle:mode" | "gentle:yolo" if args.is_empty() => Screen::Permission,
@@ -509,8 +508,7 @@ mod tests {
         assert!(!soon("gentle:music"));
         for (name, screen) in [
             ("gentle:customize", Screen::Settings),
-            ("history", Screen::PromptHistory),
-            ("history2", Screen::PromptHistoryStore),
+            ("history", Screen::PromptHistoryStore),
             ("gentle:persona", Screen::Persona),
             ("gentle:status", Screen::Status),
             ("gentle:mode", Screen::Permission),
@@ -521,6 +519,9 @@ mod tests {
             assert!(!soon(name));
             assert_eq!(route(&format!("{name} status")), None);
         }
+        // The store panel's former second name is gone.
+        assert_eq!(route("history2"), None);
+        assert_eq!(route("/history2"), None);
     }
 
     #[test]

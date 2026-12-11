@@ -1,4 +1,4 @@
-//! The prompt history panel of `/history2`: the store the Gentle Shell
+//! The prompt history panel of `/history`: the store the Gentle Shell
 //! terminal app shares, listed as its selector lists it
 //! (`design/history-picker/01-composer-card.html`): the title line with
 //! its counts and its scope, the filter hint, the search, the list with
@@ -100,7 +100,7 @@ fn capture_off_notice(resolution: &Resolution, cx: &App) -> String {
 }
 
 impl SessionView {
-    /// `/history2`: list the prompt history store the terminal app
+    /// `/history` (and Ctrl+Shift+R): list the prompt history store the terminal app
     /// shares. With capture off, one notice and nothing else: no registry
     /// entry, no store read and no panel.
     pub(crate) fn open_history_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
