@@ -2019,6 +2019,57 @@ mod tests {
         redraw_until(&mut cx, |cx| drawn(cx, "bot-daily-when"));
         assert!(drawn(&mut cx, "bot-daily-clock"));
         assert!(!drawn(&mut cx, "bot-daily-hint"));
+        // A selected day has a thicker edge even without the pointer.
+        let monday = cx.debug_bounds("bot-daily-day-1").unwrap();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let scale = window.scale_factor();
+            let chip_quads: Vec<_> = window
+                .painted_quads()
+                .into_iter()
+                .filter(|q| {
+                    let center = q.bounds.center();
+                    monday.contains(&gpui_kit::point(
+                        gpui_kit::px(center.x.0 / scale),
+                        gpui_kit::px(center.y.0 / scale),
+                    ))
+                })
+                .collect();
+            // GPUI paints the background and border as separate quads.
+            assert!(
+                chip_quads
+                    .iter()
+                    .any(|q| q.background == crate::shared::ui::raised().into())
+            );
+            assert!(
+                chip_quads
+                    .iter()
+                    .any(|q| q.border_widths.top.0 / scale > 1.),
+                "selected day needs a non-color cue"
+            );
+        });
+        // Saturday is off. Moving onto it and back out must not select it
+        // or leave its hover fill behind.
+        let sat = cx.debug_bounds("bot-daily-day-6").unwrap();
+        let hovered = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+                window.painted_quads().into_iter().any(|quad| {
+                    let center = quad.bounds.center();
+                    sat.contains(&gpui_kit::point(
+                        gpui_kit::px(center.x.0 / window.scale_factor()),
+                        gpui_kit::px(center.y.0 / window.scale_factor()),
+                    )) && quad.background == crate::shared::ui::surface_hover().into()
+                })
+            })
+        };
+        cx.simulate_mouse_move(sat.center(), None, Modifiers::none());
+        cx.run_until_parked();
+        assert!(hovered(&mut cx));
+        let outside = cx.debug_bounds("bot-daily-clock").unwrap().center();
+        cx.simulate_mouse_move(outside, None, Modifiers::none());
+        cx.run_until_parked();
+        assert!(!hovered(&mut cx));
         // Saturday on, Wednesday off, and 07:30.
         click(&mut cx, "bot-daily-day-6");
         click(&mut cx, "bot-daily-day-3");
