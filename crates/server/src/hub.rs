@@ -122,6 +122,8 @@ struct Seen {
     /// when its connection was found gone.
     last_seen: Option<u64>,
     os: Option<String>,
+    /// Whether this machine has sent its first session listing, even an empty one.
+    sessions_known: bool,
     /// Its sessions as it last listed them, those closed with undo left out.
     sessions: Vec<SessionInfo>,
 }
@@ -132,6 +134,7 @@ impl Seen {
             status: Status::Connecting,
             last_seen: None,
             os: None,
+            sessions_known: false,
             sessions: Vec::new(),
         }
     }
@@ -145,6 +148,7 @@ impl Seen {
     }
 
     fn listed(&mut self, sessions: Vec<SessionInfo>) {
+        self.sessions_known = true;
         self.sessions = sessions.into_iter().filter(|s| !s.closed).collect();
     }
 
@@ -187,6 +191,7 @@ impl Seen {
             "host": host,
             "status": self.status.as_str(),
             "lastSeen": self.last_seen,
+            "sessionsKnown": self.sessions_known,
             "sessions": sessions,
         })
     }
@@ -1316,6 +1321,25 @@ mod tests {
         assert_eq!(named(Some("bee"), unasked), "bee");
         assert_eq!(named(None, || Some("gentleman".into())), "gentleman");
         assert_eq!(named(None, || None), "This machine");
+    }
+
+    #[test]
+    fn a_phone_distinguishes_an_empty_session_listing_from_no_listing() {
+        let mut seen = Seen::new();
+        let entry = |seen: &Seen| seen.to_json("this", "box", true);
+        assert_eq!(entry(&seen)["sessionsKnown"], false);
+        seen.connected(1_000, None);
+        assert_eq!(entry(&seen)["sessionsKnown"], false);
+        assert_eq!(entry(&seen)["sessions"], json!([]));
+
+        seen.listed(vec![]);
+        assert_eq!(entry(&seen)["sessionsKnown"], true);
+        assert_eq!(entry(&seen)["sessions"], json!([]));
+        seen.lost(2_000);
+        assert_eq!(entry(&seen)["status"], "unreachable");
+        assert_eq!(entry(&seen)["sessionsKnown"], true);
+        seen.connected(3_000, None);
+        assert_eq!(entry(&seen)["sessionsKnown"], true);
     }
 
     #[test]

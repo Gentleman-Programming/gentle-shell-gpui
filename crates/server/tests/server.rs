@@ -6630,6 +6630,153 @@ fn phone_private_bot_replies_are_owner_only_ordered_and_safe_to_retry() {
     );
 }
 
+#[test]
+fn phone_workspace_catalog_is_ordered_read_only_and_owner_only() {
+    let scratch = Scratch::new("wcat");
+    let tailscale = stand_in_tailscale(&scratch);
+    tailnet_status(&scratch, json!(null));
+    let desktop = scratch.project().join("isolated-app");
+    std::fs::create_dir(&desktop).unwrap();
+    let catalog = desktop.join("workspaces.json");
+    let saved = json!({
+        "version": 1, "current": 2, "settings": "private", "token": "private",
+        "workspaces": [
+            {"root": "/synthetic/z", "name": "Zulu alias", "badge": {"color": "teal", "icon": "cat"}, "tabs": []},
+            {"root": "/synthetic/a", "name": "Alpha", "tabs": [{"session": "private"}]},
+            {"root": "/synthetic/c", "name": "Café", "badge": {"color": "future"}, "active_tab": 0},
+            {"root": "/synthetic/b", "name": "Beta", "badge": {"color": null}}
+        ]
+    })
+    .to_string();
+    std::fs::write(&catalog, &saved).unwrap();
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .env("HOME", scratch.project())
+        .env("XDG_DATA_HOME", scratch.project().join("xdg-data"))
+        .env("GENTLE_SHELL_GPUI_DATA_DIR", &desktop)
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    assert_eq!((web.on, web.error), (true, None));
+    let phone = (port, web.prefix.as_str());
+    let route = "/api/workspaces";
+    let owner = Some("me@example.com");
+    let get = |target| http(phone, "GET", target, owner, None);
+
+    assert_eq!(
+        http((port, "wrong"), "GET", route, owner, None),
+        (404, json!({"error": "not found"}))
+    );
+    assert_eq!(
+        http(phone, "GET", route, None, None),
+        (
+            403,
+            json!({"error": "phone access answers through tailscale serve, to this machine's owner"})
+        )
+    );
+    assert_eq!(
+        http(phone, "GET", route, Some("other@example.com"), None),
+        (
+            403,
+            json!({"error": "other@example.com is not this machine's owner in Tailscale"})
+        )
+    );
+    assert_eq!(
+        http(phone, "POST", route, owner, Some(&json!({}))),
+        (405, json!({"error": "that method is not served there"}))
+    );
+    assert_eq!(std::fs::read_to_string(&catalog).unwrap(), saved);
+
+    let expected = (
+        200,
+        json!({"workspaces": [
+            {"root": "/synthetic/z", "name": "Zulu alias", "color": "teal"},
+            {"root": "/synthetic/a", "name": "Alpha", "color": "info"},
+            {"root": "/synthetic/c", "name": "Café", "color": "success"},
+            {"root": "/synthetic/b", "name": "Beta", "color": "purple"}
+        ]}),
+    );
+    assert_eq!(get(route), expected);
+    assert_eq!(
+        get("/api/workspaces?machine=other&path=missing.json"),
+        expected
+    );
+    assert_eq!(std::fs::read_to_string(&catalog).unwrap(), saved);
+
+    std::fs::write(&catalog, r#"{"workspaces":[]}"#).unwrap();
+    assert_eq!(get(route), (200, json!({"workspaces": []})));
+
+    for malformed in [
+        r#"{"workspaces": "private""#,
+        r#"{"workspaces":[{"root":"/synthetic/secret","name":false}]}"#,
+        "{}",
+    ] {
+        std::fs::write(&catalog, malformed).unwrap();
+        assert_eq!(
+            get(route),
+            (503, json!({"error": "workspace catalog is unavailable"}))
+        );
+        assert_eq!(std::fs::read_to_string(&catalog).unwrap(), malformed);
+    }
+    // A missing file differs from an unreadable location; neither is an empty catalog.
+    std::fs::rename(&catalog, desktop.join("saved-fixture.json")).unwrap();
+    assert_eq!(
+        get(route),
+        (404, json!({"error": "workspace catalog is unavailable"}))
+    );
+    assert!(!catalog.exists());
+    std::fs::create_dir(&catalog).unwrap();
+    assert_eq!(
+        get(route),
+        (503, json!({"error": "workspace catalog is unavailable"}))
+    );
+    assert!(catalog.is_dir());
+}
+
+#[test]
+fn phone_workspace_catalog_does_not_read_the_default_desktop_with_an_isolated_server() {
+    let scratch = Scratch::new("wiso");
+    let home = scratch.project();
+    let xdg = home.join("xdg-data");
+    let desktop = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support")
+    } else {
+        xdg.clone()
+    }
+    .join("gentle-shell-gpui");
+    std::fs::create_dir_all(&desktop).unwrap();
+    let fixture = r#"{"workspaces":[{"root":"/synthetic/private","name":"Private"}]}"#;
+    let catalog = desktop.join("workspaces.json");
+    std::fs::write(&catalog, fixture).unwrap();
+
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .env("HOME", home)
+        .env("XDG_DATA_HOME", &xdg)
+        .env_remove("GENTLE_SHELL_GPUI_DATA_DIR")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    assert_eq!((web.on, web.error), (true, None));
+    assert_eq!(
+        http((port, &web.prefix), "GET", "/api/workspaces", None, None),
+        (404, json!({"error": "workspace catalog is unavailable"}))
+    );
+    assert_eq!(std::fs::read_to_string(catalog).unwrap(), fixture);
+}
+
 /// Through `tailscale serve`, only this machine's owner in Tailscale gets
 /// in; without its header, nobody unless `--web-local`; never a page that
 /// names another host.
