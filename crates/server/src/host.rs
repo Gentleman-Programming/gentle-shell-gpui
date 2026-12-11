@@ -265,6 +265,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
             ..State::default()
         }),
         assignment_writes: Mutex::default(),
+        schedule_halts: Mutex::default(),
         counter: AtomicU64::new(0),
         pairing: Mutex::new(Pairing::load(&paths.dir, hello(has_terminals))),
         tailnet: Mutex::new(Tailnet {
@@ -430,6 +431,9 @@ struct Server {
     /// Serialize assignment and reply writes and consistent reply reads without session state.
     /// It holds the assignments whose launch is in flight, by their reserved session id.
     assignment_writes: Mutex<HashMap<String, String>>,
+    /// What stops bot schedules where saving it failed; locked after
+    /// `assignment_writes`.
+    schedule_halts: Mutex<schedules::Halts>,
     /// Numbers clients and attachments; sessions have saved ids.
     counter: AtomicU64,
     /// Its pairing host, for devices that pair with a code.
@@ -1918,6 +1922,7 @@ impl Server {
                 &mut queued,
                 &running,
                 &self.busy_assignment(&launching),
+                &mut self.schedule_halts.lock().unwrap(),
             ) {
                 eprintln!("could not reconcile schedules for bot {}: {error}", bot.id);
             }
@@ -2170,7 +2175,12 @@ impl Server {
                 owner("read private bot schedules")?;
                 let entries = {
                     let _write = self.assignment_writes.lock().unwrap();
-                    schedules::list(&self.paths, &bot_id)?
+                    let mut entries = schedules::list(&self.paths, &bot_id)?;
+                    let halts = self.schedule_halts.lock().unwrap();
+                    for entry in &mut entries {
+                        halts.show(&bot_id, entry);
+                    }
+                    entries
                 };
                 // Their next runs and the machine's clock, as it reads them now.
                 let clock = activations::Clock::now();
@@ -2193,7 +2203,12 @@ impl Server {
                 let now = i64::try_from(activations::Clock::now().secs).unwrap_or(i64::MAX);
                 let entry = {
                     let _write = self.assignment_writes.lock().unwrap();
-                    schedules::set(&self.paths, &bot_id, schedule, now)?
+                    let mut entry = schedules::set(&self.paths, &bot_id, schedule, now)?;
+                    self.schedule_halts
+                        .lock()
+                        .unwrap()
+                        .show(&bot_id, &mut entry);
+                    entry
                 };
                 let shown = entry.wire(&bot_id, now, &activations::offset_at);
                 Ok(Some(
@@ -2205,6 +2220,7 @@ impl Server {
                 {
                     let _write = self.assignment_writes.lock().unwrap();
                     schedules::remove(&self.paths, &bot_id, &key)?;
+                    self.schedule_halts.lock().unwrap().forget(&bot_id, &key);
                 }
                 Ok(Some(
                     json!({"type":"bot_schedule_removed", "id":id, "botId":bot_id, "key":key}),
@@ -4196,6 +4212,7 @@ mod tests {
         Arc::new(Server {
             state: Mutex::default(),
             assignment_writes: Mutex::default(),
+            schedule_halts: Mutex::default(),
             counter: AtomicU64::default(),
             pairing: Mutex::new(Pairing::load(&paths.dir, hello(terminals.is_some()))),
             tailnet: Mutex::new(Tailnet {
@@ -4456,6 +4473,7 @@ mod tests {
                 &mut queued,
                 &server.running_assignment(&launching),
                 &server.busy_assignment(&launching),
+                &mut server.schedule_halts.lock().unwrap(),
             );
             assert_eq!(errors, Vec::<String>::new());
             queued
