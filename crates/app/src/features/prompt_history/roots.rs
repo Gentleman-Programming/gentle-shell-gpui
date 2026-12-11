@@ -20,7 +20,6 @@ pub(super) fn resolve() -> Roots {
 
 /// The two stores the app reads: Pi's and the one under the agent home
 /// the launcher runs a tab with, resolved as the launcher resolves it.
-#[allow(dead_code)] // read by the panel from T3 on
 pub(super) fn stores() -> Stores {
     let backend = pi_rpc::backend();
     stores_with(
