@@ -312,6 +312,14 @@ pub fn window_display_label(window: &UsageWindow) -> String {
     }
 }
 
+/// Whether a limit's heading row (its name and the "limit reached" chip)
+/// shows: when the card has several limits to tell apart, or when this one is
+/// reached (the chip then stands alone on a single-limit card). A lone limit
+/// would only repeat the provider id the card already names.
+pub fn show_limit_heading(limit_count: usize, limit_reached: bool) -> bool {
+    limit_count > 1 || limit_reached
+}
+
 /// When this window resets, in the reader's local clock (`offset_secs` from
 /// UTC): a reset later the same local day reads "resets at 5:30 p.m.", a
 /// later day reads "resets Sun 6:00 a.m.", and a past or unknown reset says
@@ -598,8 +606,8 @@ mod tests {
     use super::{
         LimitTone, ProviderUsage, UsageLimit, UsageWindow, group_usage_limits,
         humanize_provider_id, limit_tone, parse_codex_usage, parse_nan_quota, provider_alias,
-        reset_clock_label, same_subscription, scope_usage, usage_scope, window_display_label,
-        windows_by_length, windows_most_used,
+        reset_clock_label, same_subscription, scope_usage, show_limit_heading, usage_scope,
+        window_display_label, windows_by_length, windows_most_used,
     };
     use crate::usage::time::{DAY, HOUR, MINUTE, WEEK, days_from_civil, parse_iso_ms};
     use serde_json::Value;
@@ -775,6 +783,14 @@ mod tests {
             .collect();
         assert_eq!(ordered, ["4h", "1d", ""], "unknown lengths last");
         assert!(windows_by_length(&[]).is_empty());
+    }
+
+    #[test]
+    fn heading_shows_for_several_limits_or_a_reached_one() {
+        assert!(!show_limit_heading(1, false));
+        assert!(show_limit_heading(1, true));
+        assert!(show_limit_heading(2, false));
+        assert!(show_limit_heading(3, true));
     }
 
     #[test]

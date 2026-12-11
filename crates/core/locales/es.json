@@ -3430,6 +3430,7 @@
   "usage.card.status.stale": "desactualizado",
   "usage.card.status.unavailable": "no disponible",
   "usage.card.limit_reached": "límite alcanzado",
+  "usage.card.in_use": "en uso",
   "usage.card.refresh_unsupported": "sin actualización",
   "usage.card.refresh_out_of_scope": "fuera del alcance de la actualización",
   "usage.card.provider_no_windows": "Este proveedor no informó ventanas de límite para este plan.",
