@@ -191,6 +191,8 @@ fn status_dot(helper: &Helper) -> AnyElement {
 /// `model · effort` on the left, `tokens · cost · time` kept whole on the
 /// right, as Gentle Shell's agents card.
 fn figures_line(helper: &Helper, now: u64) -> impl IntoElement {
+    let model = helper.model_effort().unwrap_or_default();
+    let full = model.clone();
     h_flex()
         .min_w_0()
         .gap_2()
@@ -199,11 +201,13 @@ fn figures_line(helper: &Helper, now: u64) -> impl IntoElement {
         .text_size(ui::code_rems(11.))
         .child(
             div()
+                .id("agents-dock-model")
                 .flex_1()
                 .min_w_0()
                 .truncate()
                 .text_color(ui::info())
-                .child(helper.model_effort().unwrap_or_default()),
+                .tooltip(move |window, cx| ui::tooltip(full.clone()).build(window, cx))
+                .child(model),
         )
         .child(
             div()
