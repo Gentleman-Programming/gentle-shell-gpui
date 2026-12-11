@@ -1491,7 +1491,11 @@ impl SettingsView {
                 .truncate()
                 .text_sm()
                 .text_color(ui::fg())
-                .child(saved.name.clone())
+                .child(if saved.is_this_machine() {
+                    language::text(cx, "settings.remote.this_machine")
+                } else {
+                    saved.name.clone()
+                })
                 .into_any_element()
         };
         let rename = {
@@ -1515,13 +1519,13 @@ impl SettingsView {
                     .flex_1()
                     .min_w_0()
                     .child(name)
-                    .child(
-                        div()
-                            .truncate()
-                            .text_xs()
-                            .text_color(ui::faint())
-                            .child(saved.address()),
-                    )
+                    .child(div().truncate().text_xs().text_color(ui::faint()).child(
+                        if saved.is_this_machine() {
+                            language::text(cx, "settings.remote.machines.this_machine_server")
+                        } else {
+                            saved.address()
+                        },
+                    ))
                     .children(
                         reason
                             .map(|why| div().text_xs().text_color(ui::muted()).child(why.clone())),
