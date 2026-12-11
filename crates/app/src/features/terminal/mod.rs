@@ -2,6 +2,7 @@
 //! `teletypewriter` + `Machine` + `Crosswords`) or a relay-owned shell,
 //! painted cell-accurately with GPUI.
 
+mod apc;
 mod boxdrawing;
 mod colors;
 mod keys;
@@ -360,8 +361,14 @@ fn spawn_pty(
     } else {
         None
     };
-    let machine = Machine::new(term, pty, listener, WindowId::from(0), 0)
-        .map_err(|err| anyhow::anyhow!("{err}"))?;
+    let machine = Machine::new(
+        term,
+        apc::FilteredPty::new(pty),
+        listener,
+        WindowId::from(0),
+        0,
+    )
+    .map_err(|err| anyhow::anyhow!("{err}"))?;
     let sender = machine.channel();
     machine.spawn();
     Ok((sender, shell_idle, shell))
@@ -578,6 +585,7 @@ impl TerminalView {
         cx.spawn(async move |this, cx| {
             // Escape sequences (including UTF-8) can span output records.
             let mut parser = Processor::default();
+            let mut filter = apc::ApcFilter::new();
             loop {
                 // A synchronized update (mode 2026) holds the frame until
                 // the terminal's deadline: wait for it, or for the next
@@ -626,7 +634,7 @@ impl TerminalView {
                     };
                     match record {
                         Ok(Some(TerminalRecord::Output(bytes))) => {
-                            parser.advance(&mut *this.term.lock(), &bytes);
+                            parser.advance(&mut *this.term.lock(), &filter.feed(&bytes));
                             remote::shell_wrote(&relay.machine, cx);
                             ui::repaint_stream(this, |this| &mut this.stream_pace, cx);
                             return true;
@@ -2244,6 +2252,171 @@ mod tests {
         assert_eq!(none, None);
     }
 
+    /// What a local shell prints goes through the APC filter too: a Kitty
+    /// APC that names a file is dropped before the engine's I/O loop parses
+    /// it, and the output around it still arrives.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_local_shell_cannot_make_the_engine_open_a_file() {
+        use base64::Engine as _;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use rio_vt::event::Msg;
+        use rio_vt::event::WindowSize;
+        use rio_vt::event::sync::FairMutex;
+
+        let dir = std::env::temp_dir().join(format!("gentle-apc-pty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("image"), b"abcd").unwrap();
+        // Kitty carries the path base64-encoded.
+        let path = base64::engine::general_purpose::STANDARD
+            .encode(dir.join("image").display().to_string());
+        let (events, rx) = async_channel::unbounded();
+        let listener = Listener {
+            events,
+            relay: false,
+        };
+        let term = Arc::new(FairMutex::new(Crosswords::new(
+            CrosswordsSize::new(40, 4),
+            CursorShape::Block,
+            listener.clone(),
+            WindowId::from(0),
+            0,
+            SCROLLBACK_LINES,
+        )));
+        let backend = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!("printf '\\033_Gi=1,a=t,t=f,f=32,s=1,v=1;{path}\\033\\\\after'; exec sleep 30"),
+        ];
+        let (sender, _, _) = super::spawn_pty(
+            &dir,
+            term.clone(),
+            listener,
+            WindowSize {
+                rows: 4,
+                cols: 40,
+                width: 320,
+                height: 64,
+            },
+            Some(backend),
+            || ("/bin/sh".to_string(), Vec::new()),
+        )
+        .unwrap();
+
+        // The engine answers the APC before it prints what follows, so the
+        // marker being on screen means every answer was already sent.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut on_screen = false;
+        while !(on_screen || Instant::now() > deadline) {
+            std::thread::sleep(Duration::from_millis(20));
+            on_screen = build_frame(&mut term.lock(), point(px(0.), px(0.)), cell(true), true)
+                .batches
+                .iter()
+                .any(|batch| batch.text.contains("after"));
+        }
+        let _ = sender.send(Msg::Shutdown);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(on_screen, "the output after the APC reached the screen");
+        let replies: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|event| match event {
+                RioEvent::PtyWrite(_, text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !replies.iter().any(|reply| reply.contains("\x1b_G")),
+            "the engine answered the APC: {replies:?}"
+        );
+    }
+
+    /// Output another machine's shell sends through a relay goes through
+    /// the APC filter too: a Kitty APC that names a file of this computer is
+    /// dropped, the output after it reaches the screen, and the relay never
+    /// receives the engine's answer about the file.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_relayed_shell_cannot_make_the_engine_open_a_file(cx: &mut gpui::TestAppContext) {
+        use std::io::{Read as _, Write as _};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::{Duration, Instant};
+
+        use base64::Engine as _;
+        use pi_rpc::remote::{Connection, Stream};
+
+        let dir = std::env::temp_dir().join(format!("gentle-apc-relay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("image"), b"abcd").unwrap();
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let path = encode(dir.join("image").display().to_string().as_bytes());
+        let output = format!("\x1b_Gi=1,a=t,t=f,f=32,s=1,v=1;{path}\x1b\\after");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let desktop = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut relay, _) = listener.accept().unwrap();
+        let connection = Connection::plain(Stream::Tcp(desktop), "relay".into()).unwrap();
+        let (view, mut cx, _, _subscription) = told_view(cx, |window, cx| {
+            let terminal = crate::features::remote::RelayTerminal::for_test(connection, "shell");
+            super::TerminalView::new_remote("box".into(), "box".into(), terminal, window, cx)
+        });
+        writeln!(
+            relay,
+            "{}",
+            serde_json::json!({
+                "type": "terminal_output", "terminal": "shell", "data": encode(output.as_bytes())
+            })
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut on_screen = false;
+        while !(on_screen || Instant::now() > deadline) {
+            cx.run_until_parked();
+            on_screen = view.update(&mut cx, |view, _| {
+                build_frame(
+                    &mut view.term.lock(),
+                    point(px(0.), px(0.)),
+                    cell(true),
+                    true,
+                )
+                .batches
+                .iter()
+                .any(|batch| batch.text.contains("after"))
+            });
+            if !on_screen {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        // What the pane sent back, after the engine had every chance to answer.
+        relay
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let mut sent = String::new();
+        let mut chunk = [0; 4096];
+        while let Ok(read) = relay.read(&mut chunk) {
+            sent.push_str(&String::from_utf8_lossy(&chunk[..read]));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(on_screen, "the output after the APC reached the screen");
+        let replies: Vec<String> = sent
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter_map(|message| {
+                if message["type"].as_str() == Some("terminal_input") {
+                    Some(message["data"].as_str()?.to_owned())
+                } else {
+                    None
+                }
+            })
+            .filter_map(|data| base64::engine::general_purpose::STANDARD.decode(data).ok())
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .collect();
+        assert!(
+            !replies.iter().any(|reply| reply.contains("\x1b_G")),
+            "the engine answered the APC: {replies:?}"
+        );
+    }
+
     fn term_with(bytes: &[u8]) -> Crosswords<Listener> {
         let (tx, _rx) = async_channel::unbounded();
         let mut term = Crosswords::new(
@@ -2303,6 +2476,95 @@ mod tests {
             }
             assert_eq!(replies, ["\x1b[1;2R"]);
         }
+    }
+
+    /// A terminal fed `records` as a pane's output is (through the APC
+    /// filter when `filtered`), then what it answered and the text of its
+    /// first row.
+    fn fed(records: &[&[u8]], filtered: bool) -> (Vec<String>, String) {
+        let (events, rx) = async_channel::unbounded();
+        let mut term = Crosswords::new(
+            CrosswordsSize::new(20, 4),
+            CursorShape::Block,
+            Listener {
+                events,
+                relay: false,
+            },
+            WindowId::from(0),
+            0,
+            0,
+        );
+        let mut parser = Processor::default();
+        let mut filter = super::apc::ApcFilter::new();
+        for record in records {
+            match filtered {
+                true => parser.advance(&mut term, &filter.feed(record)),
+                false => parser.advance(&mut term, record),
+            }
+        }
+        let replies = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|event| match event {
+                RioEvent::PtyWrite(_, text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        let frame = build_frame(&mut term, point(px(0.), px(0.)), cell(true), true);
+        let text: String = frame
+            .batches
+            .iter()
+            .filter(|batch| batch.row == 0)
+            .map(|batch| batch.text.as_str())
+            .collect();
+        (replies, text)
+    }
+
+    #[test]
+    fn a_kitty_apc_that_names_a_file_never_reaches_the_engine() {
+        let dir = std::env::temp_dir().join(format!("gentle-apc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("image"), b"abcd").unwrap();
+        // Kitty carries a path base64-encoded.
+        use base64::Engine as _;
+        use std::path::Path;
+        let path = |path: &Path| {
+            base64::engine::general_purpose::STANDARD.encode(path.display().to_string())
+        };
+        let existing = format!(
+            "\x1b_Gi=1,a=t,t=f,f=32,s=1,v=1;{}\x1b\\",
+            path(&dir.join("image"))
+        );
+        let missing = format!(
+            "\x1b_Gi=2,a=t,t=f,f=100;{}\x1b\\",
+            path(&dir.join("missing"))
+        );
+        let shared = format!("\x1b_Gi=3,a=t,t=s,s=1,v=1;{}\x1b\\", path(&dir));
+        for apc in [existing.as_str(), missing.as_str()] {
+            // Without the filter the engine opens the path and says what it
+            // found: that answer is what the filter must keep from it.
+            let (unfiltered, _) = fed(&[apc.as_bytes()], false);
+            assert!(!unfiltered.is_empty(), "{apc:?}");
+        }
+        for apc in [existing.as_str(), missing.as_str(), shared.as_str()] {
+            let (replies, _) = fed(&[apc.as_bytes()], true);
+            assert!(replies.is_empty(), "{apc:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_filter_keeps_the_rest_of_the_output_intact() {
+        let inline = b"\x1b_Ga=t,t=d,i=31,f=1,s=1,v=1;QQ==\x1b\\";
+        let records: &[&[u8]] = &[
+            b"be",
+            b"fore\x1b_Ga=t,t=f,f=1",
+            b"00;x\x1b\\aft",
+            inline,
+            b"er\x1b[6n",
+        ];
+        let without: &[&[u8]] = &[b"be", b"fore", b"aft", inline, b"er\x1b[6n"];
+        assert_eq!(fed(records, true), fed(without, false));
+        let (_, line) = fed(records, true);
+        assert_eq!(line, "beforeafter");
     }
 
     fn cell(monospace: bool) -> CellMetrics {
