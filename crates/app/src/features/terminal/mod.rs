@@ -4534,10 +4534,11 @@ mod pane_tests {
     use std::time::{Duration, Instant};
 
     use gpui_kit::AppContext as _;
+    #[cfg(target_os = "macos")]
+    use gpui_kit::ClipboardItem;
     use gpui_kit::{
-        ClipboardItem, Entity, Focusable as _, IntoElement, Modifiers, MouseButton,
-        ParentElement as _, Render, Styled as _, TestAppContext, VisualTestContext, Window,
-        component::h_flex, div, point, px,
+        Entity, Focusable as _, IntoElement, Modifiers, MouseButton, ParentElement as _, Render,
+        Styled as _, TestAppContext, VisualTestContext, Window, component::h_flex, div, point, px,
     };
 
     use super::TerminalView;
