@@ -7512,3 +7512,20 @@ fn an_extension_notify_toasts_and_lights_the_bell_only_when_it_failed(cx: &mut T
         "and leaves one row behind the bell"
     );
 }
+
+#[gpui::test]
+fn the_scene_reads_the_conversation_title(cx: &mut TestAppContext) {
+    let (view, cx) = tab_in(cx, std::env::temp_dir());
+    let title = |view: &Entity<SessionView>, cx: &mut VisualTestContext| {
+        view.update_in(cx, |view, _, _| view.scene_app().title)
+    };
+    // Untitled: the scene gets null, not the folder name.
+    assert_eq!(title(&view, cx), None);
+    view.update_in(cx, |view, _, cx| {
+        view.renamed_on_disk("Contraste de encabezados".into(), cx);
+    });
+    assert_eq!(
+        title(&view, cx),
+        Some("Contraste de encabezados".to_string())
+    );
+}

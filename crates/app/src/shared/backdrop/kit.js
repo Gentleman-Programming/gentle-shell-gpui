@@ -118,8 +118,9 @@ const __g = {
   image: null,
   /** The shown conversation: context (0–1 of the window in use), tokens,
    *  window (sizes in tokens), each null when unknown; compacting while a
-   *  compaction runs; compactions, one more each time one finishes. */
-  app: { context: null, tokens: null, window: null, compacting: false, compactions: 0 },
+   *  compaction runs; compactions, one more each time one finishes; title,
+   *  what the conversation is called, null until something names it. */
+  app: { context: null, tokens: null, window: null, compacting: false, compactions: 0, title: null },
   /** A point of the image (u, v from 0 to 1 across it) in window
    *  coordinates, this frame: [x, y]. Without an image, of the window. */
   fromImage(u, v) {
@@ -584,8 +585,8 @@ globalThis.__api = {
   points: () => __pts,
   pointCount: () => __np / 2,
   setTheme: theme => { __g.theme = theme; },
-  setApp: (context, tokens, window, compacting, compactions) => {
-    __g.app = { context: context ?? null, tokens: tokens ?? null, window: window ?? null, compacting: !!compacting, compactions };
+  setApp: (context, tokens, window, compacting, compactions, title) => {
+    __g.app = { context: context ?? null, tokens: tokens ?? null, window: window ?? null, compacting: !!compacting, compactions, title: title ?? null };
   },
   setState: (state, event) => { root.dataset.themeState = state || undefined; root.dataset.themeEvent = event || undefined; },
 };

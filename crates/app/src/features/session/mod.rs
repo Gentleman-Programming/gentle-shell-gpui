@@ -1067,6 +1067,7 @@ impl SessionView {
             window: self.usage.context_window,
             compacting: self.usage.compacting,
             compactions: self.usage.compactions,
+            title: self.named_title(),
         }
     }
 
