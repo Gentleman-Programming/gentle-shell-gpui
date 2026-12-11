@@ -15,16 +15,18 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, anyhow, bail};
 use pi_rpc::remote::Connection;
 use pi_rpc::remote::relay::{self, BotAssignment, BotDailyActivation, BotReply, DeviceMessage};
+use pi_rpc::remote::schedule::BotSchedule;
 use serde_json::{Value, json};
 
 use crate::paths::Paths;
-use crate::{local, service};
+use crate::{activations, local, service};
 
 /// How long the server may take to answer; a start launches an agent.
 const DEADLINE: Duration = Duration::from_secs(60);
 
 const USAGE: &str = "usage: gentle-shell-server bot \
-    list|create|delete|assign|assignments|start|status|daily …; see gentle-shell-server help";
+    list|create|delete|assign|assignments|start|status|daily|schedule …; see gentle-shell-server \
+    help";
 const LIST: &str = "usage: gentle-shell-server bot list [--json]";
 const CREATE: &str = "usage: gentle-shell-server bot create --name <name> --cwd <folder> \
     (--instructions <text> | --instructions-file <path|->) [--json]";
@@ -36,6 +38,19 @@ const START: &str = "usage: gentle-shell-server bot start <bot id> <assignment i
 const STATUS: &str = "usage: gentle-shell-server bot status <bot id> <assignment id> [--json]";
 const DAILY: &str = "usage: gentle-shell-server bot daily <bot id> \
     [(--text <text> | --text-file <path|->) [--time HH:MM] [--days 0-6,…] | --off] [--json]";
+const SCHEDULE: &str =
+    "usage: gentle-shell-server bot schedule list|set|remove …; see gentle-shell-server help";
+const SCHEDULE_LIST: &str = "usage: gentle-shell-server bot schedule list <bot id> [--json]";
+const SCHEDULE_SET: &str = "usage: gentle-shell-server bot schedule set <bot id> --key <key> \
+    (--text <text> | --text-file <path|->) (--rule <json> | --rule-file <path|-> \
+    | --every <N>m|<N>h [--from HH:MM --to HH:MM] [--days 0-6,…] \
+    | --at HH:MM,… [--days 0-6,…] \
+    | --every-days <N> --start YYYY-MM-DD --at HH:MM,… \
+    | --weekly <N> --days 0-6,… --start YYYY-MM-DD --at HH:MM,… \
+    | --monthly <1-31|last|first-mon…last-sat> [--months <N> --start YYYY-MM-DD] --at HH:MM,… \
+    | --random <N> --from HH:MM --to HH:MM [--days 0-6,…]) [--json]";
+const SCHEDULE_REMOVE: &str =
+    "usage: gentle-shell-server bot schedule remove <bot id> <key> [--json]";
 
 /// The random bytes of a submission id `assign` makes, as `cli-<hex>`.
 const SUBMISSION_ID_BYTES: usize = 16;
@@ -63,13 +78,80 @@ pub fn bot(paths: &Paths, args: &[String]) -> Result<()> {
             paths,
             &Args::parse(rest, 1, &DAILY_VALUES, &["--off"], DAILY)?,
         ),
+        "schedule" => schedule(paths, rest),
         _ => bail!(USAGE),
+    }
+}
+
+fn schedule(paths: &Paths, args: &[String]) -> Result<()> {
+    let Some((command, rest)) = args.split_first() else {
+        bail!(SCHEDULE);
+    };
+    match command.as_str() {
+        "list" => schedule_list(paths, &Args::parse(rest, 1, &[], &[], SCHEDULE_LIST)?),
+        "set" => schedule_set(
+            paths,
+            &Args::parse(rest, 1, &SCHEDULE_VALUES, &[], SCHEDULE_SET)?,
+        ),
+        "remove" => schedule_remove(paths, &Args::parse(rest, 2, &[], &[], SCHEDULE_REMOVE)?),
+        _ => bail!(SCHEDULE),
     }
 }
 
 const CREATE_VALUES: [&str; 4] = ["--name", "--cwd", "--instructions", "--instructions-file"];
 const ASSIGN_VALUES: [&str; 3] = ["--text", "--text-file", "--submission-id"];
 const DAILY_VALUES: [&str; 4] = ["--text", "--text-file", "--time", "--days"];
+const SCHEDULE_VALUES: [&str; 16] = [
+    "--key",
+    "--text",
+    "--text-file",
+    "--rule",
+    "--rule-file",
+    "--every",
+    "--at",
+    "--every-days",
+    "--weekly",
+    "--monthly",
+    "--random",
+    "--from",
+    "--to",
+    "--days",
+    "--start",
+    "--months",
+];
+
+/// The rule sources of `schedule set`: exactly one is given.
+const RULE_SOURCES: [&str; 7] = [
+    "--rule",
+    "--rule-file",
+    "--every",
+    "--every-days",
+    "--weekly",
+    "--monthly",
+    "--random",
+];
+
+/// Each rule shortcut, the options it needs and those it may take. `--at`
+/// alone is a rule of its own (`times`); beside another, it is its times.
+const SHORTCUTS: [(&str, &[&str], &[&str]); 6] = [
+    ("--every", &[], &["--from", "--to", "--days"]),
+    ("--at", &[], &["--days"]),
+    ("--every-days", &["--start", "--at"], &[]),
+    ("--weekly", &["--days", "--start", "--at"], &[]),
+    ("--monthly", &["--at"], &["--months", "--start"]),
+    ("--random", &["--from", "--to"], &["--days"]),
+];
+const SHORTCUT_OPTIONS: [&str; 6] = ["--at", "--from", "--to", "--days", "--start", "--months"];
+
+/// How `--monthly` names the nth weekday of a month, and the weekdays.
+const NTH: [(&str, i64); 5] = [
+    ("first", 1),
+    ("second", 2),
+    ("third", 3),
+    ("fourth", 4),
+    ("last", -1),
+];
+const WEEKDAYS: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
 
 /// A subcommand's arguments: its positional ones, options with a value,
 /// and switches (`--json` for every one).
@@ -387,11 +469,19 @@ fn assign(paths: &Paths, args: &Args) -> Result<()> {
             return Ok(());
         }
         // A replay of work that already ran says how it went, not queued.
+        // Only a note when that read fails: the work is recorded.
         let run = if owner.hello["botAssignmentRuns"] == true {
             let request = json!({"type": "bot_assignment_status", "id": owner.id(),
                 "botId": bot, "assignmentId": assignment.id});
-            let run = owner.ask(&request, "bot_assignment_run");
-            Some(run.with_context(|| format!("{recorded} is recorded, but its run can't be read"))?)
+            owner
+                .ask(&request, "bot_assignment_run")
+                .inspect_err(|error| {
+                    eprintln!(
+                        "gentle-shell-server: {recorded} is recorded, but its run can't be read: \
+                         {error:#}"
+                    );
+                })
+                .ok()
         } else {
             None
         };
@@ -411,11 +501,21 @@ fn assign(paths: &Paths, args: &Args) -> Result<()> {
         if json_out {
             print_json(&submitted);
         }
-        error.context(format!(
-            "{recorded} is recorded but did not start; start it with `gentle-shell-server bot \
-             start {bot} {}`, or run this again with --submission-id {submission} --start",
-            assignment.id
-        ))
+        // A refusal started nothing; without an answer, it may have started.
+        let id = &assignment.id;
+        let next = if refused(&error) {
+            format!(
+                "{recorded} is recorded but did not start; start it with `gentle-shell-server \
+                 bot start {bot} {id}`, or run this again with --submission-id {submission} \
+                 --start"
+            )
+        } else {
+            format!(
+                "{recorded} is recorded and may have started; check with `gentle-shell-server \
+                 bot status {bot} {id}` before starting it again"
+            )
+        };
+        error.context(next)
     })?;
     if json_out {
         print_json(&json!([submitted, run]));
@@ -594,6 +694,335 @@ fn daily(paths: &Paths, args: &Args) -> Result<()> {
     Ok(())
 }
 
+fn schedule_list(paths: &Paths, args: &Args) -> Result<()> {
+    let bot = &args.positional[0];
+    let mut owner = Owner::join(paths)?;
+    owner.offers("botSchedules", "list private bot schedules")?;
+    let request = json!({"type": "bot_schedule_list", "id": owner.id(), "botId": bot});
+    let answer = owner.ask(&request, "bot_schedules")?;
+    let schedules = answer["schedules"]
+        .as_array()
+        .ok_or_else(|| anyhow!("the server sent an invalid schedule list"))?;
+    let lines = schedules
+        .iter()
+        .map(|shown| schedule_lines(shown, &activations::offset_at))
+        .collect::<Result<Vec<_>>>()?;
+    if args.has("--json") {
+        print_json(&answer);
+        return Ok(());
+    }
+    if schedules.is_empty() {
+        println!("no schedules");
+    }
+    for line in lines.concat() {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+fn schedule_set(paths: &Paths, args: &Args) -> Result<()> {
+    let bot = &args.positional[0];
+    // Before a text or rule file (or stdin) is read.
+    let source = rule_source(args)?;
+    let key = args.value("--key").unwrap_or_default();
+    let text = args.text("--text", "--text-file", SCHEDULE_SET)?;
+    let rule = rule(args, source)?;
+    // The relay's own check, before anything is sent.
+    let schedule = BotSchedule::parse(&json!({"key": key, "text": text, "rule": rule}))
+        .map_err(|why| anyhow!(why))?;
+    let mut owner = Owner::join(paths)?;
+    owner.offers("botSchedules", "keep private bot schedules")?;
+    let request = json!({"type": "bot_schedule_set", "id": owner.id(), "botId": bot,
+        "schedule": schedule});
+    let answer = owner.ask(&request, "bot_schedule")?;
+    let lines = schedule_lines(&answer["schedule"], &activations::offset_at)?;
+    if args.has("--json") {
+        print_json(&answer);
+        return Ok(());
+    }
+    for line in lines {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+fn schedule_remove(paths: &Paths, args: &Args) -> Result<()> {
+    let [bot, key] = [&args.positional[0], &args.positional[1]];
+    let mut owner = Owner::join(paths)?;
+    owner.offers("botSchedules", "remove private bot schedules")?;
+    let request =
+        json!({"type": "bot_schedule_remove", "id": owner.id(), "botId": bot, "key": key});
+    let answer = owner.ask(&request, "bot_schedule_removed")?;
+    if args.has("--json") {
+        print_json(&answer);
+    } else {
+        println!("removed schedule {key}");
+    }
+    Ok(())
+}
+
+/// The one rule source `schedule set` was given, its shortcut's options
+/// complete and nothing else, with a key and one text; stdin at most once.
+fn rule_source(args: &Args) -> Result<&'static str> {
+    let given = |name: &str| args.value(name).is_some();
+    let sources: Vec<&'static str> = RULE_SOURCES
+        .into_iter()
+        .filter(|name| given(name))
+        .collect();
+    let source = match sources[..] {
+        [source] => source,
+        [] if args.value("--at").is_some() => "--at",
+        _ => bail!(SCHEDULE_SET),
+    };
+    let (needs, takes) = SHORTCUTS
+        .iter()
+        .find(|(shortcut, ..)| *shortcut == source)
+        .map_or((&[][..], &[][..]), |(_, needs, takes)| (*needs, *takes));
+    let fits = needs.iter().all(|name| given(name))
+        && SHORTCUT_OPTIONS
+            .iter()
+            .filter(|name| given(name))
+            .all(|option| *option == source || needs.contains(option) || takes.contains(option));
+    let texts = ["--text", "--text-file"]
+        .iter()
+        .filter(|name| given(name))
+        .count();
+    let stdin = ["--text-file", "--rule-file"]
+        .iter()
+        .filter(|name| args.value(name) == Some("-"))
+        .count();
+    if !fits || !given("--key") || texts != 1 || stdin > 1 {
+        bail!(SCHEDULE_SET);
+    }
+    Ok(source)
+}
+
+/// The rule as the relay's JSON: `--rule`'s, or the one its shortcut
+/// stands for. Values go in as given (numbers as numbers), for the rule's
+/// own check to refuse what doesn't fit, with its reason.
+fn rule(args: &Args, source: &str) -> Result<Value> {
+    if let Some(rule) = args.text("--rule", "--rule-file", SCHEDULE_SET)? {
+        return serde_json::from_str(&rule)
+            .map_err(|error| anyhow!("the rule must be JSON ({error})"));
+    }
+    let value = |name: &str| args.value(name).unwrap_or_default();
+    let number = |text: &str| {
+        text.parse::<u64>()
+            .map_or_else(|_| json!(text), |n| json!(n))
+    };
+    let list = |name: &str| value(name).split(',').map(str::trim).collect::<Vec<_>>();
+    let times = json!(list("--at"));
+    let days = json!(list("--days").into_iter().map(number).collect::<Vec<_>>());
+    let window = json!({"from": value("--from"), "to": value("--to")});
+    let mut rule = match source {
+        "--every" => json!({"kind": "interval", "every": minutes(value(source))?}),
+        "--at" => json!({"kind": "times", "times": times}),
+        "--every-days" => json!({"kind": "every_days", "every": number(value(source)),
+            "from": value("--start"), "times": times}),
+        "--weekly" => json!({"kind": "weekly", "every": number(value(source)), "days": days,
+            "times": times, "from": value("--start")}),
+        "--monthly" => json!({"kind": "monthly", "on": month_day(value(source))?,
+            "times": times}),
+        _ => json!({"kind": "random", "window": window, "count": number(value(source))}),
+    };
+    // An interval's window: both ends, or the one given for the rule to refuse.
+    if source == "--every" {
+        let ends: serde_json::Map<String, Value> = [("from", "--from"), ("to", "--to")]
+            .into_iter()
+            .filter_map(|(end, name)| Some((end.to_string(), json!(args.value(name)?))))
+            .collect();
+        if !ends.is_empty() {
+            rule["window"] = ends.into();
+        }
+    }
+    if source != "--weekly" && args.value("--days").is_some() {
+        rule["days"] = days;
+    }
+    if let Some(months) = args.value("--months") {
+        rule["every"] = number(months);
+    }
+    if source == "--monthly"
+        && let Some(start) = args.value("--start")
+    {
+        rule["from"] = json!(start);
+    }
+    Ok(rule)
+}
+
+/// `--every`'s `30m` or `2h`, in minutes.
+fn minutes(every: &str) -> Result<u64> {
+    let minutes = if let Some(count) = every.strip_suffix('m') {
+        count.parse::<u64>().ok()
+    } else if let Some(count) = every.strip_suffix('h') {
+        count
+            .parse::<u64>()
+            .ok()
+            .and_then(|hours| hours.checked_mul(60))
+    } else {
+        None
+    };
+    minutes.ok_or_else(|| anyhow!("--every takes minutes or hours, like 30m or 2h; got {every:?}"))
+}
+
+/// `--monthly`'s day: `15`, `last`, or an nth weekday like `first-mon`.
+fn month_day(on: &str) -> Result<Value> {
+    if on == "last" {
+        return Ok(json!("last"));
+    }
+    if let Ok(day) = on.parse::<u64>() {
+        return Ok(json!({"day": day}));
+    }
+    let nth = on.split_once('-').and_then(|(nth, weekday)| {
+        let nth = NTH.iter().find(|(name, _)| *name == nth)?.1;
+        let weekday = WEEKDAYS.iter().position(|name| *name == weekday)?;
+        Some(json!({"nth": nth, "weekday": weekday}))
+    });
+    nth.ok_or_else(|| {
+        anyhow!(
+            "--monthly takes a day of the month (1-31), last, or first, second, third, fourth \
+             or last and a weekday, like first-mon or last-fri; got {on:?}"
+        )
+    })
+}
+
+/// A schedule as its owner reads it: a line with its key, its rule, its
+/// next runs on this machine's clock and its text's first line; then one
+/// for its skipped runs and one for what stops it, when it has them.
+fn schedule_lines(shown: &Value, offset_at: &dyn Fn(i64) -> i64) -> Result<Vec<String>> {
+    let invalid = || anyhow!("the server sent an invalid schedule");
+    let schedule = BotSchedule::parse(&json!({"key": shown["key"], "text": shown["text"],
+            "rule": shown["rule"]}))
+    .map_err(|_| invalid())?;
+    let when = |item: &Value| {
+        let at = item["at"].as_i64().ok_or_else(invalid)?;
+        Ok::<_, anyhow::Error>(local_time(at, offset_at))
+    };
+    let next = shown["next"].as_array().ok_or_else(invalid)?;
+    let next = next.iter().map(when).collect::<Result<Vec<_>>>()?;
+    let mut line = format!(
+        "{}  {}",
+        schedule.key,
+        rule_summary(&schedule.rule.to_value())
+    );
+    if !next.is_empty() {
+        line.push_str(&format!("  next {}", next.join(", ")));
+    }
+    line.push_str(&format!("  {}", first_line(&schedule.text)));
+    let mut lines = vec![line];
+    let skipped = shown["skipped"].as_array().ok_or_else(invalid)?;
+    if let Some(latest) = skipped.last() {
+        let why = latest["reason"].as_str().ok_or_else(invalid)?;
+        let (count, at) = (skipped.len(), when(latest)?);
+        lines.push(format!("  skipped {count}, latest {at}: {why}"));
+    }
+    let error = &shown["error"];
+    if !error.is_null() {
+        let why = error["message"].as_str().ok_or_else(invalid)?;
+        lines.push(format!("  error since {}: {why}", when(error)?));
+    }
+    Ok(lines)
+}
+
+/// A valid rule as the shortcut that makes it reads, more or less.
+fn rule_summary(rule: &Value) -> String {
+    let text = |field: &str| rule[field].as_str().unwrap_or_default().to_string();
+    let list = |field: &str| {
+        let items = rule[field].as_array().into_iter().flatten();
+        let items: Vec<String> = items
+            .map(|item| {
+                item.as_str()
+                    .map_or_else(|| item.to_string(), str::to_string)
+            })
+            .collect();
+        items.join(",")
+    };
+    let end = |end: &str| rule["window"][end].as_str().unwrap_or_default().to_string();
+    let window = || format!("{}-{}", end("from"), end("to"));
+    let (kind, every) = (rule["kind"].as_str().unwrap_or_default(), &rule["every"]);
+    let mut summary = match kind {
+        "interval" => {
+            let minutes = every.as_u64().unwrap_or_default();
+            let mut summary = if minutes % 60 == 0 {
+                format!("every {}h", minutes / 60)
+            } else {
+                format!("every {minutes}m")
+            };
+            if rule.get("window").is_some() {
+                summary.push_str(&format!(" {}", window()));
+            }
+            summary
+        }
+        "times" => format!("at {}", list("times")),
+        "every_days" => format!(
+            "every {every} days from {} at {}",
+            text("from"),
+            list("times")
+        ),
+        "weekly" => format!(
+            "every {every} weeks on days {} from {} at {}",
+            list("days"),
+            text("from"),
+            list("times")
+        ),
+        "monthly" => {
+            let on = &rule["on"];
+            let on = if on.is_string() {
+                "the last day".to_string()
+            } else if let Some(day) = on["day"].as_u64() {
+                format!("day {day}")
+            } else {
+                let nth = NTH.iter().find(|(_, nth)| on["nth"] == *nth);
+                let weekday = on["weekday"]
+                    .as_u64()
+                    .and_then(|day| WEEKDAYS.get(day as usize));
+                format!(
+                    "{}-{}",
+                    nth.map_or("", |(name, _)| name),
+                    weekday.unwrap_or(&"")
+                )
+            };
+            let cycle = if every.is_null() {
+                "monthly".to_string()
+            } else {
+                format!("every {every} months from {}", text("from"))
+            };
+            format!("{cycle} on {on} at {}", list("times"))
+        }
+        _ => format!("{} random times {}", rule["count"], window()),
+    };
+    if kind != "weekly" && rule.get("days").is_some() {
+        summary.push_str(&format!(" on days {}", list("days")));
+    }
+    summary
+}
+
+/// `YYYY-MM-DD HH:MM` of a unix time, on a clock `offset_at` seconds east
+/// of UTC there.
+fn local_time(at: i64, offset_at: &dyn Fn(i64) -> i64) -> String {
+    let local = at.saturating_add(offset_at(at));
+    let minute = local.rem_euclid(86_400) / 60;
+    // Howard Hinnant's `civil_from_days`.
+    let days = local.div_euclid(86_400) + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}",
+        minute / 60,
+        minute % 60
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -612,6 +1041,99 @@ mod tests {
                      `gentle-shell-server start`"
                 )
             );
+        }
+    }
+
+    /// 2026-12-11 00:00 UTC.
+    const DAY: i64 = 1_796_947_200;
+
+    #[test]
+    fn a_schedule_reads_as_a_line_then_its_skips_and_what_stops_it() {
+        let shown = json!({"key": "morning", "text": "Review.\nThen more.",
+            "rule": {"kind": "times", "times": ["09:00", "18:30"], "days": [1, 2]},
+            "next": [{"at": DAY + 9 * 3600, "id": "a"}, {"at": DAY + 18 * 3600 + 1800, "id": "b"}],
+            "skipped": [
+                {"id": "c", "at": DAY - 15 * 3600, "reason": "the previous run was still starting"},
+                {"id": "d", "at": DAY - 5 * 3600 - 1800, "reason": "the previous run was still working"}],
+            "error": {"at": DAY + 60, "message": "could not save private bot assignment"}});
+        assert_eq!(
+            schedule_lines(&shown, &|_| 0).unwrap(),
+            [
+                "morning  at 09:00,18:30 on days 1,2  next 2026-12-11 09:00, 2026-12-11 18:30  \
+                 Review. …",
+                "  skipped 2, latest 2026-12-10 18:30: the previous run was still working",
+                "  error since 2026-12-11 00:01: could not save private bot assignment",
+            ]
+        );
+        // On this machine's clock, an hour east; without skips or error.
+        let mut quiet = shown.clone();
+        quiet["skipped"] = json!([]);
+        quiet["error"] = Value::Null;
+        assert_eq!(
+            schedule_lines(&quiet, &|_| 3600).unwrap(),
+            [
+                "morning  at 09:00,18:30 on days 1,2  next 2026-12-11 10:00, 2026-12-11 19:30  \
+              Review. …"
+            ]
+        );
+        let mut broken = quiet;
+        broken["rule"]["kind"] = json!("cron");
+        assert_eq!(
+            schedule_lines(&broken, &|_| 0).unwrap_err().to_string(),
+            "the server sent an invalid schedule"
+        );
+        // A leap day, and the day before 1970 ends.
+        assert_eq!(
+            local_time(1_835_395_200 - 60, &|_| 3600),
+            "2028-02-29 00:59"
+        );
+        assert_eq!(local_time(0, &|_| -60), "1969-12-31 23:59");
+    }
+
+    #[test]
+    fn each_rule_kind_reads_as_its_shortcut() {
+        for (rule, summary) in [
+            (json!({"kind": "interval", "every": 45}), "every 45m"),
+            (
+                json!({"kind": "interval", "every": 120, "window": {"from": "09:00", "to": "17:00"},
+                    "days": [1, 5]}),
+                "every 2h 09:00-17:00 on days 1,5",
+            ),
+            (json!({"kind": "times", "times": ["08:00"]}), "at 08:00"),
+            (
+                json!({"kind": "every_days", "every": 15, "from": "2026-12-01",
+                    "times": ["09:00", "21:00"]}),
+                "every 15 days from 2026-12-01 at 09:00,21:00",
+            ),
+            (
+                json!({"kind": "weekly", "every": 2, "days": [1, 4], "times": ["10:00"],
+                    "from": "2026-12-02"}),
+                "every 2 weeks on days 1,4 from 2026-12-02 at 10:00",
+            ),
+            (
+                json!({"kind": "monthly", "on": {"day": 31}, "times": ["09:00"]}),
+                "monthly on day 31 at 09:00",
+            ),
+            (
+                json!({"kind": "monthly", "on": "last", "times": ["09:00"], "every": 3,
+                    "from": "2026-11-15"}),
+                "every 3 months from 2026-11-15 on the last day at 09:00",
+            ),
+            (
+                json!({"kind": "monthly", "on": {"nth": -1, "weekday": 5}, "times": ["17:00"]}),
+                "monthly on last-fri at 17:00",
+            ),
+            (
+                json!({"kind": "random", "window": {"from": "09:00", "to": "12:00"}, "count": 3,
+                    "days": [2]}),
+                "3 random times 09:00-12:00 on days 2",
+            ),
+        ] {
+            assert!(
+                pi_rpc::remote::schedule::Rule::parse(&rule).is_ok(),
+                "{rule}"
+            );
+            assert_eq!(rule_summary(&rule), summary);
         }
     }
 }

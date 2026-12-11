@@ -116,6 +116,31 @@ Commands:
                                     (00:00 UTC without --time), on those
                                     weekdays (0 is Sunday; they need --time)
     bot daily <bot> --off           turn it off; queued work stays
+    bot schedule list <bot>         its schedules (up to 8, beside the daily
+                                    rule): key, rule, next runs on this
+                                    machine's clock, first line; then its
+                                    skipped runs and what stops it, if any
+    bot schedule set <bot> --key <key> (--text <text> | --text-file <path|->)
+        RULE                        add a schedule, or replace the one with
+                                    that key; RULE is exactly one of:
+      --rule <json> | --rule-file <path|->
+                                    the relay's rule JSON (docs/integrations.md)
+      --every <N>m|<N>h [--from HH:MM --to HH:MM] [--days 0-6,…]
+                                    every N minutes (5 at least) or hours,
+                                    from midnight or within the window
+      --at HH:MM,… [--days 0-6,…]   at those times
+      --every-days <N> --start YYYY-MM-DD --at HH:MM,…
+                                    every N days, counted from that date
+      --weekly <N> --days 0-6,… --start YYYY-MM-DD --at HH:MM,…
+                                    those weekdays every N weeks from it
+      --monthly <1-31|last|first-mon…last-sat>
+        [--months <N> --start YYYY-MM-DD] --at HH:MM,…
+                                    a day of the month (the last when it is
+                                    shorter), its last day, or its first to
+                                    fourth or last sun…sat; every N months
+      --random <N> --from HH:MM --to HH:MM [--days 0-6,…]
+                                    N random times a day in the window
+    bot schedule remove <bot> <key> remove it; queued work stays
              --instructions and --text show in the process list to other
              accounts here; for anything private use the -file - forms.
              The server checks that --cwd exists, on its own machine

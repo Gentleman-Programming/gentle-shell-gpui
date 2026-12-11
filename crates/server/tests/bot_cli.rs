@@ -3,7 +3,8 @@
 //! requests Gentle Shell Desktop sends. No agent is started.
 #![cfg(unix)]
 
-use std::io::Write as _;
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -495,6 +496,513 @@ fn bot_assign_start_failure_names_the_submission_and_a_retry_records_it_once() {
             "assignment {id} (submission {submission}): notDelivered  the bot workspace is \
              unavailable\n"
         )
+    );
+}
+
+/// A stand-in for the server on `scratch`'s endpoint, for one connection:
+/// it greets with `hello`, answers each request with what `answer` gives,
+/// and closes the connection when it gives nothing.
+fn stand_in(
+    scratch: &Scratch,
+    hello: Value,
+    answer: impl Fn(&Value) -> Option<Value> + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    let state = scratch.0.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let listener = UnixListener::bind(state.join("server.sock")).unwrap();
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+        let mut out = stream;
+        let greeting: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(greeting["type"], "hello");
+        writeln!(out, "{hello}").unwrap();
+        for line in lines {
+            let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            match answer(&request) {
+                Some(answer) => writeln!(out, "{answer}").unwrap(),
+                None => return,
+            }
+        }
+    })
+}
+
+const STAND_IN_BOT: &str = "0123456789abcdef";
+const STAND_IN_ASSIGNMENT: &str = "fedcba9876543210";
+
+/// A server that records a submission, then closes the connection on the
+/// next request (a start or a status read).
+fn records_then_closes(scratch: &Scratch) -> std::thread::JoinHandle<()> {
+    let hello = json!({"type": "hello", "version": 1, "botAssignments": true,
+        "botAssignmentRuns": true});
+    stand_in(scratch, hello, |request| {
+        (request["type"] == "bot_assignment_submit").then(|| {
+            json!({"type": "bot_assignment_submitted", "id": request["id"], "assignment": {
+                "id": STAND_IN_ASSIGNMENT, "botId": STAND_IN_BOT,
+                "submissionId": request["submissionId"], "text": request["text"],
+                "state": "queued"}})
+        })
+    })
+}
+
+/// A start whose answer never comes may have happened: the error says to
+/// check before starting again, not that it did not start.
+#[test]
+fn bot_assign_start_without_an_answer_says_the_work_may_have_started() {
+    let scratch = Scratch::new("maybe");
+    let server = records_then_closes(&scratch);
+    let (code, stdout, stderr) = scratch.run(&[
+        "bot",
+        "assign",
+        STAND_IN_BOT,
+        "--text",
+        "Once.",
+        "--submission-id",
+        "s1",
+        "--start",
+    ]);
+    server.join().unwrap();
+    let recorded = format!("assignment {STAND_IN_ASSIGNMENT} (submission s1)");
+    assert_eq!(
+        (code, stdout, stderr),
+        (
+            1,
+            format!("queued {recorded}\n"),
+            format!(
+                "gentle-shell-server: {recorded} is recorded and may have started; check with \
+                 `gentle-shell-server bot status {STAND_IN_BOT} {STAND_IN_ASSIGNMENT}` before \
+                 starting it again: the server closed the connection\n"
+            )
+        )
+    );
+}
+
+/// Work the server confirmed is recorded, whether or not its run can be
+/// read afterwards: it is named and the command succeeds.
+#[test]
+fn bot_assign_succeeds_when_only_the_run_read_after_it_fails() {
+    let scratch = Scratch::new("unread");
+    let server = records_then_closes(&scratch);
+    let (code, stdout, stderr) = scratch.run(&[
+        "bot",
+        "assign",
+        STAND_IN_BOT,
+        "--text",
+        "Once.",
+        "--submission-id",
+        "s1",
+    ]);
+    server.join().unwrap();
+    let recorded = format!("assignment {STAND_IN_ASSIGNMENT} (submission s1)");
+    assert_eq!(
+        (code, stdout, stderr),
+        (
+            0,
+            format!("queued {recorded}\n"),
+            format!(
+                "gentle-shell-server: {recorded} is recorded, but its run can't be read: the \
+                 server closed the connection\n"
+            )
+        )
+    );
+}
+
+/// Unix seconds now.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+/// The machine's local time at `at`, from the C library.
+fn local_tm(at: i64) -> libc::tm {
+    let time = at as libc::time_t;
+    // SAFETY: `localtime_r` only writes the `tm` it is given.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    assert!(!unsafe { libc::localtime_r(&time, &mut tm) }.is_null());
+    tm
+}
+
+/// `YYYY-MM-DD HH:MM` on the machine's clock.
+fn local_text(at: i64) -> String {
+    let tm = local_tm(at);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min
+    )
+}
+
+/// The minute of the machine's day `hours` from now: a schedule at it is
+/// hours away from coming due, so nothing runs while a test does.
+fn local_minute(hours: i64) -> i64 {
+    let tm = local_tm(unix_now() + hours * 3600);
+    i64::from(tm.tm_hour * 60 + tm.tm_min)
+}
+
+fn clock_text(minute: i64) -> String {
+    format!("{:02}:{:02}", minute / 60, minute % 60)
+}
+
+/// Local times `hours` from now, ascending, joined with commas.
+fn times_away(hours: &[i64]) -> String {
+    let mut minutes: Vec<i64> = hours.iter().map(|h| local_minute(*h)).collect();
+    minutes.sort_unstable();
+    let times: Vec<String> = minutes.into_iter().map(clock_text).collect();
+    times.join(",")
+}
+
+/// A two-hour window within a day, 6 to 8 hours before or after now.
+fn window_away() -> (String, String) {
+    [-7, 7]
+        .into_iter()
+        .map(|hours| local_minute(hours) - 60)
+        .find(|from| (0..=24 * 60 - 1 - 120).contains(from))
+        .map(|from| (clock_text(from), clock_text(from + 120)))
+        .expect("one of two windows 12 hours apart misses midnight")
+}
+
+const SCHEDULE_SET: &str = "usage: gentle-shell-server bot schedule set <bot id> --key <key> \
+    (--text <text> | --text-file <path|->) (--rule <json> | --rule-file <path|-> \
+    | --every <N>m|<N>h [--from HH:MM --to HH:MM] [--days 0-6,…] \
+    | --at HH:MM,… [--days 0-6,…] \
+    | --every-days <N> --start YYYY-MM-DD --at HH:MM,… \
+    | --weekly <N> --days 0-6,… --start YYYY-MM-DD --at HH:MM,… \
+    | --monthly <1-31|last|first-mon…last-sat> [--months <N> --start YYYY-MM-DD] --at HH:MM,… \
+    | --random <N> --from HH:MM --to HH:MM [--days 0-6,…]) [--json]";
+
+/// Each shortcut stores the rule it stands for, `--rule` stores its JSON,
+/// and a ninth schedule is refused.
+#[test]
+fn bot_schedule_set_stores_each_shortcuts_rule_and_list_reads_them_back() {
+    let scratch = Scratch::new("shortcuts");
+    scratch.start();
+    let bot = scratch.bot();
+    let (from, to) = window_away();
+    let at = times_away(&[5]);
+    let twice = times_away(&[5, 9]);
+    let raw = json!({"kind": "monthly", "on": {"day": 15}, "times": [at]}).to_string();
+    let cases: Vec<(&str, Vec<&str>, Value)> = vec![
+        (
+            "often",
+            vec![
+                "--every",
+                "2h",
+                "--from",
+                &from,
+                "--to",
+                &to,
+                "--days",
+                "1,2,3,4,5",
+            ],
+            json!({"kind": "interval", "every": 120, "window": {"from": from, "to": to},
+                "days": [1, 2, 3, 4, 5]}),
+        ),
+        (
+            "twice",
+            vec!["--at", &twice, "--days", "0,6"],
+            json!({"kind": "times", "times": twice.split(',').collect::<Vec<_>>(),
+                "days": [0, 6]}),
+        ),
+        (
+            "fortnight",
+            vec!["--every-days", "15", "--start", "2024-01-01", "--at", &at],
+            json!({"kind": "every_days", "every": 15, "from": "2024-01-01", "times": [at]}),
+        ),
+        (
+            "biweekly",
+            vec![
+                "--weekly",
+                "2",
+                "--days",
+                "1,4",
+                "--start",
+                "2024-01-01",
+                "--at",
+                &at,
+            ],
+            json!({"kind": "weekly", "every": 2, "days": [1, 4], "times": [at],
+                "from": "2024-01-01"}),
+        ),
+        (
+            "first-monday",
+            vec![
+                "--monthly",
+                "first-mon",
+                "--months",
+                "2",
+                "--start",
+                "2024-01-01",
+                "--at",
+                &at,
+            ],
+            json!({"kind": "monthly", "on": {"nth": 1, "weekday": 1}, "times": [at],
+                "every": 2, "from": "2024-01-01"}),
+        ),
+        (
+            "month-end",
+            vec!["--monthly", "last", "--at", &at],
+            json!({"kind": "monthly", "on": "last", "times": [at]}),
+        ),
+        (
+            "random",
+            vec!["--random", "3", "--from", &from, "--to", &to, "--days", "2"],
+            json!({"kind": "random", "window": {"from": from, "to": to}, "count": 3,
+                "days": [2]}),
+        ),
+        (
+            "raw",
+            vec!["--rule", &raw],
+            serde_json::from_str(&raw).unwrap(),
+        ),
+    ];
+    let mut stored = Vec::new();
+    for (key, rule_args, rule) in &cases {
+        let mut args = vec![
+            "bot", "schedule", "set", &bot, "--key", key, "--text", "Check.",
+        ];
+        args.extend(rule_args);
+        args.push("--json");
+        let answer = scratch.json(&args);
+        assert_eq!(answer["type"], "bot_schedule", "{answer}");
+        assert_eq!(answer["botId"], json!(bot));
+        let schedule = json!({"key": key, "text": "Check.", "rule": rule});
+        let shown = &answer["schedule"];
+        assert_eq!(
+            json!({"key": shown["key"], "text": shown["text"], "rule": shown["rule"]}),
+            schedule
+        );
+        stored.push(schedule);
+    }
+    // A ninth, valid on its own (the month's last Friday), is the server's to refuse.
+    let ninth = [
+        "bot",
+        "schedule",
+        "set",
+        &bot,
+        "--key",
+        "ninth",
+        "--text",
+        "Check.",
+        "--monthly",
+        "last-fri",
+        "--at",
+        &at,
+    ];
+    scratch.refused(
+        &ninth,
+        "schedules must be a list of up to 8, each with its own key",
+    );
+    let listed = scratch.json(&["bot", "schedule", "list", &bot, "--json"]);
+    assert_eq!(listed["type"], "bot_schedules");
+    assert!(listed["clock"]["time"].is_string(), "{listed}");
+    let read: Vec<Value> = listed["schedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            assert_eq!(s["next"].as_array().unwrap().len(), 3, "{s}");
+            assert_eq!((&s["skipped"], &s["error"]), (&json!([]), &Value::Null));
+            json!({"key": s["key"], "text": s["text"], "rule": s["rule"]})
+        })
+        .collect();
+    assert_eq!(read, stored);
+}
+
+/// What can't be a schedule is refused before anything is sent, with the
+/// rule's own reason; two rule sources, before stdin is read.
+#[test]
+fn bot_schedule_set_refuses_invalid_rules_and_conflicting_sources_and_stores_nothing() {
+    let scratch = Scratch::new("refused");
+    scratch.start();
+    let bot = scratch.bot();
+    let set = |rest: &[&str]| -> Vec<String> {
+        let mut args = vec!["bot", "schedule", "set", &bot, "--key", "k"];
+        args.extend(rest);
+        args.into_iter().map(str::to_string).collect()
+    };
+    let refused = |rest: &[&str], error: &str| {
+        let args = set(rest);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        scratch.refused(&args, error);
+    };
+    refused(
+        &["--text", "Go.", "--every", "4m"],
+        "every must be 5 to 10080 minutes",
+    );
+    refused(
+        &["--text", "Go.", "--rule", r#"{"kind":"cron","every":5}"#],
+        "rule kind must be interval, times, every_days, weekly, monthly or random",
+    );
+    refused(
+        &["--text", "Go.", "--at", "9:00"],
+        "times must be 1 to 24 HH:MM times, ascending",
+    );
+    refused(
+        &[
+            "--text",
+            "Go.",
+            "--weekly",
+            "1",
+            "--days",
+            "3,1",
+            "--start",
+            "2024-01-01",
+            "--at",
+            "09:00",
+        ],
+        "days must be weekdays from 0 (Sunday) to 6, ascending, at least one",
+    );
+    refused(
+        &[
+            "--text",
+            "Go.",
+            "--monthly",
+            "last",
+            "--start",
+            "2024-01-01",
+            "--at",
+            "09:00",
+        ],
+        "monthly rule must contain on and times, and optionally every with from",
+    );
+    refused(
+        &["--text", "Go.", "--every", "30"],
+        "--every takes minutes or hours, like 30m or 2h; got \"30\"",
+    );
+    refused(
+        &["--text", "Go.", "--monthly", "1st", "--at", "09:00"],
+        "--monthly takes a day of the month (1-31), last, or first, second, third, fourth or \
+         last and a weekday, like first-mon or last-fri; got \"1st\"",
+    );
+    let args = [
+        "bot", "schedule", "set", &bot, "--key", "a b", "--text", "Go.", "--at", "09:00",
+    ];
+    scratch.refused(
+        &args,
+        "key must be 1 to 64 ASCII letters, digits, dots, underscores or hyphens",
+    );
+    let (code, stdout, stderr) = scratch.run(
+        &set(&["--text", "Go.", "--rule", "every day"])
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!((code, stdout.as_str()), (1, ""));
+    assert!(
+        stderr.starts_with("gentle-shell-server: the rule must be JSON ("),
+        "{stderr}"
+    );
+    // Two rule sources, a shortcut's missing or foreign option, or stdin
+    // for both: refused before stdin is read.
+    for rest in [
+        &["--text", "Go.", "--rule-file", "-", "--every", "30m"][..],
+        &["--text-file", "-", "--rule-file", "-"],
+        &["--text-file", "-", "--every", "30m", "--at", "09:00"],
+        &["--text-file", "-", "--every-days", "2", "--at", "09:00"],
+        &["--text-file", "-", "--rule", "{}", "--days", "1"],
+        &["--text-file", "-", "--random", "2", "--from", "09:00"],
+        &["--text-file", "-"],
+        &["--rule-file", "-", "--at", "09:00"],
+    ] {
+        let args = set(rest);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert_eq!(
+            scratch.run_without_reading_stdin(&args),
+            (1, format!("gentle-shell-server: {SCHEDULE_SET}\n")),
+            "{rest:?}"
+        );
+    }
+    // The rule from stdin, once nothing else wants it.
+    let (code, _, stderr) = scratch.run_with(
+        &set(&["--text", "Go.", "--rule-file", "-"])
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        Some(r#"{"kind":"interval","every":3}"#),
+    );
+    assert_eq!(
+        (code, stderr.as_str()),
+        (1, "gentle-shell-server: every must be 5 to 10080 minutes\n")
+    );
+    assert_eq!(
+        scratch.ok(&["bot", "schedule", "list", &bot]),
+        "no schedules\n"
+    );
+}
+
+/// One line per schedule: key, rule, next runs on this machine's clock,
+/// the text's first line; removal by key.
+#[test]
+fn bot_schedule_list_shows_each_schedule_on_a_line_and_remove_takes_it_out() {
+    let scratch = Scratch::new("schedules");
+    scratch.start();
+    let bot = scratch.bot();
+    let twice = times_away(&[5, 9]);
+    let (from, to) = window_away();
+    let set_morning = scratch.ok(&[
+        "bot",
+        "schedule",
+        "set",
+        &bot,
+        "--key",
+        "morning",
+        "--text",
+        "Review the notes.\nThen the inbox.",
+        "--at",
+        &twice,
+    ]);
+    let set_often = scratch.ok(&[
+        "bot", "schedule", "set", &bot, "--key", "often", "--text", "Check.", "--every", "2h",
+        "--from", &from, "--to", &to, "--days", "1,2",
+    ]);
+    let listed = scratch.json(&["bot", "schedule", "list", &bot, "--json"]);
+    let next = |i: usize| -> String {
+        let next = listed["schedules"][i]["next"].as_array().unwrap();
+        let times: Vec<String> = next
+            .iter()
+            .map(|o| local_text(o["at"].as_i64().unwrap()))
+            .collect();
+        times.join(", ")
+    };
+    let morning = format!(
+        "morning  at {twice}  next {}  Review the notes. …\n",
+        next(0)
+    );
+    let often = format!(
+        "often  every 2h {from}-{to} on days 1,2  next {}  Check.\n",
+        next(1)
+    );
+    assert_eq!((set_morning, set_often), (morning.clone(), often.clone()));
+    assert_eq!(
+        scratch.ok(&["bot", "schedule", "list", &bot]),
+        format!("{morning}{often}")
+    );
+
+    assert_eq!(
+        scratch.ok(&["bot", "schedule", "remove", &bot, "often"]),
+        "removed schedule often\n"
+    );
+    scratch.refused(
+        &["bot", "schedule", "remove", &bot, "often"],
+        "private bot schedule not found",
+    );
+    assert_eq!(scratch.ok(&["bot", "schedule", "list", &bot]), morning);
+    assert_eq!(
+        scratch.json(&["bot", "schedule", "remove", &bot, "morning", "--json"]),
+        json!({"type": "bot_schedule_removed", "id": "cli-1", "botId": bot, "key": "morning"})
+    );
+    assert_eq!(
+        scratch.ok(&["bot", "schedule", "list", &bot]),
+        "no schedules\n"
+    );
+    scratch.refused(
+        &["bot", "schedule", "list"],
+        "usage: gentle-shell-server bot schedule list <bot id> [--json]",
     );
 }
 
