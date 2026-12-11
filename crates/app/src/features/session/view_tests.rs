@@ -2270,6 +2270,48 @@ fn session_info_opens_existing_context_popover(cx: &mut TestAppContext) {
     assert!(!drawn(cx, "context-session-details"));
 }
 
+/// A long total is drawn with its digits grouped in the interface language,
+/// while the state keeps the value Pi reported.
+#[gpui::test]
+fn session_totals_draw_counts_with_grouped_digits(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    view.update_in(cx, |view, window, cx| {
+        view.apply_stats(
+            Ok(json!({"tokens": {"total": 49501383, "input": 1000},
+                "totalMessages": 463, "cost": 23.1272})),
+            cx,
+        );
+        view.open_session_info(window, cx);
+    });
+    assert!(drawn(
+        cx,
+        "context-session-detail-session.details.total_tokens-49,501,383"
+    ));
+    assert!(drawn(
+        cx,
+        "context-session-detail-session.details.input_tokens-1,000"
+    ));
+    assert!(drawn(
+        cx,
+        "context-session-detail-session.details.total_messages-463"
+    ));
+    assert!(drawn(
+        cx,
+        "context-session-detail-session.details.reported_cost-$23.1272"
+    ));
+    view.update(cx, |view, cx| {
+        assert!(view.usage.session_stats.as_deref().is_some_and(|rows| {
+            rows.contains(&("session.details.total_tokens", "49501383".to_owned()))
+        }));
+        crate::shared::language::use_for_test("es", cx);
+        cx.notify();
+    });
+    assert!(drawn(
+        cx,
+        "context-session-detail-session.details.total_tokens-49.501.383"
+    ));
+}
+
 #[gpui::test]
 fn context_ring_failed_stats_then_refresh(cx: &mut TestAppContext) {
     let (view, cx) = tab(cx);

@@ -43,10 +43,106 @@ pub fn rows(data: &Value) -> Vec<(&'static str, String)> {
     rows
 }
 
+/// The rows whose value is a count of messages, calls or tokens.
+const COUNTS: [&str; 10] = [
+    "session.details.user_messages",
+    "session.details.assistant_messages",
+    "session.details.tool_calls",
+    "session.details.tool_results",
+    "session.details.total_messages",
+    "session.details.input_tokens",
+    "session.details.output_tokens",
+    "session.details.cache_read",
+    "session.details.cache_write",
+    "session.details.total_tokens",
+];
+
+/// A statistic's value as the panel draws it. A count has its digits grouped
+/// in threes with `separator`, the mark the interface language groups digits
+/// with (`session.details.digit_group_separator`), so a long total reads at a
+/// glance; the cost and the identifiers are drawn exactly as reported. Only
+/// the drawing changes: the row keeps the value Pi reported.
+pub fn display_value(key: &str, value: &str, separator: &str) -> String {
+    if !COUNTS.contains(&key)
+        || value.is_empty()
+        || !value.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return value.to_owned();
+    }
+    let mut grouped = String::with_capacity(value.len() + value.len() / 3 * separator.len());
+    for (index, digit) in value.chars().enumerate() {
+        if index > 0 && (value.len() - index) % 3 == 0 {
+            grouped.push_str(separator);
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
 #[cfg(test)]
 mod tests {
-    use super::rows;
+    use super::{display_value, rows};
     use serde_json::json;
+
+    /// A long count is read at a glance only with its digits grouped, in the
+    /// mark the interface language groups them with.
+    #[test]
+    fn groups_the_digits_of_a_count_with_the_language_mark() {
+        assert_eq!(
+            display_value("session.details.total_tokens", "49501383", ","),
+            "49,501,383"
+        );
+        assert_eq!(
+            display_value("session.details.total_tokens", "49501383", "."),
+            "49.501.383"
+        );
+        assert_eq!(
+            display_value("session.details.input_tokens", "1000", ","),
+            "1,000"
+        );
+        assert_eq!(
+            display_value("session.details.total_messages", "463", ","),
+            "463"
+        );
+        assert_eq!(display_value("session.details.tool_calls", "0", ","), "0");
+    }
+
+    /// Only counts are grouped: the cost keeps its own format, and an
+    /// identifier is drawn exactly as Pi reported it.
+    #[test]
+    fn draws_every_other_value_as_reported() {
+        assert_eq!(
+            display_value("session.details.reported_cost", "$23.1272", ","),
+            "$23.1272"
+        );
+        assert_eq!(
+            display_value("session.details.session_id", "1234567", ","),
+            "1234567"
+        );
+    }
+
+    /// Every count row the panel draws is grouped, so no count in the card is
+    /// left raw beside a grouped one.
+    #[test]
+    fn groups_every_count_row() {
+        for (key, value) in rows(&json!({
+            "userMessages": 1000, "assistantMessages": 1000, "toolCalls": 1000,
+            "toolResults": 1000, "totalMessages": 1000, "tokens": {"input": 1000,
+                "output": 1000, "cacheRead": 1000, "cacheWrite": 1000, "total": 1000}
+        })) {
+            assert_eq!(display_value(key, &value, ","), "1,000", "{key}");
+        }
+    }
+
+    /// Each language names its own grouping mark, so no screen chooses it by
+    /// which language it is drawing.
+    #[test]
+    fn every_language_names_its_grouping_mark() {
+        let catalog = crate::locale::Catalog::builtin();
+        let key = "session.details.digit_group_separator";
+        assert_eq!(catalog.text("en", key), ",");
+        assert_eq!(catalog.text("es", key), ".");
+    }
 
     #[test]
     fn distinguishes_missing_statistics_from_zero() {
