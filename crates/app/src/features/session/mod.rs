@@ -168,6 +168,9 @@ pub struct SessionView {
     /// the shown text already pushed and how many Mermaid diagrams it showed
     /// drawn (a new drawing replaces source, so the text is set again).
     markdown: HashMap<(usize, usize), (Entity<TextViewState>, usize, usize)>,
+    /// Lazily-created Markdown state per `(item, block, chunk)` for oversized
+    /// assistant messages split across virtualized `TranscriptList` rows.
+    chunk_markdown: HashMap<(usize, usize, usize), Entity<TextViewState>>,
     /// Source and segmentation plan for rendered blocks, discarded on transcript changes.
     segment_plans:
         std::cell::RefCell<HashMap<(usize, usize), (String, gentle_core::markdown::MarkdownPlan)>>,
@@ -531,6 +534,7 @@ impl SessionView {
             permission: state::desktop::permission::Permission::default(),
             transcript: Transcript::default(),
             markdown: HashMap::new(),
+            chunk_markdown: HashMap::new(),
             segment_plans: Default::default(),
             paths,
             tool_paths: HashMap::new(),

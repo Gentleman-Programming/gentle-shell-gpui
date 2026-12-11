@@ -5,10 +5,12 @@
 
 use std::ops::Range;
 
+mod chunking;
 pub mod paths;
 mod segmentation;
 mod sent;
 
+pub use chunking::{CHUNK_MIN_BYTES, CHUNK_MIN_LINES, split_large_text};
 pub use segmentation::{MarkdownPlan, MarkdownSegment, SegmentKind, segment_source};
 pub use sent::{sent_message, trim_folded};
 

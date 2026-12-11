@@ -26,38 +26,147 @@ pub(super) enum Tail {
     Between(usize),
 }
 
+/// Byte-range slice of one `Block::Text` inside an oversized `Item::Assistant`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TextChunk {
+    pub(super) block_ix: usize,
+    pub(super) range: Range<usize>,
+}
+
+/// Build virtualized chunks for a finished oversized `Item::Assistant` (skipping
+/// messages with Mermaid diagrams whose source offsets can shift when drawn).
+fn assistant_chunks(item: &Item) -> Option<Vec<TextChunk>> {
+    let Item::Assistant {
+        blocks,
+        streaming: false,
+        ..
+    } = item
+    else {
+        return None;
+    };
+    let mut needs_split = false;
+    for block in blocks {
+        if let Block::Text(text) = block {
+            if !gentle_core::markdown::mermaid_blocks(text).is_empty() {
+                return None;
+            }
+            if text.len() > gentle_core::markdown::CHUNK_MIN_BYTES
+                || line_count(text) > gentle_core::markdown::CHUNK_MIN_LINES
+            {
+                needs_split = true;
+            }
+        }
+    }
+    if !needs_split {
+        return None;
+    }
+    let mut chunks = Vec::new();
+    for (block_ix, block) in blocks.iter().enumerate() {
+        if let Block::Text(text) = block
+            && !text.is_empty()
+        {
+            let parts = gentle_core::markdown::split_large_text(text);
+            if parts.is_empty() {
+                chunks.push(TextChunk {
+                    block_ix,
+                    range: 0..text.len(),
+                });
+            } else {
+                for range in parts {
+                    chunks.push(TextChunk { block_ix, range });
+                }
+            }
+        }
+    }
+    (chunks.len() > 1).then_some(chunks)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Row {
     /// The hero and the backend state (empty once both are gone).
     Header,
     Item(usize),
+    /// One virtualized slice of an oversized finished `Item::Assistant`.
+    ItemChunk {
+        item: usize,
+        chunk: usize,
+        last: bool,
+    },
     Tail(Tail),
     /// The column's bottom padding.
     Footer,
 }
 
-/// The list's rows: the header, one per transcript item, the tail rows and
-/// the footer.
+/// The list's rows: the header, one (or multiple chunked) rows per transcript
+/// item, the tail rows and the footer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Shape {
     items: usize,
+    /// Sorted `(item_ix, chunk_count)` for items split into `chunk_count > 1` rows.
+    /// Empty for normal conversations.
+    multi: Vec<(usize, usize)>,
     tail: Vec<Tail>,
 }
 
 impl Shape {
+    fn item_row_count(&self, item_ix: usize) -> usize {
+        self.multi
+            .binary_search_by_key(&item_ix, |&(ix, _)| ix)
+            .map_or(1, |pos| self.multi[pos].1)
+    }
+
+    fn item_start_row(&self, item_ix: usize) -> usize {
+        let extra: usize = self
+            .multi
+            .iter()
+            .take_while(|&&(ix, _)| ix < item_ix)
+            .map(|&(_, c)| c - 1)
+            .sum();
+        1 + item_ix + extra
+    }
+
+    fn items_total_rows(&self) -> usize {
+        let extra: usize = self.multi.iter().map(|&(_, c)| c - 1).sum();
+        self.items + extra
+    }
+
     fn len(&self) -> usize {
-        self.items + self.tail.len() + 2
+        self.items_total_rows() + self.tail.len() + 2
     }
 
     fn row(&self, ix: usize) -> Option<Row> {
-        let tail_start = 1 + self.items;
-        match ix {
-            0 => Some(Row::Header),
-            ix if ix < tail_start => Some(Row::Item(ix - 1)),
-            ix if ix < tail_start + self.tail.len() => Some(Row::Tail(self.tail[ix - tail_start])),
-            ix if ix + 1 == self.len() => Some(Row::Footer),
-            _ => None,
+        let tail_start = 1 + self.items_total_rows();
+        if ix == 0 {
+            return Some(Row::Header);
         }
+        if ix < tail_start {
+            let mut rel = ix - 1;
+            let mut prev_item = 0usize;
+            for &(m_item, count) in &self.multi {
+                let single_before = m_item - prev_item;
+                if rel < single_before {
+                    return Some(Row::Item(prev_item + rel));
+                }
+                rel -= single_before;
+                if rel < count {
+                    return Some(Row::ItemChunk {
+                        item: m_item,
+                        chunk: rel,
+                        last: rel + 1 == count,
+                    });
+                }
+                rel -= count;
+                prev_item = m_item + 1;
+            }
+            return Some(Row::Item(prev_item + rel));
+        }
+        if ix < tail_start + self.tail.len() {
+            return Some(Row::Tail(self.tail[ix - tail_start]));
+        }
+        if ix + 1 == self.len() {
+            return Some(Row::Footer);
+        }
+        None
     }
 }
 
@@ -72,18 +181,30 @@ struct ListUpdate {
 
 fn list_update(old: &Shape, new: &Shape, dirty_from: Option<usize>) -> ListUpdate {
     let (old_len, new_len) = (old.len(), new.len());
+    let common = old_len.min(new_len);
     let mut first = old_len.max(new_len);
     if let Some(from) = dirty_from {
-        first = first.min(1 + from);
+        first = first.min(old.item_start_row(from).min(new.item_start_row(from)));
     }
     if old.items != new.items {
-        first = first.min(1 + old.items.min(new.items));
-    } else if let Some(i) =
-        (0..old.tail.len().max(new.tail.len())).find(|&i| old.tail.get(i) != new.tail.get(i))
-    {
-        first = first.min(1 + old.items + i);
+        let min_items = old.items.min(new.items);
+        first = first.min(
+            old.item_start_row(min_items)
+                .min(new.item_start_row(min_items)),
+        );
     }
-    let common = old_len.min(new_len);
+    if old.multi != new.multi {
+        if let Some(r) = (0..common).find(|&r| old.row(r) != new.row(r)) {
+            first = first.min(r);
+        } else {
+            first = first.min(common);
+        }
+    } else if old.items == new.items
+        && let Some(i) =
+            (0..old.tail.len().max(new.tail.len())).find(|&i| old.tail.get(i) != new.tail.get(i))
+    {
+        first = first.min(1 + old.items_total_rows() + i);
+    }
     ListUpdate {
         remeasure: first.min(common)..common,
         splice: (old_len != new_len).then(|| (common..old_len, new_len - common)),
@@ -123,6 +244,9 @@ pub(in crate::features::session) struct TranscriptList {
     header: Option<HeaderKey>,
     /// By transcript index.
     prepared: HashMap<usize, Prepared>,
+    /// Virtualized text chunks for oversized finished `Item::Assistant` messages,
+    /// by transcript index.
+    chunks: HashMap<usize, Vec<TextChunk>>,
     /// When each animated row first rendered: it animates in only then, not
     /// each time it scrolls back into view.
     born: HashMap<(&'static str, usize), Instant>,
@@ -228,6 +352,7 @@ impl TranscriptList {
             shape,
             header: None,
             prepared: HashMap::new(),
+            chunks: HashMap::new(),
             born: HashMap::new(),
             heights: HashMap::new(),
             weights: Vec::new(),
@@ -260,6 +385,7 @@ impl TranscriptList {
     /// The transcript was replaced: indices name other items now.
     pub(super) fn forget_items(&mut self) {
         self.prepared.clear();
+        self.chunks.clear();
         self.born.clear();
         self.heights.clear();
         self.weights.clear();
@@ -316,14 +442,19 @@ impl TranscriptList {
             self.rail_stale = true;
             self.row_weights.clear();
             self.row_weights.push(HEADER_WEIGHT);
-            self.row_weights.extend((0..self.shape.items).map(|ix| {
-                item_row_weight(
+            for ix in 0..self.shape.items {
+                let w = item_row_weight(
                     self.weights.get(ix).copied(),
                     self.step_collapsed.contains(&ix),
                     self.step_tight.contains(&ix),
                     self.groups.get(&ix).copied(),
-                )
-            }));
+                );
+                let count = self.shape.item_row_count(ix);
+                let per_row = w / count as f32;
+                for _ in 0..count {
+                    self.row_weights.push(per_row);
+                }
+            }
             self.row_weights
                 .extend(self.shape.tail.iter().map(|_| TAIL_WEIGHT));
             self.row_weights.push(FOOTER_WEIGHT);
@@ -350,10 +481,10 @@ impl TranscriptList {
         self.rail_stale = false;
         let tops = &self.estimate.tops;
         let scale = rail / content.max(1.);
-        let ys = self
-            .marks
-            .iter()
-            .map(|(ix, _)| (tops.get(ix + 1).copied().unwrap_or(content) * scale).clamp(0., rail));
+        let ys = self.marks.iter().map(|(ix, _)| {
+            let row = self.shape.item_start_row(*ix);
+            (tops.get(row).copied().unwrap_or(content) * scale).clamp(0., rail)
+        });
         scroll::rail_marks(ys, Rc::make_mut(&mut self.rail));
     }
 
@@ -380,6 +511,7 @@ impl TranscriptList {
         self.step_collapsed.retain(|&ix| ix < from);
         self.step_tight.retain(|&ix| ix < from);
         self.groups.retain(|&ix, _| ix < from);
+        self.chunks.retain(|&ix, _| ix < from);
         let kept = self.marks.partition_point(|(ix, _)| *ix < from);
         self.marks.truncate(kept);
         let changed = items.get(from..).unwrap_or_default();
@@ -423,6 +555,14 @@ impl TranscriptList {
                     self.prepared.remove(&ix);
                 }
             }
+            match assistant_chunks(item) {
+                Some(chunks) => {
+                    self.chunks.insert(ix, chunks);
+                }
+                None => {
+                    self.chunks.remove(&ix);
+                }
+            }
         }
     }
 
@@ -434,7 +574,14 @@ impl TranscriptList {
         header: HeaderKey,
         dirty: Option<Dirty>,
     ) {
-        let shape = Shape { items, tail };
+        let mut multi: Vec<(usize, usize)> = self
+            .chunks
+            .iter()
+            .filter(|&(&ix, c)| ix < items && c.len() > 1)
+            .map(|(&ix, c)| (ix, c.len()))
+            .collect();
+        multi.sort_unstable_by_key(|&(ix, _)| ix);
+        let shape = Shape { items, multi, tail };
         if dirty.is_some() || self.header != Some(header) || self.shape != shape {
             self.stale = true;
         }
@@ -464,7 +611,9 @@ impl TranscriptList {
 
     /// Items `items` changed height (a fold toggled, a run of steps grew).
     pub(super) fn remeasure_items(&mut self, items: Range<usize>) {
-        let rows = (items.start + 1)..(items.end + 1).min(self.shape.len());
+        let start = self.shape.item_start_row(items.start);
+        let end = self.shape.item_start_row(items.end).min(self.shape.len());
+        let rows = start..end;
         if rows.is_empty() {
             return;
         }
@@ -520,6 +669,19 @@ impl TranscriptList {
 
     pub(super) fn row(&self, ix: usize) -> Option<Row> {
         self.shape.row(ix)
+    }
+
+    pub(super) fn is_chunked(&self, item_ix: usize) -> bool {
+        self.chunks.contains_key(&item_ix)
+    }
+
+    pub(super) fn chunk(&self, item_ix: usize, chunk_ix: usize) -> Option<&TextChunk> {
+        self.chunks.get(&item_ix)?.get(chunk_ix)
+    }
+
+    #[cfg(test)]
+    pub(in crate::features::session) fn row_count(&self) -> usize {
+        self.shape.len()
     }
 
     pub(in crate::features::session) fn state(&self) -> ListState {
@@ -609,6 +771,7 @@ mod tests {
     fn rows_map_to_header_items_tail_and_footer() {
         let shape = Shape {
             items: 2,
+            multi: Vec::new(),
             tail: vec![Tail::Between(2)],
         };
         assert_eq!(shape.len(), 5);
@@ -629,6 +792,7 @@ mod tests {
     fn list_updates_start_at_the_first_changed_row() {
         let shape = |items, tail: &[Tail]| Shape {
             items,
+            multi: Vec::new(),
             tail: tail.to_vec(),
         };
         // Streaming into the last of 3 items: only its row is re-measured.
@@ -692,5 +856,38 @@ mod tests {
                 splice: None
             }
         );
+    }
+
+    #[test]
+    fn multi_row_shape_maps_chunks_and_updates_accurately() {
+        let shape = Shape {
+            items: 3,
+            multi: vec![(1, 4)],
+            tail: vec![Tail::Between(3)],
+        };
+        // Header + item 0 + 4 chunks of item 1 + item 2 + 1 tail + Footer = 9
+        assert_eq!(shape.len(), 9);
+        assert_eq!(shape.row(0), Some(Row::Header));
+        assert_eq!(shape.row(1), Some(Row::Item(0)));
+        assert_eq!(
+            shape.row(2),
+            Some(Row::ItemChunk {
+                item: 1,
+                chunk: 0,
+                last: false
+            })
+        );
+        assert_eq!(
+            shape.row(5),
+            Some(Row::ItemChunk {
+                item: 1,
+                chunk: 3,
+                last: true
+            })
+        );
+        assert_eq!(shape.row(6), Some(Row::Item(2)));
+        assert_eq!(shape.row(7), Some(Row::Tail(Tail::Between(3))));
+        assert_eq!(shape.row(8), Some(Row::Footer));
+        assert_eq!(shape.item_start_row(2), 6);
     }
 }
