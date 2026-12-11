@@ -3216,10 +3216,18 @@ mod tests {
         let mut on_screen = false;
         while !(on_screen || Instant::now() > deadline) {
             std::thread::sleep(Duration::from_millis(20));
-            on_screen = build_frame(&mut term.lock(), point(px(0.), px(0.)), cell(true), true)
-                .batches
-                .iter()
-                .any(|batch| batch.text.contains("after"));
+            on_screen = build_frame(
+                &mut term.lock(),
+                &mut ImageStore::default(),
+                &[],
+                None,
+                point(px(0.), px(0.)),
+                cell(true),
+                true,
+            )
+            .batches
+            .iter()
+            .any(|batch| batch.text.contains("after"));
         }
         let _ = sender.send(Msg::Shutdown);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -3280,6 +3288,9 @@ mod tests {
             on_screen = view.update(&mut cx, |view, _| {
                 build_frame(
                     &mut view.term.lock(),
+                    &mut ImageStore::default(),
+                    &[],
+                    None,
                     point(px(0.), px(0.)),
                     cell(true),
                     true,
@@ -3329,6 +3340,14 @@ mod tests {
     /// The terminal after `bytes` reached it, and the channel the events it
     /// raised still arrive on.
     fn term_with_events(bytes: &[u8]) -> (Crosswords<Listener>, async_channel::Receiver<RioEvent>) {
+        let (mut term, events) = events_term();
+        Processor::default().advance(&mut term, bytes);
+        (term, events)
+    }
+
+    /// A terminal as a pane builds it, and the channel the events it
+    /// raises arrive on.
+    fn events_term() -> (Crosswords<Listener>, async_channel::Receiver<RioEvent>) {
         let (tx, rx) = async_channel::unbounded();
         let mut term = Crosswords::new(
             // Cells of 8 x 16 pixels, as `cell(true)` measures them: an
@@ -3344,7 +3363,6 @@ mod tests {
             SCROLLBACK_LINES,
         );
         term.set_grapheme_clustering(false);
-        Processor::default().advance(&mut term, bytes);
         (term, rx)
     }
 
@@ -3433,7 +3451,15 @@ mod tests {
                 _ => None,
             })
             .collect();
-        let frame = build_frame(&mut term, point(px(0.), px(0.)), cell(true), true);
+        let frame = build_frame(
+            &mut term,
+            &mut ImageStore::default(),
+            &[],
+            None,
+            point(px(0.), px(0.)),
+            cell(true),
+            true,
+        );
         let text: String = frame
             .batches
             .iter()
@@ -3881,6 +3907,46 @@ mod tests {
         );
         assert!(frame.images.is_empty());
         assert_eq!(frame.freed.len(), 1);
+    }
+
+    /// The APC filter sits before the parser on both of a pane's output
+    /// paths: an inline Kitty image still reaches the frame through it,
+    /// whatever size the output records have.
+    #[test]
+    fn an_inline_image_reaches_the_frame_through_the_apc_filter() {
+        // Where each image lands and in which layer, as a frame paints it.
+        let painted = |term: &mut Crosswords<Listener>, images: &mut ImageStore| {
+            build_frame(
+                term,
+                images,
+                &[],
+                None,
+                point(px(0.), px(0.)),
+                cell(true),
+                true,
+            )
+            .images
+            .iter()
+            .map(|image| (image.visible, image.layer))
+            .collect::<Vec<_>>()
+        };
+        let bytes = kitty_placeholder_image(7, 2, 2);
+        let (mut plain, plain_events) = term_with_events(&bytes);
+        let mut plain_images = ImageStore::default();
+        receive(&plain_events, &mut plain_images);
+        let expected = painted(&mut plain, &mut plain_images);
+        assert_eq!(expected.len(), 1);
+
+        // The same output in small records, through the filter.
+        let (mut term, events) = events_term();
+        let mut parser = Processor::default();
+        let mut filter = super::apc::ApcFilter::new();
+        for record in bytes.chunks(7) {
+            parser.advance(&mut term, &filter.feed(record));
+        }
+        let mut images = ImageStore::default();
+        receive(&events, &mut images);
+        assert_eq!(painted(&mut term, &mut images), expected);
     }
 
     #[test]
