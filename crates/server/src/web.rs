@@ -227,6 +227,7 @@ fn localized_index(template: &[u8]) -> &[u8] {
                     key.starts_with("phone.bots.")
                         || key.starts_with("phone.ui.")
                         || key.starts_with("bots.status.")
+                        || key.starts_with("bots.schedules.")
                         || matches!(
                             key.as_str(),
                             "bots.title"
@@ -832,10 +833,10 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         ("POST", "/api/bot-assignment-run") => start_bot_assignment(hub, &request),
         ("GET", "/api/bot-daily") => bot_daily(hub, &request),
         ("POST", "/api/bot-daily") => set_bot_daily(hub, &request),
-        ("POST", "/api/bot-delete") => delete_bot(hub, &request),
         ("GET", "/api/bot-schedules") => bot_schedules(hub, &request),
         ("POST", "/api/bot-schedules") => set_bot_schedule(hub, &request),
         ("POST", "/api/bot-schedule-remove") => remove_bot_schedule(hub, &request),
+        ("POST", "/api/bot-delete") => delete_bot(hub, &request),
         ("POST", "/api/open") => open(hub, &request),
         ("POST", "/api/desktop") => desktop(hub, &request),
         ("POST", "/api/approve") => approve(hub, &request),
@@ -851,9 +852,9 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
             "/api/bot-assignment-replies"
             | "/api/bot-assignment-run"
             | "/api/bot-daily"
-            | "/api/bot-delete"
             | "/api/bot-schedules"
             | "/api/bot-schedule-remove"
+            | "/api/bot-delete"
             | "/api/bot-create",
         )
         | (_, "/api/command" | "/api/answer" | "/api/open" | "/api/desktop")
@@ -1046,7 +1047,6 @@ fn set_bot_daily(hub: &Hub, request: &Request) -> Answer {
         .or_else(failed)
 }
 
-fn delete_bot(hub: &Hub, request: &Request) -> Answer {
 fn bot_schedules(hub: &Hub, request: &Request) -> Answer {
     let machine = request
         .query("machine")
@@ -1082,6 +1082,7 @@ fn remove_bot_schedule(hub: &Hub, request: &Request) -> Answer {
     .or_else(failed)
 }
 
+fn delete_bot(hub: &Hub, request: &Request) -> Answer {
     let body = body(request)?;
     if body.as_object().is_none_or(|fields| fields.len() != 2) {
         return Err((400, "expected only machine and botId".into()));

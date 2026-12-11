@@ -1194,6 +1194,269 @@ test('a reload failing after a confirmed delete still shows the bot as deleted a
   assert.equal(buttonNamed(control.el, 'Delete'), undefined);
 });
 
+// A bot's schedules, in its settings below the daily work.
+const schedulesPath = 'api/bot-schedules';
+const removalPath = 'api/bot-schedule-remove';
+const machineClock = { time: '14:05', utcOffsetMinutes: -300 };
+// A monthly rule counted from a date every month, and an interval that names
+// every weekday: both go back exactly as they were read.
+const payday = { key: 'payday', text: 'Check the payroll.\nThen report.',
+  rule: { kind: 'monthly', on: { day: 1 }, times: ['09:00'], every: 1, from: '2027-01-01' } };
+const often = { key: 'often', text: 'Check the inbox.',
+  rule: { kind: 'interval', every: 15, window: { from: '09:00', to: '18:00' }, days: [0, 1, 2, 3, 4, 5, 6] } };
+const future = { key: 'future', text: 'From a newer server.', rule: { kind: 'cron', expr: '0 9 * * 1' } };
+const listedSchedules = () => [
+  // 2027-03-14 06:30 UTC on its own offset, and a week later on the clock's.
+  { ...payday, next: [{ at: 1805005800, id: 'at-30083430', offset: -300 }], skipped: [], error: null },
+  { ...often, next: [{ at: 1805610600, id: 'at-30093510' }],
+    skipped: [{ id: 'at-1', at: 1, reason: 'the previous run was still starting' }, { id: 'at-2', at: 2, reason: 'the previous run was still working' }],
+    error: { at: 3, message: 'could not save private bot assignment' } },
+  { ...future, next: [], skipped: [], error: null },
+];
+
+// The bot Notes with `schedules` on its machine; `change` answers each POST.
+async function openSchedules(t, { schedules = listedSchedules(), read, change = () => assert.fail('no change expected') } = {}) {
+  const view = openBot(t, {
+    list: ({ machine, botId }) => answer({ machine, botId, assignments: [] }),
+    other: async (path, request) => {
+      if (path.startsWith(dailyPath)) return answer({ machine: two, botId: thisBot, daily: null });
+      if (request?.method === 'POST') return change(path, JSON.parse(request.body));
+      assert.equal(path, `${schedulesPath}?${new URLSearchParams({ machine: two, botId: thisBot })}`);
+      return read ? read() : answer({ machine: two, botId: thisBot, schedules, clock: machineClock });
+    },
+  });
+  await settle();
+  await buttonNamed(view.root, 'Bot settings').click();
+  await settle();
+  return view;
+}
+const panelOf = (root) => ofClass(root, 'schedules')[0];
+const keyed = (root, key) => all(root).find((n) => n.getAttribute?.('data-key') === key);
+// Whether the field `key` shows: it is there, and nothing around it is hidden.
+const shown = (root, key) => {
+  const field = keyed(root, key);
+  return !!field && !all(root).some((node) => node.hidden && all(node).includes(field));
+};
+const scheduleReads = (calls) => calls.filter(([path, method]) => path.startsWith(`${schedulesPath}?`) && method === 'GET').length;
+const type = async (root, key, value) => {
+  const field = keyed(root, key);
+  field.value = value;
+  await field.fire(field.tagName === 'SELECT' ? 'change' : 'input');
+};
+
+test('a bot’s schedules list each rule in words, its work’s first line, its next run on the machine clock, skips and errors', async (t) => {
+  const view = await openSchedules(t);
+  const panel = panelOf(view.root);
+  const text = view.root.textContent;
+  assert.ok(text.indexOf('Scheduled work') < text.indexOf('Schedules'), 'below the daily work');
+  assert.ok(text.indexOf('Schedules') < text.indexOf('Delete bot…'));
+  const rows = ofClass(panel, 'schedule');
+  assert.equal(rows.length, 3);
+  assert.match(rows[0].textContent, /^Every month on day 1 from 2027-01-01 at 09:00/);
+  assert.match(rows[0].textContent, /Check the payroll\./);
+  assert.doesNotMatch(rows[0].textContent, /Then report/, 'only the first line of the work');
+  assert.match(rows[0].textContent, /Next: Sun 2027-03-14 01:30/, 'on the run’s own offset');
+  assert.match(rows[1].textContent, /^Every 15 min, 09:00–18:00Check the inbox\./);
+  assert.match(rows[1].textContent, /Next: Sun 2027-03-21 01:30/, 'on the clock’s offset when the run names none');
+  assert.match(rows[1].textContent, /Runs skipped: 2\. Last: the previous run was still working/);
+  assert.match(rows[1].textContent, /Stopped: could not save private bot assignment/);
+  assert.match(rows[2].textContent, /can’t show the schedule “future”/, 'a newer kind is named, never dropped');
+  assert.deepEqual(rows.map((row) => [buttonNamed(row, 'Edit schedule') !== undefined, buttonNamed(row, 'Remove schedule…') !== undefined]),
+    [[true, true], [true, true], [false, true]]);
+  assert.ok(buttonNamed(panel, 'Add schedule'), 'fewer than 8');
+  assert.doesNotMatch(panel.textContent, /most schedules/);
+  delete globalThis.document; delete globalThis.Node;
+
+  // Eight, the one it can't read included, is as many as a bot can have.
+  const eight = [...listedSchedules(), ...[1, 2, 3, 4, 5].map((n) => ({ ...often, key: `often-${n}`, next: [], skipped: [], error: null }))];
+  const full = await openSchedules(t, { schedules: eight });
+  assert.equal(buttonNamed(panelOf(full.root), 'Add schedule'), undefined);
+  assert.match(panelOf(full.root).textContent, /This bot has the most schedules it can have \(8\)\./);
+});
+
+test('editing a schedule and saving it unchanged sends it back exactly as it was read', async (t) => {
+  const sent = [];
+  const view = await openSchedules(t, { change: (path, body) => {
+    assert.equal(path, schedulesPath);
+    sent.push(body);
+    return answer({ machine: body.machine, botId: body.botId, schedule: { ...body.schedule, next: [], skipped: [], error: null } });
+  } });
+  const reads = scheduleReads(view.calls);
+  for (const [at, schedule] of [[0, payday], [1, often]]) {
+    await buttonNamed(ofClass(panelOf(view.root), 'schedule')[at], 'Edit schedule').click();
+    const panel = panelOf(view.root);
+    assert.match(panel.textContent, new RegExp(`Key: ${schedule.key}`));
+    assert.equal(shown(panel, 'schedule-name'), false, 'a saved schedule keeps its key');
+    assert.equal(keyed(panel, 'schedule-text').value, schedule.text);
+    assert.equal(keyed(panel, 'schedule-kind').value, schedule.rule.kind);
+    await buttonNamed(panel, 'Save schedule').click();
+    await settle();
+    assert.deepEqual(sent.at(-1), { machine: two, botId: thisBot, schedule });
+    assert.equal(ofClass(panelOf(view.root), 'schedule').length, 3, 'the editor closes once saved');
+  }
+  assert.equal(scheduleReads(view.calls), reads + 2, 'the list is read again after each change');
+  // The interval of whole hours is edited in hours and sent in minutes.
+  await buttonNamed(ofClass(panelOf(view.root), 'schedule')[1], 'Edit schedule').click();
+  const panel = panelOf(view.root);
+  assert.equal(keyed(panel, 'schedule-every').value, '15');
+  assert.equal(keyed(panel, 'schedule-unit').value, 'minutes');
+  await type(panel, 'schedule-unit', 'hours');
+  await type(panel, 'schedule-every', '200');
+  assert.match(panel.textContent, /Not valid yet: every must be 1 to 168 hours/);
+  assert.equal(buttonNamed(panel, 'Save schedule').disabled, true);
+  await type(panel, 'schedule-every', '2');
+  await buttonNamed(panel, 'Save schedule').click();
+  assert.deepEqual(sent.at(-1).schedule.rule, { ...often.rule, every: 120 });
+});
+
+test('Add makes a schedule of the chosen kind’s fields only, and a refusal keeps the editor with the server’s reason', async (t) => {
+  const sent = [];
+  const view = await openSchedules(t, { change: (path, body) => {
+    assert.equal(path, schedulesPath);
+    sent.push(body);
+    if (sent.length === 1) return answer({ error: 'every must be 5 to 10080 minutes' });
+    return answer({ machine: body.machine, botId: body.botId, schedule: { ...body.schedule, next: [], skipped: [], error: null } });
+  } });
+  await buttonNamed(panelOf(view.root), 'Add schedule').click();
+  const panel = panelOf(view.root);
+  assert.match(panel.textContent, /New schedule/);
+  assert.equal(buttonNamed(panel, 'Save schedule').disabled, true, 'nothing to do yet');
+  await type(panel, 'schedule-name', 'Morning review');
+  assert.match(panel.textContent, /Key: morning-review/);
+  await type(panel, 'schedule-text', 'Review the notes.');
+  await type(panel, 'schedule-every', '4');
+  await buttonNamed(panel, 'Save schedule').click();
+  await settle();
+  assert.deepEqual(sent[0], { machine: two, botId: thisBot,
+    schedule: { key: 'morning-review', text: 'Review the notes.', rule: { kind: 'interval', every: 4 } } });
+  assert.match(panelOf(view.root).textContent, /The server refused the change\.every must be 5 to 10080 minutes/);
+  assert.equal(keyed(panelOf(view.root), 'schedule-text').value, 'Review the notes.', 'the editor stays as typed');
+
+  // Only the chosen kind's fields show, and go.
+  await type(panel, 'schedule-kind', 'times');
+  assert.equal(shown(panel, 'schedule-every'), false);
+  await type(panel, 'schedule-times', '09:00, 18:00');
+  for (const name of ['Sat', 'Sun']) await buttonNamed(panel, name).click();
+  await buttonNamed(panel, 'Save schedule').click();
+  await settle();
+  assert.deepEqual(sent[1].schedule, { key: 'morning-review', text: 'Review the notes.',
+    rule: { kind: 'times', times: ['09:00', '18:00'], days: [1, 2, 3, 4, 5] } });
+  assert.equal(keyed(panelOf(view.root), 'schedule-text'), undefined, 'saved: the list is back');
+
+  // A monthly rule on a weekday, every 3 months from a date.
+  await buttonNamed(panelOf(view.root), 'Add schedule').click();
+  const monthly = panelOf(view.root);
+  await type(monthly, 'schedule-text', 'Close the month.');
+  await type(monthly, 'schedule-kind', 'monthly');
+  assert.equal(shown(monthly, 'schedule-date'), false, 'every month needs no date');
+  await type(monthly, 'schedule-on', 'nth');
+  await type(monthly, 'schedule-nth', '-1');
+  await type(monthly, 'schedule-weekday', '5');
+  await type(monthly, 'schedule-times', '17:00');
+  await type(monthly, 'schedule-every', '3');
+  assert.equal(shown(monthly, 'schedule-date'), true, 'every 3 months counts from a date');
+  await type(monthly, 'schedule-date', '2027-01-01');
+  await buttonNamed(monthly, 'Save schedule').click();
+  assert.deepEqual(sent[2].schedule, { key: 'schedule-1', text: 'Close the month.',
+    rule: { kind: 'monthly', on: { nth: -1, weekday: 5 }, times: ['17:00'], every: 3, from: '2027-01-01' } });
+});
+
+test('Remove asks first, then removes that schedule and reads the list again', async (t) => {
+  const sent = [];
+  const view = await openSchedules(t, { change: (path, body) => {
+    assert.equal(path, removalPath);
+    sent.push(body);
+    return answer({ machine: body.machine, botId: body.botId, key: body.key, removed: true });
+  } });
+  const reads = scheduleReads(view.calls);
+  const row = () => ofClass(panelOf(view.root), 'schedule')[2];
+  await buttonNamed(row(), 'Remove schedule…').click();
+  assert.match(row().textContent, /Remove the schedule “future”\?/);
+  assert.match(row().textContent, /It stops running on Two\. Work it already queued stays in the bot’s list\./);
+  await buttonNamed(row(), 'Cancel').click();
+  assert.equal(sent.length, 0, 'asking and cancelling send nothing');
+  assert.equal(buttonNamed(row(), 'Remove'), undefined);
+  await buttonNamed(row(), 'Remove schedule…').click();
+  await buttonNamed(row(), 'Remove').click();
+  await settle();
+  assert.deepEqual(sent, [{ machine: two, botId: thisBot, key: 'future' }]);
+  assert.equal(scheduleReads(view.calls), reads + 1);
+});
+
+test('a server without schedules shows no Schedules section', async (t) => {
+  const view = await openSchedules(t, { read: () => answer({ error: 'private bot schedules are not available on this connection' }, 501) });
+  assert.equal(panelOf(view.root).hidden, true);
+  assert.equal(buttonNamed(view.root, 'Add schedule'), undefined);
+  assert.match(view.root.textContent, /Scheduled work/, 'the daily work stays');
+});
+
+test('each kind of schedule reads as one line, in English and in Spanish, as the desktop says it', () => {
+  const spanish = JSON.parse(readFileSync(new URL('../../../core/locales/es.json', import.meta.url), 'utf8'));
+  const said = (catalog) => (rule) => app.scheduleSummary(rule, (name) => catalog[`phone.bots.${name}`], (key) => catalog[`bots.schedules.${key}`]);
+  const english = said(botCatalog);
+  const all = [0, 1, 2, 3, 4, 5, 6];
+  for (const [rule, text] of [
+    [{ kind: 'interval', every: 15, window: { from: '09:00', to: '18:00' }, days: [1, 2, 3, 4, 5] }, 'Every 15 min, 09:00–18:00, Mon–Fri'],
+    [{ kind: 'interval', every: 120 }, 'Every 2 h'],
+    [{ kind: 'interval', every: 10, days: all }, 'Every 10 min'],
+    [{ kind: 'times', times: ['09:00', '18:00'] }, 'Every day at 09:00, 18:00'],
+    [{ kind: 'times', times: ['07:30'], days: [1, 3] }, 'Mon, Wed at 07:30'],
+    [{ kind: 'every_days', every: 15, from: '2026-12-01', times: ['09:00'] }, 'Every 15 days from 2026-12-01 at 09:00'],
+    [{ kind: 'every_days', every: 1, from: '2026-12-01', times: ['09:00'] }, 'Every day from 2026-12-01 at 09:00'],
+    [{ kind: 'weekly', every: 1, days: [1, 3], times: ['09:00'], from: '2026-12-01' }, 'Every week on Mon, Wed at 09:00'],
+    [{ kind: 'weekly', every: 2, days: [5], times: ['16:00'], from: '2026-12-04' }, 'Every 2 weeks on Fri from 2026-12-04 at 16:00'],
+    [{ kind: 'weekly', every: 1, days: all, times: ['09:00'], from: '2026-12-01' }, 'Every day at 09:00'],
+    [{ kind: 'weekly', every: 2, days: all, times: ['09:00'], from: '2026-12-01' }, 'Every day, every 2 weeks from 2026-12-01, at 09:00'],
+    [{ kind: 'monthly', on: { nth: 1, weekday: 1 }, times: ['10:00'] }, 'Monthly on the first Monday at 10:00'],
+    [{ kind: 'monthly', on: { day: 15 }, times: ['09:00'] }, 'Monthly on day 15 at 09:00'],
+    [{ kind: 'monthly', on: 'last', times: ['09:00'], every: 3, from: '2027-01-01' }, 'Every 3 months on the last day from 2027-01-01 at 09:00'],
+    [{ kind: 'monthly', on: { nth: -1, weekday: 5 }, times: ['17:00'] }, 'Monthly on the last Friday at 17:00'],
+    [{ kind: 'monthly', on: { day: 1 }, times: ['09:00'], every: 1, from: '2027-01-01' }, 'Every month on day 1 from 2027-01-01 at 09:00'],
+    [{ kind: 'random', window: { from: '10:00', to: '20:00' }, count: 3 }, '3 random times 10:00–20:00'],
+    [{ kind: 'random', window: { from: '10:00', to: '20:00' }, count: 1, days: [0, 6] }, '1 random time 10:00–20:00, Sat, Sun'],
+  ]) assert.equal(english(rule), text);
+  const inSpanish = said({ ...botCatalog, ...spanish });
+  assert.equal(inSpanish({ kind: 'interval', every: 15, window: { from: '09:00', to: '18:00' }, days: [1, 2, 3, 4, 5] }), 'Cada 15 min, 09:00–18:00, lun–vie');
+  assert.equal(inSpanish({ kind: 'times', times: ['07:30'], days: [1, 3] }), 'Lun, mié a las 07:30');
+  assert.equal(inSpanish({ kind: 'monthly', on: { nth: 1, weekday: 1 }, times: ['10:00'] }), 'Cada mes el primer lunes a las 10:00');
+  assert.equal(inSpanish({ kind: 'random', window: { from: '10:00', to: '20:00' }, count: 1 }), '1 vez al azar, 10:00–20:00');
+});
+
+test('the schedule editor sends back every valid rule of every kind exactly as it read it', () => {
+  const all = [0, 1, 2, 3, 4, 5, 6];
+  const window = { from: '08:30', to: '17:45' };
+  const rules = [];
+  for (const every of [5, 7, 60, 90, 120, 10080]) {
+    rules.push({ kind: 'interval', every }, { kind: 'interval', every, window }, { kind: 'interval', every, days: [3] },
+      { kind: 'interval', every, window, days: all });
+  }
+  for (const days of [undefined, [1, 5], all]) {
+    rules.push({ kind: 'times', times: ['00:00', '12:30', '23:59'], ...(days && { days }) },
+      { kind: 'random', window, count: 12, ...(days && { days }) });
+  }
+  for (const every of [1, 2, 365]) rules.push({ kind: 'every_days', every, from: '1970-01-01', times: ['06:00'] });
+  for (const every of [1, 4, 52]) {
+    rules.push({ kind: 'weekly', every, days: [0, 6], times: ['06:00', '18:00'], from: '2026-12-31' },
+      { kind: 'weekly', every, days: all, times: ['06:00'], from: '2026-12-31' });
+  }
+  for (const on of [{ day: 1 }, { day: 31 }, 'last', { nth: 1, weekday: 0 }, { nth: 4, weekday: 6 }, { nth: -1, weekday: 3 }]) {
+    rules.push({ kind: 'monthly', on, times: ['09:00'] });
+    for (const every of [1, 2, 12]) rules.push({ kind: 'monthly', on, times: ['09:00'], every, from: '2027-02-28' });
+  }
+  for (const rule of rules) assert.deepEqual(app.scheduleRule(app.scheduleForm(rule, '2026-12-14')), rule, JSON.stringify(rule));
+  // A new one: every 15 minutes, every day.
+  assert.deepEqual(app.scheduleRule(app.scheduleForm(null, '2026-12-14')), { kind: 'interval', every: 15 });
+});
+
+test('a new schedule’s key comes from its name, as the desktop makes it', () => {
+  assert.equal(app.scheduleKey('Revisión de la mañana', []), 'revision-de-la-manana');
+  assert.equal(app.scheduleKey('  Morning — review!  ', []), 'morning-review');
+  assert.equal(app.scheduleKey('Morning review', ['morning-review']), 'morning-review-2');
+  assert.equal(app.scheduleKey('', ['schedule-1']), 'schedule-2');
+  assert.equal(app.scheduleKey('a'.repeat(70), []), 'a'.repeat(64));
+  assert.equal(app.scheduleKey('a'.repeat(70), ['a'.repeat(64)]), `${'a'.repeat(62)}-2`);
+});
+
 const PNG = 'iVBORw0KGgo=';
 const pic = (mimeType = 'image/png', data = PNG) => ({ type: 'image', mimeType, data });
 
@@ -1891,7 +2154,7 @@ test('the client only reads the catalogs the host injects into it', async () => 
   // other family renders as "undefined" on the screen and no other test sees it.
   const { readFileSync } = await import('node:fs');
   const source = readFileSync(new URL('../app.js', import.meta.url), 'utf8');
-  const prefixes = ['phone.bots.', 'phone.ui.', 'bots.status.'];
+  const prefixes = ['phone.bots.', 'phone.ui.', 'bots.status.', 'bots.schedules.'];
   const exact = ['bots.title', 'bots.reload', 'bots.unavailable', 'bots.loading', 'bots.list_failed', 'bots.empty'];
   const literals = [...source.matchAll(/texts\[(['"])([^'"]+)\1\]/g)].map((match) => match[2]);
   assert.ok(literals.length > 0, 'the client reads its catalog by literal key');
