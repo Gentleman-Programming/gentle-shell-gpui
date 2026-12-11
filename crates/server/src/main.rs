@@ -50,6 +50,7 @@ mod push;
 mod role;
 mod rpc;
 mod saved;
+mod schedules;
 mod service;
 mod tailnet;
 #[cfg(unix)]

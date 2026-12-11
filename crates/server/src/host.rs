@@ -58,6 +58,7 @@ use crate::pairing::Pairing;
 use crate::paths::{self, Paths};
 use crate::role::Role;
 use crate::saved::{self, Saved};
+use crate::schedules;
 use crate::tailnet::{self, Tailscale};
 use crate::web;
 
@@ -1908,6 +1909,17 @@ impl Server {
                     bot.id
                 );
             }
+            for error in schedules::reconcile(
+                &self.paths,
+                &bot.id,
+                i64::try_from(clock.secs).unwrap_or(i64::MAX),
+                &activations::offset_at,
+                &mut queued,
+                &running,
+                &self.busy_assignment(&launching),
+            ) {
+                eprintln!("could not reconcile schedules for bot {}: {error}", bot.id);
+            }
         }
         for assignment in queued {
             if self.stopping() {
@@ -1926,6 +1938,30 @@ impl Server {
         move |assignment, session| {
             launching.contains_key(assignment)
                 || session.is_some_and(|id| self.state.lock().unwrap().available(id))
+        }
+    }
+
+    /// Why a schedule's latest assignment holds its next occurrence back: its
+    /// launch is in flight, or its live session works or waits for someone.
+    /// Called under the assignment lock.
+    fn busy_assignment<'a>(
+        &'a self,
+        launching: &'a HashMap<String, String>,
+    ) -> impl Fn(&str, Option<&str>) -> Option<&'static str> + 'a {
+        move |assignment, session| {
+            if launching.contains_key(assignment) {
+                return Some("the previous run was still starting");
+            }
+            let state = self.state.lock().unwrap();
+            let live = state
+                .sessions
+                .iter()
+                .find(|live| Some(live.id.as_str()) == session && live.available())?;
+            match live.activity {
+                Activity::Working => Some("the previous run was still working"),
+                Activity::Waiting => Some("the previous run was still waiting for someone"),
+                Activity::Idle | Activity::Error => None,
+            }
         }
     }
 
