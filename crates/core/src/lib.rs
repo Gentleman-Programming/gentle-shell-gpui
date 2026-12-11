@@ -67,6 +67,7 @@ pub mod sessions;
 pub mod setup;
 pub mod skill_source;
 pub mod system_open;
+pub mod tab_attention;
 pub mod text;
 pub mod theme_decorations;
 pub mod todo_view;

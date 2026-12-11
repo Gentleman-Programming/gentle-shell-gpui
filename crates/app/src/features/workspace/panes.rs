@@ -205,6 +205,7 @@ impl Workspace {
             title: SharedString::default(),
             running: false,
             needs_you: false,
+            done_unseen: false,
             todo: None,
             _subscriptions: subscriptions,
         };
@@ -505,6 +506,7 @@ impl Workspace {
             title: SharedString::default(),
             running: false,
             needs_you: false,
+            done_unseen: false,
             todo: None,
             _subscriptions: subscriptions,
         };
@@ -589,6 +591,7 @@ impl Workspace {
             title: SharedString::default(),
             running: false,
             needs_you: false,
+            done_unseen: false,
             todo: None,
             _subscriptions: Vec::new(),
         };

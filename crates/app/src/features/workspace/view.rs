@@ -6,6 +6,7 @@ use super::tab_panel::TabMenu;
 use super::*;
 use crate::shared::button::ActionButton;
 use crate::shared::language;
+use gentle_core::tab_attention::{TabStatus, tab_status};
 use gpui_kit::component::Selectable as _;
 
 impl Workspace {
@@ -62,10 +63,22 @@ impl Workspace {
             match self.panes.get(&id) {
                 Some(pane) if pane.needs_you => activity.needs_you += 1,
                 Some(pane) if pane.running => activity.working += 1,
+                Some(pane) if pane.done_unseen => activity.done += 1,
                 _ => {}
             }
         }
         activity
+    }
+
+    /// The pane on screen right now: the focused pane of the shown tab while
+    /// the window is active and no screen covers it. Seeing it clears its
+    /// "done, unseen" mark (issue #586).
+    pub(super) fn seen_pane(&self, window: &Window) -> Option<PaneId> {
+        if !window.is_window_active() || self.overlay.is_some() {
+            return None;
+        }
+        let space = self.space()?;
+        space.tabs.get(space.active)?.focused()
     }
 
     /// What the agents of the other workspaces do, for the workspace chip.
@@ -76,6 +89,7 @@ impl Workspace {
                 let activity = self.space_activity(space);
                 total.working += activity.working;
                 total.needs_you += activity.needs_you;
+                total.done += activity.done;
             }
         }
         total
@@ -106,6 +120,11 @@ impl Workspace {
             (
                 language::text(cx, "workspace.chip.working"),
                 Some(ui::accent()),
+            )
+        } else if elsewhere.done > 0 {
+            (
+                language::text(cx, "workspace.chip.done"),
+                Some(ui::success()),
             )
         } else {
             (language::text(cx, "workspace.chip.switch"), None)
@@ -227,6 +246,10 @@ impl Workspace {
                             .leaves()
                             .iter()
                             .any(|id| self.panes.get(id).is_some_and(|pane| pane.needs_you));
+                        let done_unseen = tab
+                            .leaves()
+                            .iter()
+                            .any(|id| self.panes.get(id).is_some_and(|pane| pane.done_unseen));
                         let asleep = self.tab_asleep(tab, cx);
                         let focused = tab.focused();
                         let saved = tab.state.saved_focused();
@@ -338,26 +361,37 @@ impl Workspace {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(if running {
-                                        ui::pulse(
+                                    .child(match tab_status(needs_you, running, done_unseen) {
+                                        // The same slot as the spinner: amber while
+                                        // an agent needs you, success when a run
+                                        // ended unseen (issue #586).
+                                        Some(TabStatus::NeedsYou) => div()
+                                            .size(rems(7. / 16.))
+                                            .rounded_full()
+                                            .bg(ui::warning())
+                                            .into_any_element(),
+                                        Some(TabStatus::Running) => ui::pulse(
                                             div()
                                                 .size(rems(7. / 16.))
                                                 .rounded_full()
                                                 .bg(ui::accent()),
                                         )
-                                        .into_any_element()
-                                    } else if kind == PaneKind::Agent {
-                                        div()
+                                        .into_any_element(),
+                                        Some(TabStatus::DoneUnseen) => div()
+                                            .size(rems(7. / 16.))
+                                            .rounded_full()
+                                            .bg(ui::success())
+                                            .into_any_element(),
+                                        None if kind == PaneKind::Agent => div()
                                             .text_size(rems(13. / 16.))
                                             .line_height(relative(1.))
                                             .text_color(icon_color)
                                             .child("❀")
-                                            .into_any_element()
-                                    } else {
-                                        Icon::new(kind.icon())
+                                            .into_any_element(),
+                                        None => Icon::new(kind.icon())
                                             .small()
                                             .text_color(icon_color)
-                                            .into_any_element()
+                                            .into_any_element(),
                                     }),
                             )
                             .child(
@@ -1397,6 +1431,174 @@ pub(super) mod tests {
             workspace,
             gpui_kit::VisualTestContext::from_window(window_handle, cx),
         )
+    }
+
+    /// Issue #586: a run that ends in a background tab leaves the "done,
+    /// unseen" mark on its tab and its workspace; focusing the tab clears it.
+    #[gpui::test]
+    fn a_run_ending_unseen_marks_the_tab_until_focus(cx: &mut TestAppContext) {
+        use crate::features::session::SessionEvent;
+
+        if isolated(
+            "features::workspace::view::tests::a_run_ending_unseen_marks_the_tab_until_focus",
+        ) {
+            return;
+        }
+        let (workspace, mut cx) = workspace_window(cx);
+        let (agent, session) = cx.update(|window, cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            cx.set_global(PaneFactories {
+                terminal: Some(Rc::new(|_, _, cx| PaneItem {
+                    kind: PaneKind::Terminal,
+                    view: cx.new(|_| Invisible).into(),
+                    focus: cx.focus_handle(),
+                    title: Rc::new(|_| "Terminal".into()),
+                    unsaved: None,
+                })),
+                ..Default::default()
+            });
+            workspace.update(cx, |ws, cx| {
+                let root = ws.root();
+                ws.open_tab(PaneKind::Agent, root.clone(), None, None, window, cx);
+                let agent = ws.focused_pane().unwrap();
+                let session = ws.active_session().unwrap();
+                // A terminal tab shows over the agent's: its pane is unseen.
+                ws.open_tab(PaneKind::Terminal, root, None, None, window, cx);
+                (agent, session)
+            })
+        });
+        cx.run_until_parked();
+
+        // The agent was running; its run ends while the terminal tab shows.
+        workspace.update(&mut cx, |ws, _| {
+            ws.panes.get_mut(&agent).unwrap().running = true
+        });
+        cx.update(|_, cx| session.update(cx, |_, cx| cx.emit(SessionEvent::ChromeChanged)));
+        cx.run_until_parked();
+        workspace.read_with(&cx, |ws, cx| {
+            assert!(ws.panes[&agent].done_unseen, "the run ended unseen");
+            assert_eq!(ws.space_activity(&ws.spaces[0]).done, 1);
+            let tabs = ws.sidebar_tabs(0, cx);
+            let entry = tabs.iter().find(|t| t.pane == Some(agent)).unwrap();
+            assert!(entry.done_unseen, "the tab carries the mark");
+        });
+
+        // Focusing the agent's tab draws it: the mark clears.
+        cx.update(|window, cx| {
+            window.activate_window();
+            workspace.update(cx, |ws, cx| ws.activate(0, window, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        workspace.read_with(&cx, |ws, _| {
+            assert!(!ws.panes[&agent].done_unseen, "seen: the mark goes");
+            assert_eq!(ws.space_activity(&ws.spaces[0]).done, 0);
+        });
+    }
+
+    /// Issue #586: a run that ends in the focused pane of the active window
+    /// leaves no mark once the window draws.
+    #[gpui::test]
+    fn a_run_ending_in_the_shown_pane_leaves_no_dot(cx: &mut TestAppContext) {
+        use crate::features::session::SessionEvent;
+
+        if isolated(
+            "features::workspace::view::tests::a_run_ending_in_the_shown_pane_leaves_no_dot",
+        ) {
+            return;
+        }
+        let (workspace, mut cx) = workspace_window(cx);
+        let (agent, session) = cx.update(|window, cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            workspace.update(cx, |ws, cx| {
+                let root = ws.root();
+                ws.open_tab(PaneKind::Agent, root, None, None, window, cx);
+                (ws.focused_pane().unwrap(), ws.active_session().unwrap())
+            })
+        });
+        cx.run_until_parked();
+
+        // The shown agent was running; its run ends while it is on screen.
+        workspace.update(&mut cx, |ws, _| {
+            ws.panes.get_mut(&agent).unwrap().running = true
+        });
+        cx.update(|_, cx| session.update(cx, |_, cx| cx.emit(SessionEvent::ChromeChanged)));
+        cx.run_until_parked();
+        cx.update(|window, _| {
+            window.activate_window();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        workspace.read_with(&cx, |ws, _| {
+            assert!(!ws.panes[&agent].done_unseen, "the pane was seen");
+            assert_eq!(ws.space_activity(&ws.spaces[0]).done, 0);
+        });
+    }
+
+    /// A workspace counts each pane once, by its first state: an agent that
+    /// needs you isn't also working or finished, a working one isn't also
+    /// finished (issue #586 keeps the `needs_you`/`working` rule).
+    #[gpui::test]
+    fn workspace_activity_counts_each_pane_by_its_first_state(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = workspace_window(cx);
+        cx.run_until_parked();
+        workspace.update(&mut cx, |ws, cx| {
+            for (id, (needs_you, running, done_unseen)) in [
+                (true, true, true),
+                (false, true, true),
+                (false, false, true),
+                (false, false, false),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let id = id + 1;
+                ws.panes.insert(
+                    id,
+                    Pane {
+                        item: PaneItem {
+                            kind: PaneKind::Terminal,
+                            view: cx.new(|_| Invisible).into(),
+                            focus: cx.focus_handle(),
+                            title: Rc::new(|_| "Pane".into()),
+                            unsaved: None,
+                        },
+                        session: None,
+                        cwd: std::env::temp_dir(),
+                        path: None,
+                        session_file: None,
+                        conversation: 0,
+                        title: "Pane".into(),
+                        running,
+                        needs_you,
+                        done_unseen,
+                        todo: None,
+                        _subscriptions: Vec::new(),
+                    },
+                );
+                ws.spaces[0].tabs.push(Tab {
+                    id,
+                    pinned: false,
+                    state: TabState::Built {
+                        tree: PaneTree::Leaf(id),
+                        focused: id,
+                        zoomed: false,
+                    },
+                });
+            }
+            let activity = ws.space_activity(&ws.spaces[0]);
+            assert_eq!(activity.needs_you, 1);
+            assert_eq!(activity.working, 1);
+            assert_eq!(activity.done, 1);
+        });
     }
 
     #[cfg(unix)]
@@ -2588,6 +2790,7 @@ exec /bin/cat >/dev/null
                                 title: "Terminal".into(),
                                 running: false,
                                 needs_you: false,
+                                done_unseen: false,
                                 todo: None,
                                 _subscriptions: Vec::new(),
                             },
