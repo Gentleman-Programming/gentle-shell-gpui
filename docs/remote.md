@@ -541,6 +541,46 @@ ssh host gentle-shell-server rpc <id>       # the same from another machine
 
 End of input (once the commands sent have their responses), and on Unix Ctrl+C or SIGTERM, detach and exit with 0: the agent runs on (on Windows Ctrl+C ends it at once, see the Windows notes above). If the session ends (closed, its agent stopped, the server stopped), `rpc` says so on stderr and exits with 1. It never starts an agent of its own and never opens the session's file. Not done: Gentle Shell using the server by itself, or the server opening terminal panes (tmux, herdr).
 
+### Private bots
+
+The machine's owner, or an agent they ask, manages its private bots with `bot`, on the machine itself or over SSH:
+
+```sh
+gentle-shell-server bot list                                  # ID  NAME  CWD of each bot, or "no bots"
+gentle-shell-server bot create --name Notes --cwd /srv/notes --instructions "Summarize notes."
+gentle-shell-server bot create --name Notes --cwd /srv/notes --instructions-file - < brief.md
+gentle-shell-server bot delete <bot> --yes                    # "deleted bot <bot>"
+gentle-shell-server bot assign <bot> --text "Check the inbox." [--submission-id <id>] [--start]
+gentle-shell-server bot assignments <bot>                     # ID  STATE  first line of the text
+gentle-shell-server bot start <bot> <assignment>              # start queued work in a new session
+gentle-shell-server bot status <bot> <assignment>             # ID  STATE  [session …] [why]
+gentle-shell-server bot daily <bot>                           # the daily rule, or "no daily rule"
+gentle-shell-server bot daily <bot> --text "Review." --time 09:30 --days 1,2,3,4,5
+gentle-shell-server bot daily <bot> --off                     # "daily rule off"; queued work stays
+gentle-shell-server bot schedule list <bot>                   # KEY  RULE  next …  first line, or "no schedules"
+gentle-shell-server bot schedule set <bot> --key morning --text "Review the notes." --at 08:30,13:00 --days 1,2,3,4,5
+gentle-shell-server bot schedule set <bot> --key often --text-file - --every 30m --from 09:00 --to 17:00 < check.md
+gentle-shell-server bot schedule set <bot> --key report --text "Report." --monthly last-fri --at 17:00
+gentle-shell-server bot schedule set <bot> --key raw --text "Go." --rule '{"kind":"interval","every":90}'
+gentle-shell-server bot schedule remove <bot> <key>           # "removed schedule <key>"; queued work stays
+gentle-shell-server bot event <bot> --work-key upstream --occurrence-id rev-1a2b3c4d5e6f --text "Review the change."
+```
+
+Each command joins the running server as `list` does (with none it fails and starts none) and sends the request the app sends, refused before it goes out by the same checks (a name of up to 128 bytes, instructions and texts of up to 8192, `--time` as `HH:MM`, `--days` weekdays 0 = Sunday … 6, ascending, only with `--time`). The command checks that `--cwd` is absolute; the server then checks that the folder exists on its machine. A server older than the command that doesn't offer an operation in its `hello` is named in the error: restart it. `--instructions-file` and `--text-file` read a file, or stdin with `-`. The values of `--instructions` and `--text` are in the command line, which other accounts on the machine can see in the process list (`ps`) while it runs: for anything private, use `--instructions-file -` or `--text-file -` and pipe it in. `create` prints `created bot <id>`; `assign` prints `queued assignment <id> (submission <submission id>)`, or, when that submission id was already used for work that started, `assignment <id> (submission <submission id>): <state> …` with how its run stands. Without `--submission-id` it makes a random one (`cli-` and 32 hex digits); running it again with that id returns the same assignment instead of recording the work twice. When it can't tell whether the work was recorded (no answer, say), the error names the id to retry with; when the server refuses it (an unknown bot, a text too long), nothing was recorded and the error is the server's reason. `--start` prints `queued assignment <id> (submission <submission id>)` first, then sends one start and prints its run. If the start fails, the work stays recorded: it exits with 1 and the error names the assignment and the submission. When the server refused the start, it did not start, and the error says to start it with `bot start <bot> <assignment>`, or to run the same `assign` again with `--submission-id <id> --start`; when no answer came (the connection closed, the time ran out), it may have started, and the error says to check with `bot status <bot> <assignment>` before starting it again. Without `--start`, a recorded submission always ends with exit code 0: if reading how its run stands fails afterwards, it prints `queued assignment …` and a note on stderr. `event` hands the bot one occurrence of work that something on the machine noticed, such as a script that runs `git fetch` and finds a new commit: the server records it once under `activation:<work key>:<occurrence id>`, however often the same pair is sent, even across restarts and with other text, and starts it the first time. It prints the same as `assign`. Both ids take 1 to 64 ASCII letters, digits, dots, underscores or hyphens, so a commit makes a good occurrence (`rev-` and its first 12 hex digits). A watcher that only runs `event` when something changed opens no session when nothing did. `delete` asks for `--yes`, as the app asks before deleting; without it nothing is sent. `daily` with `--text` keeps the rule's key, as the app does, and without `--time` the rule runs at 00:00 UTC. With `--json`, each prints the server's answer as one JSON value on stdout (`bots`, `bot_created`, `bot_deleted`, `bot_assignment_submitted`, `bot_assignments`, `bot_assignment_run`, `bot_activation_daily`, `bot_schedules`, `bot_schedule`, `bot_schedule_removed`, `bot_activation_queued`; `assign --start` prints both answers in an array, and when its start fails, only the `bot_assignment_submitted` answer, with the error on stderr and exit code 1). Errors go to stderr as `gentle-shell-server: …` with exit code 1.
+
+`schedule` keeps a bot's schedules, up to 8 beside the daily rule, each with its own key and text, as the app does (the server needs `botSchedules` in its `hello`). `schedule set` adds one, or replaces the one with that `--key`; its rule is exactly one of `--rule <json>` or `--rule-file <path|->`, the relay's rule JSON ([`integrations.md`](integrations.md), private bot schedules), or one shortcut that builds the same JSON:
+
+| Shortcut | Rule |
+| --- | --- |
+| `--every <N>m\|<N>h [--from HH:MM --to HH:MM] [--days 0-6,…]` | `interval`: every N minutes (5 to 10080) from midnight, or from `--from` to `--to` |
+| `--at HH:MM,… [--days 0-6,…]` | `times`: at those times, ascending |
+| `--every-days <N> --start YYYY-MM-DD --at HH:MM,…` | `every_days`: every N days from that date |
+| `--weekly <N> --days 0-6,… --start YYYY-MM-DD --at HH:MM,…` | `weekly`: those weekdays, every N weeks counted from that date's week |
+| `--monthly <day> [--months <N> --start YYYY-MM-DD] --at HH:MM,…` | `monthly`: `<day>` is 1 to 31 (the month's last day when it is shorter), `last`, or `first`, `second`, `third`, `fourth` or `last` and a weekday, like `first-mon` or `last-fri`; with `--months`, every N months from that date |
+| `--random <N> --from HH:MM --to HH:MM [--days 0-6,…]` | `random`: N distinct times a day in the window |
+
+Times are the machine's own clock; weekdays go from 0 (Sunday) to 6. Two rule sources, an option the shortcut doesn't take or needs and lacks, or `-` (stdin) for both the text and the rule are refused with the usage before anything is read. The rule is checked before it is sent with the relay's own rule check, and refused with its reason (`every must be 5 to 10080 minutes`, say); a ninth schedule is the server's to refuse. A new schedule, or a new rule, never runs at once: it starts from now. `schedule list` prints a line per schedule: its key, its rule in words (`every 2h 09:00-17:00 on days 1,2`, `at 08:30,13:00`, `every 15 days from 2026-12-01 at 09:00`, `monthly on last-fri at 17:00`, `3 random times 09:00-12:00`…), its next 3 runs (`YYYY-MM-DD HH:MM` on the machine's clock) and its text's first line; under it, `  skipped <n>, latest <time>: <why>` when runs were skipped because the previous one was still at work, and `  error since <time>: <why>` while an error stops it. `schedule set` prints the line of the schedule it saved, and `schedule remove` prints `removed schedule <key>` (an unknown key is `private bot schedule not found`). With `--json` they print `bot_schedules`, `bot_schedule` and `bot_schedule_removed` as the server sent them, even a schedule this version can't read (a newer server's rule, say). Without `--json`, `schedule list` shows such a schedule as `<key>  can't be shown here; --json prints it` (with why on stderr), shows the others, and exits with 1; `schedule set`, whose schedule is saved anyway, prints `saved schedule <key>` and a note on stderr, and exits with 0.
+
 ## Security in one table
 
 | Question | Answer |

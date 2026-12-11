@@ -58,6 +58,7 @@ use crate::pairing::Pairing;
 use crate::paths::{self, Paths};
 use crate::role::Role;
 use crate::saved::{self, Saved};
+use crate::schedules;
 use crate::tailnet::{self, Tailscale};
 use crate::web;
 
@@ -264,6 +265,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
             ..State::default()
         }),
         assignment_writes: Mutex::default(),
+        schedule_halts: Mutex::default(),
         counter: AtomicU64::new(0),
         pairing: Mutex::new(Pairing::load(&paths.dir, hello(has_terminals))),
         tailnet: Mutex::new(Tailnet {
@@ -429,6 +431,9 @@ struct Server {
     /// Serialize assignment and reply writes and consistent reply reads without session state.
     /// It holds the assignments whose launch is in flight, by their reserved session id.
     assignment_writes: Mutex<HashMap<String, String>>,
+    /// What stops bot schedules where saving it failed; locked after
+    /// `assignment_writes`.
+    schedule_halts: Mutex<schedules::Halts>,
     /// Numbers clients and attachments; sessions have saved ids.
     counter: AtomicU64,
     /// Its pairing host, for devices that pair with a code.
@@ -1516,6 +1521,7 @@ impl Server {
             hello["botAssignmentReplies"] = json!(true);
             hello["botAssignmentRuns"] = json!(true);
             hello["botActivations"] = json!(true);
+            hello["botSchedules"] = json!(true);
             hello["botDelete"] = json!(true);
             if self.state.lock().unwrap().has_idle_worker() {
                 hello["idleTimeout"] = json!(true);
@@ -1908,6 +1914,20 @@ impl Server {
                     bot.id
                 );
             }
+            for error in schedules::reconcile(
+                &self.paths,
+                &bot.id,
+                i64::try_from(clock.secs).unwrap_or(i64::MAX),
+                &activations::offset_at,
+                &mut queued,
+                schedules::Host {
+                    running: &running,
+                    busy: &self.busy_assignment(&launching),
+                    halts: &mut self.schedule_halts.lock().unwrap(),
+                },
+            ) {
+                eprintln!("could not reconcile schedules for bot {}: {error}", bot.id);
+            }
         }
         for assignment in queued {
             if self.stopping() {
@@ -1926,6 +1946,30 @@ impl Server {
         move |assignment, session| {
             launching.contains_key(assignment)
                 || session.is_some_and(|id| self.state.lock().unwrap().available(id))
+        }
+    }
+
+    /// Why a schedule's latest assignment holds its next occurrence back: its
+    /// launch is in flight, or its live session works or waits for someone.
+    /// Called under the assignment lock.
+    fn busy_assignment<'a>(
+        &'a self,
+        launching: &'a HashMap<String, String>,
+    ) -> impl Fn(&str, Option<&str>) -> Option<&'static str> + 'a {
+        move |assignment, session| {
+            if launching.contains_key(assignment) {
+                return Some("the previous run was still starting");
+            }
+            let state = self.state.lock().unwrap();
+            let live = state
+                .sessions
+                .iter()
+                .find(|live| Some(live.id.as_str()) == session && live.available())?;
+            match live.activity {
+                Activity::Working => Some("the previous run was still working"),
+                Activity::Waiting => Some("the previous run was still waiting for someone"),
+                Activity::Idle | Activity::Error => None,
+            }
         }
     }
 
@@ -2078,6 +2122,7 @@ impl Server {
                         "could not list the state folder to clean up deleted private bot {bot_id}: {error:#}"
                     ),
                 }
+                self.schedule_halts.lock().unwrap().forget_bot(&bot_id);
                 Ok(Some(wire::bot_deleted(&id, &bot_id)))
             }
             DeviceMessage::BotActivationDailySet { id, bot_id, daily } => {
@@ -2127,6 +2172,64 @@ impl Server {
                 self.start_activated(&bot_id, &assignment.id);
                 Ok(Some(
                     json!({"type":"bot_activation_queued", "id":id, "assignment":assignment}),
+                ))
+            }
+            DeviceMessage::BotScheduleList { id, bot_id } => {
+                owner("read private bot schedules")?;
+                let entries = {
+                    let _write = self.assignment_writes.lock().unwrap();
+                    let mut entries = schedules::list(&self.paths, &bot_id)?;
+                    let halts = self.schedule_halts.lock().unwrap();
+                    for entry in &mut entries {
+                        halts.show(&bot_id, entry);
+                    }
+                    entries
+                };
+                // Their next runs and the machine's clock, as it reads them now.
+                let clock = activations::Clock::now();
+                let now = i64::try_from(clock.secs).unwrap_or(i64::MAX);
+                let shown: Vec<Value> = entries
+                    .iter()
+                    .map(|entry| entry.wire(&bot_id, now, &activations::offset_at))
+                    .collect();
+                Ok(Some(
+                    json!({"type":"bot_schedules", "id":id, "botId":bot_id, "schedules":shown,
+                        "clock":clock.wire()}),
+                ))
+            }
+            DeviceMessage::BotScheduleSet {
+                id,
+                bot_id,
+                schedule,
+            } => {
+                owner("configure private bot schedules")?;
+                let now = i64::try_from(activations::Clock::now().secs).unwrap_or(i64::MAX);
+                let entry = {
+                    let _write = self.assignment_writes.lock().unwrap();
+                    let (mut entry, restarted) =
+                        schedules::set(&self.paths, &bot_id, schedule, now)?;
+                    let mut halts = self.schedule_halts.lock().unwrap();
+                    // A new rule starts over; a new text alone keeps what stops it.
+                    if restarted {
+                        halts.forget(&bot_id, &entry.schedule.key);
+                    }
+                    halts.show(&bot_id, &mut entry);
+                    entry
+                };
+                let shown = entry.wire(&bot_id, now, &activations::offset_at);
+                Ok(Some(
+                    json!({"type":"bot_schedule", "id":id, "botId":bot_id, "schedule":shown}),
+                ))
+            }
+            DeviceMessage::BotScheduleRemove { id, bot_id, key } => {
+                owner("remove a private bot schedule")?;
+                {
+                    let _write = self.assignment_writes.lock().unwrap();
+                    schedules::remove(&self.paths, &bot_id, &key)?;
+                    self.schedule_halts.lock().unwrap().forget(&bot_id, &key);
+                }
+                Ok(Some(
+                    json!({"type":"bot_schedule_removed", "id":id, "botId":bot_id, "key":key}),
                 ))
             }
             DeviceMessage::BotAssignmentSubmit {
@@ -4115,6 +4218,7 @@ mod tests {
         Arc::new(Server {
             state: Mutex::default(),
             assignment_writes: Mutex::default(),
+            schedule_halts: Mutex::default(),
             counter: AtomicU64::default(),
             pairing: Mutex::new(Pairing::load(&paths.dir, hello(terminals.is_some()))),
             tailnet: Mutex::new(Tailnet {
@@ -4305,6 +4409,310 @@ mod tests {
         }
         let (client, hello, task) = join(&server, Via::Tailnet { owner: true });
         assert_eq!(hello["botActivations"], true);
+        drop(client);
+        task.join().unwrap();
+    }
+
+    /// The host's own overlap answer, through a schedule's pass: its last
+    /// run's launch in flight, or its session working or waiting, skips the
+    /// next run with the reason; a session at rest doesn't.
+    #[cfg(unix)]
+    #[test]
+    fn a_schedule_skips_while_its_last_run_starts_works_or_waits_but_not_at_rest() {
+        const SESSION: &str = "abcdef0123456789";
+        let server = test_server("schedules-busy", None);
+        let _ = std::fs::remove_dir_all(&server.paths.dir);
+        server.paths.create().unwrap();
+        let spec = pi_rpc::remote::relay::BotSpec {
+            name: "Notes".into(),
+            instructions: "Summarize notes.".into(),
+            cwd: server.paths.dir.to_str().unwrap().into(),
+        };
+        let bot = crate::bots::create(&server.paths.bots(), spec).unwrap().id;
+        let hourly =
+            json!({"key":"often", "text":"Check.", "rule":{"kind":"interval", "every":60}});
+        let start = 1_800_000_000 / 3600 * 3600;
+        let schedule = pi_rpc::remote::schedule::BotSchedule::parse(&hourly).unwrap();
+        schedules::set(&server.paths, &bot, schedule, start).unwrap();
+        // The schedule's last run, delivered to a session the host lists.
+        let history = server.paths.bot_assignments(&bot);
+        let last = activations::queue(&history, &bot, "often", "at-1", "Check.".into(), &|_, _| {
+            false
+        })
+        .unwrap();
+        let delivered = assignments::Run {
+            session_id: Some(SESSION.into()),
+            outcome: assignments::Outcome::Delivered,
+        };
+        assignments::save_run(&history, &last.id, &delivered).unwrap();
+        let saved = Saved {
+            id: SESSION.into(),
+            title: "Notes".into(),
+            cwd: String::new(),
+            session_file: None,
+            launch: None,
+            bot_id: Some(bot.clone()),
+            hibernated: true,
+        };
+        server.restore_hibernated(&saved, PathBuf::new(), None);
+        let session = |running: bool, asks: bool| {
+            let mut state = server.state.lock().unwrap();
+            let found = state.session(SESSION).unwrap();
+            found.running = running;
+            found.questions = if asks {
+                let question =
+                    json!({"id":"consent", "method":"confirm", "title":"Go?", "message":"Sure?"});
+                vec![serde_json::from_value(question).unwrap()]
+            } else {
+                Vec::new()
+            };
+            state.refresh(SESSION);
+        };
+        let pass = |hours: i64| {
+            let launching = server.assignment_writes.lock().unwrap();
+            let mut queued = Vec::new();
+            let errors = schedules::reconcile(
+                &server.paths,
+                &bot,
+                start + hours * 3600,
+                &|_| 0,
+                &mut queued,
+                schedules::Host {
+                    running: &server.running_assignment(&launching),
+                    busy: &server.busy_assignment(&launching),
+                    halts: &mut server.schedule_halts.lock().unwrap(),
+                },
+            );
+            assert_eq!(errors, Vec::<String>::new());
+            queued
+                .into_iter()
+                .map(|assignment| assignment.submission_id)
+                .collect::<Vec<_>>()
+        };
+        server
+            .assignment_writes
+            .lock()
+            .unwrap()
+            .insert(last.id.clone(), SESSION.into());
+        assert!(pass(1).is_empty());
+        server.assignment_writes.lock().unwrap().clear();
+        session(true, false);
+        assert!(pass(2).is_empty());
+        session(false, true);
+        assert!(pass(3).is_empty());
+        let entry = schedules::list(&server.paths, &bot).unwrap().remove(0);
+        let skipped: Vec<(i64, &str)> = entry
+            .skipped
+            .iter()
+            .map(|skip| (skip.at, skip.reason.as_str()))
+            .collect();
+        assert_eq!(
+            skipped,
+            [
+                (start + 3600, "the previous run was still starting"),
+                (start + 2 * 3600, "the previous run was still working"),
+                (
+                    start + 3 * 3600,
+                    "the previous run was still waiting for someone"
+                ),
+            ]
+        );
+        // At rest: the next one runs.
+        session(false, false);
+        let ran = format!("activation:often:at-{}", (start + 4 * 3600) / 60);
+        assert_eq!(pass(4), [ran]);
+        let _ = std::fs::remove_dir_all(&server.paths.dir);
+    }
+
+    /// A server whose bot's schedule `often` (hourly) was stopped by a pass
+    /// that could neither queue its run nor save what stopped it (its state
+    /// folder read-only), with the owner's connection; `None` as root, whom
+    /// a read-only folder doesn't stop.
+    #[cfg(unix)]
+    struct Halted {
+        server: Arc<Server>,
+        bot: String,
+        client: Option<Connection>,
+        task: Option<std::thread::JoinHandle<()>>,
+        /// What the schedule's `error` reads while it is halted.
+        halt: Value,
+    }
+
+    #[cfg(unix)]
+    impl Halted {
+        fn new(name: &str) -> Option<Self> {
+            use std::os::unix::fs::PermissionsExt as _;
+            // SAFETY: `geteuid` only reads the process's credentials.
+            if unsafe { libc::geteuid() } == 0 {
+                eprintln!("skipped: root writes to a read-only folder");
+                return None;
+            }
+            let server = test_server(name, None);
+            let _ = std::fs::remove_dir_all(&server.paths.dir);
+            server.paths.create().unwrap();
+            let spec = pi_rpc::remote::relay::BotSpec {
+                name: "Notes".into(),
+                instructions: "Summarize notes.".into(),
+                cwd: server.paths.dir.to_str().unwrap().into(),
+            };
+            let bot = crate::bots::create(&server.paths.bots(), spec).unwrap().id;
+            let (client, _, task) = join(&server, Via::Local);
+            let mut halted = Self {
+                server,
+                bot,
+                client: Some(client),
+                task: Some(task),
+                halt: Value::Null,
+            };
+            assert_eq!(halted.set("Check.", 60), Value::Null);
+            let mode = |mode| std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&halted.server.paths.dir, mode(0o500)).unwrap();
+            let now = i64::try_from(activations::Clock::now().secs).unwrap();
+            let errors = {
+                let launching = halted.server.assignment_writes.lock().unwrap();
+                let mut queued = Vec::new();
+                schedules::reconcile(
+                    &halted.server.paths,
+                    &halted.bot,
+                    now + 2 * 3600,
+                    &|_| 0,
+                    &mut queued,
+                    schedules::Host {
+                        running: &halted.server.running_assignment(&launching),
+                        busy: &halted.server.busy_assignment(&launching),
+                        halts: &mut halted.server.schedule_halts.lock().unwrap(),
+                    },
+                )
+            };
+            std::fs::set_permissions(&halted.server.paths.dir, mode(0o700)).unwrap();
+            assert_eq!(errors.len(), 2, "{errors:?}");
+            halted.halt = json!({"at": now + 2 * 3600,
+                "message": "could not save private bot assignment"});
+            assert_eq!(halted.listed(), halted.halt);
+            Some(halted)
+        }
+
+        fn ask(&self, request: Value) -> Value {
+            let client = self.client.as_ref().unwrap();
+            client.send(&request).unwrap();
+            plain::first_message(client, HELLO_DEADLINE).unwrap()
+        }
+
+        /// Set `often` with `text`, every `minutes`; the `error` answered.
+        fn set(&self, text: &str, minutes: u32) -> Value {
+            let schedule = json!({"key":"often", "text":text,
+                "rule":{"kind":"interval", "every":minutes}});
+            let answer = self.ask(json!({"type":"bot_schedule_set", "id":"set",
+                "botId":self.bot, "schedule":schedule}));
+            assert_eq!(answer["type"], "bot_schedule", "{answer}");
+            answer["schedule"]["error"].clone()
+        }
+
+        /// The `error` a list shows for `often`.
+        fn listed(&self) -> Value {
+            let answer =
+                self.ask(json!({"type":"bot_schedule_list", "id":"list", "botId":self.bot}));
+            assert_eq!(answer["schedules"][0]["key"], "often", "{answer}");
+            answer["schedules"][0]["error"].clone()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Halted {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt as _;
+            let writable = std::fs::Permissions::from_mode(0o700);
+            let _ = std::fs::set_permissions(&self.server.paths.dir, writable);
+            drop(self.client.take());
+            if let Some(task) = self.task.take() {
+                let _ = task.join();
+            }
+            let _ = std::fs::remove_dir_all(&self.server.paths.dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rule_changed_and_back_does_not_bring_back_an_old_unsaved_halt() {
+        let Some(halted) = Halted::new("halt-back") else {
+            return;
+        };
+        assert_eq!(halted.set("Check.", 30), Value::Null);
+        assert_eq!(halted.set("Check.", 60), Value::Null);
+        assert_eq!(halted.listed(), Value::Null);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_text_edit_keeps_an_unsaved_halt() {
+        let Some(halted) = Halted::new("halt-text") else {
+            return;
+        };
+        assert_eq!(halted.set("Check again.", 60), halted.halt);
+        assert_eq!(halted.listed(), halted.halt);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removing_a_schedule_forgets_its_unsaved_halt() {
+        let Some(halted) = Halted::new("halt-remove") else {
+            return;
+        };
+        let removed = halted.ask(json!({"type":"bot_schedule_remove", "id":"remove",
+            "botId":halted.bot, "key":"often"}));
+        assert_eq!(removed["type"], "bot_schedule_removed", "{removed}");
+        // Forgotten by the remove itself, before any set could forget it.
+        assert!(halted.server.schedule_halts.lock().unwrap().is_empty());
+        assert_eq!(halted.set("Check.", 60), Value::Null);
+        assert_eq!(halted.listed(), Value::Null);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deleting_a_bot_forgets_its_unsaved_halts() {
+        let Some(halted) = Halted::new("halt-delete") else {
+            return;
+        };
+        let deleted = halted.ask(json!({"type":"bot_delete", "id":"delete", "botId":halted.bot}));
+        assert_eq!(deleted["type"], "bot_deleted", "{deleted}");
+        assert!(halted.server.schedule_halts.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_bot_schedules_are_for_the_machine_owner() {
+        let server = test_server("schedules-via", None);
+        let bot = "1234567890abcdef";
+        let list = json!({"type":"bot_schedule_list", "id":"list", "botId":bot});
+        let set = json!({"type":"bot_schedule_set", "id":"set", "botId":bot,
+            "schedule":{"key":"often", "text":"Check.", "rule":{"kind":"interval", "every":5}}});
+        let remove = json!({"type":"bot_schedule_remove", "id":"remove", "botId":bot,
+            "key":"often"});
+        for (via, refusal) in [
+            (Via::Paired, "a paired device may not"),
+            (
+                Via::Tailnet { owner: false },
+                "only this machine's owner may",
+            ),
+        ] {
+            let (client, hello, task) = join(&server, via);
+            assert!(hello.get("botSchedules").is_none());
+            for (request, action) in [
+                (&list, "read private bot schedules"),
+                (&set, "configure private bot schedules"),
+                (&remove, "remove a private bot schedule"),
+            ] {
+                client.send(request).unwrap();
+                assert_eq!(
+                    plain::first_message(&client, HELLO_DEADLINE).unwrap(),
+                    json!({"type":"error", "id":request["id"], "message":format!("{refusal} {action}")})
+                );
+            }
+            drop(client);
+            task.join().unwrap();
+        }
+        let (client, hello, task) = join(&server, Via::Tailnet { owner: true });
+        assert_eq!(hello["botSchedules"], true);
         drop(client);
         task.join().unwrap();
     }
