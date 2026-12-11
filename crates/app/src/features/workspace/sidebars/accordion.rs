@@ -77,13 +77,15 @@ impl Workspace {
         // While grouped, each machine's sessions list in the sections
         // above; the section keeps its machine rows and their terminals.
         let machines = self.machines_section(grouped, cx);
-        if searching && matches == 0 && elsewhere.is_none() && machines.is_none() {
+        let bots = self.bots_sidebar(gentle_core::remote_machines::THIS_MACHINE, &query, cx);
+        if searching && matches == 0 && elsewhere.is_none() && machines.is_none() && bots.is_none()
+        {
             list = list.child(Self::quiet_row(
                 language::text(cx, "workspace.sidebar.no_match"),
                 0.,
             ));
         }
-        list = list.children(elsewhere).children(machines);
+        list = list.children(elsewhere).children(bots).children(machines);
         v_flex()
             .size_full()
             .pt_2()

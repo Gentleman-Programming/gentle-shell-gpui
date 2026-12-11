@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use gentle_core::notifications;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Icon, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -14,11 +15,14 @@ use super::SettingsView;
 use super::layout::{Tone, note, row, section, setting, switch};
 use crate::{
     features::alerts,
-    shared::{button::ActionButton, language},
+    shared::{button::ActionButton, language, ui},
 };
 
-/// Fits "Testing…"/"Probando…" plus the icon; rems follow interface size.
-const TEST_BUTTON_REMS: f32 = 120. / 16.;
+/// Fixed rem widths keep the joined control still when the tone label or
+/// interface size changes. The group adds 2 px padding and a 2 px gap.
+const TONE_ZONE_REMS: f32 = 128. / 16.;
+const TEST_ZONE_REMS: f32 = 28. / 16.;
+const JOINED_CONTROL_REMS: f32 = TONE_ZONE_REMS + TEST_ZONE_REMS + 6. / 16.;
 
 /// Key of the copy for each alert's switch.
 fn alert_hint_key(alert: notifications::Alert) -> &'static str {
@@ -27,6 +31,112 @@ fn alert_hint_key(alert: notifications::Alert) -> &'static str {
         notifications::Alert::NeedsYou => "settings.notifications.hint_needs_you",
         notifications::Alert::ContextHigh => "settings.notifications.hint_context_high",
     }
+}
+
+fn alert_sound_label(sound: notifications::AlertSound, cx: &Context<SettingsView>) -> String {
+    match sound {
+        notifications::AlertSound::Off => language::text(cx, "settings.notifications.tone_off"),
+        notifications::AlertSound::Custom => {
+            language::text(cx, "settings.notifications.tone_custom")
+        }
+        notifications::AlertSound::BuiltIn(tone) => language::text(cx, tone.label_key()),
+    }
+}
+
+/// The alert's tone picker and Test action as one sunken control. The zones
+/// are separated only by a rem gap and their own `surface_hover` hover; the
+/// group and both borderless buttons add no divider line.
+fn joined_alert_control(
+    id: &'static str,
+    alert: notifications::Alert,
+    sound: notifications::AlertSound,
+    test_running: Option<notifications::Alert>,
+    cx: &mut Context<SettingsView>,
+) -> Div {
+    let view = cx.weak_entity();
+    let off = sound == notifications::AlertSound::Off;
+    let picker = ActionButton::new(format!("{id}-tone"))
+        .ghost()
+        .small()
+        .border_0()
+        .rounded_md()
+        .w(rems(TONE_ZONE_REMS))
+        .dropdown_caret(true)
+        .label(alert_sound_label(sound, cx))
+        .tooltip(language::text(
+            cx,
+            if off {
+                "settings.notifications.tone_off_tooltip"
+            } else {
+                "settings.notifications.tone_tooltip"
+            },
+        ));
+    let picker: AnyElement = if off {
+        // No sound means no tone to choose; the switch keeps its usual
+        // preset-restoring behavior when the alert is turned back on.
+        picker.disabled(true).into_any_element()
+    } else {
+        picker
+            .dropdown_menu(move |menu, _, cx| {
+                notifications::BuiltInTone::ALL
+                    .into_iter()
+                    .fold(menu, |menu, tone| {
+                        let view = view.clone();
+                        menu.item(
+                            PopupMenuItem::new(language::text(cx, tone.label_key()))
+                                .checked(matches!(
+                                    sound,
+                                    notifications::AlertSound::BuiltIn(selected) if selected == tone
+                                ))
+                                .on_click(move |_, _, cx| {
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.set_notification(
+                                            notifications::Change::Tone(alert, tone),
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        )
+                    })
+            })
+            .into_any_element()
+    };
+
+    let testing = test_running == Some(alert);
+    let test = ActionButton::new(format!("{id}-test"))
+        .ghost()
+        .small()
+        .border_0()
+        .rounded_md()
+        .w(rems(TEST_ZONE_REMS))
+        .icon(
+            Icon::new(if testing {
+                IconName::Volume2
+            } else {
+                IconName::Play
+            })
+            .xsmall(),
+        )
+        .tooltip(language::text(
+            cx,
+            if testing {
+                "settings.notifications.test_testing"
+            } else {
+                "settings.notifications.test_tooltip"
+            },
+        ))
+        .disabled(test_running.is_some())
+        .on_click(cx.listener(move |this, _, _, cx| this.test_notification(alert, cx)));
+
+    h_flex()
+        .flex_none()
+        .w(rems(JOINED_CONTROL_REMS))
+        .p_0p5()
+        .gap_0p5()
+        .rounded_lg()
+        .bg(ui::well())
+        .child(picker)
+        .child(test)
 }
 
 /// One on/off setting of the Notifications section; `dim` while sounds are
@@ -38,53 +148,20 @@ fn alert_switch(
     on: bool,
     hint: &'static str,
     dim: bool,
-    test: Option<notifications::Alert>,
-    test_running: Option<notifications::Alert>,
+    alert_control: Option<Div>,
     change: impl Fn(bool) -> notifications::Change + 'static,
     cx: &mut Context<SettingsView>,
 ) -> Div {
-    setting(
-        label,
-        Some(language::text(cx, hint).into()),
-        h_flex()
-            .gap_2()
-            .child(switch(
-                id,
-                on,
-                cx.listener(move |this, on: &bool, _, cx| this.set_notification(change(*on), cx)),
-            ))
-            .when_some(test, |controls, alert| {
-                let testing = test_running == test;
-                controls.child(
-                    ActionButton::new(format!("{id}-test"))
-                        .ghost()
-                        .small()
-                        .w(rems(TEST_BUTTON_REMS))
-                        .icon(
-                            Icon::new(if testing {
-                                IconName::Volume2
-                            } else {
-                                IconName::Play
-                            })
-                            .xsmall(),
-                        )
-                        .label(language::text(
-                            cx,
-                            if testing {
-                                "settings.notifications.test_testing"
-                            } else {
-                                "settings.notifications.test"
-                            },
-                        ))
-                        .tooltip(language::text(cx, "settings.notifications.test_tooltip"))
-                        .disabled(test_running.is_some())
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.test_notification(alert, cx)),
-                        ),
-                )
-            }),
-    )
-    .when(dim, |row| row.opacity(0.6))
+    let mut controls = h_flex().gap_2().child(switch(
+        id,
+        on,
+        cx.listener(move |this, on: &bool, _, cx| this.set_notification(change(*on), cx)),
+    ));
+    if let Some(control) = alert_control {
+        controls = controls.child(control);
+    }
+    setting(label, Some(language::text(cx, hint).into()), controls)
+        .when(dim, |row| row.opacity(0.6))
 }
 
 struct TestFeedback {
@@ -212,7 +289,6 @@ impl SettingsView {
             "settings.notifications.sounds_hint",
             false,
             None,
-            None,
             notifications::Change::Enabled,
             cx,
         ));
@@ -228,8 +304,13 @@ impl SettingsView {
                 policy.sound(alert).is_some(),
                 alert_hint_key(alert),
                 !enabled,
-                Some(alert),
-                test_running,
+                Some(joined_alert_control(
+                    id,
+                    alert,
+                    policy.alert_sound(alert),
+                    test_running,
+                    cx,
+                )),
                 move |on| notifications::Change::Event(alert, on),
                 cx,
             ));

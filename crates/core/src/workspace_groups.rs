@@ -96,13 +96,14 @@ impl GroupStatus {
     }
 
     /// Another machine's session's section from its status tone: waiting
-    /// or failed needs you, working works, quiet (or a host that says
-    /// nothing) is idle.
+    /// or failed needs you, working works, quiet or asleep (hibernated,
+    /// or a host that says nothing) is idle — an asleep session that
+    /// waits for you once awake says so in its tone.
     pub fn of_session(tone: Option<Tone>) -> Self {
         match tone {
             Some(Tone::Waiting | Tone::Error) => Self::NeedsYou,
             Some(Tone::Working) => Self::Working,
-            Some(Tone::Quiet) | None => Self::Idle,
+            Some(Tone::Quiet | Tone::Asleep) | None => Self::Idle,
         }
     }
 }
@@ -324,6 +325,11 @@ mod tests {
         assert_eq!(GroupStatus::of_session(Some(Tone::Error)), NeedsYou);
         assert_eq!(GroupStatus::of_session(Some(Tone::Working)), Working);
         assert_eq!(GroupStatus::of_session(Some(Tone::Quiet)), Idle);
+        assert_eq!(
+            GroupStatus::of_session(Some(Tone::Asleep)),
+            Idle,
+            "hibernated"
+        );
         assert_eq!(GroupStatus::of_session(None), Idle);
     }
 
