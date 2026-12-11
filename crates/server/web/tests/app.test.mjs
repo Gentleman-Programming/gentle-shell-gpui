@@ -1547,8 +1547,20 @@ test('phone views: one Sections landmark in Spanish routes to every original pag
     assert.equal(heading(), title);
   };
   checkMenu('#/', 'Bandeja');
+  assert.equal(buttonNamed(root, 'Nuevo espacio'), undefined);
   await follow(linkByHref(sections(), '#/spaces'));
   checkMenu('#/spaces', 'Espacios');
+  const [headingRow] = ofClass(root, 'spaces-heading');
+  const create = buttonNamed(root, 'Nuevo espacio');
+  assert.ok(headingRow, 'Spaces puts creation on the heading row');
+  assert.deepEqual(headingRow.children, [byTag(root, 'H1')[0], create]);
+  assert.equal(create.textContent, '');
+  assert.equal(create.getAttribute('aria-label'), 'Nuevo espacio');
+  assert.equal(create.getAttribute('title'), 'Nuevo espacio');
+  assert.equal(create.getAttribute('aria-haspopup'), 'dialog');
+  assert.equal(byTag(create, 'USE')[0].getAttribute('href'), '#i-plus');
+  assert.ok(hasClass(create, 'iconbtn'), 'the plus keeps the full icon-button target');
+  assert.equal(all(root).find((node) => node.getAttribute?.('id') === create.getAttribute('aria-describedby')).getAttribute('role'), 'status');
   await follow(linkByHref(sections(), '#/'));
   checkMenu('#/', 'Bandeja');
   for (const [href, title] of [['#/all-bots', 'Bots'], ['#/machines', 'Machines'], ['#/stats', 'Stats'], ['#/settings', 'Settings']]) {
@@ -1570,7 +1582,9 @@ test('phone views: the compact menu has six columns below the scroll area, insid
   assert.match(rule('.app'), /env\(safe-area-inset-bottom\)/);
   assert.match(rule('.scroll'), /overflow-y: auto/);
   assert.match(rule('.session-menu .tab-icon > svg'), /width: 1.25rem/);
+  assert.match(rule('.spaces-heading'), /grid-template-columns: minmax\(0, 1fr\) 44px/);
   assert.match(rule('.workspace-agent-row'), /grid-template-columns: minmax\(0, 1fr\) 44px/);
+  assert.match(rule('.workspace-agent'), /grid-template-columns: auto minmax\(0, 1fr\) auto/);
   assert.match(rule('.workspace-detail > .navbar'), /grid-template-columns: 44px minmax\(0, 1fr\) 44px/);
 });
 
@@ -1693,7 +1707,12 @@ test('phone views: every workspace row opens its canonical conversation and Back
   const open = linkByHref(root, '#/s/m/b');
   assert.equal(open.getAttribute('aria-label'), 'Open Track orders');
   assert.equal(open.textContent.endsWith('Open'), false, 'the chevron has no visible Open label');
+  const [tile] = ofClass(open, 'agent-tile');
+  assert.ok(tile, 'each conversation has a decorative bot tile');
+  assert.equal(byTag(tile, 'USE')[0].getAttribute('href'), '#i-bot');
+  assert.equal(tile.getAttribute('aria-hidden'), 'true');
   assert.equal(byTag(open, 'USE').at(-1).getAttribute('href'), '#i-chev');
+  assert.deepEqual(agentRow(root, 'Track orders').children, [open, agentActions(root, 'Track orders')]);
   await open.fire('click', { button: 0, ctrlKey: true, preventDefault: () => assert.fail('opening a new tab stays native') });
   assert.equal(location.hash, workspace);
   await follow(open);
@@ -2447,13 +2466,16 @@ test('one Add agent row below the list opens the same anchored picker in empty a
   await follow(workspaceLink(root, saved.name));
   await nextTurn();
 
-  for (const sessions of [[], [{ id: 'a', cwd: saved.root, title: 'Existing' }]]) {
+  const title = 'Revisar la integración de todos los cambios pendientes y preparar el resumen de seguimiento';
+  for (const sessions of [[], [{ id: 'a', cwd: saved.root, title }]]) {
     feed(sessions);
     const add = opener();
     assert.ok(add);
     assert.equal(byTag(root, 'BUTTON').filter((b) => b.getAttribute('aria-label') === 'Añadir agente').length, 1);
-    const body = ofClass(root, 'workspace-body')[0];
-    assert.equal(body.children.at(-1), add, 'the same Add affordance is below the agent list');
+    const [group] = ofClass(ofClass(root, 'workspace-body')[0], 'workspace-agent-group');
+    assert.ok(group && !group.hidden, 'Add remains inside the shared surface, including in an empty space');
+    assert.deepEqual(group.children, [ofClass(root, 'workspace-agents')[0], add]);
+    assert.deepEqual(agentNames(group), sessions.length ? [title] : []);
     byTag(root, 'MAIN')[0].bounds = { left: 0, right: 390, top: 20, bottom: 730 };
     add.bounds = { left: 30, right: 74, top: 60, bottom: 104 };
     assert.equal(add.getAttribute('aria-haspopup'), 'menu');

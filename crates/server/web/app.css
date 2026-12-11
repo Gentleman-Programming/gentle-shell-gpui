@@ -185,8 +185,10 @@ h1:focus { outline: none }
 .session-hero h1 { margin: var(--gutter) 0; font-size: 2rem; letter-spacing: -.045em; line-height: 1.12 }
 .session-summary, .session-empty { color: var(--muted); font-size: var(--tab-size) }
 .session-empty { margin: var(--section) 0 }
-.spaces-create { display: flex; flex-wrap: wrap; align-items: center; gap: var(--gutter) var(--gap); margin-top: var(--inset) }
-.spaces-create .btn, .workspace-browser .btn { max-width: 100%; overflow-wrap: anywhere }
+.spaces-heading { display: grid; grid-template-columns: minmax(0, 1fr) 44px; align-items: center; gap: var(--gap) }
+.spaces-create { color: var(--petal); background: var(--surface) }
+.spaces-create:disabled { color: var(--muted); background: var(--surface) }
+.workspace-browser .btn { max-width: 100%; overflow-wrap: anywhere }
 .session-search { display: flex; align-items: center; gap: var(--gap); min-height: 46px; padding: 0 var(--inset); background: var(--well); border: 1px solid var(--line); border-radius: var(--row-radius); color: var(--muted) }
 .session-search:focus-within { outline: 2px solid var(--petal); outline-offset: 2px }
 .session-search input { width: 100%; min-width: 0; min-height: 44px; border: 0; background: none; outline: 0; font-size: var(--title-size); color: var(--fg) }
@@ -245,16 +247,21 @@ h1:focus { outline: none }
 .workspace-body { padding: var(--gap) var(--inset) var(--section) }
 .workspace-status { padding: var(--gap) 0; overflow-wrap: anywhere }
 .workspace-status small { display: block; font-size: inherit }
-.workspace-agent-row { display: grid; grid-template-columns: minmax(0, 1fr) 44px; align-items: center }
-.workspace-agent-row + .workspace-agent-row { border-top: 1px solid var(--edge) }
-.workspace-agent { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--gap); min-height: 44px; padding: var(--gap); border-radius: var(--row-radius) }
+.workspace-agent-group { padding: var(--gutter); background: var(--surface); border: 1px solid var(--edge); border-radius: var(--panel-radius) }
+.workspace-agent-row { display: grid; grid-template-columns: minmax(0, 1fr) 44px; align-items: center; gap: var(--gutter) }
+.workspace-agent-row + .workspace-agent-row { margin-top: var(--gutter); padding-top: var(--gutter); border-top: 1px solid color-mix(in srgb, var(--edge) 65%, transparent) }
+.workspace-agent { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: var(--gap); min-height: 44px; padding: var(--gap) var(--inset); border-radius: var(--row-radius) }
 .workspace-agent:hover { background: var(--hover) }
-.workspace-agent[aria-current=true] { background: var(--surface) }
+.workspace-agent[aria-current=true] { background: var(--raised) }
 .workspace-agent-row .iconbtn:focus-visible { outline-offset: -2px }
+.agent-tile { display: grid; place-items: center; width: 2.25rem; height: 2.25rem; border-radius: var(--row-radius); background: var(--hover); border: 1px solid var(--edge); color: var(--muted) }
+.agent-tile svg { width: 1.125rem; height: 1.125rem }
 .agent-name { line-height: 1.35; font-weight: 650 }
 .agent-status { display: grid; justify-items: start; gap: 2px }
-.agent-open { color: var(--petal) }
-.workspace-add { display: flex; align-items: center; gap: var(--gap); min-height: 44px; width: 100%; margin-top: var(--gap); padding: var(--gap); border-radius: var(--row-radius); color: var(--petal); font-weight: 650; overflow-wrap: anywhere }
+.workspace-agent .agent-status .st { min-height: 0; padding: 0; border: 0; background: none; font-size: var(--tab-size); font-weight: 550; letter-spacing: normal; text-transform: none }
+.agent-open { color: var(--muted) }
+.workspace-add { display: flex; align-items: center; gap: var(--gap); min-height: 44px; width: 100%; padding: var(--gap) var(--inset); border-radius: var(--row-radius); color: var(--petal); font-weight: 650; overflow-wrap: anywhere }
+.workspace-agents:not([hidden]) + .workspace-add { margin-top: var(--gutter) }
 .workspace-add:hover:not(:disabled) { background: var(--hover) }
 .workspace-menu { position: fixed; z-index: 10; width: 16rem; overflow: auto; overscroll-behavior: contain; display: grid; padding: var(--gutter);
   background: var(--surface); border: 1px solid var(--edge); border-radius: var(--panel-radius) }

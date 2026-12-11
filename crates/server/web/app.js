@@ -614,8 +614,9 @@ export function inbox(spaces = false) {
   let left = false;
   let creation;
   const createNote = spaces && h('p', { class: 'session-summary', id: 'spaces-create-status', role: 'status' });
-  const create = spaces && h('button', { class: 'btn sec small', type: 'button', 'aria-haspopup': 'dialog',
-    'aria-describedby': 'spaces-create-status', onclick: () => {
+  const createLabel = spaces && ui('workspace_create');
+  const create = spaces && h('button', { class: 'iconbtn spaces-create', type: 'button', 'aria-haspopup': 'dialog',
+    'aria-label': createLabel, title: createLabel, 'aria-describedby': 'spaces-create-status', onclick: () => {
       if (!workspaceCreationHost || workspaceCreation || creation?.body.isConnected) return;
       const from = location.hash;
       creation = workspaceCreationSheet(() => catalog?.workspaces || [], (result) => {
@@ -629,7 +630,7 @@ export function inbox(spaces = false) {
         }
       });
     },
-  }, icon('plus'), ui('workspace_create'));
+  }, icon('plus'));
   function syncCreation() {
     create.disabled = !workspaceCreationHost || Boolean(workspaceCreation);
     const message = workspaceCreation || (!workspaceCreationHost ? 'workspace_create_offline' : null);
@@ -641,6 +642,7 @@ export function inbox(spaces = false) {
   const search = h('input', { type: 'search', 'aria-label': searchLabel, placeholder: searchLabel, autocomplete: 'off' });
   const filters = h('div', { class: 'flt', role: 'group', 'aria-label': ui('filter_label'), hidden: true });
   const list = h('div', {});
+  const heading = h('h1', { tabindex: '-1' }, ui(spaces ? 'nav_spaces' : 'nav_inbox'));
   screen.replaceChildren(h('main', { class: 'session-page' },
     h('header', { class: 'topbar' },
       h('span', { class: 'session-brand' }, icon('mark'), 'Gentle Shell'),
@@ -648,8 +650,8 @@ export function inbox(spaces = false) {
     h('div', { class: 'scroll session-scroll' },
       h('div', { class: 'session-hero' },
         h('p', { class: 'eyebrow' }, ui(spaces ? 'spaces_kicker' : 'inbox_kicker')),
-        h('h1', { tabindex: '-1' }, ui(spaces ? 'nav_spaces' : 'nav_inbox')), sub, catalogNote,
-        spaces && h('div', { class: 'spaces-create' }, create, createNote)),
+        spaces ? h('div', { class: 'spaces-heading' }, heading, create) : heading,
+        sub, catalogNote, createNote),
       h('label', { class: 'session-search' }, magnifier(), search), filters, list),
     sections.nav));
 
@@ -1038,12 +1040,13 @@ function workspaceDetail(kind, id, root, requested, acknowledgedWorkspace) {
   const status = h('p', { class: 'session-summary workspace-status', role: 'status', hidden: true });
   const list = h('ul', { class: 'workspace-agents', role: 'list', 'aria-label': ui('workspace_agents') });
   const add = menuButton('workspace_add_agent', 'plus', showPicker, 'workspace-add', true);
+  const groupSurface = h('div', { class: 'workspace-agent-group' }, list, add);
   const options = menuButton('workspace_options', 'more', (opener) => showMenu(opener, canRename, [
     { text: ui('workspace_rename'), action: renameForm },
   ]));
   const detail = h('main', { class: 'workspace-detail' },
     h('header', { class: 'navbar' }, backLink('#/spaces', ui('back_to_spaces')), title, options),
-    note, error, h('div', { class: 'scroll workspace-body' }, status, list, add), sections.nav);
+    note, error, h('div', { class: 'scroll workspace-body' }, status, groupSurface), sections.nav);
   screen.replaceChildren(detail);
 
   const savedRow = () => saved && catalog?.workspaces.find((row) => row.root === root && row.name === id);
@@ -1163,6 +1166,7 @@ function workspaceDetail(kind, id, root, requested, acknowledgedWorkspace) {
       if (node !== before) list.insertBefore(node, before);
     }
     list.hidden = !rows.size;
+    groupSurface.hidden = list.hidden && add.hidden;
     renderedRows = rows;
     if (focusKey && (document.activeElement !== focused || !focused.isConnected)) {
       [...list.querySelectorAll('[data-key]')].find((el) => el.getAttribute('data-key') === focusKey)?.focus();
@@ -1192,7 +1196,8 @@ function workspaceDetail(kind, id, root, requested, acknowledgedWorkspace) {
           history.pushState({ workspaceReturn: { conversationUrl, backHref } }, '', conversationUrl);
           route();
         },
-      }, h('span', { class: 'session-copy' }, h('strong', { class: 'agent-name' }, name),
+      }, h('span', { class: 'agent-tile', 'aria-hidden': 'true' }, icon('bot')),
+      h('span', { class: 'session-copy' }, h('strong', { class: 'agent-name' }, name),
         h('span', { class: 'agent-status', id: descriptionId },
           pending ? h('small', {}, ui('workspace_agent_pending')) : stateTag(group),
           stopping && h('small', { role: 'status' }, ui('workspace_stop_requested')))),
