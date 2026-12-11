@@ -3930,5 +3930,13 @@
   "remote.terminal_offline": "{} isn't connected, so this tab can't open a terminal there until it is.",
   "remote.here_only": "This tab's agent runs on {}. This reads this computer, so it isn't available for it; its conversation is, and its Git is in the sidebar (Changes, Branches, history).",
   "remote.files_read_only": "{}'s files are read-only here. Edit, create, rename, move or delete them with this tab's agent or a terminal on {}.",
-  "remote.files_only": "This tab's agent runs on {}. Its Files show that machine's, read-only, but its server doesn't run Git for this app, so Changes, Branches and history aren't available for it."
+  "remote.files_only": "This tab's agent runs on {}. Its Files show that machine's, read-only, but its server doesn't run Git for this app, so Changes, Branches and history aren't available for it.",
+  "find.placeholder": "Find",
+  "find.count": "{} of {}",
+  "find.no_results": "No results",
+  "find.previous": "Previous match",
+  "find.next": "Next match",
+  "find.close": "Close find",
+  "shortcut.find_in_view": "Find in view",
+  "shortcut.find_in_terminal": "Find in terminal"
 }

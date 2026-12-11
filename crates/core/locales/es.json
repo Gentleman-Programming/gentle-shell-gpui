@@ -3930,5 +3930,13 @@
   "remote.terminal_offline": "No hay conexión con {}, así que esta pestaña no puede abrir una terminal allí hasta que la haya.",
   "remote.here_only": "El agente de esta pestaña se ejecuta en {}. Esto lee esta computadora, así que no está disponible para ella; su conversación sí, y su Git está en la barra lateral (cambios, ramas, historial).",
   "remote.files_read_only": "Los archivos de {} son de solo lectura aquí. Edítalos, créalos, renómbralos, muévelos o elimínalos con el agente de esta pestaña o una terminal en {}.",
-  "remote.files_only": "El agente de esta pestaña se ejecuta en {}. Sus Archivos muestran los de esa máquina, de solo lectura, pero su servidor no ejecuta Git para esta aplicación, así que cambios, ramas e historial no están disponibles para ella."
+  "remote.files_only": "El agente de esta pestaña se ejecuta en {}. Sus Archivos muestran los de esa máquina, de solo lectura, pero su servidor no ejecuta Git para esta aplicación, así que cambios, ramas e historial no están disponibles para ella.",
+  "find.placeholder": "Buscar",
+  "find.count": "{} de {}",
+  "find.no_results": "Sin resultados",
+  "find.previous": "Coincidencia anterior",
+  "find.next": "Coincidencia siguiente",
+  "find.close": "Cerrar búsqueda",
+  "shortcut.find_in_view": "Buscar en la vista",
+  "shortcut.find_in_terminal": "Buscar en el terminal"
 }

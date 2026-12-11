@@ -10,6 +10,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufWriter, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
@@ -18,21 +19,26 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use gentle_core::find::Cursor;
 use gentle_core::header_layout::{HeaderBudget, needs_action_row};
 use gentle_core::preview::{self, Fit, Limits};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::diff::{
-    Diff, DiffFile, DiffFileStatus, DiffHoverHighlight, DiffMode, DiffState,
+    Diff, DiffDecoration, DiffFile, DiffFileStatus, DiffHoverHighlight, DiffLinePosition,
+    DiffLineRange, DiffMode, DiffSide, DiffState,
 };
 use gpui_kit::component::input::{Editor, EditorState, InputEvent, Rope, RopeExt as _};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::text::{FrontmatterPlugin, MarkdownExtensions, TextView, TextViewState};
+use gpui_kit::component::text::{
+    FrontmatterPlugin, MarkdownExtensions, RangeHighlight, RenderedText, TextView, TextViewState,
+};
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{content_language, file_icon, human_size, mermaid};
 use crate::features::git::{self, Folder};
+use crate::shared::find_bar::{FindBar, FindEvent, FindInView};
 use crate::shared::language;
 use crate::shared::pane::{CloseViewer, ShowInPane};
 use crate::shared::ui;
@@ -41,7 +47,7 @@ use pi_rpc::remote::relay::{FS_READ_LIMIT, FsFile};
 actions!(file_view, [Save]);
 
 /// Key context of a file pane, where ⌘S saves.
-const CONTEXT: &str = "GentleFileView";
+pub const CONTEXT: &str = "GentleFileView";
 /// How often an open file is checked for outside writes while it has focus.
 const POLL: Duration = Duration::from_millis(800);
 /// The same for an unfocused pane, which may be in a hidden tab or
@@ -51,6 +57,10 @@ const POLL_UNFOCUSED: Duration = Duration::from_secs(5);
 const SAVED_FLASH: Duration = Duration::from_millis(1600);
 /// How long typing pauses before the Markdown preview catches up.
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(150);
+/// How strongly a find match, and the current one, tint the preview's text
+/// and the diff's lines.
+const MATCH_TINT: f32 = 0.22;
+const CURRENT_MATCH_TINT: f32 = 0.5;
 
 enum Body {
     Loading,
@@ -107,6 +117,44 @@ pub struct FileView {
     /// Another machine's file, shown read-only ([`Self::machine_file`]);
     /// `None` for this computer's.
     remote: Option<Remote>,
+    /// The patch a diff pane shows, which find searches; empty otherwise.
+    patch_text: String,
+    /// The find bar, from the first find on.
+    find: Option<Find>,
+}
+
+/// The pane's find bar and what it found.
+struct Find {
+    bar: Entity<FindBar>,
+    /// The bar shows; hidden, it keeps its query for the next find.
+    open: bool,
+    /// The matches this view finds itself; the editor keeps its own.
+    found: Found,
+    _events: Subscription,
+}
+
+/// Matches in the preview or the diff, and the current one.
+enum Found {
+    Nothing,
+    /// Ranges of the preview's rendered `text` they were found in.
+    Preview {
+        text: RenderedText,
+        ranges: Vec<Range<usize>>,
+        cursor: Cursor,
+    },
+    /// The diff's source line of each.
+    Diff {
+        lines: Vec<DiffLinePosition>,
+        cursor: Cursor,
+    },
+}
+
+/// What find searches in the body shown now.
+enum Searched {
+    Editor(Entity<EditorState>),
+    Preview(Entity<TextViewState>),
+    Diff(Entity<DiffState>),
+    Nothing,
 }
 
 /// A file on another machine a pane shows, read there.
@@ -195,6 +243,8 @@ struct Markdown {
     _debounce: Task<()>,
     _scroll: Subscription,
     _focus: Subscription,
+    /// Finds again when the rendered text changes under an open find.
+    _found: Subscription,
 }
 
 /// The editable buffer against the file on disk.
@@ -250,6 +300,8 @@ impl FileView {
             diff_mode: DiffMode::Unified,
             diff_wrap: None,
             remote: None,
+            patch_text: String::new(),
+            find: None,
         };
         // Stat before reading: a write in between shows up as a change.
         let stamp = stamp_of(&this.path);
@@ -294,6 +346,8 @@ impl FileView {
                 stamp: None,
                 _poll: Task::ready(()),
             }),
+            patch_text: String::new(),
+            find: None,
         };
         this.load_there(false, window, cx);
         this
@@ -463,6 +517,9 @@ impl FileView {
         let has_images = there.is_some() && has_images(editor.read(cx).text());
         self.markdown = preview.map(|preview| Markdown {
             mode: MdMode::last(),
+            _found: cx.observe(&preview, |this, preview, cx| {
+                this.preview_changed(&preview, cx)
+            }),
             preview,
             dir: path.parent().unwrap_or(Path::new("")).into(),
             images: Arc::default(),
@@ -489,6 +546,7 @@ impl FileView {
         });
         self.body = Body::Code(editor);
         self.draw_diagrams(drawing, cx);
+        self.find_again(cx);
     }
 
     // Bind ⌘S (Ctrl+S elsewhere) to saving the focused file pane.
@@ -585,6 +643,8 @@ impl FileView {
             diff_mode: DiffMode::Unified,
             diff_wrap: None,
             remote: None,
+            patch_text: String::new(),
+            find: None,
         };
         this.load_diff(false, window, cx);
         this
@@ -609,7 +669,7 @@ impl FileView {
                         }
                         None => load_patch(&root, &abs, &rel, asked),
                     }?;
-                    Ok((parse_patch(&patch)?, patch.len() as u64))
+                    Ok((parse_patch(&patch)?, patch))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -691,13 +751,18 @@ impl FileView {
         self.diff_wrap.unwrap_or(self.diff_mode == DiffMode::Split)
     }
 
-    /// Show a parsed patch of `size` bytes, without syntax colors when it's
-    /// too large for them, or the notice that took its place.
-    fn install_patch(&mut self, loaded: Result<(DiffFile, u64), Notice>, cx: &mut Context<Self>) {
+    /// Show a parsed `patch`, without syntax colors when it's too large for
+    /// them, or the notice that took its place.
+    fn install_patch(
+        &mut self,
+        loaded: Result<(DiffFile, String), Notice>,
+        cx: &mut Context<Self>,
+    ) {
         match loaded {
-            Ok((file, size)) => {
+            Ok((file, patch)) => {
                 self.meta.change = Some((file.status(), file.additions(), file.deletions()));
-                self.meta.plain = !preview::colors(size);
+                self.meta.plain = !preview::colors(patch.len() as u64);
+                self.patch_text = patch;
                 let file = if self.meta.plain {
                     file.with_language("text")
                 } else {
@@ -708,6 +773,7 @@ impl FileView {
             }
             Err(notice) => self.show_notice(notice, cx),
         }
+        self.find_again(cx);
         cx.notify();
     }
 
@@ -897,6 +963,7 @@ impl FileView {
         replace_buffer(editor, text, window, cx);
         self.meta.lines = Some(rope_lines(editor.read(cx).text()));
         self.schedule_preview(cx);
+        self.show_count(cx);
         cx.notify();
     }
 
@@ -908,6 +975,8 @@ impl FileView {
         let buffer = editor.read(cx).text();
         edit.dirty = edit.stamp.is_none() || *buffer != edit.saved;
         self.meta.lines = Some(rope_lines(buffer));
+        // Edits move the editor's matches.
+        self.show_count(cx);
         cx.notify();
     }
 
@@ -1069,6 +1138,8 @@ impl FileView {
         if mode != MdMode::Edit {
             self.sync_preview(cx);
         }
+        // Find moves between the editor and the preview.
+        self.find_again(cx);
         self.focus_body(window, cx);
         cx.notify();
     }
@@ -1116,6 +1187,286 @@ impl FileView {
         md.mirrored = Some(top);
         list.set_offset_from_scrollbar(point(px(0.), -(max * share)));
         md.preview.update(cx, |_, cx| cx.notify());
+    }
+
+    /// The find chord: show the find bar and focus it with its query
+    /// selected, finding that query again; while it shows, focus it again.
+    fn open_find(&mut self, _: &FindInView, window: &mut Window, cx: &mut Context<Self>) {
+        let find = match self.find.as_mut() {
+            Some(find) => find,
+            None => {
+                let bar = cx.new(|cx| FindBar::new(window, cx));
+                let events = cx.subscribe_in(&bar, window, Self::on_find);
+                self.find.insert(Find {
+                    bar,
+                    open: false,
+                    found: Found::Nothing,
+                    _events: events,
+                })
+            }
+        };
+        let was_open = std::mem::replace(&mut find.open, true);
+        find.bar.update(cx, |bar, cx| bar.focus(window, cx));
+        if !was_open {
+            self.search(cx);
+        }
+        cx.notify();
+    }
+
+    fn on_find(
+        &mut self,
+        _: &Entity<FindBar>,
+        event: &FindEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            FindEvent::Query(_) => self.search(cx),
+            FindEvent::Next => self.step(true, cx),
+            FindEvent::Previous => self.step(false, cx),
+            FindEvent::Close => self.close_find(window, cx),
+        }
+    }
+
+    /// Escape or the bar's close button: hide it, clear the highlights and
+    /// give the keys back to the body.
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(find) = self.find.as_mut() else {
+            return;
+        };
+        find.open = false;
+        self.clear_found(cx);
+        let handle = self.focus_handle(cx);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    /// What find searches now: the editor, the rendered preview (Preview
+    /// mode), the diff, or nothing while a notice shows.
+    fn searched(&self) -> Searched {
+        match (&self.body, self.markdown.as_ref()) {
+            (Body::Code(_), Some(md)) if md.mode == MdMode::Preview => {
+                Searched::Preview(md.preview.clone())
+            }
+            (Body::Code(editor), _) => Searched::Editor(editor.clone()),
+            (Body::Diff(state), _) => Searched::Diff(state.clone()),
+            _ => Searched::Nothing,
+        }
+    }
+
+    /// Find the bar's query (ignoring case) in what shows, go to the first
+    /// match and show the count.
+    fn search(&mut self, cx: &mut Context<Self>) {
+        let searched = self.searched();
+        let Some(find) = self.find.as_mut().filter(|find| find.open) else {
+            return;
+        };
+        let query = find.bar.read(cx).query(cx);
+        find.found = match searched {
+            Searched::Editor(editor) => {
+                editor.update(cx, |state, cx| {
+                    state.set_search_query(query, true, cx);
+                    // Scroll to the current match without moving off it.
+                    if state.next_search_match(cx).is_some() {
+                        state.previous_search_match(cx);
+                    }
+                });
+                Found::Nothing
+            }
+            Searched::Preview(preview) => {
+                let text = preview.read(cx).rendered_text();
+                let ranges = gentle_core::find::matches(text.as_str(), &query);
+                Found::Preview {
+                    cursor: Cursor::new(ranges.len()),
+                    text,
+                    ranges,
+                }
+            }
+            Searched::Diff(state) => {
+                let path = state.read(cx).files().first().map(|f| f.path().clone());
+                let lines: Vec<_> = path
+                    .map(|path| diff_matches(&self.patch_text, &path, &query))
+                    .unwrap_or_default();
+                Found::Diff {
+                    cursor: Cursor::new(lines.len()),
+                    lines,
+                }
+            }
+            Searched::Nothing => Found::Nothing,
+        };
+        self.show_match(true, cx);
+    }
+
+    /// Enter / Shift+Enter: the next or previous match, wrapping.
+    fn step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if let Searched::Editor(editor) = self.searched() {
+            editor.update(cx, |state, cx| {
+                if forward {
+                    state.next_search_match(cx);
+                } else {
+                    state.previous_search_match(cx);
+                }
+            });
+        } else if let Some(find) = self.find.as_mut()
+            && let Found::Preview { cursor, .. } | Found::Diff { cursor, .. } = &mut find.found
+        {
+            *cursor = if forward {
+                cursor.next()
+            } else {
+                cursor.previous()
+            };
+        }
+        self.show_match(true, cx);
+    }
+
+    /// Highlight the preview's matches (the diff's draw with the pane),
+    /// scroll to the current one when `reveal`, and show the count.
+    fn show_match(&mut self, reveal: bool, cx: &mut Context<Self>) {
+        let Some(find) = self.find.as_ref() else {
+            return;
+        };
+        match (&find.found, &self.body, self.markdown.as_ref()) {
+            (Found::Preview { ranges, cursor, .. }, _, Some(md)) => {
+                let current = cursor.index().and_then(|ix| ranges.get(ix)).cloned();
+                let highlights = ranges
+                    .iter()
+                    .map(|range| {
+                        RangeHighlight::new(range.clone(), ui::petal().opacity(MATCH_TINT))
+                    })
+                    // The later one paints over: the current match on top.
+                    .chain(current.clone().map(|range| {
+                        RangeHighlight::new(range, ui::petal().opacity(CURRENT_MATCH_TINT))
+                    }))
+                    .collect::<Vec<_>>();
+                md.preview.update(cx, |state, cx| {
+                    let _ = state.set_range_highlights(highlights, cx);
+                    if let Some(range) = current.filter(|_| reveal) {
+                        let _ = state.reveal_range(range, cx);
+                    }
+                });
+            }
+            (Found::Diff { lines, cursor }, Body::Diff(state), _) => {
+                if let Some(line) = cursor
+                    .index()
+                    .and_then(|ix| lines.get(ix))
+                    .filter(|_| reveal)
+                {
+                    let line = line.clone();
+                    state.update(cx, |state, cx| state.scroll_to_line(line, cx));
+                }
+            }
+            _ => {}
+        }
+        self.show_count(cx);
+        cx.notify();
+    }
+
+    /// Tell an open bar where the current match is among the matches.
+    fn show_count(&self, cx: &mut Context<Self>) {
+        let Some(find) = self.find.as_ref().filter(|find| find.open) else {
+            return;
+        };
+        let cursor = self.find_cursor(cx);
+        find.bar.update(cx, |bar, cx| bar.set_count(cursor, cx));
+    }
+
+    /// The current match among the matches of an open find.
+    fn find_cursor(&self, cx: &App) -> Cursor {
+        let Some(find) = self.find.as_ref().filter(|find| find.open) else {
+            return Cursor::default();
+        };
+        match (&find.found, self.searched()) {
+            (Found::Preview { cursor, .. } | Found::Diff { cursor, .. }, _) => *cursor,
+            (Found::Nothing, Searched::Editor(editor)) => {
+                let matcher = &editor.read(cx).search_session().matcher;
+                Cursor {
+                    current: matcher.current_match_index(),
+                    count: matcher.len(),
+                }
+            }
+            _ => Cursor::default(),
+        }
+    }
+
+    /// Remove every match highlight: the editor's, the preview's, the
+    /// diff's.
+    fn clear_found(&mut self, cx: &mut Context<Self>) {
+        if let Some(find) = self.find.as_mut() {
+            find.found = Found::Nothing;
+        }
+        if let Body::Code(editor) = &self.body {
+            editor.update(cx, |state, cx| state.close_search(cx));
+        }
+        if let Some(md) = self.markdown.as_ref() {
+            md.preview
+                .update(cx, |state, cx| state.clear_range_highlights(cx));
+        }
+        cx.notify();
+    }
+
+    /// What shows changed under an open find (the content loaded, the
+    /// Markdown mode changed): find its query there instead.
+    fn find_again(&mut self, cx: &mut Context<Self>) {
+        if self.find.as_ref().is_some_and(|find| find.open) {
+            self.clear_found(cx);
+            self.search(cx);
+        }
+    }
+
+    /// The preview's rendered text changed under an open find (an outside
+    /// write, a diagram drawn): find again there, staying near the current
+    /// match without scrolling.
+    fn preview_changed(&mut self, preview: &Entity<TextViewState>, cx: &mut Context<Self>) {
+        let Some(find) = self.find.as_mut().filter(|find| find.open) else {
+            return;
+        };
+        let Found::Preview { text, cursor, .. } = &find.found else {
+            return;
+        };
+        let now = preview.read(cx).rendered_text();
+        if now == *text {
+            return;
+        }
+        let query = find.bar.read(cx).query(cx);
+        let ranges = gentle_core::find::matches(now.as_str(), &query);
+        let cursor = Cursor {
+            current: cursor.current.min(ranges.len().saturating_sub(1)),
+            count: ranges.len(),
+        };
+        find.found = Found::Preview {
+            text: now,
+            ranges,
+            cursor,
+        };
+        self.show_match(false, cx);
+    }
+
+    /// The diff's find matches as line tints, the current one stronger.
+    fn diff_decorations(&self) -> Vec<DiffDecoration> {
+        let Some(Find {
+            open: true,
+            found: Found::Diff { lines, cursor },
+            ..
+        }) = self.find.as_ref()
+        else {
+            return Vec::new();
+        };
+        let tint = |line: &DiffLinePosition, alpha: f32| {
+            DiffDecoration::new(DiffLineRange::new(
+                line.path().clone(),
+                line.side(),
+                line.line(),
+                line.line(),
+            ))
+            .with_background(ui::petal().opacity(alpha))
+        };
+        // The last decoration on a line shows: the current one goes last.
+        let current = cursor.index().and_then(|ix| lines.get(ix));
+        lines
+            .iter()
+            .map(|line| tint(line, MATCH_TINT))
+            .chain(current.map(|line| tint(line, CURRENT_MATCH_TINT)))
+            .collect()
     }
 
     /// The rendered buffer, scrolling on its own.
@@ -1720,6 +2071,7 @@ impl Render for FileView {
                 // unwrapped, the widest line sets both columns and pushes
                 // the new side out of view.
                 .soft_wrap(self.diff_wraps())
+                .decorations(self.diff_decorations())
                 .size_full()
                 .into_any_element(),
             Body::Notice {
@@ -1776,9 +2128,13 @@ impl Render for FileView {
             .key_context(CONTEXT)
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::save))
+            .on_action(cx.listener(Self::open_find))
             .size_full()
             .min_h_0()
             .child(self.render_header(window, cx))
+            .when_some(self.find.as_ref().filter(|find| find.open), |d, find| {
+                d.child(div().flex_none().px_3().pb_2().child(find.bar.clone()))
+            })
             .when_some(banner, |d, banner| {
                 d.child(ui::appear("file-view-banner", banner))
             })
@@ -2477,6 +2833,81 @@ fn untracked_patch(path: &str, text: &str) -> String {
     patch
 }
 
+/// A line a patch shows: its side, its line number there and its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PatchLine<'a> {
+    side: DiffSide,
+    line: usize,
+    text: &'a str,
+}
+
+/// The lines of a one-file `patch`'s hunks, in patch order: removed ones on
+/// the original side, added and unchanged ones on the modified side.
+fn patch_lines(patch: &str) -> Vec<PatchLine<'_>> {
+    let mut lines = Vec::new();
+    let (mut old, mut new, mut old_left, mut new_left) = (0, 0, 0, 0);
+    for raw in patch.lines() {
+        if old_left == 0 && new_left == 0 {
+            if let Some(((o, ol), (n, nl))) = hunk_header(raw) {
+                (old, old_left, new, new_left) = (o, ol, n, nl);
+            }
+            continue;
+        }
+        let text = raw.get(1..).unwrap_or_default();
+        let mut push = |side, line| lines.push(PatchLine { side, line, text });
+        match raw.as_bytes().first() {
+            Some(b'-') => {
+                push(DiffSide::Original, old);
+                old += 1;
+                old_left = old_left.saturating_sub(1);
+            }
+            Some(b'+') => {
+                push(DiffSide::Modified, new);
+                new += 1;
+                new_left = new_left.saturating_sub(1);
+            }
+            Some(b'\\') => {}
+            // Unchanged; an empty one lost its leading space.
+            Some(b' ') | None => {
+                push(DiffSide::Modified, new);
+                (old, new) = (old + 1, new + 1);
+                old_left = old_left.saturating_sub(1);
+                new_left = new_left.saturating_sub(1);
+            }
+            // Not a hunk line: the hunk ended early.
+            Some(_) => (old_left, new_left) = (0, 0),
+        }
+    }
+    lines
+}
+
+/// The first line and line count of each side a hunk header names
+/// (`@@ -1,4 +1,5 @@`; a count left out is 1).
+fn hunk_header(line: &str) -> Option<((usize, usize), (usize, usize))> {
+    let (old, rest) = line.strip_prefix("@@ -")?.split_once(" +")?;
+    let (new, _) = rest.split_once(" @@")?;
+    let side = |side: &str| match side.split_once(',') {
+        Some((start, count)) => Some((start.parse().ok()?, count.parse().ok()?)),
+        None => Some((side.parse().ok()?, 1)),
+    };
+    Some((side(old)?, side(new)?))
+}
+
+/// Where `query` appears in a diff of the file at `path` showing `patch`:
+/// the line of each match, ignoring case.
+fn diff_matches(patch: &str, path: &SharedString, query: &str) -> Vec<DiffLinePosition> {
+    patch_lines(patch)
+        .into_iter()
+        .flat_map(|line| {
+            let found = gentle_core::find::matches(line.text, query).len();
+            std::iter::repeat_n(
+                DiffLinePosition::new(path.clone(), line.side, line.line),
+                found,
+            )
+        })
+        .collect()
+}
+
 /// The single file of a one-path patch, or a notice for binary, empty or
 /// malformed patches.
 fn parse_patch(patch: &str) -> Result<DiffFile, Notice> {
@@ -2585,6 +3016,38 @@ index 3b18e51..a1c2d3e 100644
  }
  
 ";
+
+    #[test]
+    fn find_reads_a_patch_by_side_and_line() {
+        use super::DiffSide::{Modified, Original};
+        use super::{PatchLine, patch_lines};
+
+        let line = |side, line, text| PatchLine { side, line, text };
+        assert_eq!(
+            patch_lines(MODIFIED),
+            vec![
+                line(Modified, 1, "fn main() {"),
+                line(Original, 2, "    println!(\"hi\");"),
+                line(Modified, 2, "    let name = \"gentle\";"),
+                line(Modified, 3, "    println!(\"hi {name}\");"),
+                line(Modified, 4, "}"),
+                line(Modified, 5, ""),
+            ]
+        );
+        // Counts left out are one; a removed line reading like a header
+        // is still a line; the no-newline marker isn't one.
+        let patch =
+            "--- a/x\n+++ b/x\n@@ -3 +3 @@\n--- old\n+++ new\n\\ No newline at end of file\n";
+        assert_eq!(
+            patch_lines(patch),
+            vec![line(Original, 3, "-- old"), line(Modified, 3, "++ new")]
+        );
+        let added = untracked_patch("a.txt", "one\ntwo\n");
+        assert_eq!(
+            patch_lines(&added),
+            vec![line(Modified, 1, "one"), line(Modified, 2, "two")]
+        );
+    }
 
     #[test]
     fn modified_patch_counts_changes() {
@@ -2946,6 +3409,187 @@ Binary files a/logo.png and b/logo.png differ
                 assert!(!view.patch.as_ref().unwrap().root.is_remote());
             });
         }
+        let _ = fs::remove_dir_all(dir.path());
+    }
+
+    /// The bar's state: whether it shows and where the current match is.
+    fn found(
+        view: &gpui_kit::Entity<super::FileView>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> (bool, gentle_core::find::Cursor) {
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            (
+                view.find.as_ref().is_some_and(|find| find.open),
+                view.find_cursor(cx),
+            )
+        })
+    }
+
+    /// Open a pane on `path` with the find chord bound, focused.
+    fn find_pane(
+        path: PathBuf,
+        cx: &mut gpui_kit::TestAppContext,
+    ) -> (
+        gpui_kit::Entity<super::FileView>,
+        &mut gpui_kit::VisualTestContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::shared::find_bar::bind_keys(cx);
+        });
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| super::FileView::open(path, window, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let handle = gpui_kit::Focusable::focus_handle(view.read(cx), cx);
+            window.focus(&handle, cx);
+        });
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    /// The find chord opens the bar on the editor's text: typing finds
+    /// ignoring case, Enter and Shift+Enter move with wrap, Escape closes
+    /// it, clears the highlights and gives the keys back to the editor; the
+    /// chord opens it again on its query.
+    #[gpui::test]
+    fn find_in_a_file_counts_moves_and_closes(cx: &mut gpui_kit::TestAppContext) {
+        use crate::shared::find_bar::FindInView;
+        use gentle_core::find::Cursor;
+
+        let dir = temp_dir("find-code");
+        let path = dir.join("notes.txt");
+        fs::write(&path, "alpha beta\nAlpha ALPHA\n").unwrap();
+        let (view, cx) = find_pane(path, cx);
+        let editor = view.read_with(cx, |view, _| match &view.body {
+            super::Body::Code(editor) => editor.clone(),
+            _ => panic!("an editor"),
+        });
+        let editor_focused = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|window, cx| {
+                gpui_kit::Focusable::focus_handle(editor.read(cx), cx).is_focused(window)
+            })
+        };
+        let highlighted = |cx: &mut gpui_kit::VisualTestContext| {
+            editor.read_with(cx, |state, _| state.search_session().is_active())
+        };
+        assert!(editor_focused(cx));
+
+        cx.dispatch_action(FindInView);
+        assert_eq!(found(&view, cx), (true, Cursor::default()));
+        assert!(!editor_focused(cx), "the bar has the keys");
+        cx.simulate_input("alpha");
+        assert_eq!(found(&view, cx), (true, Cursor::new(3)));
+        assert!(highlighted(cx));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(found(&view, cx).1.index(), Some(1));
+        cx.simulate_keystrokes("shift-enter shift-enter");
+        assert_eq!(found(&view, cx).1.index(), Some(2), "wraps to the last");
+        cx.simulate_input("zzz");
+        assert_eq!(found(&view, cx), (true, Cursor::new(0)), "no results");
+        cx.simulate_keystrokes("backspace backspace backspace");
+        assert_eq!(found(&view, cx).1.count, 3);
+
+        cx.simulate_keystrokes("escape");
+        assert!(!found(&view, cx).0, "closed");
+        assert!(!highlighted(cx), "highlights cleared");
+        assert!(editor_focused(cx), "the editor has the keys again");
+
+        cx.dispatch_action(FindInView);
+        let query = view.read_with(cx, |view, cx| {
+            view.find.as_ref().unwrap().bar.read(cx).query(cx)
+        });
+        assert_eq!(query, "alpha");
+        assert_eq!(found(&view, cx).1.count, 3);
+        assert!(highlighted(cx));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A rendered Markdown file finds in the text it shows, not its source;
+    /// switching to Edit finds in the source instead.
+    #[gpui::test]
+    fn find_in_a_markdown_preview_searches_what_it_shows(cx: &mut gpui_kit::TestAppContext) {
+        use super::{Found, MdMode};
+        use crate::shared::find_bar::FindInView;
+
+        let dir = temp_dir("find-preview");
+        let path = dir.join("notes.md");
+        fs::write(&path, "# Foo title\n\nSome **foo** and [x](foo.md).\n").unwrap();
+        let (view, cx) = find_pane(path, cx);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| view.set_mode(MdMode::Preview, window, cx))
+        });
+        cx.dispatch_action(FindInView);
+        cx.simulate_input("foo");
+        assert_eq!(found(&view, cx), (true, gentle_core::find::Cursor::new(2)));
+        let shown = view.read_with(cx, |view, _| match &view.find.as_ref().unwrap().found {
+            Found::Preview { text, ranges, .. } => ranges
+                .iter()
+                .map(|range| text.as_str()[range.clone()].to_string())
+                .collect::<Vec<_>>(),
+            _ => panic!("found in the preview"),
+        });
+        assert_eq!(shown, ["Foo", "foo"]);
+        cx.simulate_keystrokes("enter enter");
+        assert_eq!(found(&view, cx).1.index(), Some(0), "wraps to the first");
+
+        cx.update(|window, cx| view.update(cx, |view, cx| view.set_mode(MdMode::Edit, window, cx)));
+        assert_eq!(found(&view, cx).1.count, 3, "the source has the link's too");
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.find.as_ref().unwrap().found, Found::Nothing));
+        });
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A diff finds in the lines it shows, tints the line of each match
+    /// (the current one last, so stronger) and drops the tints on close.
+    #[gpui::test]
+    fn find_in_a_diff_tints_the_matching_lines(cx: &mut gpui_kit::TestAppContext) {
+        use super::DiffSide::{Modified, Original};
+        use crate::features::git;
+        use crate::shared::find_bar::FindInView;
+        use gpui_kit::component::diff::DiffLinePosition;
+
+        let Some(dir) = git::tests::stat_dirty_repo("viewer-find") else {
+            return;
+        };
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::shared::find_bar::bind_keys(cx);
+        });
+        let root = dir.to_path_buf();
+        let (view, cx) = cx.add_window_view(move |window, cx| {
+            super::FileView::diff(root.clone(), root.join("edit.txt"), window, cx)
+        });
+        assert!(shown(&view, cx).is_ok());
+        cx.update(|window, cx| {
+            let handle = gpui_kit::Focusable::focus_handle(view.read(cx), cx);
+            window.focus(&handle, cx);
+        });
+        let tinted = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                view.diff_decorations()
+                    .iter()
+                    .map(|d| (d.range().side(), d.range().start()))
+                    .collect::<Vec<_>>()
+            })
+        };
+        cx.dispatch_action(FindInView);
+        // The edit: a, -b, +c, +d.
+        cx.simulate_input("B");
+        assert_eq!(found(&view, cx), (true, gentle_core::find::Cursor::new(1)));
+        assert_eq!(tinted(cx), [(Original, 2), (Original, 2)]);
+        cx.simulate_keystrokes("backspace");
+        cx.simulate_input("d");
+        let lines = view.read_with(cx, |view, _| match &view.find.as_ref().unwrap().found {
+            super::Found::Diff { lines, .. } => lines.clone(),
+            _ => panic!("found in the diff"),
+        });
+        assert_eq!(lines, [DiffLinePosition::new("edit.txt", Modified, 3)]);
+        cx.simulate_keystrokes("escape");
+        assert!(!found(&view, cx).0);
+        assert!(tinted(cx).is_empty());
         let _ = fs::remove_dir_all(dir.path());
     }
 
