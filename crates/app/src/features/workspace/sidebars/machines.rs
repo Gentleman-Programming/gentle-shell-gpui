@@ -2600,11 +2600,17 @@ pub(super) mod launcher_tests {
         )
     }
 
+    /// How long [`next_record`] and [`redraw_until`] wait, in real time,
+    /// before failing. Both return as soon as their condition holds; each
+    /// pass is a full debug-build draw, slow on a loaded runner.
+    const WAIT: Duration = Duration::from_secs(30);
+
+    #[track_caller]
     pub(in crate::features::workspace::sidebars) fn next_record(
         cx: &mut VisualTestContext,
         relay: &Connection,
     ) -> serde_json::Value {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + WAIT;
         let incoming = relay.incoming();
         loop {
             cx.run_until_parked();
@@ -2616,11 +2622,12 @@ pub(super) mod launcher_tests {
         }
     }
 
+    #[track_caller]
     pub(in crate::features::workspace::sidebars) fn redraw_until(
         cx: &mut VisualTestContext,
         mut ready: impl FnMut(&mut VisualTestContext) -> bool,
     ) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + WAIT;
         loop {
             cx.run_until_parked();
             cx.update(|window, cx| {
