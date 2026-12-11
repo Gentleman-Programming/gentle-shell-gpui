@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 use gentle_core::docs::{
     Listing, Report, Standing, Walk, install_outcome, last_line, markdown_files, title,
+    walked_there,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
@@ -27,8 +28,9 @@ use crate::shared::language;
 
 /// How long `docs-check` may run on another machine.
 const CHECK_TIMEOUT_MS: u64 = 120_000;
-/// The most of a document read on another machine for its title.
-const TITLE_BYTES: u64 = 64 * 1024;
+/// The most of a document read on another machine for its title: its front
+/// matter and first `# ` heading sit at the top.
+const TITLE_BYTES: u64 = 8 * 1024;
 
 /// The skill, and where Gentle Shell installs it from.
 pub const SKILL: &str = "architecture-docs";
@@ -432,36 +434,29 @@ fn list_docs(folder: &Folder, words: &Words) -> Result<Walk, String> {
         let why = why.strip_prefix(&prefix).unwrap_or(&why);
         format!("{} {why}", words.list_failed)
     };
+    let list = |path: &Path| {
+        machine.list(path, true).map(|listing| Listing {
+            entries: listing
+                .entries
+                .into_iter()
+                .map(|entry| (entry.name, entry.is_dir))
+                .collect(),
+            truncated: listing.truncated,
+        })
+    };
     // Why `docs/` itself couldn't be listed: no `docs/` is no documents,
     // anything else is said.
     let mut unlisted = None;
-    let walk = markdown_files(
-        |relative| match machine.list(&folder.join(relative), true) {
-            Ok(listing) => Some(Listing {
-                entries: listing
-                    .entries
-                    .into_iter()
-                    .map(|entry| (entry.name, entry.is_dir))
-                    .collect(),
-                truncated: listing.truncated,
-            }),
-            Err(why) => {
-                if relative == "docs" {
-                    unlisted = Some(why);
-                }
-                None
+    let walk = markdown_files(|relative| match list(&folder.join(relative)) {
+        Ok(listing) => Some(listing),
+        Err(why) => {
+            if relative == "docs" {
+                unlisted = Some(why);
             }
-        },
-    );
-    let Some(why) = unlisted else {
-        return Ok(walk);
-    };
-    let listing = machine.list(folder.path(), true).map_err(failed)?;
-    // A cut-short listing can't tell `docs/` is missing.
-    match listing.truncated || listing.entries.iter().any(|entry| entry.name == "docs") {
-        true => Err(failed(why)),
-        false => Ok(Walk::default()),
-    }
+            None
+        }
+    });
+    walked_there(walk, unlisted, || list(folder.path())).map_err(failed)
 }
 
 /// Blocking: the text of `folder`'s document `relative` (its first

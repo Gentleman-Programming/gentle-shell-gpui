@@ -120,6 +120,27 @@ pub fn markdown_files(mut list: impl FnMut(&str) -> Option<Listing>) -> Walk {
     walk
 }
 
+/// The documents of another machine's folder, from its walk of `docs/`
+/// (`walk`) and why `docs/` itself couldn't be listed (`unlisted`), if it
+/// couldn't. Then `folder` lists the folder itself, only then: no `docs`
+/// in a whole listing is no documents; a `docs` there, or a listing cut
+/// short (which can't tell it is missing), is `unlisted`'s reason; a
+/// folder that can't be listed either is its own.
+pub fn walked_there<E>(
+    walk: Walk,
+    unlisted: Option<E>,
+    folder: impl FnOnce() -> Result<Listing, E>,
+) -> Result<Walk, E> {
+    let Some(why) = unlisted else {
+        return Ok(walk);
+    };
+    let listing = folder()?;
+    match listing.truncated || listing.entries.iter().any(|(name, _)| name == "docs") {
+        true => Err(why),
+        false => Ok(Walk::default()),
+    }
+}
+
 /// What the focused pane works on, as Architecture docs chooses where to
 /// act: a folder `F` of another machine (its key, `machine`; its name,
 /// `name`), or nothing of another machine's.
@@ -287,6 +308,47 @@ mod tests {
         assert!(markdown_files(tree(false, true)).incomplete);
         // No docs/ at all: no documents, nothing missing.
         assert_eq!(markdown_files(|_| None), Walk::default());
+    }
+
+    #[test]
+    fn another_machines_docs_are_none_only_when_its_folder_lacks_them() {
+        let found = Walk {
+            files: vec!["docs/a.md".into()],
+            incomplete: false,
+        };
+        let folder = |names: &[&str], truncated: bool| {
+            let listing = Listing {
+                entries: names.iter().map(|name| (name.to_string(), true)).collect(),
+                truncated,
+            };
+            move || -> Result<Listing, &'static str> { Ok(listing) }
+        };
+        // docs/ listed: its walk, the folder never asked.
+        assert_eq!(
+            walked_there(found.clone(), None, || -> Result<Listing, &str> {
+                panic!("the folder was listed")
+            }),
+            Ok(found)
+        );
+        // docs/ couldn't be listed, and the folder has none: no documents.
+        assert_eq!(
+            walked_there(Walk::default(), Some("denied"), folder(&["src"], false)),
+            Ok(Walk::default())
+        );
+        // It has one, or its listing was cut short: docs/'s reason.
+        assert_eq!(
+            walked_there(Walk::default(), Some("denied"), folder(&["docs"], false)),
+            Err("denied")
+        );
+        assert_eq!(
+            walked_there(Walk::default(), Some("denied"), folder(&["src"], true)),
+            Err("denied")
+        );
+        // The folder can't be listed either: its own reason.
+        assert_eq!(
+            walked_there(Walk::default(), Some("denied"), || Err("gone")),
+            Err("gone")
+        );
     }
 
     fn there(path: &str) -> Option<(String, String)> {
