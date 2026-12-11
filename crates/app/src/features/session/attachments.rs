@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use gentle_core::transcript::{UserImage, image_key};
 
 pub use gentle_core::attachments::{
-    AttachedFile, Kind, PastedText, Rejection, chip_text, expand, file_name, find_tokens,
+    AttachedFile, GONE_KEY, Kind, PastedText, Rejection, chip_text, expand, file_name, find_tokens,
     human_size, is_long_paste, missing_files, needs_lead, present, rejection_warning, remove_token,
     renumber, split_files, summary, token, unprintable, with_files,
 };
@@ -321,6 +321,13 @@ fn decode(image: &UserImage) -> Option<Arc<Image>> {
 mod tests {
     use super::*;
 
+    /// A text lookup in English, as the app's would be with English set.
+    fn english(key: &'static str) -> String {
+        gentle_core::locale::Catalog::builtin()
+            .text("en", key)
+            .to_string()
+    }
+
     use std::path::PathBuf;
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
@@ -381,7 +388,7 @@ mod tests {
         big.resize(MAX_IMAGE_BYTES as usize + 1, 0);
         let error = Attachment::from_bytes("big.png", big).unwrap_err();
         assert!(matches!(error, Rejection::TooLarge { bytes, .. } if bytes == MAX_IMAGE_BYTES + 1));
-        assert!(error.to_string().contains("20 MB"));
+        assert!(error.message(&english).contains("20 MB"));
 
         let mut limit = PNG.to_vec();
         limit.resize(MAX_IMAGE_BYTES as usize, 0);
@@ -445,7 +452,7 @@ mod tests {
             }
         );
         assert_eq!(
-            error.to_string(),
+            error.message(&english),
             "shots is a folder; attach files instead."
         );
         std::fs::remove_dir_all(&dir).unwrap();
@@ -510,7 +517,7 @@ mod tests {
         );
         assert!(
             rejection
-                .to_string()
+                .message(&english)
                 .starts_with("Could not read shot.png: ")
         );
         assert!(is_image_file(&shot).is_err());
@@ -535,7 +542,7 @@ mod tests {
             }
         );
         assert_eq!(
-            load_path(&odd, &dir, None).unwrap_err().to_string(),
+            load_path(&odd, &dir, None).unwrap_err().message(&english),
             "a\nb.txt has a line break in its path; rename it to attach it."
         );
 

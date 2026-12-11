@@ -135,9 +135,65 @@ impl Catalog {
     }
 }
 
+/// `template` with each `{name}` in `values` replaced by its value, in one
+/// pass: a value that itself spells a placeholder (a file called
+/// `{size}.png`) is shown as written. Unknown placeholders and a lone `{`
+/// stay as they are.
+pub fn fill(template: &str, values: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let known = after.find('}').and_then(|end| {
+            let name = &after[..end];
+            values
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value, end))
+        });
+        match known {
+            Some((value, end)) => {
+                out.push_str(value);
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push('{');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fill_replaces_each_placeholder_once_and_keeps_the_rest() {
+        let values = [("name", "{size}"), ("size", "2")];
+        assert_eq!(
+            super::fill("{name} is {size} MB", &values),
+            "{size} is 2 MB"
+        );
+        assert_eq!(super::fill("{other} and {", &values), "{other} and {");
+        assert_eq!(super::fill("no braces", &values), "no braces");
+    }
+
+    #[test]
+    fn fill_keeps_malformed_braces_and_multibyte_text() {
+        let values = [("name", "x"), ("size", "2")];
+        assert_eq!(fill("{}", &values), "{}");
+        assert_eq!(fill("{name", &values), "{name");
+        assert_eq!(fill("}{name}{", &values), "}x{");
+        assert_eq!(fill("{na{name}}", &values), "{nax}");
+        assert_eq!(fill("é{name}é", &values), "éxé");
+        assert_eq!(fill("日本{size}語{", &values), "日本2語{");
+        assert_eq!(fill("{ñ}{name}", &values), "{ñ}x");
+        assert_eq!(fill("x{a}", &[]), "x{a}");
+    }
 
     const TITLE: &str = "settings.language.title";
     const DESCRIPTION: &str = "settings.language.description";
