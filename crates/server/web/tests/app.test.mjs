@@ -1239,6 +1239,14 @@ class Dom extends FakeElement {
   replaceChildren(...nodes) { for (const n of this.childNodes) if (n instanceof Dom) n.parent = null; super.replaceChildren(...nodes); for (const n of nodes) if (n instanceof Dom) n.parent = this; }
   remove() { if (this.parent) this.parent.childNodes = this.parent.childNodes.filter((n) => n !== this); this.parent = null; }
   before(...nodes) { const at = this.parent.childNodes.indexOf(this); this.parent.childNodes.splice(at, 0, ...nodes); for (const n of nodes) n.parent = this.parent; }
+  insertBefore(node, reference) {
+    if (node !== reference) {
+      node.remove();
+      if (reference) reference.before(node);
+      else this.append(node);
+    }
+    return node;
+  }
   replaceWith(node) { const at = this.parent.childNodes.indexOf(this); this.parent.childNodes[at] = node; node.parent = this.parent; this.parent = null; }
   getBoundingClientRect() { return this.bounds ?? { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }; }
   closest() { return null; }
@@ -2204,6 +2212,51 @@ test('one Add agent row below the list opens the same anchored picker in empty a
   assert.equal(sources.length, 1);
 });
 
+test('an open row menu keeps its opener and focus through another agent’s update and reorder', async (t) => {
+  const writes = [];
+  const { root, appEl, sources, go } = await phoneViews(t, 'en-x-live-menu', (path, options) => {
+    if (path === 'api/workspaces') return answer({ workspaces: [] });
+    writes.push([path, options.method, JSON.parse(options.body)]);
+    return answer({ ok: true });
+  });
+  const cwd = '/fixture/actions';
+  const a = { id: 'a', cwd, title: 'Review launch', state: 'idle', since: 1000 };
+  const b = { id: 'b', cwd, title: 'Run checks', state: 'idle', since: 500 };
+  const feed = (sessions) => sources[0].fire('machines', [studio(sessions, { sessionsKnown: true })]);
+  feed([a, b]);
+  go('#/spaces/folder/m/@%2Ffixture%2Factions');
+  await nextTurn();
+  const opener = agentActions(root, a.title);
+  await opener.click();
+  const popup = workspaceMenu(root);
+  await popup.fire('keydown', { key: 'ArrowDown' });
+  const stop = workspaceItem(root, 'Stop agent…');
+  assert.equal(document.activeElement, stop);
+
+  const working = { ...b, state: 'working' };
+  feed([a, working]);
+  assert.deepEqual(ofClass(agentRow(root, b.title), 'st').map(textOf), ['Working']);
+  assert.ok(opener.isConnected && popup.isConnected && stop.isConnected);
+  assert.equal(workspaceMenu(root), popup);
+  assert.equal(agentActions(root, a.title), opener);
+  assert.equal(opener.getAttribute('aria-expanded'), 'true');
+  assert.equal(document.activeElement, stop);
+
+  const newer = { ...working, since: 2000 };
+  feed([a, newer]);
+  assert.deepEqual(agentNames(root), [b.title, a.title]);
+  assert.equal(workspaceMenu(root), popup);
+  assert.equal(document.activeElement, stop);
+
+  feed([{ ...a, cwd: '/fixture/elsewhere' }, newer]);
+  assert.deepEqual(agentNames(root), [b.title]);
+  assert.equal(workspaceMenu(root), undefined);
+  assert.equal(opener.isConnected, false);
+  await stop.click();
+  assert.equal(buttonNamed(appEl, 'Close session'), undefined);
+  assert.deepEqual(writes, []);
+});
+
 test('each workspace row has actions; renaming an agent is local to its machine and session', async (t) => {
   const writes = [];
   const { root, appEl, sources, go, follow } = await phoneViews(t, 'en-NZ-x-tab-label', (path, options) => {
@@ -2279,10 +2332,18 @@ test('stopping a workspace agent writes once, only for the still-current target 
       `Close “${name}”? Its agent stops on studio, also in any tab that follows it there. The conversation stays in the history.`);
     return buttonNamed(appEl, 'Close session');
   }
-  const canceled = await ask('New agent');
-  await buttonNamed(appEl, 'Cancel').click();
-  await canceled.click();
-  assert.deepEqual(writes, []);
+  const opener = agentActions(root, b.title);
+  for (const [dismiss, state] of [['Cancel', 'waiting'], ['Close', 'idle']]) {
+    const canceled = await ask(b.title);
+    feed([{ ...a, state }, b]);
+    assert.equal(buttonNamed(appEl, 'Close session'), canceled, 'an unrelated update leaves the confirmation open');
+    await buttonNamed(appEl, dismiss).click();
+    assert.equal(buttonNamed(appEl, 'Close session'), undefined);
+    assert.ok(opener.isConnected, 'the original opener is still in the list');
+    assert.equal(document.activeElement, opener);
+    await canceled.click();
+    assert.deepEqual(writes, []);
+  }
 
   const alias = 'My billing agent';
   await agentActions(root, 'New agent').click();

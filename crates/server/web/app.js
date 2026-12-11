@@ -826,7 +826,7 @@ function workspaceDetail(kind, id, root, requested) {
   let opening = false;
   let renaming = false;
   let renameUnknown = false;
-  let listSignature = '';
+  let renderedRows = new Map();
   let statusSignature = '';
   let focusRequested = requested;
   let rememberedMachine;
@@ -941,16 +941,31 @@ function workspaceDetail(kind, id, root, requested) {
       append(status, [loading && icon('spin', 'spin'), statusText, statusDetail && h('small', {}, statusDetail)]);
     }
 
-    const rows = [...agents.values()].sort((a, b) => sinceOf(b) - sinceOf(a)).map((session) => {
+    const rows = new Map();
+    for (const session of [...agents.values()].sort((a, b) => sinceOf(b) - sinceOf(a))) {
       const key = workspaceAgentKey(machine.id, session.id);
       const group = stale ? 'offline' : sessionGroup({ machine, session });
-      return { session, name: label(machine.id, session), group, pending: pendingWorkspaceAgents.has(key), stopping: stopRequested.has(key) };
-    });
-    const signature = JSON.stringify([machine?.id, requested, rows.map(({ session, ...row }) => [session.id, row])]);
-    list.hidden = !rows.length;
-    if (listSignature !== signature) {
-      listSignature = signature;
-      refill(list, rows.map((row) => agentRow(machine.id, row)));
+      const row = { name: label(machine.id, session), group, pending: pendingWorkspaceAgents.has(key), stopping: stopRequested.has(key) };
+      const signature = JSON.stringify([requested === session.id, row]);
+      const previous = renderedRows.get(key);
+      rows.set(key, previous?.signature === signature ? previous : { signature, node: agentRow(machine.id, { session, ...row }) });
+    }
+
+    // Menus and sheets hold the actual opener, so unrelated updates must not detach it.
+    const focused = document.activeElement;
+    const focusKey = list.contains(focused) && focused.getAttribute('data-key');
+    for (const [key, previous] of renderedRows) {
+      if (rows.get(key) !== previous) previous.node.remove();
+    }
+    let index = 0;
+    for (const { node } of rows.values()) {
+      const before = list.children[index++] || null;
+      if (node !== before) list.insertBefore(node, before);
+    }
+    list.hidden = !rows.size;
+    renderedRows = rows;
+    if (focusKey && (document.activeElement !== focused || !focused.isConnected)) {
+      [...list.querySelectorAll('[data-key]')].find((el) => el.getAttribute('data-key') === focusKey)?.focus();
     }
     if (restoreFocus) focusReturn();
     if (menu && (!menu.opener.isConnected || menu.opener.hidden || !menu.valid())) menu.close();
