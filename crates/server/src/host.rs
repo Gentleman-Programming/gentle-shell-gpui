@@ -152,6 +152,12 @@ const TAILNET_RETRY_SLOW: Duration = Duration::from_secs(60);
 
 /// How long a client has to say `hello`.
 const HELLO_DEADLINE: Duration = Duration::from_secs(10);
+/// How long the app waits for the session's reply to its `unlock_vault`
+/// while no passphrase prompt is open (the app's `DESKTOP_SLOW_TIMEOUT`
+/// in `crates/app/src/features/session/rpc.rs`; keep the two equal). An
+/// unlock older than that, with no prompt open, no longer decides where
+/// vault prompts go: the app that sent it gave up.
+const VAULT_UNLOCK_LIMIT: Duration = Duration::from_secs(30);
 
 /// How long an agent has to exit after it is asked to.
 const STOP_GRACE: Duration = Duration::from_secs(5);
@@ -470,11 +476,13 @@ struct Session {
     /// The dialogs the agent waits on, oldest first.
     questions: Vec<UiRequest>,
     /// The `unlock_vault` requests the session has not replied to yet,
-    /// oldest first: the client that sent each and the requestId the
-    /// session sees. The oldest one's client is shown every vault
-    /// passphrase prompt until that reply comes; its window tells its own
-    /// prompt from a forged one by the nonce.
-    vault_askers: Vec<(u64, String)>,
+    /// oldest first: the client that sent each, the requestId the session
+    /// sees, and since when it waits with no prompt open. The oldest one's
+    /// client is shown every vault passphrase prompt until that reply
+    /// comes; its window tells its own prompt from a forged one by the
+    /// nonce. One that waited [`VAULT_UNLOCK_LIMIT`] is dropped
+    /// ([`Session::prune_vault_askers`]).
+    vault_askers: Vec<(u64, String, Instant)>,
     /// The open vault passphrase prompts and the client each went to, the
     /// only one that may answer it. They are never among `questions`, so
     /// no other client is offered them.
@@ -508,6 +516,30 @@ struct Session {
 }
 
 impl Session {
+    /// Drop the unlocks that waited [`VAULT_UNLOCK_LIMIT`] for a reply with
+    /// no prompt open: their app gave up, so they no longer decide where
+    /// prompts go. One whose client has a prompt open stays.
+    fn prune_vault_askers(&mut self) {
+        let prompts = &self.vault_prompts;
+        self.vault_askers.retain(|(asker, _, since)| {
+            since.elapsed() < VAULT_UNLOCK_LIMIT || prompts.iter().any(|(_, to)| to == asker)
+        });
+    }
+
+    /// A vault prompt shown to client `number` ended without the reply:
+    /// once it has none open, its unlocks wait from now again, as the
+    /// app's does (`Vault::prompt_closed`).
+    fn vault_prompt_closed(&mut self, number: u64) {
+        if self.vault_prompts.iter().any(|(_, to)| *to == number) {
+            return;
+        }
+        for (asker, _, since) in &mut self.vault_askers {
+            if *asker == number {
+                *since = Instant::now();
+            }
+        }
+    }
+
     /// Take the name its agent gave it; whether the title changed. An empty
     /// name keeps the title it has.
     fn rename(&mut self, name: &str) -> bool {
@@ -691,7 +723,7 @@ impl State {
             if session.is_some_and(|id| id != found.id) {
                 continue;
             }
-            found.vault_askers.retain(|(asker, _)| *asker != number);
+            found.vault_askers.retain(|(asker, _, _)| *asker != number);
             found.vault_prompts.retain(|(prompt, asker)| {
                 if *asker == number {
                     let _ = found.process.respond_ui(prompt, UiAnswer::Cancelled);
@@ -1616,7 +1648,9 @@ impl Server {
                     && let Some(asked) = asked
                     && let Some(found) = self.state.lock().unwrap().session(&session)
                 {
-                    found.vault_askers.retain(|(_, request)| *request != asked);
+                    found
+                        .vault_askers
+                        .retain(|(_, request, _)| *request != asked);
                 }
                 sent
             }
@@ -2130,7 +2164,11 @@ impl Server {
                                 // taps take it (`PiProcess::tap`).
                                 if event["aborted"] == true {
                                     session.questions.clear();
-                                    session.vault_prompts.clear();
+                                    let shown: Vec<u64> =
+                                        session.vault_prompts.drain(..).map(|(_, to)| to).collect();
+                                    for number in shown {
+                                        session.vault_prompt_closed(number);
+                                    }
                                 }
                                 // A run may have started its conversation
                                 // file, or another one (`/new`, `/resume`).
@@ -2181,7 +2219,9 @@ impl Server {
                     let request = reply.as_ref().and_then(|reply| reply["requestId"].as_str());
                     let mut state = self.state.lock().unwrap();
                     if let (Some(request), Some(session)) = (request, state.live(id, generation)) {
-                        session.vault_askers.retain(|(_, asked)| asked != request);
+                        session
+                            .vault_askers
+                            .retain(|(_, asked, _)| asked != request);
                     }
                 }
                 Incoming::Ui(_) => {}
@@ -2278,7 +2318,10 @@ impl Server {
         })?;
         let asked = format!("{}{tag}-{request}", wire::RELAYED_REQUEST);
         let session = state.session(id)?;
-        session.vault_askers.push((number, asked.clone()));
+        session.prune_vault_askers();
+        session
+            .vault_askers
+            .push((number, asked.clone(), Instant::now()));
         Some(asked)
     }
 
@@ -2291,7 +2334,8 @@ impl Server {
         let Some(session) = state.live(id, generation) else {
             return;
         };
-        let asker = session.vault_askers.first().map(|(number, _)| *number);
+        session.prune_vault_askers();
+        let asker = session.vault_askers.first().map(|(number, _, _)| *number);
         let process = session.process.clone();
         // Shown as the session asked: the window checks its nonce and
         // cancels anything that is not its own prompt.
@@ -2350,9 +2394,14 @@ impl Server {
             };
             let mut state = server.state.lock().unwrap();
             if let Some(session) = state.session(&id) {
-                session
+                while let Some(at) = session
                     .vault_prompts
-                    .retain(|(prompt, _)| *prompt != question);
+                    .iter()
+                    .position(|(prompt, _)| *prompt == question)
+                {
+                    let (_, number) = session.vault_prompts.remove(at);
+                    session.vault_prompt_closed(number);
+                }
                 let open = session.questions.len();
                 session.questions.retain(|q| q.id != question);
                 if session.questions.len() < open {
@@ -2508,6 +2557,7 @@ fn answer_vault_prompt(
         return Err("that answer does not fit the question".into());
     }
     session.vault_prompts.remove(at);
+    session.vault_prompt_closed(number);
     session
         .process
         .respond_ui(id, answer)
@@ -2751,14 +2801,16 @@ mod tests {
         ]
     }
 
-    /// The vault passphrase prompt goes only to a client of the local
-    /// endpoint: the owner over the tailnet who asks to unlock is never
-    /// shown it, and the session gets a cancel.
+    /// A server for tests in `gss-<name>-<pid>` with one session `s1`
+    /// whose agent answers every command, asks for the vault passphrase
+    /// (`v1`) on `unlock_vault`, then replies to it, except that it never
+    /// replies to a requestId saying `open` and does nothing at all for one
+    /// saying `held`. Every dialog answer is appended to `answers` in the
+    /// folder it returns.
     #[cfg(unix)]
-    #[test]
-    fn a_vault_prompt_is_never_shown_to_a_client_from_outside_the_local_endpoint() {
-        let server = test_server("vault-via", None);
-        let dir = std::env::temp_dir().join(format!("gss-vault-agent-{}", std::process::id()));
+    fn vault_server(name: &str) -> (Arc<Server>, PathBuf, Arc<PiProcess>) {
+        let server = test_server(name, None);
+        let dir = std::env::temp_dir().join(format!("gss-{name}-agent-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let script = r#"while IFS= read -r line; do
@@ -2768,7 +2820,16 @@ mod tests {
   case "$line" in
     *'"type":"get_messages"'*) data='{"messages":[]}' ;;
     *'"type":"get_state"'*) data='{"isStreaming":false}' ;;
-    *unlock_vault*) printf '{"type":"extension_ui_request","id":"v1","method":"input","title":"gentle-shell.vault-passphrase/v1:0123456789abcdef0123456789abcdef"}\n' ;;
+    *unlock_vault*)
+      request=$(printf '%s' "$line" | sed -n 's/.*\\"requestId\\":\\"\([^\\]*\)\\".*/\1/p')
+      case "$request" in
+        *held*) ;;
+        *)
+          printf '{"type":"extension_ui_request","id":"v1","method":"input","title":"gentle-shell.vault-passphrase/v1:0123456789abcdef0123456789abcdef"}\n'
+          case "$request" in *open*) ;; *)
+            printf '{"type":"extension_ui_request","id":"d","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"requestId\\":\\"%s\\",\\"ok\\":true,\\"data\\":{}}"]}\n' "$request" ;;
+          esac ;;
+      esac ;;
   esac
   printf '{"type":"response","id":"%s","command":"x","success":true,"data":%s}\n' "$id" "$data"
 done"#;
@@ -2803,30 +2864,139 @@ done"#;
             named: false,
         });
         server.follow_later("s1", 0, incoming).unwrap();
+        (server, dir, process)
+    }
 
-        let (client, _, _task) = join(&server, Via::Tailnet { owner: true });
+    /// A client admitted as `via` and attached to `s1`, past its snapshot.
+    #[cfg(unix)]
+    fn vault_client(server: &Arc<Server>, via: Via) -> Connection {
+        let (client, _, _task) = join(server, via);
         client.send(&wire::attach("s1")).unwrap();
         while plain::first_message(&client, HELLO_DEADLINE).unwrap()["type"] != "snapshot" {}
-        let unlock = json!({"schema": pi_rpc::desktop_rpc::SCHEMA, "requestId": "desktop-1",
+        client
+    }
+
+    /// `client` asks `s1` to unlock its vault as Desktop request `request`.
+    #[cfg(unix)]
+    fn unlock_vault(client: &Connection, request: &str) {
+        let unlock = json!({"schema": pi_rpc::desktop_rpc::SCHEMA, "requestId": request,
             "method": "unlock_vault", "params": {}});
         client
-            .send(&wire::desktop("s1", "d1", &unlock.to_string()))
+            .send(&wire::desktop("s1", request, &unlock.to_string()))
             .unwrap();
+    }
+
+    /// Wait until the agent took `client`'s command: its response came.
+    #[cfg(unix)]
+    fn took(client: &Connection) {
+        while plain::first_message(client, HELLO_DEADLINE).unwrap()["type"] != "response" {}
+    }
+
+    /// The ids of the vault prompts `client` was sent within a second.
+    #[cfg(unix)]
+    fn vault_prompts_of(client: &Connection) -> Vec<String> {
+        std::thread::sleep(Duration::from_secs(1));
+        let incoming = client.incoming();
+        std::iter::from_fn(|| incoming.try_recv().ok())
+            .filter(|message| {
+                message["record"]["title"]
+                    .as_str()
+                    .is_some_and(|title| title.contains(pi_rpc::VAULT_PASSPHRASE_MARKER))
+            })
+            .map(|message| message["record"]["id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// Wait until the agent in `dir` got an answer containing `text`.
+    #[cfg(unix)]
+    fn agent_answered(dir: &std::path::Path, text: &str) {
         let answers = dir.join("answers");
         let deadline = Instant::now() + HELLO_DEADLINE;
-        while !std::fs::read_to_string(&answers)
-            .is_ok_and(|text| text.contains(r#""id":"v1","cancelled":true"#))
-        {
-            assert!(Instant::now() < deadline, "the prompt was never cancelled");
+        while !std::fs::read_to_string(&answers).is_ok_and(|answers| answers.contains(text)) {
+            assert!(Instant::now() < deadline, "the agent never got {text}");
             std::thread::sleep(Duration::from_millis(20));
         }
-        let incoming = client.incoming();
-        while let Ok(message) = incoming.try_recv() {
-            assert_ne!(
-                message["record"]["id"], "v1",
-                "the prompt reached {message}"
-            );
+    }
+
+    /// Make every pending unlock of `s1` look `age` old.
+    #[cfg(unix)]
+    fn age_vault_askers(server: &Arc<Server>, age: Duration) {
+        let mut state = server.state.lock().unwrap();
+        for (_, _, since) in &mut state.session("s1").unwrap().vault_askers {
+            *since = Instant::now().checked_sub(age).unwrap();
         }
+    }
+
+    /// The vault passphrase prompt goes only to a client of the local
+    /// endpoint: the owner over the tailnet who asks to unlock is never
+    /// shown it, and the session gets a cancel.
+    #[cfg(unix)]
+    #[test]
+    fn a_vault_prompt_is_never_shown_to_a_client_from_outside_the_local_endpoint() {
+        let (server, dir, process) = vault_server("vault-via");
+        let client = vault_client(&server, Via::Tailnet { owner: true });
+        unlock_vault(&client, "desktop-1");
+        agent_answered(&dir, r#""id":"v1","cancelled":true"#);
+        assert_eq!(vault_prompts_of(&client), Vec::<String>::new());
+        process.shutdown(Duration::ZERO);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An unlock the session never replied to stops deciding where prompts
+    /// go once the app's own limit has passed: the next client's genuine
+    /// prompt reaches it, not the client still waiting in vain.
+    #[cfg(unix)]
+    #[test]
+    fn an_unlock_never_replied_to_gives_way_after_the_apps_limit() {
+        let (server, dir, process) = vault_server("vault-stale");
+        let first = vault_client(&server, Via::Local);
+        let second = vault_client(&server, Via::Local);
+        unlock_vault(&first, "held-1");
+        took(&first);
+        age_vault_askers(&server, VAULT_UNLOCK_LIMIT + Duration::from_secs(1));
+        unlock_vault(&second, "desktop-1");
+        assert_eq!(vault_prompts_of(&second), ["v1"]);
+        assert_eq!(vault_prompts_of(&first), Vec::<String>::new());
+        second
+            .send(&wire::answer_to(
+                "s1",
+                "v1",
+                &UiAnswer::Value("correct horse".into()),
+            ))
+            .unwrap();
+        agent_answered(&dir, "correct horse");
+        process.shutdown(Duration::ZERO);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An unlock whose prompt is open never ages out, however long the
+    /// person takes: its client stays the asker and its answer goes through.
+    #[cfg(unix)]
+    #[test]
+    fn an_unlock_with_an_open_prompt_never_ages_out() {
+        let (server, dir, process) = vault_server("vault-typing");
+        let first = vault_client(&server, Via::Local);
+        let second = vault_client(&server, Via::Local);
+        unlock_vault(&first, "open-1");
+        assert_eq!(vault_prompts_of(&first), ["v1"]);
+        age_vault_askers(&server, VAULT_UNLOCK_LIMIT + Duration::from_secs(1));
+        // Recording another unlock reads the list.
+        unlock_vault(&second, "held-2");
+        took(&second);
+        let askers: Vec<u64> = {
+            let mut state = server.state.lock().unwrap();
+            let session = state.session("s1").unwrap();
+            session.vault_askers.iter().map(|(n, _, _)| *n).collect()
+        };
+        assert_eq!(askers.len(), 2, "the typing client's unlock was dropped");
+        first
+            .send(&wire::answer_to(
+                "s1",
+                "v1",
+                &UiAnswer::Value("correct horse".into()),
+            ))
+            .unwrap();
+        agent_answered(&dir, "correct horse");
         process.shutdown(Duration::ZERO);
         let _ = std::fs::remove_dir_all(&dir);
     }
