@@ -34,8 +34,9 @@
 //! - With `"botSchedules": true` ([`supports_bot_schedules`]), the owner
 //!   may keep up to [`super::schedule::BOT_SCHEDULE_LIMIT`] schedules per
 //!   bot, beside the daily rule: `bot_schedule_list` (`id`, `botId`)
-//!   answers `bot_schedules` with each schedule, its `next` runs and recent
-//!   `skipped` ones, and the machine's `clock`; `bot_schedule_set` (`id`,
+//!   answers `bot_schedules` with each schedule, its `next` runs, recent
+//!   `skipped` ones and the `error` that stops it, if any, and the
+//!   machine's `clock`; `bot_schedule_set` (`id`,
 //!   `botId`, `schedule`, upserted by its `key`) answers `bot_schedule`;
 //!   `bot_schedule_remove` (`id`, `botId`, `key`) answers
 //!   `bot_schedule_removed`.

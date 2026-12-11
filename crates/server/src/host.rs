@@ -4390,6 +4390,114 @@ mod tests {
         task.join().unwrap();
     }
 
+    /// The host's own overlap answer, through a schedule's pass: its last
+    /// run's launch in flight, or its session working or waiting, skips the
+    /// next run with the reason; a session at rest doesn't.
+    #[cfg(unix)]
+    #[test]
+    fn a_schedule_skips_while_its_last_run_starts_works_or_waits_but_not_at_rest() {
+        const SESSION: &str = "abcdef0123456789";
+        let server = test_server("schedules-busy", None);
+        let _ = std::fs::remove_dir_all(&server.paths.dir);
+        server.paths.create().unwrap();
+        let spec = pi_rpc::remote::relay::BotSpec {
+            name: "Notes".into(),
+            instructions: "Summarize notes.".into(),
+            cwd: server.paths.dir.to_str().unwrap().into(),
+        };
+        let bot = crate::bots::create(&server.paths.bots(), spec).unwrap().id;
+        let hourly =
+            json!({"key":"often", "text":"Check.", "rule":{"kind":"interval", "every":60}});
+        let start = 1_800_000_000 / 3600 * 3600;
+        let schedule = pi_rpc::remote::schedule::BotSchedule::parse(&hourly).unwrap();
+        schedules::set(&server.paths, &bot, schedule, start).unwrap();
+        // The schedule's last run, delivered to a session the host lists.
+        let history = server.paths.bot_assignments(&bot);
+        let last = activations::queue(&history, &bot, "often", "at-1", "Check.".into(), &|_, _| {
+            false
+        })
+        .unwrap();
+        let delivered = assignments::Run {
+            session_id: Some(SESSION.into()),
+            outcome: assignments::Outcome::Delivered,
+        };
+        assignments::save_run(&history, &last.id, &delivered).unwrap();
+        let saved = Saved {
+            id: SESSION.into(),
+            title: "Notes".into(),
+            cwd: String::new(),
+            session_file: None,
+            launch: None,
+            bot_id: Some(bot.clone()),
+            hibernated: true,
+        };
+        server.restore_hibernated(&saved, PathBuf::new(), None);
+        let session = |running: bool, asks: bool| {
+            let mut state = server.state.lock().unwrap();
+            let found = state.session(SESSION).unwrap();
+            found.running = running;
+            found.questions = if asks {
+                let question =
+                    json!({"id":"consent", "method":"confirm", "title":"Go?", "message":"Sure?"});
+                vec![serde_json::from_value(question).unwrap()]
+            } else {
+                Vec::new()
+            };
+            state.refresh(SESSION);
+        };
+        let pass = |hours: i64| {
+            let launching = server.assignment_writes.lock().unwrap();
+            let mut queued = Vec::new();
+            let errors = schedules::reconcile(
+                &server.paths,
+                &bot,
+                start + hours * 3600,
+                &|_| 0,
+                &mut queued,
+                &server.running_assignment(&launching),
+                &server.busy_assignment(&launching),
+            );
+            assert_eq!(errors, Vec::<String>::new());
+            queued
+                .into_iter()
+                .map(|assignment| assignment.submission_id)
+                .collect::<Vec<_>>()
+        };
+        server
+            .assignment_writes
+            .lock()
+            .unwrap()
+            .insert(last.id.clone(), SESSION.into());
+        assert!(pass(1).is_empty());
+        server.assignment_writes.lock().unwrap().clear();
+        session(true, false);
+        assert!(pass(2).is_empty());
+        session(false, true);
+        assert!(pass(3).is_empty());
+        let entry = schedules::list(&server.paths, &bot).unwrap().remove(0);
+        let skipped: Vec<(i64, &str)> = entry
+            .skipped
+            .iter()
+            .map(|skip| (skip.at, skip.reason.as_str()))
+            .collect();
+        assert_eq!(
+            skipped,
+            [
+                (start + 3600, "the previous run was still starting"),
+                (start + 2 * 3600, "the previous run was still working"),
+                (
+                    start + 3 * 3600,
+                    "the previous run was still waiting for someone"
+                ),
+            ]
+        );
+        // At rest: the next one runs.
+        session(false, false);
+        let ran = format!("activation:often:at-{}", (start + 4 * 3600) / 60);
+        assert_eq!(pass(4), [ran]);
+        let _ = std::fs::remove_dir_all(&server.paths.dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn private_bot_schedules_are_for_the_machine_owner() {

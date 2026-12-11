@@ -7,7 +7,8 @@
 //! A pass queues the occurrences after it oldest first, with the catch-up
 //! policy of [`schedule::due`], and moves it past each one after saving.
 //! An occurrence whose schedule's previous run still works is skipped and
-//! recorded instead.
+//! recorded instead. What stops a schedule's pass is recorded too, until a
+//! pass goes through or its rule changes.
 
 use std::path::Path;
 
@@ -26,6 +27,15 @@ const INVALID: &str = "private bot schedule storage is invalid";
 const SAVE_ERROR: &str = "could not save private bot schedules";
 /// Eight schedules whose text escapes to 6 bytes per byte, and their skips.
 const BYTES_LIMIT: usize = 512 * 1024;
+/// The longest skip reason or error message a schedule keeps.
+const MESSAGE_LIMIT: usize = 256;
+
+fn message(field: Option<&Value>) -> Option<String> {
+    field?
+        .as_str()
+        .filter(|text| !text.is_empty() && text.len() <= MESSAGE_LIMIT)
+        .map(str::to_string)
+}
 
 /// An occurrence that didn't run, and why.
 #[derive(Debug, Clone, PartialEq)]
@@ -42,17 +52,35 @@ impl Skip {
 
     fn parse(skip: &Value) -> Option<Self> {
         let fields = skip.as_object().filter(|fields| fields.len() == 3)?;
-        let text = |field: &str, limit: usize| {
-            fields
-                .get(field)?
-                .as_str()
-                .filter(|text| !text.is_empty() && text.len() <= limit)
-                .map(str::to_string)
-        };
         Some(Self {
-            id: text("id", 64)?,
+            id: fields
+                .get("id")?
+                .as_str()
+                .filter(|id| !id.is_empty() && id.len() <= 64)?
+                .to_string(),
             at: fields.get("at")?.as_i64()?,
-            reason: text("reason", 256)?,
+            reason: message(fields.get("reason"))?,
+        })
+    }
+}
+
+/// What stopped a schedule's pass, and since when.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Halt {
+    pub at: i64,
+    pub message: String,
+}
+
+impl Halt {
+    fn to_value(&self) -> Value {
+        json!({"at": self.at, "message": self.message})
+    }
+
+    fn parse(halt: &Value) -> Option<Self> {
+        let fields = halt.as_object().filter(|fields| fields.len() == 2)?;
+        Some(Self {
+            at: fields.get("at")?.as_i64()?,
+            message: message(fields.get("message"))?,
         })
     }
 }
@@ -63,10 +91,13 @@ pub struct Entry {
     pub schedule: BotSchedule,
     pub checkpoint: i64,
     pub skipped: Vec<Skip>,
+    /// Set while what went wrong stops its pass.
+    pub error: Option<Halt>,
 }
 
 impl Entry {
-    /// What a client reads: the schedule, its next 3 runs and its recent skips.
+    /// What a client reads: the schedule, its next 3 runs, its recent skips
+    /// and what stops it, if anything does.
     pub fn wire(&self, bot_id: &str, now: i64, offset_at: &dyn Fn(i64) -> i64) -> Value {
         let BotSchedule { key, rule, .. } = &self.schedule;
         // Nothing at or before the checkpoint runs, should the clock go back.
@@ -83,11 +114,13 @@ impl Entry {
         let mut shown = self.schedule.to_value();
         shown["next"] = next.into();
         shown["skipped"] = self.skipped.iter().map(Skip::to_value).collect();
+        shown["error"] = self.error.as_ref().map_or(Value::Null, Halt::to_value);
         shown
     }
 }
 
-/// The saved list: `{"schedules": [...], "state": {key: {checkpoint, skipped}}}`.
+/// The saved list: `{"schedules": [...], "state": {key: {checkpoint,
+/// skipped, error?}}}`.
 fn read(path: &Path) -> Result<Vec<Entry>, String> {
     let Some(bytes) = assignments::read_history(path, BYTES_LIMIT, READ_ERROR, INVALID)? else {
         return Ok(Vec::new());
@@ -110,8 +143,12 @@ fn read(path: &Path) -> Result<Vec<Entry>, String> {
             let saved = state
                 .get(&schedule.key)
                 .and_then(Value::as_object)
-                .filter(|saved| saved.len() == 2)
+                .filter(|saved| saved.len() == 2 + usize::from(saved.contains_key("error")))
                 .ok_or(INVALID)?;
+            let error = saved
+                .get("error")
+                .map(|error| Halt::parse(error).ok_or(INVALID))
+                .transpose()?;
             let skipped = saved
                 .get("skipped")
                 .and_then(Value::as_array)
@@ -126,6 +163,7 @@ fn read(path: &Path) -> Result<Vec<Entry>, String> {
                 schedule,
                 checkpoint,
                 skipped,
+                error,
             })
         })
         .collect()
@@ -136,10 +174,11 @@ fn save(path: &Path, entries: &[Entry]) -> Result<(), String> {
         .iter()
         .map(|entry| {
             let skipped: Vec<Value> = entry.skipped.iter().map(Skip::to_value).collect();
-            (
-                entry.schedule.key.clone(),
-                json!({"checkpoint": entry.checkpoint, "skipped": skipped}),
-            )
+            let mut state = json!({"checkpoint": entry.checkpoint, "skipped": skipped});
+            if let Some(error) = &entry.error {
+                state["error"] = error.to_value();
+            }
+            (entry.schedule.key.clone(), state)
         })
         .collect();
     let schedules: Vec<&BotSchedule> = entries.iter().map(|entry| &entry.schedule).collect();
@@ -156,8 +195,9 @@ pub fn list(paths: &Paths, bot_id: &str) -> Result<Vec<Entry>, String> {
 }
 
 /// Add a schedule, or replace the one with its key. A new schedule or a new
-/// rule starts at `now`, so a time already past never runs at once; a new
-/// text alone keeps the checkpoint and the runs it still owes.
+/// rule starts at `now`, so a time already past never runs at once, and
+/// with no error; a new text alone keeps the checkpoint and the runs it
+/// still owes.
 pub fn set(paths: &Paths, bot_id: &str, schedule: BotSchedule, now: i64) -> Result<Entry, String> {
     assignments::definition(paths, bot_id)?;
     let path = paths.bot_schedules(bot_id);
@@ -170,6 +210,7 @@ pub fn set(paths: &Paths, bot_id: &str, schedule: BotSchedule, now: i64) -> Resu
             let entry = &mut entries[position];
             if entry.schedule.rule != schedule.rule {
                 entry.checkpoint = now;
+                entry.error = None;
             }
             entry.schedule = schedule;
             position
@@ -179,6 +220,7 @@ pub fn set(paths: &Paths, bot_id: &str, schedule: BotSchedule, now: i64) -> Resu
                 schedule,
                 checkpoint: now,
                 skipped: Vec::new(),
+                error: None,
             });
             entries.len() - 1
         }
@@ -238,11 +280,42 @@ pub fn reconcile(
     };
     let mut errors = Vec::new();
     for index in 0..entries.len() {
-        if let Err(error) = pass.run(&mut entries, index, now, offset_at, queued) {
-            errors.push(format!("schedule {}: {error}", entries[index].schedule.key));
+        let outcome = pass.run(&mut entries, index, now, offset_at, queued);
+        let key = entries[index].schedule.key.clone();
+        let halt = &mut entries[index].error;
+        // What stops it is saved once, with when it first did; a pass that
+        // goes through clears it. Neither save matters to the work itself.
+        let changed = match &outcome {
+            Ok(()) => halt.take().is_some(),
+            Err(error) => {
+                let message = clip(error);
+                let new = halt.as_ref().is_none_or(|halt| halt.message != message);
+                if new {
+                    *halt = Some(Halt { at: now, message });
+                }
+                new
+            }
+        };
+        if let Err(error) = outcome {
+            errors.push(format!("schedule {key}: {error}"));
+        }
+        if changed && let Err(error) = save(&path, &entries) {
+            errors.push(format!("schedule {key}: {error}"));
         }
     }
     errors
+}
+
+/// A message a schedule's state can keep: not empty, and not too long.
+fn clip(text: &str) -> String {
+    let mut end = text.len().min(MESSAGE_LIMIT);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    match &text[..end] {
+        "" => "unknown error".into(),
+        clipped => clipped.into(),
+    }
 }
 
 struct Pass<'a> {
@@ -292,17 +365,18 @@ impl Pass<'_> {
         Ok(())
     }
 
-    /// Why the schedule's latest run holds `occurrence` back, if it does. The
-    /// occurrence's own work, queued before a crash, is a replay instead.
+    /// Why the schedule's latest run holds `occurrence` back, if it does.
+    /// Only its own runs (`at-…` occurrences) count, not daily or event work
+    /// sharing its key; and the occurrence's own work, queued before a crash,
+    /// is a replay instead.
     fn overlap(&self, key: &str, occurrence: &str) -> Result<Option<&'static str>, String> {
-        let prefix = format!("activation:{key}:");
+        let prefix = format!("activation:{key}:at-");
+        let own = format!("activation:{key}:{occurrence}");
         let latest = assignments::list(self.history, self.bot_id)?
             .into_iter()
             .rev()
             .find(|assignment| assignment.submission_id.starts_with(&prefix));
-        let Some(latest) =
-            latest.filter(|latest| latest.submission_id[prefix.len()..] != *occurrence)
-        else {
+        let Some(latest) = latest.filter(|latest| latest.submission_id != own) else {
             return Ok(None);
         };
         let run = assignments::run(self.history, &latest.id)?;
@@ -375,6 +449,18 @@ mod tests {
 
         fn file(&self) -> std::path::PathBuf {
             self.0.bot_schedules(&self.1)
+        }
+
+        fn history(&self) -> std::path::PathBuf {
+            self.0.bot_assignments(&self.1)
+        }
+
+        fn entry(&self, key: &str) -> Entry {
+            list(&self.0, &self.1)
+                .unwrap()
+                .into_iter()
+                .find(|entry| entry.schedule.key == key)
+                .unwrap()
         }
     }
 
@@ -617,5 +703,297 @@ mod tests {
         crate::bots::remove(&bot.0.bots(), &bot.1).unwrap();
         assert!(bot.pass(at(3, "08:00")).is_empty());
         assert!(!bot.0.bot_assignments(&bot.1).exists());
+    }
+
+    #[test]
+    fn a_schedule_stopped_by_an_error_says_so_until_it_goes_on_or_its_rule_changes() {
+        let bot = Bot::new("halted");
+        bot.set("a", "A.", times(&["09:00"]), at(0, "08:00"))
+            .unwrap();
+        bot.set("b", "B.", times(&["09:00"]), at(0, "08:00"))
+            .unwrap();
+        let (queued, _) = bot.pass_with(at(0, "09:00"), &utc, &|_, _| None);
+        let run = bot
+            .history()
+            .with_extension(format!("{}.run.json", queued[0].id));
+        std::fs::write(&run, "{}").unwrap();
+        let invalid = "private bot run storage is invalid";
+        let halted = Some(Halt {
+            at: at(1, "09:00"),
+            message: invalid.into(),
+        });
+        let (_, errors) = bot.pass_with(at(1, "09:00"), &utc, &|_, _| None);
+        assert_eq!(errors, [format!("schedule a: {invalid}")]);
+        assert_eq!(bot.entry("a").error, halted);
+        assert_eq!(bot.entry("b").error, None);
+        let shown = bot.entry("a").wire(&bot.1, at(1, "09:00"), &utc);
+        assert_eq!(
+            shown["error"],
+            json!({"at": at(1, "09:00"), "message": invalid})
+        );
+        assert_eq!(bot.entry("b").wire(&bot.1, 0, &utc)["error"], Value::Null);
+        // Still stopped by the same error: it says since when, and the file
+        // isn't written again each pass.
+        let saved = std::fs::read(bot.file()).unwrap();
+        let (_, errors) = bot.pass_with(at(1, "09:05"), &utc, &|_, _| None);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(std::fs::read(bot.file()).unwrap(), saved);
+        // A new text doesn't clear it; a pass that goes through does.
+        bot.set("a", "New A.", times(&["09:00"]), at(1, "09:06"))
+            .unwrap();
+        assert_eq!(bot.entry("a").error, halted);
+        let refused = Run {
+            session_id: None,
+            outcome: Outcome::NotDelivered("refused".into()),
+        };
+        assignments::save_run(&bot.history(), &queued[0].id, &refused).unwrap();
+        let (again, errors) = bot.pass_with(at(1, "09:10"), &utc, &|_, _| None);
+        assert_eq!(errors, Vec::<String>::new());
+        assert_eq!(submissions(&again), ran("a", &[at(1, "09:00")]));
+        assert_eq!(bot.entry("a").error, None);
+        // Stopped again, then a new rule: it starts over, with no error.
+        let latest = bot
+            .history()
+            .with_extension(format!("{}.run.json", again[0].id));
+        std::fs::write(&latest, "{}").unwrap();
+        let (_, errors) = bot.pass_with(at(2, "09:00"), &utc, &|_, _| None);
+        assert_eq!(errors.len(), 1);
+        assert!(bot.entry("a").error.is_some());
+        bot.set("a", "New A.", times(&["10:00"]), at(2, "09:30"))
+            .unwrap();
+        assert_eq!(bot.entry("a").error, None);
+        assert_eq!(bot.entry("a").checkpoint, at(2, "09:30"));
+    }
+
+    #[test]
+    fn only_a_schedules_own_runs_hold_it_back_not_daily_or_event_work_with_its_key() {
+        let bot = Bot::new("shared-key");
+        let start = at(0, "12:00");
+        bot.set("notes", "Check.", every(5), start).unwrap();
+        let queue = |occurrence: &str| {
+            activations::queue(
+                &bot.history(),
+                &bot.1,
+                "notes",
+                occurrence,
+                "Daily.".into(),
+                &|_, _| false,
+            )
+            .unwrap()
+        };
+        let daily = queue(&format!("utc-{MONDAY}"));
+        let event = queue("revision-42");
+        let working = |id: &str, _: Option<&str>| {
+            (id == daily.id || id == event.id).then_some("the previous run was still working")
+        };
+        let (queued, errors) = bot.pass_with(start + 300, &utc, &working);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(submissions(&queued), ran("notes", &[start + 300]));
+        assert!(bot.entry("notes").skipped.is_empty());
+    }
+
+    #[test]
+    fn a_replay_after_a_crash_is_neither_a_duplicate_nor_an_overlap() {
+        let bot = Bot::new("replay");
+        let start = at(0, "12:00");
+        bot.set("often", "Check.", every(5), start).unwrap();
+        // Queued before a crash, its checkpoint never saved.
+        let first = activations::queue(
+            &bot.history(),
+            &bot.1,
+            "often",
+            &format!("at-{}", (start + 300) / 60),
+            "Check.".into(),
+            &|_, _| false,
+        )
+        .unwrap();
+        let working = |_: &str, _: Option<&str>| Some("the previous run was still working");
+        let (queued, errors) = bot.pass_with(start + 300, &utc, &working);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].id, first.id);
+        assert_eq!(assignments::list(&bot.history(), &bot.1).unwrap().len(), 1);
+        let entry = bot.entry("often");
+        assert!(entry.skipped.is_empty());
+        assert_eq!(entry.checkpoint, start + 300);
+    }
+
+    #[test]
+    fn each_kind_catches_up_by_how_often_it_runs_in_a_day() {
+        let cases = [
+            (
+                json!({"kind":"every_days","every":1,"from":"2024-01-01","times":["09:00"]}),
+                10,
+                7,
+            ),
+            (
+                json!({"kind":"every_days","every":1,"from":"2024-01-01","times":["09:00","21:00"]}),
+                10,
+                1,
+            ),
+            (
+                json!({"kind":"weekly","every":1,"from":"2024-01-01","days":[1],"times":["09:00"]}),
+                70,
+                7,
+            ),
+            (
+                json!({"kind":"weekly","every":1,"from":"2024-01-01","days":[1],"times":["09:00","10:00"]}),
+                70,
+                1,
+            ),
+            (
+                json!({"kind":"monthly","on":{"day":1},"times":["09:00"]}),
+                300,
+                7,
+            ),
+            (
+                json!({"kind":"monthly","on":"last","times":["09:00","10:00"]}),
+                300,
+                1,
+            ),
+            (
+                json!({"kind":"times","times":["09:00"],"days":[1,3]}),
+                30,
+                7,
+            ),
+            (
+                json!({"kind":"random","window":{"from":"09:00","to":"10:00"},"count":1}),
+                10,
+                7,
+            ),
+            (
+                json!({"kind":"random","window":{"from":"09:00","to":"10:00"},"count":2}),
+                10,
+                1,
+            ),
+            (json!({"kind":"interval","every":1440}), 10, 7),
+            (json!({"kind":"interval","every":5}), 10, 1),
+        ];
+        for (i, (rule, days, want)) in cases.into_iter().enumerate() {
+            let bot = Bot::new(&format!("kind-{i}"));
+            bot.set("k", "Go.", rule.clone(), at(0, "08:00")).unwrap();
+            let ran = bot.pass(at(days, "23:59"));
+            assert_eq!(ran.len(), want, "{rule} {ran:?}");
+            assert!(bot.pass(at(days, "23:59")).is_empty());
+            let minute = |s: &String| s.rsplit('-').next().unwrap().parse::<i64>().unwrap();
+            assert!(
+                ran.windows(2)
+                    .all(|pair| minute(&pair[0]) < minute(&pair[1]))
+            );
+        }
+    }
+
+    #[test]
+    fn a_local_time_the_clock_skips_or_repeats_runs_once_in_the_pass() {
+        // Berlin-like: UTC+1 to UTC+2 at 01:00 UTC on day 1, back on day 3.
+        let spring = (MONDAY + 1) * 86_400 + 3600;
+        let fall = (MONDAY + 3) * 86_400 + 3600;
+        let berlin = move |t: i64| {
+            if (spring..fall).contains(&t) {
+                7200
+            } else {
+                3600
+            }
+        };
+        let bot = Bot::new("dst");
+        bot.set("k", "Go.", times(&["02:30"]), at(0, "12:00"))
+            .unwrap();
+        let mut passes = Vec::new();
+        let mut now = at(0, "12:00");
+        while now <= at(4, "12:00") {
+            let (queued, errors) = bot.pass_with(now, &berlin, &|_, _| None);
+            assert!(errors.is_empty());
+            passes.extend(queued.into_iter().map(|a| (now, a.submission_id)));
+            now += 60;
+        }
+        // Day 1's 02:30 never shows: it runs at the jump. Day 3's shows
+        // twice: it runs the first time.
+        let expected: Vec<(i64, String)> = [spring, at(2, "00:30"), at(3, "00:30"), at(4, "01:30")]
+            .into_iter()
+            .map(|t| (t, ran("k", &[t]).remove(0)))
+            .collect();
+        assert_eq!(passes, expected);
+    }
+
+    #[test]
+    fn invalid_files_are_left_untouched_by_the_pass_and_requests() {
+        let bot = Bot::new("invalid");
+        bot.set("a", "A.", every(5), at(0, "08:00")).unwrap();
+        let good: Value = serde_json::from_slice(&std::fs::read(bot.file()).unwrap()).unwrap();
+        let rule = good["schedules"][0]["rule"].clone();
+        let one = json!([{"key":"a","text":"A.","rule":rule}]);
+        let state = |state: Value| json!({"schedules": one, "state": {"a": state}}).to_string();
+        let skip = json!({"id":"at-1","at":60,"reason":"r"});
+        let cases = vec![
+            json!({"schedules":[{"key":"a","text":"A.","rule":rule},{"key":"a","text":"B.","rule":rule}],
+                "state":{"a":{"checkpoint":0,"skipped":[]}}})
+            .to_string(),
+            json!({"schedules": one, "state":{"b":{"checkpoint":0,"skipped":[]}}}).to_string(),
+            state(json!({"checkpoint":"0","skipped":[]})),
+            state(json!({"checkpoint":1.5,"skipped":[]})),
+            state(json!({"checkpoint":0,"skipped":vec![skip.clone(); 21]})),
+            state(json!({"checkpoint":0,"skipped":[],"error":{"at":0,"message":""}})),
+            state(json!({"checkpoint":0,"skipped":[],"error":null})),
+            state(json!({"checkpoint":0,"skipped":[],"later":1})),
+            json!({"schedules": one, "state":{"a":{"checkpoint":0,"skipped":[]}},"x":1}).to_string(),
+            json!({"schedules":[{"key":"a","text":"A.","rule":{"kind":"interval","every":4}}],
+                "state":{"a":{"checkpoint":0,"skipped":[]}}})
+            .to_string(),
+            format!("{good} x"),
+        ];
+        for broken in cases {
+            std::fs::write(bot.file(), &broken).unwrap();
+            let (queued, errors) = bot.pass_with(at(5, "08:00"), &utc, &|_, _| None);
+            assert!(queued.is_empty());
+            assert_eq!(errors, vec![INVALID.to_string()], "{broken}");
+            assert!(bot.set("b", "B.", every(5), 0).is_err());
+            assert_eq!(remove(&bot.0, &bot.1, "a"), Err(INVALID.into()));
+            assert_eq!(std::fs::read_to_string(bot.file()).unwrap(), broken);
+        }
+        assert!(!bot.history().exists());
+    }
+
+    #[test]
+    fn the_largest_file_a_bot_can_reach_fits_the_cap() {
+        let bot = Bot::new("size");
+        // Each text byte escapes to six.
+        let text: String = "\u{1}".repeat(8192);
+        for i in 0..8 {
+            let key = format!("{}{i}", "k".repeat(63));
+            bot.set(&key, &text, every(5), at(0, "08:00")).unwrap();
+        }
+        // Every schedule's skips and error as long as they get.
+        let path = bot.file();
+        let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for (_, state) in record["state"].as_object_mut().unwrap() {
+            state["skipped"] = (0..20)
+                .map(|k| {
+                    json!({"id": format!("at-{}", i64::MAX / 60 - k), "at": i64::MAX - k,
+                        "reason": "r".repeat(MESSAGE_LIMIT)})
+                })
+                .collect();
+            state["checkpoint"] = json!(i64::MIN);
+            state["error"] = json!({"at": i64::MIN, "message": "m".repeat(MESSAGE_LIMIT)});
+        }
+        std::fs::write(&path, record.to_string()).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() < BYTES_LIMIT as u64);
+        assert_eq!(list(&bot.0, &bot.1).unwrap().len(), 8);
+    }
+
+    #[test]
+    fn removing_and_adding_again_starts_over_and_an_unchanged_set_keeps_the_checkpoint() {
+        let bot = Bot::new("readd");
+        let rule = times(&["09:00"]);
+        bot.set("a", "A.", rule.clone(), at(0, "08:00")).unwrap();
+        let kept = bot.set("a", "A.", rule.clone(), at(0, "10:00")).unwrap();
+        assert_eq!(kept.checkpoint, at(0, "08:00"));
+        remove(&bot.0, &bot.1, "a").unwrap();
+        let again = bot.set("a", "A.", rule.clone(), at(0, "10:00")).unwrap();
+        assert_eq!(again.checkpoint, at(0, "10:00"));
+        assert!(bot.pass(at(0, "10:00")).is_empty());
+        // The clock back before the checkpoint: nothing, and nothing written.
+        let before = std::fs::read(bot.file()).unwrap();
+        assert!(bot.pass(at(-3, "10:00")).is_empty());
+        assert_eq!(std::fs::read(bot.file()).unwrap(), before);
     }
 }

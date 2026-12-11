@@ -285,11 +285,20 @@ impl Rule {
         rule
     }
 
-    /// Rules that run several times a day catch up only their latest run,
+    /// Rules that can run several times a day catch up only their latest run,
     /// whatever their kind: several times in a day are repeats of the day.
+    /// One that runs once a day at most (an interval with one slot in its
+    /// day, one random time) catches up each missed day.
     fn sub_day(&self) -> bool {
         match self {
-            Self::Interval { .. } | Self::Random { .. } => true,
+            Self::Interval { every, window, .. } => {
+                let Window { from, to } = window.unwrap_or(Window {
+                    from: 0,
+                    to: 24 * 60 - 1,
+                });
+                (to - from) / every > 0
+            }
+            Self::Random { count, .. } => *count > 1,
             Self::Times { times, .. }
             | Self::EveryDays { times, .. }
             | Self::Weekly { times, .. }
@@ -410,8 +419,8 @@ pub fn seed(bot_id: &str, key: &str) -> String {
 }
 
 /// What a server should run now: the occurrences in `(after, now]`, after
-/// the catch-up policy. A rule that runs several times a day keeps only the
-/// latest; the others keep the latest 7, oldest first.
+/// the catch-up policy. A rule that can run several times a day keeps only
+/// the latest; the others keep the latest 7, oldest first.
 pub fn due(
     rule: &Rule,
     seed: &str,
@@ -981,6 +990,26 @@ mod tests {
         assert_eq!(shown(&two), ["2026-12-02 09:00", "2026-12-03 09:00"]);
         assert_eq!(due(&daily, "s", after, at("2026-12-02 08:59"), &utc), []);
         assert_eq!(due(&daily, "s", now, now, &utc), []);
+    }
+
+    #[test]
+    fn rules_that_run_once_a_day_catch_up_each_missed_day_whatever_their_kind() {
+        let (after, now) = (at("2026-12-01 09:00"), at("2026-12-11 23:59"));
+        let caught = |rule_json: &str| due(&rule(rule_json), "s", after, now, &utc).len();
+        // One slot a day: a whole day apart, or a window narrower than a step.
+        assert_eq!(caught(r#"{"kind":"interval","every":1440}"#), 7);
+        // Intervals restart each day, so a week-long step is one run a day.
+        assert_eq!(caught(r#"{"kind":"interval","every":10080}"#), 7);
+        let narrow = r#"{"kind":"interval","every":600,"window":{"from":"09:00","to":"17:00"}}"#;
+        assert_eq!(caught(narrow), 7);
+        let random = r#"{"kind":"random","window":{"from":"09:00","to":"10:00"},"count":1}"#;
+        assert_eq!(caught(random), 7);
+        // Two slots or more a day are repeats of the day: the latest only.
+        let two = r#"{"kind":"interval","every":480,"window":{"from":"09:00","to":"17:00"}}"#;
+        assert_eq!(caught(two), 1);
+        assert_eq!(caught(r#"{"kind":"interval","every":720}"#), 1);
+        let random = r#"{"kind":"random","window":{"from":"09:00","to":"10:00"},"count":2}"#;
+        assert_eq!(caught(random), 1);
     }
 
     #[test]
