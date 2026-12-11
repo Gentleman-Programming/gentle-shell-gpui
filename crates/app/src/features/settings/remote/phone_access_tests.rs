@@ -5,6 +5,30 @@ use gpui_kit::{
     Window,
 };
 
+#[test]
+fn remote_machine_display_name_preserves_custom_names() {
+    use super::{remote, remote_machine_display_name};
+    let mut local = remote::SavedMachine::this_machine();
+    assert_eq!(
+        remote_machine_display_name(&local, || "This machine".into()),
+        "This machine"
+    );
+    assert_eq!(
+        remote_machine_display_name(&local, || "Esta máquina".into()),
+        "Esta máquina"
+    );
+    local.name = "Custom local".into();
+    assert_eq!(
+        remote_machine_display_name(&local, || "Esta máquina".into()),
+        "Custom local"
+    );
+    local.fingerprint = "remote".into();
+    assert_eq!(
+        remote_machine_display_name(&local, || "Esta máquina".into()),
+        "Custom local"
+    );
+}
+
 const FIRST: &str = "http://127.0.0.1:47472/fixture-first";
 const SECOND: &str = "http://127.0.0.1:47472/fixture-second";
 const URL: &str = "https://fixture.example.ts.net/";

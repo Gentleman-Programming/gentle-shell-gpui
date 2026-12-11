@@ -1491,11 +1491,9 @@ impl SettingsView {
                 .truncate()
                 .text_sm()
                 .text_color(ui::fg())
-                .child(if saved.is_this_machine() {
+                .child(remote_machine_display_name(saved, || {
                     language::text(cx, "settings.remote.this_machine")
-                } else {
-                    saved.name.clone()
-                })
+                }))
                 .into_any_element()
         };
         let rename = {
@@ -1571,6 +1569,17 @@ impl SettingsView {
                         )
                     }),
             )
+    }
+}
+
+fn remote_machine_display_name(
+    saved: &remote::SavedMachine,
+    localized: impl FnOnce() -> String,
+) -> String {
+    if saved.is_this_machine() && saved.name == remote::SavedMachine::this_machine().name {
+        localized()
+    } else {
+        saved.name.clone()
     }
 }
 
